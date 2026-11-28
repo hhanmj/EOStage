@@ -807,8 +807,8 @@ export function ManualWorkbench({
     return estimateGacosRequests(checkedScenesList, eff);
   }, [checkedScenesList, companionState.extentMode, workingAoi]);
 
-  const isSentinel1 = isSentinel1Resource(activeResourceId);
-  const isSarCompanion = isSarCompanionResource(activeResourceId, activeSourceFamily);
+  const isSentinel1 = scientificMode !== "gee" && isSentinel1Resource(activeResourceId);
+  const isSarCompanion = scientificMode !== "gee" && isSarCompanionResource(activeResourceId, activeSourceFamily);
   const isNisarSource = useMemo(
     () =>
       scientificMode !== "gee"
@@ -2078,7 +2078,7 @@ export function ManualWorkbench({
                           isPreviewPinned={pinnedPreviewIds.has(scene.scene_id)}
                           onTogglePinPreview={togglePinPreviewScene}
                           companionStatusText={
-                            isSarCompanion && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
+                            isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
                               ? [
                                   isSentinel1 && companionState.preciseOrbit
                                     ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0
@@ -2129,7 +2129,7 @@ export function ManualWorkbench({
                     isPreviewPinned={pinnedPreviewIds.has(scene.scene_id)}
                     onTogglePinPreview={togglePinPreviewScene}
                     companionStatusText={
-                      isSarCompanion && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
+                      isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
                         ? [
                             isSentinel1 && companionState.preciseOrbit
                               ? calculateOrbitMatch([scene], activeResourceId).matchedCount > 0

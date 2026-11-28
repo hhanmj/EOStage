@@ -1657,20 +1657,31 @@ export function GeeWorkbenchPanel({
           </div>
         )}
 
-        {statusNote && (
-          <div
-            role="status"
-            data-testid="gee-workbench-status-note"
-            className={cn(
-              "rounded-sp-md px-3 py-2 text-xs leading-snug break-words",
-              statusNote.ok
-                ? "bg-sp-surface-muted text-sp-text"
-                : "bg-sp-danger-bg text-sp-danger-text"
-            )}
-          >
-            {statusNote.text}
-          </div>
-        )}
+        {statusNote && (() => {
+          const isGuardrailNote = !statusNote.ok && Boolean(tooLargeError);
+          const displayStatusText = isGuardrailNote
+            ? statusNote.text
+                .replace(/^\[?V3_OPEN_GEODATA_QUERY_FAILED\]?\s*/i, "")
+                .replace(/^\[?GEE_AOI_TOO_LARGE_FOR_SINGLE_DOWNLOAD\]?:?\s*/i, "")
+                .trim() || statusNote.text
+            : statusNote.text;
+          return (
+            <div
+              role="status"
+              data-testid="gee-workbench-status-note"
+              className={cn(
+                "rounded-sp-md px-3 py-2 text-xs leading-snug break-words",
+                statusNote.ok
+                  ? "bg-sp-surface-muted text-sp-text"
+                  : isGuardrailNote
+                    ? "border border-sp-line bg-sp-surface-muted text-sp-text-secondary"
+                    : "bg-sp-danger-bg text-sp-danger-text"
+              )}
+            >
+              {displayStatusText}
+            </div>
+          );
+        })()}
 
         <div
           data-testid="gee-custom-agent-hint"

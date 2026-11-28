@@ -857,6 +857,68 @@ test("Issue #42: DEM planning mode empty state shows DEM planning copy instead o
   assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null);
   const resultsPane = view.container.querySelector('[data-column="results"]') as HTMLElement;
   assert.ok(within(resultsPane).getByRole("button", { name: "规划 DEM" }));
+  const demPreviewBtn = view.getByTestId("dem-preview-plan-btn");
+  assert.ok(demPreviewBtn.className.includes("whitespace-nowrap"));
+  assert.ok(demPreviewBtn.className.includes("shrink-0"));
+  assert.ok(demPreviewBtn.className.includes("min-h-6"));
+  assert.equal(/(?:^|\s)h-6(?:\s|$)/.test(demPreviewBtn.className), false);
+  view.unmount();
+});
+
+test("GEE scientific mode never renders Sentinel-1 POEORB companion badges or ascending orbit labels on GEE rows", () => {
+  const geeRows = [
+    {
+      scene_id: "gee-composite::COPERNICUS/S2_SR_HARMONIZED",
+      product_key: "gee-composite::COPERNICUS/S2_SR_HARMONIZED",
+      product_id: "gee-composite::COPERNICUS/S2_SR_HARMONIZED",
+      provider: "Google Earth Engine",
+      dataset: "science.gee.catalog.v1",
+      file_name: "哨兵2号 (Sentinel-2) 10米多光谱地表反射率 L2A · AOI 云端合成 (78 景)",
+      platform: "COPERNICUS/S2_SR_HARMONIZED",
+      product_type: "GEE 合成 (10m)",
+      beam_mode: "CLOUD",
+      polarization: "有效 78/282 景",
+      acquisition_datetime: "2026-11-24",
+      absolute_orbit: null,
+      relative_orbit: null,
+      path: null,
+      frame: null,
+      orbit_direction: "",
+      has_url: true,
+    },
+    {
+      scene_id: "gee-scene::COPERNICUS/S2_SR_HARMONIZED/20261121T025021_T50SMA",
+      product_key: "gee-scene::COPERNICUS/S2_SR_HARMONIZED/20261121T025021_T50SMA",
+      product_id: "gee-scene::COPERNICUS/S2_SR_HARMONIZED/20261121T025021_T50SMA",
+      provider: "Google Earth Engine",
+      dataset: "science.gee.catalog.v1",
+      file_name: "COPERNICUS/S2_SR_HARMONIZED/20261121T025021_T50SMA",
+      platform: "COPERNICUS/S2_SR_HARMONIZED",
+      product_type: "GEE 单景 (10m)",
+      beam_mode: "IMAGE",
+      polarization: "云量 0.0%",
+      acquisition_datetime: "2026-11-21T02:59:15Z",
+      absolute_orbit: null,
+      relative_orbit: null,
+      path: null,
+      frame: null,
+      orbit_direction: "",
+      has_url: true,
+    },
+  ];
+  const view = render(
+    <Harness
+      scientificMode="gee"
+      activeResourceId="science.sentinel-1.standard.v1"
+      scenes={geeRows as any}
+      resultTotalCount={2}
+      checkedSceneIds={new Set()}
+      selectedSceneId={null}
+    />
+  );
+  assert.equal(view.queryByTestId("row-companion-badge"), null);
+  assert.equal(view.queryByText(/POEORB/), null);
+  assert.equal(view.queryByText(/升轨/), null);
   view.unmount();
 });
 

@@ -1708,9 +1708,12 @@ test("18. extractGeeErrorMessage unpacks structured errors without '[object Obje
   });
   await settle(40);
 
-  // Must NEVER display [object Object]
+  // Must NEVER display [object Object] or raw internal error codes / red danger box during guardrail card
   const note = view.getByTestId("gee-workbench-status-note");
   assert.strictEqual(note.textContent?.includes("[object Object]"), false);
+  assert.strictEqual(note.textContent?.includes("V3_OPEN_GEODATA_QUERY_FAILED"), false);
+  assert.strictEqual(note.textContent?.includes("GEE_AOI_TOO_LARGE_FOR_SINGLE_DOWNLOAD"), false);
+  assert.strictEqual(note.className.includes("bg-sp-danger-bg"), false);
   assert.ok(note.textContent?.includes("网格块数 144"));
 
   // Inline recovery card shows both preview-scale retry and narrow-AOI button

@@ -4402,17 +4402,18 @@ export function ManualConditionsPanel({
 
                   {/* AOI 瓦片覆盖估算与方案预览 */}
                   <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2.5 flex flex-col gap-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-sp-text">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+                      <span className="min-w-0 text-xs font-medium text-sp-text leading-snug">
                         {workingAoi
                           ? D.estimatedTilesCount.replace("{count}", String(estimatedDemTileCount))
                           : D.bindAoiFirst}
                       </span>
                       <button
                         type="button"
+                        data-testid="dem-preview-plan-btn"
                         disabled={!workingAoi || toolPreviewBusy}
                         onClick={() => void handlePreviewDemPlan()}
-                        className="h-6 px-2 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                        className="min-h-6 px-2.5 py-0.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center justify-center"
                       >
                         {toolPreviewBusy ? D.calculating : D.previewPlanBtn}
                       </button>
