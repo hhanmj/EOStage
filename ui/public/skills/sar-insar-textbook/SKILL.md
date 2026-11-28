@@ -1,21 +1,52 @@
 ---
 name: sar-insar-textbook
-description: "Synthetic Aperture Radar (SAR) & Interferometric SAR (InSAR) engineering textbook skill: Doppler/LOS imaging geometry, layover/shadow masks, D-InSAR baseline and ambiguity height, 2D phase unwrapping (SNAPHU/MCF), SBAS/PS time-series inversion (MintPy), and POEORB orbit + GACOS/ERA5 tropospheric mitigation."
+description: "Synthetic Aperture Radar (SAR) & Interferometric SAR (InSAR) engineering textbook and guardrail cookbook: Doppler/LOS imaging geometry, D-InSAR baseline and SNAPHU/MCF unwrapping, MintPy SBAS/PS configuration & error diagnosis, official displacement/interferogram product boundaries (COMET-LiCSAR, ARIA GUNW, OPERA DISP-S1, EGMS, ASF HyP3), high-latitude DEM limits, and POEORB/GACOS/ERA5 mitigation."
+license: Apache-2.0
+metadata:
+  author: EOStage
 ---
 
-# SAR 物理机理与 InSAR 时序形变教材攻略 (SAR & InSAR Textbook)
+# SAR Physics & InSAR Time-Series Cookbook (`sar-insar-textbook`)
 
-本技能包将雷达成像几何、双通 D-InSAR 相位分解、相位解缠、SBAS / PS 时序反演及外部误差改正拆解为 4 份工程规程；请先调用 `skill_read(skill_id="sar-insar-textbook", query=...)` 或按需读取 `references/*.md`：
+## Trigger
 
-| 子文档路径 | 核心理论与工程规程 | 对应 EOStage / 本机生态工具 |
-| --- | --- | --- |
-| `references/sar-geometry-radiometry.md` | 右侧斜距成像几何、叠掩（Layover）/透视收缩（Foreshortening）/阴影判别角、$\sigma^0 / \gamma^0$ 辐射地形校正（RTC）、Multi-look 与斑点滤波（Refined Lee） | `search_start(sar)`、`geodata_query(cop30)`、`nisar_subset_preflight` |
-| `references/dinsar-phase-unwrapping.md` | 干涉相位五分量物理方程、高度模糊数 $h_a$ 与垂直基线选对规则（$B_\perp < 150\,\text{m}$）、相干性 $\gamma$ 估计、Goldstein 自适应滤波与 SNAPHU / MCF 最小费用流解缠 | `ISCE2`、`Sentinel-1 SLC / Burst`、`NISAR RSLC / GUNW` |
-| `references/sbas-ps-timeseries.md` | 短时空基线集（SBAS）小奇异值分解与时间连通性检查、PS 振幅离差指数（$D_A < 0.25$）选点、MintPy 相位闭合检验（Phase Closure）、参考点稳定性与 LOS 速度转垂向 | `MintPy`、`NISAR GUNW`、`OPERA DISP-S1` |
-| `references/atmospheric-orbit-error-mitigation.md` | 精密轨道 `AUX_POEORB` / `NISAR_OE` 下载与残余轨道坡面拟合、GACOS ZTD / ERA5 垂直分层延迟线性与非线性校正、IONEX 电离层 TEC 改正与 GNSS 外部校准 | `POEORB`、`GACOS`、`ERA5`、`NGL GNSS` |
+Activate this skill whenever designing, explaining, validating, or troubleshooting SAR radiometry, D-InSAR interferometry, phase unwrapping (SNAPHU/MCF), SBAS/PS time-series inversion (MintPy), LOS decomposition, or official InSAR product selection in EOStage.
 
-## InSAR 数据准备强约束
+## Inputs & Units
 
-1. **精密轨道必配**：Sentinel-1 采集后 20 天内使用 `AUX_RESORB`，满 20 天必须切换 `AUX_POEORB`；在 EOStage 中下载 Sentinel-1 SLC 时系统支持同步附带轨道与 GACOS 申请。
-2. **垂直高程基准统一**：Copernicus DEM (EGM2008 正高) 与 SRTM (EGM96 正高) 在做干涉地理编码与地形相位扣除时**必须转换至 WGS84 椭球高**（请配合技能 `/dem-datum-conversion` 或 DEM 转换工作台）。
-3. **NISAR HDF5 HTTP Range 裁剪**：在获取 NISAR `RSLC / GSLC / GCOV / GUNW` 产品时，优先使用 `nisar_subset_preflight` + `nisar_create_subset_task` 按 AOI 流式裁剪 `*_SUBSET.h5`，切勿误导用户整景下载。
+- **AOI Reference**: `working_aoi` or `context_aoi`, plus latitude bounds (critical for `SRTM` / `NASADEM` $60^\circ\text{N}\text{–}56^\circ\text{S}$ limit).
+- **Geometry & Baselines**: Flight direction (`ASCENDING`/`DESCENDING`), relative orbit (`pathNumber`), incidence angle $\theta$, height of ambiguity $h_a$ ($\text{m}$), perpendicular baseline $B_\perp$ ($\text{m}$), temporal baseline $B_t$ ($\text{days}$).
+- **Physical Outputs**: Radar backscatter ($\sigma^0/\gamma^0$, $\text{dB}$ vs linear power), wrapped/unwrapped phase ($\text{rad}$), coherence $\gamma \in [0, 1]$, Line-of-Sight (LOS) displacement ($\text{mm}$ or $\text{mm/yr}$), vs vertical + east-west decomposed components.
+
+## Progressive Disclosure Reference Index
+
+Call `skill_read(skill_id="sar-insar-textbook", file_path=...)` or `skill_read(skill_id="sar-insar-textbook", query=...)` on demand:
+
+| Reference File | Core Methodology & Guardrails | Companion / Ecosystem Tools |
+|---|---|---|
+| `references/sar-geometry-radiometry.md` | Right-looking slant-range geometry, layover/foreshortening/shadow angles, $\sigma^0 / \gamma^0$ RTC, multi-looking & Refined Lee speckle filtering | `search_start`, `dem-datum-conversion`, `nisar-rslc-subset` |
+| `references/dinsar-phase-unwrapping.md` | Five-component phase model, ambiguity height $h_a$, baseline selection ($B_\perp < 150\text{ m}$), coherence $\gamma$, Goldstein filtering, SNAPHU / MCF unwrapping | `Sentinel-1 IW SLC`, `ALOS-2`, `NISAR RSLC` |
+| `references/sbas-ps-timeseries.md` | SBAS SVD & network connectivity, PS amplitude dispersion ($D_A < 0.25$), triangular phase closure QC, reference selection, LOS-to-vertical decomposition | `radar-satellite-analysis`, `COMET-LiCSAR`, `ARIA GUNW` |
+| `references/atmospheric-orbit-error-mitigation.md` | Precise orbits (`AUX_POEORB` / `NISAR_OE`), ramp estimation, GACOS ZTD & ERA5 stratified delay correction, IONEX ionosphere & GNSS calibration | `s1-precise-orbit`, `gacos-ztd-atmo` |
+| `references/insar-products-selection-boundaries.md` | Raw stacks vs on-demand (`ASF HyP3` 14d expiry) vs unwrapped stacks (`COMET-LiCSAR`, `ARIA GUNW`) vs pre-inverted Level-3 (`OPERA DISP-S1`, `EGMS` L2A/L2B/L3), high-latitude DEM limits, LOS semantics | Official open InSAR catalog selection |
+| `references/mintpy-snaphu-guardrails.md` | MintPy/SNAPHU pitfalls: underscore `unwrapError.method` naming, `connCompMinArea` silent-skip trap, `weightFunc` vs `maskDataset`, `keepMinSpanTree = yes`, and source-level error diagnosis table | `MintPy` / `SNAPHU` troubleshooting |
+
+## Hard Data-Preparation & Scientific Invariants
+
+1. **Precision Orbit Discipline**: Use `AUX_RESORB` only within 20 days of Sentinel-1 sensing when `AUX_POEORB` is unpublished; switch to `AUX_POEORB` as soon as available (`s1-precise-orbit`).
+2. **Ellipsoidal DEM & High-Latitude Ceiling**: `SRTMGL1` and `NASADEM` exist only between **$60^\circ\text{N}$ and $56^\circ\text{S}$** (year-2000 elevation). Use **Copernicus DEM GLO-30** or **AW3D30** at high latitudes or recent-change terrain, and always convert orthometric DEMs (`EGM96`/`EGM2008`) to **WGS84 ellipsoidal heights** via `dem-datum-conversion`.
+3. **Never Confuse Product Stages**: Do not re-run SBAS time-series inversion on pre-inverted Level-3 displacement products (`OPERA DISP-S1`, `EGMS` L2A/L2B/L3), and never mosaic or compare `EGMS L2A Basic` across separate local processing units.
+4. **LOS Is Not Vertical**: Never report single-track LOS velocity as pure vertical subsidence where horizontal motion (strike-slip faults, landslides) is active; require ascending + descending decomposition or GNSS tie-in.
+5. **NISAR Byte-Range Subsetting**: Prefer `nisar-rslc-subset` (`_SUBSET.h5`) when downloading large NISAR HDF5 products over localized AOIs.
+
+## Failure & Stop Conditions
+
+- Refuse to combine `ASCENDING` and `DESCENDING` scenes into a single interferometric stack or treat uncalibrated `EGMS L2A` values as continental-scale absolute velocities.
+- Stop and surface exact configuration causes when `conncomp` layers are missing, `PhaseClosure` / `MintPy` errors match known failure signatures in `references/mintpy-snaphu-guardrails.md`, or target terrain falls outside `SRTM` latitude bounds.
+
+## Deliverable & Verification Protocol
+
+Include in technical responses:
+1. Recommended input data stage (raw SLC, unwrapped stack, or pre-inverted Level-3 product) and explicit DEM/orbit prerequisites.
+2. Verified parameter guardrails (`Bperp`, `connCompMinArea`, `weightFunc`/`maskDataset`, LOS vs decomposed components).
+3. Grounded source-level remediation steps if diagnosing MintPy/SNAPHU failures.

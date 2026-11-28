@@ -6845,10 +6845,18 @@ data: [DONE]
             "expected SKILL.md + 2 pairing branches in radar-satellite-analysis, got {}",
             radar_files.len()
         );
+        let insar_textbook_files = embedded_builtin_skill_files("sar-insar-textbook");
+        assert_eq!(
+            insar_textbook_files.len(),
+            7,
+            "expected SKILL.md + 6 reference guides in sar-insar-textbook, got {}",
+            insar_textbook_files.len()
+        );
         for (sid, rel_files) in [
             ("eo-analysis-recipes", recipe_files),
             ("gee-textbook-cookbook", textbook_files),
             ("radar-satellite-analysis", radar_files),
+            ("sar-insar-textbook", insar_textbook_files),
         ] {
             for rel in rel_files {
                 let raw = read_embedded_builtin_skill_file(sid, &rel)
@@ -6888,6 +6896,8 @@ data: [DONE]
             ("gee-textbook-cookbook", "EECU"),
             ("radar-satellite-analysis", "ALOS-2"),
             ("radar-satellite-analysis", "Bperp"),
+            ("sar-insar-textbook", "connCompMinArea"),
+            ("sar-insar-textbook", "EGMS"),
         ] {
             let query_res = execute_skill_read(
                 None,

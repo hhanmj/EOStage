@@ -172,6 +172,7 @@ BUNDLE_ALL_TEXT_IDS = {
     "eo-model-transfer-evaluation",
     "eo-workbench-concept",
     "gee-textbook-cookbook",
+    "sar-insar-textbook",
     "radar-satellite-analysis",
     "dem-datum-conversion",
     "s1-precise-orbit",
@@ -182,6 +183,11 @@ PARTIAL_METADATA_OVERRIDES: dict[str, dict] = {
         "version": "1.2.0",
         "shortDescriptionZh": "系统讲解 GEE 云端架构、Cloud Score+ 与 SCL 选型、谐波与趋势对比、Olofsson 无偏面积估计及 EECU 配额、跨传感器协调、QA 缩放与 DAG 排错 15 篇规程。",
         "overviewZh": "面向 Google Earth Engine Python 开发与遥感科学方法学的统一手册（5 章方法学教材 + 10 张工程实战守则卡）：覆盖光学去云与基线对齐、谐波回归与趋势/断点选型、空间独立交叉验证与 Olofsson (2014) 无偏面积、水文地形与预演分块导出，以及 EECU 配额控制、多传感器 QA/定标矩阵、S1 线性功率边界、数据血缘台账与服务端 DAG 性能调优；与 99 项即用配方库 eo-analysis-recipes 互补。",
+    },
+    "sar-insar-textbook": {
+        "version": "1.2.0",
+        "shortDescriptionZh": "SAR 成像几何、D-InSAR 解缠、MintPy/SNAPHU 防呆排错、官方干涉与形变产品选型边界（LiCSAR/ARIA/OPERA/EGMS/HyP3）及高纬 DEM/轨道/大气改正 6 篇规程。",
+        "overviewZh": "系统覆盖雷达斜距成像畸变、双轨 E-W/Vertical 分解与 LOS 物理语义、干涉相位五分量、SNAPHU/MCF 二维解缠与 MintPy 源码级静态陷阱/报错诊断、COMET-LiCSAR/ARIA GUNW/OPERA DISP-S1/EGMS L2A-L3/ASF HyP3 产品阶段边界、SRTM 60°N–56°S 高纬 DEM 替代选型，以及 AUX_POEORB/GACOS/ERA5 误差分离。",
     },
     "skill-creator": {
         "author": "Anthropic (anthropics/skills)",
