@@ -31,3 +31,32 @@ opt-level = 3
 # unoptimized sha2 made that the dominant cost of debug-build revalidations.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Release size optimization: shrink the ~49.8 MB .text section via `opt-level = "s"`
+# and ThinLTO across workspace crates without `panic = "abort"` (11 production
+# `catch_unwind` call sites depend on unwinding) and without fat LTO / `codegen-units = 1`
+# (which risk Windows pagefile exhaustion `os error 1455`). Keep digest/TLS/zlib
+# hot paths at maximum speed.
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+codegen-units = 16
+
+[profile.release.package.md-5]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3

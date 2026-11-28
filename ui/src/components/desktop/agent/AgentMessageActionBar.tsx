@@ -260,10 +260,17 @@ export function AgentMessageActionBar({
             <button
               type="button"
               data-testid="btn-revert-turn"
-              disabled={isRunning}
               onClick={() => void onRevertTurn(turnIndex)}
-              title={t("agent.actions.revertTurn")}
-              aria-label={t("agent.actions.revertTurn")}
+              title={
+                onEditResend
+                  ? t("agent.actions.revertTurn")
+                  : t("agent.actions.revertAndEdit")
+              }
+              aria-label={
+                onEditResend
+                  ? t("agent.actions.revertTurn")
+                  : t("agent.actions.revertAndEdit")
+              }
               className={ICON_BTN_CLASS}
             >
               <Undo2 className="h-3.5 w-3.5" />

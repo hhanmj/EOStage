@@ -25,6 +25,9 @@ import type {
   AgentCardApproval,
   AgentThinkingStatus,
   AgentQuestionOption,
+  AgentQuestionItem,
+  AgentQuestionAnswer,
+  AgentQuestionStatus,
   AgentWorkspaceSyncAction,
 } from "../../lib/generated/v3-contracts.ts";
 import { t } from "../../i18n/index.ts";
@@ -130,8 +133,16 @@ export type StreamQuestionCardItem = {
   kind: "question_card";
   seq: number;
   run_id: string;
+  question_id?: string | null;
+  title_zh?: string | null;
   question_zh: string;
+  multi_select?: boolean;
+  allow_custom?: boolean;
   options: AgentQuestionOption[];
+  status?: AgentQuestionStatus | null;
+  questions?: AgentQuestionItem[] | null;
+  answers?: AgentQuestionAnswer[] | null;
+  answer_summary_zh?: string | null;
 };
 
 export type StreamWorkspaceSyncItem = {
@@ -160,6 +171,32 @@ export type StreamGeeArtifactItem = {
   script_preview?: string | null;
 };
 
+export type GoalManifestItemStatus =
+  | "pending"
+  | "ready"
+  | "pending_user"
+  | "capability_missing";
+
+export type StreamGoalManifestStep = {
+  item_id: string;
+  label_zh: string;
+  status: GoalManifestItemStatus;
+  batch_id?: string | null;
+  task_id?: string | null;
+  note_zh?: string | null;
+};
+
+export type StreamGoalManifestItem = {
+  kind: "goal_manifest";
+  seq: number;
+  run_id: string;
+  action: string;
+  title_zh: string;
+  all_ready: boolean;
+  ready_count: number;
+  items: StreamGoalManifestStep[];
+};
+
 export type StreamItem =
   | StreamMessageItem
   | StreamToolGroupItem
@@ -172,7 +209,8 @@ export type StreamItem =
   | StreamThinkingItem
   | StreamQuestionCardItem
   | StreamWorkspaceSyncItem
-  | StreamGeeArtifactItem;
+  | StreamGeeArtifactItem
+  | StreamGoalManifestItem;
 
 /**
  * 格式化字节大小（1024 进制）
@@ -200,7 +238,7 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
 
   for (const event of events) {
     if (!event || typeof event !== "object") continue;
-    const kind = event.kind as AgentStreamEventKind | "gee_artifact";
+    const kind = event.kind as AgentStreamEventKind | "gee_artifact" | "goal_manifest";
     const seq = typeof event.seq === "number" ? event.seq : 0;
     const payload = (event.payload || {}) as Record<string, any>;
 
@@ -315,7 +353,15 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
             )
           : undefined;
 
-        const lastItem = items[items.length - 1];
+        let prevFlowIdx = items.length - 1;
+        while (
+          prevFlowIdx >= 0 &&
+          (items[prevFlowIdx].kind === "goal_manifest" ||
+            items[prevFlowIdx].kind === "workspace_sync")
+        ) {
+          prevFlowIdx -= 1;
+        }
+        const lastItem = prevFlowIdx >= 0 ? items[prevFlowIdx] : undefined;
         if (existingGroupForCall) {
           const existingCallIdx = existingGroupForCall.rounds.findIndex(
             (r) => r.call_id === callId
@@ -489,23 +535,110 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
       }
 
       case "question_card": {
-        const rawOptions = Array.isArray(payload.options) ? payload.options : [];
-        const options: AgentQuestionOption[] = rawOptions
-          .filter((o: unknown): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
-          .map((o) => ({
-            label_zh: String(o.label_zh || o.value || ""),
-            value: String(o.value || o.label_zh || ""),
-            ...(typeof o.recommended === "boolean" ? { recommended: o.recommended } : {}),
-          }))
-          .filter((o) => o.label_zh.length > 0 || o.value.length > 0);
+        const normalizeOptions = (raw: unknown): AgentQuestionOption[] =>
+          (Array.isArray(raw) ? raw : [])
+            .filter((o: unknown): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+            .map((o) => ({
+              label_zh: String(o.label_zh || o.value || ""),
+              value: String(o.value || o.label_zh || ""),
+              ...(typeof o.recommended === "boolean" ? { recommended: o.recommended } : {}),
+            }))
+            .filter((o) => o.label_zh.length > 0 || o.value.length > 0);
 
-        items.push({
+        const options = normalizeOptions(payload.options);
+        const questionId =
+          typeof payload.question_id === "string" && payload.question_id.trim().length > 0
+            ? payload.question_id.trim()
+            : null;
+        const titleZh =
+          typeof payload.title_zh === "string" && payload.title_zh.trim().length > 0
+            ? payload.title_zh.trim()
+            : null;
+        const multiSelect = Boolean(payload.multi_select);
+        const allowCustom =
+          typeof payload.allow_custom === "boolean" ? payload.allow_custom : true;
+        const status =
+          typeof payload.status === "string" &&
+          ["waiting", "answered", "dismissed", "superseded", "cancelled"].includes(payload.status)
+            ? (payload.status as AgentQuestionStatus)
+            : null;
+        const questions: AgentQuestionItem[] | null = Array.isArray(payload.questions)
+          ? payload.questions
+              .filter((q: unknown): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+              .map((q, qIdx) => ({
+                id:
+                  typeof q.id === "string" && q.id.trim().length > 0
+                    ? q.id.trim()
+                    : `q${qIdx + 1}`,
+                header_zh:
+                  typeof q.header_zh === "string" && q.header_zh.trim().length > 0
+                    ? q.header_zh.trim()
+                    : null,
+                question_zh: String(q.question_zh || ""),
+                multi_select: Boolean(q.multi_select),
+                allow_custom:
+                  typeof q.allow_custom === "boolean" ? q.allow_custom : allowCustom,
+                options: normalizeOptions(q.options),
+              }))
+              .filter((q) => q.question_zh.length > 0)
+          : null;
+        const answers: AgentQuestionAnswer[] | null = Array.isArray(payload.answers)
+          ? payload.answers
+              .filter((a: unknown): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+              .map((a) => ({
+                question_id: String(a.question_id || ""),
+                values: Array.isArray(a.values) ? a.values.map((v) => String(v)) : [],
+                labels_zh: Array.isArray(a.labels_zh) ? a.labels_zh.map((v) => String(v)) : [],
+                custom_text:
+                  typeof a.custom_text === "string" && a.custom_text.trim().length > 0
+                    ? a.custom_text.trim()
+                    : null,
+              }))
+              .filter((a) => a.question_id.length > 0)
+          : null;
+        const answerSummaryZh =
+          typeof payload.answer_summary_zh === "string" &&
+          payload.answer_summary_zh.trim().length > 0
+            ? payload.answer_summary_zh.trim()
+            : null;
+
+        const nextCard: StreamQuestionCardItem = {
           kind: "question_card",
           seq,
           run_id: String(payload.run_id || ""),
+          question_id: questionId,
+          title_zh: titleZh,
           question_zh: String(payload.question_zh || ""),
+          multi_select: multiSelect,
+          allow_custom: allowCustom,
           options,
-        });
+          status,
+          questions,
+          answers,
+          answer_summary_zh: answerSummaryZh,
+        };
+
+        const existingIdx = questionId
+          ? items.findIndex(
+              (it) => it.kind === "question_card" && it.question_id === questionId
+            )
+          : -1;
+        if (existingIdx >= 0) {
+          const prev = items[existingIdx] as StreamQuestionCardItem;
+          items[existingIdx] = {
+            ...prev,
+            ...nextCard,
+            title_zh: nextCard.title_zh ?? prev.title_zh,
+            question_zh: nextCard.question_zh || prev.question_zh,
+            options: nextCard.options.length > 0 ? nextCard.options : prev.options,
+            questions:
+              nextCard.questions && nextCard.questions.length > 0
+                ? nextCard.questions
+                : prev.questions,
+          };
+        } else {
+          items.push(nextCard);
+        }
         break;
       }
 
@@ -589,6 +722,49 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           script_preview:
             typeof payload.script_preview === "string" ? payload.script_preview : null,
         });
+        break;
+      }
+
+      case "goal_manifest": {
+        const gmRunId = String(payload.run_id || "");
+        const gmItems: StreamGoalManifestStep[] = Array.isArray(payload.items)
+          ? payload.items
+              .filter(
+                (it: any): it is Record<string, any> =>
+                  Boolean(it) && typeof it === "object" && typeof it.label_zh === "string"
+              )
+              .map((it: any) => ({
+                item_id: String(it.item_id || it.label_zh),
+                label_zh: String(it.label_zh),
+                status:
+                  it.status === "ready" ||
+                  it.status === "pending_user" ||
+                  it.status === "capability_missing"
+                    ? it.status
+                    : "pending",
+                batch_id: typeof it.batch_id === "string" ? it.batch_id : null,
+                task_id: typeof it.task_id === "string" ? it.task_id : null,
+                note_zh: typeof it.note_zh === "string" ? it.note_zh : null,
+              }))
+          : [];
+        const nextGoalItem: StreamGoalManifestItem = {
+          kind: "goal_manifest",
+          seq,
+          run_id: gmRunId,
+          action: String(payload.action || ""),
+          title_zh: String(payload.title_zh || ""),
+          all_ready: Boolean(payload.all_ready),
+          ready_count: Number(payload.ready_count || 0),
+          items: gmItems,
+        };
+        const existingGoalIdx = gmRunId
+          ? items.findIndex((it) => it.kind === "goal_manifest" && it.run_id === gmRunId)
+          : -1;
+        if (existingGoalIdx >= 0) {
+          items[existingGoalIdx] = nextGoalItem;
+        } else {
+          items.push(nextGoalItem);
+        }
         break;
       }
 

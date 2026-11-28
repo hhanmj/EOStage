@@ -54,7 +54,7 @@ export function pickPrimaryVectorPath(paths: readonly string[]): string | null {
 
 export type VectorDropImportResult =
   | { ok: true; geometry: Record<string, unknown>; bbox: Bbox; label: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: string | null; context?: string };
 
 function featureIdsFromPreview(preview: AoiPreviewOk): string[] {
   if (!Array.isArray(preview.features)) return [];
@@ -84,7 +84,12 @@ async function normalizeOrPersistPreview(
       label,
     );
     if (!result.ok) {
-      return { ok: false, error: result.error || "矢量范围保存失败。" };
+      return {
+        ok: false,
+        error: result.error || "矢量范围保存失败。",
+        code: result.code,
+        context: result.context,
+      };
     }
     const bbox = bboxArrayToBbox(result.bbox);
     const geom = result.geometry as Record<string, unknown> | undefined;
@@ -116,6 +121,8 @@ async function normalizeOrPersistPreview(
           return {
             ok: false,
             error: String(rec.error ?? "矢量要素归一化失败。"),
+            code: typeof rec.code === "string" ? rec.code : undefined,
+            context: typeof rec.context === "string" ? rec.context : undefined,
           };
         }
         if (rec.geojson && typeof rec.geojson === "object") {
@@ -160,7 +167,12 @@ export async function importVectorFromNativePaths(
   }
   const preview = await previewAoiFile(primaryPath);
   if (!preview.ok) {
-    return { ok: false, error: preview.error || "无法读取矢量文件。" };
+    return {
+      ok: false,
+      error: preview.error || "无法读取矢量文件。",
+      code: preview.code,
+      context: preview.context,
+    };
   }
   return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi);
 }
@@ -191,7 +203,12 @@ export async function importVectorFromHtml5Files(
     : await previewAoiFileBytes(primaryFile.name, await readFileAsBase64(primaryFile));
 
   if (!preview.ok) {
-    return { ok: false, error: preview.error || "无法解析拖入的矢量文件。" };
+    return {
+      ok: false,
+      error: preview.error || "无法解析拖入的矢量文件。",
+      code: preview.code,
+      context: preview.context,
+    };
   }
   return normalizeOrPersistPreview(preview, primaryFile.name, options.persistWorkingAoi);
 }

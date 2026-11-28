@@ -8,6 +8,14 @@ use std::collections::BTreeSet;
 use super::access::earthdata_https_descriptor;
 use super::collection_profile::{profile_for_dataset, AsfCollectionProfile, AsfItemModel};
 
+pub(crate) fn normalize_flight_direction(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "A" | "ASC" | "ASCENDING" => Some("ASCENDING".to_string()),
+        "D" | "DESC" | "DESCENDING" => Some("DESCENDING".to_string()),
+        _ => None,
+    }
+}
+
 fn text(properties: &Map<String, Value>, aliases: &[&str]) -> Option<String> {
     aliases.iter().find_map(|alias| {
         properties.get(*alias).and_then(|value| match value {
@@ -588,9 +596,22 @@ pub fn map_sar_feature(dataset: &str, feature: &AsfRawFeature) -> ProviderResult
         beam_mode: text(properties, &["beamModeType", "beamMode"]),
         beam_swath: text(properties, &["beamSwath", "subswath"]),
         polarization: text(properties, &["polarization"]),
-        flight_direction: text(properties, &["flightDirection", "orbitDirection"]),
+        flight_direction: [
+            "flightDirection",
+            "orbitDirection",
+            "ascendingDescending",
+            "flight_direction",
+            "orbit_direction",
+        ]
+        .iter()
+        .find_map(|alias| {
+            text(properties, &[*alias]).and_then(|value| normalize_flight_direction(&value))
+        }),
         look_direction: text(properties, &["lookDirection"]),
-        relative_orbit: integer(properties, &["relativeOrbit", "relativeOrbitNumber"]),
+        relative_orbit: integer(
+            properties,
+            &["relativeOrbit", "relativeOrbitNumber", "pathNumber", "path"],
+        ),
         absolute_orbit: integer(
             properties,
             &["absoluteOrbit", "absoluteOrbitNumber", "orbit"],

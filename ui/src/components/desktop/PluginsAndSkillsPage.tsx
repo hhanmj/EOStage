@@ -2430,13 +2430,13 @@ export function PluginsAndSkillsPage({
       ref={rootRef}
       data-testid="plugins-and-skills-page"
       data-surface={isSettingsSurface ? "settings" : "workspace"}
-      className="flex flex-1 min-w-0 h-full flex-col overflow-hidden bg-sp-surface select-none"
+      className="flex flex-1 min-w-0 h-full flex-col overflow-hidden bg-sp-surface"
     >
       {/* 顶部标题与自解释能力页签：工作区聚焦「分析技能」与「扩展与工具连接」，运行组件与系统工具已归位至「设置 → 运行环境与工具」 */}
       <header className="shrink-0 border-b border-sp-line bg-sp-canvas px-6 sm:px-7 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-0">
-            <h1 className="text-[14px] font-semibold text-sp-text tracking-[-0.01em] leading-tight whitespace-nowrap">
+            <h1 className="text-[18px] font-bold text-sp-text tracking-[-0.015em] leading-tight whitespace-nowrap">
               {isSettingsSurface
                 ? t("shell.pluginsPage.settingsSectionTitle")
                 : t("shell.nav.plugins")}

@@ -578,7 +578,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         <div
           onClick={canExpand ? toggleAccountExpand : undefined}
           className={`flex items-center justify-between gap-4${
-            canExpand ? " cursor-pointer select-none" : ""
+            canExpand ? " cursor-pointer" : ""
           }`}
         >
           <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -622,14 +622,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 <div className="flex items-center gap-2 flex-wrap">
                   <label htmlFor="opentopography-key" className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary">
                     <span className="whitespace-nowrap">API Key</span>
-                    {otgConfigured && (
-                      <span className="inline-flex items-center rounded-full bg-sp-success-bg px-2 py-1 text-xs font-normal leading-none text-sp-success-text whitespace-nowrap shrink-0">
-                        {t("accounts.fields.saved")}
-                      </span>
-                    )}
                   </label>
                   <AccountPortalLinkButton
                     target="opentopography_key"
+                    variant="text"
                     onError={setOtgError}
                   />
                 </div>
@@ -685,7 +681,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 {t("settings.accounts.clear")}
               </button>
               {otgAutoSave.state.status === "saving" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>}
-              {otgAutoSave.state.status === "saved" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
+              {otgAutoSave.savedNoticeVisible && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
             </div>
             {(otgError ?? otgAutoSave.state.error) && <p role="alert" className="break-words text-xs text-sp-danger-text">{otgError ?? otgAutoSave.state.error}</p>}
           </div>
@@ -709,7 +705,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       >
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+            <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
               {t("settings.categories.auth")}
             </h2>
             {Boolean(import.meta.env?.DEV && isFixtureBackend()) && (
@@ -725,7 +721,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       {!wired && <p role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.statusUnavailable")}</p>}
       {/* Section 1: 需认证授权的数据源 */}
       <div className="eo-settings-section">
-        <h3 className="text-[14px] font-semibold text-sp-text">{t("accounts.catalog.authSectionTitle")}</h3>
+        <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("accounts.catalog.authSectionTitle")}</h3>
 
         <div className="eo-settings-card">
           <div className="eo-settings-card-content divide-y divide-sp-divider">
@@ -741,7 +737,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                       return next;
                     })
                   }
-                  className="flex items-center justify-between gap-4 cursor-pointer select-none"
+                  className="flex items-center justify-between gap-4 cursor-pointer"
                 >
                   <div className="flex min-w-0 flex-1 flex-col gap-1">
                     <div className="flex min-w-0 items-center gap-2 flex-wrap">
@@ -783,11 +779,6 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     <div>
                       <label htmlFor="gacos-email" className="mb-1 inline-flex items-center gap-2 text-[13px] text-sp-text-secondary">
                         <span className="whitespace-nowrap">{t("settings.accounts.notificationEmail")}</span>
-                        {gacosState !== "credentials_missing" && gacosAutoSave.state.status !== "saved" && (
-                          <span className="inline-flex items-center rounded-full bg-sp-success-bg px-2 py-1 text-xs font-normal leading-none text-sp-success-text whitespace-nowrap shrink-0">
-                            {t("accounts.fields.saved")}
-                          </span>
-                        )}
                       </label>
                       <input
                         id="gacos-email"
@@ -814,7 +805,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         {t("settings.accounts.clear")}
                       </button>
                       {gacosAutoSave.state.status === "saving" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.savingProgress")}</span>}
-                      {gacosAutoSave.state.status === "saved" && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
+                      {gacosAutoSave.savedNoticeVisible && <span role="status" className="text-xs text-sp-text-muted">{t("settings.accounts.saved")}</span>}
                     </div>
                     {(gacosError ?? gacosAutoSave.state.error) && <p role="alert" className="break-words text-xs text-sp-danger-text">{gacosError ?? gacosAutoSave.state.error}</p>}
                   </div>
@@ -825,7 +816,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
             <div id="account-card-gee" className="eo-settings-card-row">
               <div
                 onClick={() => setGeeExpanded((prev) => !prev)}
-                className="flex items-center justify-between gap-4 cursor-pointer select-none"
+                className="flex items-center justify-between gap-4 cursor-pointer"
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <div className="flex min-w-0 items-center gap-2 flex-wrap">
@@ -900,42 +891,13 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-sp-text-secondary">
-                      <span className="font-semibold text-sp-text">
-                        {formatLocalizedGeeTierLabel(
-                          geeQuota.account_tier,
-                          geeQuota.account_tier_label,
-                          locale
-                        )}
-                      </span>
-                      <span>·</span>
-                      <span>
-                        {geeQuota.monthly_limit_eecu_hours != null
-                          ? t("accounts.gee.monthlyComputeCap", {
-                              hours: formatQuotaHours(geeQuota.monthly_limit_eecu_hours),
-                            })
-                          : t("accounts.gee.noHardMonthlyCap")}
-                      </span>
                       {geeQuota.read_requests_per_minute != null && (
-                        <>
-                          <span>·</span>
-                          <span>
-                            {t("accounts.gee.readRatePerMinute", {
-                              rpm: geeQuota.read_requests_per_minute,
-                            })}
-                          </span>
-                        </>
+                        <span>
+                          {t("accounts.gee.readRatePerMinute", {
+                            rpm: geeQuota.read_requests_per_minute,
+                          })}
+                        </span>
                       )}
-                      <span
-                        className={`rounded-sp-sm px-2 py-0 text-xs font-semibold ${
-                          geeQuota.parallelism_restricted
-                            ? "bg-sp-warning-bg text-sp-warning-text"
-                            : "bg-sp-success-bg text-sp-success-text"
-                        }`}
-                      >
-                        {geeQuota.parallelism_restricted
-                          ? t("accounts.gee.throttleProtecting")
-                          : t("accounts.gee.unthrottledNormal")}
-                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1">
@@ -1064,17 +1026,18 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
               {geeExpanded && (
                 <div className="mt-2 space-y-3 border-t border-sp-divider pt-3">
                   <div>
-                    <div className="mb-1 flex items-center gap-1 flex-wrap text-[13px]">
+                    <div className="mb-1 flex items-center gap-2 flex-wrap text-[13px]">
                       <label htmlFor="gee-project-id" className="inline-flex items-center flex-wrap gap-2 text-[13px] text-sp-text-secondary">
                         <span>Google Cloud / Earth Engine Project ID</span>
-                        {geeConfigured && (
-                          <span className="inline-flex items-center rounded-full bg-sp-success-bg px-2 py-1 text-xs font-normal leading-none text-sp-success-text whitespace-nowrap shrink-0 max-w-full truncate">
-                            {t("accounts.fields.saved")}{geeClientEmail ? ` · ${geeClientEmail}` : ""}
+                        {geeConfigured && geeClientEmail && (
+                          <span className="font-mono text-xs text-sp-text-muted max-w-full truncate">
+                            {geeClientEmail}
                           </span>
                         )}
                       </label>
                       <AccountPortalLinkButton
                         target="gee_project_id"
+                        variant="text"
                         onError={(message) => setGeeFeedback({ ok: false, message })}
                       />
                     </div>
@@ -1093,10 +1056,11 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
 
                   <div>
                     <div className="mb-1 flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-2">
                         <span className="text-[13px] text-sp-text-secondary">{t("accounts.gee.credentialTypeLabel")}</span>
                         <AccountPortalLinkButton
                           target={geeAuthMode === "service_account" ? "gee_service_account" : "gee_oauth_token"}
+                          variant="text"
                           onError={(message) => setGeeFeedback({ ok: false, message })}
                         />
                       </div>
@@ -1346,7 +1310,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       {/* Section 2: 免登录开放数据源 */}
       {anonymousMetas.length > 0 && (
         <div className="eo-settings-section">
-          <h3 className="text-[14px] font-semibold text-sp-text">
+          <h3 className="text-[13px] font-semibold text-sp-text-secondary">
             {t("accounts.catalog.openSectionTitle")}
           </h3>
           <div className="eo-settings-card">

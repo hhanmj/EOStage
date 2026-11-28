@@ -19,6 +19,11 @@ import {
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import {
+  detectMissingComponentsFromError,
+  type RequiredRuntimeComponentId,
+  type RuntimeComponentPromptReason,
+} from "@/lib/runtimeComponentRequirement";
+import {
   WORKBENCH_LOCALE_TEXT,
   XYZ_COMPRESSION_LOCALE,
   XYZ_EXPORT_FORMAT_LOCALE,
@@ -705,6 +710,11 @@ export interface ManualConditionsPanelProps {
   hideMultiProviderSelector?: boolean;
   onSyncGeeResults?: (payload: GeeSyncedResultsPayload) => void;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
+  onRequireRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason,
+    onContinue?: () => void | Promise<void>
+  ) => void;
 }
 
 function GeeDatasetSelectorSection({
@@ -882,6 +892,7 @@ export function ManualConditionsPanel({
   hideMultiProviderSelector = false,
   onSyncGeeResults,
   onPreviewWaybackOverlay,
+  onRequireRuntimeComponents,
 }: ManualConditionsPanelProps) {
   const { t, locale } = useI18n();
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(false);
@@ -1188,9 +1199,31 @@ export function ManualConditionsPanel({
     const trimmed = (localDemPath || "").trim();
     if (!trimmed || toolPreviewBusy) return;
     setToolPreviewBusy(true);
+    const resolved = resolveEffectiveDemSourceDatum(trimmed, toolOptions.convertSourceDatum);
+    const effectiveOut = toolOptions.convertOutputDir.trim() || parentDirFromPath(trimmed);
+    const recordPreviewFailure = (message: string) => {
+      updateWorkbenchToolOptions({
+        lastConvertSummary: {
+          ok: false,
+          completed: false,
+          sourceDatum: resolved.datum,
+          targetDatum: "WGS84_ELLIPSOID",
+          geoidModel:
+            resolved.datum === "EGM96"
+              ? "EGM96"
+              : resolved.datum === "EGM2008"
+                ? "EGM2008"
+                : null,
+          requiresConversion: resolved.datum !== "WGS84_ELLIPSOID",
+          message,
+          rawDemPath: trimmed,
+          ellipsoidDemPath: "",
+          sarscapeDemPath: "",
+          outputDir: effectiveOut,
+        },
+      });
+    };
     try {
-      const resolved = resolveEffectiveDemSourceDatum(trimmed, toolOptions.convertSourceDatum);
-      const effectiveOut = toolOptions.convertOutputDir.trim() || parentDirFromPath(trimmed);
       const res = await planLocalDemConversion(trimmed, effectiveOut, resolved.datum);
       if (res && res.ok) {
         updateWorkbenchToolOptions({
@@ -1213,8 +1246,25 @@ export function ManualConditionsPanel({
             outputDir: effectiveOut,
           },
         });
+      } else if (res && !res.ok) {
+        const missing = onRequireRuntimeComponents
+          ? detectMissingComponentsFromError(res, { sourceDatumOrDataset: resolved.datum })
+          : [];
+        if (missing.length > 0 && onRequireRuntimeComponents) {
+          onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
+        } else {
+          recordPreviewFailure(String(res.error || "本地 DEM 转换预览失败"));
+        }
       }
-    } catch {
+    } catch (err) {
+      const missing = onRequireRuntimeComponents
+        ? detectMissingComponentsFromError(err, { sourceDatumOrDataset: resolved.datum })
+        : [];
+      if (missing.length > 0 && onRequireRuntimeComponents) {
+        onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
+      } else {
+        recordPreviewFailure(explainActionError(err, "本地 DEM 转换预览失败"));
+      }
     } finally {
       setToolPreviewBusy(false);
     }
@@ -1391,6 +1441,12 @@ export function ManualConditionsPanel({
       const preview = await previewAoiFileBytes(file.name, base64Data);
       if (!preview.ok) {
         setVectorError(explainActionError(preview.error || t("mapWorkbench.conditions.vectorPreviewFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+        if (onRequireRuntimeComponents) {
+          const missing = detectMissingComponentsFromError(preview);
+          if (missing.length > 0) {
+            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+          }
+        }
         return;
       }
       if (!preview.geojson) {
@@ -1410,6 +1466,12 @@ export function ManualConditionsPanel({
       await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
     } catch (err) {
       setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (onRequireRuntimeComponents) {
+        const missing = detectMissingComponentsFromError(err);
+        if (missing.length > 0) {
+          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+        }
+      }
     } finally {
       setVectorBusy(false);
     }
@@ -1431,21 +1493,41 @@ export function ManualConditionsPanel({
       await processVectorFile(files[0]);
       return;
     }
-    setVectorBusy(true);
-    setVectorError(null);
-    try {
-      const imported = await importVectorFromHtml5Files(files, { persistWorkingAoi: true });
-      if (!imported.ok) {
-        setVectorError(imported.error);
-        return;
+    const droppedFiles = Array.from(files);
+    const runDropImport = async (fileList: readonly File[]) => {
+      setVectorBusy(true);
+      setVectorError(null);
+      try {
+        const imported = await importVectorFromHtml5Files(fileList, { persistWorkingAoi: true });
+        if (!imported.ok) {
+          setVectorError(imported.error);
+          if (onRequireRuntimeComponents) {
+            const missing = detectMissingComponentsFromError(imported);
+            if (missing.length > 0) {
+              onRequireRuntimeComponents(missing, "vector_reproject", () =>
+                runDropImport(droppedFiles),
+              );
+            }
+          }
+          return;
+        }
+        setPendingVectorPreview(null);
+        onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
+      } catch (err) {
+        setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+        if (onRequireRuntimeComponents) {
+          const missing = detectMissingComponentsFromError(err);
+          if (missing.length > 0) {
+            onRequireRuntimeComponents(missing, "vector_reproject", () =>
+              runDropImport(droppedFiles),
+            );
+          }
+        }
+      } finally {
+        setVectorBusy(false);
       }
-      setPendingVectorPreview(null);
-      onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
-    } catch (err) {
-      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
-    } finally {
-      setVectorBusy(false);
-    }
+    };
+    await runDropImport(droppedFiles);
   };
 
   const effectiveOrbitSubMode: "current" | "local" =
@@ -1743,7 +1825,7 @@ export function ManualConditionsPanel({
       aria-label={t("mapWorkbench.conditions.search")}
       data-column="search"
       data-collapsed="false"
-      className="shrink-0 h-full flex flex-col bg-[#fafafa] dark:bg-[#141416] border-r border-sp-line select-none overflow-hidden"
+      className="shrink-0 h-full flex flex-col bg-[#fafafa] dark:bg-[#141416] border-r border-sp-line overflow-hidden"
       style={{ width }}
     >
       {/* 头部 42px (EOStage Compact Panel Header) */}
@@ -2632,7 +2714,7 @@ export function ManualConditionsPanel({
                             </div>
 
                             {toolOptions.xyzTileExportFormat !== "mbtiles" && (
-                              <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                              <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
                                 <input
                                   type="checkbox"
                                   checked={toolOptions.xyzTileStitchMosaic}
@@ -2670,7 +2752,7 @@ export function ManualConditionsPanel({
                                   </div>
                                 </div>
 
-                                <label className="flex items-center gap-2 cursor-pointer select-none text-xs text-sp-text">
+                                <label className="flex items-center gap-2 cursor-pointer text-xs text-sp-text">
                                   <input
                                     type="checkbox"
                                     checked={toolOptions.xyzTileBuildPyramids}
@@ -4254,7 +4336,7 @@ export function ManualConditionsPanel({
 
               {/* DEM 数据源与高程基准参数 */}
               <div className="bg-sp-surface rounded-sp-md ring-1 ring-sp-line shrink-0 overflow-hidden">
-                <div className="h-9 flex items-center justify-between gap-1.5 px-2.5 text-xs font-semibold text-sp-text select-none min-w-0">
+                <div className="h-9 flex items-center justify-between gap-1.5 px-2.5 text-xs font-semibold text-sp-text min-w-0">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Layers className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                     <span className="whitespace-nowrap truncate">{t("mapWorkbench.conditions.demParameters")}</span>
@@ -4384,7 +4466,7 @@ export function ManualConditionsPanel({
                   </div>
 
                   <div className="flex flex-col gap-1">
-                    <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                    <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
                       <input
                         type="checkbox"
                         checked={autoConvertEllipsoid}
@@ -4451,7 +4533,7 @@ export function ManualConditionsPanel({
           const O = WORKBENCH_LOCALE_TEXT[locale].orbitMode;
           return (
           <div className="bg-sp-surface rounded-sp-md ring-1 ring-sp-line shrink-0 overflow-hidden">
-            <div className="h-9 flex items-center justify-between gap-2 px-3 text-xs font-semibold text-sp-text select-none">
+            <div className="h-9 flex items-center justify-between gap-2 px-3 text-xs font-semibold text-sp-text">
               <div className="flex items-center gap-2">
                 <Orbit className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                 <span>{t("mapWorkbench.conditions.preciseOrbitMatch")}</span>
@@ -4558,7 +4640,7 @@ export function ManualConditionsPanel({
             toolOptions.convertOutputDir.trim() || parentDirFromPath(localDemPath);
           return (
             <div className="bg-sp-surface rounded-sp-md ring-1 ring-sp-line shrink-0 overflow-hidden">
-              <div className="h-9 flex items-center justify-between gap-2 px-3 text-xs font-semibold text-sp-text select-none">
+              <div className="h-9 flex items-center justify-between gap-2 px-3 text-xs font-semibold text-sp-text">
                 <div className="flex items-center gap-2">
                   <Layers className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                   <span>{t("mapWorkbench.conditions.localDemConversion")}</span>
@@ -4701,7 +4783,7 @@ export function ManualConditionsPanel({
                           {toolPreviewBusy ? C.identifying : C.previewBtn}
                         </button>
                       )}
-                      {convSummary?.outputDir && (
+                      {convSummary?.ok && convSummary?.outputDir && (
                         <span
                           className="h-6 px-2 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-mono text-sp-text-secondary inline-flex items-center truncate max-w-[160px]"
                           title={convSummary.outputDir}
@@ -4734,7 +4816,15 @@ export function ManualConditionsPanel({
                         </div>
                       )}
                       {convSummary.message && (
-                        <div className="text-xs text-sp-text-muted leading-snug">{convSummary.message}</div>
+                        <div
+                          className={
+                            convSummary.ok
+                              ? "text-xs text-sp-text-muted leading-snug"
+                              : "text-xs text-sp-danger-text leading-snug"
+                          }
+                        >
+                          {convSummary.message}
+                        </div>
                       )}
                     </div>
                   ) : (

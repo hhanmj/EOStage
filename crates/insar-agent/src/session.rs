@@ -39,8 +39,8 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -329,6 +329,10 @@ pub struct SessionTruncateResult {
     pub session: SessionSummary,
     pub cursor: u64,
     pub aoi_restored: bool,
+    #[serde(default)]
+    pub workspace_restored: bool,
+    #[serde(default)]
+    pub cancelled_task_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -425,6 +429,11 @@ struct RunState<S> {
     verified_admin_codes: std::collections::HashSet<String>,
     goal_manifest: Option<goal_manifest::GoalManifest>,
     casual_fast_path: bool,
+    session_epoch: u64,
+    truncated: Arc<AtomicBool>,
+    cancel_tasks_on_truncate: Arc<AtomicBool>,
+    worker_done: Arc<(Mutex<usize>, Condvar)>,
+    run_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +447,182 @@ struct SessionCompaction {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SessionToolsetState {
     active_toolsets: BTreeSet<String>,
+}
+
+const VERIFIED_ADMIN_CODES_FILE: &str = "verified_admin_codes.json";
+const VERIFIED_ADMIN_CODES_TMP_FILE: &str = "verified_admin_codes.json.tmp";
+const MAX_VERIFIED_ADMIN_CODES: usize = 256;
+const MAX_ADMIN_CODE_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SessionVerifiedAdminCodesState {
+    #[serde(default)]
+    codes: Vec<String>,
+}
+
+fn normalize_admin_code_variants(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_ADMIN_CODE_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Vec::new();
+    }
+    let mut out = vec![trimmed.to_owned()];
+    for prefix in ["datav:", "nominatim:", "osm:"] {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let bare = trimmed[prefix.len()..].trim();
+            if !bare.is_empty() && !out.iter().any(|existing| existing == bare) {
+                out.push(bare.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn extract_verified_admin_codes_from_value(tool_name: &str, summary: &Value) -> Vec<String> {
+    let fields: &[&str] = match tool_name {
+        "admin_boundary_search" => &["admin_code", "code", "adcode", "provider_object_id"],
+        "open_geodata_query" => &["admin_code", "adcode"],
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut collect_obj = |obj: &serde_json::Map<String, Value>| {
+        for field in fields {
+            if let Some(raw) = obj.get(*field).and_then(Value::as_str) {
+                for variant in normalize_admin_code_variants(raw) {
+                    if !out.iter().any(|existing| existing == &variant) {
+                        out.push(variant);
+                    }
+                }
+            }
+        }
+    };
+    if let Some(obj) = summary.as_object() {
+        collect_obj(obj);
+    } else if let Some(items) = summary.as_array() {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                collect_obj(obj);
+            }
+        }
+    }
+    for arr_key in ["candidates", "items", "results", "matches"] {
+        if let Some(items) = summary.get(arr_key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    collect_obj(obj);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_admin_suffix(name: &str) -> &str {
+    for suffix in [
+        "特别行政区",
+        "维吾尔自治区",
+        "壮族自治区",
+        "回族自治区",
+        "自治区",
+        "自治州",
+        "自治县",
+        "地区",
+        "新区",
+        "林区",
+        "省",
+        "市",
+        "区",
+        "县",
+        "盟",
+        "旗",
+    ] {
+        if let Some(stripped) = name.strip_suffix(suffix) {
+            if stripped.chars().count() >= 2 {
+                return stripped;
+            }
+            return name;
+        }
+    }
+    name
+}
+
+fn peel_leading_admin_tier(mut segment: &str) -> &str {
+    const PROVINCE_MARKERS: [&str; 6] = [
+        "特别行政区",
+        "维吾尔自治区",
+        "壮族自治区",
+        "回族自治区",
+        "自治区",
+        "省",
+    ];
+    for marker in PROVINCE_MARKERS {
+        if let Some(pos) = segment.find(marker) {
+            let prefix = &segment[..pos];
+            let rest = segment[pos + marker.len()..].trim();
+            if prefix.chars().count() >= 2 && rest.chars().count() >= 2 {
+                segment = rest;
+                break;
+            }
+        }
+    }
+    const PREFECTURE_MARKERS: [&str; 4] = ["自治州", "地区", "盟", "市"];
+    for _ in 0..2 {
+        let mut peeled = false;
+        for marker in PREFECTURE_MARKERS {
+            if let Some(pos) = segment.find(marker) {
+                let prefix = &segment[..pos];
+                let rest = segment[pos + marker.len()..].trim();
+                if prefix.chars().count() >= 2
+                    && rest.chars().count() >= 2
+                    && !rest.starts_with("辖区")
+                {
+                    segment = rest;
+                    peeled = true;
+                    break;
+                }
+            }
+        }
+        if !peeled {
+            break;
+        }
+    }
+    segment
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+}
+
+fn extract_leaf_admin_stem(resolved_name: &str) -> (&str, String) {
+    let trimmed = resolved_name.trim();
+    let split_leaf = if trimmed.contains(',') {
+        let mut comma_parts = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        match (comma_parts.next(), comma_parts.next()) {
+            (Some(first), Some(_second)) if !first.chars().any(is_cjk_ideograph) => first,
+            _ => trimmed
+                .rsplit(['/', '·', ' ', ',', '-', '，'])
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .unwrap_or(trimmed),
+        }
+    } else {
+        trimmed
+            .rsplit(['/', '·', ' ', ',', '-', '，'])
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+    };
+    let leaf = peel_leading_admin_tier(split_leaf);
+    let stem = strip_admin_suffix(leaf).to_owned();
+    (leaf, stem)
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct CompletedToolStep {
@@ -521,22 +706,141 @@ pub fn path_digest(run_id: &str, path: &str) -> String {
     hasher.update(path.as_bytes());
     format!("{:x}", hasher.finalize())
 }
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionFileState {
+    last_seq: u64,
+    truncate_epoch: u64,
+}
+
+enum ParkedKind {
+    Plan {
+        plan_id: String,
+    },
+    Question {
+        question_id: String,
+        payload: Value,
+    },
+}
+
 struct Parked<S> {
     state: RunState<S>,
-    plan_id: String,
     call_id: String,
+    kind: ParkedKind,
 }
+
+struct PendingQuestion {
+    call_id: String,
+    question_id: String,
+    payload: Value,
+}
+
 struct Live<S> {
     session_id: String,
     cancel: CancellationToken,
+    truncated: Arc<AtomicBool>,
+    cancel_tasks_on_truncate: Arc<AtomicBool>,
+    worker_done: Arc<(Mutex<usize>, Condvar)>,
+    run_dir: PathBuf,
     parked: Option<Parked<S>>,
+}
+
+struct WorkerDoneGuard {
+    worker_done: Arc<(Mutex<usize>, Condvar)>,
+    truncated: Arc<AtomicBool>,
+    run_dir: PathBuf,
+}
+
+impl WorkerDoneGuard {
+    fn acquire(
+        worker_done: &Arc<(Mutex<usize>, Condvar)>,
+        truncated: &Arc<AtomicBool>,
+        run_dir: &PathBuf,
+    ) -> Self {
+        {
+            let (count, _) = &**worker_done;
+            let mut active = lock(count);
+            *active = active.saturating_add(1);
+        }
+        Self {
+            worker_done: Arc::clone(worker_done),
+            truncated: Arc::clone(truncated),
+            run_dir: run_dir.clone(),
+        }
+    }
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        let became_zero = {
+            let (count, cvar) = &*self.worker_done;
+            let mut active = lock(count);
+            *active = active.saturating_sub(1);
+            let zero = *active == 0;
+            if zero {
+                cvar.notify_all();
+            }
+            zero
+        };
+        if became_zero && self.truncated.load(Ordering::Acquire) {
+            remove_run_dir_if_safe(&self.run_dir);
+        }
+    }
+}
+
+fn remove_run_dir_if_safe(dir: &Path) {
+    if !dir.is_dir() || dir.is_symlink() {
+        return;
+    }
+    for filename in [
+        "run.json",
+        "trace.jsonl",
+        "journal.md",
+        "turn_messages.json",
+        "turn_messages.json.tmp",
+    ] {
+        let file = dir.join(filename);
+        if file.exists() && !file.is_symlink() {
+            let _ = fs::remove_file(file);
+        }
+    }
+    let outbound = dir.join("outbound");
+    if outbound.is_dir() && !outbound.is_symlink() {
+        if let Ok(entries) = fs::read_dir(&outbound) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".json")
+                    && name[..name.len() - 5].bytes().all(|b| b.is_ascii_digit())
+                    && entry.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(outbound);
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+fn sanitize_user_question_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clipped: String = trimmed.chars().take(max_chars).collect();
+    let redacted = history::outbound_text(&clipped);
+    if run::safe_value(&Value::String(redacted.clone())).is_ok() {
+        redacted
+    } else {
+        "[已脱敏补充说明]".to_owned()
+    }
 }
 
 pub struct AgentHost<S, M> {
     root: PathBuf,
     service: S,
     models: M,
-    files: Mutex<HashMap<String, u64>>,
+    files: Mutex<HashMap<String, SessionFileState>>,
     live: Mutex<HashMap<String, Live<S>>>,
     counter: AtomicU64,
     /// Tasks Agent runs created, as (session, task): read once from the run
@@ -697,7 +1001,7 @@ const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。只能通过
 检索区域不提供几何：search_start 的 aoi 填 {\"ref\":\"context_aoi\"}（用户附带的区域）或 {\"ref\":\"working_aoi\"}（当前工作区）。\
 Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖与海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV。\
 若 search_progress 返回 0 条且 zero_result_diagnostics 显示 search_halted 为 true（或重试预算用尽），严禁继续放宽 time_range 循环重试，应立即停止检索并向用户清楚说明原因或用 ask_user_question 提供可点击的下一步选项。\
-当存在多个合理方向（如改搜 VV/VV+VH、选择升轨或降轨、确认时间窗口）时，可调用 ask_user_question 向用户展示选项卡片；\
+当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
 选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（可选值：arcgisSatellite 卫星底图、arcgisTopo 地形底图、arcgisStreet 街道底图、osm 标准街道、openTopoMap 等高线地形、cartoLight 浅色底图、cartoDark 深色底图），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
 用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；\
@@ -717,7 +1021,7 @@ update_download_task 用 task_id、expected_revision、command{kind,item_ids}。
 把 message_zh 告诉用户，按 hint_zh 修正后再调用；hint_zh 说不要重复时就不要重试同一个调用。\
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
-面对多要素复合配数目标（例如同时配齐 SAR、DEM、精密轨道或光学数据）时，可使用 goal_manifest（先 define 初始化各交付项，再用真实 batch_id 或 task_id 调用 bind 核验并标为 ready，最后 check 核对）；凡未标为 ready 的待补齐、待确认或能力未接入项，回答时必须如实逐项说明，不得声称已全部配齐。\
+面对长周期或跨阶段复合目标（例如同时配齐 SAR、DEM、精密轨道或光学数据，或分步完成多数据源检索、筛选与下载确认，共 2–6 个高层次阶段目标）时，应使用 goal_manifest（先 define 初始化各分段目标，每推进到一个里程碑再用真实 batch_id 或 task_id 调用 bind 更新状态，最后 check 核对）；零散的单次只读工具调用（如 source_list、batch_page）不要放进 goal_manifest；简单单步问答或单一检索也无需创建 goal_manifest；凡未标为 ready 的待补齐、待确认或能力未接入项，回答时必须如实逐项说明，不得声称已全部配齐。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -838,14 +1142,20 @@ fn input_schema(tool_id: &str) -> Value {
             }),
         ),
         "ask_user_question" => (
-            json!(["question_zh", "options"]),
+            json!([]),
             json!({
+                "title_zh": {"type": "string", "minLength": 1, "maxLength": 120,
+                    "description": "可选总标题（多维度提问时建议填写）"},
                 "question_zh": {"type": "string", "minLength": 1, "maxLength": 240,
-                    "description": "向用户提出的简明中文问题"},
+                    "description": "单题澄清问题正文（单题模式填此字段；多题模式改填 questions）"},
+                "multi_select": {"type": "boolean",
+                    "description": "单题模式是否允许复选"},
+                "allow_custom": {"type": "boolean",
+                    "description": "是否提供「其他/补充说明」自由输入，默认 true"},
                 "options": {
                     "type": "array",
-                    "minItems": 2,
-                    "maxItems": 5,
+                    "minItems": 1,
+                    "maxItems": 8,
                     "items": {
                         "type": "object",
                         "required": ["label_zh", "value"],
@@ -854,6 +1164,39 @@ fn input_schema(tool_id: &str) -> Value {
                             "label_zh": {"type": "string", "minLength": 1, "maxLength": 80},
                             "value": {"type": "string", "minLength": 1, "maxLength": 160},
                             "recommended": {"type": "boolean"},
+                        }
+                    }
+                },
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "description": "结构化多题列表（1到4题，每题支持单选/多选与自定义补充）",
+                    "items": {
+                        "type": "object",
+                        "required": ["id", "question_zh", "options"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1, "maxLength": 64},
+                            "header_zh": {"type": "string", "minLength": 1, "maxLength": 48},
+                            "question_zh": {"type": "string", "minLength": 1, "maxLength": 240},
+                            "multi_select": {"type": "boolean"},
+                            "allow_custom": {"type": "boolean"},
+                            "options": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 8,
+                                "items": {
+                                    "type": "object",
+                                    "required": ["label_zh", "value"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "label_zh": {"type": "string", "minLength": 1, "maxLength": 80},
+                                        "value": {"type": "string", "minLength": 1, "maxLength": 160},
+                                        "recommended": {"type": "boolean"},
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -959,7 +1302,7 @@ pub fn model_tools() -> Vec<ToolDescription> {
     });
     described.push(ToolDescription {
         name: "ask_user_question".into(),
-        description: "Present a concise Chinese clarifying question with 2 to 5 clickable options in the chat stream when the user should choose among alternatives."
+        description: "Present a unified structured interactive prompt card (single question or 1 to 4 parallel dimensions with single/multi-select options and custom input) to clarify user preferences before searching or downloading. Pauses the turn until the user submits their answer."
             .into(),
         parameters: input_schema("ask_user_question"),
     });
@@ -3474,34 +3817,21 @@ impl Model for RecordingModel<'_> {
     }
 }
 
-fn validate_question_card_args(run_id: &str, arguments: &Value) -> Result<Value, String> {
-    let Some(map) = arguments.as_object() else {
-        return Err("arguments must be an object".into());
-    };
-    for key in map.keys() {
-        if !matches!(key.as_str(), "question_zh" | "options") {
-            return Err(format!("unknown field {key}"));
-        }
+fn validate_question_options(
+    options: &[Value],
+    context_prefix: &str,
+) -> Result<Vec<Value>, String> {
+    if !(1..=8).contains(&options.len()) {
+        return Err(format!("{context_prefix} must be an array of 1 to 8 items"));
     }
-    let question_zh = map
-        .get("question_zh")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|q| !q.is_empty() && q.chars().count() <= 240)
-        .ok_or_else(|| "question_zh must be a non-empty string up to 240 chars".to_owned())?;
-    let options = map
-        .get("options")
-        .and_then(Value::as_array)
-        .filter(|items| (2..=5).contains(&items.len()))
-        .ok_or_else(|| "options must be an array of 2 to 5 items".to_owned())?;
     let mut normalized = Vec::with_capacity(options.len());
     for (idx, item) in options.iter().enumerate() {
         let Some(opt) = item.as_object() else {
-            return Err(format!("options[{idx}] must be an object"));
+            return Err(format!("{context_prefix}[{idx}] must be an object"));
         };
         for key in opt.keys() {
             if !matches!(key.as_str(), "label_zh" | "value" | "recommended") {
-                return Err(format!("options[{idx}]: unknown field {key}"));
+                return Err(format!("{context_prefix}[{idx}]: unknown field {key}"));
             }
         }
         let label_zh = opt
@@ -3509,28 +3839,202 @@ fn validate_question_card_args(run_id: &str, arguments: &Value) -> Result<Value,
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.chars().count() <= 80)
-            .ok_or_else(|| format!("options[{idx}].label_zh must be 1..=80 chars"))?;
+            .ok_or_else(|| format!("{context_prefix}[{idx}].label_zh must be 1..=80 chars"))?;
         let value = opt
             .get("value")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.chars().count() <= 160)
-            .ok_or_else(|| format!("options[{idx}].value must be 1..=160 chars"))?;
+            .ok_or_else(|| format!("{context_prefix}[{idx}].value must be 1..=160 chars"))?;
         let recommended = match opt.get("recommended") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(format!("options[{idx}].recommended must be boolean")),
+            Some(_) => return Err(format!("{context_prefix}[{idx}].recommended must be boolean")),
         };
+        let safe_label = sanitize_user_question_text(label_zh, 80);
+        let safe_val = sanitize_user_question_text(value, 160);
+        if safe_label.trim().is_empty() {
+            return Err(format!("{context_prefix}[{idx}].label_zh sanitized to empty"));
+        }
+        if safe_val.trim().is_empty() {
+            return Err(format!("{context_prefix}[{idx}].value sanitized to empty"));
+        }
         normalized.push(json!({
-            "label_zh": history::outbound_text(label_zh),
-            "value": history::outbound_text(value),
+            "label_zh": safe_label,
+            "value": safe_val,
             "recommended": recommended,
         }));
     }
+    Ok(normalized)
+}
+
+fn validate_question_card_args(
+    run_id: &str,
+    question_id: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let Some(map) = arguments.as_object() else {
+        return Err("arguments must be an object".into());
+    };
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "title_zh" | "question_zh" | "multi_select" | "allow_custom" | "options" | "questions"
+        ) {
+            return Err(format!("unknown field {key}"));
+        }
+    }
+    let title_zh = match map.get("title_zh") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() || t.chars().count() > 120 {
+                return Err("title_zh must be 1..=120 chars".into());
+            }
+            Some(sanitize_user_question_text(t, 120))
+        }
+        Some(_) => return Err("title_zh must be a string".into()),
+    };
+    let default_allow_custom = match map.get("allow_custom") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("allow_custom must be boolean".into()),
+    };
+
+    if let Some(raw_questions) = map.get("questions").and_then(Value::as_array) {
+        if !(1..=4).contains(&raw_questions.len()) {
+            return Err("questions must be an array of 1 to 4 items".into());
+        }
+        let mut normalized_questions = Vec::with_capacity(raw_questions.len());
+        let mut seen_ids = std::collections::HashSet::new();
+        for (q_idx, raw_q) in raw_questions.iter().enumerate() {
+            let Some(q_obj) = raw_q.as_object() else {
+                return Err(format!("questions[{q_idx}] must be an object"));
+            };
+            for key in q_obj.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "id" | "header_zh" | "question_zh" | "multi_select" | "allow_custom" | "options"
+                ) {
+                    return Err(format!("questions[{q_idx}]: unknown field {key}"));
+                }
+            }
+            let id = q_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+                .ok_or_else(|| format!("questions[{q_idx}].id must be 1..=64 chars"))?;
+            if !seen_ids.insert(id.to_owned()) {
+                return Err(format!("duplicate question id {id}"));
+            }
+            let header_zh = match q_obj.get("header_zh") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if t.is_empty() || t.chars().count() > 48 {
+                        return Err(format!("questions[{q_idx}].header_zh must be 1..=48 chars"));
+                    }
+                    Some(sanitize_user_question_text(t, 48))
+                }
+                Some(_) => return Err(format!("questions[{q_idx}].header_zh must be a string")),
+            };
+            let q_text = q_obj
+                .get("question_zh")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 240)
+                .ok_or_else(|| format!("questions[{q_idx}].question_zh must be 1..=240 chars"))?;
+            let q_multi = match q_obj.get("multi_select") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(format!("questions[{q_idx}].multi_select must be boolean")),
+            };
+            let q_allow_custom = match q_obj.get("allow_custom") {
+                None | Some(Value::Null) => default_allow_custom,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(format!("questions[{q_idx}].allow_custom must be boolean")),
+            };
+            let opts = q_obj
+                .get("options")
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("questions[{q_idx}].options must be an array"))?;
+            let norm_opts =
+                validate_question_options(opts, &format!("questions[{q_idx}].options"))?;
+            let safe_q = sanitize_user_question_text(q_text, 240);
+            if safe_q.trim().is_empty() {
+                return Err(format!("questions[{q_idx}].question_zh sanitized to empty"));
+            }
+            normalized_questions.push(json!({
+                "id": id,
+                "header_zh": header_zh,
+                "question_zh": safe_q,
+                "multi_select": q_multi,
+                "allow_custom": q_allow_custom,
+                "options": norm_opts,
+            }));
+        }
+        let first_q = &normalized_questions[0];
+        let summary_question = title_zh
+            .clone()
+            .unwrap_or_else(|| first_q["question_zh"].as_str().unwrap_or("请确认").to_owned());
+        let first_options = first_q["options"].clone();
+        let top_multi = first_q["multi_select"].as_bool().unwrap_or(false);
+        return Ok(json!({
+            "run_id": run_id,
+            "question_id": question_id,
+            "title_zh": title_zh,
+            "question_zh": summary_question,
+            "multi_select": top_multi,
+            "allow_custom": default_allow_custom,
+            "options": first_options,
+            "status": "waiting",
+            "questions": normalized_questions,
+            "answers": null,
+            "answer_summary_zh": null,
+        }));
+    }
+
+    let question_zh = map
+        .get("question_zh")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && q.chars().count() <= 240)
+        .ok_or_else(|| "question_zh must be a non-empty string up to 240 chars".to_owned())?;
+    let multi_select = match map.get("multi_select") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("multi_select must be boolean".into()),
+    };
+    let options = map
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "options must be an array of 1 to 8 items".to_owned())?;
+    let normalized = validate_question_options(options, "options")?;
+    let safe_question = sanitize_user_question_text(question_zh, 240);
+    if safe_question.trim().is_empty() {
+        return Err("question_zh sanitized to empty".to_owned());
+    }
+    let single_item = json!({
+        "id": "q1",
+        "header_zh": title_zh,
+        "question_zh": safe_question,
+        "multi_select": multi_select,
+        "allow_custom": default_allow_custom,
+        "options": normalized,
+    });
     Ok(json!({
         "run_id": run_id,
-        "question_zh": history::outbound_text(question_zh),
-        "options": normalized,
+        "question_id": question_id,
+        "title_zh": title_zh,
+        "question_zh": single_item["question_zh"],
+        "multi_select": multi_select,
+        "allow_custom": default_allow_custom,
+        "options": single_item["options"],
+        "status": "waiting",
+        "questions": [single_item],
+        "answers": null,
+        "answer_summary_zh": null,
     }))
 }
 
@@ -3622,10 +4126,14 @@ struct TurnDispatcher<'h, S, M> {
     host: &'h AgentHost<S, M>,
     run_id: String,
     session_id: String,
+    run_epoch: u64,
+    truncated: Arc<AtomicBool>,
+    cancel_tasks_on_truncate: Arc<AtomicBool>,
     route: String,
     executor: Mutex<Executor<HostPort<S>>>,
     writer: Mutex<RunWriter>,
     proposed: Mutex<Option<Proposal>>,
+    pending_question: Mutex<Option<PendingQuestion>>,
     local: LocalContext,
     /// A host code that ended the turn from inside a tool call.
     failure: Mutex<Option<&'static str>>,
@@ -3673,11 +4181,42 @@ where
         }
     }
 
+    fn record_verified_admin_codes(&self, tool_name: &str, summary: &Value) {
+        if self.truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let extracted = extract_verified_admin_codes_from_value(tool_name, summary);
+        if extracted.is_empty() {
+            return;
+        }
+        let snapshot_to_save = {
+            let mut codes = lock(&self.verified_admin_codes);
+            let mut changed = false;
+            for code in extracted {
+                if codes.len() < MAX_VERIFIED_ADMIN_CODES && codes.insert(code) {
+                    changed = true;
+                }
+            }
+            changed.then(|| codes.clone())
+        };
+        if let Some(snapshot) = snapshot_to_save {
+            self.host.save_session_verified_admin_codes_for_run(
+                &self.session_id,
+                self.run_epoch,
+                &self.truncated,
+                &snapshot,
+            );
+        }
+    }
+
     fn reset_failures(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
     fn handle(&self, call: &ToolCall) -> Result<Value, ModelError> {
+        if self.truncated.load(Ordering::Acquire) {
+            return Err(ModelError::new(ErrorKind::Cancelled, None));
+        }
         if self.force_wrap_up.load(Ordering::Relaxed) {
             let violations = self.wrap_up_violations.fetch_add(1, Ordering::Relaxed) + 1;
             if violations > 1 {
@@ -3701,7 +4240,7 @@ where
         }
         if call.name == "propose_plan" {
             let mut proposed = lock(&self.proposed);
-            if proposed.is_some() {
+            if proposed.is_some() || lock(&self.pending_question).is_some() {
                 return Err(ModelError::new(ErrorKind::Capability, None));
             }
             let mut writer = lock(&self.writer);
@@ -3710,6 +4249,8 @@ where
             return match self.host.propose(
                 &self.run_id,
                 &self.session_id,
+                self.run_epoch,
+                &self.truncated,
                 &self.route,
                 &call.arguments,
                 &self.local,
@@ -3752,6 +4293,69 @@ where
                 }
             };
         }
+        if call.name == "ask_user_question" {
+            let mut pending_question = lock(&self.pending_question);
+            if pending_question.is_some() || lock(&self.proposed).is_some() {
+                return Err(ModelError::new(ErrorKind::Capability, None));
+            }
+            let question_id = self.host.new_id("question");
+            let started_at = now();
+            let input_summary = tool_input_summary(&call.arguments);
+            let mut writer = lock(&self.writer);
+            return match validate_question_card_args(&self.run_id, &question_id, &call.arguments) {
+                Ok(payload) => {
+                    if self.truncated.load(Ordering::Acquire) {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    }
+                    self.reset_failures();
+                    let question_count = payload["questions"].as_array().map_or(1, Vec::len);
+                    let option_count = payload["options"].as_array().map_or(0, Vec::len);
+                    let _ = self.host.trace(
+                        &mut writer,
+                        "tool_call",
+                        &json!({
+                            "tool_id": "ask_user_question",
+                            "tier": "none",
+                            "question_id": question_id,
+                            "question_count": question_count,
+                            "option_count": option_count,
+                        }),
+                    );
+                    *pending_question = Some(PendingQuestion {
+                        call_id: call.id.clone(),
+                        question_id,
+                        payload,
+                    });
+                    // Interrupts AgentLoop cleanly so drive() parks the run while waiting for the user's answer.
+                    Err(ModelError::new(ErrorKind::Capability, None))
+                }
+                Err(problem) => {
+                    self.note_failure();
+                    let mut denial =
+                        ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
+                    denial.detail = Some(problem);
+                    let result = denial.result(&call.arguments);
+                    self.host
+                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.host.append_event_for_run(
+                        &self.session_id,
+                        self.run_epoch,
+                        &self.truncated,
+                        "tool_round",
+                        json!({
+                            "run_id": self.run_id, "call_id": call.id, "tool_id": call.name, "status": "failed",
+                            "started_at": started_at, "duration_ms": 0,
+                            "result_count": Value::Null,
+                            "summary_zh": summary_zh(&call.name, &result),
+                            "target_label": tool_target_label(&call.name, &call.arguments, Some(&result)),
+                            "input_summary": input_summary,
+                            "output_summary": tool_output_summary(&call.name, &result),
+                        }),
+                    );
+                    Ok(result)
+                }
+            };
+        }
         // Start time and duration are the host's own clock around the call;
         // the trace keeps no call start, only the result's observation time.
         let started_at = now();
@@ -3762,8 +4366,10 @@ where
                 ended.then(|| u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX));
             let target_label = tool_target_label(&call.name, &call.arguments, summary);
             let output_summary = summary.and_then(|s| tool_output_summary(&call.name, s));
-            let _ = self.host.append_event(
+            let _ = self.host.append_event_for_run(
                 &self.session_id,
+                self.run_epoch,
+                &self.truncated,
                 "tool_round",
                 json!({
                     "run_id": self.run_id, "call_id": call.id, "tool_id": call.name, "status": status,
@@ -3795,6 +4401,7 @@ where
                 if let Some(obj) = cached.as_object_mut() {
                     obj.insert("cached_same_run".into(), Value::Bool(true));
                 }
+                self.record_verified_admin_codes(&call.name, &cached);
                 lock(&self.executor).note_cached_tool(&call.name);
                 self.reset_failures();
                 round("done", true, Some(&cached));
@@ -3844,8 +4451,12 @@ where
                 }
                 (slot.iter().cloned().collect(), slot.clone())
             };
-            self.host
-                .save_session_toolsets(&self.session_id, &persisted_toolsets);
+            self.host.save_session_toolsets_for_run(
+                &self.session_id,
+                self.run_epoch,
+                &self.truncated,
+                &persisted_toolsets,
+            );
             let summary = json!({
                 "ok": true,
                 "activated": requested,
@@ -3866,43 +4477,6 @@ where
             round("done", true, Some(&summary));
             return Ok(summary);
         }
-        if call.name == "ask_user_question" {
-            let mut writer = lock(&self.writer);
-            return match validate_question_card_args(&self.run_id, &call.arguments) {
-                Ok(payload) => {
-                    self.reset_failures();
-                    let option_count = payload["options"].as_array().map_or(0, Vec::len);
-                    let summary =
-                        json!({"status": "question_card_shown", "option_count": option_count});
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "ask_user_question", "tier": "none", "option_count": option_count}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "ask_user_question", "summary": summary, "observed_at": now(), "source": "synthetic"}),
-                    );
-                    let _ = self
-                        .host
-                        .append_event(&self.session_id, "question_card", payload);
-                    round("done", true, Some(&summary));
-                    Ok(summary)
-                }
-                Err(problem) => {
-                    self.note_failure();
-                    let mut denial =
-                        ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
-                    denial.detail = Some(problem);
-                    let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
-                    round("failed", true, Some(&result));
-                    Ok(result)
-                }
-            };
-        }
         if call.name == "map_workspace_action" {
             let mut writer = lock(&self.writer);
             return match validate_workspace_sync_args(&self.run_id, &call.arguments) {
@@ -3919,14 +4493,23 @@ where
                         "tool_result",
                         &json!({"tool_id": "map_workspace_action", "summary": summary, "observed_at": now(), "source": "synthetic"}),
                     );
-                    let _ =
-                        self.host
-                            .append_event(&self.session_id, "workspace_sync", payload.clone());
-                    self.host.notify(AgentHostNotification::WorkspaceSync {
-                        session_id: self.session_id.clone(),
-                        run_id: self.run_id.clone(),
-                        payload,
-                    });
+                    let _ = self.host.append_event_for_run(
+                        &self.session_id,
+                        self.run_epoch,
+                        &self.truncated,
+                        "workspace_sync",
+                        payload.clone(),
+                    );
+                    self.host.notify_for_run(
+                        &self.session_id,
+                        self.run_epoch,
+                        &self.truncated,
+                        AgentHostNotification::WorkspaceSync {
+                            session_id: self.session_id.clone(),
+                            run_id: self.run_id.clone(),
+                            payload,
+                        },
+                    );
                     round("done", true, Some(&summary));
                     Ok(summary)
                 }
@@ -3974,6 +4557,30 @@ where
                         "tool_result",
                         &json!({"tool_id": "goal_manifest", "summary": summary, "observed_at": now(), "source": "synthetic"}),
                     );
+                    if summary.get("defined") != Some(&Value::Bool(false))
+                        && summary
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| !items.is_empty())
+                    {
+                        let gm_payload = json!({
+                            "run_id": self.run_id,
+                            "action": action,
+                            "title_zh": summary.get("title_zh"),
+                            "all_ready": summary.get("all_ready"),
+                            "ready_count": summary.get("ready_count"),
+                            "items": summary.get("items"),
+                        });
+                        if let Ok(safe_gm) = run::safe_value(&gm_payload) {
+                            let _ = self.host.append_event_for_run(
+                                &self.session_id,
+                                self.run_epoch,
+                                &self.truncated,
+                                "goal_manifest",
+                                safe_gm,
+                            );
+                        }
+                    }
                     round("done", true, Some(&summary));
                     Ok(summary)
                 }
@@ -4132,63 +4739,111 @@ where
             .service
             .application_call_extension_tool(&call.name, &ext_args)
         {
-            let mut writer = lock(&self.writer);
             return match ext_outcome {
                 Ok(summary) => {
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
                     let safe_out = run::safe_value(&summary)
                         .unwrap_or_else(|_| json!({"ok": true, "note": "result_redacted"}));
                     let is_ok = safe_out.get("ok") != Some(&Value::Bool(false));
-                    if is_ok {
-                        if let Some(group) = tool_required_toolset(&call.name) {
-                            let persisted = {
-                                let mut slot = lock(&self.active_toolsets);
-                                let inserted = slot.insert(group.to_owned());
-                                inserted.then(|| slot.clone())
-                            };
-                            if let Some(toolsets) = persisted {
-                                self.host.save_session_toolsets(&self.session_id, &toolsets);
+                    let created_task_id = if is_ok
+                        && AgentHost::<S, M>::is_extension_task_creation_tool(&call.name)
+                        && safe_out.get("created") != Some(&Value::Bool(false))
+                    {
+                        safe_out
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    if self.truncated.load(Ordering::Acquire) {
+                        if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
+                            if let Some(tid) = created_task_id.as_deref() {
+                                let _ = self.host.cancel_agent_task(tid);
                             }
                         }
-                        self.reset_failures();
-                        if let Some(key) = read_cache_key {
-                            lock(&self.read_call_cache).insert(key, safe_out.clone());
-                        }
-                    } else {
-                        self.note_failure();
+                        return Ok(safe_out);
                     }
-                    let observed = now();
-                    let fp = format!(
-                        "{:x}",
-                        Sha256::digest(serde_json::to_vec(&safe_out).unwrap_or_default())
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": safe_in}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({
-                            "tool_id": call.name,
-                            "summary": safe_out,
-                            "sha256": fp,
-                            "observed_at": observed,
-                            "source": "gee_cloud_suite",
-                        }),
-                    );
-                    if is_ok {
-                        if let Some(ev) = build_gee_artifact_event_payload(
-                            &self.run_id,
-                            &call.id,
-                            &call.name,
-                            &safe_in,
-                            &safe_out,
-                            &ext_args,
-                        ) {
-                            let _ = self.host.append_event(&self.session_id, "gee_artifact", ev);
+                    {
+                        let mut writer = lock(&self.writer);
+                        if is_ok {
+                            if let Some(group) = tool_required_toolset(&call.name) {
+                                let persisted = {
+                                    let mut slot = lock(&self.active_toolsets);
+                                    let inserted = slot.insert(group.to_owned());
+                                    inserted.then(|| slot.clone())
+                                };
+                                if let Some(toolsets) = persisted {
+                                    self.host.save_session_toolsets_for_run(
+                                        &self.session_id,
+                                        self.run_epoch,
+                                        &self.truncated,
+                                        &toolsets,
+                                    );
+                                }
+                            }
+                            self.reset_failures();
+                            if let Some(key) = read_cache_key {
+                                lock(&self.read_call_cache).insert(key, safe_out.clone());
+                            }
+                            self.record_verified_admin_codes(&call.name, &safe_out);
+                        } else {
+                            self.note_failure();
                         }
+                        let observed = now();
+                        let fp = format!(
+                            "{:x}",
+                            Sha256::digest(serde_json::to_vec(&safe_out).unwrap_or_default())
+                        );
+                        let _ = self.host.trace(
+                            &mut writer,
+                            "tool_call",
+                            &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": safe_in}),
+                        );
+                        let _ = self.host.trace(
+                            &mut writer,
+                            "tool_result",
+                            &json!({
+                                "tool_id": call.name,
+                                "summary": safe_out,
+                                "sha256": fp,
+                                "observed_at": observed,
+                                "source": "gee_cloud_suite",
+                            }),
+                        );
+                        if is_ok {
+                            if let Some(ev) = build_gee_artifact_event_payload(
+                                &self.run_id,
+                                &call.id,
+                                &call.name,
+                                &safe_in,
+                                &safe_out,
+                                &ext_args,
+                            ) {
+                                let _ = self.host.append_event_for_run(
+                                    &self.session_id,
+                                    self.run_epoch,
+                                    &self.truncated,
+                                    "gee_artifact",
+                                    ev,
+                                );
+                            }
+                        }
+                    }
+                    // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
+                    if self.truncated.load(Ordering::Acquire) {
+                        if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
+                            if let Some(tid) = created_task_id.as_deref() {
+                                let _ = self.host.cancel_agent_task(tid);
+                            }
+                        }
+                        return Ok(safe_out);
+                    }
+                    if let Some(tid) = created_task_id {
+                        self.host.note_agent_tasks(&self.session_id, &[tid]);
+                        self.host.announce_activity(&[self.session_id.as_str()]);
                     }
                     round(if is_ok { "done" } else { "failed" }, true, Some(&safe_out));
                     Ok(safe_out)
@@ -4201,8 +4856,11 @@ where
                         &call.arguments,
                     );
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    {
+                        let mut writer = lock(&self.writer);
+                        self.host
+                            .record_denial(&mut writer, &denial.event(&result, None));
+                    }
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -4279,36 +4937,20 @@ where
         };
         match outcome {
             Ok(mut summary) => {
+                if self.truncated.load(Ordering::Acquire) {
+                    return Err(ModelError::new(ErrorKind::Cancelled, None));
+                }
                 self.reset_failures();
                 if let Some(key) = read_cache_key {
                     lock(&self.read_call_cache).insert(key, summary.clone());
                 }
-                if call.name == "admin_boundary_search" {
-                    let mut codes = lock(&self.verified_admin_codes);
-                    for arr_key in ["candidates", "items"] {
-                        if let Some(items) = summary.get(arr_key).and_then(Value::as_array) {
-                            for item in items {
-                                for field in ["admin_code", "code"] {
-                                    if let Some(c) = item
-                                        .get(field)
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        codes.insert(c.to_owned());
-                                        if let Some(bare) = c.strip_prefix("datav:") {
-                                            codes.insert(bare.to_owned());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                self.record_verified_admin_codes(&call.name, &summary);
                 if call.name == "search_progress" {
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
+                        self.run_epoch,
+                        &self.truncated,
                         &summary,
                         &mut writer,
                     );
@@ -5057,23 +5699,44 @@ where
             return Err(HostError::NotFound);
         }
         // Parked runs are sealed here; a running worker seals itself on cancel.
-        let parked: Vec<Parked<S>> = {
+        let (parked, wait_targets): (Vec<Parked<S>>, Vec<Arc<(Mutex<usize>, Condvar)>>) = {
             let mut live = lock(&self.live);
             let ids: Vec<String> = live
                 .iter()
                 .filter(|(_, run)| run.session_id == session_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter()
-                .filter_map(|id| live.remove(id))
-                .filter_map(|run| {
+            let mut parked_list = Vec::new();
+            let mut waits = Vec::new();
+            for id in ids {
+                if let Some(run) = live.remove(&id) {
+                    run.truncated.store(true, Ordering::Release);
                     run.cancel.cancel();
-                    run.parked
-                })
-                .collect()
+                    if let Some(p) = run.parked {
+                        parked_list.push(p);
+                    } else {
+                        waits.push(run.worker_done);
+                    }
+                }
+            }
+            (parked_list, waits)
         };
+        if !wait_targets.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(800);
+            for target in wait_targets {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (count, cvar) = &*target;
+                let active = lock(count);
+                if *active > 0 {
+                    let _ = cvar.wait_timeout_while(active, remaining.min(Duration::from_millis(500)), |c| *c > 0);
+                }
+            }
+        }
         for run in parked {
-            self.seal(run.state, "cancelled", None, false)?;
+            let _ = self.seal_untruncated(run.state, "cancelled", None, false);
         }
         // Runs, plans and approvals are found by session id in the Store, not
         // by the summary's run list, which can miss a run whose summary write
@@ -5119,6 +5782,8 @@ where
                 "compaction.json.tmp",
                 "toolset_state.json",
                 "toolset_state.json.tmp",
+                VERIFIED_ADMIN_CODES_FILE,
+                VERIFIED_ADMIN_CODES_TMP_FILE,
                 "resume_checkpoint.json",
                 "resume_checkpoint.json.tmp",
             ] {
@@ -5135,11 +5800,29 @@ where
         removed
     }
 
-    fn save_turn_aoi_snapshot(&self, session_id: &str, seq: u64, working_aoi: &Value) {
+    fn save_turn_snapshot_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        seq: u64,
+        working_aoi: &Value,
+        ws_snapshot: &Value,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(dir) = self.session_dir(session_id) else {
             return;
         };
-        let _files = lock(&self.files);
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files
+                .get(session_id)
+                .is_some_and(|st| st.truncate_epoch != run_epoch)
+        {
+            return;
+        }
         let path = dir.join("turn_snapshots.json");
         let mut entries: Vec<Value> = fs::read(&path)
             .ok()
@@ -5148,6 +5831,7 @@ where
         entries.push(json!({
             "seq": seq,
             "working_aoi": working_aoi,
+            "workspace_state": ws_snapshot,
         }));
         let tmp = dir.join("turn_snapshots.json.tmp");
         if let Ok(bytes) = serde_json::to_vec(&entries) {
@@ -5157,45 +5841,151 @@ where
         }
     }
 
-    /// Truncates the session stream to strictly before `before_seq` (for edit &
-    /// resend or rewind), updates `session.json`'s `run_ids`, and optionally
-    /// restores the working AOI captured immediately prior to the truncated turn.
+    fn is_extension_task_creation_tool(tool_id: &str) -> bool {
+        matches!(
+            tool_id,
+            "nisar_create_subset_task" | "gee_chunked_download" | "gee_download"
+        )
+    }
+
+    fn collect_run_created_task_ids(&self, run_id: &str, out: &mut BTreeSet<String>) {
+        if !valid_id(run_id) {
+            return;
+        }
+        let dir = self.root.join("agent").join("runs").join(run_id);
+        let Ok(events) = run::read_trace(&dir) else {
+            return;
+        };
+        for event in events {
+            let payload = &event.payload;
+            if event.kind == "execution"
+                && payload.get("tool_id").and_then(Value::as_str) == Some("create_task")
+                && payload.get("created") == Some(&json!(true))
+            {
+                if let Some(task_id) = payload.get("task_id").and_then(Value::as_str) {
+                    let trimmed = task_id.trim();
+                    if !trimmed.is_empty() {
+                        out.insert(trimmed.to_owned());
+                    }
+                }
+            } else if event.kind == "tool_result" {
+                let tool_id = payload.get("tool_id").and_then(Value::as_str).unwrap_or("");
+                let summary = &payload["summary"];
+                if Self::is_extension_task_creation_tool(tool_id)
+                    && summary.get("ok") != Some(&Value::Bool(false))
+                    && summary.get("created") != Some(&Value::Bool(false))
+                {
+                    if let Some(task_id) = summary.get("task_id").and_then(Value::as_str) {
+                        let trimmed = task_id.trim();
+                        if !trimmed.is_empty() {
+                            out.insert(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Truncates the session stream to strictly before `before_seq` (for revert & edit),
+    /// updates `session.json`'s `run_ids`, and optionally restores the pre-turn AOI,
+    /// `workspace_state` batch pointer, and cancels only active download tasks created
+    /// by the dropped runs (never touching completed files or earlier turns' tasks).
     pub fn session_truncate(
         &self,
         session_id: &str,
         before_seq: u64,
-        restore_aoi: bool,
+        restore_workspace: bool,
     ) -> Result<SessionTruncateResult, HostError> {
         if before_seq == 0 {
             return Err(HostError::Invalid);
         }
         let dir = self.session_dir(session_id)?;
-        let parked: Vec<Parked<S>> = {
+        let (parked, wait_targets, active_run_dirs): (
+            Vec<Parked<S>>,
+            Vec<Arc<(Mutex<usize>, Condvar)>>,
+            Vec<PathBuf>,
+        ) = {
             let mut live = lock(&self.live);
             let ids: Vec<String> = live
                 .iter()
                 .filter(|(_, run)| run.session_id == session_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter()
-                .filter_map(|id| live.remove(id))
-                .filter_map(|run| {
+            let mut parked_list = Vec::new();
+            let mut waits = Vec::new();
+            let mut dirs = Vec::new();
+            for id in ids {
+                if let Some(run) = live.remove(&id) {
+                    // 先写 cancel_tasks_on_truncate 再 Release truncated，确保 worker 看到 truncated=true 时必能见到前者。
+                    if restore_workspace {
+                        run.cancel_tasks_on_truncate.store(true, Ordering::Release);
+                    }
+                    run.truncated.store(true, Ordering::Release);
                     run.cancel.cancel();
-                    run.parked
-                })
-                .collect()
+                    if let Some(p) = run.parked {
+                        parked_list.push(p);
+                    } else {
+                        waits.push(run.worker_done);
+                        dirs.push(run.run_dir);
+                    }
+                }
+            }
+            (parked_list, waits, dirs)
         };
-        for run in parked {
-            let _ = self.seal(run.state, "cancelled", None, false);
+        if !wait_targets.is_empty() {
+            let deadline = std::time::Instant::now() + Duration::from_millis(800);
+            for target in wait_targets {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (count, cvar) = &*target;
+                let active = lock(count);
+                if *active > 0 {
+                    let _ = cvar.wait_timeout_while(active, remaining.min(Duration::from_millis(500)), |c| *c > 0);
+                }
+            }
         }
-        let (summary, cursor, snapshot_to_restore, kept_runs, dropped_runs) = {
+        for run in parked {
+            if let ParkedKind::Plan { plan_id } = run.kind {
+                let _ = self
+                    .service
+                    .with_store(|store| store.expire_agent_plan(&plan_id));
+            }
+        }
+        let (
+            summary,
+            cursor,
+            snapshot_to_restore,
+            snapshot_ws_to_restore,
+            kept_runs,
+            dropped_runs,
+            dropped_progress_tasks,
+            kept_events_fallback_batch,
+        ) = {
             let mut files = lock(&self.files);
+            let prev_epoch = files.get(session_id).map_or(0, |st| st.truncate_epoch);
+            let next_epoch = prev_epoch.saturating_add(1);
             let events_path = dir.join("events.jsonl");
             let mut kept: Vec<StreamEvent> = Vec::new();
+            let mut dropped_progress_tasks: BTreeSet<String> = BTreeSet::new();
             for line in BufReader::new(fs::File::open(&events_path)?).lines() {
                 let event: StreamEvent = serde_json::from_str(&line?)?;
                 if event.seq < before_seq {
                     kept.push(event);
+                } else if event.kind == "progress_card" {
+                    if let Some(arr) = event
+                        .payload
+                        .get("created_task_ids")
+                        .and_then(Value::as_array)
+                    {
+                        for tid in arr.iter().filter_map(Value::as_str) {
+                            let trimmed = tid.trim();
+                            if !trimmed.is_empty() {
+                                dropped_progress_tasks.insert(trimmed.to_owned());
+                            }
+                        }
+                    }
                 }
             }
             let tmp_events = dir.join("events.jsonl.tmp");
@@ -5208,15 +5998,41 @@ where
             }
             fs::rename(&tmp_events, &events_path)?;
             let cursor = kept.last().map_or(0, |event| event.seq);
-            files.insert(session_id.to_owned(), cursor);
+            files.insert(
+                session_id.to_owned(),
+                SessionFileState {
+                    last_seq: cursor,
+                    truncate_epoch: next_epoch,
+                },
+            );
 
             let mut kept_runs = std::collections::HashSet::new();
+            let mut fallback_batch: Option<(String, Option<String>)> = None;
             for event in &kept {
                 if event.kind == "message"
                     && event.payload.get("role").and_then(Value::as_str) == Some("user")
                 {
                     if let Some(run_id) = event.payload.get("run_id").and_then(Value::as_str) {
                         kept_runs.insert(run_id.to_owned());
+                    }
+                } else if event.kind == "workspace_sync"
+                    && event.payload.get("action").and_then(Value::as_str) == Some("search_updated")
+                {
+                    if let Some(bid) = event
+                        .payload
+                        .get("batch_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let rid = event
+                            .payload
+                            .get("resource_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        fallback_batch = Some((bid.to_owned(), rid));
                     }
                 }
             }
@@ -5236,19 +6052,21 @@ where
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
-            let mut earliest_removed: Option<(u64, Value)> = None;
+            let mut earliest_removed: Option<(u64, Option<Value>, Option<Value>)> = None;
             let mut kept_snaps = Vec::new();
             for item in snapshots {
                 let seq = item.get("seq").and_then(Value::as_u64).unwrap_or(0);
                 if seq < before_seq {
                     kept_snaps.push(item);
-                } else if let Some(aoi_val) = item.get("working_aoi").cloned() {
-                    if earliest_removed
-                        .as_ref()
-                        .is_none_or(|(best, _)| seq < *best)
-                    {
-                        earliest_removed = Some((seq, aoi_val));
-                    }
+                } else if earliest_removed
+                    .as_ref()
+                    .is_none_or(|(best, _, _)| seq < *best)
+                {
+                    earliest_removed = Some((
+                        seq,
+                        item.get("working_aoi").cloned(),
+                        item.get("workspace_state").cloned(),
+                    ));
                 }
             }
             let tmp_snap = dir.join("turn_snapshots.json.tmp");
@@ -5261,6 +6079,8 @@ where
             let _ = fs::remove_file(dir.join("resume_checkpoint.json.tmp"));
             let _ = fs::remove_file(dir.join("toolset_state.json"));
             let _ = fs::remove_file(dir.join("toolset_state.json.tmp"));
+            let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_FILE));
+            let _ = fs::remove_file(dir.join(VERIFIED_ADMIN_CODES_TMP_FILE));
             let comp_path = dir.join("compaction.json");
             if let Ok(bytes) = fs::read(&comp_path) {
                 let valid = serde_json::from_slice::<SessionCompaction>(&bytes)
@@ -5274,20 +6094,35 @@ where
                     let _ = fs::remove_file(dir.join("compaction.json.tmp"));
                 }
             }
+            let (snap_aoi, snap_ws) = match earliest_removed {
+                Some((_, aoi_opt, ws_opt)) => (aoi_opt, ws_opt),
+                None => (None, None),
+            };
             (
                 summary,
                 cursor,
-                earliest_removed.map(|(_, aoi)| aoi),
+                snap_aoi,
+                snap_ws,
                 kept_runs,
                 dropped_runs,
+                dropped_progress_tasks,
+                fallback_batch,
             )
         };
+        let mut kept_task_ids = BTreeSet::new();
+        for rid in &kept_runs {
+            self.collect_run_created_task_ids(rid, &mut kept_task_ids);
+        }
+        let mut candidate_tasks_to_cancel = dropped_progress_tasks;
         let deleted_runs = self.service.with_store(|store| -> Result<(), HostError> {
             let mut to_delete: BTreeSet<String> = dropped_runs.into_iter().collect();
             for rid in store.agent_session_run_ids(session_id)? {
                 if !kept_runs.contains(&rid) {
                     to_delete.insert(rid);
                 }
+            }
+            for run_id in &to_delete {
+                self.collect_run_created_task_ids(run_id, &mut candidate_tasks_to_cancel);
             }
             for run_id in to_delete {
                 match run::delete_run(&self.root, store, &run_id) {
@@ -5297,7 +6132,11 @@ where
                             &error,
                             run::RunError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound
                         );
-                        if missing_dir {
+                        let active_dir_busy = active_run_dirs
+                            .iter()
+                            .any(|p| p == &self.root.join("agent").join("runs").join(&run_id))
+                            && matches!(&error, run::RunError::Io(_));
+                        if missing_dir || active_dir_busy {
                             let _ = store.delete_agent_run(&run_id);
                         } else {
                             return Err(error.into());
@@ -5310,41 +6149,80 @@ where
         deleted_runs.and_then(|inner| inner)?;
         *lock(&self.agent_tasks) = None;
 
+        let tasks_to_cancel: Vec<String> = candidate_tasks_to_cancel
+            .into_iter()
+            .filter(|tid| !kept_task_ids.contains(tid))
+            .collect();
+
         let mut aoi_restored = false;
-        if restore_aoi {
-            if let Some(snapshot_aoi) = snapshot_to_restore {
-                if self
-                    .service
-                    .application_restore_working_aoi(&snapshot_aoi)
+        let mut workspace_restored = false;
+        let mut cancelled_task_ids = Vec::new();
+        if restore_workspace {
+            let restored_aoi_value = snapshot_to_restore.filter(|aoi_val| {
+                self.service
+                    .application_restore_working_aoi(aoi_val)
                     .is_ok()
-                {
-                    aoi_restored = true;
-                    let _ = self.update_workspace_state(session_id, |ws| {
-                        ws.session_id = session_id.to_owned();
+            });
+            if let Some(ref snapshot_aoi) = restored_aoi_value {
+                aoi_restored = true;
+                let view = aoi::working_summary(snapshot_aoi);
+                let state = view
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_owned();
+                let display_name = view
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let bbox = view
+                    .get("bbox")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().map(Value::as_f64).collect::<Option<Vec<_>>>());
+                self.notify(AgentHostNotification::AoiChanged {
+                    session_id: session_id.to_owned(),
+                    run_id: String::new(),
+                    state,
+                    display_name,
+                    bbox,
+                });
+            }
+            let (target_batch_id, target_resource_id, target_batch_rev) =
+                if let Some(ws_obj) = snapshot_ws_to_restore.as_ref().and_then(Value::as_object) {
+                    (
+                        ws_obj
+                            .get("active_batch_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        ws_obj
+                            .get("active_resource_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        ws_obj.get("active_batch_revision").and_then(Value::as_u64),
+                    )
+                } else if let Some((bid, rid)) = kept_events_fallback_batch {
+                    (Some(bid), rid, Some(0))
+                } else {
+                    (None, None, None)
+                };
+            if self
+                .update_workspace_state(session_id, |ws| {
+                    ws.session_id = session_id.to_owned();
+                    if let Some(ref aoi_val) = restored_aoi_value {
                         ws.initialized = true;
-                        ws.working_aoi = snapshot_aoi.clone();
-                    });
-                    let view = aoi::working_summary(&snapshot_aoi);
-                    let state = view
-                        .get("state")
-                        .and_then(Value::as_str)
-                        .unwrap_or("none")
-                        .to_owned();
-                    let display_name = view
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let bbox = view
-                        .get("bbox")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.iter().map(Value::as_f64).collect::<Option<Vec<_>>>());
-                    self.notify(AgentHostNotification::AoiChanged {
-                        session_id: session_id.to_owned(),
-                        run_id: String::new(),
-                        state,
-                        display_name,
-                        bbox,
-                    });
+                        ws.working_aoi = aoi_val.clone();
+                    }
+                    ws.active_batch_id = target_batch_id.clone();
+                    ws.active_resource_id = target_resource_id.clone();
+                    ws.active_batch_revision = target_batch_rev;
+                })
+                .is_ok()
+            {
+                workspace_restored = true;
+            }
+            for task_id in tasks_to_cancel {
+                if self.cancel_agent_task(&task_id) == Some(true) {
+                    cancelled_task_ids.push(task_id);
                 }
             }
         }
@@ -5353,6 +6231,8 @@ where
             session: summary,
             cursor,
             aoi_restored,
+            workspace_restored,
+            cancelled_task_ids,
         })
     }
 
@@ -5404,6 +6284,38 @@ where
         mutate(&mut state);
         self.write_workspace_state_unlocked(session_id, &state)?;
         Ok(state)
+    }
+
+    fn update_workspace_state_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        mutate: impl FnOnce(&mut SessionWorkspaceState),
+    ) -> Result<Option<SessionWorkspaceState>, HostError> {
+        if truncated.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return Ok(None);
+        }
+        let mut state = self
+            .read_workspace_state_unlocked(session_id)?
+            .unwrap_or_else(|| SessionWorkspaceState {
+                session_id: session_id.to_owned(),
+                initialized: false,
+                working_aoi: Value::Null,
+                active_batch_id: None,
+                active_resource_id: None,
+                active_batch_revision: None,
+            });
+        state.session_id = session_id.to_owned();
+        mutate(&mut state);
+        self.write_workspace_state_unlocked(session_id, &state)?;
+        Ok(Some(state))
     }
 
     fn ensure_workspace_state_initialized(
@@ -5593,22 +6505,66 @@ where
         Ok(updated)
     }
 
-    fn append_event(&self, session_id: &str, kind: &str, payload: Value) -> Result<u64, HostError> {
+    fn current_session_epoch(&self, session_id: &str) -> u64 {
+        let files = lock(&self.files);
+        files.get(session_id).map_or(0, |st| st.truncate_epoch)
+    }
+
+    fn is_run_stale(&self, session_id: &str, run_epoch: u64, truncated: &AtomicBool) -> bool {
+        if truncated.load(Ordering::Acquire) {
+            return true;
+        }
+        let files = lock(&self.files);
+        truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+    }
+
+    fn notify_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        note: AgentHostNotification,
+    ) {
+        if self.is_run_stale(session_id, run_epoch, truncated) {
+            return;
+        }
+        self.notify(note);
+    }
+
+    fn append_event_inner(
+        &self,
+        session_id: &str,
+        epoch_guard: Option<(u64, &AtomicBool)>,
+        kind: &str,
+        payload: Value,
+    ) -> Result<u64, HostError> {
+        if epoch_guard.is_some_and(|(_, truncated)| truncated.load(Ordering::Acquire)) {
+            return Ok(0);
+        }
         let dir = self.session_dir(session_id)?;
         let event = {
             let mut files = lock(&self.files);
+            if let Some((run_epoch, truncated)) = epoch_guard {
+                if truncated.load(Ordering::Acquire)
+                    || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+                {
+                    return Ok(0);
+                }
+            }
             let path = dir.join("events.jsonl");
-            let seq = match files.get(session_id) {
-                Some(last) => last + 1,
+            let prev = files.get(session_id).copied();
+            let (seq, epoch) = match prev {
+                Some(state) => (state.last_seq + 1, state.truncate_epoch),
                 None => {
-                    BufReader::new(fs::File::open(&path)?)
+                    let last = BufReader::new(fs::File::open(&path)?)
                         .lines()
                         .map_while(Result::ok)
                         .filter_map(|line| serde_json::from_str::<StreamEvent>(&line).ok())
                         .map(|existing| existing.seq)
                         .max()
-                        .unwrap_or(0)
-                        + 1
+                        .unwrap_or(0);
+                    (last + 1, 0)
                 }
             };
             let event = StreamEvent {
@@ -5619,15 +6575,41 @@ where
             let mut file = OpenOptions::new().append(true).open(&path)?;
             serde_json::to_writer(&mut file, &event)?;
             file.write_all(b"\n")?;
-            files.insert(session_id.to_owned(), seq);
+            files.insert(
+                session_id.to_owned(),
+                SessionFileState {
+                    last_seq: seq,
+                    truncate_epoch: epoch,
+                },
+            );
             event
         };
+        if let Some((run_epoch, truncated)) = epoch_guard {
+            if self.is_run_stale(session_id, run_epoch, truncated) {
+                return Ok(event.seq);
+            }
+        }
         let seq = event.seq;
         self.notify(AgentHostNotification::StreamEvent {
             session_id: session_id.to_owned(),
             event,
         });
         Ok(seq)
+    }
+
+    fn append_event(&self, session_id: &str, kind: &str, payload: Value) -> Result<u64, HostError> {
+        self.append_event_inner(session_id, None, kind, payload)
+    }
+
+    fn append_event_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        kind: &str,
+        payload: Value,
+    ) -> Result<u64, HostError> {
+        self.append_event_inner(session_id, Some((run_epoch, truncated)), kind, payload)
     }
 
     /// Events with `seq > cursor`, oldest first, at most one page.
@@ -5657,7 +6639,16 @@ where
         serde_json::from_slice(&bytes).ok()
     }
 
-    fn save_resume_checkpoint(&self, session_id: &str, cp: &ResumeCheckpoint) {
+    fn save_resume_checkpoint_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        cp: &ResumeCheckpoint,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(dir) = self.session_dir(session_id) else {
             return;
         };
@@ -5670,16 +6661,34 @@ where
         let Ok(bytes) = serde_json::to_vec_pretty(&safe) else {
             return;
         };
-        let _files = lock(&self.files);
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return;
+        }
         let tmp = dir.join("resume_checkpoint.json.tmp");
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(tmp, dir.join("resume_checkpoint.json"));
         }
     }
 
-    fn clear_resume_checkpoint(&self, session_id: &str) {
+    fn clear_resume_checkpoint_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
         if let Ok(dir) = self.session_dir(session_id) {
-            let _files = lock(&self.files);
+            let files = lock(&self.files);
+            if truncated.load(Ordering::Acquire)
+                || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+            {
+                return;
+            }
             let _ = fs::remove_file(dir.join("resume_checkpoint.json"));
         }
     }
@@ -5739,6 +6748,11 @@ where
         let mut summary = self.load_session(session_id)?;
         let run_id = self.new_id("run");
         let cancel = CancellationToken::new();
+        let truncated = Arc::new(AtomicBool::new(false));
+        let cancel_tasks_on_truncate = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let run_dir = self.root.join("agent").join("runs").join(&run_id);
+        let send_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
         // Busy check and registration are one critical section, so two
         // concurrent sends cannot both pass the check while a model opens.
         // If the session only has a run parked on an unapproved card, supersede
@@ -5757,23 +6771,41 @@ where
                 Live {
                     session_id: session_id.to_owned(),
                     cancel: cancel.clone(),
+                    truncated: Arc::clone(&truncated),
+                    cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+                    worker_done: Arc::clone(&worker_done),
+                    run_dir,
                     parked: None,
                 },
             );
             popped
         };
+        let run_epoch = self.current_session_epoch(session_id);
         for parked in superseded {
             self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
         }
-        match self.begin_run(&run_id, &mut summary, text, context) {
+        match self.begin_run(
+            &run_id,
+            &mut summary,
+            text,
+            context,
+            run_epoch,
+            truncated,
+            cancel_tasks_on_truncate,
+            worker_done,
+        ) {
             Ok(state) => {
                 let host = Arc::clone(self);
-                std::thread::spawn(move || host.drive(state, cancel));
+                std::thread::spawn(move || {
+                    let _guard = send_guard;
+                    host.drive(state, cancel);
+                });
                 self.announce_activity(&[session_id]);
                 Ok(run_id)
             }
             Err(error) => {
                 lock(&self.live).remove(&run_id);
+                drop(send_guard);
                 // Another announcement may have counted the placeholder
                 // while the model opened; say it is gone.
                 self.announce_activity(&[session_id]);
@@ -5921,7 +6953,16 @@ where
         Some(parsed.active_toolsets)
     }
 
-    fn save_session_toolsets(&self, session_id: &str, toolsets: &BTreeSet<String>) {
+    fn save_session_toolsets_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        toolsets: &BTreeSet<String>,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
         let Ok(dir) = self.session_dir(session_id) else {
             return;
         };
@@ -5931,10 +6972,85 @@ where
         let Ok(bytes) = serde_json::to_vec(&state) else {
             return;
         };
-        let _files = lock(&self.files);
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return;
+        }
         let tmp = dir.join("toolset_state.json.tmp");
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(tmp, dir.join("toolset_state.json"));
+        }
+    }
+
+    fn load_session_verified_admin_codes(
+        &self,
+        session_id: &str,
+    ) -> std::collections::HashSet<String> {
+        let Ok(dir) = self.session_dir(session_id) else {
+            return std::collections::HashSet::new();
+        };
+        let _files = lock(&self.files);
+        let Ok(bytes) = fs::read(dir.join(VERIFIED_ADMIN_CODES_FILE)) else {
+            return std::collections::HashSet::new();
+        };
+        let Ok(parsed) = serde_json::from_slice::<SessionVerifiedAdminCodesState>(&bytes) else {
+            return std::collections::HashSet::new();
+        };
+        let mut out = std::collections::HashSet::new();
+        for raw in parsed.codes.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
+            for variant in normalize_admin_code_variants(&raw) {
+                if out.len() >= MAX_VERIFIED_ADMIN_CODES {
+                    break;
+                }
+                out.insert(variant);
+            }
+        }
+        out
+    }
+
+    fn save_session_verified_admin_codes_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        codes: &std::collections::HashSet<String>,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session_id) else {
+            return;
+        };
+        let mut clean: Vec<String> = codes
+            .iter()
+            .flat_map(|code| normalize_admin_code_variants(code))
+            .collect();
+        clean.sort();
+        clean.dedup();
+        if clean.len() > MAX_VERIFIED_ADMIN_CODES {
+            clean.truncate(MAX_VERIFIED_ADMIN_CODES);
+        }
+        let state = SessionVerifiedAdminCodesState { codes: clean };
+        let Ok(value) = serde_json::to_value(&state) else {
+            return;
+        };
+        let Ok(safe) = run::safe_value(&value) else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&safe) else {
+            return;
+        };
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return;
+        }
+        let tmp = dir.join(VERIFIED_ADMIN_CODES_TMP_FILE);
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(tmp, dir.join(VERIFIED_ADMIN_CODES_FILE));
         }
     }
 
@@ -6221,14 +7337,23 @@ where
 
     /// Opens the model (system credential read) and the run record for a run
     /// whose placeholder is already registered.
+    #[allow(clippy::too_many_arguments)]
     fn begin_run(
         &self,
         run_id: &str,
         summary: &mut SessionSummary,
         text: &str,
         context: SendContext,
+        run_epoch: u64,
+        truncated: Arc<AtomicBool>,
+        cancel_tasks_on_truncate: Arc<AtomicBool>,
+        worker_done: Arc<(Mutex<usize>, Condvar)>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
+        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+            return Err(HostError::NotFound);
+        }
+        let run_dir = self.root.join("agent").join("runs").join(run_id);
         // W3g: a directory named in the message is taken out before anything
         // is built for the model, which sees a placeholder instead.
         let (message_dir, outbound_text) = match message_dir::extract(text) {
@@ -6242,7 +7367,7 @@ where
             self.load_resume_checkpoint(&session_id)
                 .filter(|cp| !cp.answer_delivered)
         } else {
-            self.clear_resume_checkpoint(&session_id);
+            self.clear_resume_checkpoint_for_run(&session_id, run_epoch, &truncated);
             None
         };
         let casual_fast_path = earlier.is_empty()
@@ -6253,6 +7378,9 @@ where
         let opened =
             self.models
                 .open_for_turn(&session_id, context.model.as_ref(), casual_fast_path)?;
+        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+            return Err(HostError::NotFound);
+        }
         let active_toolsets = if casual_fast_path {
             BTreeSet::new()
         } else {
@@ -6267,7 +7395,7 @@ where
                 set.extend(detect_toolsets_from_text(&cp.original_user_goal));
             }
             if stored_toolsets.as_ref() != Some(&set) && !set.is_empty() {
-                self.save_session_toolsets(&session_id, &set);
+                self.save_session_toolsets_for_run(&session_id, run_epoch, &truncated, &set);
             }
             set
         };
@@ -6294,14 +7422,25 @@ where
             usage_prompt: None,
             usage_completion: None,
         };
-        let pre_turn_aoi = self
-            .ensure_workspace_state_initialized(&session_id)
-            .map(|ws| ws.working_aoi)
+        let pre_turn_ws = self.ensure_workspace_state_initialized(&session_id);
+        let pre_turn_aoi = pre_turn_ws
+            .as_ref()
+            .map(|ws| ws.working_aoi.clone())
             .unwrap_or_else(|_| {
                 self.service
                     .application_working_aoi()
                     .unwrap_or_else(|_| json!({"state": "none"}))
             });
+        let pre_turn_ws_snapshot = pre_turn_ws
+            .as_ref()
+            .map(|ws| {
+                json!({
+                    "active_batch_id": ws.active_batch_id,
+                    "active_resource_id": ws.active_resource_id,
+                    "active_batch_revision": ws.active_batch_revision,
+                })
+            })
+            .unwrap_or(Value::Null);
         let resolved_context_aoi = context.aoi.as_ref().map(|ctx_aoi| {
             let is_working_ref = ctx_aoi
                 .get("geometry")
@@ -6321,7 +7460,7 @@ where
             ctx_aoi.clone()
         });
         let mut writer = self.service.with_store(|store| {
-            if self.session_gone(&session_id) {
+            if self.session_gone(&session_id) || self.is_run_stale(&session_id, run_epoch, &truncated) {
                 return Err(HostError::NotFound);
             }
             Ok(RunWriter::start(&self.root, store, &row)?)
@@ -6351,7 +7490,12 @@ where
             // Re-read under the files lock: a mode set while the model opened
             // must not be overwritten by the summary loaded before.
             {
-                let _files = lock(&self.files);
+                let files = lock(&self.files);
+                if truncated.load(Ordering::Acquire)
+                    || files.get(&session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+                {
+                    return Err(HostError::NotFound);
+                }
                 let mut current = self.load_session(&session_id)?;
                 current.run_ids.push(run_id.to_owned());
                 current.updated_at = now();
@@ -6439,12 +7583,24 @@ where
                 model: context.model.clone(),
                 attachments: persisted_attachments,
             };
-            let user_seq = self.append_event(
+            let user_seq = self.append_event_for_run(
                 &session_id,
+                run_epoch,
+                &truncated,
                 "message",
                 json!({"role":"user","run_id":run_id,"text":text,"context":persisted_context}),
             )?;
-            self.save_turn_aoi_snapshot(&session_id, user_seq, &pre_turn_aoi);
+            if user_seq == 0 {
+                return Err(HostError::NotFound);
+            }
+            self.save_turn_snapshot_for_run(
+                &session_id,
+                run_epoch,
+                &truncated,
+                user_seq,
+                &pre_turn_aoi,
+                &pre_turn_ws_snapshot,
+            );
             // The model gets the AOI's name, bbox, area and a reference, never
             // its geometry; search steps name it as {"ref":"context_aoi"}.
             let context_line = serde_json::to_string(&json!({
@@ -6512,13 +7668,19 @@ where
         let (checkpoint, turn_start_msg_index, initial_user_msg) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                // The run row exists: seal it rather than leave it running.
-                let _ = self
-                    .service
-                    .with_store(|store| writer.finish(store, run_id, "failed", &now(), 0));
+                // The run row exists: seal it rather than leave it running
+                // (or remove the orphaned row cleanly if truncated mid-prepare).
+                if truncated.load(Ordering::Acquire) {
+                    let _ = self.service.with_store(|store| store.delete_agent_run(run_id));
+                } else {
+                    let _ = self
+                        .service
+                        .with_store(|store| writer.finish(store, run_id, "failed", &now(), 0));
+                }
                 return Err(error);
             }
         };
+        let verified_admin_codes = self.load_session_verified_admin_codes(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
             session_id,
@@ -6539,9 +7701,14 @@ where
             origin: "in_app",
             circuit_breaker: SearchCircuitBreaker::default(),
             consecutive_failures: 0,
-            verified_admin_codes: std::collections::HashSet::new(),
+            verified_admin_codes,
             goal_manifest: None,
             casual_fast_path,
+            session_epoch: run_epoch,
+            truncated,
+            cancel_tasks_on_truncate,
+            worker_done,
+            run_dir,
         })
     }
 
@@ -6575,7 +7742,16 @@ where
             verified_admin_codes,
             goal_manifest,
             casual_fast_path,
+            session_epoch,
+            truncated,
+            cancel_tasks_on_truncate,
+            worker_done,
+            run_dir,
         } = state;
+        let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
+        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            return;
+        }
         let max_steps = self.max_steps();
         let initial_steps = checkpoint.steps as u64;
         let active_toolsets = Arc::new(Mutex::new(active_toolsets));
@@ -6585,10 +7761,14 @@ where
             host: &**self,
             run_id: run_id.clone(),
             session_id: session_id.clone(),
+            run_epoch: session_epoch,
+            truncated: Arc::clone(&truncated),
+            cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
             route: route.clone(),
             executor: Mutex::new(executor),
             writer: Mutex::new(writer),
             proposed: Mutex::new(None),
+            pending_question: Mutex::new(None),
             local,
             failure: Mutex::new(None),
             circuit_breaker: Mutex::new(circuit_breaker),
@@ -6607,8 +7787,10 @@ where
         let close_open_thinking = |buf: &mut StepStreamBuf, step_idx: u64| {
             if buf.thinking_started && !buf.thinking_ended {
                 let clean = history::outbound_text(&buf.thinking);
-                let _ = self.append_event(
+                let _ = self.append_event_for_run(
                     &session_id,
+                    session_epoch,
+                    &truncated,
                     "thinking",
                     json!({
                         "run_id": run_id,
@@ -6623,6 +7805,9 @@ where
             }
         };
         let flush = |buffer: &Mutex<StepStreamBuf>| {
+            if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                return;
+            }
             let mut buf = std::mem::take(&mut *lock(buffer));
             let step_idx = current_step.load(Ordering::Relaxed);
             if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
@@ -6643,7 +7828,13 @@ where
                     payload["thinking_text"] = json!(clean_thinking);
                     payload["thinking_ms"] = json!(buf.thinking_ms);
                 }
-                let _ = self.append_event(&session_id, "message", payload);
+                let _ = self.append_event_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    "message",
+                    payload,
+                );
             }
         };
         let tools = if casual_fast_path {
@@ -6672,6 +7863,9 @@ where
             checkpoint,
             &cancel,
             |event| {
+                if truncated.load(Ordering::Acquire) {
+                    return;
+                }
                 let step_idx = current_step.load(Ordering::Relaxed);
                 match event {
                     ModelEvent::ThinkingStart { started_at_ms } => {
@@ -6688,8 +7882,10 @@ where
                             buf.thinking_started = true;
                             buf.thinking_ended = false;
                         }
-                        let _ = self.append_event(
+                        let _ = self.append_event_for_run(
                             &session_id,
+                            session_epoch,
+                            &truncated,
                             "thinking",
                             json!({
                                 "run_id": run_id,
@@ -6700,15 +7896,20 @@ where
                                 "thinking_ms": null,
                             }),
                         );
-                        self.notify(AgentHostNotification::LiveDelta {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            kind: "thinking_start".into(),
-                            delta: String::new(),
-                            started_at_ms: Some(started_at_ms),
-                            duration_ms: None,
-                        });
+                        self.notify_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            AgentHostNotification::LiveDelta {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                step_index: step_idx,
+                                kind: "thinking_start".into(),
+                                delta: String::new(),
+                                started_at_ms: Some(started_at_ms),
+                                duration_ms: None,
+                            },
+                        );
                     }
                     ModelEvent::ThinkingDelta(delta) => {
                         let started_at_ms = {
@@ -6722,15 +7923,20 @@ where
                             buf.thinking.push_str(&delta);
                             buf.started_at_ms
                         };
-                        self.notify(AgentHostNotification::LiveDelta {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            kind: "thinking".into(),
-                            delta: history::outbound_text(&delta),
-                            started_at_ms,
-                            duration_ms: None,
-                        });
+                        self.notify_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            AgentHostNotification::LiveDelta {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                step_index: step_idx,
+                                kind: "thinking".into(),
+                                delta: history::outbound_text(&delta),
+                                started_at_ms,
+                                duration_ms: None,
+                            },
+                        );
                     }
                     ModelEvent::ThinkingEnd { duration_ms } => {
                         let (clean, started_at_ms) = {
@@ -6740,8 +7946,10 @@ where
                             buf.thinking_ended = true;
                             (history::outbound_text(&buf.thinking), buf.started_at_ms)
                         };
-                        let _ = self.append_event(
+                        let _ = self.append_event_for_run(
                             &session_id,
+                            session_epoch,
+                            &truncated,
                             "thinking",
                             json!({
                                 "run_id": run_id,
@@ -6752,15 +7960,20 @@ where
                                 "thinking_ms": duration_ms,
                             }),
                         );
-                        self.notify(AgentHostNotification::LiveDelta {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            kind: "thinking_end".into(),
-                            delta: String::new(),
-                            started_at_ms,
-                            duration_ms: Some(duration_ms),
-                        });
+                        self.notify_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            AgentHostNotification::LiveDelta {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                step_index: step_idx,
+                                kind: "thinking_end".into(),
+                                delta: String::new(),
+                                started_at_ms,
+                                duration_ms: Some(duration_ms),
+                            },
+                        );
                     }
                     ModelEvent::Text(delta) => {
                         {
@@ -6777,15 +7990,20 @@ where
                             buf.step = Some(step_idx);
                             buf.text.push_str(&delta);
                         }
-                        self.notify(AgentHostNotification::LiveDelta {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            step_index: step_idx,
-                            kind: "text".into(),
-                            delta: history::outbound_text(&delta),
-                            started_at_ms: None,
-                            duration_ms: None,
-                        });
+                        self.notify_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            AgentHostNotification::LiveDelta {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                step_index: step_idx,
+                                kind: "text".into(),
+                                delta: history::outbound_text(&delta),
+                                started_at_ms: None,
+                                duration_ms: None,
+                            },
+                        );
                     }
                     ModelEvent::ToolCall(_) => flush(&buffer),
                 }
@@ -6795,6 +8013,7 @@ where
             executor,
             writer,
             proposed,
+            pending_question,
             local,
             failure,
             circuit_breaker,
@@ -6806,6 +8025,9 @@ where
         let executor = executor.into_inner().unwrap_or_else(|e| e.into_inner());
         let writer = writer.into_inner().unwrap_or_else(|e| e.into_inner());
         let proposed = proposed.into_inner().unwrap_or_else(|e| e.into_inner());
+        let pending_question = pending_question
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         let circuit_breaker = circuit_breaker
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
@@ -6838,9 +8060,17 @@ where
             verified_admin_codes,
             goal_manifest,
             casual_fast_path,
+            session_epoch,
+            truncated: Arc::clone(&truncated),
+            cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+            worker_done: Arc::clone(&worker_done),
+            run_dir: run_dir.clone(),
         };
         match outcome {
             Ok(result) => {
+                if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    return;
+                }
                 {
                     let mut buf = lock(&buffer);
                     close_open_thinking(&mut buf, current_step.load(Ordering::Relaxed));
@@ -6853,27 +8083,49 @@ where
                     &result.reasoning_text,
                     result.thinking_ms,
                 ) {
-                    let _ = self.append_event(
-                        &session_id,
-                        "error",
-                        json!({"run_id":run_id,"code":error.code(),"status":"failed","plan_id":null}),
-                    );
-                    lock(&self.live).remove(&run_id);
-                    self.announce_activity(&[session_id.as_str()]);
+                    if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id":run_id,"code":error.code(),"status":"failed","plan_id":null}),
+                        );
+                        lock(&self.live).remove(&run_id);
+                        self.announce_activity(&[session_id.as_str()]);
+                    }
                 }
             }
             Err(error) => {
+                if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    if let Some(Proposal { plan_id, .. }) = proposed {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.expire_agent_plan(&plan_id));
+                    }
+                    return;
+                }
                 flush(&buffer);
                 let diagnostic_summary = error.sanitized_summary_zh();
-                match (proposed, error.checkpoint) {
-                    (Some(proposal), Some(checkpoint)) if !cancel.is_cancelled() => {
+                match (proposed, pending_question, error.checkpoint) {
+                    (Some(proposal), _, Some(checkpoint))
+                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                    {
                         self.gate(rebuild(*checkpoint, executor, writer), proposal);
                     }
-                    (proposed, checkpoint) => {
+                    (_, Some(pq), Some(checkpoint))
+                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                    {
+                        self.park_question(rebuild(*checkpoint, executor, writer), pq);
+                    }
+                    (proposed, _pending_question, checkpoint) => {
                         if let Some(Proposal { plan_id, .. }) = proposed {
                             let _ = self
                                 .service
                                 .with_store(|store| store.expire_agent_plan(&plan_id));
+                        }
+                        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                            return;
                         }
                         let cancelled = cancel.is_cancelled() || error.kind == ErrorKind::Cancelled;
                         let completed_steps_list = checkpoint
@@ -6935,7 +8187,12 @@ where
                             }
                         };
                         if !resume_cp.original_user_goal.trim().is_empty() {
-                            self.save_resume_checkpoint(&session_id, &resume_cp);
+                            self.save_resume_checkpoint_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                &resume_cp,
+                            );
                         }
                         let state = rebuild(
                             checkpoint.map_or_else(|| Checkpoint::new(vec![]), |c| *c),
@@ -6975,7 +8232,13 @@ where
                             let class = blocked.into_inner().unwrap_or_else(|e| e.into_inner());
                             payload["field_class"] = json!(class);
                         }
-                        let _ = self.append_event(&session_id, "error", payload);
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            payload,
+                        );
                     }
                 }
             }
@@ -6983,6 +8246,19 @@ where
     }
 
     fn seal(
+        &self,
+        state: RunState<S>,
+        status: &str,
+        closing_assistant: Option<&str>,
+        persist_transcript: bool,
+    ) -> Result<(), HostError> {
+        if self.is_run_stale(&state.session_id, state.session_epoch, &state.truncated) {
+            return Ok(());
+        }
+        self.seal_untruncated(state, status, closing_assistant, persist_transcript)
+    }
+
+    fn seal_untruncated(
         &self,
         state: RunState<S>,
         status: &str,
@@ -7016,6 +8292,8 @@ where
         &self,
         run_id: &str,
         session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
         route: &str,
         arguments: &Value,
         local: &LocalContext,
@@ -7044,8 +8322,10 @@ where
                 "approval",
                 &json!({"plan_id": null, "decision": "refused_forbidden", "mode": mode}),
             )?;
-            let _ = self.append_event(
+            let _ = self.append_event_for_run(
                 session_id,
+                run_epoch,
+                truncated,
                 "error",
                 json!({"run_id": run_id, "code": "plan_refused_forbidden", "status": null,
                     "plan_id": null, "approval": approval_view("refused_forbidden", mode, &[])}),
@@ -7088,55 +8368,62 @@ where
                 if let Some(problem) = host::input_problem(tool_id, &input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
+                let raw_admin_code = input.get("admin_code").and_then(Value::as_str);
                 let preview = self
                     .service
                     .application_preview_working_aoi_set(&input)
                     .map_err(|_| {
-                        refuse("aoi_unavailable")
-                            .detail("working_aoi_set: requested area could not be resolved")
+                        let detail = match raw_admin_code.map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            Some(code) => format!(
+                                "admin_code {} 不存在或无法解析",
+                                history::outbound_text(code)
+                            ),
+                            None => "working_aoi_set: requested area could not be resolved"
+                                .to_owned(),
+                        };
+                        refuse("aoi_unavailable").detail(detail)
                     })?;
-                if let Some(raw_code) = input.get("admin_code").and_then(Value::as_str) {
+                if let Some(raw_code) = raw_admin_code {
                     let trimmed_code = raw_code.trim();
-                    let bare_code = trimmed_code.strip_prefix("datav:").unwrap_or(trimmed_code);
-                    let verified_by_search = verified_admin_codes.contains(trimmed_code)
-                        || verified_admin_codes.contains(bare_code);
+                    let code_variants = normalize_admin_code_variants(trimmed_code);
+                    let verified_by_search = code_variants
+                        .iter()
+                        .any(|variant| verified_admin_codes.contains(variant));
                     if !verified_by_search {
                         if let Some(resolved_name) = aoi::name(&preview) {
-                            let leaf = resolved_name
-                                .rsplit(['/', '·', ' ', ',', '-', '，'])
-                                .map(str::trim)
-                                .find(|s| !s.is_empty())
-                                .unwrap_or(resolved_name.trim());
-                            let mut stem = leaf;
-                            for suffix in [
-                                "特别行政区",
-                                "维吾尔自治区",
-                                "壮族自治区",
-                                "回族自治区",
-                                "自治区",
-                                "自治州",
-                                "自治县",
-                                "地区",
-                                "省",
-                                "市",
-                                "区",
-                                "县",
-                                "盟",
-                                "旗",
-                            ] {
-                                if let Some(stripped) = stem.strip_suffix(suffix) {
-                                    if stripped.chars().count() >= 2 {
-                                        stem = stripped;
-                                    }
-                                    break;
-                                }
-                            }
+                            let (_leaf, stem) = extract_leaf_admin_stem(&resolved_name);
                             let user_lower = local.user_text.to_lowercase();
                             let stem_lower = stem.to_lowercase();
                             if stem.chars().count() >= 2 && !user_lower.contains(&stem_lower) {
-                                return Err(refuse("admin_code_unverified").detail(format!(
-                                    "admin_code {trimmed_code} resolved to {leaf}, not verified via admin_boundary_search"
-                                )));
+                                let safe_code = history::outbound_text(trimmed_code);
+                                let safe_name = history::outbound_text(resolved_name.trim());
+                                let has_other_place_hint = [
+                                    "省",
+                                    "市",
+                                    "区",
+                                    "县",
+                                    "自治区",
+                                    "特别行政区",
+                                    "自治州",
+                                    "province",
+                                    "city",
+                                    "county",
+                                    "district",
+                                ]
+                                .iter()
+                                .any(|kw| user_lower.contains(kw))
+                                    && !user_lower.contains(&trimmed_code.to_ascii_lowercase());
+                                let detail = if has_other_place_hint {
+                                    format!(
+                                        "admin_code {safe_code} 解析为 {safe_name}，与当前请求地名不匹配，且本会话未通过 admin_boundary_search 核验"
+                                    )
+                                } else {
+                                    format!(
+                                        "admin_code {safe_code}（解析为 {safe_name}）在本会话中尚未通过 admin_boundary_search 核验，请先调用 admin_boundary_search 查询"
+                                    )
+                                };
+                                return Err(refuse("admin_code_unverified").detail(detail));
                             }
                         }
                     }
@@ -7637,9 +8924,14 @@ where
         &self,
         session_id: &str,
         run_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
         summary: &Value,
         writer: &mut RunWriter,
     ) {
+        if self.is_run_stale(session_id, run_epoch, truncated) {
+            return;
+        }
         let finished = summary.get("stage").and_then(Value::as_str) == Some("done");
         let Some(request) = summary.get("request_id").and_then(Value::as_str) else {
             return;
@@ -7658,6 +8950,9 @@ where
             return;
         }
         if let Ok(Some(batch)) = self.service.application_search_batch(request) {
+            if self.is_run_stale(session_id, run_epoch, truncated) {
+                return;
+            }
             let _ = self.trace(
                 writer,
                 "search_batch",
@@ -7681,7 +8976,7 @@ where
                 .and_then(|h| h.search_stats.as_ref().and_then(|s| s.matched_count))
                 .or_else(|| summary.get("matched_count").and_then(Value::as_u64))
                 .or(loaded_count);
-            let _ = self.update_workspace_state(session_id, |ws| {
+            let _ = self.update_workspace_state_for_run(session_id, run_epoch, truncated, |ws| {
                 ws.session_id = session_id.to_owned();
                 ws.active_batch_id = Some(batch.clone());
                 if resource_id.is_some() {
@@ -7689,8 +8984,10 @@ where
                 }
                 ws.active_batch_revision = Some(0);
             });
-            let _ = self.append_event(
+            let _ = self.append_event_for_run(
                 session_id,
+                run_epoch,
+                truncated,
                 "workspace_sync",
                 json!({
                     "run_id": run_id,
@@ -7701,12 +8998,17 @@ where
                     "total_count": total_count,
                 }),
             );
-            self.notify(AgentHostNotification::SearchUpdated {
-                session_id: session_id.to_owned(),
-                run_id: run_id.to_owned(),
-                request_id: request.to_owned(),
-                batch_id: Some(batch),
-            });
+            self.notify_for_run(
+                session_id,
+                run_epoch,
+                truncated,
+                AgentHostNotification::SearchUpdated {
+                    session_id: session_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                    request_id: request.to_owned(),
+                    batch_id: Some(batch),
+                },
+            );
         }
     }
 
@@ -7764,6 +9066,14 @@ where
     fn gate(self: &Arc<Self>, mut state: RunState<S>, proposal: Proposal) {
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
+        let session_epoch = state.session_epoch;
+        let truncated = Arc::clone(&state.truncated);
+        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            let _ = self
+                .service
+                .with_store(|store| store.expire_agent_plan(&proposal.plan_id));
+            return;
+        }
         let mode = self.effective_mode(&session_id);
         let verdict = permission::decide_with_cap(
             mode,
@@ -7789,11 +9099,13 @@ where
         let auto = auto && recorded;
         let parked = Parked {
             state,
-            plan_id: proposal.plan_id,
             call_id: proposal.call_id,
+            kind: ParkedKind::Plan {
+                plan_id: proposal.plan_id,
+            },
         };
         if auto {
-            if lock(&self.live).contains_key(&run_id) {
+            if lock(&self.live).contains_key(&run_id) && !truncated.load(Ordering::Acquire) {
                 let _ = self.decide_parked(
                     parked,
                     Decision {
@@ -7809,23 +9121,80 @@ where
             return;
         }
         let shown = match lock(&self.live).get_mut(&run_id) {
-            Some(entry) => {
+            Some(entry)
+                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+            {
                 entry.parked = Some(parked);
                 true
             }
-            None => false,
+            _ => false,
         };
         if shown {
             let approval = approval_view("manual", mode, &reasons);
-            self.show_cards(&session_id, proposal.cards, &approval, false);
+            self.show_cards_for_run(
+                &session_id,
+                session_epoch,
+                &truncated,
+                proposal.cards,
+                &approval,
+                false,
+            );
         }
     }
 
-    fn show_cards(&self, session_id: &str, cards: Cards, approval: &Value, auto_executed: bool) {
+    fn park_question(&self, state: RunState<S>, pending: PendingQuestion) {
+        let session_id = state.session_id.clone();
+        let run_id = state.run_id.clone();
+        let session_epoch = state.session_epoch;
+        let truncated = Arc::clone(&state.truncated);
+        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            return;
+        }
+        let PendingQuestion {
+            call_id,
+            question_id,
+            payload,
+        } = pending;
+        let shown = match lock(&self.live).get_mut(&run_id) {
+            Some(entry)
+                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+            {
+                entry.parked = Some(Parked {
+                    state,
+                    call_id,
+                    kind: ParkedKind::Question {
+                        question_id,
+                        payload: payload.clone(),
+                    },
+                });
+                true
+            }
+            _ => false,
+        };
+        if shown {
+            let _ = self.append_event_for_run(
+                &session_id,
+                session_epoch,
+                &truncated,
+                "question_card",
+                payload,
+            );
+        }
+    }
+
+    fn show_cards_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        cards: Cards,
+        approval: &Value,
+        auto_executed: bool,
+    ) {
         for (kind, mut payload) in cards {
             payload["approval"] = approval.clone();
             payload["auto_executed"] = json!(auto_executed);
-            let _ = self.append_event(session_id, kind, payload);
+            let _ = self.append_event_for_run(session_id, run_epoch, truncated, kind, payload);
         }
     }
 
@@ -7838,68 +9207,163 @@ where
             .unwrap_or_default()
     }
 
-    fn take_parked(&self, plan_id: &str) -> Result<Parked<S>, HostError> {
+    fn take_parked(&self, plan_id: &str) -> Result<(Parked<S>, WorkerDoneGuard), HostError> {
         let mut live = lock(&self.live);
-        live.values_mut()
-            .find(|run| run.parked.as_ref().is_some_and(|p| p.plan_id == plan_id))
-            .and_then(|run| run.parked.take())
-            .ok_or(HostError::NotFound)
+        let Some(run) = live.values_mut().find(|run| {
+            !run.cancel.is_cancelled()
+                && !run.truncated.load(Ordering::Acquire)
+                && run.parked.as_ref().is_some_and(|p| {
+                    matches!(p.kind, ParkedKind::Plan { plan_id: ref pid } if pid == plan_id)
+                })
+        }) else {
+            return Err(HostError::NotFound);
+        };
+        let guard = WorkerDoneGuard::acquire(&run.worker_done, &run.truncated, &run.run_dir);
+        let parked = run.parked.take().ok_or(HostError::NotFound)?;
+        Ok((parked, guard))
     }
+
+    fn take_parked_question(
+        &self,
+        question_id: &str,
+    ) -> Result<(Parked<S>, WorkerDoneGuard), HostError> {
+        let mut live = lock(&self.live);
+        let Some(run) = live.values_mut().find(|run| {
+            !run.cancel.is_cancelled()
+                && !run.truncated.load(Ordering::Acquire)
+                && run.parked.as_ref().is_some_and(|p| {
+                    matches!(p.kind, ParkedKind::Question { question_id: ref qid, .. } if qid == question_id)
+                })
+        }) else {
+            return Err(HostError::NotFound);
+        };
+        let guard = WorkerDoneGuard::acquire(&run.worker_done, &run.truncated, &run.run_dir);
+        let parked = run.parked.take().ok_or(HostError::NotFound)?;
+        Ok((parked, guard))
+    }
+
     /// Puts a run taken for a decision back to waiting for its card, unless
     /// it was cancelled meanwhile, in which case it is sealed and the
     /// cancel `run_cancel` could not report (the run was not parked) is.
     fn restore_parked(&self, parked: Parked<S>) -> bool {
         let mut live = lock(&self.live);
         match live.get_mut(&parked.state.run_id) {
-            Some(entry) if entry.parked.is_none() && !entry.cancel.is_cancelled() => {
+            Some(entry)
+                if entry.parked.is_none()
+                    && !entry.cancel.is_cancelled()
+                    && !entry.truncated.load(Ordering::Acquire) =>
+            {
                 entry.parked = Some(parked);
                 true
             }
             _ => {
                 drop(live);
-                let Parked { state, plan_id, .. } = parked;
+                let Parked { state, kind, .. } = parked;
                 let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
-                let _ = self
-                    .service
-                    .with_store(|store| store.expire_agent_plan(&plan_id));
-                let _ = self.seal(state, "cancelled", Some("[上一轮已取消]"), true);
-                let _ = self.append_event(
-                    &session_id,
-                    "error",
-                    json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
-                );
+                let session_epoch = state.session_epoch;
+                let truncated = Arc::clone(&state.truncated);
+                match kind {
+                    ParkedKind::Plan { plan_id } => {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.expire_agent_plan(&plan_id));
+                        let _ = self.seal(state, "cancelled", Some("[上一轮已取消]"), true);
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                        );
+                    }
+                    ParkedKind::Question { mut payload, .. } => {
+                        payload["status"] = json!("cancelled");
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "question_card",
+                            payload,
+                        );
+                        let _ = self.seal(state, "cancelled", Some("[上一轮已取消]"), true);
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                        );
+                    }
+                }
                 false
             }
         }
     }
 
-    /// Expires, seals and emits a neutral `progress_card` (`status: "expired"`,
-    /// never a red `error` card) when a parked confirm card is superseded by a
-    /// newer user message or working-AOI change.
+    /// Expires, seals and emits a neutral card update (`progress_card` or
+    /// settled `question_card`, never a red `error` card) when a parked card
+    /// is superseded by a newer user message or working-AOI change.
     fn finalize_superseded_parked(&self, parked: Parked<S>, code: &'static str) {
-        let Parked { state, plan_id, .. } = parked;
+        let Parked { mut state, kind, .. } = parked;
         let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
-        let _ = self
-            .service
-            .with_store(|store| store.expire_agent_plan(&plan_id));
-        let _ = self.seal(
-            state,
-            "cancelled",
-            Some("[上一轮未完成] 计划已被新消息取代"),
-            true,
-        );
-        let _ = self.append_event(
-            &session_id,
-            "progress_card",
-            json!({
-                "run_id": run_id,
-                "plan_id": plan_id,
-                "step_index": null,
-                "tool_id": null,
-                "status": "expired",
-                "code": code,
-            }),
-        );
+        let session_epoch = state.session_epoch;
+        let truncated = Arc::clone(&state.truncated);
+        match kind {
+            ParkedKind::Plan { plan_id } => {
+                let _ = self
+                    .service
+                    .with_store(|store| store.expire_agent_plan(&plan_id));
+                let _ = self.seal(
+                    state,
+                    "cancelled",
+                    Some("[上一轮未完成] 计划已被新消息取代"),
+                    true,
+                );
+                let _ = self.append_event_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    "progress_card",
+                    json!({
+                        "run_id": run_id,
+                        "plan_id": plan_id,
+                        "step_index": null,
+                        "tool_id": null,
+                        "status": "expired",
+                        "code": code,
+                    }),
+                );
+            }
+            ParkedKind::Question {
+                question_id,
+                mut payload,
+            } => {
+                let _ = self.trace(
+                    &mut state.writer,
+                    "tool_result",
+                    &json!({
+                        "tool_id": "ask_user_question",
+                        "question_id": question_id,
+                        "status": "superseded",
+                        "code": code,
+                    }),
+                );
+                payload["status"] = json!("superseded");
+                let _ = self.append_event_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    "question_card",
+                    payload,
+                );
+                let _ = self.seal(
+                    state,
+                    "cancelled",
+                    Some("[上一轮未完成] 提问已被新消息取代"),
+                    true,
+                );
+            }
+        }
     }
 
     fn take_parked_for_session_locked(
@@ -7983,7 +9447,7 @@ where
         {
             return Err(HostError::Invalid);
         }
-        let parked = self.take_parked(plan_id)?;
+        let (parked, _caller_guard) = self.take_parked(plan_id)?;
         let mode = self.effective_mode(&parked.state.session_id);
         self.decide_parked(parked, decision, mode, Approver::Card, None)
     }
@@ -8000,8 +9464,13 @@ where
         approver: Approver,
         auto_cards: Option<Cards>,
     ) -> Result<(), HostError> {
-        let plan_id = parked.plan_id.clone();
+        let ParkedKind::Plan { ref plan_id } = parked.kind else {
+            return Err(HostError::Invalid);
+        };
+        let plan_id = plan_id.clone();
         let plan_id = plan_id.as_str();
+        let session_epoch = parked.state.session_epoch;
+        let truncated = Arc::clone(&parked.state.truncated);
         let approved = decision.approved;
         let via = match approver {
             Approver::Card => "desktop_card",
@@ -8009,10 +9478,12 @@ where
         };
         let fall_back = |parked: Parked<S>, auto_cards: Option<Cards>| {
             let session_id = parked.state.session_id.clone();
+            let s_epoch = parked.state.session_epoch;
+            let s_trunc = Arc::clone(&parked.state.truncated);
             if self.restore_parked(parked) {
                 if let Some(cards) = auto_cards {
                     let approval = approval_view("manual", mode, &[]);
-                    self.show_cards(&session_id, cards, &approval, false);
+                    self.show_cards_for_run(&session_id, s_epoch, &s_trunc, cards, &approval, false);
                 }
             }
         };
@@ -8141,8 +9612,10 @@ where
             let (run_id, session_id) =
                 (parked.state.run_id.clone(), parked.state.session_id.clone());
             let _ = self.seal(parked.state, "failed", Some("[上一轮未完成]"), true);
-            let _ = self.append_event(
+            let _ = self.append_event_for_run(
                 &session_id,
+                session_epoch,
+                &truncated,
                 "error",
                 json!({"run_id": run_id, "code": "record_failed", "status": "failed", "plan_id": plan_id}),
             );
@@ -8150,12 +9623,17 @@ where
         }
         if let Some(cards) = auto_cards {
             let approval = approval_view("auto_by_mode", mode, &[]);
-            self.show_cards(
+            self.show_cards_for_run(
                 &parked.state.session_id,
+                session_epoch,
+                &truncated,
                 cards,
                 &approval,
                 status == "approved",
             );
+        }
+        if self.is_run_stale(&parked.state.session_id, session_epoch, &truncated) {
+            return Err(HostError::NotFound);
         }
         let host = Arc::clone(self);
         let cancel = self.cancel_token(&parked.state.run_id);
@@ -8169,22 +9647,42 @@ where
                     summary.remembered_output_dir = Some(dir.to_owned());
                 });
             }
-            std::thread::spawn(move || host.execute_plan(parked, row, cancel));
+            let spawn_guard = WorkerDoneGuard::acquire(
+                &parked.state.worker_done,
+                &parked.state.truncated,
+                &parked.state.run_dir,
+            );
+            std::thread::spawn(move || {
+                let _guard = spawn_guard;
+                host.execute_plan(parked, row, cancel);
+            });
         } else {
-            let _ = self.append_event(
+            let _ = self.append_event_for_run(
                 &parked.state.session_id,
+                session_epoch,
+                &truncated,
                 "progress_card",
                 json!({"run_id": parked.state.run_id, "plan_id": plan_id, "step_index": null, "tool_id": null, "status": status, "code": format!("plan_{status}")}),
             );
             if status == "expired" {
-                let _ = self.append_event(
+                let _ = self.append_event_for_run(
                     &parked.state.session_id,
+                    session_epoch,
+                    &truncated,
                     "error",
                     json!({"run_id": parked.state.run_id, "code": "plan_expired", "status": null, "plan_id": plan_id}),
                 );
             }
             let result = unexecuted_plan_result(plan_id, status, &row.plan_json);
-            std::thread::spawn(move || host.resume(parked, result, cancel));
+            let spawn_guard = WorkerDoneGuard::acquire(
+                &parked.state.worker_done,
+                &parked.state.truncated,
+                &parked.state.run_dir,
+            );
+            std::thread::spawn(move || {
+                let _guard = spawn_guard;
+                host.resume(parked, result, cancel);
+            });
         }
         match decided {
             Ok(_) => Ok(()),
@@ -8199,9 +9697,15 @@ where
         row: AgentPlanRow,
         cancel: CancellationToken,
     ) {
-        let plan_id = parked.plan_id.clone();
+        let ParkedKind::Plan { ref plan_id } = parked.kind else {
+            return;
+        };
+        let plan_id = plan_id.clone();
         let session_id = parked.state.session_id.clone();
         let run_id = parked.state.run_id.clone();
+        let session_epoch = parked.state.session_epoch;
+        let truncated = Arc::clone(&parked.state.truncated);
+        let cancel_tasks_on_truncate = Arc::clone(&parked.state.cancel_tasks_on_truncate);
         let intent: Value = serde_json::from_str(&row.plan_json).unwrap_or(Value::Null);
         let steps = intent
             .get("steps")
@@ -8209,8 +9713,10 @@ where
             .cloned()
             .unwrap_or_default();
         let progress = |index: usize, tool_id: &str, status: &str, created: Vec<&str>| {
-            let _ = self.append_event(
+            let _ = self.append_event_for_run(
                 &session_id,
+                session_epoch,
+                &truncated,
                 "progress_card",
                 json!({"run_id": run_id, "plan_id": plan_id, "step_index": index, "tool_id": tool_id,
                     "status": status, "code": null, "created_task_ids": created}),
@@ -8221,7 +9727,7 @@ where
         for (index, step) in steps.iter().enumerate() {
             let tool_id = step.get("tool_id").and_then(Value::as_str).unwrap_or("");
             let input = step.get("input").cloned().unwrap_or(Value::Null);
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.is_run_stale(&session_id, session_epoch, &truncated) {
                 status = "cancelled";
                 break;
             }
@@ -8250,8 +9756,16 @@ where
             };
             let landed = parked.state.executor.take_created_tasks();
             if !landed.is_empty() {
-                self.note_agent_tasks(&session_id, &landed);
-                self.announce_activity(&[session_id.as_str()]);
+                if truncated.load(Ordering::Acquire) {
+                    if cancel_tasks_on_truncate.load(Ordering::Acquire) {
+                        for tid in &landed {
+                            let _ = self.cancel_agent_task(tid);
+                        }
+                    }
+                } else {
+                    self.note_agent_tasks(&session_id, &landed);
+                    self.announce_activity(&[session_id.as_str()]);
+                }
             }
             match outcome {
                 Ok(mut summary) => {
@@ -8267,7 +9781,9 @@ where
                         vec![]
                     };
                     progress(index, tool_id, "done", created);
-                    if tool_id == "working_aoi_set" {
+                    if tool_id == "working_aoi_set"
+                        && !self.is_run_stale(&session_id, session_epoch, &truncated)
+                    {
                         let persisted_aoi = if input.get("clear") == Some(&json!(true)) {
                             json!({"state": "none"})
                         } else {
@@ -8276,11 +9792,16 @@ where
                                 .or_else(|_| self.service.application_working_aoi())
                                 .unwrap_or_else(|_| summary.clone())
                         };
-                        let _ = self.update_workspace_state(&session_id, |ws| {
-                            ws.session_id = session_id.clone();
-                            ws.initialized = true;
-                            ws.working_aoi = persisted_aoi;
-                        });
+                        let _ = self.update_workspace_state_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            |ws| {
+                                ws.session_id = session_id.clone();
+                                ws.initialized = true;
+                                ws.working_aoi = persisted_aoi;
+                            },
+                        );
                         let state_str = summary
                             .get("state")
                             .and_then(Value::as_str)
@@ -8296,8 +9817,10 @@ where
                             .and_then(|arr| {
                                 arr.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()
                             });
-                        let _ = self.append_event(
+                        let _ = self.append_event_for_run(
                             &session_id,
+                            session_epoch,
+                            &truncated,
                             "workspace_sync",
                             json!({
                                 "run_id": run_id,
@@ -8306,19 +9829,26 @@ where
                                 "bbox": bbox,
                             }),
                         );
-                        self.notify(AgentHostNotification::AoiChanged {
-                            session_id: session_id.clone(),
-                            run_id: run_id.clone(),
-                            state: state_str,
-                            display_name,
-                            bbox,
-                        });
+                        self.notify_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            AgentHostNotification::AoiChanged {
+                                session_id: session_id.clone(),
+                                run_id: run_id.clone(),
+                                state: state_str,
+                                display_name,
+                                bbox,
+                            },
+                        );
                     } else if tool_id == "search_start"
                         && summary.get("stage").and_then(Value::as_str) == Some("done")
                     {
                         self.record_search_batch(
                             &session_id,
                             &run_id,
+                            session_epoch,
+                            &truncated,
                             &summary,
                             &mut parked.state.writer,
                         );
@@ -8354,8 +9884,10 @@ where
                 }
                 Err(ExecutionError::Plan(PlanError::Expired)) => {
                     progress(index, tool_id, "expired", vec![]);
-                    let _ = self.append_event(
+                    let _ = self.append_event_for_run(
                         &session_id,
+                        session_epoch,
+                        &truncated,
                         "error",
                         json!({"run_id": run_id, "code": "plan_expired", "status": null, "plan_id": plan_id}),
                     );
@@ -8381,16 +9913,23 @@ where
                 }
             }
         }
-        if status == "cancelled" {
+        if status == "cancelled"
+            || cancel.is_cancelled()
+            || truncated.load(Ordering::Acquire)
+        {
             let _ = self
                 .service
                 .with_store(|store| store.expire_agent_plan(&plan_id));
-            let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-            let _ = self.append_event(
-                &session_id,
-                "error",
-                json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
-            );
+            if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+                let _ = self.append_event_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    "error",
+                    json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                );
+            }
             return;
         }
         self.resume(
@@ -8404,13 +9943,278 @@ where
         let Parked {
             mut state, call_id, ..
         } = parked;
+        if self.is_run_stale(&state.session_id, state.session_epoch, &state.truncated) {
+            return;
+        }
         state.checkpoint.pending_call = None;
         state.checkpoint.messages.push(Message {
             role: "tool".into(),
             content: json!({"id": call_id, "result": privacy::scrub(&result)}).to_string(),
         });
+        if let Some(pos) = state
+            .checkpoint
+            .messages
+            .iter()
+            .rposition(|m| m.role == "assistant_tool_calls")
+        {
+            let tail_all_tools = state.checkpoint.messages[pos + 1..]
+                .iter()
+                .all(|m| m.role == "tool");
+            if tail_all_tools {
+                let expected_ids: Vec<String> = serde_json::from_str::<Value>(
+                    &state.checkpoint.messages[pos].content,
+                )
+                .ok()
+                .and_then(|v| v.get("tool_calls").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+                let mut got_ids = std::collections::HashSet::new();
+                for tool_msg in &state.checkpoint.messages[pos + 1..] {
+                    if let Ok(v) = serde_json::from_str::<Value>(&tool_msg.content) {
+                        if let Some(id) = v.get("id").and_then(Value::as_str) {
+                            got_ids.insert(id.to_owned());
+                        }
+                    }
+                }
+                for sibling_id in expected_ids {
+                    if !got_ids.contains(&sibling_id) {
+                        let placeholder = json!({
+                            "status": "skipped_after_interrupt",
+                            "note_zh": "因同轮需要优先等待用户确认或答复，此并列工具调用未继续执行。"
+                        });
+                        state.checkpoint.messages.push(Message {
+                            role: "tool".into(),
+                            content: json!({"id": sibling_id, "result": placeholder}).to_string(),
+                        });
+                    }
+                }
+            }
+        }
         state.checkpoint.tool_results.push(result);
         self.drive(state, cancel);
+    }
+
+    /// Submits user answers (or dismissal) to a parked `ask_user_question` prompt
+    /// and resumes the exact same run in-place.
+    pub fn question_answer(
+        self: &Arc<Self>,
+        question_id: &str,
+        answers: Value,
+        dismissed: bool,
+    ) -> Result<Value, HostError> {
+        if !valid_id(question_id) {
+            return Err(HostError::Invalid);
+        }
+        let (mut parked, _caller_guard) = self.take_parked_question(question_id)?;
+        let session_id = parked.state.session_id.clone();
+        let run_id = parked.state.run_id.clone();
+        let session_epoch = parked.state.session_epoch;
+        let truncated = Arc::clone(&parked.state.truncated);
+        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            return Err(HostError::NotFound);
+        }
+
+        let mut payload = match &parked.kind {
+            ParkedKind::Question { payload, .. } => payload.clone(),
+            ParkedKind::Plan { .. } => return Err(HostError::Invalid),
+        };
+        let question_items: Vec<Value> = payload
+            .get("questions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let (status_str, normalized_answers, summary_zh, tool_result) = if dismissed {
+            let summary = "用户跳过了此问题".to_owned();
+            let result = json!({
+                "question_id": question_id,
+                "status": "dismissed",
+                "dismissed": true,
+                "answers": [],
+                "answer_summary_zh": summary,
+            });
+            ("dismissed", Vec::new(), summary, result)
+        } else {
+            let raw_list: Vec<Value> = match answers {
+                Value::Array(items) => items,
+                Value::Object(_) => vec![answers],
+                _ => {
+                    self.restore_parked(parked);
+                    return Err(HostError::Invalid);
+                }
+            };
+            if raw_list.is_empty() || raw_list.len() > 4 {
+                self.restore_parked(parked);
+                return Err(HostError::Invalid);
+            }
+            let mut normalized: Vec<insar_core::AgentQuestionAnswer> =
+                Vec::with_capacity(raw_list.len());
+            let mut summary_parts: Vec<String> = Vec::new();
+            for item_val in raw_list {
+                let parsed: insar_core::AgentQuestionAnswer =
+                    match serde_json::from_value(item_val) {
+                        Ok(ans) => ans,
+                        Err(_) => {
+                            self.restore_parked(parked);
+                            return Err(HostError::Invalid);
+                        }
+                    };
+                let qid = parsed.question_id.trim().to_owned();
+                if qid.is_empty() || qid.chars().count() > 64 {
+                    self.restore_parked(parked);
+                    return Err(HostError::Invalid);
+                }
+                let matched_question = if question_items.is_empty() {
+                    None
+                } else {
+                    match question_items
+                        .iter()
+                        .find(|q| q.get("id").and_then(Value::as_str) == Some(qid.as_str()))
+                    {
+                        Some(found) => Some(found),
+                        None => {
+                            self.restore_parked(parked);
+                            return Err(HostError::Invalid);
+                        }
+                    }
+                };
+                let mut clean_values = Vec::new();
+                for v in parsed.values.iter().take(8) {
+                    let s = sanitize_user_question_text(v, 160);
+                    if !s.trim().is_empty() && !clean_values.contains(&s) {
+                        clean_values.push(s);
+                    }
+                }
+                let mut clean_labels = Vec::new();
+                for l in parsed.labels_zh.iter().take(8) {
+                    let s = sanitize_user_question_text(l, 120);
+                    if !s.trim().is_empty() && !clean_labels.contains(&s) {
+                        clean_labels.push(s);
+                    }
+                }
+                if clean_labels.is_empty() && !clean_values.is_empty() {
+                    if let Some(q_obj) = matched_question {
+                        if let Some(opts) = q_obj.get("options").and_then(Value::as_array) {
+                            for val in &clean_values {
+                                if let Some(lbl) = opts.iter().find_map(|o| {
+                                    (o.get("value").and_then(Value::as_str) == Some(val.as_str()))
+                                        .then(|| o.get("label_zh").and_then(Value::as_str))
+                                        .flatten()
+                                }) {
+                                    clean_labels.push(sanitize_user_question_text(lbl, 120));
+                                }
+                            }
+                        }
+                    }
+                }
+                let allow_custom = matched_question
+                    .and_then(|q| q.get("allow_custom").and_then(Value::as_bool))
+                    .unwrap_or(true);
+                let clean_custom = parsed
+                    .custom_text
+                    .as_deref()
+                    .map(|raw| sanitize_user_question_text(raw, 240))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| allow_custom && !s.is_empty());
+
+                if clean_values.is_empty() && clean_labels.is_empty() && clean_custom.is_none() {
+                    continue;
+                }
+
+                let mut segs: Vec<String> = Vec::new();
+                if !clean_labels.is_empty() {
+                    segs.push(clean_labels.join("、"));
+                } else if !clean_values.is_empty() {
+                    segs.push(clean_values.join("、"));
+                }
+                if let Some(ref custom) = clean_custom {
+                    segs.push(format!("补充: {custom}"));
+                }
+                let body = segs.join("；");
+                if !body.is_empty() {
+                    let prefix = matched_question
+                        .and_then(|q| q.get("header_zh").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|h| question_items.len() > 1 && !h.is_empty());
+                    if let Some(h) = prefix {
+                        summary_parts.push(format!("{h}: {body}"));
+                    } else {
+                        summary_parts.push(body);
+                    }
+                }
+
+                normalized.push(insar_core::AgentQuestionAnswer {
+                    question_id: qid,
+                    values: clean_values,
+                    labels_zh: clean_labels,
+                    custom_text: clean_custom,
+                });
+            }
+            if normalized.is_empty() {
+                self.restore_parked(parked);
+                return Err(HostError::Invalid);
+            }
+            let summary = sanitize_user_question_text(&summary_parts.join(" | "), 240);
+            let result = json!({
+                "question_id": question_id,
+                "status": "answered",
+                "dismissed": false,
+                "answers": normalized,
+                "answer_summary_zh": summary,
+            });
+            ("answered", normalized, summary, result)
+        };
+
+        if let ParkedKind::Question {
+            payload: ref mut parked_payload,
+            ..
+        } = parked.kind
+        {
+            parked_payload["status"] = json!(status_str);
+            parked_payload["answers"] = serde_json::to_value(&normalized_answers)?;
+            parked_payload["answer_summary_zh"] = json!(summary_zh);
+            payload = parked_payload.clone();
+        }
+        let _ = self.trace(
+            &mut parked.state.writer,
+            "tool_result",
+            &json!({
+                "tool_id": "ask_user_question",
+                "question_id": question_id,
+                "status": status_str,
+                "answer_count": normalized_answers.len(),
+            }),
+        );
+        let _ = self.append_event_for_run(
+            &session_id,
+            session_epoch,
+            &truncated,
+            "question_card",
+            payload.clone(),
+        );
+
+        let cancel = self.cancel_token(&run_id);
+        if cancel.is_cancelled() || self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+            }
+            return Err(HostError::NotFound);
+        }
+
+        let host = Arc::clone(self);
+        let spawn_guard = WorkerDoneGuard::acquire(
+            &parked.state.worker_done,
+            &parked.state.truncated,
+            &parked.state.run_dir,
+        );
+        std::thread::spawn(move || {
+            let _guard = spawn_guard;
+            host.resume(parked, tool_result, cancel);
+        });
+        payload["ok"] = json!(true);
+        Ok(payload)
     }
 
     fn humanize_store_ref_label(&self, store: &TaskStore, kind: &str, id: &str) -> Option<String> {
@@ -8490,6 +10294,11 @@ where
         reasoning_text: &str,
         thinking_ms: Option<u64>,
     ) -> Result<(), HostError> {
+        let session_epoch = state.session_epoch;
+        let truncated = Arc::clone(&state.truncated);
+        if self.is_run_stale(&state.session_id, session_epoch, &truncated) {
+            return Ok(());
+        }
         let broken_json = {
             let trimmed = answer.text.trim_start();
             !structured && (trimmed.starts_with('{') || trimmed.starts_with("```json"))
@@ -8638,11 +10447,17 @@ where
             answer_trace["thinking_ms"] = json!(thinking_ms);
             answer_trace["reasoning_chars"] = json!(clean_thinking.chars().count());
         }
+        if self.is_run_stale(&state.session_id, session_epoch, &truncated) {
+            return Ok(());
+        }
         state.writer.append("answer", &answer_trace)?;
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let closing_text = answer.text.clone();
         self.seal(state, "completed", Some(&closing_text), true)?;
+        if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            return Ok(());
+        }
         let claims: Vec<Value> = checked
             .claims
             .iter()
@@ -8674,8 +10489,14 @@ where
             conclusion_payload["thinking_text"] = json!(clean_thinking);
             conclusion_payload["thinking_ms"] = json!(thinking_ms);
         }
-        self.append_event(&session_id, "conclusion", conclusion_payload)?;
-        self.clear_resume_checkpoint(&session_id);
+        self.append_event_for_run(
+            &session_id,
+            session_epoch,
+            &truncated,
+            "conclusion",
+            conclusion_payload,
+        )?;
+        self.clear_resume_checkpoint_for_run(&session_id, session_epoch, &truncated);
         Ok(())
     }
 
@@ -8696,21 +10517,49 @@ where
         };
         if let Some(parked) = parked {
             let session_id = parked.state.session_id.clone();
-            let parked_plan = parked.plan_id.clone();
-            // Seal even when the plan cannot be marked expired (as a cancel
-            // during execution does): the run is no longer parked, so its
-            // card can never be approved, and no running row or busy session
-            // may be left behind.
-            let _ = self
-                .service
-                .with_store(|store| store.expire_agent_plan(&parked.plan_id));
-            let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-            self.append_event(
-                &session_id,
-                "error",
-                json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": parked_plan}),
-            )?;
-            sealed?;
+            let session_epoch = parked.state.session_epoch;
+            let truncated = Arc::clone(&parked.state.truncated);
+            match parked.kind {
+                ParkedKind::Plan { plan_id } => {
+                    // Seal even when the plan cannot be marked expired (as a cancel
+                    // during execution does): the run is no longer parked, so its
+                    // card can never be approved, and no running row or busy session
+                    // may be left behind.
+                    let _ = self
+                        .service
+                        .with_store(|store| store.expire_agent_plan(&plan_id));
+                    let sealed =
+                        self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                    )?;
+                    sealed?;
+                }
+                ParkedKind::Question { mut payload, .. } => {
+                    payload["status"] = json!("cancelled");
+                    let _ = self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "question_card",
+                        payload,
+                    );
+                    let sealed =
+                        self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                    )?;
+                    sealed?;
+                }
+            }
         }
         Ok(true)
     }
@@ -9465,5 +11314,33 @@ mod tests {
             "output_filename": "hefei_buf.geojson",
             "params": { "DISTANCE": 500 }
         })));
+    }
+
+    #[test]
+    fn admin_code_variant_case_and_leaf_stem_handles_english_nominatim_names() {
+        assert_eq!(
+            normalize_admin_code_variants("DataV:341200"),
+            vec!["DataV:341200".to_owned(), "341200".to_owned()]
+        );
+        assert_eq!(
+            normalize_admin_code_variants("OSM:999001"),
+            vec!["OSM:999001".to_owned(), "999001".to_owned()]
+        );
+        assert_eq!(
+            normalize_admin_code_variants("  NOMINATIM:relation-123  "),
+            vec![
+                "NOMINATIM:relation-123".to_owned(),
+                "relation-123".to_owned(),
+            ]
+        );
+
+        let (_leaf, en_stem) = extract_leaf_admin_stem("Hefei, Anhui, China");
+        assert_eq!(en_stem, "Hefei");
+
+        let (_leaf, zh_stem) = extract_leaf_admin_stem("安徽省阜阳市");
+        assert_eq!(zh_stem, "阜阳");
+
+        let (_leaf, slash_stem) = extract_leaf_admin_stem("中国/安徽省/合肥市");
+        assert_eq!(slash_stem, "合肥");
     }
 }

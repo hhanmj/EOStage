@@ -72,6 +72,12 @@ fn default_asf_cached_search_request_max_cache_age_seconds() -> u64 {
 fn default_sidecar_response_terminal() -> bool {
     true
 }
+fn default_agent_question_item_allow_custom() -> bool {
+    true
+}
+fn default_agent_question_card_payload_allow_custom() -> bool {
+    true
+}
 fn default_agent_channel_view_reasoning_mode() -> AgentReasoningMode {
     AgentReasoningMode::Off
 }
@@ -7228,12 +7234,95 @@ impl AgentQuestionOption {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum AgentQuestionStatus {
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "answered")]
+    Answered,
+    #[serde(rename = "dismissed")]
+    Dismissed,
+    #[serde(rename = "superseded")]
+    Superseded,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentQuestionItem {
+    pub id: String,
+    #[serde(default)]
+    pub header_zh: Option<String>,
+    pub question_zh: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_agent_question_item_allow_custom")]
+    pub allow_custom: bool,
+    pub options: Vec<AgentQuestionOption>,
+}
+
+impl AgentQuestionItem {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.chars().count() < 1 {
+            return Err("id is too short".to_string());
+        }
+        if self.question_zh.chars().count() < 1 {
+            return Err("question_zh is too short".to_string());
+        }
+        for (index, value) in self.options.iter().enumerate() {
+            let value_path = format!("{}[{}]", "options", index);
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentQuestionAnswer {
+    pub question_id: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub labels_zh: Vec<String>,
+    #[serde(default)]
+    pub custom_text: Option<String>,
+}
+
+impl AgentQuestionAnswer {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.question_id.chars().count() < 1 {
+            return Err("question_id is too short".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentQuestionCardPayload {
     pub run_id: String,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    #[serde(default)]
+    pub title_zh: Option<String>,
     pub question_zh: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default = "default_agent_question_card_payload_allow_custom")]
+    pub allow_custom: bool,
     pub options: Vec<AgentQuestionOption>,
+    #[serde(default)]
+    pub status: Option<AgentQuestionStatus>,
+    #[serde(default)]
+    pub questions: Option<Vec<AgentQuestionItem>>,
+    #[serde(default)]
+    pub answers: Option<Vec<AgentQuestionAnswer>>,
+    #[serde(default)]
+    pub answer_summary_zh: Option<String>,
 }
 
 impl AgentQuestionCardPayload {
@@ -7249,6 +7338,22 @@ impl AgentQuestionCardPayload {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", value_path, error))?;
+        }
+        if let Some(value) = &self.questions {
+            for (index, value) in value.iter().enumerate() {
+                let value_path = format!("{}[{}]", "questions", index);
+                value
+                    .validate()
+                    .map_err(|error| format!("{}.{}", value_path, error))?;
+            }
+        }
+        if let Some(value) = &self.answers {
+            for (index, value) in value.iter().enumerate() {
+                let value_path = format!("{}[{}]", "answers", index);
+                value
+                    .validate()
+                    .map_err(|error| format!("{}.{}", value_path, error))?;
+            }
         }
         Ok(())
     }

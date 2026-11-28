@@ -48,6 +48,11 @@ import { formatBytes, truncateMiddle } from "@/shell/api/rowProjection";
 import { failureReasonLine, taskCardSizeLine, pauseReasonLine } from "@/shell/api/taskCardLogic";
 import { explainActionError } from "@/shell/api/errorExplanations";
 import { resolveAccountActionFromError } from "@/shell/api/opticalCreateError";
+import {
+  detectMissingComponentsFromError,
+  type RequiredRuntimeComponentId,
+  type RuntimeComponentPromptReason,
+} from "@/lib/runtimeComponentRequirement";
 import { openTaskOutputErrorText, resolveTaskActionErrorText } from "@/shell/api/taskActionFlow";
 import { resolveDownloadDrawerEscapeAction } from "@/shell/api/drawerEscapeLogic";
 import { isSettingsModalOpen } from "@/shell/api/settingsModalLayer";
@@ -143,6 +148,10 @@ export interface DesktopDownloadDrawerProps {
   pendingPreparations?: readonly DesktopPendingDownloadPreparation[];
   onDismissPreparation?: (id: string) => void;
   onConfigureAccount?: (accountId?: AccountId) => void;
+  onInstallRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason
+  ) => void;
   /** 抽屉右上角「进入完整下载中心」入口；未提供时不渲染。 */
   onOpenFullPage?: () => void;
 }
@@ -185,6 +194,7 @@ export function DesktopDownloadDrawer({
   pendingPreparations = [],
   onDismissPreparation,
   onConfigureAccount,
+  onInstallRuntimeComponents,
   onOpenFullPage,
 }: DesktopDownloadDrawerProps) {
   const { t } = useI18n();
@@ -996,6 +1006,7 @@ export function DesktopDownloadDrawer({
               onOpenFolder={onOpenFolder}
               onResume={() => handleResume(selectedTaskDetail.task_id)}
               onConfigureAccount={onConfigureAccount}
+              onInstallRuntimeComponents={onInstallRuntimeComponents}
               newTaskPolicy={newTaskPolicy}
               onHistoricalMutationApplied={async () => {
                 await reloadTasks();
@@ -1115,21 +1126,40 @@ export function DesktopDownloadDrawer({
                             />
                           </div>
                         )}
-                        {prep.status === "failed" && prep.error && (
-                          <div role="alert" className="rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text">
-                            <p className="break-words">{prep.error}</p>
-                            {prep.actionAccountId && onConfigureAccount && (
-                              <button
-                                type="button"
-                                data-testid="prep-configure-account-btn"
-                                onClick={() => onConfigureAccount(prep.actionAccountId ?? undefined)}
-                                className="mt-2 inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
-                              >
-                                {prep.actionLabel || t("accounts.loginCard.openSettings")}
-                              </button>
-                            )}
-                          </div>
-                        )}
+                        {prep.status === "failed" && prep.error && (() => {
+                          const missingRuntimeComponents = onInstallRuntimeComponents
+                            ? detectMissingComponentsFromError(prep.error, { sourceDatumOrDataset: prep.title })
+                            : [];
+                          return (
+                            <div role="alert" className="rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text space-y-2">
+                              <p className="break-words">{prep.error}</p>
+                              {(missingRuntimeComponents.length > 0 || (prep.actionAccountId && onConfigureAccount)) && (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
+                                    <button
+                                      type="button"
+                                      data-testid="prep-install-runtime-btn"
+                                      onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
+                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                                    >
+                                      {t("shell.runtimeComponentPrompt.installBtn")}
+                                    </button>
+                                  )}
+                                  {prep.actionAccountId && onConfigureAccount && (
+                                    <button
+                                      type="button"
+                                      data-testid="prep-configure-account-btn"
+                                      onClick={() => onConfigureAccount(prep.actionAccountId ?? undefined)}
+                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                                    >
+                                      {prep.actionLabel || t("accounts.loginCard.openSettings")}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     ))}
                     {queueRows.map(({ task, companions }) => {
@@ -1154,6 +1184,7 @@ export function DesktopDownloadDrawer({
                           onOrbitAction={handleOrbitAction}
                           onOrbitAnnouncement={setOrbitAnnouncement}
                           onConfigureAccount={onConfigureAccount}
+                          onInstallRuntimeComponents={onInstallRuntimeComponents}
                         />
                       );
                       return companions.length > 0 ? (
@@ -1240,6 +1271,7 @@ export function DesktopDownloadDrawer({
                           onOrbitAction={handleOrbitAction}
                           onOrbitAnnouncement={setOrbitAnnouncement}
                           onConfigureAccount={onConfigureAccount}
+                          onInstallRuntimeComponents={onInstallRuntimeComponents}
                         />
                       );
                       return (
@@ -1467,7 +1499,7 @@ export function DesktopDownloadDrawer({
       role="dialog"
       aria-modal="true"
       aria-label={t("downloads.drawer.title")}
-      className="fixed inset-0 z-[2500] flex justify-end bg-black/20 select-none"
+      className="fixed inset-0 z-[2500] flex justify-end bg-black/20"
       onClick={onClose}
     >
       {panelBody}
@@ -1502,6 +1534,10 @@ export interface TaskCardProps {
   onOrbitAction?: typeof orbitItemAction;
   onOrbitAnnouncement?: (message: string) => void;
   onConfigureAccount?: (accountId?: AccountId) => void;
+  onInstallRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason
+  ) => void;
 }
 
 export function TaskCard({
@@ -1514,6 +1550,7 @@ export function TaskCard({
   onOpenFolder,
   onCancel,
   onConfigureAccount,
+  onInstallRuntimeComponents,
 }: TaskCardProps) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
@@ -1617,29 +1654,58 @@ export function TaskCard({
 
         {/* 失败时的简短提示 */}
         {task.status === "failed" && task.error && (() => {
+          const errorCode =
+            (typeof task.error === "object" ? task.error?.code : undefined) ??
+            task.failure?.codes?.[0];
+          const errorMessage = typeof task.error === "string" ? task.error : task.error?.message_zh;
           const accountAction = resolveAccountActionFromError(
             {
-              code: typeof task.error === "object" ? task.error?.code : undefined,
+              code: errorCode,
               needs_account: typeof task.error === "object" ? task.error?.needs_account : undefined,
-              message_zh: typeof task.error === "string" ? task.error : task.error?.message_zh,
+              message_zh: errorMessage,
               error: task.provider || task.source_provider_id || task.dataset,
             },
             task.dataset || task.provider || task.source_provider_id,
           );
+          const missingRuntimeComponents = onInstallRuntimeComponents
+            ? detectMissingComponentsFromError(
+                {
+                  code: errorCode,
+                  message_zh: errorMessage,
+                  detail: task.failure,
+                  error: task.error,
+                },
+                { sourceDatumOrDataset: task.dataset || task.name },
+              )
+            : [];
           return (
             <div className="rounded-sp-sm bg-sp-danger-bg p-2 text-xs text-sp-danger-text space-y-2">
               <div className="break-words">
                 {typeof task.error === "string" ? task.error : task.error.message_zh}
               </div>
-              {accountAction.actionAccountId && onConfigureAccount && (
-                <button
-                  type="button"
-                  data-testid="task-configure-account-btn"
-                  onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
-                  className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
-                >
-                  {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
-                </button>
+              {(missingRuntimeComponents.length > 0 || (accountAction.actionAccountId && onConfigureAccount)) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
+                    <button
+                      type="button"
+                      data-testid="task-install-runtime-btn"
+                      onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
+                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                    >
+                      {t("shell.runtimeComponentPrompt.installBtn")}
+                    </button>
+                  )}
+                  {accountAction.actionAccountId && onConfigureAccount && (
+                    <button
+                      type="button"
+                      data-testid="task-configure-account-btn"
+                      onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
+                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                    >
+                      {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -1843,6 +1909,7 @@ export function TaskDetailView({
   onOpenFolder,
   onResume,
   onConfigureAccount,
+  onInstallRuntimeComponents,
   onHistoricalMutationApplied,
   newTaskPolicy,
 }: {
@@ -1852,6 +1919,10 @@ export function TaskDetailView({
   onOpenFolder?: (task: TaskOutputRef) => void | Promise<void>;
   onResume?: () => void | Promise<void>;
   onConfigureAccount?: (accountId?: AccountId) => void;
+  onInstallRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason
+  ) => void;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
 }) {
@@ -2033,6 +2104,21 @@ export function TaskDetailView({
             },
             task.dataset || task.provider || task.source_provider_id,
           );
+          const missingRuntimeComponents = onInstallRuntimeComponents
+            ? detectMissingComponentsFromError(
+                {
+                  code:
+                    (typeof task.error === "object" ? task.error?.code : undefined) ??
+                    task.failure?.codes?.[0],
+                  primary: reason.primary,
+                  secondary: reason.secondary,
+                  message_zh: typeof task.error === "string" ? task.error : task.error?.message_zh,
+                  detail: task.failure,
+                  error: task.error,
+                },
+                { sourceDatumOrDataset: task.dataset || task.name },
+              )
+            : [];
           return (
             <div className="pt-2 border-t border-sp-divider">
               <div className="text-xs font-semibold text-sp-danger-text mb-1">
@@ -2043,15 +2129,29 @@ export function TaskDetailView({
                 {reason.secondary && (
                   <div className="mt-1 text-xs opacity-90">{reason.secondary}</div>
                 )}
-                {accountAction.actionAccountId && onConfigureAccount && (
-                  <button
-                    type="button"
-                    data-testid="task-configure-account-btn"
-                    onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
-                    className="mt-2 inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
-                  >
-                    {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
-                  </button>
+                {(missingRuntimeComponents.length > 0 || (accountAction.actionAccountId && onConfigureAccount)) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
+                      <button
+                        type="button"
+                        data-testid="task-install-runtime-btn"
+                        onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
+                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                      >
+                        {t("shell.runtimeComponentPrompt.installBtn")}
+                      </button>
+                    )}
+                    {accountAction.actionAccountId && onConfigureAccount && (
+                      <button
+                        type="button"
+                        data-testid="task-configure-account-btn"
+                        onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
+                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                      >
+                        {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

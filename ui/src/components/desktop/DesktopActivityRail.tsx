@@ -1115,7 +1115,7 @@ export function DesktopActivityRail({
       onPointerLeave={() => setHoveredNavIdx(null)}
       style={{ width: `${navStyleWidth}px` }}
       className={cn(
-        "sp-quiet-sidebar relative z-40 flex h-full shrink-0 flex-col bg-transparent select-none dark:bg-transparent",
+        "sp-quiet-sidebar relative z-40 flex h-full shrink-0 flex-col bg-transparent dark:bg-transparent",
         inboxOpen || helpOpen || accountMenuOpen ? "overflow-visible" : "overflow-hidden",
         navMotionClass
       )}
@@ -1188,7 +1188,7 @@ export function DesktopActivityRail({
             <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5" data-testid="rail-settings-grouped-nav">
               {SETTINGS_GROUPS.map((group) => (
                 <div key={group.key} data-settings-group={group.key} className="flex flex-col gap-0.5">
-                  <div className="px-2.5 py-1 text-xs font-semibold text-[#71717a] select-none">
+                  <div className="px-2.5 py-1 text-xs font-semibold text-[#71717a]">
                     {t(group.labelKey)}
                   </div>
                   {group.items.map((item) => {

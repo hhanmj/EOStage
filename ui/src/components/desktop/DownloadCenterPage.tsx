@@ -2,6 +2,10 @@ import React from "react";
 import { DesktopDownloadDrawer, type DesktopPendingDownloadPreparation, type TaskOutputRef } from "./DesktopDownloadDrawer";
 import type { AccountId, ApplicationTask } from "@/shell/api/types";
 import type { DownloadLayout } from "@/lib/generated/v3-contracts";
+import type {
+  RequiredRuntimeComponentId,
+  RuntimeComponentPromptReason,
+} from "@/lib/runtimeComponentRequirement";
 
 export interface DownloadCenterPageProps {
   tasks?: ApplicationTask[];
@@ -16,6 +20,10 @@ export interface DownloadCenterPageProps {
   pendingPreparations?: readonly DesktopPendingDownloadPreparation[];
   onDismissPreparation?: (id: string) => void;
   onConfigureAccount?: (accountId?: AccountId) => void;
+  onInstallRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason
+  ) => void;
 }
 
 export function DownloadCenterPage({
@@ -27,6 +35,7 @@ export function DownloadCenterPage({
   pendingPreparations,
   onDismissPreparation,
   onConfigureAccount,
+  onInstallRuntimeComponents,
 }: DownloadCenterPageProps) {
   return (
     <div className="flex h-full w-full min-w-0 flex-1 overflow-hidden bg-sp-surface">
@@ -41,6 +50,7 @@ export function DownloadCenterPage({
         pendingPreparations={pendingPreparations}
         onDismissPreparation={onDismissPreparation}
         onConfigureAccount={onConfigureAccount}
+        onInstallRuntimeComponents={onInstallRuntimeComponents}
       />
     </div>
   );

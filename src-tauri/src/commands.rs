@@ -2409,6 +2409,7 @@ fn optical_derived_error_code(reason: &str) -> Option<&'static str> {
         "OPTICAL_SOURCE_REVISION_CONFLICT",
         "OPTICAL_DERIVED_SCENE_COUNT_INVALID",
         "OPTICAL_READBACK_VERIFY_FAILED",
+        "GIS_ENGINE_UNAVAILABLE",
     ]
     .into_iter()
     .find(|code| reason.contains(code))
@@ -4178,6 +4179,26 @@ pub async fn agent_plan_reject(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Submits user answers (or dismissal) to a parked `ask_user_question` prompt and resumes the same run.
+#[tauri::command]
+pub async fn agent_question_answer(
+    window: tauri::WebviewWindow,
+    question_id: String,
+    answers: serde_json::Value,
+    dismissed: Option<bool>,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .question_answer(&question_id, answers, dismissed.unwrap_or(false))
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 #[tauri::command]
 pub async fn agent_run_cancel(
     window: tauri::WebviewWindow,
@@ -4230,29 +4251,33 @@ pub async fn agent_session_work(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
-/// Truncates a session stream before `before_seq` (for turn edit/revert) and optionally restores pre-turn AOI.
+/// Truncates a session stream before `before_seq` (for turn edit/revert) and optionally restores pre-turn workspace state and cancels dropped runs' active downloads.
 #[tauri::command]
 pub async fn agent_session_truncate(
     window: tauri::WebviewWindow,
     session_id: String,
     before_seq: u64,
     restore_aoi: Option<bool>,
+    restore_workspace: Option<bool>,
 ) -> Result<crate::agent::SessionTruncateResult, ShellError> {
     validate_application_window(&window)?;
+    let restore = restore_workspace.or(restore_aoi).unwrap_or(true);
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let out = app
             .state::<AgentHostState>()
             .host()?
-            .session_truncate(&session_id, before_seq, restore_aoi.unwrap_or(true))
+            .session_truncate(&session_id, before_seq, restore)
             .map_err(agent_error)?;
-        if out.aoi_restored {
+        if out.aoi_restored || out.workspace_restored {
             crate::emit_host_event(
                 &app,
                 "workbench:aoi-changed",
                 serde_json::json!({
                     "session_id": session_id,
                     "updated_by": "agent_revert",
+                    "workspace_restored": out.workspace_restored,
+                    "cancelled_task_ids": out.cancelled_task_ids,
                 }),
             );
         }
@@ -5205,10 +5230,19 @@ pub async fn application_runtime_component_install(
     request: crate::application::RuntimeComponentInstallRequest,
 ) -> Result<crate::application::RuntimeComponentInstallResult, ShellError> {
     validate_application_window(&window)?;
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::application::install_runtime_component(&request).map_err(|err| {
+        let result = crate::application::install_runtime_component(&request).map_err(|err| {
             ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_INSTALL_FAILED", err)
-        })
+        })?;
+        if matches!(
+            request.component_id.trim(),
+            "native-gis-runtime" | "vertical-grid-egm96" | "vertical-grid-egm2008"
+        ) {
+            let state = app.state::<ApplicationServiceState>();
+            state.refresh_native_gis_runtime();
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -8769,6 +8803,24 @@ pub fn dispatch_macos_cdp_command(
                 )),
             }
         }
+        "agent_question_answer" => {
+            let arg_question_id: String = extract_cdp_arg(args, "question_id", "questionId")?;
+            let arg_answers: serde_json::Value = extract_cdp_arg(args, "answers", "answers")?;
+            let arg_dismissed: Option<bool> = extract_cdp_arg(args, "dismissed", "dismissed")?;
+            match tauri::async_runtime::block_on(agent_question_answer(
+                window.clone(),
+                arg_question_id,
+                arg_answers,
+                arg_dismissed,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
         "agent_run_cancel" => {
             let arg_run_id: String = extract_cdp_arg(args, "run_id", "runId")?;
             match tauri::async_runtime::block_on(agent_run_cancel(window.clone(), arg_run_id)) {
@@ -8807,11 +8859,14 @@ pub fn dispatch_macos_cdp_command(
             let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
             let arg_before_seq: u64 = extract_cdp_arg(args, "before_seq", "beforeSeq")?;
             let arg_restore_aoi: Option<bool> = extract_cdp_arg(args, "restore_aoi", "restoreAoi")?;
+            let arg_restore_workspace: Option<bool> =
+                extract_cdp_arg(args, "restore_workspace", "restoreWorkspace")?;
             match tauri::async_runtime::block_on(agent_session_truncate(
                 window.clone(),
                 arg_session_id,
                 arg_before_seq,
                 arg_restore_aoi,
+                arg_restore_workspace,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

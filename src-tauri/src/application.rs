@@ -79,8 +79,17 @@ impl insar_application_service::DemOperationPort for CompatWorkerOperationPort {
 }
 
 struct NativeGisOperationPort {
-    engine: LazyNativeGisEngine,
+    engine: Arc<std::sync::RwLock<LazyNativeGisEngine>>,
     store_path: Option<PathBuf>,
+}
+
+impl NativeGisOperationPort {
+    fn snapshot_engine(&self) -> LazyNativeGisEngine {
+        self.engine
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 fn native_optical_derived_execute(
@@ -132,6 +141,10 @@ mod native_dem_progress_tests;
 mod native_dem_provider_output_tests;
 
 impl insar_application_service::DemOperationPort for NativeGisOperationPort {
+    fn is_native_gis_available(&self) -> Option<bool> {
+        Some(self.snapshot_engine().is_discovered())
+    }
+
     fn call_with_transfer_progress(
         &self,
         operation: &str,
@@ -139,11 +152,12 @@ impl insar_application_service::DemOperationPort for NativeGisOperationPort {
         interrupted: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(insar_application_service::DemTransferEvent),
     ) -> Result<serde_json::Value, String> {
+        let engine = self.snapshot_engine();
         if operation == "dem_download" {
-            native_dem_download_with_progress(&self.engine, &payload, interrupted, progress)
+            native_dem_download_with_progress(&engine, &payload, interrupted, progress)
         } else if operation == "optical_derived_execute" {
             native_optical_derived_execute(
-                &self.engine,
+                &engine,
                 self.store_path.as_deref(),
                 &payload,
                 interrupted,
@@ -159,19 +173,20 @@ impl insar_application_service::DemOperationPort for NativeGisOperationPort {
         operation: &str,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        let engine = self.snapshot_engine();
         match operation {
             "dem_inspect" => {
                 let path = payload_path(&payload, "path")?;
-                self.engine
+                engine
                     .inspect_dem(path)
                     .map_err(|error| format!("{}: {}", error.code().as_str(), error))
             }
             "dem_prepare_sarscape" => native_dem_plan(&payload),
-            "dem_download" => native_dem_download(&self.engine, &payload),
-            "dem_finalize_windows" => native_dem_finalize_windows(&self.engine, &payload),
-            "dem_convert" => native_dem_convert(&self.engine, &payload),
+            "dem_download" => native_dem_download(&engine, &payload),
+            "dem_finalize_windows" => native_dem_finalize_windows(&engine, &payload),
+            "dem_convert" => native_dem_convert(&engine, &payload),
             "optical_derived_execute" => native_optical_derived_execute(
-                &self.engine,
+                &engine,
                 self.store_path.as_deref(),
                 &payload,
                 &|| false,
@@ -435,6 +450,22 @@ fn native_dem_download_with_progress(
             estimate.width, estimate.height
         ));
     }
+    if payload
+        .get("convert")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && payload
+            .get("window_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1)
+            <= 1
+        && !engine.is_discovered()
+    {
+        return Err(
+            "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或 SARscape 格式"
+                .to_owned(),
+        );
+    }
     let sources = {
         #[cfg(test)]
         {
@@ -680,29 +711,24 @@ fn native_dem_download_with_progress(
             .unwrap_or(1)
             <= 1
     {
-        if engine.is_discovered() {
-            let source_vertical_datum = native_dem_source_vertical_datum(payload)?;
-            let conversion = native_dem_convert(
-                engine,
-                &serde_json::json!({
-                    "input_path": input,
-                    "output_root": output_root,
-                    "source_vertical_datum": source_vertical_datum,
-                    "output_mode": "sarscape",
-                }),
-            )?;
-            if let Some(object) = result.as_object_mut() {
-                object.insert("conversion".to_owned(), conversion);
-            }
-        } else if let Some(object) = result.as_object_mut() {
-            object.insert(
-                "conversion_skipped".to_owned(),
-                serde_json::Value::Bool(true),
+        if !engine.is_discovered() {
+            return Err(
+                "GIS_ENGINE_UNAVAILABLE: 本地地理读写组件未安装，无法将 DEM 转换为 WGS84 椭球高或 SARscape 格式"
+                    .to_owned(),
             );
-            object.insert(
-                "conversion_skipped_reason".to_owned(),
-                serde_json::Value::String("native_gis_missing".to_owned()),
-            );
+        }
+        let source_vertical_datum = native_dem_source_vertical_datum(payload)?;
+        let conversion = native_dem_convert(
+            engine,
+            &serde_json::json!({
+                "input_path": input,
+                "output_root": output_root,
+                "source_vertical_datum": source_vertical_datum,
+                "output_mode": "sarscape",
+            }),
+        )?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("conversion".to_owned(), conversion);
         }
     }
     Ok(result)
@@ -3087,7 +3113,7 @@ fn native_dem_stem(input: &Path) -> String {
 pub fn native_gis_capability_observations(
     engine: &LazyNativeGisEngine,
 ) -> insar_application_service::CapabilityRuntimeObservations {
-    let mut bindings = vec![
+    let bindings = [
         "dem-provider.copernicus-aws.v1",
         "dem-provider.fabdem-public.v1",
         "dem-provider.gem15-public.v1",
@@ -3095,23 +3121,43 @@ pub fn native_gis_capability_observations(
         "dem-provider.opentopography.v1",
         "lpdaac.aster-gdem.v3",
     ];
-    if engine.is_discovered() {
-        bindings.push("dem-provider.user-local.v1");
-    }
-    bindings.into_iter().fold(
+    let mut observations = bindings.into_iter().fold(
         insar_application_service::CapabilityRuntimeObservations::default(),
         |observations, binding| {
             observations
                 .with_build(binding, insar_core::BuildCapabilityState::Available)
                 .with_runtime(binding, insar_core::RuntimeReadinessState::Ready)
         },
-    )
+    );
+    if engine.is_discovered() {
+        observations = observations
+            .with_build(
+                "dem-provider.user-local.v1",
+                insar_core::BuildCapabilityState::Available,
+            )
+            .with_runtime(
+                "dem-provider.user-local.v1",
+                insar_core::RuntimeReadinessState::Ready,
+            );
+    } else {
+        observations = observations
+            .with_build(
+                "dem-provider.user-local.v1",
+                insar_core::BuildCapabilityState::Unavailable,
+            )
+            .with_runtime(
+                "dem-provider.user-local.v1",
+                insar_core::RuntimeReadinessState::NotReady,
+            );
+    }
+    observations
 }
 /// Tauri owns the host adapter, while the Application Service owns the one
 /// Store connection. Construction is lazy, but the normal desktop state is
 /// always the business runtime; there is no foundation/provider-ready split.
 pub struct ApplicationServiceState {
     service: Arc<ApplicationService>,
+    native_gis_runtime: Option<Arc<std::sync::RwLock<LazyNativeGisEngine>>>,
     /// Shared handle to the smoke-only loopback catalogue so the host can
     /// expose the exact search query the provider received. None outside the
     /// packaged UI-smoke mode.
@@ -3158,6 +3204,7 @@ impl ApplicationServiceState {
             service: Arc::new(ApplicationService::new(
                 ApplicationServiceConfig::business_store(path),
             )),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3179,18 +3226,39 @@ impl ApplicationServiceState {
                 .expect("auth revoke acceptance requires an isolated canonical hand-test Store"),
             None => config,
         };
+        let shared_engine = Arc::new(std::sync::RwLock::new(engine));
         Self {
             service: Arc::new(ApplicationService::with_dem_operation_port(
                 config,
                 Arc::new(NativeGisOperationPort {
-                    engine,
+                    engine: Arc::clone(&shared_engine),
                     store_path: Some(store_path_for_port),
                 }),
             )),
+            native_gis_runtime: Some(shared_engine),
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Hot-refresh the product-owned Native GIS runtime and capability
+    /// observations in-process after on-demand installation without restarting.
+    pub fn refresh_native_gis_runtime(&self) -> bool {
+        self.refresh_native_gis_runtime_with(LazyNativeGisEngine::discover_product())
+    }
+
+    pub(crate) fn refresh_native_gis_runtime_with(&self, fresh: LazyNativeGisEngine) -> bool {
+        let discovered = fresh.is_discovered();
+        let observations = native_gis_capability_observations(&fresh);
+        if let Some(lock) = &self.native_gis_runtime {
+            if let Ok(mut guard) = lock.write() {
+                *guard = fresh;
+            }
+        }
+        self.service
+            .update_capability_runtime_observations(observations);
+        discovered
     }
 
     pub fn with_offline_smoke_store_path_and_runtime_observations_and_compat_worker(
@@ -3210,6 +3278,7 @@ impl ApplicationServiceState {
                 )
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -3241,6 +3310,7 @@ impl ApplicationServiceState {
                 )
                 .attach_dem_operation_port(Arc::new(CompatWorkerOperationPort { worker })),
             ),
+            native_gis_runtime: None,
             ui_smoke_catalog: Some(catalog),
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5210,6 +5280,7 @@ mod tests {
             service: Arc::new(insar_application_service::ApplicationService::new(
                 ApplicationServiceConfig::store(path.clone()),
             )),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5272,6 +5343,7 @@ mod tests {
             service: Arc::new(insar_application_service::ApplicationService::new(
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5293,6 +5365,7 @@ mod tests {
             service: Arc::new(insar_application_service::ApplicationService::new(
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5362,6 +5435,7 @@ mod tests {
             service: Arc::new(insar_application_service::ApplicationService::new(
                 ApplicationServiceConfig::business_store(path.clone()),
             )),
+            native_gis_runtime: None,
             ui_smoke_catalog: None,
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
@@ -5476,6 +5550,58 @@ pub struct RuntimeComponentsReport {
     pub components: Vec<RuntimeComponentItem>,
 }
 
+fn is_directory_writable(dir: &std::path::Path) -> bool {
+    let mut existing = Some(dir);
+    let anchor = loop {
+        match existing {
+            Some(p) if p.is_dir() => break Some(p),
+            Some(p) => existing = p.parent(),
+            None => break None,
+        }
+    };
+    let Some(anchor) = anchor else {
+        return false;
+    };
+    let probe = anchor.join(format!(
+        ".eostage-write-probe-{}-{}",
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn has_any_installed_runtime_component(root: &std::path::Path) -> bool {
+    root.join("components-manifest.json").is_file()
+        || root.join("runtime/gis/manifest.json").is_file()
+        || root.join("runtime/gis").is_dir()
+        || root.join("runtime/vertical-grids").is_dir()
+        || root.join("runtime/compat-worker").is_dir()
+        || root.join("runtime/whitebox-cli").is_dir()
+        || root.join("runtime/duckdb-cli").is_dir()
+        || root.join("runtime/rustgis-cli").is_dir()
+}
+
+fn is_macos_app_bundle_readonly_dir(dir: &std::path::Path) -> bool {
+    let name = dir.file_name().and_then(|s| s.to_str());
+    matches!(name, Some("MacOS" | "Resources"))
+        && dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("Contents")
+}
+
 pub fn discover_runtime_root() -> std::path::PathBuf {
     if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
         let env_path = std::path::PathBuf::from(env_root);
@@ -5504,37 +5630,48 @@ pub fn discover_runtime_root() -> std::path::PathBuf {
     {
         for ancestor in base.ancestors().take(7) {
             let macos_resources = ancestor.join("Resources");
-            if macos_resources.join("components-manifest.json").is_file()
-                || macos_resources.join("runtime/gis").is_dir()
-                || macos_resources.join("runtime/vertical-grids").is_dir()
-                || macos_resources.join("runtime/compat-worker").is_dir()
-            {
+            if has_any_installed_runtime_component(&macos_resources) {
                 return macos_resources;
             }
-            if ancestor.join("components-manifest.json").is_file()
-                || ancestor.join("runtime/gis").is_dir()
-                || ancestor.join("runtime/vertical-grids").is_dir()
-                || ancestor.join("runtime/compat-worker").is_dir()
-            {
+            if has_any_installed_runtime_component(ancestor) {
                 return ancestor.to_path_buf();
             }
         }
     }
 
+    // Preserve workspace/dev root discovery for tests & local _hub_dist even when
+    // runtime/gis is not built locally yet.
     for base in [exe_dir.as_ref(), current_dir.as_ref()]
         .into_iter()
         .flatten()
     {
-        if base.join("runtime").is_dir()
-            || base.join("packaging/component_manifest.v3.json").is_file()
-        {
-            return base.to_path_buf();
+        for ancestor in base.ancestors().take(5) {
+            if ancestor.join("packaging/component_manifest.v3.json").is_file() {
+                return ancestor.to_path_buf();
+            }
         }
     }
 
-    exe_dir
-        .or(current_dir)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    let user_root = insar_gis::default_user_runtime_root();
+    if has_any_installed_runtime_component(&user_root) {
+        return user_root;
+    }
+
+    if let Some(dir) = exe_dir.as_ref() {
+        if !is_macos_app_bundle_readonly_dir(dir) && is_directory_writable(dir) {
+            return dir.clone();
+        }
+    }
+
+    user_root
+}
+
+pub fn discover_writable_runtime_root() -> std::path::PathBuf {
+    let primary = discover_runtime_root();
+    if !is_macos_app_bundle_readonly_dir(&primary) && is_directory_writable(&primary) {
+        return primary;
+    }
+    insar_gis::default_user_runtime_root()
 }
 
 /// Resolve an installed native component executable across Windows (`.exe`),
@@ -5558,9 +5695,35 @@ pub(crate) fn resolve_component_binary(
     None
 }
 
+fn merge_runtime_component_reports(
+    primary: &mut RuntimeComponentsReport,
+    secondary: &RuntimeComponentsReport,
+) {
+    primary.manifest_found |= secondary.manifest_found;
+    for item in &mut primary.components {
+        if item.id == "eostage-core" || item.status != "missing" {
+            continue;
+        }
+        if let Some(found) = secondary
+            .components
+            .iter()
+            .find(|cand| cand.id == item.id && cand.status != "missing")
+        {
+            *item = found.clone();
+        }
+    }
+}
+
 pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
     let root = discover_runtime_root();
-    inspect_runtime_components_at(&root)
+    let mut report = inspect_runtime_components_at(&root)?;
+    let user_root = insar_gis::default_user_runtime_root();
+    if user_root != root {
+        if let Ok(user_report) = inspect_runtime_components_at(&user_root) {
+            merge_runtime_component_reports(&mut report, &user_report);
+        }
+    }
+    Ok(report)
 }
 
 pub fn inspect_runtime_components_at(
@@ -5720,7 +5883,7 @@ pub fn inspect_runtime_components_at(
             .map(|r| r.readiness("EGM96"));
         let is_valid_tif = is_tiff_header(f);
         let (status, verified, detail) = match manifest_check {
-            Some(insar_gis::VerticalGridReadiness::Ready) => (
+            Some(insar_gis::VerticalGridReadiness::Ready) if is_valid_tif => (
                 "ready".to_string(),
                 true,
                 format!(
@@ -5790,7 +5953,7 @@ pub fn inspect_runtime_components_at(
             .map(|r| r.readiness("EGM2008"));
         let is_valid_tif = is_tiff_header(f);
         let (status, verified, detail) = match manifest_check {
-            Some(insar_gis::VerticalGridReadiness::Ready) => (
+            Some(insar_gis::VerticalGridReadiness::Ready) if is_valid_tif => (
                 "ready".to_string(),
                 true,
                 format!(
@@ -8790,7 +8953,7 @@ fn download_component_with_plan(
 pub fn install_runtime_component(
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
-    let root = discover_runtime_root();
+    let root = discover_writable_runtime_root();
     install_runtime_component_at(&root, request)
 }
 
@@ -9016,6 +9179,205 @@ fn find_first_file_with_extension(dir: &std::path::Path, ext: &str) -> Option<st
     None
 }
 
+fn compute_file_sha256_and_len(path: &std::path::Path) -> std::io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 256 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
+fn official_vertical_grid_manifest_entry(
+    component_id: &str,
+    tif_path: &std::path::Path,
+) -> Option<serde_json::Value> {
+    let (sha256, len) = compute_file_sha256_and_len(tif_path).ok()?;
+    match component_id {
+        "vertical-grid-egm96"
+            if len == 2_710_815
+                && sha256.eq_ignore_ascii_case(
+                    "db493027562c9b004d7220fa881f5603adada4e1c5029b933fa7de4547b0e78d",
+                ) =>
+        {
+            Some(serde_json::json!({
+                "grid_id": "egm96-global",
+                "model": "EGM96",
+                "vertical_crs": "EPSG:5773",
+                "target_vertical_crs": "EPSG:5773",
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": "egm96/us_nga_egm96_15.tif",
+                "version": "NGA EGM96 GeoTIFF converted from egm96_15.gtx; TIFF date 2019-12-27",
+                "source": "NGA EGM96 GeoTIFF converted from egm96_15.gtx; source README retained in third_party_cacheproj-grid",
+                "sha256": "db493027562c9b004d7220fa881f5603adada4e1c5029b933fa7de4547b0e78d",
+                "expected_bytes": 2_710_815_u64,
+                "coverage": "global; 90S to 90N; 180W to 180E",
+                "resolution": "15 arc-minute; 0.25 degree",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": [
+                    "WGS84_ELLIPSOID_TO_EGM96",
+                    "EGM96_TO_WGS84_ELLIPSOID"
+                ]
+            }))
+        }
+        "vertical-grid-egm2008"
+            if len == 80_585_622
+                && sha256.eq_ignore_ascii_case(
+                    "4191d471eefebf24091b56dbc604353cb3b8cf8cc70e448bb9ae56a272bef17a",
+                ) =>
+        {
+            Some(serde_json::json!({
+                "grid_id": "egm2008-global",
+                "model": "EGM2008",
+                "vertical_crs": "EPSG:3855",
+                "target_vertical_crs": "EPSG:3855",
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": "egm2008/us_nga_egm08_25.tif",
+                "version": "NGA EGM2008 GeoTIFF converted from egm08_25.gtx; TIFF date 2019-12-27",
+                "source": "NGA EGM2008 GeoTIFF converted from egm08_25.gtx; source README retained in third_party_cacheproj-grid",
+                "sha256": "4191d471eefebf24091b56dbc604353cb3b8cf8cc70e448bb9ae56a272bef17a",
+                "expected_bytes": 80_585_622_u64,
+                "coverage": "global; 90S to 90N; 180W to 180E",
+                "resolution": "2.5 arc-minute; 1/24 degree",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": [
+                    "WGS84_ELLIPSOID_TO_EGM2008",
+                    "EGM2008_TO_WGS84_ELLIPSOID"
+                ]
+            }))
+        }
+        _ => None,
+    }
+}
+
+struct MergedManifestBackup {
+    updated: bool,
+    had_old_manifest: bool,
+    backup_manifest: std::path::PathBuf,
+}
+
+fn prepare_and_merge_vertical_grid_manifest(
+    target_manifest: &std::path::Path,
+    staging_dir: &std::path::Path,
+    component_id: &str,
+    staged_tif: &std::path::Path,
+) -> Result<MergedManifestBackup, String> {
+    let backup_manifest = target_manifest.with_extension("json.old");
+    let _ = std::fs::remove_file(&backup_manifest);
+    let target_model = if component_id == "vertical-grid-egm96" {
+        "EGM96"
+    } else {
+        "EGM2008"
+    };
+
+    let staged_manifest_candidates = [
+        staging_dir.join("manifest.json"),
+        unwrap_single_subdir(staging_dir).join("manifest.json"),
+    ];
+    let mut incoming_entries: Vec<serde_json::Value> = Vec::new();
+    for cand in staged_manifest_candidates {
+        if cand.is_file() {
+            if let Ok(raw) = std::fs::read(&cand) {
+                if let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice(&raw) {
+                    for entry in arr {
+                        let matches_model = entry
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|m| m.eq_ignore_ascii_case(target_model));
+                        if matches_model {
+                            incoming_entries.push(entry);
+                        }
+                    }
+                    if !incoming_entries.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if incoming_entries.is_empty() {
+        if let Some(official) = official_vertical_grid_manifest_entry(component_id, staged_tif) {
+            incoming_entries.push(official);
+        }
+    }
+    if incoming_entries.is_empty() {
+        return Ok(MergedManifestBackup {
+            updated: false,
+            had_old_manifest: false,
+            backup_manifest,
+        });
+    }
+
+    let had_old_manifest = target_manifest.is_file();
+    let mut merged: Vec<serde_json::Value> = if had_old_manifest {
+        let raw = std::fs::read(target_manifest)
+            .map_err(|e| format!("VERTICAL_GRID_MANIFEST_READ_FAILED: {e}"))?;
+        std::fs::copy(target_manifest, &backup_manifest)
+            .map_err(|e| format!("VERTICAL_GRID_MANIFEST_BACKUP_FAILED: {e}"))?;
+        match serde_json::from_slice(&raw) {
+            Ok(serde_json::Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    for entry in incoming_entries {
+        let model_upper = entry
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or(target_model)
+            .to_ascii_uppercase();
+        if let Some(slot) = merged.iter_mut().find(|existing| {
+            existing
+                .get("model")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case(&model_upper))
+        }) {
+            *slot = entry;
+        } else {
+            merged.push(entry);
+        }
+    }
+
+    let encoded = serde_json::to_vec_pretty(&serde_json::Value::Array(merged))
+        .map_err(|e| format!("VERTICAL_GRID_MANIFEST_SERIALIZE_FAILED: {e}"))?;
+    if let Err(err) = std::fs::write(target_manifest, encoded) {
+        if had_old_manifest {
+            let _ = std::fs::rename(&backup_manifest, target_manifest);
+        } else {
+            let _ = std::fs::remove_file(target_manifest);
+        }
+        return Err(format!("VERTICAL_GRID_MANIFEST_WRITE_FAILED: {err}"));
+    }
+
+    Ok(MergedManifestBackup {
+        updated: true,
+        had_old_manifest,
+        backup_manifest,
+    })
+}
+
 fn install_vertical_grid_staged(
     root: &std::path::Path,
     component_id: &str,
@@ -9061,36 +9423,40 @@ fn install_vertical_grid_staged(
             .map_err(|e| format!("VERTICAL_GRID_BACKUP_FAILED: {e}"))?;
     }
 
-    // Also backup and optionally update manifest.json if the zip includes one AND none exists yet
     let target_manifest = vg_dir.join("manifest.json");
-    let staged_manifest = staging_dir.join("manifest.json");
-    let installed_manifest = if !target_manifest.is_file() && staged_manifest.is_file() {
-        let _ = std::fs::copy(&staged_manifest, &target_manifest);
-        true
-    } else {
-        false
+    let manifest_backup = match prepare_and_merge_vertical_grid_manifest(
+        &target_manifest,
+        staging_dir,
+        component_id,
+        &staged_tif,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            if had_old_tif {
+                let _ = std::fs::rename(&backup_tif, &target_tif);
+            }
+            return Err(err);
+        }
     };
 
-    if let Err(err) = std::fs::copy(&staged_tif, &target_tif) {
-        if had_old_tif {
-            let _ = std::fs::rename(&backup_tif, &target_tif);
-        }
-        if installed_manifest {
-            let _ = std::fs::remove_file(&target_manifest);
-        }
-        return Err(format!("VERTICAL_GRID_APPLY_FAILED: {e}", e = err));
-    }
-
-    // Post-install self-check via inspect_runtime_components_at
     let rollback_vertical_grid = || {
         let _ = std::fs::remove_file(&target_tif);
         if had_old_tif {
             let _ = std::fs::rename(&backup_tif, &target_tif);
         }
-        if installed_manifest {
-            let _ = std::fs::remove_file(&target_manifest);
+        if manifest_backup.updated {
+            if manifest_backup.had_old_manifest {
+                let _ = std::fs::rename(&manifest_backup.backup_manifest, &target_manifest);
+            } else {
+                let _ = std::fs::remove_file(&target_manifest);
+            }
         }
     };
+
+    if let Err(err) = std::fs::copy(&staged_tif, &target_tif) {
+        rollback_vertical_grid();
+        return Err(format!("VERTICAL_GRID_APPLY_FAILED: {e}", e = err));
+    }
 
     let report = match inspect_runtime_components_at(root) {
         Ok(report) => report,
@@ -9107,6 +9473,9 @@ fn install_vertical_grid_staged(
     match verified_item {
         Some(item) => {
             let _ = std::fs::remove_file(&backup_tif);
+            if manifest_backup.updated {
+                let _ = std::fs::remove_file(&manifest_backup.backup_manifest);
+            }
             Ok(RuntimeComponentInstallResult {
                 ok: true,
                 component_id: component_id.to_string(),
@@ -9410,6 +9779,22 @@ pub fn resolve_app_data_dir(state: &ApplicationServiceState) -> std::path::PathB
 }
 
 pub fn discover_runtime_plugins_dir() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let exe_plugins = exe_dir.join("runtime").join("plugins");
+            if exe_plugins.is_dir() {
+                return exe_plugins;
+            }
+            let resources_plugins = exe_dir
+                .parent()
+                .map(|p| p.join("Resources").join("runtime").join("plugins"));
+            if let Some(res_dir) = resources_plugins {
+                if res_dir.is_dir() {
+                    return res_dir;
+                }
+            }
+        }
+    }
     let rt_root = discover_runtime_root();
     let cand1 = rt_root.join("runtime").join("plugins");
     if cand1.is_dir() {
@@ -14322,6 +14707,186 @@ mod extension_hub_and_component_install_tests {
         assert!(out_dem.is_file());
         assert!(work_dir.join("COP30_dem__tile_a.tif").is_file());
         assert!(work_dir.join("COP30_dem__tile_b.tif").is_file());
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn runtime_gis_hot_refresh_unlocks_local_dem_without_restart() {
+        let state_root = temp_test_root("hot-refresh-state");
+        let gis_root = temp_test_root("hot-refresh-gis");
+        std::fs::write(
+            gis_root.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "runtime_id": "hot-refresh-test-runtime",
+                "gdal_version": "3.10.0",
+                "proj_version": "9.5.1",
+                "gdal_library": "bin/gdal.dll",
+                "proj_library": "bin/proj.dll",
+                "proj_data_dir": "share/proj",
+                "gdal_data_dir": "share/gdal",
+                "proj_network": "disabled",
+                "drivers": ["GTiff", "ENVI"],
+                "files": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let initial_lazy = LazyNativeGisEngine::unavailable();
+        let initial_obs = native_gis_capability_observations(&initial_lazy);
+        let state = ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
+            state_root.join("tasks.sqlite3"),
+            initial_obs,
+            initial_lazy,
+        );
+
+        let before = state
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .expect("capability query succeeds")
+            .expect("local capability");
+        assert_ne!(
+            before.projection.state,
+            insar_core::EffectiveCapabilityState::Executable
+        );
+
+        let installed_lazy =
+            LazyNativeGisEngine::from_product_root(&gis_root).expect("manifest identity");
+        assert!(state.refresh_native_gis_runtime_with(installed_lazy.clone()));
+        assert!(!installed_lazy.is_initialized());
+
+        let after = state
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .expect("capability query succeeds")
+            .expect("local capability");
+        assert_eq!(
+            after.projection.state,
+            insar_core::EffectiveCapabilityState::Executable
+        );
+
+        state.service.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&state_root);
+        let _ = std::fs::remove_dir_all(&gis_root);
+    }
+
+    #[test]
+    fn vertical_grid_install_merges_manifests_across_models_and_rolls_back_cleanly() {
+        let root = temp_test_root("vg-manifest-merge");
+        let build_grid_zip = |path: &std::path::Path, rel_tif: &str, model: &str, epsg: &str, tif_bytes: &[u8]| {
+            let mut hasher = Sha256::new();
+            hasher.update(tif_bytes);
+            let tif_sha = format!("{:x}", hasher.finalize());
+            let manifest = serde_json::json!([{
+                "grid_id": format!("{}-global", model.to_ascii_lowercase()),
+                "model": model,
+                "vertical_crs": epsg,
+                "target_vertical_crs": epsg,
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": rel_tif,
+                "version": "1.0.0",
+                "source": "test-fixture",
+                "sha256": tif_sha,
+                "expected_bytes": tif_bytes.len() as u64,
+                "coverage": "global",
+                "resolution": "test",
+                "license": "Public Domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": [format!("WGS84_ELLIPSOID_TO_{model}")]
+            }]);
+            let file = std::fs::File::create(path).unwrap();
+            let mut z = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file(rel_tif, opts).unwrap();
+            z.write_all(tif_bytes).unwrap();
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            z.finish().unwrap();
+        };
+
+        let tif96 = [b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4];
+        let tif2008 = [b'I', b'I', 42, 0, 8, 0, 0, 0, 5, 6, 7, 8, 9];
+        let zip96 = root.join("egm96.zip");
+        let zip2008 = root.join("egm2008.zip");
+        build_grid_zip(&zip96, "egm96/us_nga_egm96_15.tif", "EGM96", "EPSG:5773", &tif96);
+        build_grid_zip(&zip2008, "egm2008/us_nga_egm08_25.tif", "EGM2008", "EPSG:3855", &tif2008);
+
+        install_runtime_component_at(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "vertical-grid-egm96".to_string(),
+                source: zip96.to_string_lossy().to_string(),
+                expected_sha256: None,
+            },
+        )
+        .expect("egm96 install succeeds");
+
+        install_runtime_component_at(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "vertical-grid-egm2008".to_string(),
+                source: zip2008.to_string_lossy().to_string(),
+                expected_sha256: None,
+            },
+        )
+        .expect("egm2008 install succeeds");
+
+        let registry = insar_gis::VerticalGridRegistry::load(root.join("runtime/vertical-grids"))
+            .expect("merged manifest loads cleanly");
+        assert!(registry.require("EGM96").is_ok());
+        assert!(registry.require("EGM2008").is_ok());
+
+        // Subsequent bad EGM2008 install with mismatched manifest hash must roll back both .tif and manifest.json
+        let bad_zip = root.join("egm2008-bad.zip");
+        build_grid_zip(&bad_zip, "egm2008/us_nga_egm08_25.tif", "EGM2008", "EPSG:3855", b"NOT_A_TIFF");
+        let err = install_runtime_component_at(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "vertical-grid-egm2008".to_string(),
+                source: bad_zip.to_string_lossy().to_string(),
+                expected_sha256: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("RUNTIME_COMPONENT_VERIFY_FAILED"), "{err}");
+
+        let registry_after =
+            insar_gis::VerticalGridRegistry::load(root.join("runtime/vertical-grids"))
+                .expect("rolled-back manifest still valid");
+        assert!(registry_after.require("EGM96").is_ok());
+        assert!(registry_after.require("EGM2008").is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_dem_download_with_convert_true_requires_native_gis_instead_of_skipping() {
+        let work_dir = temp_test_root("dem-convert-nogis");
+        let port = NativeGisOperationPort {
+            engine: Arc::new(std::sync::RwLock::new(LazyNativeGisEngine::unavailable())),
+            store_path: None,
+        };
+        let err = insar_application_service::DemOperationPort::call(
+            &port,
+            "dem_download",
+            serde_json::json!({
+                "provider": "OPENTOPOGRAPHY",
+                "dataset": "COP30",
+                "output_root": work_dir,
+                "input_path": work_dir.join("raw_dem.tif"),
+                "bbox": { "west": 117.0, "south": 31.8, "east": 117.2, "north": 32.0 },
+                "convert": true,
+                "window_count": 1,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("GIS_ENGINE_UNAVAILABLE:"),
+            "convert=true without native GIS must fail explicitly, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

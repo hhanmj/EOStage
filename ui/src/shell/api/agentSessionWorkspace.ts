@@ -869,6 +869,82 @@ export async function upsertAgentSessionBatch(
   });
 }
 
+/**
+ * After `agent_session_truncate`, prunes or clears any search batches that belonged to dropped
+ * runs and reconciles in-memory projection against restored backend state.
+ */
+export function reconcileAgentSessionWorkspaceAfterTruncate(
+  sessionId: string,
+  options: {
+    keptBatchIds: readonly string[];
+    remoteState?: AgentSessionWorkspaceState | null;
+    restoreWorkspace: boolean;
+  }
+): AgentSessionWorkspaceState | null {
+  const sid = sessionId.trim();
+  if (!sid) return null;
+  const cached = memoryWorkspaceBySession.get(sid) ?? null;
+  if (!options.restoreWorkspace) {
+    return cached;
+  }
+  const remote = options.remoteState ?? null;
+  const allowedIds = new Set<string>();
+  for (const id of options.keptBatchIds) {
+    const trimmed = id.trim();
+    if (trimmed) allowedIds.add(trimmed);
+  }
+  if (remote?.batchId) {
+    allowedIds.add(remote.batchId);
+  }
+  const keptBatches = (cached?.batches ?? []).filter((b) => allowedIds.has(b.batchId));
+  if (keptBatches.length === 0) {
+    const cleared: AgentSessionWorkspaceState = {
+      sessionId: sid,
+      workingAoi: remote ? remote.workingAoi : (cached?.workingAoi ?? null),
+      workingGeometry: remote ? remote.workingGeometry : (cached?.workingGeometry ?? null),
+      aoiLabel: remote ? remote.aoiLabel : (cached?.aoiLabel ?? ""),
+      batchId: remote?.batchId ?? null,
+      resourceId: remote?.resourceId ?? null,
+      scenes: [],
+      rowStates: new Map(),
+      batchTotalCount: 0,
+      selectedSceneId: null,
+      batches: [],
+      activeBatchFilter: "all",
+    };
+    memoryWorkspaceBySession.set(sid, cleared);
+    return cleared;
+  }
+  const nextFilter: "all" | string =
+    cached?.activeBatchFilter &&
+    cached.activeBatchFilter !== "all" &&
+    keptBatches.some((b) => b.batchId === cached.activeBatchFilter)
+      ? cached.activeBatchFilter
+      : "all";
+  const projected = projectAgentSessionBatchCollection(keptBatches, nextFilter);
+  const nextSelected =
+    cached?.selectedSceneId &&
+    projected.scenes.some((sc) => sc.scene_id === cached.selectedSceneId)
+      ? cached.selectedSceneId
+      : null;
+  const reconciled: AgentSessionWorkspaceState = {
+    sessionId: sid,
+    workingAoi: remote ? remote.workingAoi : (cached?.workingAoi ?? null),
+    workingGeometry: remote ? remote.workingGeometry : (cached?.workingGeometry ?? null),
+    aoiLabel: remote ? remote.aoiLabel : (cached?.aoiLabel ?? ""),
+    batchId: remote?.batchId ?? projected.activeBatchId,
+    resourceId: remote?.resourceId ?? projected.activeResourceId,
+    scenes: projected.scenes,
+    rowStates: projected.rowStates,
+    batchTotalCount: projected.totalCount,
+    selectedSceneId: nextSelected,
+    batches: keptBatches,
+    activeBatchFilter: projected.activeFilter,
+  };
+  memoryWorkspaceBySession.set(sid, reconciled);
+  return reconciled;
+}
+
 export function setAgentSessionBatchFilter(
   sessionId: string,
   filter: "all" | string

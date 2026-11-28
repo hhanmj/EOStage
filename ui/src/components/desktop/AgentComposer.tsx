@@ -95,6 +95,7 @@ export interface AgentComposerProps {
   value: string;
   onInputChange: (value: string) => void;
   onSubmit: () => void;
+  focusNonce?: number;
   busy?: boolean;
   isRunning?: boolean;
   onStop?: () => void;
@@ -169,6 +170,7 @@ export function AgentComposer({
   value,
   onInputChange,
   onSubmit,
+  focusNonce = 0,
   busy = false,
   isRunning = false,
   onStop,
@@ -359,6 +361,19 @@ export function AgentComposer({
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
+
+  useEffect(() => {
+    if (!focusNonce) return;
+    const timer = setTimeout(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    }, 20);
+    return () => clearTimeout(timer);
+  }, [focusNonce]);
   const attachBtnRef = useRef<HTMLButtonElement | null>(null);
   const attachContainerRef = useRef<HTMLDivElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);

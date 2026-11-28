@@ -311,8 +311,8 @@ export function SettingsModal({
       aria-label={t("settings.dialog.label")}
       className={
         isPage
-          ? "flex h-full w-full min-w-0 bg-sp-surface select-none"
-          : "fixed inset-x-0 bottom-0 top-10 z-[2500] flex bg-sp-canvas select-none"
+          ? "flex h-full w-full min-w-0 bg-sp-surface"
+          : "fixed inset-x-0 bottom-0 top-10 z-[2500] flex bg-sp-canvas"
       }
     >
       {/* 左侧导航栏（220px 侧栏 + 30px 紧凑导航行） */}
@@ -384,14 +384,14 @@ export function SettingsModal({
         <div
           className={cn(
             "mx-auto w-full",
-            isWideCategory ? "max-w-5xl px-6 py-6" : isPage ? "max-w-3xl px-8 py-6" : "max-w-3xl px-8 py-8"
+            isWideCategory ? "max-w-5xl px-6 py-6" : isPage ? "max-w-[820px] px-8 py-6" : "max-w-[820px] px-8 py-8"
           )}
         >
           {activeCategory === "appearance" && (
             <div className="eo-settings-layout" data-testid="appearance-merged-settings">
               {/* EOStage SettingsPageHeader */}
               <div className="eo-settings-page-header">
-                <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+                <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.dialog.appearance")}
                 </h2>
                 {appVersion && (
@@ -403,18 +403,18 @@ export function SettingsModal({
 
               {/* Section 1: 界面主题与排版 (SettingsSection -> SettingsCard -> SettingsCardContent -> SettingsCardRow -> SettingsCardBeard) */}
               <div className="eo-settings-section">
-                <h3 className="text-[14px] font-semibold text-sp-text">{t("settings.dialog.appearanceSectionTitle")}</h3>
+                <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.dialog.appearanceSectionTitle")}</h3>
 
                 <div className="eo-settings-card">
                   <div className="eo-settings-card-content">
                     {/* 主题行 */}
                     <div className="eo-settings-card-row">
-                      <div className="flex flex-wrap items-center justify-between gap-4">
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <h4 className="text-[13px] font-normal text-sp-text">{t("settings.dialog.theme")}</h4>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <h4 className="text-[14px] font-normal text-sp-text">{t("settings.dialog.theme")}</h4>
                           <div className="text-[12.5px] text-sp-text-secondary">{t("settings.dialog.themeDescription")}</div>
                         </div>
-                        <div className="eo-segmented-track" role="group" aria-label={t("settings.dialog.themeSwitch")}>
+                        <div className="eo-segmented-track shrink-0" role="group" aria-label={t("settings.dialog.themeSwitch")}>
                           <button
                             type="button"
                             onClick={() => {
@@ -445,12 +445,12 @@ export function SettingsModal({
 
                     {/* 语言行 */}
                     <div className="eo-settings-card-row">
-                      <div className="flex flex-wrap items-center justify-between gap-4">
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <h4 className="text-[13px] font-normal text-sp-text">{t("settings.language.label")}</h4>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <h4 className="text-[14px] font-normal text-sp-text">{t("settings.language.label")}</h4>
                           <div className="text-[12.5px] text-sp-text-secondary">{t("settings.dialog.languageDescription")}</div>
                         </div>
-                        <div className="eo-segmented-track" role="group" aria-label={t("settings.language.label")}>
+                        <div className="eo-segmented-track shrink-0" role="group" aria-label={t("settings.language.label")}>
                           {LOCALES.map((language: Locale) => (
                             <button
                               key={language}
@@ -469,16 +469,16 @@ export function SettingsModal({
 
                     {/* 字号行（支持 小/标准/大/特大 预设与步进输入框即时全局缩放） */}
                     <div className="eo-settings-card-row">
-                      <div className="flex flex-wrap items-center justify-between gap-4">
-                        <div className="flex min-w-0 flex-col gap-1">
-                          <h4 className="text-[13px] font-normal text-sp-text" title={t("settings.dialog.fontSizeHint")}>
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                          <h4 className="text-[14px] font-normal text-sp-text" title={t("settings.dialog.fontSizeHint")}>
                             {t("settings.dialog.fontSize")}
                           </h4>
                           <div className="text-[12.5px] text-sp-text-secondary">
                             {t("settings.dialog.fontSizeDescription", { min: MIN_SHELL_FONT_SIZE, max: MAX_SHELL_FONT_SIZE })}
                           </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex shrink-0 items-center gap-2">
                           <div
                             className="eo-segmented-track"
                             role="group"
@@ -495,14 +495,14 @@ export function SettingsModal({
                                   aria-pressed={isActivePreset}
                                   data-active={isActivePreset}
                                   onClick={() => commitFontSize(String(preset.px))}
-                                  className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-3 text-[13px] cursor-pointer"
+                                  className="eo-segmented-pill h-[26px] justify-center whitespace-nowrap px-2 text-[13px] cursor-pointer"
                                 >
                                   <span>{t(preset.labelKey)}</span>
                                 </button>
                               );
                             })}
                           </div>
-                          <div className="eo-settings-stepper">
+                          <div className="eo-settings-stepper shrink-0">
                             <button
                               type="button"
                               disabled={currentResolvedFontSize <= MIN_SHELL_FONT_SIZE}
@@ -581,7 +581,7 @@ export function SettingsModal({
           {activeCategory === "runtime_tools" && (
             <div className="eo-settings-layout" data-testid="runtime-tools-settings-tab">
               <div className="eo-settings-page-header">
-                <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+                <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.categories.runtimeTools")}
                 </h2>
               </div>
@@ -594,7 +594,7 @@ export function SettingsModal({
           {activeCategory === "usage_stats" && (
             <div className="eo-settings-layout" data-testid="usage-stats-settings-tab">
               <div className="eo-settings-page-header">
-                <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+                <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.categories.usageStats")}
                 </h2>
                 <button
@@ -799,7 +799,7 @@ export function SettingsModal({
           {activeCategory === "storage" && (
             <div className="eo-settings-layout">
               <div className="eo-settings-page-header">
-                <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+                <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.dialog.storageTitle")}
                 </h2>
               </div>
@@ -812,7 +812,7 @@ export function SettingsModal({
           {activeCategory === "network" && (
             <div className="eo-settings-layout">
               <div className="eo-settings-page-header">
-                <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+                <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
                   {t("settings.dialog.transferTitle")}
                 </h2>
               </div>
@@ -851,15 +851,15 @@ function BusySendSettingsSection() {
 
   return (
     <div className="eo-settings-section" data-testid="busy-send-settings-section">
-      <h3 className="text-[14px] font-semibold text-sp-text">
+      <h3 className="text-[13px] font-semibold text-sp-text-secondary">
         {t("settings.busySend.title")}
       </h3>
 
       <div className="eo-settings-card">
         <div className="eo-settings-card-content">
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="text-[12.5px] text-sp-text-secondary">
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1 text-[12.5px] text-sp-text-secondary">
                 {t("settings.busySend.description")}
               </div>
 

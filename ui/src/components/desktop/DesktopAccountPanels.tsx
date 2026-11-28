@@ -130,14 +130,9 @@ export function CredentialInputField({
   return (
     <div>
       <div className="mb-1 flex items-center justify-between gap-2 text-[13px]">
-        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <label htmlFor={id} className="inline-flex items-center flex-wrap gap-2 text-[13px] text-sp-text-secondary">
             <span className="whitespace-nowrap">{label}</span>
-            {saved && (
-              <span className="inline-flex items-center rounded-full bg-sp-success-bg px-2 py-1 text-xs font-normal leading-none text-sp-success-text whitespace-nowrap shrink-0">
-                {t("accounts.fields.saved")}
-              </span>
-            )}
           </label>
           {labelAccessory}
         </div>
@@ -350,7 +345,7 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
       <PanelActions provider="CDSE" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
         clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.state.status === "saved"} saveError={actionError ?? autoSave.state.error} verification={verification} />
+      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -432,12 +427,12 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
     <div className="space-y-3" data-provider-session-panel="usgs">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <CredentialInputField provider="USGS" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={configured} />
-        <CredentialInputField provider="USGS" label="Application Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" labelAccessory={<AccountPortalLinkButton target="usgs_token" onError={setActionError} />} />
+        <CredentialInputField provider="USGS" label="Application Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" labelAccessory={<AccountPortalLinkButton target="usgs_token" variant="text" onError={setActionError} />} />
       </div>
       <PanelActions provider="USGS" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
         clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.state.status === "saved"} saveError={actionError ?? autoSave.state.error} verification={verification} />
+      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -521,7 +516,7 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
       <PanelActions provider="Bhoonidhi" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
         clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.state.status === "saved"} saveError={actionError ?? autoSave.state.error} verification={verification} />
+      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }
@@ -648,7 +643,7 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
         ))}
       </div>
       {mode === "token" ? (
-        <CredentialInputField provider="Earthdata" label="Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" labelAccessory={<AccountPortalLinkButton target="earthdata_token" onError={setActionError} />} />
+        <CredentialInputField provider="Earthdata" label="Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" labelAccessory={<AccountPortalLinkButton target="earthdata_token" variant="text" onError={setActionError} />} />
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <CredentialInputField provider="Earthdata" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={hasSavedLogin} />
@@ -658,7 +653,7 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
       <PanelActions provider="Earthdata" verifyLabel={t("accounts.verify")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
         clearDisabled={locked || autoSave.state.status === "saving" || !configured} />
-      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.state.status === "saved"} saveError={actionError ?? autoSave.state.error} verification={verification} />
+      <PanelFeedback saving={autoSave.state.status === "saving"} saved={autoSave.savedNoticeVisible} saveError={actionError ?? autoSave.state.error} verification={verification} />
     </div>
   );
 }

@@ -28,10 +28,10 @@ import {
   type Spring1D,
 } from "@/lib/springDropdownMotion";
 import type {
+  StreamGoalManifestItem,
   StreamItem,
   StreamPlanCardItem,
   StreamProgressCardItem,
-  StreamToolGroupItem,
 } from "@/shell/api/agentStreamLogic";
 import { projectPlanStepStatus } from "@/shell/api/agentConversationLogic";
 import { resolveAgentToolDisplayName } from "@/shell/api/agentLogic";
@@ -51,6 +51,7 @@ export interface DerivedTaskProgressStep {
 
 export interface DerivedTurnTaskProgress {
   turnKey: string;
+  title?: string;
   steps: DerivedTaskProgressStep[];
   doneCount: number;
   totalCount: number;
@@ -89,11 +90,48 @@ export function deriveTurnTaskProgress(
   const isTurnSettled =
     hasTerminalEvent && (!activeRunId || activeRunId !== turnRunId);
 
+  let latestGoal: StreamGoalManifestItem | null = null;
   let latestPlan: StreamPlanCardItem | null = null;
   let latestProgress: StreamProgressCardItem | null = null;
   for (const it of slice) {
+    if (it.kind === "goal_manifest") latestGoal = it;
     if (it.kind === "plan_card") latestPlan = it;
     if (it.kind === "progress_card") latestProgress = it;
+  }
+
+  if (latestGoal && latestGoal.items.length >= 2) {
+    let assignedRunning = false;
+    const isActivelyRunning = !isTurnSettled && activeRunId === turnRunId;
+    const steps: DerivedTaskProgressStep[] = latestGoal.items.map((item) => {
+      let status: TaskProgressStepStatus = "pending";
+      if (item.status === "ready") {
+        status = "done";
+      } else if (item.status === "capability_missing") {
+        status = "failed";
+      } else if (item.status === "pending" && isActivelyRunning && !assignedRunning) {
+        status = "running";
+        assignedRunning = true;
+      }
+      return {
+        id: item.item_id,
+        label: item.label_zh,
+        status,
+      };
+    });
+
+    const doneCount = steps.filter((s) => s.status === "done").length;
+    const hasRunning = steps.some((s) => s.status === "running");
+    const hasFailed = steps.some((s) => s.status === "failed");
+    return {
+      turnKey: `goal:${turnRunId}`,
+      title: latestGoal.title_zh?.trim() || "任务进度",
+      steps,
+      doneCount,
+      totalCount: steps.length,
+      hasRunning,
+      hasFailed,
+      isTurnSettled,
+    };
   }
 
   if (latestPlan && latestPlan.steps.length >= 2) {
@@ -126,6 +164,7 @@ export function deriveTurnTaskProgress(
     const hasFailed = steps.some((s) => s.status === "failed");
     return {
       turnKey: `plan:${latestPlan.plan_id}`,
+      title: "执行计划",
       steps,
       doneCount,
       totalCount: steps.length,
@@ -135,43 +174,7 @@ export function deriveTurnTaskProgress(
     };
   }
 
-  const rounds = slice
-    .filter((it): it is StreamToolGroupItem => it.kind === "tool_group")
-    .flatMap((g) => g.rounds || []);
-
-  if (rounds.length < 3) return null;
-
-  const steps: DerivedTaskProgressStep[] = rounds.slice(0, 8).map((r, idx) => {
-    const baseName = resolveAgentToolDisplayName(r.tool_id);
-    const shortSummary =
-      typeof r.summary_zh === "string" &&
-      r.summary_zh.trim().length > 0 &&
-      r.summary_zh.trim().length <= 24
-        ? ` · ${r.summary_zh.trim()}`
-        : "";
-    let status: TaskProgressStepStatus = "done";
-    if (r.status === "running") status = isTurnSettled ? "done" : "running";
-    else if (r.status === "failed") status = "failed";
-    return {
-      id: r.call_id || `tool-${idx}`,
-      toolId: r.tool_id,
-      label: `${baseName}${shortSummary}`,
-      status,
-    };
-  });
-
-  const doneCount = steps.filter((s) => s.status === "done").length;
-  const hasRunning = steps.some((s) => s.status === "running");
-  const hasFailed = steps.some((s) => s.status === "failed");
-  return {
-    turnKey: `tools:${turnRunId}`,
-    steps,
-    doneCount,
-    totalCount: steps.length,
-    hasRunning,
-    hasFailed,
-    isTurnSettled,
-  };
+  return null;
 }
 
 function canAnimateSpringInBrowser(el: HTMLElement | null): boolean {
@@ -630,10 +633,56 @@ export function AgentTaskProgressCard({
   };
 
   const renderCardView = isExpanded || isClosingAnim;
+  const cardTitle = progress.title?.trim() || "任务进度";
+  const allStepsDone =
+    progress.totalCount > 0 && progress.doneCount === progress.totalCount;
   const pillSummaryText =
-    progress.isTurnSettled && progress.doneCount === progress.totalCount
+    progress.isTurnSettled && allStepsDone
       ? `已完成 ${progress.doneCount}/${progress.totalCount} 步`
-      : `执行清单 ${progress.doneCount}/${progress.totalCount}`;
+      : `${cardTitle} ${progress.doneCount}/${progress.totalCount}`;
+
+  const renderCollapsedPillIcon = (isGhost: boolean) => {
+    if (progress.hasFailed) {
+      return (
+        <AlertTriangle
+          data-testid={isGhost ? undefined : "agent-task-pill-icon-failed"}
+          className="h-3.5 w-3.5 shrink-0 text-sp-status-warning"
+        />
+      );
+    }
+    if (progress.hasRunning) {
+      return (
+        <ListTodo
+          data-testid={isGhost ? undefined : "agent-task-pill-icon-running"}
+          className="h-3.5 w-3.5 shrink-0 text-sp-accent"
+        />
+      );
+    }
+    if (allStepsDone) {
+      return (
+        <svg
+          data-testid={isGhost ? undefined : "agent-task-pill-icon-done"}
+          viewBox="0 0 16 16"
+          fill="none"
+          className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
+        >
+          <path
+            d="M3.5 8.5L6.5 11.5L12.5 4.5"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    }
+    return (
+      <ListTodo
+        data-testid={isGhost ? undefined : "agent-task-pill-icon-pending"}
+        className="h-3.5 w-3.5 shrink-0 text-sp-text-muted"
+      />
+    );
+  };
 
   return (
     <aside
@@ -642,7 +691,7 @@ export function AgentTaskProgressCard({
       data-spring-card="true"
       aria-label="本轮任务进度清单"
       className={cn(
-        "relative border border-sp-line bg-sp-surface/95 text-xs text-sp-text backdrop-blur-xs select-none dark:bg-sp-card/95",
+        "relative border border-sp-line bg-sp-surface/95 text-xs text-sp-text backdrop-blur-xs dark:bg-sp-card/95",
         renderCardView
           ? "w-[268px] rounded-[14px] sp-solid-glass-popover"
           : "inline-flex items-center rounded-full sp-solid-glass-card",
@@ -660,23 +709,7 @@ export function AgentTaskProgressCard({
             aria-expanded="false"
             className="inline-flex items-center gap-1.5 cursor-pointer hover:text-sp-accent transition-colors"
           >
-            {progress.hasFailed ? (
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
-            ) : (
-              <svg
-                viewBox="0 0 16 16"
-                fill="none"
-                className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
-              >
-                <path
-                  d="M3.5 8.5L6.5 11.5L12.5 4.5"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            )}
+            {renderCollapsedPillIcon(false)}
             <span className="font-medium tabular-nums">{pillSummaryText}</span>
             <ChevronDown className="h-3 w-3 text-sp-text-muted" />
           </button>
@@ -698,23 +731,7 @@ export function AgentTaskProgressCard({
             className="pointer-events-none absolute top-0 right-0 inline-flex items-center gap-1 pl-2.5 pr-1 py-1 whitespace-nowrap opacity-0"
           >
             <span className="inline-flex items-center gap-1.5">
-              {progress.hasFailed ? (
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
-              ) : (
-                <svg
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  className="h-3.5 w-3.5 shrink-0 text-sp-status-success"
-                >
-                  <path
-                    d="M3.5 8.5L6.5 11.5L12.5 4.5"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              )}
+              {renderCollapsedPillIcon(true)}
               <span className="font-medium tabular-nums">{pillSummaryText}</span>
               <ChevronDown className="h-3 w-3 text-sp-text-muted" />
             </span>
@@ -751,7 +768,7 @@ export function AgentTaskProgressCard({
                   )}
                 />
               )}
-              <span className="font-semibold text-sp-text truncate">执行清单</span>
+              <span className="font-semibold text-sp-text truncate">{cardTitle}</span>
               <span className="rounded-full bg-sp-surface-muted border border-sp-line px-1.5 py-0.2 font-mono text-xs tabular-nums text-sp-text-secondary">
                 {progress.doneCount}/{progress.totalCount}
               </span>

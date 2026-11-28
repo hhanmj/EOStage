@@ -643,6 +643,12 @@ body,
 .sp-modern .text-\[20px\] {
   font-size: calc(20px * var(--sp-font-scale, 1));
 }
+.sp-modern .text-\[22px\] {
+  font-size: calc(22px * var(--sp-font-scale, 1));
+}
+.sp-modern .text-\[24px\] {
+  font-size: calc(24px * var(--sp-font-scale, 1));
+}
 
 body {
   margin: 0;
@@ -1212,6 +1218,7 @@ select optgroup {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  white-space: nowrap;
   transition: background-color 150ms ease, color 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
   cursor: pointer;
   user-select: none;
@@ -1354,12 +1361,21 @@ select optgroup {
 .eo-settings-stepper {
   display: inline-flex;
   height: 28px;
-  width: 156px;
+  width: 108px;
   align-items: center;
   border-radius: 6px;
   border: 1px solid var(--sp-line, #e4e4e7);
   background: var(--sp-card, #ffffff);
   padding: 0 1px;
+}
+.eo-settings-stepper input[type="number"]::-webkit-inner-spin-button,
+.eo-settings-stepper input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.eo-settings-stepper input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
 }
 
 .eo-settings-row-split {

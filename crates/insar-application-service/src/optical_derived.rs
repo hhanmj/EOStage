@@ -352,6 +352,16 @@ impl ApplicationService {
     ) -> Result<OpticalDerivedTaskCreatedResult, ApplicationServiceError> {
         self.ensure_running()?;
         validate_create_task_request(&request)?;
+        if self
+            .dem_operation_port
+            .as_deref()
+            .and_then(|port| port.is_native_gis_available())
+            == Some(false)
+        {
+            return Err(invalid_request(
+                "GIS_ENGINE_UNAVAILABLE: optical AOI clip and mosaic require the native GIS runtime component",
+            ));
+        }
 
         let (source_batch, page_size, selected_items) = self.with_business_runtime(|runtime| {
             let store = runtime
@@ -2107,6 +2117,21 @@ pub(crate) fn execute_optical_derived_item(
         };
     }
 
+    if port.is_native_gis_available() == Some(false) {
+        return DownloadItemResult {
+            task_id,
+            item_id,
+            outcome: DownloadOutcome::Failed,
+            destination,
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: Some(optical_derived_download_failure(Some(
+                "GIS_ENGINE_UNAVAILABLE: optical AOI clip and mosaic require the native GIS runtime component",
+            ))),
+            finished_at: now(),
+        };
+    }
+
     let mut stage_dir_guard = StageDirGuard(None);
     let needs_cdse_stage = spec.scenes.iter().any(|scene| {
         scene
@@ -2440,6 +2465,9 @@ fn optical_derived_download_failure(error: Option<&str>) -> insar_core::Download
             "Sentinel-2 L1C 顶层大气产品不含 SCL 云掩膜波段，不支持将云像素置为 NoData".to_owned()
         }
         "OPTICAL_OUTPUT_ALREADY_EXISTS" => "目标导出文件已存在且未允许覆盖".to_owned(),
+        "GIS_ENGINE_UNAVAILABLE" => {
+            "本地地理读写组件未安装或未就绪，无法执行光学影像 AOI 裁切或镶嵌，请先一键安装 Native GIS 引擎".to_owned()
+        }
         _ => format!("光学 AOI 裁切或镶嵌执行失败（{code}）"),
     };
     insar_core::DownloadFailure {
@@ -2531,6 +2559,108 @@ mod risk_audit_tests {
         assert_ne!(parsed_manual, expected_default);
         assert_eq!(parsed_manual, expected_manual);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_optical_derived_item_fails_fast_when_native_gis_unavailable() {
+        struct UnavailablePort;
+        impl crate::DemOperationPort for UnavailablePort {
+            fn call(
+                &self,
+                _operation: &str,
+                _payload: serde_json::Value,
+            ) -> Result<serde_json::Value, String> {
+                panic!("call must not run when port reports native GIS unavailable");
+            }
+            fn is_native_gis_available(&self) -> Option<bool> {
+                Some(false)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "insar-optical-nogis-fastfail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let output_tif = root.join("clip.tif");
+        let optical_spec = insar_gis::OpticalDerivedRequest {
+            mode: insar_gis::OpticalDerivedMode::SingleSceneClip,
+            aoi_bbox_wgs84: [117.0, 31.0, 117.1, 31.1],
+            aoi_rings_wgs84: None,
+            band_order: vec!["B04".to_owned(), "B03".to_owned(), "B02".to_owned()],
+            target_crs: None,
+            target_resolution_m: None,
+            resampling: insar_gis::OpticalResampling::Bilinear,
+            cloud_mask: insar_gis::OpticalCloudMaskPolicy::None,
+            mosaic_strategy: insar_gis::OpticalMosaicStrategy::QualityFirst,
+            max_temporal_span_days: None,
+            overwrite: false,
+            scenes: vec![insar_gis::OpticalSceneInput {
+                scene_id: "s1".to_owned(),
+                source_kind: insar_gis::OpticalSourceKind::Sentinel2L2a,
+                collection: "sentinel-2-l2a".to_owned(),
+                acquired_at: Some("2026-07-03T03:15:41Z".to_owned()),
+                cloud_cover_pct: Some(1.0),
+                footprint_bbox_wgs84: None,
+                footprint_rings_wgs84: None,
+                native_epsg: None,
+                band_assets: vec![insar_gis::OpticalBandAssetInput {
+                    band_id: "B04".to_owned(),
+                    stable_href: "https://download.dataspace.copernicus.eu/odata/v1/Products(x)/$value"
+                        .to_owned(),
+                    resolved_href: None,
+                    band_resolution_m: None,
+                    role: None,
+                }],
+                qa_asset: None,
+                secondary_qa_asset: None,
+                stac_metadata: None,
+            }],
+            output_tif_path: output_tif.clone(),
+            write_lineage_sidecar: false,
+            write_provenance_sidecars: false,
+        };
+        let item: insar_core::SnapshotItem = serde_json::from_value(serde_json::json!({
+            "item_id": "item-1",
+            "provider_id": "MPC",
+            "display_name": "clip.tif",
+            "payload": {
+                "optical_derived_spec": optical_spec
+            }
+        }))
+        .expect("snapshot item");
+        let task: insar_core::FrozenTaskSnapshot = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "task_id": "task-opt-1",
+            "batch_id": "optderived-task-opt-1",
+            "provider_id": "MPC",
+            "created_at": "2026-11-28T00:00:00Z",
+            "aoi_name": "reg",
+            "candidates": [item.clone()],
+            "initial_selected_item_ids": ["item-1"],
+            "output_root": root,
+            "layout": "direct"
+        }))
+        .expect("frozen task snapshot");
+        let work = insar_download::DownloadWork { task, item };
+        let registry = insar_download::TaskTransferActivityRegistry::default();
+        let control = insar_download::WorkerControl::default();
+        let res = super::execute_optical_derived_item(
+            &UnavailablePort,
+            &registry,
+            None,
+            work,
+            control,
+            &mut |_| {},
+        );
+        assert_eq!(res.outcome, insar_core::DownloadOutcome::Failed);
+        let failure = res.failure.expect("failure reason");
+        assert_eq!(failure.code, "GIS_ENGINE_UNAVAILABLE");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

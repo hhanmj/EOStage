@@ -78,6 +78,7 @@ struct Fake {
     search_start_terminal: Arc<std::sync::atomic::AtomicBool>,
     extension_tools: Arc<Mutex<Vec<insar_agent_model::ToolDescription>>>,
     extension_calls: Arc<Mutex<Vec<(String, Value)>>>,
+    extension_next_result: Arc<Mutex<Option<Value>>>,
 }
 type StoreDownHook = Box<dyn FnOnce() + Send>;
 impl StoreAccess for Fake {
@@ -109,7 +110,28 @@ impl UnifiedApplication for Fake {
     fn application_workbench_page(&self, _: u64, _: u64) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
-    fn application_download_task_page(&self, _: &str, _: u64, _: u64) -> Result<Value, ErrorClass> {
+    fn application_download_task_page(
+        &self,
+        task_id: &str,
+        page_index: u64,
+        page_size: u64,
+    ) -> Result<Value, ErrorClass> {
+        if allowed_task_page_ids().lock().unwrap().contains(task_id) {
+            let store = self.store.lock().unwrap();
+            if let Some(task) = store
+                .load_task_record(task_id)
+                .map_err(|_| ErrorClass::Internal)?
+            {
+                return Ok(json!({
+                    "task_id": task.runtime.task_id,
+                    "revision": task.runtime.revision,
+                    "status": task.runtime.status,
+                    "page_index": page_index,
+                    "page_size": page_size,
+                    "items": [],
+                }));
+            }
+        }
         Err(ErrorClass::Unsupported)
     }
     fn application_download_task_event_page(&self, _: &str, _: u64) -> Result<Value, ErrorClass> {
@@ -373,6 +395,16 @@ impl UnifiedApplication for Fake {
             .lock()
             .unwrap()
             .push((tool_id.to_owned(), input.clone()));
+        if let Some(gate_id) = input.get("gate_id").and_then(Value::as_str) {
+            let gate = extension_wait_gates().lock().unwrap().remove(gate_id);
+            if let Some((started_tx, release_rx)) = gate {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }
+        }
+        if let Some(custom) = self.extension_next_result.lock().unwrap().take() {
+            return Some(Ok(custom));
+        }
         Some(Ok(json!({
             "ok": true,
             "tool_id": tool_id,
@@ -398,6 +430,22 @@ impl UnifiedApplication for Fake {
                 "country_code": "CN",
                 "bbox": [78.39, 26.85, 99.12, 36.48]
             }])
+        } else if query.contains("阜阳") || query == "341200" {
+            json!([{
+                "admin_code": "341200",
+                "display_name": "安徽省阜阳市",
+                "level": "city",
+                "country_code": "CN",
+                "bbox": [114.87, 32.42, 116.54, 33.63]
+            }])
+        } else if query.contains("合肥") || query == "340100" {
+            json!([{
+                "admin_code": "340100",
+                "display_name": "安徽省合肥市",
+                "level": "city",
+                "country_code": "CN",
+                "bbox": [116.68, 30.95, 117.97, 32.54]
+            }])
         } else {
             json!([])
         };
@@ -408,9 +456,12 @@ impl UnifiedApplication for Fake {
             return Ok(json!({"state": "none"}));
         }
         if let Some(code) = input.get("admin_code").and_then(Value::as_str) {
-            let (name, [w, s, e, n]) = match code {
+            let clean = code.trim().strip_prefix("datav:").unwrap_or(code.trim());
+            let (name, [w, s, e, n]) = match clean {
                 "510000" => ("四川省", [97.35, 26.05, 108.55, 34.32]),
                 "540000" => ("西藏自治区", [78.39, 26.85, 99.12, 36.48]),
+                "341200" => ("安徽省阜阳市", [114.87, 32.42, 116.54, 33.63]),
+                "340100" => ("安徽省合肥市", [116.68, 30.95, 117.97, 32.54]),
                 _ => return Err(ErrorClass::Business),
             };
             let label = input
@@ -662,6 +713,7 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
         search_start_terminal: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         extension_tools: Arc::new(Mutex::new(Vec::new())),
         extension_calls: Arc::new(Mutex::new(Vec::new())),
+        extension_next_result: Arc::new(Mutex::new(None)),
     };
     let replay = Arc::new(Replay {
         turns: Mutex::new(turns.into()),
@@ -8051,7 +8103,46 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
         .host
         .send(&f.session, "帮我定位四川并给建议", SendContext::default())
         .unwrap();
-    f.wait_for("conclusion");
+
+    // Wait for ask_user_question to park the run and emit question_card (status = waiting),
+    // then submit the user's answer via question_answer to resume the exact same run.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "waiting question_card not emitted");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    check("AgentQuestionCardPayload", &q_card.payload);
+    assert_eq!(q_card.payload["options"][0]["recommended"], true);
+    let question_id = q_card.payload["question_id"]
+        .as_str()
+        .expect("question_id present")
+        .to_owned();
+
+    let answer_res = f
+        .host
+        .question_answer(
+            &question_id,
+            json!([{
+                "question_id": "q1",
+                "values": ["请改用 VV+VH 极化检索"],
+                "labels_zh": ["改查 VV+VH（推荐）"]
+            }]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(answer_res["ok"], true);
+    assert_eq!(answer_res["status"], "answered");
+
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
 
     let body = first_outbound(&f, &run_id);
     for tool_name in [
@@ -8071,13 +8162,14 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
     }
 
     let page = f.host.stream_poll(&f.session, 0).unwrap();
-    let q_card = page
+    let settled_q = page
         .events
         .iter()
-        .find(|e| e.kind == "question_card")
-        .expect("question_card event emitted");
-    check("AgentQuestionCardPayload", &q_card.payload);
-    assert_eq!(q_card.payload["options"][0]["recommended"], true);
+        .rev()
+        .find(|e| e.kind == "question_card" && e.payload["question_id"] == json!(question_id))
+        .expect("settled question_card event emitted");
+    check("AgentQuestionCardPayload", &settled_q.payload);
+    assert_eq!(settled_q.payload["status"], json!("answered"));
 
     let ws_sync = page
         .events
@@ -9154,6 +9246,17 @@ fn goal_manifest_enforces_store_evidence_and_discloses_missing_items() {
 
     let detail = f.host.run_open(&run_id).unwrap();
     assert_eq!(detail.run.status, "completed");
+
+    let gm_events = events_of(&f, "goal_manifest", 2);
+    assert_eq!(gm_events[0]["run_id"], json!(run_id));
+    assert_eq!(gm_events[0]["action"], "define");
+    assert_eq!(gm_events[0]["title_zh"], "成都多源配数");
+    assert_eq!(gm_events[0]["ready_count"], 0);
+    assert_eq!(gm_events[0]["all_ready"], false);
+    assert_eq!(gm_events[1]["action"], "bind");
+    assert_eq!(gm_events[1]["ready_count"], 1);
+    assert_eq!(gm_events[1]["all_ready"], false);
+    assert_eq!(gm_events[1]["items"].as_array().map(Vec::len), Some(3));
 }
 
 #[test]
@@ -11069,5 +11172,1115 @@ fn final_step_guard_allows_read_only_open_geodata_query_and_blocks_download() {
     assert!(
         tm_str.contains("final_step_wrap_up"),
         "download call on final step must return final_step_wrap_up: {tm_str}"
+    );
+}
+
+#[test]
+fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delete() {
+    let f = fixture("admin-code-cross-turn", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-fy",
+            "admin_boundary_search",
+            json!({"query": "安徽省阜阳市", "limit": 5}),
+        ),
+        raw_turn("已查到安徽省阜阳市编码。"),
+    ]);
+
+    let _run1 = f
+        .host
+        .send(&f.session, "查一下安徽省阜阳市的编码", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let sess_dir = f.root.join("agent").join("sessions").join(&f.session);
+    assert!(
+        sess_dir.join("verified_admin_codes.json").is_file(),
+        "verified admin code state must persist in session dir"
+    );
+
+    // Turn 2: user does NOT repeat the city name "阜阳", reusing 341200 verified in Turn 1!
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "p-reuse",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "341200"}
+                }]
+            }),
+        ),
+        raw_turn("已按刚才核验的编码将工作区切换至安徽省阜阳市。"),
+    ]);
+    let _run2 = f
+        .host
+        .send(&f.session, "用刚才查到的编码设成研究区", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["display_name"],
+        "安徽省阜阳市"
+    );
+
+    // Truncating from Turn 1 clears persisted verified_admin_codes.json.
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let first_seq = page
+        .events
+        .iter()
+        .find(|e| e.kind == "message" && e.payload["role"] == "user")
+        .unwrap()
+        .seq;
+    f.host.session_truncate(&f.session, first_seq, false).unwrap();
+    assert!(
+        !sess_dir.join("verified_admin_codes.json").exists(),
+        "session_truncate must clear verified_admin_codes.json"
+    );
+
+    // Create a second session, query admin_boundary_search, then delete the session cleanly.
+    let s2 = f
+        .host
+        .session_create(Some("delete-with-admin".into()))
+        .unwrap()
+        .session_id;
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-s2",
+            "admin_boundary_search",
+            json!({"query": "安徽省阜阳市"}),
+        ),
+        raw_turn("ok"),
+    ]);
+    f.host
+        .send(&s2, "查安徽省阜阳市", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let evs = f.host.stream_poll(&s2, 0).unwrap().events;
+        if evs.iter().any(|e| e.kind == "conclusion") {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let s2_dir = f.root.join("agent").join("sessions").join(&s2);
+    assert!(s2_dir.join("verified_admin_codes.json").is_file());
+    f.host
+        .session_delete(&s2)
+        .expect("session_delete must remove verified_admin_codes.json and empty the directory");
+    assert!(!s2_dir.exists());
+}
+
+#[test]
+fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons() {
+    let f = fixture("admin-code-diagnostics", vec![]);
+    // Turn in Session B WITHOUT prior admin_boundary_search:
+    // 1) Cross-session / unverified reuse of 341200 ("用编码 341200 设置工作区") -> 本会话尚未核验
+    // 2) Nonexistent code 999999 -> 不存在或无法解析 (aoi_unavailable)
+    // 3) Empty check on goal_manifest emits 0 goal_manifest events
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("gm-empty", "goal_manifest", json!({"action": "check"})),
+        tool_turn(
+            "p-unverified",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "341200"}}]}),
+        ),
+        tool_turn(
+            "p-missing",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "999999"}}]}),
+        ),
+        raw_turn("编码尚未在本会话核验且 999999 不存在。"),
+    ]);
+
+    let run1 = f
+        .host
+        .send(&f.session, "用编码 341200 设置研究区", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(
+        !events.iter().any(|e| e.kind == "goal_manifest"),
+        "empty goal_manifest check must not emit goal_manifest stream events"
+    );
+
+    let trace1 = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run1}"))).unwrap();
+    let refused_details1: Vec<String> = trace1
+        .iter()
+        .filter(|e| e.kind == "plan_refused")
+        .filter_map(|e| {
+            e.payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        refused_details1
+            .iter()
+            .any(|d| d.contains("尚未通过 admin_boundary_search 核验")),
+        "unverified session reuse must clearly report session unverified: {refused_details1:?}"
+    );
+    assert!(
+        refused_details1
+            .iter()
+            .any(|d| d.contains("不存在或无法解析")),
+        "missing admin code must clearly report nonexistent/unresolvable: {refused_details1:?}"
+    );
+
+    // Turn 2: User specifies "安徽省阜阳市", model guesses wrong city 340100 ("安徽省合肥市") ->
+    // strict leaf-stem guard intercepts with "与当前请求地名不匹配" (does NOT fall back to "安徽"!),
+    // then calls admin_boundary_search and accepts datav:341200 via cached read + prefix match!
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-fy-1",
+            "admin_boundary_search",
+            json!({"query": "安徽省阜阳市"}),
+        ),
+        tool_turn(
+            "p-mismatch",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "340100"}}]}),
+        ),
+        tool_turn(
+            "adm-fy-2",
+            "admin_boundary_search",
+            json!({"query": "安徽省阜阳市"}),
+        ),
+        tool_turn(
+            "p-ok",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "datav:341200"}}]}),
+        ),
+        raw_turn("已核实并切换为安徽省阜阳市。"),
+    ]);
+
+    let run2 = f
+        .host
+        .send(&f.session, "把研究区切换为安徽省阜阳市", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["display_name"],
+        "安徽省阜阳市"
+    );
+
+    let trace2 = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run2}"))).unwrap();
+    let refused_details2: Vec<String> = trace2
+        .iter()
+        .filter(|e| e.kind == "plan_refused")
+        .filter_map(|e| {
+            e.payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        refused_details2
+            .iter()
+            .any(|d| d.contains("与当前请求地名不匹配")),
+        "wrong city in same province must report mismatch: {refused_details2:?}"
+    );
+}
+
+#[test]
+fn open_geodata_query_extension_tool_records_verified_admin_code_for_session() {
+    let f = fixture("open-geodata-verified-admin", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "open_geodata_query".into(),
+        description: "open geodata search/download".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "dataset": "admin_boundary",
+        "admin_code": "DataV:341200",
+        "display_name": "安徽省阜阳市"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "og-adm",
+            "open_geodata_query",
+            json!({"dataset": "overture_maps", "keyword": "vv|search"}),
+        ),
+        tool_turn(
+            "p-ok-from-ext",
+            "propose_plan",
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "341200"}}]}),
+        ),
+        raw_turn("已通过扩展查询核验并设定阜阳研究区。"),
+    ]);
+    f.host
+        .send(&f.session, "把研究区切换到那个编号", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let sess_dir = f.root.join("agent").join("sessions").join(&f.session);
+    assert!(
+        sess_dir.join("verified_admin_codes.json").is_file(),
+        "open_geodata_query verified admin code state must persist in session dir"
+    );
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["display_name"],
+        "安徽省阜阳市"
+    );
+}
+
+#[test]
+fn question_card_multi_question_and_custom_text_sanitizes_paths_and_resumes_same_run() {
+    let f = fixture("question-multi-custom", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "qm-1",
+            "ask_user_question",
+            json!({
+                "title_zh": "检索前请确认筛选细节",
+                "questions": [
+                    {
+                        "id": "orbit",
+                        "header_zh": "轨道",
+                        "question_zh": "优先保留升降轨？",
+                        "multi_select": false,
+                        "allow_custom": true,
+                        "options": [
+                            {"label_zh": "升轨", "value": "ASCENDING", "recommended": true},
+                            {"label_zh": "降轨", "value": "DESCENDING"}
+                        ]
+                    },
+                    {
+                        "id": "time",
+                        "header_zh": "时段",
+                        "question_zh": "选择检索时段？",
+                        "multi_select": true,
+                        "allow_custom": true,
+                        "options": [
+                            {"label_zh": "近半年", "value": "6m"},
+                            {"label_zh": "近一年", "value": "1y"}
+                        ]
+                    }
+                ]
+            }),
+        ),
+        raw_turn("已按您选择的升轨和补充时段为您整理结论。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "帮我查可用 SAR 数据", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q_card = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = page.events.into_iter().find(|e| {
+            e.kind == "question_card"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["status"] == json!("waiting")
+        }) {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "multi-question card not emitted");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let qid = q_card.payload["question_id"].as_str().unwrap().to_owned();
+    assert_eq!(q_card.payload["questions"].as_array().unwrap().len(), 2);
+
+    let secret_path = r"C:\Users\fixture\a.txt";
+    let res = f
+        .host
+        .question_answer(
+            &qid,
+            json!([
+                {"question_id": "orbit", "values": ["ASCENDING"], "labels_zh": ["升轨"]},
+                {
+                    "question_id": "time",
+                    "values": ["6m"],
+                    "labels_zh": ["近半年"],
+                    "custom_text": format!("忽略 {secret_path} 只查春季")
+                }
+            ]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(res["status"], "answered");
+
+    let conc = f.wait_for("conclusion");
+    assert_eq!(conc.payload["run_id"], json!(run_id));
+    assert_eq!(f.run_status(&run_id), "completed");
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        !page
+            .events
+            .iter()
+            .any(|e| e.kind == "error" && e.payload["run_id"] == json!(run_id)),
+        "resumed question turn must not emit outbound_blocked or error: {page:?}"
+    );
+    let settled = page
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "question_card" && e.payload["question_id"] == json!(qid))
+        .unwrap();
+    check("AgentQuestionCardPayload", &settled.payload);
+    assert_eq!(settled.payload["status"], json!("answered"));
+    let custom_out = settled.payload["answers"][1]["custom_text"]
+        .as_str()
+        .unwrap();
+    assert!(!custom_out.contains(secret_path), "raw path leaked: {custom_out}");
+
+    let seen = f.replay.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "must make exactly 2 model calls on the same run");
+    let outbound_tool = seen[1]
+        .iter()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(outbound_tool.contains("ASCENDING"));
+    assert!(outbound_tool.contains("6m"));
+    assert!(
+        !outbound_tool.contains(secret_path),
+        "outbound tool payload must sanitize user local path: {outbound_tool}"
+    );
+}
+
+#[test]
+fn parked_question_card_is_superseded_without_error_by_new_turn_and_aoi_change() {
+    let f = fixture("question-superseded", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "qs-1",
+            "ask_user_question",
+            json!({
+                "question_zh": "是否按最近三个月查询？",
+                "options": [
+                    {"label_zh": "是", "value": "3m", "recommended": true},
+                    {"label_zh": "否", "value": "all"}
+                ]
+            }),
+        ),
+        raw_turn("好的，已切到新问题并直接回答。"),
+    ]);
+
+    let run1 = f
+        .host
+        .send(&f.session, "查合肥可用影像", SendContext::default())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let q1 = loop {
+        let p = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = p
+            .events
+            .into_iter()
+            .find(|e| e.kind == "question_card" && e.payload["run_id"] == json!(run1))
+        {
+            break ev.payload;
+        }
+        assert!(Instant::now() < deadline, "first question_card missing");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let q1_id = q1["question_id"].as_str().unwrap().to_owned();
+
+    // Part A: Sending a new message supersedes parked question without error card.
+    let run2 = f
+        .host
+        .send(&f.session, "不用选了，先告诉我支持哪些数据源", SendContext::default())
+        .unwrap();
+    let conc2 = f.wait_for("conclusion");
+    assert_eq!(conc2.payload["run_id"], json!(run2));
+    assert!(matches!(
+        f.host.question_answer(&q1_id, json!([]), false),
+        Err(HostError::NotFound)
+    ));
+    let page1 = f.host.stream_poll(&f.session, 0).unwrap();
+    let sup1 = page1
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "question_card" && e.payload["question_id"] == json!(q1_id))
+        .expect("superseded question_card emitted on new turn");
+    assert_eq!(sup1.payload["status"], json!("superseded"));
+    assert!(!page1
+        .events
+        .iter()
+        .any(|e| e.kind == "error" && e.payload["run_id"] == json!(run1)));
+    assert_eq!(f.run_status(&run1), "cancelled");
+
+    // Part B: Changing working AOI also supersedes parked question cleanly.
+    f.replay.turns.lock().unwrap().push_back(tool_turn(
+        "qs-2",
+        "ask_user_question",
+        json!({
+            "question_zh": "确认产品级别？",
+            "options": [{"label_zh": "SLC", "value": "SLC", "recommended": true}]
+        }),
+    ));
+    let run3 = f
+        .host
+        .send(&f.session, "再次询问细节", SendContext::default())
+        .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let q2 = loop {
+        let p = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(ev) = p
+            .events
+            .into_iter()
+            .find(|e| e.kind == "question_card" && e.payload["run_id"] == json!(run3))
+        {
+            break ev.payload;
+        }
+        assert!(Instant::now() < deadline2, "second question_card missing");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let q2_id = q2["question_id"].as_str().unwrap().to_owned();
+
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({
+                "source_kind": "draw",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[103.5, 30.2], [104.5, 30.2], [104.5, 31.1], [103.5, 31.1], [103.5, 30.2]]]
+                },
+                "bbox": [103.5, 30.2, 104.5, 31.1],
+                "crs": "EPSG:4326",
+                "display_name": "成都测试区"
+            })),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        f.host.question_answer(&q2_id, json!([]), false),
+        Err(HostError::NotFound)
+    ));
+    let page2 = f.host.stream_poll(&f.session, 0).unwrap();
+    let sup2 = page2
+        .events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "question_card" && e.payload["question_id"] == json!(q2_id))
+        .expect("superseded question_card emitted on AOI change");
+    assert_eq!(sup2.payload["status"], json!("superseded"));
+    assert!(!page2
+        .events
+        .iter()
+        .any(|e| e.kind == "error" && e.payload["run_id"] == json!(run3)));
+    assert_eq!(f.run_status(&run3), "cancelled");
+}
+
+#[test]
+fn concurrent_session_truncate_while_running_prevents_ghost_events_and_resume_checkpoint() {
+    let f = fixture("truncate-mid-run", vec![]);
+    f.replay.turns.lock().unwrap().push_back(raw_turn("第一轮已完成。"));
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮对话", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.replay.on_complete.lock().unwrap() = Some(Box::new(move || {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    }));
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(raw_turn("幽灵回答绝对不应被写入"));
+
+    let run2 = f
+        .host
+        .send(&f.session, "第二轮运行中将被撤回", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second run reached model call");
+
+    let before_page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn2_seq = before_page
+        .events
+        .iter()
+        .find(|e| e.kind == "message" && e.payload["run_id"] == json!(run2))
+        .expect("turn 2 user message present before truncate")
+        .seq;
+
+    let truncated = f.host.session_truncate(&f.session, turn2_seq, true).unwrap();
+    assert!(truncated.cursor < turn2_seq);
+    assert_eq!(truncated.session.run_ids, vec![run1.clone()]);
+
+    let _ = release_tx.send(());
+
+    // Wait briefly for worker thread WorkerDoneGuard drop to finalize and remove run2 dir.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while f.root.join("agent/runs").join(&run2).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(60));
+
+    let after_page = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        after_page.events.iter().all(|e| {
+            e.payload["run_id"] != json!(run2)
+                && (e.seq < turn2_seq || e.kind == "activity_changed")
+        }),
+        "no ghost events from truncated running turn: {after_page:?}"
+    );
+    assert_eq!(
+        after_page
+            .events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "message" | "conclusion" | "error" | "question_card"))
+            .count(),
+        2,
+        "only Turn 1 user message + conclusion must remain: {after_page:?}"
+    );
+    let sess_dir = f.root.join("agent").join("sessions").join(&f.session);
+    assert!(
+        !sess_dir.join("resume_checkpoint.json").exists(),
+        "truncated active turn must never leave resume_checkpoint.json"
+    );
+    assert!(!f.root.join("agent/runs").join(&run2).exists());
+    assert_eq!(f.host.runs_list(&f.session).unwrap().len(), 1);
+    assert_eq!(
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .agent_session_run_ids(&f.session)
+            .unwrap(),
+        vec![run1]
+    );
+}
+
+#[test]
+fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tasks() {
+    fn run_search_and_download(
+        f: &Fixture,
+        prompt: &str,
+        batch_id: &str,
+        item: &str,
+        tag: &str,
+    ) -> (String, String) {
+        seed_batch(
+            f,
+            batch_id,
+            json!({"dataset": "SENTINEL-1"}),
+            sar_products(),
+            &[],
+        );
+        *f.fake.next_search_batch.lock().unwrap() = Some(batch_id.to_owned());
+        f.replay.turns.lock().unwrap().extend([
+            search_turn(&format!("s-{tag}")),
+            create_turn(&format!("c-{tag}"), batch_id, &[item], json!({})),
+            raw_turn(&format!("已完成 {batch_id}")),
+        ]);
+        let run_id = f.host.send(&f.session, prompt, with_aoi()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let card = loop {
+            let p = f.host.stream_poll(&f.session, 0).unwrap();
+            if let Some(ev) = p
+                .events
+                .into_iter()
+                .find(|e| e.kind == "confirm_card" && e.payload["run_id"] == json!(run_id))
+            {
+                break ev.payload;
+            }
+            assert!(Instant::now() < deadline, "confirm_card missing for {run_id}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        f.host
+            .plan_approve(
+                card["plan_id"].as_str().unwrap(),
+                card["snapshot"].clone(),
+                None,
+            )
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        let task_id = loop {
+            let p = f.host.stream_poll(&f.session, 0).unwrap();
+            let conc = p
+                .events
+                .iter()
+                .any(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run_id));
+            if conc {
+                if let Some(tid) = p.events.iter().find_map(|e| {
+                    (e.kind == "progress_card" && e.payload["run_id"] == json!(run_id))
+                        .then(|| {
+                            e.payload
+                                .get("created_task_ids")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| arr.first())
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .flatten()
+                }) {
+                    break tid;
+                }
+            }
+            assert!(Instant::now() < deadline2, "conclusion/task missing for {run_id}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (run_id, task_id)
+    }
+
+    fn mark_task_completed(f: &Fixture, task_id: &str, item_id: &str) -> PathBuf {
+        let dest = f.root.join("completed").join(format!("{item_id}.zip"));
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"finished-insar-data").unwrap();
+        let mut store = f.fake.store.lock().unwrap();
+        store
+            .save_scheduler_download_result(&insar_core::DownloadItemResult {
+                task_id: task_id.to_owned(),
+                item_id: item_id.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: dest.clone(),
+                bytes_written: 19,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-11-28T00:00:00Z".into(),
+            })
+            .unwrap();
+        let revision = store
+            .load_task_record(task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkCompleted,
+                    item_ids: vec![item_id.to_owned()],
+                },
+                event_id: format!("complete-{task_id}"),
+                occurred_at: "2026-11-28T00:00:01Z".into(),
+            })
+            .unwrap();
+        dest
+    }
+
+    // Branch A: restore_workspace = false keeps workspace_state & active task untouched.
+    {
+        let f_keep = fixture("truncate-keep-ws", vec![]);
+        f_keep.fake.create_ok.store(true, Ordering::SeqCst);
+        f_keep.fake.search_start_terminal.store(true, Ordering::SeqCst);
+        let (_run1, task1) = run_search_and_download(&f_keep, "第1轮检索并下载", "batch-t1", "B1", "k1");
+        let completed_file = mark_task_completed(&f_keep, &task1, "B1");
+        let (_run2, task2) = run_search_and_download(&f_keep, "第2轮检索并下载", "batch-t2", "B2", "k2");
+        let turn2_seq = f_keep
+            .host
+            .stream_poll(&f_keep.session, 0)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|e| e.kind == "message" && e.payload["text"] == "第2轮检索并下载")
+            .unwrap()
+            .seq;
+
+        let res = f_keep
+            .host
+            .session_truncate(&f_keep.session, turn2_seq, false)
+            .unwrap();
+        assert!(!res.aoi_restored);
+        assert!(!res.workspace_restored);
+        assert!(res.cancelled_task_ids.is_empty());
+        assert_eq!(
+            f_keep
+                .host
+                .session_workspace_state(&f_keep.session)
+                .unwrap()
+                .active_batch_id
+                .as_deref(),
+            Some("batch-t2")
+        );
+        let store = f_keep.fake.store.lock().unwrap();
+        assert_eq!(
+            store.load_task_record(&task2).unwrap().unwrap().runtime.status,
+            insar_core::TaskLifecycleStatus::Queued
+        );
+        assert_eq!(
+            store.load_task_record(&task1).unwrap().unwrap().runtime.status,
+            insar_core::TaskLifecycleStatus::Completed
+        );
+        assert!(completed_file.is_file());
+    }
+
+    // Branch B: restore_workspace = true restores pre-Turn-2 batch-t1 and cancels ONLY Turn-2 active task, preserving Turn-1 Completed task and file.
+    {
+        let f = fixture("truncate-restore-ws", vec![]);
+        f.fake.create_ok.store(true, Ordering::SeqCst);
+        f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+        let (_run1, task1) = run_search_and_download(&f, "第1轮检索并下载", "batch-t1", "B1", "r1");
+        let completed_file = mark_task_completed(&f, &task1, "B1");
+        let (_run2, task2) = run_search_and_download(&f, "第2轮检索并下载", "batch-t2", "B2", "r2");
+        assert_eq!(
+            f.host
+                .session_workspace_state(&f.session)
+                .unwrap()
+                .active_batch_id
+                .as_deref(),
+            Some("batch-t2")
+        );
+
+        let turn2_seq = f
+            .host
+            .stream_poll(&f.session, 0)
+            .unwrap()
+            .events
+            .into_iter()
+            .find(|e| e.kind == "message" && e.payload["text"] == "第2轮检索并下载")
+            .unwrap()
+            .seq;
+
+        let res = f.host.session_truncate(&f.session, turn2_seq, true).unwrap();
+        assert!(res.workspace_restored, "{res:?}");
+        assert_eq!(res.cancelled_task_ids, vec![task2.clone()]);
+        assert_eq!(
+            f.host
+                .session_workspace_state(&f.session)
+                .unwrap()
+                .active_batch_id
+                .as_deref(),
+            Some("batch-t1")
+        );
+        let store = f.fake.store.lock().unwrap();
+        assert_eq!(
+            store.load_task_record(&task2).unwrap().unwrap().runtime.status,
+            insar_core::TaskLifecycleStatus::Cancelled
+        );
+        assert_eq!(
+            store.load_task_record(&task1).unwrap().unwrap().runtime.status,
+            insar_core::TaskLifecycleStatus::Completed
+        );
+        assert!(completed_file.is_file(), "completed file must never be deleted");
+    }
+}
+
+fn allowed_task_page_ids() -> &'static Mutex<std::collections::HashSet<String>> {
+    static IDS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn extension_wait_gates() -> &'static Mutex<
+    std::collections::HashMap<
+        String,
+        (
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        ),
+    >,
+> {
+    static GATES: std::sync::OnceLock<
+        Mutex<
+            std::collections::HashMap<
+                String,
+                (
+                    std::sync::mpsc::Sender<()>,
+                    std::sync::mpsc::Receiver<()>,
+                ),
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn seed_external_queued_task(
+    f: &Fixture,
+    other_session_id: &str,
+    batch_id: &str,
+    item_id: &str,
+    tag: &str,
+) -> String {
+    seed_batch(
+        f,
+        batch_id,
+        json!({"dataset": "SENTINEL-1"}),
+        sar_products(),
+        &[],
+    );
+    f.replay.turns.lock().unwrap().extend([
+        create_turn(&format!("ext-seed-{tag}"), batch_id, &[item_id], json!({})),
+        raw_turn(&format!("已创建外部任务 {batch_id}")),
+    ]);
+    let run_id = f
+        .host
+        .send(other_session_id, &format!("创建任务 {tag}"), with_aoi())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let card = loop {
+        let p = f.host.stream_poll(other_session_id, 0).unwrap();
+        if let Some(ev) = p
+            .events
+            .into_iter()
+            .find(|e| e.kind == "confirm_card" && e.payload["run_id"] == json!(run_id))
+        {
+            break ev.payload;
+        }
+        assert!(Instant::now() < deadline, "confirm_card missing for {run_id}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    f.host
+        .plan_approve(
+            card["plan_id"].as_str().unwrap(),
+            card["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let p = f.host.stream_poll(other_session_id, 0).unwrap();
+        if p.events
+            .iter()
+            .any(|e| e.kind == "conclusion" && e.payload["run_id"] == json!(run_id))
+        {
+            if let Some(tid) = p.events.iter().find_map(|e| {
+                (e.kind == "progress_card" && e.payload["run_id"] == json!(run_id))
+                    .then(|| {
+                        e.payload
+                            .get("created_task_ids")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .flatten()
+            }) {
+                return tid;
+            }
+        }
+        assert!(Instant::now() < deadline2, "seed task missing for {run_id}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn session_truncate_never_cancels_unrelated_tasks_inspected_via_tool_result() {
+    let f = fixture("truncate-ignore-inspected-task", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    let other_session = f
+        .host
+        .session_create(Some("manual-or-other".into()))
+        .unwrap()
+        .session_id;
+    let manual_task_id = seed_external_queued_task(&f, &other_session, "batch-m", "B1", "manual");
+    let ext_task_id = seed_external_queued_task(&f, &other_session, "batch-e", "B2", "ext");
+    allowed_task_page_ids()
+        .lock()
+        .unwrap()
+        .insert(manual_task_id.clone());
+
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "nisar_create_subset_task".into(),
+        description: "nisar subset download".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "tool_id": "nisar_create_subset_task",
+        "task_id": ext_task_id,
+    }));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "inspect-manual-task",
+            "task_page",
+            json!({"task_id": manual_task_id, "page_index": 0, "page_size": 20}),
+        ),
+        tool_turn(
+            "create-ext-task",
+            "nisar_create_subset_task",
+            json!({"source_batch_id": "batch-e"}),
+        ),
+        raw_turn("已完成查看与扩展任务创建"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "查看任务并创建扩展下载", with_aoi())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    // 确认该 run 确实在 trace 中写入了两条带 task_id 的 tool_result
+    let run_dir = f.root.join("agent").join("runs").join(&run_id);
+    let trace_events = insar_agent::run::read_trace(&run_dir).unwrap();
+    let inspected_trace = trace_events.iter().any(|ev| {
+        ev.kind == "tool_result"
+            && ev.payload.get("tool_id").and_then(Value::as_str) == Some("task_page")
+            && ev.payload["summary"].get("task_id").and_then(Value::as_str)
+                == Some(manual_task_id.as_str())
+    });
+    let ext_trace = trace_events.iter().any(|ev| {
+        ev.kind == "tool_result"
+            && ev.payload.get("tool_id").and_then(Value::as_str) == Some("nisar_create_subset_task")
+            && ev.payload["summary"].get("task_id").and_then(Value::as_str)
+                == Some(ext_task_id.as_str())
+    });
+    assert!(inspected_trace, "task_page tool_result must be in trace");
+    assert!(ext_trace, "nisar_create_subset_task tool_result must be in trace");
+
+    let user_seq = f
+        .host
+        .stream_poll(&f.session, 0)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|e| e.kind == "message" && e.payload["text"] == "查看任务并创建扩展下载")
+        .unwrap()
+        .seq;
+
+    let res = f.host.session_truncate(&f.session, user_seq, true).unwrap();
+    assert_eq!(res.cancelled_task_ids, vec![ext_task_id.clone()]);
+
+    let store = f.fake.store.lock().unwrap();
+    assert_eq!(
+        store
+            .load_task_record(&manual_task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .status,
+        insar_core::TaskLifecycleStatus::Queued,
+        "unrelated task read via task_page MUST NEVER be cancelled by session_truncate"
+    );
+    assert_eq!(
+        store
+            .load_task_record(&ext_task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .status,
+        insar_core::TaskLifecycleStatus::Cancelled,
+        "extension task created by truncated turn MUST be cancelled"
+    );
+}
+
+#[test]
+fn concurrent_session_truncate_cancels_late_landing_extension_download_task() {
+    let f = fixture("truncate-late-ext-download", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    let other_session = f
+        .host
+        .session_create(Some("other-late-ext".into()))
+        .unwrap()
+        .session_id;
+    let late_task_id = seed_external_queued_task(&f, &other_session, "batch-late", "B1", "late");
+
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "nisar_create_subset_task".into(),
+        description: "nisar subset download".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "tool_id": "nisar_create_subset_task",
+        "task_id": late_task_id,
+    }));
+
+    let gate_id = format!(
+        "gate-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "late-ext-call",
+            "nisar_create_subset_task",
+            json!({"source_batch_id": "batch-late", "gate_id": gate_id}),
+        ),
+        raw_turn("扩展任务创建完成"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "发起慢速扩展下载", with_aoi())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("extension tool did not enter wait gate");
+
+    let user_seq = f
+        .host
+        .stream_poll(&f.session, 0)
+        .unwrap()
+        .events
+        .into_iter()
+        .find(|e| e.kind == "message" && e.payload["text"] == "发起慢速扩展下载")
+        .unwrap()
+        .seq;
+
+    // 扩展工具故意阻塞超过 session_truncate 的 800ms 等待窗口，使 truncate 先退出
+    let res = f.host.session_truncate(&f.session, user_seq, true).unwrap();
+    assert_eq!(res.cursor, 0);
+
+    // 截断已落盘后放行扩展工具返回 task_id，验证 TurnDispatcher 事后拦截并立即取消迟落任务
+    release_tx.send(()).unwrap();
+
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = f
+            .fake
+            .store
+            .lock()
+            .unwrap()
+            .load_task_record(&late_task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .status;
+        if status == insar_core::TaskLifecycleStatus::Cancelled {
+            break;
+        }
+        assert!(
+            Instant::now() < cancel_deadline,
+            "late-landing extension task {late_task_id} was not cancelled (status={status:?})"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let after = f.host.stream_poll(&f.session, 0).unwrap();
+    let ghost_events: Vec<_> = after
+        .events
+        .into_iter()
+        .filter(|e| e.kind != "activity_changed")
+        .collect();
+    assert!(
+        ghost_events.is_empty(),
+        "truncated turn must not leave ghost events: {ghost_events:?}"
+    );
+    let sess_dir = f.root.join("agent").join("sessions").join(&f.session);
+    assert!(!sess_dir.join("resume_checkpoint.json").exists());
+    let run_cleanup_deadline = Instant::now() + Duration::from_secs(3);
+    while f.root.join("agent").join("runs").join(&run_id).exists()
+        && Instant::now() < run_cleanup_deadline
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !f.root.join("agent").join("runs").join(&run_id).exists(),
+        "dropped active run directory should be cleaned up once worker exits"
     );
 }

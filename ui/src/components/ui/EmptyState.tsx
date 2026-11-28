@@ -68,7 +68,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
         data-testid={testId}
         {...liveProps}
         className={cn(
-          "sp-empty-enter px-3 py-2 text-center text-xs text-sp-text-muted select-none",
+          "sp-empty-enter px-3 py-2 text-center text-xs text-sp-text-muted",
           className
         )}
       >
@@ -120,7 +120,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
         data-testid={testId}
         {...liveProps}
         className={cn(
-          "sp-empty-enter flex items-center justify-between gap-3 rounded-card border border-sp-line bg-sp-surface-muted px-3 py-2 select-none",
+          "sp-empty-enter flex items-center justify-between gap-3 rounded-card border border-sp-line bg-sp-surface-muted px-3 py-2",
           className
         )}
       >
@@ -168,7 +168,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
       data-testid={testId}
       {...liveProps}
       className={cn(
-        "sp-empty-enter flex w-full flex-col items-center justify-center text-center px-6 pt-6 pb-12 select-none",
+        "sp-empty-enter flex w-full flex-col items-center justify-center text-center px-6 pt-6 pb-12",
         className
       )}
     >

@@ -23,6 +23,9 @@ import type {
   AgentSessionExport,
   AgentSessionExportFormat,
   AgentWorkItem,
+  AgentQuestionAnswer,
+  AgentQuestionItem,
+  AgentQuestionStatus,
 } from "../../lib/generated/v3-contracts.ts";
 
 export type {
@@ -45,6 +48,9 @@ export type {
   AgentPermissionModeView,
   AgentStopAllResult,
   AgentActivityStatus,
+  AgentQuestionAnswer,
+  AgentQuestionItem,
+  AgentQuestionStatus,
 };
 
 export interface AgentChannelDraft {
@@ -59,6 +65,8 @@ export interface AgentSessionTruncateResult {
   session: AgentSessionSummary;
   cursor: number;
   aoi_restored: boolean;
+  workspace_restored?: boolean;
+  cancelled_task_ids?: string[];
 }
 
 export interface AgentDisabledItems {
@@ -101,13 +109,18 @@ export type DesktopAgentBridge = {
   streamPoll(sessionId: string, cursor: number): Promise<AgentStreamPage>;
   planApprove(planId: string, snapshot: unknown, outputDir?: string | null): Promise<void>;
   planReject(planId: string): Promise<void>;
+  questionAnswer?(
+    questionId: string,
+    answers: AgentQuestionAnswer[],
+    dismissed?: boolean
+  ): Promise<{ ok: boolean; question_id: string; run_id?: string; status?: string }>;
   runCancel(runId: string): Promise<boolean>;
   runsList(sessionId: string): Promise<AgentRunSummary[]>;
   runsOpen(runId: string): Promise<AgentRunDetail>;
   /** Runs of a session (newest first) with their request, plans and created download tasks. */
   sessionWork(sessionId: string): Promise<AgentWorkItem[]>;
-  /** Truncates session stream before `beforeSeq` (for turn edit/revert) and optionally restores pre-turn AOI. */
-  sessionTruncate?(sessionId: string, beforeSeq: number, restoreAoi?: boolean): Promise<AgentSessionTruncateResult>;
+  /** Truncates session stream before `beforeSeq` (for turn edit/revert) and optionally restores pre-turn workspace state. */
+  sessionTruncate?(sessionId: string, beforeSeq: number, restoreWorkspace?: boolean): Promise<AgentSessionTruncateResult>;
   channelsGet(): Promise<AgentChannelView[]>;
   channelsSave(channel: AgentChannelSave): Promise<AgentChannelView[]>;
   channelsTest(channelId: string): Promise<AgentChannelTest>;

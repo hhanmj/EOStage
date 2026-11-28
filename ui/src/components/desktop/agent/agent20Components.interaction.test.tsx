@@ -12,10 +12,12 @@ import {
 } from "./AgentMarkdownRenderer";
 import { AgentThinkingCard } from "./AgentThinkingCard";
 import { AgentMessageActionBar } from "./AgentMessageActionBar";
+import { AgentRevertConfirmDialog } from "./AgentRevertConfirmDialog";
 import {
   AgentQuestionCard,
   isPassiveDismissQuestionOption,
 } from "./AgentQuestionCard";
+import type { AgentQuestionAnswer } from "@/lib/generated/v3-contracts";
 import { AgentMapSceneDrawer } from "./AgentMapSceneDrawer";
 import { AgentConclusionCard } from "../AgentConclusionCard";
 import { AgentToolGroupCard } from "../AgentToolGroupCard";
@@ -193,6 +195,25 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       fireEvent.click(userView.getByTestId("btn-revert-turn"));
       assert.deepStrictEqual(revertedTurns, [2]);
 
+      // 统一「撤回并编辑」模式（未传 onEditResend）：运行中也允许点击，只渲染合并后的撤回并编辑按钮
+      userView.rerender(
+        <AgentMessageActionBar
+          role="user"
+          content="运行中提问"
+          turnIndex={5}
+          isRunning={true}
+          onRevertTurn={(idx) => {
+            revertedTurns.push(idx);
+          }}
+        />
+      );
+      assert.ok(userView.queryByTestId("btn-edit-resend-msg") === null);
+      const unifiedRevertBtn = userView.getByTestId("btn-revert-turn") as HTMLButtonElement;
+      assert.strictEqual(unifiedRevertBtn.disabled, false);
+      assert.strictEqual(unifiedRevertBtn.getAttribute("aria-label"), "撤回并编辑");
+      fireEvent.click(unifiedRevertBtn);
+      assert.deepStrictEqual(revertedTurns, [2, 5]);
+
       cleanup();
 
       // 助手轮操作栏：复制时自动剔除 <think> 块，支持重试与停止切换
@@ -288,6 +309,87 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
     );
     assert.equal(settledView.queryByText("推荐"), null);
     assert.ok(settledView.getByTestId("agent-question-settled-badge"));
+    cleanup();
+
+    // 4.1 统一多题 + 自定义「其他 / 补充说明」结构化提交，以及 readOnly / answered 锁定态
+    const submittedStructured: Array<{ answers: AgentQuestionAnswer[]; summary: string }> = [];
+    const multiQView = render(
+      <AgentQuestionCard
+        questionId="q-multi-1"
+        titleZh="检索前请确认筛选细节"
+        questionZh="请确认极化与时间窗"
+        questions={[
+          {
+            id: "orbit",
+            header_zh: "轨道方向",
+            question_zh: "优先保留哪个轨道？",
+            multi_select: false,
+            allow_custom: true,
+            options: [
+              { label_zh: "升轨", value: "ASCENDING", recommended: true },
+              { label_zh: "降轨", value: "DESCENDING" },
+            ],
+          },
+          {
+            id: "window",
+            header_zh: "时间范围",
+            question_zh: "检索哪些时段？",
+            multi_select: true,
+            allow_custom: true,
+            options: [
+              { label_zh: "最近半年", value: "6m" },
+              { label_zh: "最近一年", value: "1y" },
+            ],
+          },
+        ]}
+        options={[]}
+        onSubmitAnswers={(ans, summary) => {
+          submittedStructured.push({ answers: ans, summary });
+        }}
+      />
+    );
+    fireEvent.click(multiQView.getByTestId("agent-question-option-0"));
+    assert.ok(
+      multiQView.getByTestId("agent-question-submit-btn").textContent?.includes("1/2")
+    );
+    fireEvent.click(multiQView.getByTestId("agent-question-1-option-0"));
+    fireEvent.click(multiQView.getByTestId("agent-question-1-other-toggle"));
+    const customInput = multiQView.getByTestId("agent-question-1-custom-input") as HTMLInputElement;
+    fireEvent.change(customInput, { target: { value: "重点补充 2025 春季" } });
+    fireEvent.click(multiQView.getByTestId("agent-question-submit-btn"));
+    assert.strictEqual(submittedStructured.length, 1);
+    assert.strictEqual(submittedStructured[0].answers.length, 2);
+    assert.deepStrictEqual(submittedStructured[0].answers[0].values, ["ASCENDING"]);
+    assert.deepStrictEqual(submittedStructured[0].answers[1].values, ["6m"]);
+    assert.strictEqual(submittedStructured[0].answers[1].custom_text, "重点补充 2025 春季");
+    cleanup();
+
+    // 4.2 历史卡片 readOnly + status="answered" 永久锁定，点击不触发任何回调
+    let lockedClicks = 0;
+    const lockedView = render(
+      <AgentQuestionCard
+        questionId="q-hist-1"
+        questionZh="已回答过的历史问题"
+        status="answered"
+        readOnly={true}
+        answerSummaryZh="升轨"
+        answers={[{ question_id: "q1", values: ["ASCENDING"], labels_zh: ["升轨"] }]}
+        options={[
+          { label_zh: "升轨", value: "ASCENDING", recommended: true },
+          { label_zh: "降轨", value: "DESCENDING" },
+        ]}
+        onSelectOption={() => {
+          lockedClicks += 1;
+        }}
+      />
+    );
+    const lockedOpt0 = lockedView.getByTestId("agent-question-option-0") as HTMLButtonElement;
+    assert.strictEqual(lockedOpt0.disabled, true);
+    assert.strictEqual(lockedOpt0.getAttribute("aria-pressed"), "true");
+    assert.ok(lockedView.getByTestId("agent-question-settled-badge"));
+    assert.ok(lockedView.getByTestId("agent-question-answer-summary").textContent?.includes("升轨"));
+    fireEvent.click(lockedOpt0);
+    assert.strictEqual(lockedClicks, 0);
   });
 
   await suite.test("5. AgentMapSceneDrawer 分栏地图底部景详情抽屉交互", () => {
@@ -390,7 +492,11 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.strictEqual(aoiPill?.getAttribute("data-tool-status"), "done");
 
       fireEvent.click(collapsedView.getByTestId("btn-tool-locate-map"));
-      fireEvent.click(collapsedView.getByTestId("btn-tool-view-map"));
+      const viewMapBtn = collapsedView.getByTestId("btn-tool-view-map");
+      assert.strictEqual((viewMapBtn.textContent || "").trim(), "", "地图中查看按钮仅保留图标，不展示文字");
+      assert.ok((viewMapBtn.getAttribute("aria-label") || "").trim().length > 0);
+      assert.ok((viewMapBtn.getAttribute("title") || "").trim().length > 0);
+      fireEvent.click(viewMapBtn);
       assert.deepStrictEqual(locatedTools, ["working_aoi_set"]);
       assert.deepStrictEqual(viewedTools, ["search_progress"]);
 
@@ -541,6 +647,49 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
         fireEvent.click(view.getByTestId("btn-copy-math-latex"));
       });
       assert.strictEqual(copiedText, "\\Delta \\phi = \\frac{4\\pi}{\\lambda} d");
+    }
+  );
+
+  await suite.test(
+    "9. AgentRevertConfirmDialog 默认勾选工作区回退、运行中提示、取消勾选及取消关闭",
+    async () => {
+      const confirmCalls: boolean[] = [];
+      let cancelCalls = 0;
+      const view = render(
+        <AgentRevertConfirmDialog
+          open={true}
+          isRunning={true}
+          previewText="帮我检索阜阳市最近一年的 Sentinel-1 升轨数据"
+          onCancel={() => {
+            cancelCalls += 1;
+          }}
+          onConfirm={(restoreWorkspace) => {
+            confirmCalls.push(restoreWorkspace);
+          }}
+        />
+      );
+      assert.ok(view.getByTestId("agent-revert-confirm-dialog"));
+      assert.ok(view.getByText("确认撤销"));
+      assert.ok(view.getByText("当前回复仍在进行中，确认后将先停止本次生成。"));
+      const checkbox = view.getByTestId(
+        "agent-revert-restore-workspace-checkbox"
+      ) as HTMLInputElement;
+      assert.strictEqual(checkbox.checked, true);
+
+      await act(async () => {
+        fireEvent.click(view.getByTestId("btn-confirm-revert-action"));
+      });
+      assert.deepStrictEqual(confirmCalls, [true]);
+
+      fireEvent.click(checkbox);
+      assert.strictEqual(checkbox.checked, false);
+      await act(async () => {
+        fireEvent.click(view.getByTestId("btn-confirm-revert-action"));
+      });
+      assert.deepStrictEqual(confirmCalls, [true, false]);
+
+      fireEvent.click(view.getByTestId("btn-cancel-revert-confirm"));
+      assert.strictEqual(cancelCalls, 1);
     }
   );
 });

@@ -121,14 +121,14 @@ export function DiagnosticsSettingsSection() {
 
   return (
     <div className="eo-settings-section" data-testid="diagnostics-settings-section">
-      <h3 className="text-[14px] font-semibold text-sp-text">{t("settings.diagnostics.title")}</h3>
+      <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.diagnostics.title")}</h3>
 
       <div className="eo-settings-card">
         <div className="eo-settings-card-content divide-y divide-sp-divider">
           <div className="eo-settings-card-row">
             <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <h4 className="text-[13px] font-normal text-sp-text">{t("settings.diagnostics.switchTitle")}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{t("settings.diagnostics.switchTitle")}</h4>
                 <div className="text-[12.5px] text-sp-text-secondary">
                   {t("settings.diagnostics.switchDescription")}
                 </div>

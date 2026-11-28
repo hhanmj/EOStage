@@ -50,7 +50,7 @@ export const StatusStateCard: React.FC<StatusStateCardProps> = ({
   return (
     <div
       className={cn(
-        "sp-empty-enter flex flex-col items-center justify-center text-center select-none",
+        "sp-empty-enter flex flex-col items-center justify-center text-center",
         compact ? "p-3 space-y-2" : "p-6 space-y-3",
         className
       )}

@@ -104,6 +104,7 @@ import {
   type StreamProgressCardItem,
   type StreamConclusionItem,
   type StreamErrorItem,
+  type StreamQuestionCardItem,
   type ExtractedConfirmSnapshot,
   type ChannelReadinessResult,
 } from "@/shell/api/agentStreamLogic";
@@ -164,6 +165,7 @@ import {
 } from "./agent/AgentThinkingCard";
 import { AgentTaskProgressCard } from "./agent/AgentTaskProgressCard";
 import { AgentMessageActionBar } from "./agent/AgentMessageActionBar";
+import { AgentRevertConfirmDialog } from "./agent/AgentRevertConfirmDialog";
 import {
   AgentQuestionCard,
   isPassiveDismissQuestionOption,
@@ -248,7 +250,11 @@ import {
   agentCreatedTaskIds,
   stopAllSummary,
 } from "@/shell/api/stopAllLogic";
-import type { AgentStopAllResult, AgentModelSelection } from "@/lib/generated/v3-contracts";
+import type {
+  AgentStopAllResult,
+  AgentModelSelection,
+  AgentQuestionAnswer,
+} from "@/lib/generated/v3-contracts";
 import {
   createFixtureEvents__fixture,
   createFixtureSessions__fixture,
@@ -318,6 +324,14 @@ export interface DesktopAgentWorkbenchProps {
     selectThisBatch?: boolean;
   }) => void | Promise<void>;
   onSessionCreatedSnapshot?: (sessionId: string) => void | Promise<void>;
+  onAgentSessionTruncated?: (info: {
+    sessionId: string;
+    keptBatchIds: string[];
+    restoreWorkspace: boolean;
+    aoiRestored: boolean;
+    workspaceRestored: boolean;
+    cancelledTaskIds: string[];
+  }) => void | Promise<void>;
   batchTotalCount?: number | null;
   focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
   onAgentActivityChange?: (activity: { liveRunIds: string[]; agentTaskIds: string[] }) => void;
@@ -529,6 +543,7 @@ export function DesktopAgentWorkbench({
   onAgentSearchSettled,
   onAgentSessionBatchSettled,
   onSessionCreatedSnapshot,
+  onAgentSessionTruncated,
   batchTotalCount = null,
   focusBoundsRequest = null,
   onAgentActivityChange,
@@ -1458,16 +1473,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 5. 运行记录列表（Runs）与活动 Run
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
+  const [revertTarget, setRevertTarget] = useState<{
+    beforeSeq: number;
+    originalText: string;
+  } | null>(null);
+  const [composerFocusNonce, setComposerFocusNonce] = useState<number>(0);
+  const streamEpochRef = useRef<number>(0);
   const [answeredQuestionByKey, setAnsweredQuestionByKey] = useState<
-    Record<string, { value: string; values?: string[]; label: string; passive: boolean }>
+    Record<
+      string,
+      {
+        value: string;
+        values?: string[];
+        label: string;
+        passive: boolean;
+        answers?: AgentQuestionAnswer[];
+        status?: "answered" | "dismissed";
+      }
+    >
   >({});
   const [lastPromptByRunId, setLastPromptByRunId] = useState<Record<string, number>>({});
   const [fastPathByRunId, setFastPathByRunId] = useState<Record<string, string | null>>({});
   const fetchedLastPromptRunsRef = useRef<Set<string>>(new Set());
 
-  // 每次切换会话时清空本地会话内问题卡片的临时选择映射（历史消息会从流中反推）
+  // 每次切换会话时清空本地会话内问题卡片的临时选择映射与提交状态
   useEffect(() => {
     setAnsweredQuestionByKey({});
+    setSubmittingQuestionId(null);
+    setRevertTarget(null);
   }, [activeSessionId]);
 
   // 每次官方/Agent 对话轮次结束时，即时及延迟 1.5s 触发侧边栏 Credits 余额刷新
@@ -2397,9 +2431,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       isPolling = true;
       const token = sessionGuard.capture();
+      const pollEpoch = streamEpochRef.current;
       try {
         const page = await bridge.agent!.streamPoll(activeSessionId, cursorRef.current);
-        if (token.sessionId !== activeSessionId || !sessionGuard.stillCurrent(token)) return;
+        if (
+          pollEpoch !== streamEpochRef.current ||
+          token.sessionId !== activeSessionId ||
+          !sessionGuard.stillCurrent(token)
+        ) {
+          return;
+        }
         if (page.events.length > 0) {
           cursorRef.current = page.cursor;
           setEvents((prev) => {
@@ -2460,11 +2501,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
             setActiveRunId(null);
             setLiveDelta(null);
             const updatedRuns = await bridge.agent!.runsList(activeSessionId);
-            if (sessionGuard.stillCurrent(token)) setRuns(updatedRuns);
+            if (
+              pollEpoch === streamEpochRef.current &&
+              sessionGuard.stillCurrent(token)
+            ) {
+              setRuns(updatedRuns);
+            }
           }
         } else if (checkRunsWhenIdle) {
           const latestRuns = await bridge.agent!.runsList(activeSessionId);
-          if (!sessionGuard.stillCurrent(token)) return;
+          if (
+            pollEpoch !== streamEpochRef.current ||
+            !sessionGuard.stillCurrent(token)
+          ) {
+            return;
+          }
           setRuns(latestRuns);
           const currentRun = latestRuns.find((r) => r.run_id === activeRunId);
           if (currentRun && currentRun.status !== "running") {
@@ -2478,7 +2529,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         isPolling = false;
         if (queuedPoll) {
           queuedPoll = false;
-          void runPollOnce(false);
+          if (pollEpoch === streamEpochRef.current) {
+            void runPollOnce(false);
+          }
         }
       }
     };
@@ -2498,10 +2551,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (!activeRunId || !activeSessionId || isFixtureMode) {
       return;
     }
+    const listenEpoch = streamEpochRef.current;
 
     const unsubStream = subscribeDesktopHostEvent<{ session_id?: string }>(
       "agent:stream-event",
       (payload) => {
+        if (listenEpoch !== streamEpochRef.current) return;
         if (!payload || payload.session_id === activeSessionId) {
           pollTriggerRef.current?.();
         }
@@ -2511,7 +2566,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const unsubDelta = subscribeDesktopHostEvent<AgentLiveDeltaPayload>(
       "agent:live-delta",
       (payload) => {
-        if (!payload || payload.session_id !== activeSessionId) return;
+        if (listenEpoch !== streamEpochRef.current) return;
+        if (!payload || payload.session_id !== activeSessionId || payload.run_id !== activeRunId) {
+          return;
+        }
         setLiveDelta((prev) => {
           const sameStep =
             prev &&
@@ -2746,6 +2804,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const it = classifiedItems[i];
       if (it.kind === "message" && it.role === "user") break;
       if (it.kind === "question_card") {
+        const status = it.status ?? "waiting";
+        if (status !== "waiting") continue;
+        if (!isFixtureMode && (!activeRunId || it.run_id !== activeRunId)) {
+          continue;
+        }
         const key = questionStateKey(it, i);
         if (answeredQuestionByKey[key]) {
           continue;
@@ -2754,7 +2817,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
     return null;
-  }, [answeredQuestionByKey, classifiedItems, forcedSubscene, questionStateKey]);
+  }, [
+    activeRunId,
+    answeredQuestionByKey,
+    classifiedItems,
+    forcedSubscene,
+    isFixtureMode,
+    questionStateKey,
+  ]);
 
   const activeRunParkedForConfirm = useMemo(() => {
     if (!activeRunId) return false;
@@ -2766,7 +2836,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, [activeRunId, classifiedItems]);
 
-  const composerActivelyBusy = Boolean(activeRunId) && !activeRunParkedForConfirm;
+  const activeRunParkedForQuestion = Boolean(
+    pendingQuestionInfo && activeRunId && pendingQuestionInfo.item.run_id === activeRunId
+  );
+
+  const composerActivelyBusy =
+    Boolean(activeRunId) && !activeRunParkedForConfirm && !activeRunParkedForQuestion;
 
   // 当部分模型（如内建思考不外吐 <think> 的模型）未写入 thinking_ms 时，按本轮运行耗时减去工具等待耗时回退展示顶部思考耗时
   const turnDurationMsByRun = useMemo(() => {
@@ -3112,7 +3187,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ? toWireAttachments(options.attachments)
         : [];
     if ((!trimmed && wireAttachments.length === 0) || channelReadiness.disabled) return;
-    if (activeRunId && !options?.retryOnBusy) return;
+    if (
+      activeRunId &&
+      !activeRunParkedForConfirm &&
+      !activeRunParkedForQuestion &&
+      !options?.retryOnBusy
+    ) {
+      return;
+    }
 
     const sessionTitleSeed =
       trimmed || wireAttachments[0]?.name || t("agent.workbench.attachmentAnalysisSeed");
@@ -3325,7 +3407,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const pendingAttachments = composerAttachmentsRef.current;
     if ((!trimmed && pendingAttachments.length === 0) || channelReadiness.disabled) return;
 
-    if ((!activeRunId || activeRunParkedForConfirm) && !isSteering) {
+    if ((!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) && !isSteering) {
       await handleSendText(trimmed, {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
@@ -3417,20 +3499,31 @@ function saveStoredSessionDraft(key: string, value: string): void {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRunId, channelReadiness.disabled, queuedMessages]);
 
-  // 轮次编辑并重发：截断该用户消息起的所有后续事件并恢复轮前 AOI，再发送新文本
+  // 重试轮次：截断该用户消息起的所有后续事件并恢复轮前工作区与 AOI，再发送文本
   const handleEditResendTurn = async (beforeSeq: number, newText: string) => {
     const trimmed = newText.trim();
     if (!trimmed || activeRunId) return;
+    const keptEvents = events.filter((e) => e.seq < beforeSeq);
+    const keptBatchIds = extractSessionBatchesFromEvents(keptEvents).map((b) => b.batchId);
+    streamEpochRef.current += 1;
     if (isFixtureMode) {
-      setEvents((prev) => prev.filter((e) => e.seq < beforeSeq));
+      setEvents(keptEvents);
+      autoHydratedHistoryBatchesRef.current.clear();
+      const keptSet = new Set(keptBatchIds);
+      setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+      setHydratedBatchScenes([]);
+      setHydratedBatchTotalCount(null);
+      setLocalBatchFilter("all");
       await handleSendText(trimmed);
       return;
     }
     if (!activeSessionId || !bridge?.agent) return;
     try {
       setActionError(null);
-      if (bridge.agent.sessionTruncate) {
-        const res = await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, true);
+      const res = bridge.agent.sessionTruncate
+        ? await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, true)
+        : null;
+      if (res) {
         cursorRef.current = res.cursor;
         lastProcessedWorkspaceSeqRef.current = Math.min(
           lastProcessedWorkspaceSeqRef.current,
@@ -3440,42 +3533,232 @@ function saveStoredSessionDraft(key: string, value: string): void {
           void onSyncWorkingAoi?.();
         }
       }
-      setEvents((prev) => prev.filter((e) => e.seq < beforeSeq));
+      setEvents(keptEvents);
+      autoHydratedHistoryBatchesRef.current.clear();
+      const keptSet = new Set(keptBatchIds);
+      setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+      setHydratedBatchScenes([]);
+      setHydratedBatchTotalCount(null);
+      setLocalBatchFilter("all");
+      await onAgentSessionTruncated?.({
+        sessionId: activeSessionId,
+        keptBatchIds,
+        restoreWorkspace: true,
+        aoiRestored: Boolean(res?.aoi_restored),
+        workspaceRestored: Boolean(res?.workspace_restored),
+        cancelledTaskIds: res?.cancelled_task_ids ?? [],
+      });
       await handleSendText(trimmed, { targetSessionOverride: activeSessionId });
     } catch (err: any) {
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
     }
   };
 
-  // 撤回本轮及后续：截断该用户消息起的所有事件，恢复轮前 AOI，并将原提问回填至输入框
-  const handleRevertTurn = async (beforeSeq: number, originalText: string) => {
-    if (activeRunId) return;
+  // 确认「撤回并编辑」：允许运行中或空闲时截断，可选回退工作区与取消本轮未完成下载，并回填聚焦输入框
+  const handleConfirmRevertAndEdit = async (
+    beforeSeq: number,
+    originalText: string,
+    restoreWorkspace: boolean
+  ) => {
+    if (!activeSessionId && !isFixtureMode) return;
+    streamEpochRef.current += 1;
+    setActiveRunId(null);
+    setLiveDelta(null);
+    setQueuedMessages([]);
+    pendingSteerTextRef.current = null;
+    setIsSteering(false);
+    setSubmittingQuestionId(null);
+
+    const keptEvents = events.filter((e) => e.seq < beforeSeq);
+    const keptBatchIds = extractSessionBatchesFromEvents(keptEvents).map((b) => b.batchId);
+
     if (isFixtureMode) {
-      setEvents((prev) => prev.filter((e) => e.seq < beforeSeq));
+      setEvents(keptEvents);
+      autoHydratedHistoryBatchesRef.current.clear();
+      if (restoreWorkspace) {
+        const keptSet = new Set(keptBatchIds);
+        setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+        setHydratedBatchScenes([]);
+        setHydratedBatchTotalCount(null);
+        setLocalBatchFilter("all");
+      }
+      await onAgentSessionTruncated?.({
+        sessionId: activeSessionId || "demo-session",
+        keptBatchIds,
+        restoreWorkspace,
+        aoiRestored: restoreWorkspace,
+        workspaceRestored: restoreWorkspace,
+        cancelledTaskIds: [],
+      });
       setInputText(originalText);
+      setComposerFocusNonce((n) => n + 1);
       return;
     }
+
     if (!activeSessionId || !bridge?.agent) return;
     try {
       setActionError(null);
-      if (bridge.agent.sessionTruncate) {
-        const res = await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, true);
+      const res = bridge.agent.sessionTruncate
+        ? await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, restoreWorkspace)
+        : null;
+      if (res) {
         cursorRef.current = res.cursor;
-        lastProcessedWorkspaceSeqRef.current = Math.min(
-          lastProcessedWorkspaceSeqRef.current,
-          Math.max(0, beforeSeq - 1)
-        );
-        if (res.aoi_restored) {
-          void onSyncWorkingAoi?.();
-        }
       }
-      setEvents((prev) => prev.filter((e) => e.seq < beforeSeq));
-      const updatedRuns = await bridge.agent.runsList(activeSessionId);
+      lastProcessedWorkspaceSeqRef.current = Math.min(
+        lastProcessedWorkspaceSeqRef.current,
+        Math.max(0, beforeSeq - 1)
+      );
+      setEvents(keptEvents);
+      autoHydratedHistoryBatchesRef.current.clear();
+      if (restoreWorkspace) {
+        const keptSet = new Set(keptBatchIds);
+        setLocalHydratedBatches((prev) => prev.filter((b) => keptSet.has(b.batchId)));
+        setHydratedBatchScenes([]);
+        setHydratedBatchTotalCount(null);
+        setLocalBatchFilter("all");
+      }
+      if (res?.aoi_restored) {
+        void onSyncWorkingAoi?.();
+      }
+      await onAgentSessionTruncated?.({
+        sessionId: activeSessionId,
+        keptBatchIds,
+        restoreWorkspace,
+        aoiRestored: Boolean(res?.aoi_restored),
+        workspaceRestored: Boolean(res?.workspace_restored),
+        cancelledTaskIds: res?.cancelled_task_ids ?? [],
+      });
+      const [updatedRuns, updatedWork] = await Promise.all([
+        bridge.agent.runsList(activeSessionId),
+        bridge.agent.sessionWork
+          ? bridge.agent.sessionWork(activeSessionId)
+          : Promise.resolve(null),
+      ]);
       setRuns(updatedRuns);
+      if (updatedWork) {
+        setSessionWork(updatedWork);
+      }
       setInputText(originalText);
+      setComposerFocusNonce((n) => n + 1);
     } catch (err: any) {
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
     }
+  };
+
+  // 向挂起的 ask_user_question 提交结构化回答并在同 run 原地恢复模型推理
+  const handleQuestionSubmitAnswers = async (
+    pending: { key: string; item: StreamQuestionCardItem },
+    answers: AgentQuestionAnswer[],
+    summaryZh: string
+  ) => {
+    const qId = pending.item.question_id;
+    const primary = answers[0];
+    const joinedValues = answers.flatMap((a) => a.values ?? []);
+    const localSettled = {
+      value: primary?.values?.[0] ?? primary?.custom_text ?? "answered",
+      values: joinedValues,
+      label: summaryZh,
+      passive: false,
+      answers,
+      status: "answered" as const,
+    };
+
+    if (!isFixtureMode && bridge?.agent?.questionAnswer && qId) {
+      if (submittingQuestionId) return;
+      setSubmittingQuestionId(qId);
+      setActionError(null);
+      try {
+        await bridge.agent.questionAnswer(qId, answers, false);
+        setAnsweredQuestionByKey((prev) => ({
+          ...prev,
+          [pending.key]: localSettled,
+        }));
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.kind === "question_card" &&
+            (ev.payload as { question_id?: string } | undefined)?.question_id === qId
+              ? {
+                  ...ev,
+                  payload: {
+                    ...(ev.payload as Record<string, unknown>),
+                    status: "answered",
+                    answers,
+                    answer_summary_zh: summaryZh,
+                  },
+                }
+              : ev
+          )
+        );
+      } catch (err: any) {
+        setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+      } finally {
+        setSubmittingQuestionId((cur) => (cur === qId ? null : cur));
+      }
+      return;
+    }
+
+    setAnsweredQuestionByKey((prev) => ({
+      ...prev,
+      [pending.key]: localSettled,
+    }));
+    if (summaryZh.trim()) {
+      await handleSendText(summaryZh);
+    }
+  };
+
+  // 跳过挂起的 ask_user_question 并交还同一 run 继续推进
+  const handleQuestionDismiss = async (pending: {
+    key: string;
+    item: StreamQuestionCardItem;
+  }) => {
+    const qId = pending.item.question_id;
+    const localDismissed = {
+      value: "__dismissed__",
+      values: [],
+      label: t("agent.question.dismissedBadge"),
+      passive: true,
+      answers: [] as AgentQuestionAnswer[],
+      status: "dismissed" as const,
+    };
+
+    if (!isFixtureMode && bridge?.agent?.questionAnswer && qId) {
+      if (submittingQuestionId) return;
+      setSubmittingQuestionId(qId);
+      setActionError(null);
+      try {
+        await bridge.agent.questionAnswer(qId, [], true);
+        setAnsweredQuestionByKey((prev) => ({
+          ...prev,
+          [pending.key]: localDismissed,
+        }));
+        setEvents((prev) =>
+          prev.map((ev) =>
+            ev.kind === "question_card" &&
+            (ev.payload as { question_id?: string } | undefined)?.question_id === qId
+              ? {
+                  ...ev,
+                  payload: {
+                    ...(ev.payload as Record<string, unknown>),
+                    status: "dismissed",
+                    answers: [],
+                    answer_summary_zh: t("agent.question.dismissedBadge"),
+                  },
+                }
+              : ev
+          )
+        );
+      } catch (err: any) {
+        setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+      } finally {
+        setSubmittingQuestionId((cur) => (cur === qId ? null : cur));
+      }
+      return;
+    }
+
+    setAnsweredQuestionByKey((prev) => ({
+      ...prev,
+      [pending.key]: localDismissed,
+    }));
   };
 
   // 重试指定运行（或最后一轮用户提问）
@@ -3902,7 +4185,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 {effectiveScenes.length > 0 && dockMode === "collapsed" && (
                   <div
                     data-testid="agent-map-bottom-dock"
-                    className="absolute bottom-8 left-1/2 -translate-x-1/2 z-[740] flex items-center gap-2 rounded-full border border-black/10 dark:border-white/15 bg-white/90 dark:bg-zinc-900/90 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md select-none max-w-[calc(100%-24px)]"
+                    className="absolute bottom-8 left-1/2 -translate-x-1/2 z-[740] flex items-center gap-2 rounded-full border border-black/10 dark:border-white/15 bg-white/90 dark:bg-zinc-900/90 px-3 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md max-w-[calc(100%-24px)]"
                   >
                     <Layers className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
                     <span className="truncate font-medium tabular-nums">
@@ -4261,7 +4544,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   };
 
   return (
-    <div className="relative flex h-full w-full overflow-hidden bg-sp-surface select-none">
+    <div className="relative flex h-full w-full overflow-hidden bg-sp-surface">
       {/* 主体区（无左侧会话栏，会话历史移至主导航「历史」页） */}
       <div className="flex flex-1 min-w-0 h-full flex-col overflow-hidden">
         {/* 全局通知横幅 (演示模式 / 错误) */}
@@ -4763,8 +5046,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 turnIndex={idx}
                                 runId={item.run_id}
                                 isRunning={Boolean(activeRunId)}
-                                onEditResend={(newText) => handleEditResendTurn(item.seq, newText)}
-                                onRevertTurn={() => handleRevertTurn(item.seq, item.text)}
+                                onRevertTurn={() =>
+                                  setRevertTarget({
+                                    beforeSeq: item.seq,
+                                    originalText: item.text,
+                                  })
+                                }
                               />
                             </div>
                           ) : foldMeta ? (
@@ -5065,7 +5352,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           return (
                             <div
                               key={idx}
-                              className="my-2 text-center text-xs text-sp-text-muted select-none"
+                              className="my-2 text-center text-xs text-sp-text-muted"
                             >
                               {text}
                             </div>
@@ -5137,45 +5424,33 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               }
                             }
                           }
+                          const effectiveStatus =
+                            item.status && item.status !== "waiting"
+                              ? item.status
+                              : settled
+                                ? settled.passive
+                                  ? "dismissed"
+                                  : "answered"
+                                : "superseded";
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full select-text">
                               <AgentQuestionCard
+                                questionId={item.question_id ?? null}
+                                titleZh={item.title_zh ?? null}
                                 questionZh={item.question_zh}
                                 options={item.options}
                                 runId={item.run_id}
-                                multiSelect={Boolean(
-                                  (item as unknown as { multi_select?: boolean }).multi_select
-                                )}
+                                multiSelect={Boolean(item.multi_select)}
+                                allowCustom={item.allow_custom ?? true}
+                                status={effectiveStatus}
+                                questions={item.questions ?? null}
+                                answers={item.answers ?? null}
+                                answerSummaryZh={item.answer_summary_zh ?? settled?.label ?? null}
                                 selectedValue={settled?.value ?? null}
                                 selectedValues={settled?.values}
-                                dismissed={Boolean(settled?.passive)}
-                                disabled={composerActivelyBusy}
-                                onSelectOption={(val, opt) => {
-                                  const label = opt.label_zh || val;
-                                  const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
-                                  setAnsweredQuestionByKey((prev) => ({
-                                    ...prev,
-                                    [qKey]: { value: val, values: [val], label, passive },
-                                  }));
-                                  if (!passive) {
-                                    void handleSendText(label);
-                                  }
-                                }}
-                                onSubmitMulti={(vals, opts) => {
-                                  const text =
-                                    opts.map((o) => o.label_zh || o.value).join("、") ||
-                                    vals.join("、");
-                                  setAnsweredQuestionByKey((prev) => ({
-                                    ...prev,
-                                    [qKey]: {
-                                      value: vals.join(","),
-                                      values: vals,
-                                      label: text,
-                                      passive: false,
-                                    },
-                                  }));
-                                  if (text.trim()) void handleSendText(text);
-                                }}
+                                dismissed={effectiveStatus === "dismissed"}
+                                readOnly={true}
+                                disabled={true}
                               />
                             </div>
                           );
@@ -5196,7 +5471,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           );
                         }
 
-                        case "workspace_sync": {
+                        case "workspace_sync":
+                        case "goal_manifest": {
                           return null;
                         }
                         default:
@@ -5417,16 +5693,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 </div>
               )}
 
-              {/* 距底 >120px 时浮现「跳至最新」按钮 (基线 4b-2，锚定在消息滚动包装区底部) */}
+              {/* 距底 >120px 时在消息区底部居中浮现单圆形下箭头回底按钮 */}
               {showScrollBottomBtn && (
-                <div className="absolute bottom-4 right-6 z-10">
+                <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-10">
                   <button
                     type="button"
+                    data-testid="btn-jump-latest"
                     onClick={() => scrollToBottom(true)}
-                    className="flex items-center gap-1 rounded-full bg-sp-surface border border-sp-line px-3 py-1.5 text-xs font-semibold text-sp-text shadow-modal hover:bg-sp-hover transition-all duration-fast ease-sp cursor-pointer"
+                    aria-label={t("agent.workbench.jumpLatest")}
+                    title={t("agent.workbench.jumpLatest")}
+                    className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-full bg-sp-surface border border-sp-line text-sp-text shadow-modal hover:bg-sp-hover hover:border-sp-accent/50 transition-all duration-fast ease-sp cursor-pointer"
                   >
-                    <ArrowDown className="h-3.5 w-3.5 text-sp-accent" />
-                    <span>{t("agent.workbench.jumpLatest")}</span>
+                    <ArrowDown className="h-4 w-4 text-sp-accent" />
                   </button>
                 </div>
               )}
@@ -5441,38 +5719,55 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   {pendingQuestionInfo && (
                     <AgentQuestionCard
                       variant="docked"
+                      questionId={pendingQuestionInfo.item.question_id ?? null}
+                      titleZh={pendingQuestionInfo.item.title_zh ?? null}
                       questionZh={pendingQuestionInfo.item.question_zh}
                       options={pendingQuestionInfo.item.options}
                       runId={pendingQuestionInfo.item.run_id}
-                      multiSelect={Boolean(
-                        (pendingQuestionInfo.item as unknown as { multi_select?: boolean }).multi_select
-                      )}
+                      multiSelect={Boolean(pendingQuestionInfo.item.multi_select)}
+                      allowCustom={pendingQuestionInfo.item.allow_custom ?? true}
+                      status={pendingQuestionInfo.item.status ?? "waiting"}
+                      questions={pendingQuestionInfo.item.questions ?? null}
+                      answers={pendingQuestionInfo.item.answers ?? null}
+                      answerSummaryZh={pendingQuestionInfo.item.answer_summary_zh ?? null}
+                      submitting={
+                        Boolean(submittingQuestionId) &&
+                        submittingQuestionId === pendingQuestionInfo.item.question_id
+                      }
                       disabled={composerActivelyBusy}
+                      onSubmitAnswers={(answers, summaryZh) =>
+                        handleQuestionSubmitAnswers(pendingQuestionInfo, answers, summaryZh)
+                      }
+                      onDismiss={() => handleQuestionDismiss(pendingQuestionInfo)}
                       onSelectOption={(val, opt) => {
                         const label = opt.label_zh || val;
                         const passive = isPassiveDismissQuestionOption(val, opt.label_zh);
-                        const key = pendingQuestionInfo.key;
-                        setAnsweredQuestionByKey((prev) => ({
-                          ...prev,
-                          [key]: { value: val, label, passive },
-                        }));
-                        if (!passive) {
-                          void handleSendText(label);
+                        if (passive) {
+                          void handleQuestionDismiss(pendingQuestionInfo);
+                        } else {
+                          const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
+                          void handleQuestionSubmitAnswers(
+                            pendingQuestionInfo,
+                            [{ question_id: qid, values: [val], labels_zh: [label] }],
+                            label
+                          );
                         }
                       }}
                       onSubmitMulti={(vals, opts) => {
-                        const text = opts.map((o) => o.label_zh || o.value).join("、") || vals.join("、");
-                        const key = pendingQuestionInfo.key;
-                        setAnsweredQuestionByKey((prev) => ({
-                          ...prev,
-                          [key]: { value: vals.join(","), values: vals, label: text, passive: false },
-                        }));
-                        if (text.trim()) void handleSendText(text);
+                        const labels = opts.map((o) => o.label_zh || o.value);
+                        const summary = labels.join("、") || vals.join("、");
+                        const qid = pendingQuestionInfo.item.questions?.[0]?.id ?? "q1";
+                        void handleQuestionSubmitAnswers(
+                          pendingQuestionInfo,
+                          [{ question_id: qid, values: vals, labels_zh: labels }],
+                          summary
+                        );
                       }}
                     />
                   )}
                   <AgentComposer
                     compact
+                    focusNonce={composerFocusNonce}
                     eyebrow={
                       <AgentComposerEyebrow
                         hasBoundAoi={Boolean(workbenchAoi)}
@@ -5620,6 +5915,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }}
         />
       )}
+
+      {/* 撤回并编辑确认弹窗 */}
+      <AgentRevertConfirmDialog
+        open={revertTarget !== null}
+        isRunning={Boolean(activeRunId)}
+        previewText={revertTarget?.originalText}
+        onCancel={() => setRevertTarget(null)}
+        onConfirm={async (restoreWorkspace) => {
+          if (!revertTarget) return;
+          const target = revertTarget;
+          setRevertTarget(null);
+          await handleConfirmRevertAndEdit(
+            target.beforeSeq,
+            target.originalText,
+            restoreWorkspace
+          );
+        }}
+      />
     </div>
   );
 }

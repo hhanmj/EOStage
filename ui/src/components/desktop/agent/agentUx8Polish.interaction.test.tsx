@@ -31,6 +31,7 @@ import {
 import {
   classifyStreamEvents,
   type StreamConclusionItem,
+  type StreamGoalManifestItem,
   type StreamPlanCardItem,
   type StreamToolGroupItem,
 } from "../../../shell/api/agentStreamLogic";
@@ -668,6 +669,161 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       );
       fireEvent.click(liveCardView.getByLabelText("关闭任务进度卡"));
       assert.strictEqual(liveCardView.queryByTestId("agent-task-progress-card"), null);
+      cleanup();
+
+      // 3b. 普通多轮只读工具调用（即使 >= 4 轮）不得占用右上角任务进度卡
+      const genericToolsView = render(
+        <AgentTaskProgressCard
+          classifiedItems={[
+            { kind: "message", seq: 1, role: "user", text: "查阜阳有啥数据", run_id: "r-tools" },
+            {
+              kind: "tool_group",
+              seq: 2,
+              run_id: "r-tools",
+              status: "done",
+              rounds: [
+                { run_id: "r-tools", call_id: "t1", tool_id: "admin_boundary_search", status: "done" },
+                { run_id: "r-tools", call_id: "t2", tool_id: "working_aoi_set", status: "done" },
+                { run_id: "r-tools", call_id: "t3", tool_id: "source_list", status: "done" },
+                { run_id: "r-tools", call_id: "t4", tool_id: "batch_page", status: "done" },
+              ],
+            },
+          ]}
+          activeRunId="r-tools"
+        />
+      );
+      assert.strictEqual(genericToolsView.queryByTestId("agent-task-progress-card"), null);
+      assert.strictEqual(genericToolsView.queryByTestId("agent-task-progress-pill"), null);
+      cleanup();
+
+      // 3c. 分段目标清单 goal_manifest：未全就绪时即使本轮已结束，仍诚实保留未完成状态，全就绪后收成已完成胶囊
+      const partialGoal: StreamGoalManifestItem = {
+        kind: "goal_manifest",
+        seq: 3,
+        run_id: "r-goal",
+        action: "bind",
+        title_zh: "茂县多源数据准备",
+        all_ready: false,
+        ready_count: 1,
+        items: [
+          { item_id: "s1", label_zh: "Sentinel-1 IW SLC 检索", status: "ready", batch_id: "b1" },
+          { item_id: "dem", label_zh: "30m DEM 下载入队", status: "pending" },
+          { item_id: "user", label_zh: "确认工作输出目录", status: "pending_user" },
+        ],
+      };
+      const partialGoalView = render(
+        <AgentTaskProgressCard
+          classifiedItems={[
+            { kind: "message", seq: 1, role: "user", text: "准备茂县数据", run_id: "r-goal" },
+            partialGoal,
+            {
+              kind: "conclusion",
+              seq: 4,
+              run_id: "r-goal",
+              text: "已检索 S1，待完成 DEM 与目录确认。",
+              claims: [],
+              reasoning_off_refused: false,
+            },
+          ]}
+          activeRunId={null}
+        />
+      );
+      const incompletePill = partialGoalView.getByTestId("agent-task-progress-pill");
+      assert.ok((incompletePill.textContent || "").includes("茂县多源数据准备 1/3"));
+      assert.ok(!(incompletePill.textContent || "").includes("已完成"));
+      assert.ok(partialGoalView.getByTestId("agent-task-pill-icon-pending"));
+      assert.strictEqual(
+        incompletePill.querySelector(".text-sp-status-success"),
+        null,
+        "未全部就绪的目标清单胶囊在轮次结束后也不得渲染绿色完成对勾"
+      );
+      fireEvent.click(incompletePill.querySelector("button")!);
+      const goalCard = partialGoalView.getByTestId("agent-task-progress-card");
+      assert.ok((goalCard.textContent || "").includes("茂县多源数据准备"));
+      const goalRows = partialGoalView.getAllByTestId("agent-task-progress-row");
+      assert.strictEqual(goalRows.length, 3);
+      assert.ok(goalRows[0].className.includes("opacity-65"), "已就绪目标项退后展示");
+      assert.ok(!goalRows[1].className.includes("opacity-65"), "未绑定证据的 pending 项即使轮次结束也不得伪装成完成");
+      assert.ok(!goalRows[2].className.includes("opacity-65"), "pending_user 项即使轮次结束也不得伪装成完成");
+      cleanup();
+
+      const completeGoalView = render(
+        <AgentTaskProgressCard
+          classifiedItems={[
+            { kind: "message", seq: 1, role: "user", text: "准备茂县数据", run_id: "r-goal-done" },
+            {
+              ...partialGoal,
+              run_id: "r-goal-done",
+              all_ready: true,
+              ready_count: 3,
+              items: partialGoal.items.map((it) => ({ ...it, status: "ready" })),
+            },
+            {
+              kind: "conclusion",
+              seq: 5,
+              run_id: "r-goal-done",
+              text: "全部阶段已就绪",
+              claims: [],
+              reasoning_off_refused: false,
+            },
+          ]}
+          activeRunId={null}
+        />
+      );
+      const completePill = completeGoalView.getByTestId("agent-task-progress-pill");
+      assert.ok((completePill.textContent || "").includes("已完成 3/3 步"));
+      assert.ok(completeGoalView.getByTestId("agent-task-pill-icon-done"));
+      cleanup();
+
+      // 3d. classifyStreamEvents 在工具调用之间插入 goal_manifest 时，不得拆断连续 tool_group 且同 run_id 原位更新
+      const classifiedWithGoal = classifyStreamEvents([
+        {
+          seq: 1,
+          kind: "tool_round",
+          payload: { run_id: "r-merge", call_id: "c1", tool_id: "admin_boundary_search", status: "done" },
+        },
+        {
+          seq: 2,
+          kind: "goal_manifest",
+          payload: {
+            run_id: "r-merge",
+            action: "define",
+            title_zh: "阶段任务",
+            all_ready: false,
+            ready_count: 0,
+            items: [
+              { item_id: "a", label_zh: "阶段A", status: "pending" },
+              { item_id: "b", label_zh: "阶段B", status: "pending" },
+            ],
+          },
+        },
+        {
+          seq: 3,
+          kind: "tool_round",
+          payload: { run_id: "r-merge", call_id: "c2", tool_id: "working_aoi_set", status: "done" },
+        },
+        {
+          seq: 4,
+          kind: "goal_manifest",
+          payload: {
+            run_id: "r-merge",
+            action: "bind",
+            title_zh: "阶段任务",
+            all_ready: false,
+            ready_count: 1,
+            items: [
+              { item_id: "a", label_zh: "阶段A", status: "ready", batch_id: "b1" },
+              { item_id: "b", label_zh: "阶段B", status: "pending" },
+            ],
+          },
+        },
+      ] as any);
+      const mergedGroups = classifiedWithGoal.filter((it) => it.kind === "tool_group");
+      const manifestItems = classifiedWithGoal.filter((it): it is StreamGoalManifestItem => it.kind === "goal_manifest");
+      assert.strictEqual(mergedGroups.length, 1, "goal_manifest 不得把同一轮连续工具执行组拆断");
+      assert.strictEqual((mergedGroups[0] as StreamToolGroupItem).rounds.length, 2);
+      assert.strictEqual(manifestItems.length, 1, "同一 run_id 多次 goal_manifest 应原位替换而非重复堆叠");
+      assert.strictEqual(manifestItems[0].ready_count, 1);
     }
   );
 

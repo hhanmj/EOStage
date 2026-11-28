@@ -1614,10 +1614,36 @@ export type AgentQuestionOption = {
   recommended?: boolean;
 };
 
+export type AgentQuestionStatus = "waiting" | "answered" | "dismissed" | "superseded" | "cancelled";
+
+export type AgentQuestionItem = {
+  id: string;
+  header_zh?: string | null;
+  question_zh: string;
+  multi_select?: boolean;
+  allow_custom?: boolean;
+  options: AgentQuestionOption[];
+};
+
+export type AgentQuestionAnswer = {
+  question_id: string;
+  values?: string[];
+  labels_zh?: string[];
+  custom_text?: string | null;
+};
+
 export type AgentQuestionCardPayload = {
   run_id: string;
+  question_id?: string | null;
+  title_zh?: string | null;
   question_zh: string;
+  multi_select?: boolean;
+  allow_custom?: boolean;
   options: AgentQuestionOption[];
+  status?: AgentQuestionStatus | null;
+  questions?: AgentQuestionItem[] | null;
+  answers?: AgentQuestionAnswer[] | null;
+  answer_summary_zh?: string | null;
 };
 
 export type AgentWorkspaceSyncAction = "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel" | "aoi_changed" | "search_updated";
