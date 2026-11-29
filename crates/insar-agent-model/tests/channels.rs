@@ -371,10 +371,7 @@ fn the_reasoning_mode_is_saved_with_the_channel_and_reaches_its_route() {
     config.reasoning_mode = ReasoningMode::Off;
     store.save(config, None, &keys).unwrap();
     let contents = fs::read_to_string(folder.join("agent-channels.json")).unwrap();
-    assert!(
-        contents.contains(r#""reasoning_mode":"off""#),
-        "{contents}"
-    );
+    assert!(contents.contains(r#""reasoning_mode":"off""#), "{contents}");
     let saved = store.saved("thinking-off").unwrap().unwrap();
     assert_eq!(saved.reasoning_mode, ReasoningMode::Off);
     let (_, body) = saved.validated_route().unwrap().request(&[], &[]).unwrap();

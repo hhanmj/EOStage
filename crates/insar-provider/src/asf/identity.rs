@@ -101,7 +101,10 @@ fn merge_asset(target: &mut ProviderAsset, incoming: ProviderAsset) -> Result<()
     Ok(())
 }
 
-fn merge_product_assets(target: &mut SarProduct, mut incoming: SarProduct) -> Result<(), &'static str> {
+fn merge_product_assets(
+    target: &mut SarProduct,
+    mut incoming: SarProduct,
+) -> Result<(), &'static str> {
     if let Some(reason) = product_conflict_reason(target, &incoming) {
         return Err(reason);
     }

@@ -2611,8 +2611,9 @@ mod risk_audit_tests {
                 native_epsg: None,
                 band_assets: vec![insar_gis::OpticalBandAssetInput {
                     band_id: "B04".to_owned(),
-                    stable_href: "https://download.dataspace.copernicus.eu/odata/v1/Products(x)/$value"
-                        .to_owned(),
+                    stable_href:
+                        "https://download.dataspace.copernicus.eu/odata/v1/Products(x)/$value"
+                            .to_owned(),
                     resolved_href: None,
                     band_resolution_m: None,
                     role: None,

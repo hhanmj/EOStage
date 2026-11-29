@@ -6,11 +6,9 @@ use std::path::PathBuf;
 
 use chrono::{SecondsFormat, Utc};
 use insar_core::{
-    DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SearchWorkbenchState,
-    SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
-    StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
+    DownloadLayout, FrozenSearchBatch, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
+    StoreSearchBatchRequest,
 };
-use insar_store::{StoreTaskHistoryPageRequest, StoreTaskTransferTelemetryUpdate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -80,12 +78,27 @@ fn build_bbox_polygon_geojson(bbox: Option<[f64; 4]>) -> Map<String, Value> {
     .unwrap_or_default()
 }
 
+fn canonical_external_item_id(raw: &str, fallback: &str) -> String {
+    use sha2::Digest as _;
+    let trimmed = raw.trim();
+    let base = sanitize_scalar(trimmed, fallback, 96);
+    if trimmed.is_empty() || base == trimmed {
+        base
+    } else {
+        let digest = sha2::Sha256::digest(trimmed.as_bytes());
+        let suffix = format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+        );
+        format!("{base}_{suffix}")
+    }
+}
+
 impl ApplicationService {
     pub fn record_external_download_task(
         &self,
         request: &RecordExternalDownloadTaskRequest,
     ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
-        self.startup()?;
         if !request.output_root.is_absolute()
             || !request.saved_file_path.is_absolute()
             || request.bytes_written == 0
@@ -96,10 +109,11 @@ impl ApplicationService {
                         .to_owned(),
             });
         }
+        self.startup()?;
 
         let clean_dataset = sanitize_scalar(&request.dataset, "open_geodata", 48);
         let provider_id = format!("open_geodata.{clean_dataset}");
-        let item_id = sanitize_scalar(&request.item_id, &clean_dataset, 112);
+        let item_id = canonical_external_item_id(&request.item_id, &clean_dataset);
         let display_name = {
             let trimmed = request.display_name.trim();
             if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -127,48 +141,6 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-
-            // Reuse existing completed task if the same item was already downloaded into the same output_root.
-            let existing_queue = store.core_restore(false)?.tasks;
-            for summary in &existing_queue {
-                if summary.provider_id == provider_id
-                    && summary.status == TaskLifecycleStatus::Completed
-                    && summary.output_root == request.output_root
-                {
-                    if let Some(record) = store.load_task_record(&summary.task_id)? {
-                        if record.runtime.completed_item_ids.contains(&item_id) {
-                            return Ok(RecordedExternalDownloadTask {
-                                task_id: summary.task_id.clone(),
-                                revision: summary.revision,
-                                output_root: summary.output_root.clone(),
-                                already_recorded: true,
-                            });
-                        }
-                    }
-                }
-            }
-            let history = store.load_task_history_page(&StoreTaskHistoryPageRequest {
-                page_size: 50,
-                after_archived_at_epoch_ms: None,
-                after_task_id: None,
-            })?;
-            for entry in &history.items {
-                if entry.task.provider_id == provider_id
-                    && entry.task.status == TaskLifecycleStatus::Completed
-                    && entry.task.output_root == request.output_root
-                {
-                    if let Some(record) = store.load_task_record(&entry.task.task_id)? {
-                        if record.runtime.completed_item_ids.contains(&item_id) {
-                            return Ok(RecordedExternalDownloadTask {
-                                task_id: entry.task.task_id.clone(),
-                                revision: entry.task.revision,
-                                output_root: entry.task.output_root.clone(),
-                                already_recorded: true,
-                            });
-                        }
-                    }
-                }
-            }
 
             let now_sec = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
             let short_uuid = &Uuid::new_v4().simple().to_string()[..12];
@@ -220,7 +192,7 @@ impl ApplicationService {
             let batch = FrozenSearchBatch {
                 schema_version: 1,
                 batch_id: batch_id.clone(),
-                provider_id,
+                provider_id: provider_id.clone(),
                 created_at: now_sec.clone(),
                 aoi_name: "研究区范围".to_owned(),
                 aoi_geojson: Some(polygon),
@@ -254,55 +226,23 @@ impl ApplicationService {
                 created_at: now_sec.clone(),
             };
 
-            let stored = store.save_search_batch_and_create_task(&batch_req, &create_req)?;
-            let activated = store.update_scheduler_runtime(&StoreUpdateTaskRequest {
-                task_id: task_id.clone(),
-                expected_revision: stored.runtime.revision,
-                command: StoreTaskCommand {
-                    kind: TaskStateCommandKind::ActivateItems,
-                    item_ids: vec![item_id.clone()],
-                },
-                event_id: format!("geodata:{task_id}:activate"),
-                occurred_at: now_sec.clone(),
-            })?;
-
-            let dl_rev = store.save_scheduler_download_result(&DownloadItemResult {
-                task_id: task_id.clone(),
-                item_id: item_id.clone(),
-                outcome: DownloadOutcome::Completed,
-                destination: request.saved_file_path.clone(),
-                bytes_written: request.bytes_written,
-                attempt_count: 1,
-                failure: None,
-                finished_at: now_sec.clone(),
-            })?;
-
-            store.save_task_transfer_telemetry_with_network(
-                &StoreTaskTransferTelemetryUpdate {
-                    task_id: task_id.clone(),
-                    expected_revision: dl_rev,
-                    transfer_active_millis: request.elapsed_millis.max(50),
-                    updated_at: now_sec.clone(),
-                },
-                Some(request.bytes_written),
+            let recorded = store.record_completed_external_download_task_atomic(
+                &provider_id,
+                &request.output_root,
+                &item_id,
+                &request.saved_file_path,
+                &batch_req,
+                &create_req,
+                &now_sec,
+                request.bytes_written,
+                request.elapsed_millis,
             )?;
 
-            let completed = store.update_scheduler_runtime(&StoreUpdateTaskRequest {
-                task_id: task_id.clone(),
-                expected_revision: activated.revision,
-                command: StoreTaskCommand {
-                    kind: TaskStateCommandKind::MarkCompleted,
-                    item_ids: vec![item_id],
-                },
-                event_id: format!("geodata:{task_id}:complete"),
-                occurred_at: now_sec,
-            })?;
-
             Ok(RecordedExternalDownloadTask {
-                task_id,
-                revision: completed.revision,
-                output_root: request.output_root.clone(),
-                already_recorded: false,
+                task_id: recorded.task_id,
+                revision: recorded.revision,
+                output_root: recorded.output_root,
+                already_recorded: recorded.already_recorded,
             })
         })
     }
@@ -313,6 +253,8 @@ mod tests {
     use super::*;
     use crate::ApplicationServiceConfig;
     use insar_store::StoreTaskOutputDirectoryRequest;
+
+    use insar_core::TaskLifecycleStatus;
 
     #[test]
     fn record_external_download_task_persists_completed_task_and_deduplicates_same_root() {
@@ -381,7 +323,184 @@ mod tests {
             1
         );
 
+        // Different saved_file_path under the same output_root + item_id MUST NOT reuse the prior task!
+        let second_path = output_root.join("LiCSAR_061A_05958_131313_20220214_20220226_alt.tif");
+        std::fs::write(&second_path, b"II*\0alt_payload_bytes_diff").expect("write alt tif");
+        let diff_file_req = RecordExternalDownloadTaskRequest {
+            saved_file_path: second_path,
+            ..req
+        };
+        let third = service
+            .record_external_download_task(&diff_file_req)
+            .expect("distinct destination creates new task");
+        assert!(!third.already_recorded);
+        assert_ne!(third.task_id, first.task_id);
+        let overview3 = service.task_overview().expect("overview 3");
+        assert_eq!(
+            overview3.queue.len() + overview3.history_page.items.len(),
+            2
+        );
+
+        // Simulated mid-transaction failure (non-canonical timestamp rejected inside telemetry step)
+        // must atomically roll back batch + task + runtime without leaving any partial task row.
+        service
+            .with_business_runtime(|runtime| {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                let fail_batch = FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "rollback-batch".to_owned(),
+                    provider_id: "open_geodata.comet_licsar".to_owned(),
+                    created_at: "not-canonical-iso-timestamp".to_owned(),
+                    aoi_name: "Rollback".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![SnapshotItem {
+                        item_id: "rollback-item".to_owned(),
+                        provider_id: "open_geodata.comet_licsar".to_owned(),
+                        display_name: "rollback.tif".to_owned(),
+                        acquisition_datetime: None,
+                        footprint_geojson: None,
+                        metadata: Map::new(),
+                        payload: Map::new(),
+                        asset_access: None,
+                        execution_policy: None,
+                    }],
+                };
+                let fail_res = store.record_completed_external_download_task_atomic(
+                    "open_geodata.comet_licsar",
+                    &output_root,
+                    "rollback-item",
+                    &output_root.join("rollback.tif"),
+                    &StoreSearchBatchRequest {
+                        batch: fail_batch,
+                        workbench: SearchWorkbenchState {
+                            batch_id: "rollback-batch".to_owned(),
+                            checked_item_ids: vec!["rollback-item".to_owned()],
+                            page_index: 0,
+                            page_size: 1,
+                            revision: 0,
+                        },
+                        activate_workbench: false,
+                    },
+                    &StoreCreateTaskRequest {
+                        task_id: "geodata-rollback-task".to_owned(),
+                        batch_id: "rollback-batch".to_owned(),
+                        selected_item_ids: vec!["rollback-item".to_owned()],
+                        checked_item_ids: vec!["rollback-item".to_owned()],
+                        page_index: 0,
+                        page_size: 1,
+                        output_root: output_root.clone(),
+                        layout: DownloadLayout::Direct,
+                        concurrency: 1,
+                        created_at: "not-canonical-iso-timestamp".to_owned(),
+                    },
+                    "not-canonical-iso-timestamp",
+                    128,
+                    50,
+                );
+                assert!(
+                    fail_res.is_err(),
+                    "mid-transaction telemetry timestamp check must fail"
+                );
+                Ok(())
+            })
+            .expect("atomic rollback check");
+        let overview4 = service.task_overview().expect("overview 4");
+        assert_eq!(
+            overview4.queue.len() + overview4.history_page.items.len(),
+            2
+        );
+
+        // Deleting (tombstoning) the third task MUST prevent dedup from reusing the deleted task.
+        service
+            .task_delete_history(third.task_id.clone())
+            .expect("delete third task");
+        let after_delete = service
+            .record_external_download_task(&diff_file_req)
+            .expect("re-record after delete");
+        assert!(
+            !after_delete.already_recorded,
+            "tombstoned task must never be returned as already_recorded"
+        );
+        assert_ne!(after_delete.task_id, third.task_id);
+
+        // Noncanonical parent-dot-dot path for the SAME destination MUST deduplicate to after_delete.task_id.
+        let noncanonical_root = output_root.join("..").join("downloads");
+        let noncanonical_file = output_root
+            .join("..")
+            .join("downloads")
+            .join("LiCSAR_061A_05958_131313_20220214_20220226_alt.tif");
+        let noncanonical_req = RecordExternalDownloadTaskRequest {
+            output_root: noncanonical_root,
+            saved_file_path: noncanonical_file,
+            ..diff_file_req.clone()
+        };
+        let canon_dedup = service
+            .record_external_download_task(&noncanonical_req)
+            .expect("noncanonical dedup");
+        assert!(
+            canon_dedup.already_recorded,
+            "noncanonical path pointing to same file must deduplicate"
+        );
+        assert_eq!(canon_dedup.task_id, after_delete.task_id);
+
+        // Distinct raw item_ids that collapse under ASCII sanitization (`scene/A` vs `scene:A`) MUST NOT collide!
+        let slash_res = service
+            .record_external_download_task(&RecordExternalDownloadTaskRequest {
+                item_id: "scene/A".to_owned(),
+                ..diff_file_req.clone()
+            })
+            .expect("record scene/A");
+        let colon_res = service
+            .record_external_download_task(&RecordExternalDownloadTaskRequest {
+                item_id: "scene:A".to_owned(),
+                ..diff_file_req.clone()
+            })
+            .expect("record scene:A");
+        assert!(!slash_res.already_recorded);
+        assert!(!colon_res.already_recorded);
+        assert_ne!(
+            slash_res.task_id, colon_res.task_id,
+            "distinct raw item_ids (scene/A vs scene:A) must never share dedup identity"
+        );
+
         let _ = service.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Pre-startup validation: relative paths / zero bytes MUST reject before initializing store/DB.
+        let clean_dir = std::env::temp_dir().join(format!(
+            "ext_dl_prestartup_zero_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&clean_dir);
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        let db_path = clean_dir.join("never_created.sqlite");
+        let fresh_service =
+            ApplicationService::new(ApplicationServiceConfig::business_store(db_path.clone()));
+        let pre_err = fresh_service
+            .record_external_download_task(&RecordExternalDownloadTaskRequest {
+                dataset: "comet_licsar".to_owned(),
+                provider_label: "COMET".to_owned(),
+                item_id: "x".to_owned(),
+                display_name: "x.tif".to_owned(),
+                acquisition_datetime: None,
+                bbox: None,
+                output_root: PathBuf::from("relative/dir"),
+                saved_file_path: PathBuf::from("relative/dir/x.tif"),
+                bytes_written: 0,
+                elapsed_millis: 10,
+            })
+            .expect_err("relative path must reject before startup");
+        assert!(format!("{pre_err:?}").contains("InvalidRequest"));
+        assert!(
+            !db_path.exists(),
+            "rejected relative/zero-byte request must NOT create SQLite database"
+        );
+        let _ = std::fs::remove_dir_all(&clean_dir);
     }
 }

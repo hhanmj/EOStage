@@ -105,7 +105,7 @@ pub use repository::nisar_budget_upgrade::{
     StoredNisarBudgetUpgradeProofV2, StoredNisarBudgetUpgradeRefusalV2,
 };
 pub use repository::{
-    StoreAttachNisarSubsetExecutionPlanV2Request,
+    RecordedExternalTaskTxResult, StoreAttachNisarSubsetExecutionPlanV2Request,
     StoreCompareAndSwapNisarSubsetExecutionAnchorV2Request,
     StoreCreateHistoricalExplicitTaskRequest, StoreCreateNisarArchivedRecoveryV2Request,
     StoreFreezeNisarSubsetSourceSizeV2Request, StoreSearchBatchStagingRequest,

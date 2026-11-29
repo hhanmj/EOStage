@@ -9,7 +9,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::runtime::{NativeGisRuntime, ProjContextGuard};
-use super::stream_ops::{configure_gdal_runtime_for_source, normalize_gdal_source_string};
+use super::stream_ops::{
+    configure_gdal_runtime_for_source, ensure_bridged_remote_gdal_url,
+    is_authorized_loopback_bridge_url, normalize_gdal_source_string,
+};
 use super::{NativeGisError, NativeGisErrorCode};
 
 const GDAL_OF_RASTER: c_uint = 0x02;
@@ -490,6 +493,37 @@ fn is_sensitive_query_key(key: &str) -> bool {
 
 /// Validates that an optical asset URL/path represents a raw single-scene COG/GeoTIFF
 /// rather than rendered web map tiles (XYZ/WMTS/TMS/GEE/rendered PNG/JPEG/WEBP).
+fn is_forbidden_literal_ip(host: &str) -> bool {
+    let bare = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let Ok(ip) = bare.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let check_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let [a, b, _, _] = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || a == 0
+            || (a == 100 && (64..=127).contains(&b))
+            || (a == 169 && b == 254)
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => check_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return check_v4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn validate_raw_optical_cog_source(raw: &str) -> Result<(), NativeGisError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -530,8 +564,18 @@ pub fn validate_raw_optical_cog_source(raw: &str) -> Result<(), NativeGisError> 
         }
     }
 
+    let without_vsicurl_raw = trimmed
+        .strip_prefix("/vsicurl/")
+        .or_else(|| trimmed.strip_prefix("/VSICURL/"))
+        .unwrap_or(trimmed);
     let without_vsicurl = lower.strip_prefix("/vsicurl/").unwrap_or(&lower);
     let path_only = without_vsicurl.split('?').next().unwrap_or(without_vsicurl);
+    if path_only.ends_with(".vrt") {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "[OPTICAL_SOURCE_REJECTED] 禁止直接打开 VRT 外部数据源引用文件 (.vrt)",
+        ));
+    }
     let rendered_exts = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"];
     for ext in rendered_exts {
         if path_only.ends_with(ext) {
@@ -544,11 +588,52 @@ pub fn validate_raw_optical_cog_source(raw: &str) -> Result<(), NativeGisError> 
         }
     }
 
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("/vsicurl/")
-    {
+    if lower.starts_with("http://") || lower.starts_with("/vsicurl/http://") {
+        if is_authorized_loopback_bridge_url(without_vsicurl_raw) {
+            return Ok(());
+        }
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "[OPTICAL_SOURCE_REJECTED] 禁止明文 HTTP 远程光学影像源（必须使用 HTTPS 或受控安全桥接）",
+        ));
+    }
+    if lower.starts_with("https://") || lower.starts_with("/vsicurl/https://") {
+        let after_scheme = &without_vsicurl_raw["https://".len()..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if authority.contains('@') {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "[OPTICAL_SOURCE_REJECTED] 拒绝携带凭据 userinfo 的远程光学影像源",
+            ));
+        }
+        let host_part = if authority.starts_with('[') {
+            authority.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        }
+        .trim()
+        .to_ascii_lowercase();
+        if host_part.is_empty()
+            || host_part == "localhost"
+            || host_part.ends_with(".local")
+            || host_part.ends_with(".internal")
+            || is_forbidden_literal_ip(&host_part)
+        {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("[OPTICAL_SOURCE_REJECTED] 拒绝内网或保留主机地址 ({host_part})"),
+            ));
+        }
         return Ok(());
+    }
+    if lower.starts_with("/vsicurl/") || lower.contains("://") {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "[OPTICAL_SOURCE_REJECTED] 拒绝非 HTTPS 的远程协议或伪造 /vsicurl/ 前缀",
+        ));
     }
     if Path::new(trimmed).exists() {
         return Ok(());
@@ -1419,6 +1504,9 @@ fn open_gdal_dataset(
 ) -> Result<(DatasetGuard, bool), NativeGisError> {
     validate_raw_optical_cog_source(raw_locator)?;
     let (normalized, is_remote) = normalize_gdal_source_string(raw_locator)?;
+    if is_remote {
+        ensure_bridged_remote_gdal_url(&normalized)?;
+    }
     unsafe {
         configure_gdal_runtime_for_source(runtime, is_remote)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
@@ -1429,10 +1517,21 @@ fn open_gdal_dataset(
                 "光学栅格源路径编码无效",
             )
         })?;
+        let allowed_driver_names = [
+            CString::new("GTiff").expect("static GDAL driver"),
+            CString::new("JP2OpenJPEG").expect("static GDAL driver"),
+            CString::new("ENVI").expect("static GDAL driver"),
+        ];
+        let allowed_driver_ptrs = [
+            allowed_driver_names[0].as_ptr(),
+            allowed_driver_names[1].as_ptr(),
+            allowed_driver_names[2].as_ptr(),
+            std::ptr::null(),
+        ];
         let ds = open(
             path_c.as_ptr(),
             GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-            std::ptr::null(),
+            allowed_driver_ptrs.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
         );
@@ -2601,7 +2700,12 @@ pub(crate) fn execute_optical_derived_with_disk_override(
                 )
             })?;
             validate_raw_optical_cog_source(&asset.stable_href)?;
-            if let Some(resolved) = asset.resolved_href.as_deref() {
+            if let Some(resolved) = asset
+                .resolved_href
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 validate_raw_optical_cog_source(resolved)?;
             }
         }
@@ -2611,7 +2715,12 @@ pub(crate) fn execute_optical_derived_with_disk_override(
                 .flatten()
             {
                 validate_raw_optical_cog_source(&qa.stable_href)?;
-                if let Some(resolved) = qa.resolved_href.as_deref() {
+                if let Some(resolved) = qa
+                    .resolved_href
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     validate_raw_optical_cog_source(resolved)?;
                 }
             }
@@ -4237,10 +4346,36 @@ mod tests {
             "https://planetarycomputer.microsoft.com/api/data/v1/item/rendered_preview.png",
             "https://example.com/thumb.webp",
             "https://example.com/preview.jpg",
+            "https://example.com/remote.vrt",
+            "/vsicurl/https://example.com/remote.vrt?token=abc",
+            "http://example.com/plain.tif",
+            "/vsicurl/http://127.0.0.1:8080/unbridged.tif",
+            "/vsicurl/ftp://evil.example.com/scene.tif",
+            "/vsicurl/https://127.0.0.1/secret.tif",
+            "https://user:pass@example.com/scene.tif",
+            "https://localhost/scene.tif",
+            "https://169.254.169.254/latest/meta-data/",
         ] {
             let err = validate_raw_optical_cog_source(bad).expect_err("must reject");
             assert!(err.to_string().contains("OPTICAL_SOURCE_REJECTED"), "{err}");
         }
+        assert_eq!(
+            locator_for_execution(&OpticalBandAssetInput {
+                band_id: "B04".to_owned(),
+                stable_href: "https://example.com/stable.tif".to_owned(),
+                resolved_href: Some("   ".to_owned()),
+                band_resolution_m: None,
+                role: None,
+            }),
+            "https://example.com/stable.tif"
+        );
+        assert!(
+            super::super::stream_ops::ensure_bridged_remote_gdal_url(
+                "/vsicurl/https://example.com/unbridged.tif"
+            )
+            .is_err(),
+            "optical_clip execution path MUST reject unbridged remote GDAL URLs"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

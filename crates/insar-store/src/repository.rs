@@ -4011,6 +4011,180 @@ pub(crate) fn seal_staging_streaming_in_transaction_with_eligibility(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedExternalTaskTxResult {
+    pub task_id: String,
+    pub revision: u64,
+    pub output_root: std::path::PathBuf,
+    pub already_recorded: bool,
+}
+
+fn normalize_external_dedup_path(raw: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (raw.parent(), raw.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.is_absolute() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+impl TaskStore {
+    pub fn record_completed_external_download_task_atomic(
+        &mut self,
+        provider_id: &str,
+        output_root: &std::path::Path,
+        item_id: &str,
+        saved_file_path: &std::path::Path,
+        batch_request: &StoreSearchBatchRequest,
+        task_request: &StoreCreateTaskRequest,
+        now_sec: &str,
+        bytes_written: u64,
+        elapsed_millis: u64,
+    ) -> Result<RecordedExternalTaskTxResult, StoreError> {
+        let canon_output_root = normalize_external_dedup_path(output_root);
+        let canon_saved_file = normalize_external_dedup_path(saved_file_path);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing_matches: Vec<(String, i64, String, String)> = {
+            let mut stmt = transaction.prepare(
+                "SELECT s.task_id, r.revision, s.output_root, dr.result_json
+                 FROM task_snapshots s
+                 JOIN task_runtime r ON r.task_id = s.task_id
+                 JOIN download_results dr ON dr.task_id = s.task_id AND dr.item_id = ?2
+                 WHERE s.provider_id = ?1
+                   AND r.status = 'completed'
+                   AND dr.outcome = 'completed'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM task_tombstones t WHERE t.task_id = s.task_id
+                   )",
+            )?;
+            let rows = stmt.query_map(params![provider_id, item_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (task_id, rev_i64, existing_root, result_json) in existing_matches {
+            if normalize_external_dedup_path(std::path::Path::new(&existing_root))
+                != canon_output_root
+            {
+                continue;
+            }
+            if let Ok(parsed) = serde_json::from_str::<insar_core::DownloadItemResult>(&result_json)
+            {
+                if normalize_external_dedup_path(&parsed.destination) == canon_saved_file {
+                    let revision = u64::try_from(rev_i64)
+                        .map_err(|_| StoreError::invalid("negative task revision"))?;
+                    transaction.commit()?;
+                    return Ok(RecordedExternalTaskTxResult {
+                        task_id,
+                        revision,
+                        output_root: std::path::PathBuf::from(existing_root),
+                        already_recorded: true,
+                    });
+                }
+            }
+        }
+
+        let task_id = task_request.task_id.clone();
+        save_search_batch_in_transaction(&transaction, batch_request)?;
+        let stored = create_task_in_transaction(&transaction, task_request, None, None)?;
+
+        let mut activate_req = insar_core::StoreUpdateTaskRequest {
+            task_id: task_id.clone(),
+            expected_revision: stored.runtime.revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::ActivateItems,
+                item_ids: vec![item_id.to_owned()],
+            },
+            event_id: format!("geodata:{task_id}:activate"),
+            occurred_at: now_sec.to_owned(),
+        };
+        let activated = crate::runtime::update_scheduler_runtime_in_transaction(
+            &transaction,
+            &mut activate_req,
+            None,
+        )?;
+
+        let dl_rev = crate::download::persist_download_result(
+            &transaction,
+            &insar_core::DownloadItemResult {
+                task_id: task_id.clone(),
+                item_id: item_id.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: saved_file_path.to_path_buf(),
+                bytes_written,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.to_owned(),
+            },
+            0,
+            false,
+        )?;
+
+        crate::task_telemetry::save_task_transfer_telemetry_in_transaction(
+            &transaction,
+            &crate::task_telemetry::StoreTaskTransferTelemetryUpdate {
+                task_id: task_id.clone(),
+                expected_revision: dl_rev,
+                transfer_active_millis: elapsed_millis.max(50),
+                updated_at: now_sec.to_owned(),
+            },
+            Some(bytes_written),
+        )?;
+
+        let mut complete_req = insar_core::StoreUpdateTaskRequest {
+            task_id: task_id.clone(),
+            expected_revision: activated.revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::MarkCompleted,
+                item_ids: vec![item_id.to_owned()],
+            },
+            event_id: format!("geodata:{task_id}:complete"),
+            occurred_at: now_sec.to_owned(),
+        };
+        let completed = crate::runtime::update_scheduler_runtime_in_transaction(
+            &transaction,
+            &mut complete_req,
+            None,
+        )?;
+
+        transaction.commit()?;
+        Ok(RecordedExternalTaskTxResult {
+            task_id,
+            revision: completed.revision,
+            output_root: output_root.to_path_buf(),
+            already_recorded: false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod streaming_batch_blob_tests {
     use super::*;

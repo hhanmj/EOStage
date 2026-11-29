@@ -218,9 +218,7 @@ pub fn cmr_umm_item_to_feature(item: &Map<String, Value>) -> Option<AsfRawFeatur
         properties.insert("url".to_string(), Value::String(url));
     }
     if let Some(bytes) = umm_archive_bytes(umm)
-        .or_else(|| {
-            attribute(&attributes, &["bytes", "filesize", "size"]).and_then(unsigned_value)
-        })
+        .or_else(|| attribute(&attributes, &["bytes", "filesize", "size"]).and_then(unsigned_value))
         .or_else(|| {
             item.get("granule_size")
                 .and_then(numeric_value)

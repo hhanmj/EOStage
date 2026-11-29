@@ -930,171 +930,175 @@ impl TaskStore {
         rejection: Option<(RejectionEvidence, &insar_core::DownloadItemResult)>,
     ) -> Result<TaskRuntimeSnapshot, StoreError> {
         let mut request = request.clone();
-        request.validate().map_err(StoreError::invalid)?;
-        if request.occurred_at.trim().is_empty() {
-            return Err(StoreError::invalid("event timestamp is required"));
-        }
-        if !matches!(
-            request.command.kind,
-            TaskStateCommandKind::ActivateItems
-                | TaskStateCommandKind::PauseItems
-                | TaskStateCommandKind::MarkCompleted
-                | TaskStateCommandKind::MarkFailed
-                | TaskStateCommandKind::MarkSkipped
-                | TaskStateCommandKind::CancelItems
-        ) {
-            return Err(StoreError::invalid(
-                "scheduler runtime path does not accept this task command",
-            ));
-        }
-
-        let error_json = rejection
-            .and_then(|(_, result)| result.failure.as_ref())
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(StoreError::Corrupt)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some((task_id, payload_json, stored_error, event_type)) = transaction
-            .query_row(
-                "SELECT task_id, payload_json, error_json, event_type FROM task_events WHERE event_id = ?1",
-                [&request.event_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
-            )
-            .optional()?
-        {
-            // A task-level pause changes the recorded command atomically below.
-            // Replay still compares the exact effective request and diagnostic.
-            if rejection.is_some() && event_type == command_name(&TaskStateCommandKind::PauseItems) {
-                request.command.kind = TaskStateCommandKind::PauseItems;
-            }
-            let request_json = serde_json::to_string(&request).map_err(StoreError::Corrupt)?;
-            if task_id != request.task_id || payload_json != request_json || stored_error != error_json {
-                return Err(StoreError::AlreadyExists);
-            }
-            if let Some((mode, result)) = rejection {
-                // A retained failed refusal recorded its evidence; a pause
-                // conversion and an unretained refusal did not.
-                let evidence = crate::repository::nisar_budget_upgrade::refusal_recorded_for_event(
-                    &transaction,
-                    &request.event_id,
-                )?;
-                let failed = event_type == command_name(&TaskStateCommandKind::MarkFailed);
-                let retained = failed && mode == RejectionEvidence::Retained;
-                if evidence.is_some() != retained
-                    || evidence
-                        .as_ref()
-                        .is_some_and(|evidence| Some(evidence.failure()) != result.failure.as_ref())
-                {
-                    return Err(StoreError::AlreadyExists);
-                }
-            }
-            let runtime = load_runtime_snapshot_connection(&transaction, &request.task_id)?
-                .ok_or(StoreError::NotFound)?;
-            transaction.commit()?;
-            return Ok(runtime);
-        }
-
-        let mut runtime = load_runtime_snapshot_connection(&transaction, &request.task_id)?
-            .ok_or(StoreError::NotFound)?;
-        if rejection.is_some() {
-            let item_id = &request.command.item_ids[0];
-            if !runtime.selected_item_ids.contains(item_id) {
-                return Err(StoreError::invalid(
-                    "migration rejection item is not selected",
-                ));
-            }
-            if !runtime.active_item_ids.contains(item_id) {
-                transaction.commit()?;
-                return Ok(runtime);
-            }
-            if runtime.task_paused {
-                request.command.kind = TaskStateCommandKind::PauseItems;
-            }
-        }
-        reject_closed_task(&transaction, &request.task_id)?;
-        reject_gacos_manual_scheduler_command(
-            &transaction,
-            &request.task_id,
-            &request.command.kind,
-        )?;
-        if runtime.revision != request.expected_revision {
-            return Err(StoreError::RevisionConflict);
-        }
-
-        let request_json = serde_json::to_string(&request).map_err(StoreError::Corrupt)?;
-        if let Some((mode, result)) = rejection {
-            if request.command.kind == TaskStateCommandKind::MarkFailed {
-                match mode {
-                    RejectionEvidence::Retained => {
-                        crate::repository::nisar_budget_upgrade::record_refusal_and_visible_result(
-                            &transaction,
-                            &request.event_id,
-                            &request.occurred_at,
-                            result,
-                        )?;
-                    }
-                    RejectionEvidence::Unretained => {
-                        crate::repository::nisar_budget_upgrade::show_unretained_rejection(
-                            &transaction,
-                            result,
-                        )?;
-                    }
-                }
-            }
-        }
-        let command = store_command(&transaction, &request.task_id, &request.command)?;
-        let state = selection_state_from_runtime(&runtime)?;
-        let next = reduce_task_state(&state, &command).map_err(|error| {
-            StoreError::invalid(format!("{}: {}", error.code, error.user_message))
-        })?;
-        let revision = request
-            .expected_revision
-            .checked_add(1)
-            .ok_or_else(|| StoreError::invalid("task revision overflow"))?;
-        apply_selection_state(&mut runtime, next);
-        runtime.revision = revision;
-        runtime.updated_at = request.occurred_at.clone();
-        runtime.status = lifecycle_status(&runtime);
-        runtime.validate().map_err(StoreError::invalid)?;
-
-        let revision_sql = sqlite_integer(revision, "task revision")?;
-        let expected_sql = sqlite_integer(request.expected_revision, "expected task revision")?;
-        let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
-        let changed = transaction.execute(
-            "UPDATE task_runtime SET status = ?1, revision = ?2, updated_at = ?3, state_json = ?4 \
-             WHERE task_id = ?5 AND revision = ?6",
-            params![
-                lifecycle_status_name(&runtime.status),
-                revision_sql,
-                runtime.updated_at,
-                runtime_json,
-                runtime.task_id,
-                expected_sql
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StoreError::RevisionConflict);
-        }
-        transaction.execute(
-            "INSERT INTO task_events( \
-                event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                request.event_id,
-                request.task_id,
-                revision_sql,
-                request.occurred_at,
-                command_name(&request.command.kind),
-                single_item_id(&request.command),
-                request_json,
-                error_json
-            ],
-        )?;
+        let runtime =
+            update_scheduler_runtime_in_transaction(&transaction, &mut request, rejection)?;
         transaction.commit()?;
         Ok(runtime)
     }
+}
+
+pub(crate) fn update_scheduler_runtime_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    request: &mut StoreUpdateTaskRequest,
+    rejection: Option<(RejectionEvidence, &insar_core::DownloadItemResult)>,
+) -> Result<TaskRuntimeSnapshot, StoreError> {
+    request.validate().map_err(StoreError::invalid)?;
+    if request.occurred_at.trim().is_empty() {
+        return Err(StoreError::invalid("event timestamp is required"));
+    }
+    if !matches!(
+        request.command.kind,
+        TaskStateCommandKind::ActivateItems
+            | TaskStateCommandKind::PauseItems
+            | TaskStateCommandKind::MarkCompleted
+            | TaskStateCommandKind::MarkFailed
+            | TaskStateCommandKind::MarkSkipped
+            | TaskStateCommandKind::CancelItems
+    ) {
+        return Err(StoreError::invalid(
+            "scheduler runtime path does not accept this task command",
+        ));
+    }
+
+    let error_json = rejection
+        .and_then(|(_, result)| result.failure.as_ref())
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(StoreError::Corrupt)?;
+    if let Some((task_id, payload_json, stored_error, event_type)) = transaction
+        .query_row(
+            "SELECT task_id, payload_json, error_json, event_type FROM task_events WHERE event_id = ?1",
+            [&request.event_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
+        )
+        .optional()?
+    {
+        // A task-level pause changes the recorded command atomically below.
+        // Replay still compares the exact effective request and diagnostic.
+        if rejection.is_some() && event_type == command_name(&TaskStateCommandKind::PauseItems) {
+            request.command.kind = TaskStateCommandKind::PauseItems;
+        }
+        let request_json = serde_json::to_string(&request).map_err(StoreError::Corrupt)?;
+        if task_id != request.task_id || payload_json != request_json || stored_error != error_json {
+            return Err(StoreError::AlreadyExists);
+        }
+        if let Some((mode, result)) = rejection {
+            let evidence = crate::repository::nisar_budget_upgrade::refusal_recorded_for_event(
+                transaction,
+                &request.event_id,
+            )?;
+            let failed = event_type == command_name(&TaskStateCommandKind::MarkFailed);
+            let retained = failed && mode == RejectionEvidence::Retained;
+            if evidence.is_some() != retained
+                || evidence
+                    .as_ref()
+                    .is_some_and(|evidence| Some(evidence.failure()) != result.failure.as_ref())
+            {
+                return Err(StoreError::AlreadyExists);
+            }
+        }
+        let runtime = load_runtime_snapshot_connection(transaction, &request.task_id)?
+            .ok_or(StoreError::NotFound)?;
+        return Ok(runtime);
+    }
+
+    let mut runtime = load_runtime_snapshot_connection(transaction, &request.task_id)?
+        .ok_or(StoreError::NotFound)?;
+    if rejection.is_some() {
+        let item_id = &request.command.item_ids[0];
+        if !runtime.selected_item_ids.contains(item_id) {
+            return Err(StoreError::invalid(
+                "migration rejection item is not selected",
+            ));
+        }
+        if !runtime.active_item_ids.contains(item_id) {
+            return Ok(runtime);
+        }
+        if runtime.task_paused {
+            request.command.kind = TaskStateCommandKind::PauseItems;
+        }
+    }
+    reject_closed_task(transaction, &request.task_id)?;
+    reject_gacos_manual_scheduler_command(transaction, &request.task_id, &request.command.kind)?;
+    if runtime.revision != request.expected_revision {
+        return Err(StoreError::RevisionConflict);
+    }
+
+    let request_json = serde_json::to_string(&request).map_err(StoreError::Corrupt)?;
+    if let Some((mode, result)) = rejection {
+        if request.command.kind == TaskStateCommandKind::MarkFailed {
+            match mode {
+                RejectionEvidence::Retained => {
+                    crate::repository::nisar_budget_upgrade::record_refusal_and_visible_result(
+                        transaction,
+                        &request.event_id,
+                        &request.occurred_at,
+                        result,
+                    )?;
+                }
+                RejectionEvidence::Unretained => {
+                    crate::repository::nisar_budget_upgrade::show_unretained_rejection(
+                        transaction,
+                        result,
+                    )?;
+                }
+            }
+        }
+    }
+    let command = store_command(transaction, &request.task_id, &request.command)?;
+    let state = selection_state_from_runtime(&runtime)?;
+    let next = reduce_task_state(&state, &command)
+        .map_err(|error| StoreError::invalid(format!("{}: {}", error.code, error.user_message)))?;
+    let revision = request
+        .expected_revision
+        .checked_add(1)
+        .ok_or_else(|| StoreError::invalid("task revision overflow"))?;
+    apply_selection_state(&mut runtime, next);
+    runtime.revision = revision;
+    runtime.updated_at = request.occurred_at.clone();
+    runtime.status = lifecycle_status(&runtime);
+    runtime.validate().map_err(StoreError::invalid)?;
+
+    let revision_sql = sqlite_integer(revision, "task revision")?;
+    let expected_sql = sqlite_integer(request.expected_revision, "expected task revision")?;
+    let runtime_json = serde_json::to_string(&runtime).map_err(StoreError::Corrupt)?;
+    let changed = transaction.execute(
+        "UPDATE task_runtime SET status = ?1, revision = ?2, updated_at = ?3, state_json = ?4 \
+         WHERE task_id = ?5 AND revision = ?6",
+        params![
+            lifecycle_status_name(&runtime.status),
+            revision_sql,
+            runtime.updated_at,
+            runtime_json,
+            runtime.task_id,
+            expected_sql
+        ],
+    )?;
+    if changed != 1 {
+        return Err(StoreError::RevisionConflict);
+    }
+    transaction.execute(
+        "INSERT INTO task_events( \
+            event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            request.event_id,
+            request.task_id,
+            revision_sql,
+            request.occurred_at,
+            command_name(&request.command.kind),
+            single_item_id(&request.command),
+            request_json,
+            error_json
+        ],
+    )?;
+    Ok(runtime)
+}
+
+impl TaskStore {
     /// Confirm deletion without reading or mutating the task runtime. A
     /// missing row or a read error is not evidence of deletion.
     pub fn confirm_scheduler_task_tombstone(&mut self, task_id: &str) -> Result<bool, StoreError> {
@@ -2066,7 +2070,7 @@ pub(crate) fn append_task_membership_in_transaction(
 
 /// Whether a migration rejection could retain the download rows it replaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RejectionEvidence {
+pub(crate) enum RejectionEvidence {
     /// The replaced result and progress rows are first retained as immutable
     /// refusal evidence, then the visible failure replaces them.
     Retained,

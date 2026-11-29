@@ -438,6 +438,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     enmapSearchOnlyNotice: "DLR EnMAP L2A supports public catalog search only; original archives require DLR EOC CAS SSO at https://eoweb.dlr.de.",
     dataAlreadyExistsInDir: "This dataset already exists in {dir}; no need to download again",
     dedicatedDownloadSaved: "{source}: added to Download Center and saved to {path}",
+    taskRecordSaveFailed: "Failed to persist download record",
+    downloadSavedButRecordFailed: "{base} (Failed to save task record: {error})",
     authHintEarthdataScience: " · Click row download to fetch original science data (NASA Earthdata account required)",
     authHintDlrEnmap: " · Public catalog search only (original archives protected by DLR EOC CAS; download at https://eoweb.dlr.de)",
     authHintNisarOrbit: " · Click row download to fetch .xml orbit ephemeris (NASA Earthdata account required)",

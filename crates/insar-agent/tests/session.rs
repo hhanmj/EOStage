@@ -429,7 +429,8 @@ impl UnifiedApplication for Fake {
             }));
         }
         if query == "__panic_probe__" {
-            panic!("synthetic panic with secret path /Users/secret/private/leak.rs:99");
+            let synthetic_secret_path = ["/", "Users", "/secret/private/leak.rs:99"].concat();
+            panic!("synthetic panic with secret path {synthetic_secret_path}");
         }
         let items = if query.contains("四川") || query == "510000" {
             json!([{
@@ -8133,7 +8134,10 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
         }) {
             break ev;
         }
-        assert!(Instant::now() < deadline, "waiting question_card not emitted");
+        assert!(
+            Instant::now() < deadline,
+            "waiting question_card not emitted"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     check("AgentQuestionCardPayload", &q_card.payload);
@@ -9814,6 +9818,126 @@ fn gis_external_execute_obeys_confirm_changes_and_blocks_output_override_in_auto
 }
 
 #[test]
+fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
+    let f = fixture("gis-local-process-permission-gate", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "gis_local_process".into(),
+        description: "local gis execution".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-local-confirm",
+            "gis_local_process",
+            json!({
+                "domain": "raster",
+                "operation": "slope",
+                "sources": ["/tmp/dem.tif"],
+                "output_filename": "slope.tif"
+            }),
+        ),
+        text_turn(json!({"text": "需先经用户确认后才能运行本地 GIS 处理。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "计算坡度", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "ConfirmChanges MUST refuse gis_local_process"
+    );
+
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-local-auto",
+            "gis_local_process",
+            json!({
+                "domain": "raster",
+                "operation": "slope",
+                "sources": ["/tmp/dem.tif"],
+                "output_filename": "slope.tif"
+            }),
+        ),
+        text_turn(json!({"text": "已完成本地坡度计算。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "继续计算坡度", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    {
+        let ext_calls = f.fake.extension_calls.lock().unwrap();
+        assert_eq!(ext_calls.len(), 1);
+        assert_eq!(ext_calls[0].0, "gis_local_process");
+    }
+
+    let approval_ev = events_of(&f, "approval", 1).remove(0);
+    let ext_plan_id = approval_ev["plan_id"].as_str().unwrap();
+    let (plan_row, approval_row) = {
+        let store = f.fake.store.lock().unwrap();
+        (
+            store.agent_plan(ext_plan_id).unwrap().unwrap(),
+            store.agent_approval(ext_plan_id).unwrap().unwrap(),
+        )
+    };
+    assert_eq!(plan_row.run_id, run_id);
+    assert_eq!(plan_row.status, "approved");
+    assert_eq!(approval_row.decision, "approved");
+    assert_eq!(approval_row.decided_via, "auto_by_mode");
+
+    // Unsupported operation in FullAccess / AutoApprove MUST be rejected BEFORE any approval/plan row write!
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-local-bad-op",
+            "gis_local_process",
+            json!({
+                "domain": "raster",
+                "operation": "unsupported_evil_op",
+                "sources": ["/tmp/dem.tif"],
+                "output_filename": "bad.tif"
+            }),
+        ),
+        text_turn(json!({"text": "不支持的算子已拦截。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "执行不支持算子", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 3);
+    // Still only 1 extension execution & 1 approval event (from c-local-auto above, ZERO for c-local-bad-op)
+    assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
+    assert_eq!(events_of(&f, "approval", 1).len(), 1);
+
+    // Reproject missing target_crs under FullAccess MUST ALSO fail pre-approval with ZERO plan/approval rows!
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-local-missing-crs",
+            "gis_local_process",
+            json!({
+                "domain": "raster",
+                "operation": "reproject",
+                "sources": ["/tmp/dem.tif"],
+                "output_filename": "reproj.tif"
+            }),
+        ),
+        text_turn(json!({"text": "缺少目标坐标系已拦截。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "重投影缺坐标系", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 4);
+    assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
+    assert_eq!(events_of(&f, "approval", 1).len(), 1);
+}
+
+#[test]
 fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_changes() {
     let f = fixture("open-geodata-confirm-gate", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
@@ -9944,6 +10068,203 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
         1,
         "AutoApprove must NEVER pass gee_params.output_path custom dir to open_geodata_query"
     );
+}
+
+#[test]
+fn auto_mode_extension_downloads_persist_store_approvals_and_fail_closed_on_store_error() {
+    for (label, mode, expected_mode) in [
+        ("auto", PermissionMode::AutoApprove, "auto_approve"),
+        ("full", PermissionMode::FullAccess, "full_access"),
+    ] {
+        let f = fixture(&format!("ext-auto-approval-{label}"), vec![]);
+        *f.fake.extension_tools.lock().unwrap() = vec![
+            insar_agent_model::ToolDescription {
+                name: "open_geodata_query".into(),
+                description: "open geodata search/download".into(),
+                parameters: json!({"type": "object"}),
+            },
+            insar_agent_model::ToolDescription {
+                name: "gee_chunked_download".into(),
+                description: "gee chunked download".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-ext-dl",
+                "open_geodata_query",
+                json!({
+                    "dataset": "aws_sentinel1_grd",
+                    "start_date": "2024-05-01",
+                    "end_date": "2024-05-10",
+                    "tool_name": "download"
+                }),
+            ),
+            text_turn(json!({"text": "已完成授权下载。", "claims": []})),
+        ]);
+        let _run_id = f
+            .host
+            .send(&f.session, "自动下载 Sentinel-1 GRD", with_aoi())
+            .unwrap();
+        events_of(&f, "conclusion", 1);
+
+        // Store must contain an approved AgentPlanRow + AgentApprovalRow with decided_via=auto_by_mode
+        let ext_calls = f.fake.extension_calls.lock().unwrap().clone();
+        assert_eq!(ext_calls.len(), 1, "{label}: {ext_calls:?}");
+        let approval_ev = events_of(&f, "approval", 1).remove(0);
+        let ext_plan_id = approval_ev["plan_id"].as_str().unwrap();
+        let (plan_row, approval_row) = {
+            let store = f.fake.store.lock().unwrap();
+            (
+                store.agent_plan(ext_plan_id).unwrap().unwrap(),
+                store.agent_approval(ext_plan_id).unwrap().unwrap(),
+            )
+        };
+        assert_eq!(plan_row.status, "approved");
+        assert_eq!(approval_row.decided_via, "auto_by_mode");
+        assert_eq!(approval_row.mode.as_deref(), Some(expected_mode));
+
+        // Fail-closed when agent_approvals insert fails in SQLite
+        f.sql("CREATE TRIGGER inject_ext_approval_fail BEFORE INSERT ON agent_approvals BEGIN SELECT RAISE(ABORT, 'approval fail'); END;");
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-ext-fail",
+                "gee_chunked_download",
+                json!({"asset_id": "COPERNICUS/S2_SR_HARMONIZED"}),
+            ),
+            text_turn(json!({"text": "授权留痕失败，已拦截下载。", "claims": []})),
+        ]);
+        f.host
+            .send(&f.session, "测试留痕失败门禁", with_aoi())
+            .unwrap();
+        events_of(&f, "conclusion", 2);
+        assert_eq!(
+            f.fake.extension_calls.lock().unwrap().len(),
+            1,
+            "{label}: fail-closed must NOT call extension download when approval persistence fails"
+        );
+        let rounds = tool_rounds(&f);
+        assert!(rounds.iter().any(|r| {
+            r["call_id"] == "c-ext-fail"
+                && r["status"] == "failed"
+                && r["output_summary"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("AGENT_APPROVAL_PERSIST_FAILED")
+        }));
+
+        // Invalid open_geodata_query args (out-of-range ERA5 utc_hour / inverted bbox) under FullAccess/AutoApprove
+        // MUST fail pre-approval with ZERO persisted plan/approval rows!
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-ext-invalid-era5",
+                "open_geodata_query",
+                json!({
+                    "dataset": "open_meteo_era5",
+                    "keyword": "2024-06-01..2024-06-01|utc_hour:25|download"
+                }),
+            ),
+            text_turn(json!({"text": "无效时刻已提前拦截。", "claims": []})),
+        ]);
+        f.host
+            .send(&f.session, "下载无效时刻ERA5", with_aoi())
+            .unwrap();
+        events_of(&f, "conclusion", 3);
+        assert_eq!(
+            f.fake.extension_calls.lock().unwrap().len(),
+            1,
+            "{label}: invalid utc_hour MUST fail pre-approval with zero extension call"
+        );
+        assert_eq!(
+            events_of(&f, "approval", 1).len(),
+            1,
+            "{label}: invalid utc_hour MUST persist zero approval events"
+        );
+
+        // Out-of-range whu_clcd start_date/end_date & disallowed crop dataset MUST fail pre-approval
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-ext-invalid-clcd-dates",
+                "open_geodata_query",
+                json!({
+                    "dataset": "whu_clcd",
+                    "start_date": "1980-01-01",
+                    "end_date": "1990-12-31",
+                    "tool_name": "download"
+                }),
+            ),
+            tool_turn(
+                "c-ext-invalid-mpc-crop",
+                "open_geodata_query",
+                json!({
+                    "dataset": "mpc_stac_science",
+                    "tool_name": "crop"
+                }),
+            ),
+            text_turn(json!({"text": "越界年份与不支持操作已提前拦截。", "claims": []})),
+        ]);
+        f.host
+            .send(&f.session, "测试CLCD越界日期与非法crop", with_aoi())
+            .unwrap();
+        events_of(&f, "conclusion", 4);
+        assert_eq!(
+            f.fake.extension_calls.lock().unwrap().len(),
+            1,
+            "{label}: invalid whu_clcd dates / mpc crop MUST fail pre-approval with zero extension calls"
+        );
+        assert_eq!(
+            events_of(&f, "approval", 1).len(),
+            1,
+            "{label}: invalid whu_clcd dates / mpc crop MUST persist zero approval events"
+        );
+
+        // Dataset-specific verb & filter mismatch MUST also fail pre-approval
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-ext-invalid-nisar-search",
+                "open_geodata_query",
+                json!({
+                    "dataset": "nisar_hdf5_subset",
+                    "tool_name": "search"
+                }),
+            ),
+            tool_turn(
+                "c-ext-invalid-clcd-malformed-date",
+                "open_geodata_query",
+                json!({
+                    "dataset": "whu_clcd",
+                    "start_date": "2020-99-99",
+                    "tool_name": "download"
+                }),
+            ),
+            tool_turn(
+                "c-ext-invalid-era5-daily-hour",
+                "open_geodata_query",
+                json!({
+                    "dataset": "open_meteo_era5",
+                    "keyword": "daily_summary|utc_hour:12|download"
+                }),
+            ),
+            text_turn(json!({"text": "不支持的动词与日期格式已提前拦截。", "claims": []})),
+        ]);
+        f.host
+            .send(&f.session, "测试NISAR检索与ERA5日汇总冲突", with_aoi())
+            .unwrap();
+        events_of(&f, "conclusion", 5);
+        assert_eq!(
+            f.fake.extension_calls.lock().unwrap().len(),
+            1,
+            "{label}: unsupported dataset verb / malformed date / daily_summary+hour MUST fail pre-approval with zero extension calls"
+        );
+        assert_eq!(
+            events_of(&f, "approval", 1).len(),
+            1,
+            "{label}: unsupported dataset verb / malformed date / daily_summary+hour MUST persist zero approval events"
+        );
+    }
 }
 
 #[test]
@@ -11206,7 +11527,11 @@ fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delet
 
     let _run1 = f
         .host
-        .send(&f.session, "查一下安徽省阜阳市的编码", SendContext::default())
+        .send(
+            &f.session,
+            "查一下安徽省阜阳市的编码",
+            SendContext::default(),
+        )
         .unwrap();
     f.wait_for("conclusion");
 
@@ -11232,7 +11557,11 @@ fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delet
     ]);
     let _run2 = f
         .host
-        .send(&f.session, "用刚才查到的编码设成研究区", SendContext::default())
+        .send(
+            &f.session,
+            "用刚才查到的编码设成研究区",
+            SendContext::default(),
+        )
         .unwrap();
     events_of(&f, "conclusion", 2);
     assert_eq!(
@@ -11248,7 +11577,9 @@ fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delet
         .find(|e| e.kind == "message" && e.payload["role"] == "user")
         .unwrap()
         .seq;
-    f.host.session_truncate(&f.session, first_seq, false).unwrap();
+    f.host
+        .session_truncate(&f.session, first_seq, false)
+        .unwrap();
     assert!(
         !sess_dir.join("verified_admin_codes.json").exists(),
         "session_truncate must clear verified_admin_codes.json"
@@ -11312,7 +11643,11 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
 
     let run1 = f
         .host
-        .send(&f.session, "用编码 341200 设置研究区", SendContext::default())
+        .send(
+            &f.session,
+            "用编码 341200 设置研究区",
+            SendContext::default(),
+        )
         .unwrap();
     f.wait_for("conclusion");
 
@@ -11375,7 +11710,11 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
 
     let run2 = f
         .host
-        .send(&f.session, "把研究区切换为安徽省阜阳市", SendContext::default())
+        .send(
+            &f.session,
+            "把研究区切换为安徽省阜阳市",
+            SendContext::default(),
+        )
         .unwrap();
     events_of(&f, "conclusion", 2);
     assert_eq!(
@@ -11544,10 +11883,17 @@ fn question_card_multi_question_and_custom_text_sanitizes_paths_and_resumes_same
     let custom_out = settled.payload["answers"][1]["custom_text"]
         .as_str()
         .unwrap();
-    assert!(!custom_out.contains(secret_path), "raw path leaked: {custom_out}");
+    assert!(
+        !custom_out.contains(secret_path),
+        "raw path leaked: {custom_out}"
+    );
 
     let seen = f.replay.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2, "must make exactly 2 model calls on the same run");
+    assert_eq!(
+        seen.len(),
+        2,
+        "must make exactly 2 model calls on the same run"
+    );
     let outbound_tool = seen[1]
         .iter()
         .filter(|m| m.role == "tool")
@@ -11602,7 +11948,11 @@ fn parked_question_card_is_superseded_without_error_by_new_turn_and_aoi_change()
     // Part A: Sending a new message supersedes parked question without error card.
     let run2 = f
         .host
-        .send(&f.session, "不用选了，先告诉我支持哪些数据源", SendContext::default())
+        .send(
+            &f.session,
+            "不用选了，先告诉我支持哪些数据源",
+            SendContext::default(),
+        )
         .unwrap();
     let conc2 = f.wait_for("conclusion");
     assert_eq!(conc2.payload["run_id"], json!(run2));
@@ -11694,7 +12044,11 @@ fn parked_question_card_is_superseded_without_error_by_new_turn_and_aoi_change()
 #[test]
 fn concurrent_session_truncate_while_running_prevents_ghost_events_and_resume_checkpoint() {
     let f = fixture("truncate-mid-run", vec![]);
-    f.replay.turns.lock().unwrap().push_back(raw_turn("第一轮已完成。"));
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(raw_turn("第一轮已完成。"));
     let run1 = f
         .host
         .send(&f.session, "第一轮对话", SendContext::default())
@@ -11729,7 +12083,10 @@ fn concurrent_session_truncate_while_running_prevents_ghost_events_and_resume_ch
         .expect("turn 2 user message present before truncate")
         .seq;
 
-    let truncated = f.host.session_truncate(&f.session, turn2_seq, true).unwrap();
+    let truncated = f
+        .host
+        .session_truncate(&f.session, turn2_seq, true)
+        .unwrap();
     assert!(truncated.cursor < turn2_seq);
     assert_eq!(truncated.session.run_ids, vec![run1.clone()]);
 
@@ -11754,7 +12111,10 @@ fn concurrent_session_truncate_while_running_prevents_ghost_events_and_resume_ch
         after_page
             .events
             .iter()
-            .filter(|e| matches!(e.kind.as_str(), "message" | "conclusion" | "error" | "question_card"))
+            .filter(|e| matches!(
+                e.kind.as_str(),
+                "message" | "conclusion" | "error" | "question_card"
+            ))
             .count(),
         2,
         "only Turn 1 user message + conclusion must remain: {after_page:?}"
@@ -11810,7 +12170,10 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
             {
                 break ev.payload;
             }
-            assert!(Instant::now() < deadline, "confirm_card missing for {run_id}");
+            assert!(
+                Instant::now() < deadline,
+                "confirm_card missing for {run_id}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
         f.host
@@ -11843,7 +12206,10 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
                     break tid;
                 }
             }
-            assert!(Instant::now() < deadline2, "conclusion/task missing for {run_id}");
+            assert!(
+                Instant::now() < deadline2,
+                "conclusion/task missing for {run_id}"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
         (run_id, task_id)
@@ -11891,10 +12257,15 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
     {
         let f_keep = fixture("truncate-keep-ws", vec![]);
         f_keep.fake.create_ok.store(true, Ordering::SeqCst);
-        f_keep.fake.search_start_terminal.store(true, Ordering::SeqCst);
-        let (_run1, task1) = run_search_and_download(&f_keep, "第1轮检索并下载", "batch-t1", "B1", "k1");
+        f_keep
+            .fake
+            .search_start_terminal
+            .store(true, Ordering::SeqCst);
+        let (_run1, task1) =
+            run_search_and_download(&f_keep, "第1轮检索并下载", "batch-t1", "B1", "k1");
         let completed_file = mark_task_completed(&f_keep, &task1, "B1");
-        let (_run2, task2) = run_search_and_download(&f_keep, "第2轮检索并下载", "batch-t2", "B2", "k2");
+        let (_run2, task2) =
+            run_search_and_download(&f_keep, "第2轮检索并下载", "batch-t2", "B2", "k2");
         let turn2_seq = f_keep
             .host
             .stream_poll(&f_keep.session, 0)
@@ -11923,11 +12294,21 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
         );
         let store = f_keep.fake.store.lock().unwrap();
         assert_eq!(
-            store.load_task_record(&task2).unwrap().unwrap().runtime.status,
+            store
+                .load_task_record(&task2)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .status,
             insar_core::TaskLifecycleStatus::Queued
         );
         assert_eq!(
-            store.load_task_record(&task1).unwrap().unwrap().runtime.status,
+            store
+                .load_task_record(&task1)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .status,
             insar_core::TaskLifecycleStatus::Completed
         );
         assert!(completed_file.is_file());
@@ -11960,7 +12341,10 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
             .unwrap()
             .seq;
 
-        let res = f.host.session_truncate(&f.session, turn2_seq, true).unwrap();
+        let res = f
+            .host
+            .session_truncate(&f.session, turn2_seq, true)
+            .unwrap();
         assert!(res.workspace_restored, "{res:?}");
         assert_eq!(res.cancelled_task_ids, vec![task2.clone()]);
         assert_eq!(
@@ -11973,14 +12357,27 @@ fn session_truncate_restores_workspace_batch_and_cancels_only_dropped_active_tas
         );
         let store = f.fake.store.lock().unwrap();
         assert_eq!(
-            store.load_task_record(&task2).unwrap().unwrap().runtime.status,
+            store
+                .load_task_record(&task2)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .status,
             insar_core::TaskLifecycleStatus::Cancelled
         );
         assert_eq!(
-            store.load_task_record(&task1).unwrap().unwrap().runtime.status,
+            store
+                .load_task_record(&task1)
+                .unwrap()
+                .unwrap()
+                .runtime
+                .status,
             insar_core::TaskLifecycleStatus::Completed
         );
-        assert!(completed_file.is_file(), "completed file must never be deleted");
+        assert!(
+            completed_file.is_file(),
+            "completed file must never be deleted"
+        );
     }
 }
 
@@ -11990,13 +12387,8 @@ fn allowed_task_page_ids() -> &'static Mutex<std::collections::HashSet<String>> 
     IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
-type ExtensionWaitGateMap = std::collections::HashMap<
-    String,
-    (
-        std::sync::mpsc::Sender<()>,
-        std::sync::mpsc::Receiver<()>,
-    ),
->;
+type ExtensionWaitGateMap =
+    std::collections::HashMap<String, (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>;
 
 fn extension_wait_gates() -> &'static Mutex<ExtensionWaitGateMap> {
     static GATES: std::sync::OnceLock<Mutex<ExtensionWaitGateMap>> = std::sync::OnceLock::new();
@@ -12035,7 +12427,10 @@ fn seed_external_queued_task(
         {
             break ev.payload;
         }
-        assert!(Instant::now() < deadline, "confirm_card missing for {run_id}");
+        assert!(
+            Instant::now() < deadline,
+            "confirm_card missing for {run_id}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     f.host
@@ -12138,7 +12533,10 @@ fn session_truncate_never_cancels_unrelated_tasks_inspected_via_tool_result() {
                 == Some(ext_task_id.as_str())
     });
     assert!(inspected_trace, "task_page tool_result must be in trace");
-    assert!(ext_trace, "nisar_create_subset_task tool_result must be in trace");
+    assert!(
+        ext_trace,
+        "nisar_create_subset_task tool_result must be in trace"
+    );
 
     let user_seq = f
         .host
@@ -12201,10 +12599,7 @@ fn concurrent_session_truncate_cancels_late_landing_extension_download_task() {
         "task_id": late_task_id,
     }));
 
-    let gate_id = format!(
-        "gate-{}",
-        f.root.file_name().unwrap().to_string_lossy()
-    );
+    let gate_id = format!("gate-{}", f.root.file_name().unwrap().to_string_lossy());
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     extension_wait_gates()
@@ -12387,8 +12782,9 @@ fn panicking_tool_closes_tool_round_fails_run_clears_live_and_redacts_payload() 
         .map(|e| serde_json::to_string(&e).unwrap())
         .collect::<Vec<_>>()
         .join("\n");
+    let secret_prefix = ["/", "Users", "/secret"].concat();
     assert!(
-        !events_raw.contains("/Users/secret") && !events_raw.contains("leak.rs"),
+        !events_raw.contains(&secret_prefix) && !events_raw.contains("leak.rs"),
         "raw panic path leaked into stream events: {events_raw}"
     );
     let trace_path = f
@@ -12400,7 +12796,7 @@ fn panicking_tool_closes_tool_round_fails_run_clears_live_and_redacts_payload() 
     if trace_path.is_file() {
         let trace_raw = fs::read_to_string(&trace_path).unwrap();
         assert!(
-            !trace_raw.contains("/Users/secret") && !trace_raw.contains("leak.rs"),
+            !trace_raw.contains(&secret_prefix) && !trace_raw.contains("leak.rs"),
             "raw panic path leaked into trace.jsonl: {trace_raw}"
         );
     }

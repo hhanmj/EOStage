@@ -184,11 +184,10 @@ fn item_line(entry: &Value) -> Option<String> {
             parts.push(value.to_owned());
         }
     }
-    if let Some(bytes) = item
-        .get("size_bytes")
-        .and_then(Value::as_u64)
-        .or_else(|| item.pointer("/payload/file_size_remote").and_then(Value::as_u64))
-    {
+    if let Some(bytes) = item.get("size_bytes").and_then(Value::as_u64).or_else(|| {
+        item.pointer("/payload/file_size_remote")
+            .and_then(Value::as_u64)
+    }) {
         parts.push(format!("{bytes} 字节"));
     }
     Some(format!("  - {}", parts.join(" | ")))

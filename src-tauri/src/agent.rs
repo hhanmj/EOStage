@@ -43,7 +43,7 @@ GEE 云端计算与分块下载套件（内置算子免 Python；若已设置工
 - 目录配数：`gee_catalog_search`（检索官方/社区目录）、`gee_dataset_advisor`（recommend 配数 / compare / verify）\n\
 - 预检与计算：`gee_check_availability`（景数与分块）、`gee_export_preflight`（离线预算/可分块判定，PCA/RSEI 禁止独立分块）、`gee_cloud_analyze`（composite / index / zonal_stats / change_detect / time_series，自动生成主地图预览）、`gee_quota_status`\n\
 - 分块导出与脚本：`gee_chunked_download`（<=9 块直接导出 Float32 GeoTIFF，10..=64 块需用户确认，>64 块拒绝且禁止静默降采样）、`gee_script_inspect`（自定义 `ee` 脚本审查与批准运行）\n\
-- 本地 GIS 联动：`gis_toolchains_status` / `gis_local_process` / `gis_external_execute`（内置 GDAL/PROJ 或受控外部工程包）";
+- 本地 GIS 工具链：`gis_toolchains_status` / `gis_external_execute`（开启 GDAL 插件模块后还将解锁 `gis_local_process`）";
 
 #[derive(Clone)]
 pub struct DesktopGeeAgentService {
@@ -379,6 +379,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
     fn application_extension_tools(&self) -> Vec<ToolDescription> {
         let app_data_dir = self.inner.data_root();
         let gee_active = is_gee_plugin_active(app_data_dir.as_deref());
+        let gdal_stream_active =
+            is_plugin_active(app_data_dir.as_deref(), "eostage-gdal-stream-plugin");
+        let open_geodata_active =
+            is_plugin_active(app_data_dir.as_deref(), "eostage-open-geodata-plugin");
         let mut tools = Vec::with_capacity(18);
         if gee_active {
             tools.extend([
@@ -570,7 +574,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     }
                 }),
             },
-            ToolDescription {
+        ]);
+        if gdal_stream_active {
+            tools.push(ToolDescription {
                 name: "gis_local_process".into(),
                 description: "使用内置 GDAL/PROJ 引擎执行保精度栅格裁剪/重投影/镶嵌（支持 GeoTIFF 与 ENVI+.hdr）以及局部等距投影公制矢量缓冲/格式转换，结果隔离保存至受控输出目录".into(),
                 parameters: json!({
@@ -597,7 +603,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     },
                     "required": ["domain", "operation", "output_filename"]
                 }),
-            },
+            });
+        }
+        tools.extend([
             ToolDescription {
                 name: "gis_external_execute".into(),
                 description: "按受控无头模式调用本机 RustGIS、GeoLibre、QGIS (qgis_process)、ArcGIS Pro (Windows isolated arcpy) 或用户 Conda 科学环境（package_probe / raster_inspect / raster_band_stats / vector_inspect / hdf5_inspect），支持一键生成 .qgs 交付包并自动对长日志执行脱水压缩".into(),
@@ -771,7 +779,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     }
                 }),
             },
-            ToolDescription {
+        ]);
+        if open_geodata_active {
+            tools.push(ToolDescription {
                 name: "open_geodata_query".into(),
                 description: "免账号直连开放地学数据源检索与下载工具，仅支持以下白名单公开数据源：AWS Open Data（aws_sentinel1_grd 哨兵1号 GRD COG、noaa_aws_weather NOAA GFS 0.25°/GOES 气象、overture_maps Overture 全球矢量 GeoParquet）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022".into(),
                 parameters: json!({
@@ -799,12 +809,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "output_path": { "type": "string", "description": "可选：建议输出文件名（宿主机将受控落盘于工作区开放数据目录内）" }
                     }
                 }),
-            },
-        ]);
+            });
+        }
         if let Some(dir) = app_data_dir.as_deref() {
             let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let connectors =
-                crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
+            let connectors = crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
             if !connectors.is_empty() {
                 let mut mcp_tools = crate::mcp_client::cached_active_extension_tools(&connectors);
                 for td in &mut mcp_tools {
@@ -866,6 +875,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
+            if !is_plugin_active(Some(&app_data_dir), "eostage-open-geodata-plugin") {
+                return Some(Ok(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": "AGENT_PLUGIN_DISABLED",
+                    "message": "开放地学直连检索模块尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-open-geodata-plugin 后重试。",
+                })));
+            }
             return Some(Ok(
                 self.execute_open_geodata_query_extension(&app_data_dir, input)
             ));
@@ -874,6 +891,17 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "gis_toolchains_status" | "gis_local_process" | "gis_external_execute"
         ) {
+            if tool_id == "gis_local_process" {
+                let app_data_dir = self.inner.data_root();
+                if !is_plugin_active(app_data_dir.as_deref(), "eostage-gdal-stream-plugin") {
+                    return Some(Ok(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "error": "AGENT_PLUGIN_DISABLED",
+                        "message": "本地 GDAL 栅格与矢量处理模块尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-gdal-stream-plugin 后重试。",
+                    })));
+                }
+            }
             return Some(self.call_gis_extension_tool(tool_id, input));
         }
         if !matches!(
@@ -897,7 +925,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 "ok": false,
                 "tool_id": tool_id,
                 "error": "AGENT_PLUGIN_DISABLED",
-                "message": "Google Earth Engine 插件尚未安装或已停用，请在「扩展 -> 插件」中安装并启用 eostage-gee-plugin 后重试。",
+                "message": "Google Earth Engine 插件尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-gee-plugin 后重试。",
             })));
         }
         let is_download_tool = matches!(tool_id, "gee_chunked_download" | "gee_download");
@@ -1043,32 +1071,102 @@ fn builtin_skill_entries() -> Vec<BuiltinSkillManifestEntry> {
         .unwrap_or_default()
 }
 
-pub fn is_gee_plugin_active(app_data_dir: Option<&Path>) -> bool {
+pub fn is_plugin_active(app_data_dir: Option<&Path>, plugin_id: &str) -> bool {
     let Some(data_dir) = app_data_dir else {
         return false;
     };
-    let plugin_dir = data_dir.join("plugins").join("eostage-gee-plugin");
-    plugin_dir.join("plugin.json").is_file() && !plugin_dir.join(".disabled").exists()
+    let trimmed_id = plugin_id.trim();
+    if trimmed_id.is_empty()
+        || trimmed_id.contains('/')
+        || trimmed_id.contains('\\')
+        || trimmed_id.contains("..")
+    {
+        return false;
+    }
+    let plugins_root = data_dir.join("plugins");
+    if std::fs::symlink_metadata(&plugins_root)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let plugin_dir = plugins_root.join(trimmed_id);
+    if std::fs::symlink_metadata(&plugin_dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    if std::fs::symlink_metadata(plugin_dir.join(".disabled")).is_ok() {
+        return false;
+    }
+    let manifest_path = plugin_dir.join("plugin.json");
+    let Ok(manifest_meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return false;
+    };
+    if manifest_meta.file_type().is_symlink()
+        || !manifest_meta.is_file()
+        || manifest_meta.len() > 2 * 1024 * 1024
+    {
+        return false;
+    }
+    let Some(parsed) = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let Some(declared_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    if declared_id.is_empty() || declared_id != trimmed_id {
+        return false;
+    }
+    true
+}
+
+pub fn is_gee_plugin_active(app_data_dir: Option<&Path>) -> bool {
+    is_plugin_active(app_data_dir, "eostage-gee-plugin")
 }
 
 fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String {
     let mut prompt = String::with_capacity(16384);
     let gee_active = is_gee_plugin_active(app_data_dir);
+    let gdal_stream_active = is_plugin_active(app_data_dir, "eostage-gdal-stream-plugin");
+    let open_geodata_active = is_plugin_active(app_data_dir, "eostage-open-geodata-plugin");
     if gee_active {
         prompt.push_str(GEE_AGENT_SYSTEM_PROMPT);
         prompt.push_str("\n\n");
     }
+    let local_gis_summary = if gdal_stream_active {
+        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute`\n"
+    } else {
+        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
+    };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`）：\n\
-         - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n\
-         - `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute`\n\
-         - `mcp`: `mcp__*`\n",
+         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee`）：\n\
+         - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
     );
+    prompt.push_str(local_gis_summary);
+    prompt.push_str("- `mcp`: `mcp__*`\n");
     if gee_active {
         prompt.push_str("- `gee`: GEE 算子已就绪\n");
     } else {
-        prompt.push_str("- `gee`: 需在「扩展 -> 插件」启用 `eostage-gee-plugin`\n");
+        prompt.push_str("- `gee`: 需在「插件与技能」启用 `eostage-gee-plugin`\n");
+    }
+    if open_geodata_active {
+        prompt.push_str(
+            "开放科学数据直连工具：`open_geodata_query` 已就绪（启用模块后直接开放调用）。\n",
+        );
+    } else {
+        prompt.push_str("开放科学数据直连工具：`open_geodata_query` 需在「插件与技能」启用 `eostage-open-geodata-plugin` 后开放。\n");
     }
     prompt.push_str("</available_toolsets>\n\n");
     prompt.push_str(
@@ -2442,6 +2540,56 @@ impl DesktopGeeAgentService {
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("");
+                if operation.is_empty() {
+                    return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "gis_local_process",
+                        "error": "GIS_LOCAL_INVALID_OPERATION: 缺少 operation 参数",
+                    })));
+                }
+                let (sources, input_path) = if domain == "raster" {
+                    let sources: Vec<String> = input
+                        .get("sources")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if sources.is_empty() {
+                        return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": "gis_local_process",
+                            "error": "GIS_LOCAL_INVALID_SOURCES: raster 处理至少需要一个有效输入影像路径",
+                        })));
+                    }
+                    (sources, String::new())
+                } else if domain == "vector" {
+                    let input_path = input
+                        .get("input_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    if input_path.is_empty() {
+                        return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": "gis_local_process",
+                            "error": "GIS_LOCAL_INVALID_INPUT_PATH: vector 处理需要有效的 input_path 参数",
+                        })));
+                    }
+                    (Vec::new(), input_path)
+                } else {
+                    return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "gis_local_process",
+                        "error": format!("不支持的 domain '{domain}'，仅支持 raster 或 vector"),
+                    })));
+                };
                 let requested_name = input
                     .get("output_filename")
                     .and_then(Value::as_str)
@@ -2480,16 +2628,6 @@ impl DesktopGeeAgentService {
                     .to_string();
 
                 let result = if domain == "raster" {
-                    let sources: Vec<String> = input
-                        .get("sources")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
                     let crop_bbox = input
                         .get("crop_bbox")
                         .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok());
@@ -2523,13 +2661,8 @@ impl DesktopGeeAgentService {
                             .map(str::to_owned),
                         preserve_dtype: input.get("preserve_dtype").and_then(Value::as_bool),
                     };
-                    crate::geodata_tools::execute_gis_raster_process(&req)
-                } else if domain == "vector" {
-                    let input_path = input
-                        .get("input_path")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
+                    crate::geodata_tools::execute_gis_raster_process(&app_data_dir, &req)
+                } else {
                     let req = insar_gis::VectorProcessRequest {
                         input_path: PathBuf::from(input_path),
                         output_path: safe_out,
@@ -2541,10 +2674,6 @@ impl DesktopGeeAgentService {
                             .map(|n| n as i32),
                     };
                     crate::geodata_tools::execute_gis_vector_process(&req)
-                } else {
-                    Err(format!(
-                        "不支持的 domain '{domain}'，仅支持 raster 或 vector"
-                    ))
                 };
 
                 Ok(match result {
@@ -2887,35 +3016,54 @@ fn confine_open_geodata_agent_output_path(
     {
         return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接数据集输出目录".to_owned());
     }
-    std::fs::create_dir_all(&ds_dir).map_err(|err| format!("CREATE_OUTPUT_DIR_FAILED: {err}"))?;
 
-    if let Some(raw) = requested_output_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(file_name) = Path::new(raw).file_name().and_then(|s| s.to_str()) {
-            let ext_ok = Path::new(file_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| {
-                    matches!(
-                        ext.to_ascii_lowercase().as_str(),
-                        "tif" | "tiff" | "grib2" | "grb2" | "nc" | "parquet" | "geojson" | "json"
-                    )
-                });
-            if ext_ok {
-                let clean_name: String = file_name
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                if !clean_name.trim_matches('.').is_empty() {
-                    return Ok(ds_dir.join(clean_name));
+    let dataset_lower = dataset.trim().to_ascii_lowercase();
+    let supports_custom_filename = matches!(
+        dataset_lower.as_str(),
+        "aws_sentinel1_grd"
+            | "sentinel1_grd_aws"
+            | "noaa_aws_weather"
+            | "noaa_gfs"
+            | "noaa_goes"
+            | "overture_maps"
+            | "overture"
+    );
+    if supports_custom_filename {
+        if let Some(raw) = requested_output_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(file_name) = Path::new(raw).file_name().and_then(|s| s.to_str()) {
+                let ext_ok = Path::new(file_name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "tif"
+                                | "tiff"
+                                | "grib2"
+                                | "grb2"
+                                | "nc"
+                                | "parquet"
+                                | "geojson"
+                                | "json"
+                        )
+                    });
+                if ext_ok {
+                    let clean_name: String = file_name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    if !clean_name.trim_matches('.').is_empty() {
+                        return Ok(ds_dir.join(clean_name));
+                    }
                 }
             }
         }
@@ -2957,8 +3105,6 @@ fn allocate_safe_gis_agent_output_path(
     {
         return Err("UNSAFE_GIS_OUTPUT_PATH: 拒绝写入符号链接 gis_outputs 目录".to_owned());
     }
-    std::fs::create_dir_all(&base_dir)
-        .map_err(|err| format!("创建受控 GIS 输出目录失败: {err}"))?;
 
     let raw_name = Path::new(requested_filename)
         .file_name()
@@ -4068,7 +4214,11 @@ fn network_proxy_cache_key(
         NetworkProxyMode::Direct => "direct".to_owned(),
         NetworkProxyMode::Manual => "manual".to_owned(),
     };
-    Ok((mode, settings.proxy_url.trim().to_owned(), timeout.as_secs()))
+    Ok((
+        mode,
+        settings.proxy_url.trim().to_owned(),
+        timeout.as_secs(),
+    ))
 }
 
 fn model_client(
@@ -5192,12 +5342,20 @@ data: [DONE]
                 .as_nanos()
         ));
         let _ = std::fs::create_dir_all(&root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
                 root.join("fixture.sqlite"),
@@ -5457,12 +5615,20 @@ data: [DONE]
                 .as_nanos()
         ));
         let _ = std::fs::create_dir_all(&root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
                 root.join("fixture.sqlite"),
@@ -5517,12 +5683,20 @@ data: [DONE]
                 .as_nanos()
         ));
         let _ = std::fs::create_dir_all(&root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
                 root.join("fixture.sqlite"),
@@ -5736,12 +5910,20 @@ data: [DONE]
         let evil_tmp_target = std::env::temp_dir().join(format!("evil_target_{uniq}.tif"));
         let _ = std::fs::remove_file(&evil_tmp_target);
         let _ = std::fs::create_dir_all(&configured_dl_root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
 
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
@@ -6069,12 +6251,20 @@ data: [DONE]
         );
         let root = std::env::temp_dir().join(format!("sceneport-gee-agent-script-{uniq}"));
         let _ = std::fs::create_dir_all(&root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
 
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
@@ -6236,12 +6426,20 @@ data: [DONE]
                 .as_nanos()
         ));
         let _ = std::fs::create_dir_all(&root);
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        let _ = std::fs::create_dir_all(&gee_plugin_dir);
-        let _ = std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        );
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            let _ = std::fs::create_dir_all(&p_dir);
+            let _ = std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            );
+        }
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
                 root.join("fixture.sqlite"),
@@ -6394,10 +6592,12 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed eostage-gee-plugin -> 10 non-GEE tools (including disaster + AOI guard + open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 8 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 10, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 8, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
+        assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
+        assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
         assert!(tools_without.iter().any(|t| t.name == "toolset_activate"));
         assert!(tools_without
             .iter()
@@ -6405,7 +6605,6 @@ data: [DONE]
         assert!(tools_without
             .iter()
             .any(|t| t.name == "aoi_validate_boundary"));
-        assert!(tools_without.iter().any(|t| t.name == "open_geodata_query"));
         assert!(svc
             .application_extension_system_prompt()
             .unwrap()
@@ -6417,6 +6616,23 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated["ok"], false);
         assert_eq!(call_gated["error"], "AGENT_PLUGIN_DISABLED");
+
+        let call_gated_gis = svc
+            .application_call_extension_tool(
+                "gis_local_process",
+                &json!({"domain": "vector", "operation": "buffer", "output_filename": "x.geojson"}),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(call_gated_gis["ok"], false);
+        assert_eq!(call_gated_gis["error"], "AGENT_PLUGIN_DISABLED");
+
+        let call_gated_og = svc
+            .application_call_extension_tool("open_geodata_query", &json!({"dataset": "whu_clcd"}))
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(call_gated_og["ok"], false);
+        assert_eq!(call_gated_og["error"], "AGENT_PLUGIN_DISABLED");
 
         let call_gated_advisor = svc
             .application_call_extension_tool(
@@ -6436,7 +6652,7 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated_preflight["error"], "AGENT_PLUGIN_DISABLED");
 
-        // 2. Install then disable plugin -> also gated
+        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 16), and each functional module unlocks independently
         let plugin_dir = root.join("plugins").join("eostage-gee-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
@@ -6444,7 +6660,33 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
+        assert_eq!(svc.application_extension_tools().len(), 16);
+
+        let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
+        std::fs::create_dir_all(&gdal_dir).unwrap();
+        std::fs::write(
+            gdal_dir.join("plugin.json"),
+            r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(svc.application_extension_tools().len(), 17);
+        assert!(svc
+            .application_extension_tools()
+            .iter()
+            .any(|t| t.name == "gis_local_process"));
+
+        let og_dir = root.join("plugins").join("eostage-open-geodata-plugin");
+        std::fs::create_dir_all(&og_dir).unwrap();
+        std::fs::write(
+            og_dir.join("plugin.json"),
+            r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
         assert_eq!(svc.application_extension_tools().len(), 18);
+        assert!(svc
+            .application_extension_tools()
+            .iter()
+            .any(|t| t.name == "open_geodata_query"));
 
         let adv_ok = svc
             .application_call_extension_tool(
@@ -6486,6 +6728,22 @@ data: [DONE]
             .unwrap()
             .contains("gee_cloud_analyze"));
 
+        std::fs::write(
+            root.join("plugins")
+                .join("eostage-gdal-stream-plugin")
+                .join(".disabled"),
+            b"disabled",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugins")
+                .join("eostage-open-geodata-plugin")
+                .join(".disabled"),
+            b"disabled",
+        )
+        .unwrap();
+        assert_eq!(svc.application_extension_tools().len(), 8);
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6502,6 +6760,13 @@ data: [DONE]
         );
         let root = std::env::temp_dir().join(format!("sceneport-open-geodata-agent-{uniq}"));
         let _ = std::fs::create_dir_all(&root);
+        let og_plugin_dir = root.join("plugins").join("eostage-open-geodata-plugin");
+        std::fs::create_dir_all(&og_plugin_dir).unwrap();
+        std::fs::write(
+            og_plugin_dir.join("plugin.json"),
+            r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
         let svc_inner = insar_application_service::ApplicationService::new(
             insar_application_service::ApplicationServiceConfig::business_store(
                 root.join("fixture.sqlite"),
@@ -6804,13 +7069,19 @@ data: [DONE]
         }
 
         // Also prove updated GEE prompt + all 18 tools (including advisor, preflight, disaster, AOI guard & open_geodata_query) pass all 4 protocols
-        let gee_plugin_dir = root.join("plugins").join("eostage-gee-plugin");
-        std::fs::create_dir_all(&gee_plugin_dir).unwrap();
-        std::fs::write(
-            gee_plugin_dir.join("plugin.json"),
-            r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
-        )
-        .unwrap();
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#),
+            )
+            .unwrap();
+        }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
         assert_eq!(gee_tools.len(), 18);
@@ -7392,6 +7663,184 @@ data: [DONE]
         assert_eq!(default_route.reasoning, ReasoningMode::ProviderDefault);
         let explicit_off_route = saved.route_for("glm-5.3-flash", Some("off")).unwrap();
         assert_eq!(explicit_off_route.reasoning, ReasoningMode::Off);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_open_geodata_wrapper_rejections_leave_zero_dirs_and_is_plugin_active_rejects_symlinks_and_mismatches(
+    ) {
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("sceneport-agent-redlines-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let og_dir = root.join("plugins").join("eostage-open-geodata-plugin");
+        std::fs::create_dir_all(&og_dir).unwrap();
+        std::fs::write(
+            og_dir.join("plugin.json"),
+            r#"{"id":"eostage-open-geodata-plugin","enabled":true}"#,
+        )
+        .unwrap();
+        assert!(is_plugin_active(Some(&root), "eostage-open-geodata-plugin"));
+
+        // Omitted id, mismatched id, disabled flag, and dangling .disabled symlink must deactivate
+        std::fs::write(og_dir.join("plugin.json"), r#"{"enabled":true}"#).unwrap();
+        assert!(!is_plugin_active(
+            Some(&root),
+            "eostage-open-geodata-plugin"
+        ));
+        std::fs::write(
+            og_dir.join("plugin.json"),
+            r#"{"id":"other-plugin","enabled":true}"#,
+        )
+        .unwrap();
+        assert!(!is_plugin_active(
+            Some(&root),
+            "eostage-open-geodata-plugin"
+        ));
+        std::fs::write(
+            og_dir.join("plugin.json"),
+            r#"{"id":"eostage-open-geodata-plugin","enabled":true}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent-disabled-target", og_dir.join(".disabled"))
+                .unwrap();
+            assert!(!is_plugin_active(
+                Some(&root),
+                "eostage-open-geodata-plugin"
+            ));
+            std::fs::remove_file(og_dir.join(".disabled")).unwrap();
+        }
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let rejected_dem = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "open_dem_tiles",
+                    "bbox": [180.0, 20.0, 100.0, 21.0],
+                    "tool_name": "download",
+                    "output_path": "evil.tif"
+                }),
+            )
+            .expect("handled")
+            .expect("ok");
+        assert_eq!(rejected_dem["ok"], false);
+        assert!(
+            !root.join("geodata_downloads").exists(),
+            "rejected open_dem_tiles through Agent wrapper must create zero geodata_downloads dirs"
+        );
+
+        let rejected_era5 = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "open_meteo_era5",
+                    "keyword": "2024-06-01..2024-06-01|hourly_insar|utc_hour:25|download",
+                    "bbox": [117.1, 31.7, 117.4, 31.9],
+                    "tool_name": "download"
+                }),
+            )
+            .expect("handled")
+            .expect("ok");
+        assert_eq!(rejected_era5["ok"], false);
+        assert!(
+            rejected_era5["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET"),
+            "expected UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET, got {rejected_era5}"
+        );
+        assert!(
+            !root.join("geodata_downloads").exists(),
+            "rejected open_meteo_era5 through Agent wrapper must create zero geodata_downloads dirs"
+        );
+
+        // Exercise allowlisted dataset reaching the inner validator (`whu_clcd`) and proving
+        // both out-of-range year rejection and unsupported `crop` rejection create zero dirs.
+        let rejected_whu_yr = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "whu_clcd",
+                    "start_date": "1980-01-01",
+                    "end_date": "1990-12-31",
+                    "bbox": [117.1, 31.7, 117.4, 31.9],
+                    "tool_name": "download"
+                }),
+            )
+            .expect("handled")
+            .expect("ok");
+        assert_eq!(rejected_whu_yr["ok"], false);
+        assert!(
+            rejected_whu_yr["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WHU_CLCD_INVALID_YEAR_RANGE"),
+            "expected WHU_CLCD_INVALID_YEAR_RANGE, got {rejected_whu_yr}"
+        );
+
+        let rejected_whu_crop = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "whu_clcd",
+                    "start_date": "2020-01-01",
+                    "end_date": "2022-12-31",
+                    "bbox": [117.1, 31.7, 117.4, 31.9],
+                    "tool_name": "crop",
+                    "output_path": "evil_crop.tif"
+                }),
+            )
+            .expect("handled")
+            .expect("ok");
+        assert_eq!(rejected_whu_crop["ok"], false);
+        assert!(
+            rejected_whu_crop["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("UNSUPPORTED_TOOL_OPERATION"),
+            "expected UNSUPPORTED_TOOL_OPERATION, got {rejected_whu_crop}"
+        );
+        assert!(
+            !root.join("geodata_downloads").exists(),
+            "inner-validator rejections through Agent wrapper must leave zero geodata_downloads dirs"
+        );
+
+        let rejected_gis = svc
+            .application_call_extension_tool(
+                "gis_local_process",
+                &json!({
+                    "domain": "bogus_domain",
+                    "operation": "buffer",
+                    "output_filename": "evil_out.geojson"
+                }),
+            )
+            .expect("handled")
+            .expect("ok");
+        assert_eq!(rejected_gis["ok"], false);
+        assert!(
+            !root.join("gis_outputs").exists(),
+            "invalid gis_local_process call must create zero gis_outputs dirs"
+        );
+
+        let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

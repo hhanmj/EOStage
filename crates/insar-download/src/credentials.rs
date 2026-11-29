@@ -1072,8 +1072,7 @@ mod platform_keyring {
                 });
             Self {
                 account: format!("{KEYCHAIN_MASTER_ACCOUNT_PREFIX}-{suffix}"),
-                legacy_account: is_default_vault
-                    .then(|| KEYCHAIN_MASTER_ACCOUNT_PREFIX.to_owned()),
+                legacy_account: is_default_vault.then(|| KEYCHAIN_MASTER_ACCOUNT_PREFIX.to_owned()),
             }
         }
     }
@@ -1212,10 +1211,7 @@ mod platform_keyring {
         }
         static MAC_VAULT_TMP_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("vault");
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1256,8 +1252,8 @@ mod platform_keyring {
     }
 
     fn active_key_store(vault_path: &Path) -> ActiveKeyStore {
-        let has_override = std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH")
-            .is_some_and(|v| !v.is_empty());
+        let has_override =
+            std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH").is_some_and(|v| !v.is_empty());
         if is_cargo_test_binary() || has_override {
             ActiveKeyStore::Sidecar(SidecarFileMasterKeyStore::for_vault(vault_path))
         } else {
@@ -1687,7 +1683,8 @@ mod platform_keyring {
         let envelope: EncryptedVaultEnvelope = serde_json::from_value(parsed_val)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let store = active_key_store(path);
-        let (vault, _) = decrypt_existing_envelope_with_fallback(path, &envelope, &store, true, false)?;
+        let (vault, _) =
+            decrypt_existing_envelope_with_fallback(path, &envelope, &store, true, false)?;
         serde_json::to_value(vault)
             .map(Some)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)
@@ -2110,8 +2107,8 @@ pub fn scrub_local_vault_services(
         if raw.trim().is_empty() {
             return Ok(false);
         }
-        let mut parsed: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let Some(obj) = parsed.as_object_mut() else {
             return Ok(false);
         };
@@ -3864,10 +3861,7 @@ mod chunked_secret_tests {
             false,
             true,
             |v| {
-                let removed = v
-                    .get_mut("svc")
-                    .and_then(|m| m.remove("user"))
-                    .is_some();
+                let removed = v.get_mut("svc").and_then(|m| m.remove("user")).is_some();
                 Ok((removed, removed))
             },
         );
@@ -3974,7 +3968,10 @@ mod chunked_secret_tests {
         }
         for h in legacy_handles {
             assert_eq!(
-                h.join().unwrap().expect("concurrent migration read").as_deref(),
+                h.join()
+                    .unwrap()
+                    .expect("concurrent migration read")
+                    .as_deref(),
                 Some("old-val")
             );
         }
@@ -3999,7 +3996,8 @@ mod chunked_secret_tests {
             }
         });
         std::fs::write(&ee_vault_path, serde_json::to_vec_pretty(&ee_raw).unwrap()).unwrap();
-        let ee_sidecar = super::platform_keyring::SidecarFileMasterKeyStore::for_vault(&ee_vault_path);
+        let ee_sidecar =
+            super::platform_keyring::SidecarFileMasterKeyStore::for_vault(&ee_vault_path);
         let (migrated_ee, _) = super::platform_keyring::load_vault_from_disk_with_store(
             &ee_vault_path,
             &ee_sidecar,
@@ -4060,10 +4058,13 @@ mod chunked_secret_tests {
         let link_home = dir.join("link_home");
         std::fs::create_dir_all(&real_home).unwrap();
         std::os::unix::fs::symlink(&real_home, &link_home).unwrap();
-        let sym_vault_path = link_home.join("Library/Application Support/EOStage/v3/credentials-vault.v1.json");
-        let kc_before_mkdir = super::platform_keyring::MacKeychainMasterKeyStore::for_vault(&sym_vault_path);
+        let sym_vault_path =
+            link_home.join("Library/Application Support/EOStage/v3/credentials-vault.v1.json");
+        let kc_before_mkdir =
+            super::platform_keyring::MacKeychainMasterKeyStore::for_vault(&sym_vault_path);
         std::fs::create_dir_all(sym_vault_path.parent().unwrap()).unwrap();
-        let kc_after_mkdir = super::platform_keyring::MacKeychainMasterKeyStore::for_vault(&sym_vault_path);
+        let kc_after_mkdir =
+            super::platform_keyring::MacKeychainMasterKeyStore::for_vault(&sym_vault_path);
         let kc_real_path = super::platform_keyring::MacKeychainMasterKeyStore::for_vault(
             &real_home.join("Library/Application Support/EOStage/v3/credentials-vault.v1.json"),
         );

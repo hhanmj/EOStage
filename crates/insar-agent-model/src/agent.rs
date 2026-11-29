@@ -1109,8 +1109,7 @@ impl AgentLoop {
                 let parsed_text_empty = clean_text.trim().is_empty()
                     || parse_answer(&clean_text).answer.text.trim().is_empty();
                 let is_phantom = is_phantom_tool_or_plan_prose(&clean_text, saw_tools);
-                let is_thinking_only =
-                    !is_phantom && parsed_text_empty && had_closed_reasoning;
+                let is_thinking_only = !is_phantom && parsed_text_empty && had_closed_reasoning;
                 let is_empty_after_tools = !is_phantom
                     && !is_thinking_only
                     && saw_tools

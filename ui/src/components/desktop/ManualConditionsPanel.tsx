@@ -32,6 +32,11 @@ import {
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
 import { modShortcut } from "@/lib/platformShortcuts";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
+import {
+  buildEra5HourOptions,
+  buildYearBoundOptions,
+  getDataSourceFilterSpec,
+} from "@/lib/dataSourceFilterContract";
 import type { AoiPreviewOk, Bbox } from "@/lib/bridge";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
@@ -190,6 +195,13 @@ export interface WorkbenchToolOptionsSnapshot {
   xyzTileOutputDir: string;
   openGeodataSubProduct: string;
   openGeodataOutputDir: string;
+  era5TimeMode?: "single_epoch" | "range";
+  era5UtcHour?: string;
+  usgsMinMagnitude?: string;
+  usgsMaxMagnitude?: string;
+  usgsMaxDepthKm?: string;
+  derivedSarTrack?: string;
+  derivedSarFrame?: string;
   nisarProductLevel?: string;
   nisarReleaseTiers?: ("validated" | "provisional")[];
   geeAssetId: string;
@@ -422,6 +434,13 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   xyzTileOutputDir: "",
   openGeodataSubProduct: "",
   openGeodataOutputDir: "",
+  era5TimeMode: "single_epoch",
+  era5UtcHour: "10",
+  usgsMinMagnitude: "4.5",
+  usgsMaxMagnitude: "",
+  usgsMaxDepthKm: "",
+  derivedSarTrack: "",
+  derivedSarFrame: "",
   nisarProductLevel: "RSLC",
   nisarReleaseTiers: ["validated", "provisional"],
   geeAssetId: "ALL",
@@ -1297,6 +1316,30 @@ export function ManualConditionsPanel({
     [profile, platforms],
   );
 
+  const effectiveOrbitSubMode: "current" | "local" =
+    onOrbitSourceTypeChange ? orbitSourceType : (toolOptions.orbitActiveSubMode ?? orbitSourceType);
+  const activeGeeAssetId =
+    toolOptions.geeAssetId && toolOptions.geeAssetId !== "ALL"
+      ? toolOptions.geeAssetId
+      : CATALOG_METADATA_REGISTRY[activeResourceId]?.geeAssetId || "ALL";
+  const isStaticGeeAssetSelected =
+    activeResourceId.startsWith("science.gee.") && isStaticGeeAssetId(activeGeeAssetId);
+  const filterSpec = useMemo(
+    () =>
+      getDataSourceFilterSpec(activeResourceId, {
+        isStaticGeeAsset: isStaticGeeAssetSelected,
+        orbitSubMode: effectiveOrbitSubMode,
+      }),
+    [activeResourceId, isStaticGeeAssetSelected, effectiveOrbitSubMode],
+  );
+  const era5SingleEpoch =
+    filterSpec.timeMode === "date_or_utc_hour" &&
+    (toolOptions.era5TimeMode || "single_epoch") === "single_epoch";
+  const shouldValidateDateRange =
+    filterSpec.timeMode === "range" ||
+    filterSpec.timeMode === "year_range" ||
+    (filterSpec.timeMode === "date_or_utc_hour" && !era5SingleEpoch);
+
   const validationErrors = useMemo(() => {
     if (scientificMode !== "sar") return [];
     return validateConditions({
@@ -1306,8 +1349,8 @@ export function ManualConditionsPanel({
       relativeOrbitProfile: effectiveRelativeOrbitProfile,
       pathProfile: effectivePathProfile,
       frameProfile: effectiveFrameProfile,
-      startDate,
-      endDate,
+      startDate: shouldValidateDateRange ? startDate : null,
+      endDate: shouldValidateDateRange ? endDate : null,
     });
   }, [
     scientificMode,
@@ -1317,6 +1360,7 @@ export function ManualConditionsPanel({
     effectiveRelativeOrbitProfile,
     effectivePathProfile,
     effectiveFrameProfile,
+    shouldValidateDateRange,
     startDate,
     endDate,
     locale,
@@ -1353,18 +1397,78 @@ export function ManualConditionsPanel({
     [availableSources, activeResourceId]
   );
 
-  const activeGeeAssetId =
-    toolOptions.geeAssetId && toolOptions.geeAssetId !== "ALL"
-      ? toolOptions.geeAssetId
-      : CATALOG_METADATA_REGISTRY[activeResourceId]?.geeAssetId || "ALL";
-  const isStaticGeeAssetSelected =
-    activeResourceId.startsWith("science.gee.") && isStaticGeeAssetId(activeGeeAssetId);
+  const clampedYearBounds = useMemo(() => {
+    if (filterSpec.timeMode !== "year_range") return null;
+    const [minY, maxY] = filterSpec.yearBounds ?? [1985, 2025];
+    const rawStartY = Number((startDate || "").slice(0, 4));
+    const rawEndY = Number((endDate || "").slice(0, 4));
+    const clampedStart =
+      Number.isFinite(rawStartY) && rawStartY >= minY && rawStartY <= maxY
+        ? rawStartY
+        : Math.max(minY, maxY - 5);
+    const clampedEnd =
+      Number.isFinite(rawEndY) && rawEndY >= minY && rawEndY <= maxY
+        ? Math.max(rawEndY, clampedStart)
+        : maxY;
+    return {
+      minY,
+      maxY,
+      startYear: clampedStart,
+      endYear: Math.max(clampedStart, clampedEnd),
+    };
+  }, [filterSpec.timeMode, filterSpec.yearBounds, startDate, endDate]);
+
+  React.useEffect(() => {
+    if (!clampedYearBounds) return;
+    const expectedStart = `${clampedYearBounds.startYear}-01-01`;
+    const expectedEnd = `${clampedYearBounds.endYear}-12-31`;
+    const rawStartY = Number((startDate || "").slice(0, 4));
+    const rawEndY = Number((endDate || "").slice(0, 4));
+    const startOut =
+      !Number.isFinite(rawStartY) ||
+      rawStartY < clampedYearBounds.minY ||
+      rawStartY > clampedYearBounds.maxY;
+    const endOut =
+      !Number.isFinite(rawEndY) ||
+      rawEndY < clampedYearBounds.minY ||
+      rawEndY > clampedYearBounds.maxY ||
+      rawEndY < rawStartY;
+    if (startOut && startDate !== expectedStart) {
+      onStartDateChange(expectedStart);
+    }
+    if (endOut && endDate !== expectedEnd) {
+      onEndDateChange(expectedEnd);
+    }
+  }, [clampedYearBounds, startDate, endDate, onStartDateChange, onEndDateChange]);
 
   const aoiArea = geometryAreaKm2(workingGeometry);
   const aoiAreaText = aoiArea > 0
     ? `${aoiArea.toLocaleString(locale, { maximumFractionDigits: aoiArea < 100 ? 1 : 0 })} km²`
     : "";
-  const timeInfo = useMemo(() => timeSummary(startDate, endDate), [startDate, endDate, locale]);
+  const timeInfo = useMemo(() => {
+    if (filterSpec.timeMode === "single_date") {
+      return endDate || startDate || "";
+    }
+    if (era5SingleEpoch) {
+      const obsDate = endDate || startDate || "";
+      const isDaily = (toolOptions.openGeodataSubProduct || "hourly_insar") === "daily_summary";
+      const hourLabel = isDaily ? "UTC" : `${(toolOptions.era5UtcHour || "10").padStart(2, "0")}:00 UTC`;
+      return obsDate ? `${obsDate} · ${hourLabel}` : hourLabel;
+    }
+    if (filterSpec.timeMode === "year_range" && clampedYearBounds) {
+      return `${clampedYearBounds.startYear}–${clampedYearBounds.endYear}`;
+    }
+    return timeSummary(startDate, endDate);
+  }, [
+    filterSpec.timeMode,
+    clampedYearBounds,
+    era5SingleEpoch,
+    toolOptions.openGeodataSubProduct,
+    toolOptions.era5UtcHour,
+    startDate,
+    endDate,
+    locale,
+  ]);
   const gacosAudit = useMemo(
     () =>
       inspectGacosWorkbenchInputs(
@@ -1530,8 +1634,6 @@ export function ManualConditionsPanel({
     await runDropImport(droppedFiles);
   };
 
-  const effectiveOrbitSubMode: "current" | "local" =
-    onOrbitSourceTypeChange ? orbitSourceType : (toolOptions.orbitActiveSubMode ?? orbitSourceType);
   const handleSelectOrbitSubMode = (mode: "current" | "local") => {
     updateWorkbenchToolOptions({ orbitActiveSubMode: mode });
     onOrbitSourceTypeChange?.(mode);
@@ -3428,13 +3530,17 @@ export function ManualConditionsPanel({
                   activeResourceId.startsWith("ionospheric.") ||
                   activeResourceId.startsWith("orbit.") ? (() => {
                     const T = WORKBENCH_LOCALE_TEXT[locale].topicOptions;
+                    const pickSubVal = (allowed: readonly string[], defVal: string) =>
+                      allowed.includes(toolOptions.openGeodataSubProduct)
+                        ? toolOptions.openGeodataSubProduct
+                        : defVal;
                     return (
                     <>
                       {activeResourceId === "science.esa.worldcover.v1" && (
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.productVersionLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "v200"}
+                            value={pickSubVal(["v200", "v100"], "v200")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "v200", label: T.wcV200 },
@@ -3448,12 +3554,14 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.waterLayerLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "occurrence"}
+                            value={pickSubVal(["occurrence", "extent", "seasonality", "recurrence", "transitions", "change"], "occurrence")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "occurrence", label: T.jrcOccurrence },
                               { value: "extent", label: T.jrcExtent },
                               { value: "seasonality", label: T.jrcSeasonality },
+                              { value: "recurrence", label: T.jrcRecurrence },
+                              { value: "transitions", label: T.jrcTransitions },
                               { value: "change", label: T.jrcChange },
                             ]}
                             aria-label={T.waterLayerAria}
@@ -3464,11 +3572,12 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.alosBandLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "HH"}
+                            value={pickSubVal(["HH", "HV", "linci", "mask"], "HH")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "HH", label: T.alosHh },
                               { value: "HV", label: T.alosHv },
+                              { value: "linci", label: T.alosLinci },
                               { value: "mask", label: T.alosMask },
                             ]}
                             aria-label={T.alosBandAria}
@@ -3479,7 +3588,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.modisBandLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "250m_16_days_NDVI"}
+                            value={pickSubVal(["250m_16_days_NDVI", "250m_16_days_EVI", "250m_16_days_VI_Quality"], "250m_16_days_NDVI")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "250m_16_days_NDVI", label: T.modisNdvi },
@@ -3494,7 +3603,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.s5pLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "no2"}
+                            value={pickSubVal(["no2", "ch4", "so2", "co", "o3", "aer_ai"], "no2")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "no2", label: T.s5pNo2 },
@@ -3512,7 +3621,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.operaLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "DISP-S1"}
+                            value={pickSubVal(["DISP-S1", "CSLC-S1", "RTC-S1"], "DISP-S1")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "DISP-S1", label: T.operaDisp },
@@ -3527,7 +3636,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.era5Label}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "hourly_insar"}
+                            value={pickSubVal(["hourly_insar", "hourly_full", "daily_summary"], "hourly_insar")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "hourly_insar", label: T.era5HourlyInsar },
@@ -3538,32 +3647,112 @@ export function ManualConditionsPanel({
                           />
                         </div>
                       )}
+                      {((filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) ||
+                        (filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame)) && (
+                        <div className="grid grid-cols-2 gap-2" data-testid="derived-sar-track-frame-row">
+                          {(filterSpec.supportsTrack ?? filterSpec.supportsTrackFrame) && (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.trackLabel}</span>
+                              <input
+                                type="text"
+                                data-testid="derived-sar-track-input"
+                                aria-label={T.trackLabel}
+                                value={toolOptions.derivedSarTrack || ""}
+                                placeholder={T.trackPlaceholder}
+                                onChange={(e) =>
+                                  updateWorkbenchToolOptions({ derivedSarTrack: e.target.value })
+                                }
+                                className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                              />
+                            </div>
+                          )}
+                          {(filterSpec.supportsFrame ?? filterSpec.supportsTrackFrame) && (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.frameLabel}</span>
+                              <input
+                                type="text"
+                                data-testid="derived-sar-frame-input"
+                                aria-label={T.frameLabel}
+                                value={toolOptions.derivedSarFrame || ""}
+                                placeholder={T.framePlaceholder}
+                                onChange={(e) =>
+                                  updateWorkbenchToolOptions({ derivedSarFrame: e.target.value })
+                                }
+                                className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {activeResourceId === "event.usgs.earthquake.v1" && (
-                        <div className="flex flex-col gap-1">
-                          <span className="text-xs text-sp-text-secondary">{T.eqLabel}</span>
-                          <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "4.5"}
-                            onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
-                            options={[
-                              { value: "3.0", label: T.eqMw3 },
-                              { value: "4.5", label: T.eqMw45 },
-                              { value: "5.5", label: T.eqMw55 },
-                              { value: "6.5", label: T.eqMw65 },
-                            ]}
-                            aria-label={T.eqAria}
-                          />
+                        <div className="flex flex-col gap-2" data-testid="usgs-earthquake-filters">
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.eqMinMagLabel}</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                max="10"
+                                data-testid="usgs-min-mag-input"
+                                aria-label={T.eqMinMagLabel}
+                                value={toolOptions.usgsMinMagnitude ?? "4.5"}
+                                onChange={(e) =>
+                                  updateWorkbenchToolOptions({
+                                    usgsMinMagnitude: e.target.value,
+                                  })
+                                }
+                                className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                              />
+                            </div>
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.eqMaxMagLabel}</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                max="10"
+                                data-testid="usgs-max-mag-input"
+                                aria-label={T.eqMaxMagLabel}
+                                value={toolOptions.usgsMaxMagnitude || ""}
+                                placeholder={T.optionalPlaceholder}
+                                onChange={(e) =>
+                                  updateWorkbenchToolOptions({ usgsMaxMagnitude: e.target.value })
+                                }
+                                className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                              />
+                            </div>
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.eqMaxDepthLabel}</span>
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              max="1000"
+                              data-testid="usgs-max-depth-input"
+                              aria-label={T.eqMaxDepthLabel}
+                              value={toolOptions.usgsMaxDepthKm || ""}
+                              placeholder={T.optionalPlaceholder}
+                              onChange={(e) =>
+                                updateWorkbenchToolOptions({ usgsMaxDepthKm: e.target.value })
+                              }
+                              className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                            />
+                          </div>
                         </div>
                       )}
                       {activeResourceId === "ionospheric.igs.gim.v1" && (
                         <div className="flex flex-col gap-1">
                           <span className="text-xs text-sp-text-secondary">{T.igsLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "COD"}
+                            value={pickSubVal(["COD", "IGS", "JPL", "ESA"], "COD")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "COD", label: T.igsCod },
                               { value: "IGS", label: T.igsIgs },
                               { value: "JPL", label: T.igsJpl },
+                              { value: "ESA", label: T.igsEsa },
                             ]}
                             aria-label={T.igsAria}
                           />
@@ -3573,7 +3762,7 @@ export function ManualConditionsPanel({
                         <div className="flex flex-col gap-1.5" data-testid="nisar-orbit-oe-panel">
                           <span className="text-xs text-sp-text-secondary">{T.nisarOeLabel}</span>
                           <SpSelect
-                            value={toolOptions.openGeodataSubProduct || "ALL"}
+                            value={pickSubVal(["ALL", "POE", "MOE", "NOE", "FOE"], "ALL")}
                             onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
                             options={[
                               { value: "ALL", label: T.nisarOeAll },
@@ -3747,21 +3936,27 @@ export function ManualConditionsPanel({
               )}
             </div>
 
-            {/* 2. 空间范围 AOI（本地轨道扫描模式与全球全轨历书无需绑定空间范围） */}
-            {!(activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local") &&
-              activeResourceId !== "orbit.nisar.oe.v1" &&
-              activeResourceId !== "orbit.copernicus.pod.v1" &&
-              renderAoiGroup()}
+            {/* 2. 空间范围 AOI（按数据源三维契约决定是否需要划定研究区） */}
+            {filterSpec.aoiMode === "none" ? (
+              !(activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local") ? (
+                <div
+                  data-testid="global-no-aoi-note"
+                  className="rounded-[10px] border border-sp-line bg-sp-surface-muted/60 px-3 py-2 text-xs text-sp-text-secondary leading-snug shrink-0"
+                >
+                  {WORKBENCH_LOCALE_TEXT[locale].topicOptions.globalNoAoiHint}
+                </div>
+              ) : null
+            ) : (
+              renderAoiGroup()
+            )}
 
-            {/* 3. 时间（XYZ 底图瓦片、本地轨道扫描、GACOS 离散日期、静态 GEE 基准集无需起止日期范围） */}
-            {activeResourceId !== "auxiliary.xyz-tiles.v1" &&
-              activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-              !isStaticGeeAssetSelected &&
-              !(activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local") && (
+            {/* 3. 时间（严格依据 dataSourceFilterContract.timeMode 渲染时间控件，静态与离散型隐藏无效起止日期） */}
+            {filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates" && (
             <div
               ref={(node) => { groupRefs.current.time = node; }}
               data-condition-group="time"
               data-condition-field="time"
+              data-time-mode={filterSpec.timeMode}
               tabIndex={-1}
               className="bg-sp-surface rounded-[10px] ring-1 ring-sp-line shrink-0 overflow-hidden focus:outline-none"
             >
@@ -3784,54 +3979,185 @@ export function ManualConditionsPanel({
                   </span>
                 ) : null}
               </button>
-              {groupState.time && (
+              {groupState.time && (() => {
+                const T = WORKBENCH_LOCALE_TEXT[locale].topicOptions;
+                return (
                 <div id="group-time-body" className="p-3 pt-0 flex flex-col gap-3">
-                  {/* 开始日期与结束日期同行两列 */}
-                  <div className="grid grid-cols-2 gap-2">
+                  {filterSpec.timeMode === "date_or_utc_hour" && (
+                    <>
+                      <div className="grid grid-cols-2 gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-0.5">
+                        <button
+                          type="button"
+                          data-testid="era5-mode-single"
+                          onClick={() => updateWorkbenchToolOptions({ era5TimeMode: "single_epoch" })}
+                          className={cn(
+                            "h-6 rounded-[6px] text-xs font-medium transition-colors cursor-pointer whitespace-nowrap px-2",
+                            era5SingleEpoch
+                              ? "bg-sp-surface text-sp-text shadow-xs"
+                              : "text-sp-text-secondary hover:text-sp-text",
+                          )}
+                        >
+                          {T.era5ModeSingle}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="era5-mode-range"
+                          onClick={() => updateWorkbenchToolOptions({ era5TimeMode: "range" })}
+                          className={cn(
+                            "h-6 rounded-[6px] text-xs font-medium transition-colors cursor-pointer whitespace-nowrap px-2",
+                            !era5SingleEpoch
+                              ? "bg-sp-surface text-sp-text shadow-xs"
+                              : "text-sp-text-secondary hover:text-sp-text",
+                          )}
+                        >
+                          {T.era5ModeRange}
+                        </button>
+                      </div>
+                      {era5SingleEpoch ? (
+                        <div className="flex flex-col gap-2">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.era5ObsDate}</span>
+                            <input
+                              type="date"
+                              data-testid="era5-single-date-input"
+                              value={endDate || startDate || ""}
+                              onChange={(e) => {
+                                onStartDateChange(e.target.value);
+                                onEndDateChange(e.target.value);
+                              }}
+                              className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                            />
+                          </div>
+                          {(toolOptions.openGeodataSubProduct || "hourly_insar") === "daily_summary" ? (
+                            <div className="rounded-sp-sm bg-sp-surface-muted px-2 py-1.5 text-xs text-sp-text-secondary leading-snug">
+                              {T.era5DailyHourHint}
+                            </div>
+                          ) : (
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.era5UtcHourLabel}</span>
+                              <SpSelect
+                                data-testid="era5-utc-hour-select"
+                                value={toolOptions.era5UtcHour || "10"}
+                                onChange={(val) => updateWorkbenchToolOptions({ era5UtcHour: val })}
+                                options={buildEra5HourOptions()}
+                                aria-label={T.era5UtcHourLabel}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
+
+                  {filterSpec.timeMode === "single_date" && (
                     <div className="flex flex-col gap-1">
-                      <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.startDate")}</span>
+                      <span className="text-xs text-sp-text-secondary">{T.singleObsDate}</span>
                       <input
                         type="date"
-                        value={startDate || ""}
-                        onChange={(e) => onStartDateChange(e.target.value)}
+                        data-testid="single-obs-date-input"
+                        value={endDate || startDate || ""}
+                        onChange={(e) => {
+                          onStartDateChange(e.target.value);
+                          onEndDateChange(e.target.value);
+                        }}
                         className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
                       />
                     </div>
-                    <div className="flex flex-col gap-1">
-                      <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.endDate")}</span>
-                      <input
-                        type="date"
-                        value={endDate || ""}
-                        onChange={(e) => onEndDateChange(e.target.value)}
-                        className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
-                      />
-                    </div>
-                  </div>
-                  {/* 快捷范围按钮 */}
-                  <div className="flex flex-wrap gap-1" data-testid="time-quick-presets">
-                    {(
-                      [
-                        { kind: "3m", label: t("mapWorkbench.conditions.recent3Months") },
-                        { kind: "6m", label: t("mapWorkbench.conditions.recent6Months") },
-                        { kind: "1y", label: t("mapWorkbench.conditions.recentYear") },
-                        { kind: "3y", label: t("mapWorkbench.conditions.recent3Years") },
-                        { kind: "5y", label: t("mapWorkbench.conditions.recent5Years") },
-                      ] as const
-                    ).map((preset) => (
-                      <button
-                        key={preset.kind}
-                        type="button"
-                        data-testid={`time-quick-${preset.kind}`}
-                        title={preset.label}
-                        onClick={() => handleQuick(preset.kind)}
-                        className="h-6 px-2 text-xs rounded-sp-sm ring-1 ring-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                  </div>
+                  )}
+
+                  {filterSpec.timeMode === "year_range" && clampedYearBounds && (() => {
+                    const { minY, maxY, startYear: clampedStart, endYear: clampedEnd } = clampedYearBounds;
+                    const yearOptions = buildYearBoundOptions(minY, maxY);
+                    return (
+                      <div className="grid grid-cols-2 gap-2" data-testid="year-range-controls">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-xs text-sp-text-secondary">{T.yearRangeStart}</span>
+                          <SpSelect
+                            data-testid="year-range-start-select"
+                            value={String(clampedStart)}
+                            onChange={(val) => {
+                              const nextStart = Number(val);
+                              onStartDateChange(`${nextStart}-01-01`);
+                              if (nextStart > clampedEnd) {
+                                onEndDateChange(`${nextStart}-12-31`);
+                              }
+                            }}
+                            options={yearOptions}
+                            aria-label={T.yearRangeStart}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-xs text-sp-text-secondary">{T.yearRangeEnd}</span>
+                          <SpSelect
+                            data-testid="year-range-end-select"
+                            value={String(clampedEnd)}
+                            onChange={(val) => {
+                              const nextEnd = Number(val);
+                              onEndDateChange(`${nextEnd}-12-31`);
+                              if (nextEnd < clampedStart) {
+                                onStartDateChange(`${nextEnd}-01-01`);
+                              }
+                            }}
+                            options={yearOptions}
+                            aria-label={T.yearRangeEnd}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {(filterSpec.timeMode === "range" ||
+                    (filterSpec.timeMode === "date_or_utc_hour" && !era5SingleEpoch)) && (
+                    <>
+                      {/* 开始日期与结束日期同行两列 */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.startDate")}</span>
+                          <input
+                            type="date"
+                            value={startDate || ""}
+                            onChange={(e) => onStartDateChange(e.target.value)}
+                            className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.endDate")}</span>
+                          <input
+                            type="date"
+                            value={endDate || ""}
+                            onChange={(e) => onEndDateChange(e.target.value)}
+                            className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-1.5 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                          />
+                        </div>
+                      </div>
+                      {/* 快捷范围按钮 */}
+                      <div className="flex flex-wrap gap-1" data-testid="time-quick-presets">
+                        {(
+                          [
+                            { kind: "3m", label: t("mapWorkbench.conditions.recent3Months") },
+                            { kind: "6m", label: t("mapWorkbench.conditions.recent6Months") },
+                            { kind: "1y", label: t("mapWorkbench.conditions.recentYear") },
+                            { kind: "3y", label: t("mapWorkbench.conditions.recent3Years") },
+                            { kind: "5y", label: t("mapWorkbench.conditions.recent5Years") },
+                          ] as const
+                        ).map((preset) => (
+                          <button
+                            key={preset.kind}
+                            type="button"
+                            data-testid={`time-quick-${preset.kind}`}
+                            title={preset.label}
+                            onClick={() => handleQuick(preset.kind)}
+                            className="h-6 px-2 text-xs rounded-sp-sm ring-1 ring-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
-              )}
+                );
+              })()}
             </div>
             )}
             {/* 4. 云量与质量 (光学模式) */}

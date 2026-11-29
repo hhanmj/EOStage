@@ -4,10 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    LazyLock, Mutex,
-};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const QUOTA_CACHE_TTL_SECS: u64 = 120;
@@ -17,7 +14,6 @@ const MAX_STORED_MONTHS: usize = 24;
 const MAX_PENDING_PROFILES: usize = 64;
 const MAX_PENDING_PROFILE_AGE_MS: u64 = 60_000;
 
-static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 static LEDGER_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Clone, Debug)]
@@ -630,28 +626,10 @@ fn write_ledger_file_atomic_unlocked(
     app_data_dir: &Path,
     doc: &PersistedUsageLedgerFile,
 ) -> Result<(), String> {
-    fs::create_dir_all(app_data_dir).map_err(|e| format!("GEE_LEDGER_DIR_ERR: {e}"))?;
     let target = ledger_file_path(app_data_dir);
-    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = app_data_dir.join(format!(
-        "{LEDGER_FILE_NAME}.tmp-{}-{seq}",
-        std::process::id()
-    ));
     let bytes =
         serde_json::to_vec_pretty(doc).map_err(|e| format!("GEE_LEDGER_SERIALIZE_ERR: {e}"))?;
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("GEE_LEDGER_WRITE_TMP_ERR: {e}"))?;
-    if let Err(first_err) = fs::rename(&tmp_path, &target) {
-        #[cfg(target_os = "windows")]
-        {
-            let _ = fs::remove_file(&target);
-            if fs::rename(&tmp_path, &target).is_ok() {
-                return Ok(());
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("GEE_LEDGER_RENAME_ERR: {first_err}"));
-    }
-    Ok(())
+    crate::geodata_tools::atomic_write_bytes_exclusive(&target, &bytes, "GEE_LEDGER")
 }
 
 fn trim_old_months(months: &mut BTreeMap<String, GeeLocalUsageLedger>) {
@@ -836,7 +814,13 @@ fn request_profile_eecu_seconds(
         };
         let status = resp.status();
         let status_u16 = status.as_u16();
-        let bytes = match resp.bytes() {
+        let bytes = match crate::geodata_tools::read_bytes_response_bounded(
+            resp,
+            8 * 1024 * 1024,
+            "GEE_PROFILE",
+            status.is_success(),
+            false,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 last_err = format!("PROFILE_READ_ERR ({status_u16}): {e}");
@@ -1134,8 +1118,15 @@ fn send_get_bytes_with_retry(
             }
             return None;
         };
-        let status = resp.status().as_u16();
-        let Ok(bytes) = resp.bytes() else {
+        let status_obj = resp.status();
+        let status = status_obj.as_u16();
+        let Ok(bytes) = crate::geodata_tools::read_bytes_response_bounded(
+            resp,
+            8 * 1024 * 1024,
+            "GEE_QUOTA",
+            status_obj.is_success(),
+            false,
+        ) else {
             if let Some(delay_ms) = retry_delay {
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 continue;
@@ -1146,7 +1137,7 @@ fn send_get_bytes_with_retry(
             std::thread::sleep(Duration::from_millis(delay_ms));
             continue;
         }
-        return Some((status, bytes.to_vec()));
+        return Some((status, bytes));
     }
     None
 }
@@ -1559,7 +1550,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     #[test]

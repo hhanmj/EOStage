@@ -739,3 +739,78 @@ test("8. Item 1 & Item 8: NISAR Release Tier uses official Validated/Provisional
   view.unmount();
   updateWorkbenchToolOptions({ nisarReleaseTiers: ["validated", "provisional"] });
 });
+
+test("10. [Wave 6 Item 6] Data source filter contract drives ERA5 single-epoch UTC hour, IGS single date + no-AOI, WorldCover hidden time, WHU CLCD year-range auto-clamp, OPERA Track/Frame, and USGS min/max mag + depth", () => {
+  // 1) ERA5 default single_epoch + UTC hour selector
+  updateWorkbenchToolOptions({ era5TimeMode: "single_epoch", era5UtcHour: "10" });
+  const era5View = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "atmospheric.era5.reanalysis.v1" })} />,
+  );
+  assert.ok(era5View.getByTestId("era5-mode-single"));
+  assert.ok(era5View.getByTestId("era5-mode-range"));
+  assert.ok(era5View.getByTestId("era5-single-date-input"));
+  assert.ok(era5View.getByTestId("era5-utc-hour-select"));
+  era5View.unmount();
+
+  // 2) IGS GIM single observation date + global no-AOI banner
+  const igsView = render(
+    <ManualConditionsPanel
+      {...createBaseProps({
+        activeResourceId: "ionospheric.igs.gim.v1",
+        workingAoi: null,
+        workingGeometry: null,
+      })}
+    />,
+  );
+  assert.ok(igsView.getByTestId("global-no-aoi-note"));
+  assert.strictEqual(igsView.container.querySelector('[data-condition-group="aoi"]'), null);
+  assert.ok(igsView.getByTestId("single-obs-date-input"));
+  igsView.unmount();
+
+  // 3) Static WorldCover hides invalid date pickers
+  const wcView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "science.esa.worldcover.v1" })} />,
+  );
+  assert.strictEqual(wcView.container.querySelector('[data-condition-group="time"]'), null);
+  wcView.unmount();
+
+  // 4) WHU CLCD auto-clamps out-of-range 2026 dates to [1985, 2025] and updates header timeInfo consistently
+  const syncedStarts: string[] = [];
+  const syncedEnds: string[] = [];
+  const clcdView = render(
+    <ManualConditionsPanel
+      {...createBaseProps({
+        activeResourceId: "science.whu.clcd.v1",
+        startDate: "2026-05-29",
+        endDate: "2026-11-29",
+        onStartDateChange: (v: string) => syncedStarts.push(v),
+        onEndDateChange: (v: string) => syncedEnds.push(v),
+      })}
+    />,
+  );
+  assert.ok(clcdView.getByTestId("year-range-controls"));
+  const clcdTimeHeader = clcdView.container.querySelector('[data-condition-group="time"]')?.textContent || "";
+  assert.ok(clcdTimeHeader.includes("2020–2025"), `expected clamped header 2020–2025, got ${clcdTimeHeader}`);
+  assert.ok(syncedStarts.includes("2020-01-01"));
+  assert.ok(syncedEnds.includes("2025-12-31"));
+  clcdView.unmount();
+
+  // 5) OPERA DISP-S1 exposes accessible Track & Frame inputs
+  const operaView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "science.opera.disp-s1.v1" })} />,
+  );
+  const trackInput = operaView.getByTestId("derived-sar-track-input") as HTMLInputElement;
+  const frameInput = operaView.getByTestId("derived-sar-frame-input") as HTMLInputElement;
+  assert.ok(trackInput.getAttribute("aria-label"));
+  assert.ok(frameInput.getAttribute("aria-label"));
+  operaView.unmount();
+
+  // 6) USGS Earthquake exposes accessible min mag, max mag, max depth inputs
+  const eqView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "event.usgs.earthquake.v1" })} />,
+  );
+  assert.ok(eqView.getByTestId("usgs-min-mag-input").getAttribute("aria-label"));
+  assert.ok(eqView.getByTestId("usgs-max-mag-input").getAttribute("aria-label"));
+  assert.ok(eqView.getByTestId("usgs-max-depth-input").getAttribute("aria-label"));
+  eqView.unmount();
+});

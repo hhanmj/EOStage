@@ -101,6 +101,95 @@ fn native_optical_derived_execute(
 ) -> Result<serde_json::Value, String> {
     let mut request: insar_gis::OpticalDerivedRequest = serde_json::from_value(payload.clone())
         .map_err(|e| format!("OPTICAL_DERIVED_SPEC_INVALID: {e}"))?;
+    let effective_asset_locator = |asset: &insar_gis::OpticalBandAssetInput| -> String {
+        asset
+            .resolved_href
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| asset.stable_href.trim())
+            .to_owned()
+    };
+    let validate_all_scene_sources =
+        |req: &insar_gis::OpticalDerivedRequest| -> Result<(), String> {
+            let [west, south, east, north] = req.aoi_bbox_wgs84;
+            if !west.is_finite()
+                || !south.is_finite()
+                || !east.is_finite()
+                || !north.is_finite()
+                || west >= east
+                || south >= north
+                || west < -180.0
+                || east > 180.0
+                || south < -90.0
+                || north > 90.0
+            {
+                return Err("AOI_GEOMETRY_INVALID: 光学裁切 AOI 边界无效".to_owned());
+            }
+            if req.band_order.is_empty() {
+                return Err("AOI_GEOMETRY_INVALID: 光学裁切必须至少指定 1 个输出波段".to_owned());
+            }
+            if req.scenes.is_empty() {
+                return Err("AOI_GEOMETRY_INVALID: 光学裁切未提供输入影像景".to_owned());
+            }
+            match req.mode {
+                insar_gis::OpticalDerivedMode::SingleSceneClip
+                | insar_gis::OpticalDerivedMode::BatchSingleSceneClip
+                    if req.scenes.len() != 1 =>
+                {
+                    return Err(format!(
+                        "AOI_GEOMETRY_INVALID: 单景 AOI 裁切只允许 1 景输入，当前提供 {} 景",
+                        req.scenes.len()
+                    ));
+                }
+                insar_gis::OpticalDerivedMode::NearCoincidentSpatialMosaic
+                    if !(2..=insar_gis::OPTICAL_MOSAIC_MAX_SCENES).contains(&req.scenes.len()) =>
+                {
+                    return Err(format!(
+                        "AOI_GEOMETRY_INVALID: 空间镶嵌要求 2..={} 景输入（当前 {} 景）",
+                        insar_gis::OPTICAL_MOSAIC_MAX_SCENES,
+                        req.scenes.len()
+                    ));
+                }
+                _ => {}
+            }
+            for scene in &req.scenes {
+                for band_id in &req.band_order {
+                    if !scene
+                        .band_assets
+                        .iter()
+                        .any(|b| b.band_id.eq_ignore_ascii_case(band_id))
+                    {
+                        return Err(format!(
+                            "DEM_INVALID_RASTER: 景 {} 缺少所选波段 {}",
+                            scene.scene_id, band_id
+                        ));
+                    }
+                }
+                for band in &scene.band_assets {
+                    let raw = effective_asset_locator(band);
+                    insar_gis::validate_raw_optical_cog_source(&raw).map_err(|e| e.to_string())?;
+                }
+                if let Some(qa) = scene.qa_asset.as_ref() {
+                    let raw = effective_asset_locator(qa);
+                    insar_gis::validate_raw_optical_cog_source(&raw).map_err(|e| e.to_string())?;
+                }
+                if let Some(sqa) = scene.secondary_qa_asset.as_ref() {
+                    let raw = effective_asset_locator(sqa);
+                    insar_gis::validate_raw_optical_cog_source(&raw).map_err(|e| e.to_string())?;
+                }
+            }
+            if !req.overwrite && req.output_tif_path.exists() {
+                return Err(format!(
+                    "DEM_INVALID_RASTER: 输出目标已存在且未允许覆盖: {}",
+                    req.output_tif_path.display()
+                ));
+            }
+            Ok(())
+        };
+    // Validate request & raw source URLs BEFORE signing or creating any output directory/file.
+    validate_all_scene_sources(&request)?;
+
     let network_policy = store_path
         .map(insar_application_service::read_network_policy_for_store_path)
         .unwrap_or_else(insar_core::ProviderNetworkPolicy::direct);
@@ -109,26 +198,121 @@ fn native_optical_derived_execute(
         network_policy,
         interrupted,
     )?;
+    // Re-validate post-signing URLs before creating directories or launching the SSRF bridge.
+    validate_all_scene_sources(&request)?;
     let parent = request.output_tif_path.parent().ok_or_else(|| {
         "OPTICAL_DERIVED_DESTINATION_INVALID: missing parent directory".to_owned()
     })?;
     prepare_native_task_output_path(parent, &request.output_tif_path)?;
+    let app_data_dir = store_path
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            default_store_path()
+                .parent()
+                .map(std::path::Path::to_path_buf)
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("eostage-app-data"));
+
+    enum AssetSlot {
+        Band(usize, usize),
+        Qa(usize),
+        SecondaryQa(usize),
+    }
+    let mut remote_slots: Vec<AssetSlot> = Vec::new();
+    let mut remote_urls: Vec<String> = Vec::new();
+    let extract_remote_url = |asset: &insar_gis::OpticalBandAssetInput| -> Option<String> {
+        let raw = effective_asset_locator(asset);
+        let stripped = raw
+            .strip_prefix("/vsicurl/")
+            .or_else(|| raw.strip_prefix("/VSICURL/"))
+            .unwrap_or(&raw);
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            Some(stripped.to_owned())
+        } else {
+            None
+        }
+    };
+    for (si, scene) in request.scenes.iter().enumerate() {
+        for (bi, band) in scene.band_assets.iter().enumerate() {
+            if let Some(u) = extract_remote_url(band) {
+                remote_slots.push(AssetSlot::Band(si, bi));
+                remote_urls.push(u);
+            }
+        }
+        if let Some(qa) = scene.qa_asset.as_ref() {
+            if let Some(u) = extract_remote_url(qa) {
+                remote_slots.push(AssetSlot::Qa(si));
+                remote_urls.push(u);
+            }
+        }
+        if let Some(sqa) = scene.secondary_qa_asset.as_ref() {
+            if let Some(u) = extract_remote_url(sqa) {
+                remote_slots.push(AssetSlot::SecondaryQa(si));
+                remote_urls.push(u);
+            }
+        }
+    }
+
     progress(insar_application_service::DemTransferEvent::BodyStarted);
     let mut last_bytes = 0u64;
-    let exec_result = engine.execute_optical_derived(&request, interrupted, &mut |prog| {
-        let delta = prog.bytes_written_estimate.saturating_sub(last_bytes);
-        if delta > 0 {
-            last_bytes = prog.bytes_written_estimate;
-            progress(insar_application_service::DemTransferEvent::BytesReceived(
-                delta,
-            ));
-        }
-    });
+    let exec_result: Result<insar_gis::OpticalDerivedResult, String> = if remote_urls.is_empty() {
+        engine
+            .execute_optical_derived(&request, interrupted, &mut |prog| {
+                let delta = prog.bytes_written_estimate.saturating_sub(last_bytes);
+                if delta > 0 {
+                    last_bytes = prog.bytes_written_estimate;
+                    progress(insar_application_service::DemTransferEvent::BytesReceived(
+                        delta,
+                    ));
+                }
+            })
+            .map_err(|err| err.to_string())
+    } else {
+        crate::geodata_tools::run_with_ssrf_guarded_vsicurl_bridge_multi(
+            &app_data_dir,
+            &remote_urls,
+            None,
+            |bridged_urls| {
+                let mut bridged_req = request.clone();
+                for (slot, bridged_url) in remote_slots.iter().zip(bridged_urls.iter()) {
+                    match *slot {
+                        AssetSlot::Band(si, bi) => {
+                            bridged_req.scenes[si].band_assets[bi].resolved_href =
+                                Some(bridged_url.clone());
+                        }
+                        AssetSlot::Qa(si) => {
+                            if let Some(ref mut qa) = bridged_req.scenes[si].qa_asset {
+                                qa.resolved_href = Some(bridged_url.clone());
+                            }
+                        }
+                        AssetSlot::SecondaryQa(si) => {
+                            if let Some(ref mut sqa) = bridged_req.scenes[si].secondary_qa_asset {
+                                sqa.resolved_href = Some(bridged_url.clone());
+                            }
+                        }
+                    }
+                }
+                engine
+                    .execute_optical_derived(&bridged_req, interrupted, &mut |prog| {
+                        let delta = prog.bytes_written_estimate.saturating_sub(last_bytes);
+                        if delta > 0 {
+                            last_bytes = prog.bytes_written_estimate;
+                            progress(insar_application_service::DemTransferEvent::BytesReceived(
+                                delta,
+                            ));
+                        }
+                    })
+                    .map_err(|err| err.to_string())
+            },
+        )
+    };
     progress(insar_application_service::DemTransferEvent::BodyStopped);
     match exec_result {
         Ok(result) => serde_json::to_value(result)
             .map_err(|e| format!("OPTICAL_DERIVED_SERIALIZE_FAILED: {e}")),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err),
     }
 }
 
@@ -5646,7 +5830,10 @@ pub fn discover_runtime_root() -> std::path::PathBuf {
         .flatten()
     {
         for ancestor in base.ancestors().take(5) {
-            if ancestor.join("packaging/component_manifest.v3.json").is_file() {
+            if ancestor
+                .join("packaging/component_manifest.v3.json")
+                .is_file()
+            {
                 return ancestor.to_path_buf();
             }
         }
@@ -6303,6 +6490,8 @@ pub struct ExtensionPlatformPackage {
     pub sha256: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub unpacked_size: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -6319,6 +6508,8 @@ pub struct ExtensionRegistryEntry {
     pub sha256: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub unpacked_size: u64,
     #[serde(default)]
     pub install_root: String,
     #[serde(default)]
@@ -6694,10 +6885,7 @@ fn pick_url_str(val: Option<&serde_json::Value>) -> String {
 }
 
 fn is_forbidden_internal_connector_endpoint(raw: &str) -> bool {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim();
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     trimmed.to_ascii_lowercase().starts_with("tauri://")
 }
 
@@ -7275,6 +7463,11 @@ fn parse_external_or_dsh_entry(
         package,
         sha256: sha256_raw,
         size,
+        unpacked_size: obj
+            .get("dist")
+            .and_then(|d| d.get("unpackedSize"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         install_root: obj
             .get("install_root")
             .and_then(|v| v.as_str())
@@ -7392,6 +7585,9 @@ pub fn parse_and_filter_extension_registry(
                 }
                 if host_pkg.size > 0 {
                     entry.size = host_pkg.size;
+                }
+                if host_pkg.unpacked_size > 0 {
+                    entry.unpacked_size = host_pkg.unpacked_size;
                 }
             }
             if !is_valid_sha256_hex(&entry.sha256) {
@@ -9650,7 +9846,9 @@ fn ensure_safe_path_inside_runtime(
     }
     if let Ok(meta) = std::fs::symlink_metadata(runtime_dir) {
         if meta.file_type().is_symlink() {
-            return Err("RUNTIME_COMPONENT_UNSAFE_SYMLINK: runtime 目录为符号链接，已拒绝清理".to_string());
+            return Err(
+                "RUNTIME_COMPONENT_UNSAFE_SYMLINK: runtime 目录为符号链接，已拒绝清理".to_string(),
+            );
         }
     }
     let target_meta = std::fs::symlink_metadata(target)
@@ -9820,8 +10018,9 @@ fn uninstall_vertical_grid_at_dir(
         ensure_safe_path_inside_runtime(runtime_dir, &candidate)?;
         let (f, b) = measure_path_stats(&candidate);
         if f > 0 {
-            std::fs::remove_file(&candidate)
-                .map_err(|e| format_uninstall_remove_error("RUNTIME_COMPONENT_FILE_REMOVE_FAILED", &e))?;
+            std::fs::remove_file(&candidate).map_err(|e| {
+                format_uninstall_remove_error("RUNTIME_COMPONENT_FILE_REMOVE_FAILED", &e)
+            })?;
             files_removed = files_removed.saturating_add(f);
             bytes_freed = bytes_freed.saturating_add(b);
         }
@@ -9895,7 +10094,10 @@ pub fn uninstall_runtime_component_at(
     let mut files_removed = 0usize;
     let mut bytes_freed = 0u64;
 
-    if matches!(component_id, "vertical-grid-egm96" | "vertical-grid-egm2008") {
+    if matches!(
+        component_id,
+        "vertical-grid-egm96" | "vertical-grid-egm2008"
+    ) {
         for vg_dir in [
             runtime_dir.join("vertical-grids"),
             runtime_dir.join("gis/vertical-grids"),
@@ -9931,8 +10133,9 @@ pub fn uninstall_runtime_component_at(
                 continue;
             }
             let (f, b) = measure_path_stats(&dir);
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| format_uninstall_remove_error("RUNTIME_COMPONENT_REMOVE_FAILED", &e))?;
+            std::fs::remove_dir_all(&dir).map_err(|e| {
+                format_uninstall_remove_error("RUNTIME_COMPONENT_REMOVE_FAILED", &e)
+            })?;
             files_removed = files_removed.saturating_add(f);
             bytes_freed = bytes_freed.saturating_add(b);
         }
@@ -10004,9 +10207,11 @@ pub fn uninstall_runtime_component(
     let mut errors: Vec<String> = Vec::new();
 
     for (_, root) in unique_roots {
-        let has_at_root = inspect_runtime_components_at(&root)
-            .ok()
-            .is_some_and(|r| r.components.iter().any(|c| c.id == component_id && c.status != "missing"));
+        let has_at_root = inspect_runtime_components_at(&root).ok().is_some_and(|r| {
+            r.components
+                .iter()
+                .any(|c| c.id == component_id && c.status != "missing")
+        });
         if is_inside_macos_app_bundle(&root) || !is_directory_writable(&root) {
             if has_at_root {
                 readonly_blocked = true;
@@ -10417,14 +10622,8 @@ fn collect_plugin_files_recursive(
         } else if meta.is_file() {
             if let Ok(rel) = p.strip_prefix(base) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let file_name = rel
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if rel_str != ".disabled"
-                    && file_name != ".DS_Store"
-                    && file_name != "Thumbs.db"
-                {
+                let file_name = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if rel_str != ".disabled" && file_name != ".DS_Store" && file_name != "Thumbs.db" {
                     *total_bytes = total_bytes.saturating_add(meta.len());
                     files.push(rel_str);
                 }
@@ -11095,9 +11294,9 @@ fn cleanup_legacy_plugin_copies_at(
             continue;
         }
         let matches_plugin_copy = plugins.iter().any(|p| {
-            p.bundled_skills.iter().any(|bundled| {
-                bundled.id == sk.id && bundled.prompt.trim() == sk.prompt.trim()
-            })
+            p.bundled_skills
+                .iter()
+                .any(|bundled| bundled.id == sk.id && bundled.prompt.trim() == sk.prompt.trim())
         });
         if matches_plugin_copy {
             let _ = delete_custom_skill_at(app_data_dir, &sk.id);
@@ -11201,7 +11400,9 @@ pub fn resolve_connector_for_probe_at(
             });
         }
     }
-    Err(format!("V3_CONNECTOR_NOT_FOUND: 未找到连接器 '{connector_id}'"))
+    Err(format!(
+        "V3_CONNECTOR_NOT_FOUND: 未找到连接器 '{connector_id}'"
+    ))
 }
 
 pub fn inspect_plugins_status_at(
@@ -11294,8 +11495,8 @@ pub fn install_plugin_package_at(
     {
         let lower_source = source_path.to_ascii_lowercase();
         if lower_source.starts_with("https://") || lower_source.starts_with("http://") {
-            let parsed = reqwest::Url::parse(source_path)
-                .map_err(|e| format!("PLUGIN_INVALID_URL: {e}"))?;
+            let parsed =
+                reqwest::Url::parse(source_path).map_err(|e| format!("PLUGIN_INVALID_URL: {e}"))?;
             if parsed.path().to_ascii_lowercase().ends_with(".tgz") {
                 return Err("PLUGIN_CORDIS_HOST_REQUIRED: npm/Cordis 归档包需要 Node.js / Cordis 宿主环境，EOStage 桌面端不支持伪装安装。".to_string());
             }
@@ -14193,7 +14394,10 @@ mod extension_hub_and_component_install_tests {
         let root = temp_test_root("runtime-uninstall-isolation");
         let report_initial = inspect_runtime_components_at(&root).unwrap();
         assert!(
-            !report_initial.components.iter().any(|c| c.id == "compat-worker"),
+            !report_initial
+                .components
+                .iter()
+                .any(|c| c.id == "compat-worker"),
             "compat-worker must be removed from inspect_runtime_components_at"
         );
         let native_item = report_initial
@@ -14205,14 +14409,25 @@ mod extension_hub_and_component_install_tests {
 
         // Core app cannot be uninstalled
         let core_err = uninstall_runtime_component_at(&root, "eostage-core").unwrap_err();
-        assert!(core_err.contains("RUNTIME_COMPONENT_UNSUPPORTED_ID"), "{core_err}");
+        assert!(
+            core_err.contains("RUNTIME_COMPONENT_UNSUPPORTED_ID"),
+            "{core_err}"
+        );
 
         // Seed both EGM96 and EGM2008 grids with valid TIFF headers + merged manifest.json
         let vg_dir = root.join("runtime/vertical-grids");
         std::fs::create_dir_all(vg_dir.join("egm96")).unwrap();
         std::fs::create_dir_all(vg_dir.join("egm2008")).unwrap();
-        std::fs::write(vg_dir.join("egm96/us_nga_egm96_15.tif"), b"II\x2a\x00EGM96_PAYLOAD").unwrap();
-        std::fs::write(vg_dir.join("egm2008/us_nga_egm08_25.tif"), b"II\x2a\x00EGM2008_PAYLOAD").unwrap();
+        std::fs::write(
+            vg_dir.join("egm96/us_nga_egm96_15.tif"),
+            b"II\x2a\x00EGM96_PAYLOAD",
+        )
+        .unwrap();
+        std::fs::write(
+            vg_dir.join("egm2008/us_nga_egm08_25.tif"),
+            b"II\x2a\x00EGM2008_PAYLOAD",
+        )
+        .unwrap();
         let manifest_entries = serde_json::json!([
             {
                 "grid_id": "egm96-global",
@@ -14242,11 +14457,21 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(remaining_manifest[0]["model"], "EGM2008");
         let mid_report = inspect_runtime_components_at(&root).unwrap();
         assert_eq!(
-            mid_report.components.iter().find(|c| c.id == "vertical-grid-egm96").unwrap().status,
+            mid_report
+                .components
+                .iter()
+                .find(|c| c.id == "vertical-grid-egm96")
+                .unwrap()
+                .status,
             "missing"
         );
         assert_eq!(
-            mid_report.components.iter().find(|c| c.id == "vertical-grid-egm2008").unwrap().status,
+            mid_report
+                .components
+                .iter()
+                .find(|c| c.id == "vertical-grid-egm2008")
+                .unwrap()
+                .status,
             "ready"
         );
 
@@ -14663,7 +14888,8 @@ mod extension_hub_and_component_install_tests {
             .unwrap();
             zip.start_file("skills/colliding-skill/SKILL.md", opts)
                 .unwrap();
-            zip.write_all(b"# Plugin Colliding Skill\nPlugin body.").unwrap();
+            zip.write_all(b"# Plugin Colliding Skill\nPlugin body.")
+                .unwrap();
             zip.start_file("skills/plugin-only-skill/SKILL.md", opts)
                 .unwrap();
             zip.write_all(b"---\nname: plugin-only-skill\n---\n# Plugin Skill\nOriginal body v1.")
@@ -14715,13 +14941,9 @@ mod extension_hub_and_component_install_tests {
         assert!(eff.iter().any(|c| c.id == "plugin-mcp-beta"));
 
         // 3. Disabling suppresses plugin-owned MCP connector & leaves SHA256 identical!
-        let disabled = set_plugin_enabled_at(
-            &app_data,
-            &rt_plugins,
-            "eostage-multi-cap-plugin",
-            false,
-        )
-        .expect("disable plugin");
+        let disabled =
+            set_plugin_enabled_at(&app_data, &rt_plugins, "eostage-multi-cap-plugin", false)
+                .expect("disable plugin");
         assert_eq!(
             disabled.installed_plugin.as_ref().unwrap().sha256,
             initial_sha,
@@ -14731,7 +14953,10 @@ mod extension_hub_and_component_install_tests {
         assert!(!eff_disabled.iter().any(|c| c.id == "plugin-mcp-beta"));
         let probe_err =
             resolve_connector_for_probe_at(&app_data, &rt_plugins, "plugin-mcp-beta").unwrap_err();
-        assert!(probe_err.starts_with("PLUGIN_DISABLED:"), "got: {probe_err}");
+        assert!(
+            probe_err.starts_with("PLUGIN_DISABLED:"),
+            "got: {probe_err}"
+        );
 
         // 4. Whole-package SHA256 changes if a bundled SKILL.md changes while plugin.json is untouched.
         std::fs::write(
@@ -14739,13 +14964,9 @@ mod extension_hub_and_component_install_tests {
             b"---\nname: plugin-only-skill\n---\n# Tampered Body\n",
         )
         .unwrap();
-        let re_enabled = set_plugin_enabled_at(
-            &app_data,
-            &rt_plugins,
-            "eostage-multi-cap-plugin",
-            true,
-        )
-        .expect("re-enable plugin");
+        let re_enabled =
+            set_plugin_enabled_at(&app_data, &rt_plugins, "eostage-multi-cap-plugin", true)
+                .expect("re-enable plugin");
         assert_ne!(
             re_enabled.installed_plugin.as_ref().unwrap().sha256,
             initial_sha,
@@ -14786,7 +15007,10 @@ mod extension_hub_and_component_install_tests {
             ),
             ("http://example.com/plugin.zip", "PLUGIN_UNSAFE_URL"),
             ("https://192.168.1.10/plugin.zip", "PLUGIN_UNSAFE_URL"),
-            ("https://169.254.169.254/latest/meta-data/", "PLUGIN_UNSAFE_URL"),
+            (
+                "https://169.254.169.254/latest/meta-data/",
+                "PLUGIN_UNSAFE_URL",
+            ),
             (
                 "https://example.org/cordis-pkg.tgz?download=1",
                 "PLUGIN_CORDIS_HOST_REQUIRED",
@@ -14988,7 +15212,8 @@ mod extension_hub_and_component_install_tests {
         );
         let eff = load_effective_mcp_connectors_at(&app_data, &rt_plugins);
         assert!(
-            !eff.iter().any(|c| c.endpoint.to_ascii_lowercase().starts_with("tauri://")),
+            !eff.iter()
+                .any(|c| c.endpoint.to_ascii_lowercase().starts_with("tauri://")),
             "load_effective_mcp_connectors_at must never expose tauri:// endpoints: {eff:?}"
         );
 
@@ -15795,11 +16020,12 @@ mod extension_hub_and_component_install_tests {
 
         let initial_lazy = LazyNativeGisEngine::unavailable();
         let initial_obs = native_gis_capability_observations(&initial_lazy);
-        let state = ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
-            state_root.join("tasks.sqlite3"),
-            initial_obs,
-            initial_lazy,
-        );
+        let state =
+            ApplicationServiceState::with_store_path_and_runtime_observations_and_lazy_native_gis(
+                state_root.join("tasks.sqlite3"),
+                initial_obs,
+                initial_lazy,
+            );
 
         let before = state
             .effective_capability("capability.dem.user-local.convert.v1")
@@ -15832,47 +16058,61 @@ mod extension_hub_and_component_install_tests {
     #[test]
     fn vertical_grid_install_merges_manifests_across_models_and_rolls_back_cleanly() {
         let root = temp_test_root("vg-manifest-merge");
-        let build_grid_zip = |path: &std::path::Path, rel_tif: &str, model: &str, epsg: &str, tif_bytes: &[u8]| {
-            let mut hasher = Sha256::new();
-            hasher.update(tif_bytes);
-            let tif_sha = format!("{:x}", hasher.finalize());
-            let manifest = serde_json::json!([{
-                "grid_id": format!("{}-global", model.to_ascii_lowercase()),
-                "model": model,
-                "vertical_crs": epsg,
-                "target_vertical_crs": epsg,
-                "source_horizontal_crs": "EPSG:4326",
-                "source_vertical_crs": "EPSG:4979",
-                "target_horizontal_crs": "EPSG:4326",
-                "direction": "bidirectional",
-                "filename": rel_tif,
-                "version": "1.0.0",
-                "source": "test-fixture",
-                "sha256": tif_sha,
-                "expected_bytes": tif_bytes.len() as u64,
-                "coverage": "global",
-                "resolution": "test",
-                "license": "Public Domain",
-                "bundled": true,
-                "production_admitted": true,
-                "applicable_transformations": [format!("WGS84_ELLIPSOID_TO_{model}")]
-            }]);
-            let file = std::fs::File::create(path).unwrap();
-            let mut z = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default();
-            z.start_file(rel_tif, opts).unwrap();
-            z.write_all(tif_bytes).unwrap();
-            z.start_file("manifest.json", opts).unwrap();
-            z.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-            z.finish().unwrap();
-        };
+        let build_grid_zip =
+            |path: &std::path::Path, rel_tif: &str, model: &str, epsg: &str, tif_bytes: &[u8]| {
+                let mut hasher = Sha256::new();
+                hasher.update(tif_bytes);
+                let tif_sha = format!("{:x}", hasher.finalize());
+                let manifest = serde_json::json!([{
+                    "grid_id": format!("{}-global", model.to_ascii_lowercase()),
+                    "model": model,
+                    "vertical_crs": epsg,
+                    "target_vertical_crs": epsg,
+                    "source_horizontal_crs": "EPSG:4326",
+                    "source_vertical_crs": "EPSG:4979",
+                    "target_horizontal_crs": "EPSG:4326",
+                    "direction": "bidirectional",
+                    "filename": rel_tif,
+                    "version": "1.0.0",
+                    "source": "test-fixture",
+                    "sha256": tif_sha,
+                    "expected_bytes": tif_bytes.len() as u64,
+                    "coverage": "global",
+                    "resolution": "test",
+                    "license": "Public Domain",
+                    "bundled": true,
+                    "production_admitted": true,
+                    "applicable_transformations": [format!("WGS84_ELLIPSOID_TO_{model}")]
+                }]);
+                let file = std::fs::File::create(path).unwrap();
+                let mut z = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default();
+                z.start_file(rel_tif, opts).unwrap();
+                z.write_all(tif_bytes).unwrap();
+                z.start_file("manifest.json", opts).unwrap();
+                z.write_all(&serde_json::to_vec(&manifest).unwrap())
+                    .unwrap();
+                z.finish().unwrap();
+            };
 
         let tif96 = [b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 2, 3, 4];
         let tif2008 = [b'I', b'I', 42, 0, 8, 0, 0, 0, 5, 6, 7, 8, 9];
         let zip96 = root.join("egm96.zip");
         let zip2008 = root.join("egm2008.zip");
-        build_grid_zip(&zip96, "egm96/us_nga_egm96_15.tif", "EGM96", "EPSG:5773", &tif96);
-        build_grid_zip(&zip2008, "egm2008/us_nga_egm08_25.tif", "EGM2008", "EPSG:3855", &tif2008);
+        build_grid_zip(
+            &zip96,
+            "egm96/us_nga_egm96_15.tif",
+            "EGM96",
+            "EPSG:5773",
+            &tif96,
+        );
+        build_grid_zip(
+            &zip2008,
+            "egm2008/us_nga_egm08_25.tif",
+            "EGM2008",
+            "EPSG:3855",
+            &tif2008,
+        );
 
         install_runtime_component_at(
             &root,
@@ -15901,7 +16141,13 @@ mod extension_hub_and_component_install_tests {
 
         // Subsequent bad EGM2008 install with mismatched manifest hash must roll back both .tif and manifest.json
         let bad_zip = root.join("egm2008-bad.zip");
-        build_grid_zip(&bad_zip, "egm2008/us_nga_egm08_25.tif", "EGM2008", "EPSG:3855", b"NOT_A_TIFF");
+        build_grid_zip(
+            &bad_zip,
+            "egm2008/us_nga_egm08_25.tif",
+            "EGM2008",
+            "EPSG:3855",
+            b"NOT_A_TIFF",
+        );
         let err = install_runtime_component_at(
             &root,
             &RuntimeComponentInstallRequest {

@@ -732,10 +732,7 @@ pub fn delete_run(root: &Path, store: &mut TaskStore, run_id: &str) -> Result<()
                 if name.ends_with(".tmp")
                     || matches!(
                         name.as_ref(),
-                        "run.json"
-                            | "trace.jsonl"
-                            | "journal.md"
-                            | "turn_messages.json"
+                        "run.json" | "trace.jsonl" | "journal.md" | "turn_messages.json"
                     )
                 {
                     let _ = fs::remove_file(entry.path());

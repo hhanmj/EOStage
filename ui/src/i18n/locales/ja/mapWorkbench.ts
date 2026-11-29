@@ -436,6 +436,8 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     enmapSearchOnlyNotice: "DLR EnMAP L2A は公開カタログ検索のみ対応です。原画像アーカイブは DLR EOC CAS 認証が必要なため、https://eoweb.dlr.de から取得してください。",
     dataAlreadyExistsInDir: "このデータは保存先ディレクトリ（{dir}）に既に存在するため、再ダウンロードは不要です",
     dedicatedDownloadSaved: "{source}：ダウンロードセンターへ追加し、{path} に保存しました",
+    taskRecordSaveFailed: "ダウンロード記録の保存に失敗しました",
+    downloadSavedButRecordFailed: "{base}（タスク記録の保存に失敗：{error}）",
     authHintEarthdataScience: " · 行のダウンロードから原科学データを取得できます（NASA Earthdata アカウントが必要）",
     authHintDlrEnmap: " · 公開カタログ検索のみ（原画像は DLR EOC CAS 保護のため https://eoweb.dlr.de から取得してください）",
     authHintNisarOrbit: " · 行のダウンロードから .xml 軌道暦を取得できます（NASA Earthdata アカウントが必要）",

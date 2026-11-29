@@ -258,6 +258,11 @@ export function DesktopActivityRail({
   const navBtnRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [hoveredNavIdx, setHoveredNavIdx] = useState<number | null>(null);
   const [springNavReady, setSpringNavReady] = useState(false);
+  const settingsNavRef = useRef<HTMLDivElement | null>(null);
+  const settingsHighlightRef = useRef<HTMLDivElement | null>(null);
+  const settingsBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [hoveredSettingsKey, setHoveredSettingsKey] = useState<string | null>(null);
+  const [springSettingsReady, setSpringSettingsReady] = useState(false);
   const [springWidthActive, setSpringWidthActive] = useState(false);
   const [springBrowserMode, setSpringBrowserMode] = useState(
     () =>
@@ -282,6 +287,9 @@ export function DesktopActivityRail({
   const navHighlightRafRef = useRef<number | null>(null);
   const navHighlightSettleTimerRef = useRef<number | null>(null);
   const prevSpringWidthActiveRef = useRef<boolean>(false);
+  const settingsHighlightStateRef = useRef(createStretchyHighlight());
+  const settingsHighlightRafRef = useRef<number | null>(null);
+  const settingsHighlightSettleTimerRef = useRef<number | null>(null);
 
   useEffect(
     () => () => {
@@ -292,11 +300,17 @@ export function DesktopActivityRail({
       if (navHighlightSettleTimerRef.current !== null) {
         window.clearTimeout(navHighlightSettleTimerRef.current);
       }
+      if (settingsHighlightSettleTimerRef.current !== null) {
+        window.clearTimeout(settingsHighlightSettleTimerRef.current);
+      }
       if (railRafRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(railRafRef.current);
       }
       if (navHighlightRafRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(navHighlightRafRef.current);
+      }
+      if (settingsHighlightRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(settingsHighlightRafRef.current);
       }
     },
     []
@@ -305,7 +319,8 @@ export function DesktopActivityRail({
   // 切换路由或开关弹窗时立即清空悬停态，避免离开前残留高亮底色块
   useEffect(() => {
     setHoveredNavIdx(null);
-  }, [activeRoute, dataCatalogOpen]);
+    setHoveredSettingsKey(null);
+  }, [activeRoute, dataCatalogOpen, resolvedSettingsCategory]);
 
   // 仅在存在悬停项时监听窗口指针边界与失焦，彻底兜底 WKWebView 偶发吞掉 mouseleave 导致的阴影块滞留
   useEffect(() => {
@@ -789,7 +804,7 @@ export function DesktopActivityRail({
         primaryNavRef.current.style.paddingTop = `${(4 + 4 * (1 - p)).toFixed(2)}px`;
       }
 
-      // 激活导航项底色胶囊随宽度从整行平滑收缩为 30x30 图标方块（使用首帧预测量尺寸，避免动画期间逐帧回流掉帧）
+      // 激活导航项底色胶囊随宽度从整行平滑收缩为 30x30 图标方块（使用首帧预测量尺寸 + 同步 paddingTop 位移，避免动画结束垂直跳跃）
       const pill = navHighlightRef.current;
       if (pill && initialActiveRect) {
         const expandedLeft = initialActiveRect.width > 30 ? initialActiveRect.left : 10;
@@ -797,9 +812,10 @@ export function DesktopActivityRail({
           initialActiveRect.width > 30 ? initialActiveRect.width : Math.max(30, fullExpandedW - 20);
         const contractedLeft = expandedLeft + (11 - expandedLeft) * (1 - p);
         const contractedWidth = 30 + Math.max(0, expandedWidth - 30) * p;
+        const currentTop = initialActiveRect.top + 4 * (1 - p);
         const currentRect = {
           left: contractedLeft,
-          top: initialActiveRect.top,
+          top: currentTop,
           width: contractedWidth,
           height: initialActiveRect.height,
         };
@@ -809,7 +825,7 @@ export function DesktopActivityRail({
           true,
           SPRING_PRESETS.trail
         );
-        pill.style.transform = `translate3d(${contractedLeft.toFixed(2)}px, ${initialActiveRect.top.toFixed(2)}px, 0)`;
+        pill.style.transform = `translate3d(${contractedLeft.toFixed(2)}px, ${currentTop.toFixed(2)}px, 0)`;
         pill.style.width = `${contractedWidth.toFixed(2)}px`;
         pill.style.height = `${initialActiveRect.height.toFixed(2)}px`;
         pill.style.opacity = "1";
@@ -1004,8 +1020,11 @@ export function DesktopActivityRail({
       pill.style.opacity = `${Math.max(m0.opacity, 0.01).toFixed(3)}`;
     } else {
       hideStretchyHighlight(navHighlightStateRef.current, false);
-      if (parseFloat(pill.style.opacity || "0") > 0.99) {
+      const currentOp = parseFloat(pill.style.opacity || "0");
+      if (currentOp > 0.99) {
         pill.style.opacity = "0.995";
+      } else if (currentOp <= 0.02) {
+        pill.style.opacity = "0";
       }
     }
 
@@ -1055,6 +1074,128 @@ export function DesktopActivityRail({
     // WKWebView 后台/节流导致 rAF 停顿时的确定性落定兜底，确保移出后阴影必归 0
     navHighlightSettleTimerRef.current = window.setTimeout(settleNavHighlight, 220);
   }, [activePrimaryNavIdx, activeRoute, hoveredNavIdx, isExpandedView, sheetWidth, springWidthActive]);
+
+  // 设置侧边栏共享弹性跟随高亮条（与主侧边栏 UX 统一）
+  useEffect(() => {
+    if (hoveredSettingsKey === null || typeof window === "undefined") return;
+    const clearHover = () => setHoveredSettingsKey(null);
+    const onPointerMove = (ev: PointerEvent) => {
+      const container = settingsNavRef.current;
+      if (!container) {
+        setHoveredSettingsKey(null);
+        return;
+      }
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (
+        ev.clientX < rect.left + 1 ||
+        ev.clientX > rect.right - 1 ||
+        ev.clientY < rect.top + 1 ||
+        ev.clientY > rect.bottom - 1
+      ) {
+        setHoveredSettingsKey(null);
+      }
+    };
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    window.addEventListener("blur", clearHover);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("blur", clearHover);
+    };
+  }, [hoveredSettingsKey]);
+
+  const normalizedSettingsKey =
+    resolvedSettingsCategory === "performance_usage" ||
+    resolvedSettingsCategory === "work_steps"
+      ? "appearance"
+      : resolvedSettingsCategory;
+
+  useLayoutEffect(() => {
+    if (settingsHighlightSettleTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(settingsHighlightSettleTimerRef.current);
+      settingsHighlightSettleTimerRef.current = null;
+    }
+
+    const container = settingsNavRef.current;
+    const pill = settingsHighlightRef.current;
+    if (
+      activeRoute !== "settings" ||
+      reducedMotion ||
+      !canAnimateSpringInBrowser(container) ||
+      !pill
+    ) {
+      if (settingsHighlightRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(settingsHighlightRafRef.current);
+        settingsHighlightRafRef.current = null;
+      }
+      hideStretchyHighlight(settingsHighlightStateRef.current, true);
+      if (pill) {
+        pill.style.opacity = "0";
+      }
+      setSpringSettingsReady(false);
+      return;
+    }
+    setSpringSettingsReady(true);
+
+    const targetKey = hoveredSettingsKey ?? normalizedSettingsKey;
+    const targetBtn = targetKey ? settingsBtnRefs.current[targetKey] : null;
+    if (targetBtn && container) {
+      const rect = measureRelativeLayoutRect(container, targetBtn);
+      targetStretchyHighlight(settingsHighlightStateRef.current, rect, false, SPRING_PRESETS.trail);
+      const m0 = readStretchyHighlightMetrics(settingsHighlightStateRef.current);
+      pill.style.transform = `translate3d(${m0.left.toFixed(2)}px, ${m0.top.toFixed(2)}px, 0)`;
+      pill.style.width = `${m0.width.toFixed(2)}px`;
+      pill.style.height = `${m0.height.toFixed(2)}px`;
+      pill.style.opacity = `${Math.max(m0.opacity, 0.01).toFixed(3)}`;
+    } else {
+      hideStretchyHighlight(settingsHighlightStateRef.current, false);
+    }
+
+    if (settingsHighlightRafRef.current !== null) {
+      window.cancelAnimationFrame(settingsHighlightRafRef.current);
+      settingsHighlightRafRef.current = null;
+    }
+
+    const applySettingsMetrics = (m: ReturnType<typeof readStretchyHighlightMetrics>) => {
+      if (!settingsHighlightRef.current) return;
+      settingsHighlightRef.current.style.transform = `translate3d(${m.left.toFixed(2)}px, ${m.top.toFixed(2)}px, 0)`;
+      settingsHighlightRef.current.style.width = `${m.width.toFixed(2)}px`;
+      settingsHighlightRef.current.style.height = `${m.height.toFixed(2)}px`;
+      settingsHighlightRef.current.style.opacity = `${m.opacity <= 0.008 ? "0" : m.opacity.toFixed(3)}`;
+    };
+
+    const settleSettingsHighlight = () => {
+      if (settingsHighlightSettleTimerRef.current !== null) {
+        window.clearTimeout(settingsHighlightSettleTimerRef.current);
+        settingsHighlightSettleTimerRef.current = null;
+      }
+      if (settingsHighlightRafRef.current !== null) {
+        window.cancelAnimationFrame(settingsHighlightRafRef.current);
+        settingsHighlightRafRef.current = null;
+      }
+      stepStretchyHighlight(settingsHighlightStateRef.current, 1, true);
+      applySettingsMetrics(readStretchyHighlightMetrics(settingsHighlightStateRef.current));
+    };
+
+    let last = performance.now();
+    const tickPill = (now: number) => {
+      const dt = Math.min((now - last) / 1000, 1 / 30);
+      last = now;
+      const done = stepStretchyHighlight(settingsHighlightStateRef.current, dt, false);
+      applySettingsMetrics(readStretchyHighlightMetrics(settingsHighlightStateRef.current));
+      if (!done) {
+        settingsHighlightRafRef.current = window.requestAnimationFrame(tickPill);
+      } else {
+        settingsHighlightRafRef.current = null;
+        if (settingsHighlightSettleTimerRef.current !== null) {
+          window.clearTimeout(settingsHighlightSettleTimerRef.current);
+          settingsHighlightSettleTimerRef.current = null;
+        }
+      }
+    };
+    settingsHighlightRafRef.current = window.requestAnimationFrame(tickPill);
+    settingsHighlightSettleTimerRef.current = window.setTimeout(settleSettingsHighlight, 220);
+  }, [activeRoute, hoveredSettingsKey, normalizedSettingsKey, reducedMotion, sheetWidth, targetExpanded]);
 
   const navMotionClass = cn(
     widthAnimating
@@ -1124,29 +1265,45 @@ export function DesktopActivityRail({
       {activeRoute === "settings" ? (
         !targetExpanded ? (
           <div className="flex h-full w-[52px] shrink-0 flex-col items-center justify-between pt-2 pb-2.5">
-            <div className="flex w-full flex-col items-center gap-0.5">
+            <div
+              ref={settingsNavRef}
+              onMouseLeave={() => setHoveredSettingsKey(null)}
+              onPointerLeave={() => setHoveredSettingsKey(null)}
+              className="relative flex w-full flex-col items-center gap-0.5"
+            >
+              <div
+                ref={settingsHighlightRef}
+                data-testid="rail-settings-spring-highlight"
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 left-0 rounded-[8px] bg-black/[0.072] opacity-0 dark:bg-white/[0.09]"
+              />
               <button
                 type="button"
                 onClick={handleCloseSettings}
                 aria-label={t("shell.nav.backToWorkspace")}
                 title={t("shell.nav.backToWorkspace")}
-                className="relative flex h-[30px] w-[30px] items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
+                className="relative z-10 flex h-[30px] w-[30px] items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
               >
                 <ArrowLeft className="h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
               </button>
               {SETTINGS_CATEGORIES.map((item) => {
-                const normalizedActive =
-                  resolvedSettingsCategory === "performance_usage" ||
-                  resolvedSettingsCategory === "work_steps"
-                    ? "appearance"
-                    : resolvedSettingsCategory;
-                const isActive = normalizedActive === item.key;
+                const isActive = normalizedSettingsKey === item.key;
                 const Icon = item.icon;
                 const label = getSettingsCategoryLabel(item);
                 return (
                   <button
                     key={item.key}
+                    ref={(el) => {
+                      settingsBtnRefs.current[item.key] = el;
+                    }}
                     type="button"
+                    onMouseEnter={() => setHoveredSettingsKey(item.key)}
+                    onMouseLeave={(e) => {
+                      const next = e.relatedTarget;
+                      if (!(next instanceof Node) || !settingsNavRef.current?.contains(next)) {
+                        setHoveredSettingsKey(null);
+                      }
+                    }}
                     onClick={() => {
                       rememberSettingsCategory(item.key);
                       onSettingsCategoryChange?.(item.key);
@@ -1156,10 +1313,16 @@ export function DesktopActivityRail({
                     aria-current={isActive ? "page" : undefined}
                     data-active={isActive ? "true" : "false"}
                     className={cn(
-                      "relative flex h-[30px] w-[30px] items-center justify-center rounded-[8px] transition-colors cursor-pointer outline-none",
+                      "relative z-10 flex h-[30px] w-[30px] items-center justify-center rounded-[8px] transition-colors cursor-pointer outline-none",
                       isActive
-                        ? "bg-black/[0.072] text-[#18181b] dark:bg-white/[0.09] dark:text-white"
-                        : "text-[#52525b] hover:bg-black/[0.048] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.06] dark:hover:text-white"
+                        ? cn(
+                            "text-[#18181b] dark:text-white",
+                            !springSettingsReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                          )
+                        : cn(
+                            "text-[#52525b] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:text-white",
+                            !springSettingsReady && "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]"
+                          )
                     )}
                   >
                     <Icon className="h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
@@ -1173,37 +1336,56 @@ export function DesktopActivityRail({
             style={{ width: `${sheetWidth}px`, minWidth: `${sheetWidth}px` }}
             className="flex h-full shrink-0 flex-col px-2.5 pt-2 pb-2"
           >
-            <div className="flex items-center gap-1 px-1 pb-2">
+            <div className="flex items-center gap-1 pb-2">
               <button
                 type="button"
                 onClick={handleCloseSettings}
                 aria-label={t("shell.nav.backToWorkspace")}
-                className="flex h-8 flex-1 items-center gap-2 rounded-[9px] px-2.5 text-[13px] font-medium text-[#18181b] transition-colors hover:bg-black/[0.06] cursor-pointer overflow-hidden whitespace-nowrap dark:text-[#f4f4f5] dark:hover:bg-white/[0.07]"
+                className="flex h-[30px] flex-1 items-center gap-2.5 rounded-[9px] px-[8.5px] text-[13px] font-medium text-[#18181b] transition-colors hover:bg-black/[0.06] cursor-pointer overflow-hidden whitespace-nowrap dark:text-[#f4f4f5] dark:hover:bg-white/[0.07]"
               >
-                <ArrowLeft className="h-4 w-4 shrink-0" />
+                <ArrowLeft className="h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
                 <span className="truncate">{t("shell.nav.back")}</span>
               </button>
             </div>
 
-            <div className="flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5" data-testid="rail-settings-grouped-nav">
+            <div
+              key="settings-nav"
+              ref={settingsNavRef}
+              onMouseLeave={() => setHoveredSettingsKey(null)}
+              onPointerLeave={() => setHoveredSettingsKey(null)}
+              className="relative flex flex-1 flex-col gap-3 overflow-y-auto pr-0.5"
+              data-testid="rail-settings-grouped-nav"
+            >
+              <div
+                key="settings-spring-highlight"
+                ref={settingsHighlightRef}
+                data-testid="rail-settings-spring-highlight"
+                aria-hidden="true"
+                className="pointer-events-none absolute top-0 left-0 rounded-[9px] bg-black/[0.072] opacity-0 dark:bg-white/[0.09]"
+              />
               {SETTINGS_GROUPS.map((group) => (
-                <div key={group.key} data-settings-group={group.key} className="flex flex-col gap-0.5">
-                  <div className="px-2.5 py-1 text-xs font-semibold text-[#71717a]">
+                <div key={group.key} data-settings-group={group.key} className="relative z-10 flex flex-col gap-0.5">
+                  <div className="px-[8.5px] py-1 text-xs font-semibold text-[#71717a]">
                     {t(group.labelKey)}
                   </div>
                   {group.items.map((item) => {
-                    const normalizedActive =
-                      resolvedSettingsCategory === "performance_usage" ||
-                      resolvedSettingsCategory === "work_steps"
-                        ? "appearance"
-                        : resolvedSettingsCategory;
-                    const isActive = normalizedActive === item.key;
+                    const isActive = normalizedSettingsKey === item.key;
                     const Icon = item.icon;
                     const label = getSettingsCategoryLabel(item);
                     return (
                       <button
                         key={item.key}
+                        ref={(el) => {
+                          settingsBtnRefs.current[item.key] = el;
+                        }}
                         type="button"
+                        onMouseEnter={() => setHoveredSettingsKey(item.key)}
+                        onMouseLeave={(e) => {
+                          const next = e.relatedTarget;
+                          if (!(next instanceof Node) || !settingsNavRef.current?.contains(next)) {
+                            setHoveredSettingsKey(null);
+                          }
+                        }}
                         onClick={() => {
                           rememberSettingsCategory(item.key);
                           onSettingsCategoryChange?.(item.key);
@@ -1212,13 +1394,19 @@ export function DesktopActivityRail({
                         aria-current={isActive ? "page" : undefined}
                         data-active={isActive ? "true" : "false"}
                         className={cn(
-                          "relative flex h-[30px] w-full items-center gap-2.5 rounded-[9px] px-2.5 text-[13px] transition-colors cursor-pointer outline-none overflow-hidden whitespace-nowrap",
+                          "relative z-10 flex h-[30px] w-full items-center gap-2.5 rounded-[9px] px-[8.5px] text-[13px] transition-colors cursor-pointer outline-none overflow-hidden whitespace-nowrap",
                           isActive
-                            ? "bg-black/[0.072] font-medium text-[#18181b] dark:bg-white/[0.09] dark:text-white"
-                            : "text-[#3f3f46] hover:bg-black/[0.045] dark:text-[#a1a1aa] dark:hover:bg-white/[0.052]"
+                            ? cn(
+                                "font-medium text-[#18181b] dark:text-white",
+                                !springSettingsReady && "bg-black/[0.072] dark:bg-white/[0.09]"
+                              )
+                            : cn(
+                                "text-[#3f3f46] dark:text-[#a1a1aa]",
+                                !springSettingsReady && "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]"
+                              )
                         )}
                       >
-                        <Icon className="h-4 w-4 shrink-0 text-[#52525b] dark:text-[#a1a1aa]" />
+                        <Icon className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                         <span className="truncate whitespace-nowrap">{label}</span>
                       </button>
                     );
@@ -1289,6 +1477,7 @@ export function DesktopActivityRail({
 
           {/* 2. Primary Navigation Menu: Single persistent icon column across expanded, collapsing, and collapsed states */}
           <div
+            key="primary-nav"
             ref={primaryNavRef}
             data-hovered-nav={hoveredNavIdx !== null ? String(hoveredNavIdx) : ""}
             onMouseLeave={() => setHoveredNavIdx(null)}
@@ -1299,6 +1488,7 @@ export function DesktopActivityRail({
             )}
           >
             <div
+              key="rail-spring-highlight"
               ref={navHighlightRef}
               data-testid="rail-spring-highlight"
               aria-hidden="true"
@@ -1327,7 +1517,7 @@ export function DesktopActivityRail({
                 title={t("shell.titlebar.newChat")}
                 className={cn(
                   "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
-                  isExpandedView ? "w-full gap-2.5 rounded-[9px] px-[10.5px]" : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                  isExpandedView ? "w-full gap-2.5 rounded-[9px] px-[8.5px]" : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
                   "text-[#3f3f46] dark:text-[#a1a1aa]",
                   !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
                 )}
@@ -1378,7 +1568,7 @@ export function DesktopActivityRail({
                         "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                         isExpandedView
                           ? cn(
-                              "w-full rounded-[9px] px-[10.5px]",
+                              "w-full rounded-[9px] px-[8.5px]",
                               isDownloads ? "justify-between gap-2" : "gap-2.5"
                             )
                           : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
@@ -1466,7 +1656,7 @@ export function DesktopActivityRail({
                           className={cn(
                             "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                             isExpandedView
-                              ? "w-full justify-between gap-2 rounded-[9px] px-[10.5px]"
+                              ? "w-full justify-between gap-2 rounded-[9px] px-[8.5px]"
                               : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
                             dataCatalogOpen
                               ? cn(
@@ -1521,7 +1711,7 @@ export function DesktopActivityRail({
                           className={cn(
                             "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                             isExpandedView
-                              ? "w-full gap-2.5 rounded-[9px] px-[10.5px]"
+                              ? "w-full gap-2.5 rounded-[9px] px-[8.5px]"
                               : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
                             !dataCatalogOpen && activeRoute === "history"
                               ? cn(

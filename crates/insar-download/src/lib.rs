@@ -172,6 +172,12 @@ pub use checksum::{
     ChecksumVerificationReport, ExpectedChecksum,
 };
 pub use credentials::{
+    clear_active_legacy_earthengine_entry, delete_desktop_agent_model_key,
+    desktop_agent_model_key_ready, read_active_legacy_earthengine_entry,
+    read_local_vault_map_readonly, scrub_local_vault_services, store_desktop_agent_model_key,
+    with_desktop_agent_model_key, AGENT_MODEL_KEYRING_SERVICE,
+};
+pub use credentials::{
     clear_desktop_bhoonidhi, clear_desktop_cdse, clear_desktop_earthdata,
     clear_desktop_gacos_email, clear_desktop_opentopography_key, clear_desktop_usgs,
     desktop_bhoonidhi_status, desktop_cdse_status, desktop_earthdata_readiness,
@@ -191,12 +197,6 @@ pub use credentials::{
     BHOONIDHI_KEYRING_SERVICE, CDSE_KEYRING_SERVICE, EARTHDATA_CREDENTIAL_PROFILE,
     EARTHDATA_KEYRING_SERVICE, GACOS_KEYRING_SERVICE, OPENTOPOGRAPHY_KEYRING_SERVICE,
     USGS_KEYRING_SERVICE,
-};
-pub use credentials::{
-    clear_active_legacy_earthengine_entry, delete_desktop_agent_model_key,
-    desktop_agent_model_key_ready, read_active_legacy_earthengine_entry,
-    read_local_vault_map_readonly, scrub_local_vault_services, store_desktop_agent_model_key,
-    with_desktop_agent_model_key, AGENT_MODEL_KEYRING_SERVICE,
 };
 #[doc(hidden)]
 pub use destination_lease::{

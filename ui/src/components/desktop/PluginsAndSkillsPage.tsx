@@ -94,10 +94,11 @@ import {
   inspectExternalGis,
   saveExternalGisPrefs,
 } from "@/lib/bridge";
+import { resolveComponentEstimatedDiskBytes } from "@/lib/runtimeComponentRequirement";
 import { Popconfirm } from "@/components/ui/Popconfirm";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
-import { completeLongWork, failLongWork, startLongWork } from "@/lib/longWorkRegistry";
+import { completeLongWork, dismissLongWork, failLongWork, startLongWork } from "@/lib/longWorkRegistry";
 
 const NON_USER_CUSTOM_AUTHORS = new Set([
   "",
@@ -516,12 +517,12 @@ export function PluginsAndSkillsPage({
     surface === "settings",
   );
   const isSettingsSurface = surface === "settings" || embeddedInSettings;
-  const [activeTab, setActiveTab] = useState<PluginsTabKey>(() => {
-    if (initialTab === "skills" || initialTab === "tools" || initialTab === "plugins") {
-      return initialTab;
-    }
+  const [activeTab, setActiveTab] = useState<"skills" | "tools">(() => {
+    if (initialTab === "tools") return "tools";
+    if (initialTab === "skills" || initialTab === "plugins") return "skills";
     return surface === "settings" ? "tools" : "skills";
   });
+  const [nativeGisReady, setNativeGisReady] = useState<boolean | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
 
@@ -555,9 +556,11 @@ export function PluginsAndSkillsPage({
   const [registryError, setRegistryError] = useState<string>("");
 
   const { spinClass: registrySpinClass } = useFullTurnSpin(registryLoading);
+  const registryLoadGenRef = useRef(0);
 
   const handleLoadRegistry = useCallback(
     async (overrideUrl?: string, manual = false) => {
+      const reqGen = ++registryLoadGenRef.current;
       const latestPersisted = loadPersistedExtensionMirror().url;
       if (overrideUrl === undefined && latestPersisted !== registryUrlInputRef.current) {
         registryUrlInputRef.current = latestPersisted;
@@ -579,20 +582,34 @@ export function PluginsAndSkillsPage({
         : null;
       try {
         const report = await fetcher(targetUrl ? targetUrl : undefined);
+        if (reqGen !== registryLoadGenRef.current) {
+          if (lwId) dismissLongWork(lwId);
+          return;
+        }
         setRegistryReport(report);
         if (manual) {
+          const onlineSkillCount = (report?.entries || []).filter(
+            (e) => e.kind === "skill",
+          ).length;
           emitTopToast({ text: t("shell.pluginsPage.syncMarketToast"), tone: "success" });
           if (lwId) {
             completeLongWork(lwId, {
               doneTitle: t("shell.pluginsPage.syncMarketToast"),
-              doneSubtitle: t("shell.pluginsPage.syncMarketSubtitle", {
-                count: report?.entries?.length ?? 0,
-              }),
-              onOpen: () => setActiveTab("plugins"),
+              doneSubtitle:
+                onlineSkillCount === 0
+                  ? t("shell.pluginsPage.syncMarketNoNewSkills")
+                  : t("shell.pluginsPage.syncMarketSubtitle", {
+                      count: onlineSkillCount,
+                    }),
+              onOpen: () => setActiveTab("skills"),
             });
           }
         }
       } catch (err: any) {
+        if (reqGen !== registryLoadGenRef.current) {
+          if (lwId) dismissLongWork(lwId);
+          return;
+        }
         setRegistryReport(null);
         const msg =
           err?.context || err?.message || String(err || t("shell.pluginsPage.syncMarketFailed"));
@@ -601,7 +618,9 @@ export function PluginsAndSkillsPage({
           failLongWork(lwId, msg);
         }
       } finally {
-        setRegistryLoading(false);
+        if (reqGen === registryLoadGenRef.current) {
+          setRegistryLoading(false);
+        }
       }
     },
     [registryUrlInput, fetchRegistryOverride],
@@ -681,7 +700,7 @@ export function PluginsAndSkillsPage({
   }, [hasLiveRegistryHost]);
 
   useEffect(() => {
-    if ((activeTab === "skills" || activeTab === "plugins") && hasLiveRegistryHost) {
+    if (activeTab === "skills" && hasLiveRegistryHost) {
       if (!registryAutoLoadedRef.current && !registryReport && !registryLoading) {
         registryAutoLoadedRef.current = true;
         void handleLoadRegistry();
@@ -694,6 +713,26 @@ export function PluginsAndSkillsPage({
     registryLoading,
     handleLoadRegistry,
   ]);
+
+  const syncNativeGisFromReport = useCallback((rt: { components?: Array<{ id: string; status: string }> } | null | undefined) => {
+    if (!rt?.components) return;
+    const ng = rt.components.find((c) => c.id === "native-gis-runtime");
+    setNativeGisReady(ng ? ng.status === "ready" : false);
+  }, []);
+
+  useEffect(() => {
+    if (!hasLiveRegistryHost) return;
+    let cancelled = false;
+    void getRuntimeComponents()
+      .then((rt) => {
+        if (cancelled) return;
+        syncNativeGisFromReport(rt);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [hasLiveRegistryHost, activeTab, syncNativeGisFromReport]);
 
   // ----------------------------------------------------
   // 页签 ① 技能 (Skills) 状态
@@ -1403,22 +1442,6 @@ export function PluginsAndSkillsPage({
     });
   }, [skills, skillFilter, skillSearch, locale]);
 
-  const skillFilterCounts = useMemo(() => {
-    const counts: Record<string, number> = {
-      all: skills.length,
-      builtin: 0,
-      custom: 0,
-    };
-    for (const item of skills) {
-      if (item.isBuiltin) counts.builtin += 1;
-      else counts.custom += 1;
-      if (item.discipline) {
-        counts[item.discipline] = (counts[item.discipline] ?? 0) + 1;
-      }
-    }
-    return counts;
-  }, [skills]);
-
   const [inspectedHubSkill, setInspectedHubSkill] =
     useState<ExtensionRegistryEntry | null>(null);
 
@@ -1629,7 +1652,6 @@ export function PluginsAndSkillsPage({
   // ----------------------------------------------------
   // 页签 ③ 插件 (Plugins) 状态：真实连接 Rust 后端磁盘持久化
   // ----------------------------------------------------
-  const [pluginFilter, setPluginFilter] = useState<"added" | "browse">("added");
   const [installedPluginIds, setInstalledPluginIds] = useState<Set<string>>(
     loadInstalledPluginIds,
   );
@@ -1642,7 +1664,6 @@ export function PluginsAndSkillsPage({
     Record<string, PluginPackageEntry>
   >({});
   const [backendPluginsRoot, setBackendPluginsRoot] = useState<string>("");
-  const [pluginSearch, setPluginSearch] = useState("");
   const [pluginAuthorFilter, setPluginAuthorFilter] = useState<string>("all");
   const [pluginImportModalOpen, setPluginImportModalOpen] = useState(false);
   const [pluginImportName, setPluginImportName] = useState("");
@@ -1898,35 +1919,28 @@ export function PluginsAndSkillsPage({
     );
   }, [allAvailablePlugins]);
 
-  const addedPlugins = useMemo(() => {
-    return allAvailablePlugins.filter((suite) => {
-      if (!installedPluginIds.has(suite.id)) return false;
+  const unifiedPlugins = useMemo(() => {
+    const visible = allAvailablePlugins.filter((suite) => {
+      if (suite.isRetired && !installedPluginIds.has(suite.id)) {
+        return false;
+      }
+      if (pluginAuthorFilter !== "all" && suite.author !== pluginAuthorFilter) {
+        return false;
+      }
+      if (skillFilter === "builtin" && suite.isOfficial === false) return false;
+      if (skillFilter === "custom" && suite.isOfficial !== false && !suite.isCustomImport) {
+        return false;
+      }
       if (
-        pluginAuthorFilter !== "all" &&
-        suite.author !== pluginAuthorFilter
+        skillFilter !== "all" &&
+        skillFilter !== "builtin" &&
+        skillFilter !== "custom" &&
+        suite.discipline !== skillFilter
       ) {
         return false;
       }
-      if (!pluginSearch.trim()) return true;
-      const q = pluginSearch.toLowerCase();
-      return (
-        suite.name.toLowerCase().includes(q) ||
-        suite.description.toLowerCase().includes(q) ||
-        suite.author.toLowerCase().includes(q)
-      );
-    });
-  }, [allAvailablePlugins, installedPluginIds, pluginAuthorFilter, pluginSearch]);
-
-  const browsePlugins = useMemo(() => {
-    return browseBasePlugins.filter((suite) => {
-      if (
-        pluginAuthorFilter !== "all" &&
-        suite.author !== pluginAuthorFilter
-      ) {
-        return false;
-      }
-      if (!pluginSearch.trim()) return true;
-      const q = pluginSearch.toLowerCase();
+      const q = skillSearch.trim().toLowerCase();
+      if (!q) return true;
       return (
         suite.name.toLowerCase().includes(q) ||
         suite.description.toLowerCase().includes(q) ||
@@ -1934,7 +1948,44 @@ export function PluginsAndSkillsPage({
         (suite.tags || []).some((tag) => tag.toLowerCase().includes(q))
       );
     });
-  }, [browseBasePlugins, pluginAuthorFilter, pluginSearch]);
+    return [...visible].sort((a, b) => {
+      const aInst = installedPluginIds.has(a.id) ? 0 : 1;
+      const bInst = installedPluginIds.has(b.id) ? 0 : 1;
+      return aInst - bInst;
+    });
+  }, [allAvailablePlugins, installedPluginIds, pluginAuthorFilter, skillFilter, skillSearch]);
+
+  const visiblePluginTotal = useMemo(
+    () =>
+      allAvailablePlugins.filter(
+        (suite) => !(suite.isRetired && !installedPluginIds.has(suite.id)),
+      ).length,
+    [allAvailablePlugins, installedPluginIds],
+  );
+
+  const skillFilterCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: skills.length + visiblePluginTotal,
+      builtin: 0,
+      custom: 0,
+    };
+    for (const item of skills) {
+      if (item.isBuiltin) counts.builtin += 1;
+      else counts.custom += 1;
+      if (item.discipline) {
+        counts[item.discipline] = (counts[item.discipline] ?? 0) + 1;
+      }
+    }
+    for (const suite of allAvailablePlugins) {
+      if (suite.isRetired && !installedPluginIds.has(suite.id)) continue;
+      if (suite.isOfficial === false || suite.isCustomImport) counts.custom += 1;
+      else counts.builtin += 1;
+      if (suite.discipline) {
+        counts[suite.discipline] = (counts[suite.discipline] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [skills, allAvailablePlugins, visiblePluginTotal, installedPluginIds]);
 
   const totalAddedPluginCount = useMemo(() => {
     return allAvailablePlugins.filter((s) => installedPluginIds.has(s.id))
@@ -2389,7 +2440,6 @@ export function PluginsAndSkillsPage({
         setPluginImportName("");
         setPluginImportPath("");
         setPluginImportText("");
-        setPluginFilter("added");
         setPluginsBanner({
           type: "success",
           text: t("shell.pluginsPage.installLocalSuccess", {
@@ -2500,7 +2550,7 @@ export function PluginsAndSkillsPage({
             title: t("shell.pluginsPage.importPluginTitle", { name: newPlugin.name }),
             category: "plugin",
             stageLabel: t("shell.pluginsPage.unpackingManifestStage"),
-            onOpen: () => setActiveTab("plugins"),
+            onOpen: () => setActiveTab("skills"),
           })
         : null;
       void installPluginPackage({
@@ -2522,7 +2572,6 @@ export function PluginsAndSkillsPage({
             setPluginImportName("");
             setPluginImportPath("");
             setPluginImportText("");
-            setPluginFilter("added");
             setPluginsBanner({
               type: "success",
               text: t("shell.pluginsPage.importAndEnabledToast", {
@@ -2534,7 +2583,7 @@ export function PluginsAndSkillsPage({
             completeLongWork(lwId, {
               doneTitle: t("shell.pluginsPage.importPluginDone", { name: installed?.name || newPlugin.name }),
               doneSubtitle: t("shell.pluginsPage.enabledClickView"),
-              onOpen: () => setActiveTab("plugins"),
+              onOpen: () => setActiveTab("skills"),
             });
           }
         })
@@ -2549,7 +2598,6 @@ export function PluginsAndSkillsPage({
         setPluginImportName("");
         setPluginImportPath("");
         setPluginImportText("");
-        setPluginFilter("added");
         setPluginsBanner({
           type: "success",
           text: t("shell.pluginsPage.importAndEnabledToast", { name: newPlugin.name }),
@@ -2585,7 +2633,7 @@ export function PluginsAndSkillsPage({
           </div>
 
           {!isSettingsSurface && (
-            <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+            <div className="flex items-center gap-3 flex-wrap shrink-0">
               <div className="eo-segmented-track whitespace-nowrap">
                 <button
                   type="button"
@@ -2596,89 +2644,40 @@ export function PluginsAndSkillsPage({
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
                   <Puzzle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.analysisSkillsTab")}</span>
+                  <span>{t("shell.pluginsPage.unifiedModulesAndSkillsTab")}</span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
-                    {skills.length}
+                    {skills.length + visiblePluginTotal}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  data-testid="tab-extensions"
-                  data-active={activeTab === "plugins" || activeTab === "tools"}
-                  onClick={() => {
-                    if (activeTab === "skills") {
-                      setActiveTab("plugins");
-                    }
-                  }}
+                  data-testid="tab-tools"
+                  data-active={activeTab === "tools"}
+                  onClick={() => setActiveTab("tools")}
                   title={t("shell.pluginsPage.extensionsToolsDesc")}
                   className="eo-segmented-pill gap-1.5 px-3 text-[12px] whitespace-nowrap cursor-pointer"
                 >
-                  <Package className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.extensionsToolsTab")}</span>
+                  <Cable className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
                   <span className="text-xs text-sp-text-muted font-normal tabular-nums">
-                    {totalAddedPluginCount + customConnectors.length}
+                    {customConnectors.length}
                   </span>
                 </button>
               </div>
+              {onOpenRuntimeSettings && (
+                <button
+                  type="button"
+                  data-testid="open-runtime-tools-settings-btn"
+                  onClick={onOpenRuntimeSettings}
+                  className="text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
+                >
+                  {t("shell.pluginsPage.runtimeEnvLink")}
+                </button>
+              )}
             </div>
           )}
         </div>
-
-        {!isSettingsSurface && (activeTab === "plugins" || activeTab === "tools") && (
-          <div className="mt-3 pt-2.5 border-t border-sp-line/70 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                data-testid="tab-plugins"
-                data-active={activeTab === "plugins"}
-                onClick={() => setActiveTab("plugins")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs whitespace-nowrap transition-colors cursor-pointer",
-                  activeTab === "plugins"
-                    ? "border-sp-text-secondary bg-sp-card font-semibold text-sp-text"
-                    : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
-                )}
-              >
-                <Package className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                <span>{t("shell.pluginsPage.pluginPackagesSubtab")}</span>
-                <span className="text-xs text-sp-text-muted font-normal tabular-nums">
-                  {totalAddedPluginCount}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="tab-tools"
-                data-active={activeTab === "tools"}
-                onClick={() => setActiveTab("tools")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-sp-sm border px-2.5 text-xs whitespace-nowrap transition-colors cursor-pointer",
-                  activeTab === "tools"
-                    ? "border-sp-text-secondary bg-sp-card font-semibold text-sp-text"
-                    : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover",
-                )}
-              >
-                <Cable className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                <span>{t("shell.pluginsPage.mcpExternalSubtab")}</span>
-                <span className="text-xs text-sp-text-muted font-normal tabular-nums">
-                  {customConnectors.length}
-                </span>
-              </button>
-            </div>
-
-            {onOpenRuntimeSettings && (
-              <button
-                type="button"
-                data-testid="open-runtime-tools-settings-btn"
-                onClick={onOpenRuntimeSettings}
-                className="text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
-              >
-                {t("shell.pluginsPage.runtimeEnvLink")}
-              </button>
-            )}
-          </div>
-        )}
       </header>
 
       {/* 主工作区 */}
@@ -2750,7 +2749,7 @@ export function PluginsAndSkillsPage({
                     />
                   </div>
                   <span className="text-xs text-sp-text-muted shrink-0 hidden sm:inline tabular-nums">
-                    {t("shell.pluginsPage.itemCountTotal", { count: filteredSkills.length })}
+                    {t("shell.pluginsPage.itemCountTotal", { count: unifiedPlugins.length + filteredSkills.length })}
                   </span>
                 </div>
 
@@ -3320,9 +3319,385 @@ export function PluginsAndSkillsPage({
           )}
 
             {/* ============================================================== */}
+            {/* 功能模块 (Modular Extensions) — 统一单页卡片矩阵                  */}
+            {/* ============================================================== */}
+            <div data-testid="plugins-panel" className="space-y-3">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div>
+                  <h2 className="text-base font-semibold text-sp-text">
+                    {t("shell.pluginsPage.functionalModulesHeading")}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-sp-text-muted">
+                    {t("shell.pluginsPage.functionalModulesHint")}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {hasLiveRegistryHost && (
+                    <button
+                      type="button"
+                      data-testid="sync-plugin-registry-btn"
+                      disabled={registryLoading}
+                      aria-busy={registryLoading}
+                      onClick={() => void handleLoadRegistry(undefined, true)}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-card px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={cn("h-3.5 w-3.5 text-sp-text-secondary shrink-0", registrySpinClass)}
+                        strokeWidth={1.75}
+                      />
+                      <span>{t("shell.pluginsPage.syncRemoteBtn")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="import-plugin-bundle-btn"
+                    onClick={() => setPluginImportModalOpen((v) => !v)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap shrink-0 cursor-pointer"
+                    title={t("shell.pluginsPage.importZipTitle")}
+                  >
+                    <FolderOpen
+                      className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
+                      strokeWidth={1.75}
+                    />
+                    <span>{t("shell.pluginsPage.importZipBtn")}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                data-testid="plugin-marketplace-sources-bar"
+                data-registry-state={registryConnectionState}
+                className="flex items-center justify-between gap-2 flex-wrap rounded-sp-sm border border-sp-line bg-sp-card/60 px-3 py-1.5 text-xs text-sp-text-muted"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={cn(
+                      "inline-block h-1.5 w-1.5 rounded-full",
+                      registryConnectionState === "syncing"
+                        ? "bg-amber-400 animate-pulse"
+                        : registryConnectionState === "connected"
+                          ? "bg-emerald-500"
+                          : "bg-sp-text-muted/60",
+                    )}
+                  />
+                  <span>
+                    {registryConnectionState === "syncing"
+                      ? `${t("shell.pluginsPage.marketStatusLabel")}${t("shell.pluginsPage.syncingEllipsis")}`
+                      : registryConnectionState === "connected"
+                        ? `${t("shell.pluginsPage.connectedMarketLabel")}${t("shell.pluginsPage.officialHubName")}`
+                        : `${t("shell.pluginsPage.currentCatalogLabel")}${t("shell.pluginsPage.localBuiltinFallbackLabel")}`}
+                  </span>
+                </span>
+                <span className="truncate max-w-[360px]">
+                  {registryConnectionState === "connected"
+                    ? t("shell.pluginsPage.dualMirrorHint")
+                    : registryError
+                      ? t("shell.pluginsPage.remoteUnreachableFallbackHint")
+                      : t("shell.pluginsPage.offlineIndexHint")}
+                </span>
+              </div>
+
+              {pluginsBanner && (
+                <div
+                  data-testid="plugins-feedback-banner"
+                  className={cn(
+                    "flex items-center justify-between gap-2 rounded-sp-sm border px-3 py-2 text-xs",
+                    pluginsBanner.type === "success"
+                      ? "bg-sp-success-bg text-sp-success-text border-sp-line"
+                      : "bg-sp-danger-bg text-sp-danger-text border-sp-line",
+                  )}
+                >
+                  <span>{pluginsBanner.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPluginsBanner(null)}
+                    className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+              )}
+
+              {pluginImportModalOpen && (
+                <ModalOverlay
+                  closeOnBackdropClick={false}
+                  onClose={() => setPluginImportModalOpen(false)}
+                  role="dialog"
+                  aria-modal={true}
+                  aria-label={t("shell.pluginsPage.pluginImportDialogAria")}
+                  data-testid="import-plugin-bundle-overlay"
+                  className="p-4 sm:p-6"
+                >
+                  <form
+                    onSubmit={handleImportPluginBundle}
+                    data-testid="import-plugin-bundle-modal"
+                    className="relative flex flex-col w-[min(640px,92vw)] max-h-[84vh] rounded-[16px] border border-sp-line bg-sp-surface shadow-sp-modal overflow-y-auto p-5 space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <span className="text-xs font-semibold text-sp-text">
+                          {t("shell.pluginsPage.pluginImportTitle")}
+                        </span>
+                        <p className="text-xs text-sp-text-muted mt-0.5">
+                          {t("shell.pluginsPage.pluginImportDesc")}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer">
+                          <FolderOpen
+                            className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
+                            strokeWidth={1.75}
+                          />
+                          <span>{t("shell.pluginsPage.selectFileZipBtn")}</span>
+                          <input
+                            type="file"
+                            accept=".zip,.json,.md,.yaml,.yml"
+                            multiple
+                            onChange={handleLocalPluginFileUpload}
+                            className="hidden"
+                          />
+                        </label>
+                        <label className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer">
+                          <FolderOpen
+                            className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
+                            strokeWidth={1.75}
+                          />
+                          <span>{t("shell.pluginsPage.selectPluginFolderBtn")}</span>
+                          <input
+                            type="file"
+                            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                            multiple
+                            onChange={handleLocalPluginFileUpload}
+                            className="hidden"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          aria-label={t("shell.pluginsPage.closeImportModalAria")}
+                          onClick={() => setPluginImportModalOpen(false)}
+                          className="text-sp-text-muted hover:text-sp-text cursor-pointer"
+                        >
+                          <X className="h-4 w-4" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <input
+                      type="text"
+                      value={pluginImportPath}
+                      onChange={(e) => setPluginImportPath(e.target.value)}
+                      placeholder={t("shell.pluginsPage.localPathPlaceholder")}
+                      data-testid="import-plugin-path-input"
+                      className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
+                    />
+
+                    <p
+                      data-testid="import-plugin-security-hint"
+                      className="rounded-sp-sm border border-sp-line/80 bg-sp-canvas px-2.5 py-1.5 text-xs leading-relaxed text-sp-text-muted"
+                    >
+                      {t("shell.pluginsPage.pluginImportSecurityHint")}
+                    </p>
+
+                    <input
+                      type="text"
+                      value={pluginImportName}
+                      onChange={(e) => setPluginImportName(e.target.value)}
+                      placeholder={t("shell.pluginsPage.pluginNamePlaceholder")}
+                      data-testid="import-plugin-name-input"
+                      className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
+                    />
+
+                    <textarea
+                      rows={5}
+                      value={pluginImportText}
+                      onChange={(e) => setPluginImportText(e.target.value)}
+                      placeholder={t("shell.pluginsPage.pluginJsonPlaceholder")}
+                      data-testid="import-plugin-textarea"
+                      className="w-full rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
+                    />
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPluginImportModalOpen(false)}
+                        className="h-7 px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text whitespace-nowrap cursor-pointer"
+                      >
+                        {t("shell.pluginsPage.cancel")}
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="confirm-import-plugin-btn"
+                        className="h-7 px-3 rounded-sp-sm border border-sp-line bg-sp-text text-xs font-medium text-sp-surface hover:opacity-90 whitespace-nowrap cursor-pointer"
+                      >
+                        {t("shell.pluginsPage.confirmImportBtn")}
+                      </button>
+                    </div>
+                  </form>
+                </ModalOverlay>
+              )}
+
+              <div data-testid="plugins-unified-grid" className="sp-grid-cards-md">
+                {unifiedPlugins.map((suite) => {
+                  const suiteSkills = getSuiteSkills(suite);
+                  const isInstalled = installedPluginIds.has(suite.id);
+                  const isEnabled = isInstalled && !disabledPluginIds.has(suite.id);
+                  const needsNativeGis = suite.id === "eostage-gdal-stream-plugin";
+                  const meta = backendPluginMeta[suite.id];
+
+                  return (
+                    <div
+                      key={suite.id}
+                      data-testid={
+                        isInstalled
+                          ? `plugin-suite-card-${suite.id}`
+                          : `browse-plugin-card-${suite.id}`
+                      }
+                      className="rounded-sp-md border border-sp-line bg-sp-surface p-4 flex flex-col justify-between gap-3 transition-colors hover:bg-sp-card/30"
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <Package
+                                className="h-4 w-4 text-sp-text-secondary shrink-0"
+                                strokeWidth={1.75}
+                              />
+                              <h3 className="text-sm font-semibold text-sp-text leading-snug">
+                                {suite.name}
+                              </h3>
+                              {RETIRED_MARKETPLACE_PLUGIN_IDS.has(suite.id) && (
+                                <span
+                                  data-testid={`plugin-retired-badge-${suite.id}`}
+                                  className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-muted whitespace-nowrap"
+                                >
+                                  {t("shell.pluginsPage.archivedPluginBadge")}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <span
+                            data-testid={`plugin-status-badge-${suite.id}`}
+                            className={cn(
+                              "shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium",
+                              isEnabled
+                                ? "border-sp-line bg-sp-success-bg text-sp-success-text"
+                                : isInstalled
+                                  ? "border-sp-line bg-sp-card text-sp-text-muted"
+                                  : "border-sp-line bg-sp-surface text-sp-text-secondary",
+                            )}
+                          >
+                            {isEnabled
+                              ? t("shell.pluginsPage.statusEnabled")
+                              : isInstalled
+                                ? t("shell.pluginsPage.statusInstalledDisabled")
+                                : t("shell.pluginsPage.statusNotInstalled")}
+                          </span>
+                        </div>
+
+                        <p className="mt-2 text-xs text-sp-text-secondary leading-relaxed line-clamp-2">
+                          {suite.description}
+                        </p>
+
+                        <div className="mt-2.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-sp-text-muted">
+                          <span>{localizeSkillAuthor(suite.author, locale)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">v{suite.version}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {meta?.total_bytes && meta.total_bytes > 0
+                              ? formatBytes(meta.total_bytes)
+                              : t("shell.pluginsPage.moduleFootprintKb")}
+                          </span>
+                        </div>
+
+                        {needsNativeGis && nativeGisReady !== null && (
+                          <div className="mt-2">
+                            <span
+                              data-testid={`plugin-dep-badge-${suite.id}`}
+                              className={cn(
+                                "inline-flex items-center rounded border px-1.5 py-0.5 text-xs",
+                                nativeGisReady
+                                  ? "border-sp-line bg-sp-success-bg/60 text-sp-success-text"
+                                  : "border-sp-line bg-sp-card text-sp-text-muted",
+                              )}
+                            >
+                              {nativeGisReady
+                                ? t("shell.pluginsPage.nativeGisDepReadyBadge")
+                                : t("shell.pluginsPage.nativeGisDepMissingBadge")}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-sp-line/60">
+                        <button
+                          type="button"
+                          data-testid={
+                            isInstalled
+                              ? `plugin-view-skills-btn-${suite.id}`
+                              : `btn-preview-plugin-skills-${suite.id}`
+                          }
+                          onClick={() => setPreviewPluginSuite(suite)}
+                          className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                        >
+                          {t("shell.pluginsPage.viewSuiteSkillsCount", { count: suiteSkills.length })}
+                        </button>
+
+                        {isInstalled ? (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isEnabled}
+                              aria-label={
+                                isEnabled
+                                  ? t("shell.pluginsPage.disablePluginAria", { name: suite.name })
+                                  : t("shell.pluginsPage.enablePluginAria", { name: suite.name })
+                              }
+                              title={
+                                isEnabled
+                                  ? t("shell.pluginsPage.toggleDisableTitle")
+                                  : t("shell.pluginsPage.toggleEnableTitle")
+                              }
+                              data-state={isEnabled ? "checked" : "unchecked"}
+                              data-testid={`plugin-toggle-btn-${suite.id}`}
+                              onClick={() => handleTogglePluginSuite(suite)}
+                              className="eo-settings-switch shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                            >
+                              <span className="eo-settings-switch-thumb" />
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`plugin-remove-btn-${suite.id}`}
+                              onClick={(e) => handleRemovePlugin(suite, e.currentTarget)}
+                              className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-danger-text hover:bg-sp-danger-bg cursor-pointer"
+                            >
+                              {t("shell.pluginsPage.moveOutBtn")}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`browse-install-plugin-btn-${suite.id}`}
+                            onClick={() => handleInstallPlugin(suite)}
+                            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-text px-3 text-xs font-medium text-sp-surface hover:opacity-90 cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <span>{t("shell.pluginsPage.addPluginBtn")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* ============================================================== */}
             {/* 地球科学与空间分析技能卡片网格                                 */}
             {/* ============================================================== */}
-            <div className="space-y-3">
+            <div className="space-y-3 pt-2 border-t border-sp-line/70">
               <h2 className="text-base font-semibold text-sp-text">
                 {t("shell.pluginsPage.geoscienceSkillsHeading")}
               </h2>
@@ -4042,604 +4417,6 @@ export function PluginsAndSkillsPage({
             </div>
           </div>
         )}
-
-        {/* ==================================================== */}
-        {/* 页签 ③ 插件市场 (Extension Marketplace) — 在线市场源浏览与已安装能力管理 */}
-        {/* ==================================================== */}
-        {activeTab === "plugins" && (
-          <div data-testid="plugins-panel" className="max-w-5xl space-y-5">
-            <div className="flex items-start justify-between gap-4 flex-wrap">
-              <div>
-                <h2 className="text-base font-semibold text-sp-text">
-                  {t("shell.pluginsPage.pluginsOfficialTitle")}
-                </h2>
-                <div className="mt-3 flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="plugins-subtab-added"
-                    onClick={() => setPluginFilter("added")}
-                    className={cn(
-                      "rounded-sp-sm px-3 py-1 text-xs whitespace-nowrap cursor-pointer transition-colors",
-                      pluginFilter === "added"
-                        ? "bg-sp-card text-sp-text font-semibold border border-sp-line"
-                        : "text-sp-text hover:bg-sp-hover",
-                    )}
-                  >
-                    {t("shell.pluginsPage.addedTabCount", { count: totalAddedPluginCount })}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="plugins-subtab-browse"
-                    onClick={() => setPluginFilter("browse")}
-                    className={cn(
-                      "rounded-sp-sm px-3 py-1 text-xs whitespace-nowrap cursor-pointer transition-colors",
-                      pluginFilter === "browse"
-                        ? "bg-sp-card text-sp-text font-semibold border border-sp-line"
-                        : "text-sp-text hover:bg-sp-hover",
-                    )}
-                  >
-                    {t("shell.pluginsPage.browseMarketplaceCount", { count: browseBasePlugins.length })}
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 flex-wrap">
-                <div className="relative w-52">
-                  <Search
-                    className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-sp-text-muted"
-                    strokeWidth={1.75}
-                  />
-                  <input
-                    type="text"
-                    value={pluginSearch}
-                    onChange={(e) => setPluginSearch(e.target.value)}
-                    placeholder={t("shell.pluginsPage.searchMarketplacePlaceholder")}
-                    data-testid="plugins-search-input"
-                    className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface pl-8 pr-3 text-xs text-sp-text placeholder:text-sp-text-muted focus:border-sp-text-secondary focus:outline-none"
-                  />
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="import-plugin-bundle-btn"
-                  onClick={() => setPluginImportModalOpen((v) => !v)}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap shrink-0 cursor-pointer"
-                  title={t("shell.pluginsPage.importZipTitle")}
-                >
-                  <FolderOpen
-                    className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                    strokeWidth={1.75}
-                  />
-                  <span>{t("shell.pluginsPage.importZipBtn")}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* 市场源状态栏：如实展示远程注册表探测状态（同步中 / 远端验证连接 / 本地离线回退），绝不在未连接或离线时虚标已连接 */}
-            <div
-              data-testid="plugin-marketplace-sources-bar"
-              data-registry-state={registryConnectionState}
-              className="rounded-sp-md border border-sp-line bg-sp-card/70 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-xs"
-            >
-              <div className="flex items-center gap-2 flex-wrap">
-                {registryConnectionState === "syncing" ? (
-                  <>
-                    <span className="font-semibold text-sp-text">{t("shell.pluginsPage.marketStatusLabel")}</span>
-                    <span className="inline-flex items-center gap-1.5 rounded bg-sp-surface px-2 py-0.5 font-medium text-sp-text border border-sp-line">
-                      <span>{t("shell.pluginsPage.syncingEllipsis")}</span>
-                    </span>
-                    <span className="text-sp-text-muted">
-                      {t("shell.pluginsPage.connectingOfficialHub")}
-                    </span>
-                  </>
-                ) : registryConnectionState === "connected" ? (
-                  <>
-                    <span className="font-semibold text-sp-text">{t("shell.pluginsPage.connectedMarketLabel")}</span>
-                    <span className="inline-flex items-center gap-1.5 rounded bg-sp-surface px-2 py-0.5 font-medium text-sp-text border border-sp-line">
-                      <CheckCircle2
-                        className="h-3 w-3 text-sp-success-text"
-                        strokeWidth={1.75}
-                      />
-                      <span>
-                        {/^https?:\/\//i.test(registryReport?.source_url || "")
-                          ? t("shell.pluginsPage.officialHubName")
-                          : t("shell.pluginsPage.localManifestName")}
-                      </span>
-                    </span>
-                    <span className="text-sp-text-muted">
-                      {/^https?:\/\//i.test(registryReport?.source_url || "")
-                        ? t("shell.pluginsPage.dualMirrorHint")
-                        : t("shell.pluginsPage.offlineIndexHint")}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className="font-semibold text-sp-text">{t("shell.pluginsPage.currentCatalogLabel")}</span>
-                    <span className="inline-flex items-center gap-1.5 rounded bg-sp-surface px-2 py-0.5 font-medium text-sp-text border border-sp-line">
-                      <Package
-                        className="h-3 w-3 text-sp-text-secondary"
-                        strokeWidth={1.75}
-                      />
-                      <span>{t("shell.pluginsPage.localBuiltinFallbackLabel")}</span>
-                    </span>
-                    <span className="text-sp-text-muted">
-                      {registryError
-                        ? t("shell.pluginsPage.remoteUnreachableFallbackHint")
-                        : t("shell.pluginsPage.unconnectedFallbackHint")}
-                    </span>
-                  </>
-                )}
-              </div>
-              <div className="flex items-center gap-3 shrink-0">
-                {hasLiveRegistryHost && (
-                  <button
-                    type="button"
-                    data-testid="sync-plugin-registry-btn"
-                    disabled={registryLoading}
-                    aria-busy={registryLoading}
-                    onClick={() => void handleLoadRegistry(undefined, true)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-sp-text hover:underline disabled:opacity-50 whitespace-nowrap cursor-pointer"
-                  >
-                    <RefreshCw
-                      className={cn("h-3.5 w-3.5 text-sp-text-secondary shrink-0", registrySpinClass)}
-                      strokeWidth={1.75}
-                    />
-                    <span>{t("shell.pluginsPage.syncRemoteBtn")}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* 来源筛选胶囊（仅展示当前目录中真实存在的来源，避免空筛选项） */}
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {([
-                  "all",
-                  ...Array.from(
-                    new Set(
-                      (pluginFilter === "added"
-                        ? allAvailablePlugins.filter((p) => installedPluginIds.has(p.id))
-                        : browseBasePlugins
-                      )
-                        .map((p) => p.author)
-                        .filter((a) => typeof a === "string" && a.trim().length > 0),
-                    ),
-                  ),
-                ] as const).map(
-                  (authorOpt) => (
-                    <button
-                      key={authorOpt}
-                      type="button"
-                      data-testid={`plugin-author-filter-${authorOpt}`}
-                      onClick={() => setPluginAuthorFilter(authorOpt)}
-                      className={cn(
-                        "rounded-sp-sm px-2.5 py-1 text-xs border transition-colors cursor-pointer",
-                        pluginAuthorFilter === authorOpt
-                          ? "bg-sp-card text-sp-text font-semibold border-sp-text-secondary"
-                          : "bg-sp-surface text-sp-text border-sp-line hover:bg-sp-hover",
-                      )}
-                    >
-                      {authorOpt === "all"
-                        ? t("shell.pluginsPage.allSourcesFilter")
-                        : localizeSkillAuthor(authorOpt, locale)}
-                    </button>
-                  ),
-                )}
-              </div>
-              <span className="text-xs text-sp-text-muted">
-                {pluginFilter === "added"
-                  ? t("shell.pluginsPage.installedPluginCount", { count: addedPlugins.length })
-                  : t("shell.pluginsPage.availablePluginCount", { count: browsePlugins.length })}
-              </span>
-            </div>
-
-            {pluginsBanner && (
-              <div
-                data-testid="plugins-feedback-banner"
-                className={cn(
-                  "flex items-center justify-between gap-2 rounded-sp-sm border px-3 py-2 text-xs",
-                  pluginsBanner.type === "success"
-                    ? "bg-sp-success-bg text-sp-success-text border-sp-line"
-                    : "bg-sp-danger-bg text-sp-danger-text border-sp-line",
-                )}
-              >
-                <span>{pluginsBanner.text}</span>
-                <button
-                  type="button"
-                  onClick={() => setPluginsBanner(null)}
-                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-                </button>
-              </div>
-            )}
-
-            {/* 导入插件弹窗面板（支持本地 .zip / 文件夹路径 / plugin.json / SKILL.md / mcp.json，统一 16px 圆角与防误触遮罩） */}
-            {pluginImportModalOpen && (
-              <ModalOverlay
-                closeOnBackdropClick={false}
-                onClose={() => setPluginImportModalOpen(false)}
-                role="dialog"
-                aria-modal={true}
-                aria-label={t("shell.pluginsPage.pluginImportDialogAria")}
-                data-testid="import-plugin-bundle-overlay"
-                className="p-4 sm:p-6"
-              >
-              <form
-                onSubmit={handleImportPluginBundle}
-                data-testid="import-plugin-bundle-modal"
-                className="relative flex flex-col w-[min(640px,92vw)] max-h-[84vh] rounded-[16px] border border-sp-line bg-sp-surface shadow-sp-modal overflow-y-auto p-5 space-y-3"
-              >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div>
-                    <span className="text-xs font-semibold text-sp-text">
-                      {t("shell.pluginsPage.pluginImportTitle")}
-                    </span>
-                    <p className="text-xs text-sp-text-muted mt-0.5">
-                      {t("shell.pluginsPage.pluginImportDesc")}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <label className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer">
-                      <FolderOpen
-                        className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                        strokeWidth={1.75}
-                      />
-                      <span>{t("shell.pluginsPage.selectFileZipBtn")}</span>
-                      <input
-                        type="file"
-                        accept=".zip,.json,.md,.yaml,.yml"
-                        multiple
-                        onChange={handleLocalPluginFileUpload}
-                        className="hidden"
-                      />
-                    </label>
-                    <label className="inline-flex h-7 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover whitespace-nowrap cursor-pointer">
-                      <FolderOpen
-                        className="h-3.5 w-3.5 text-sp-text-secondary shrink-0"
-                        strokeWidth={1.75}
-                      />
-                      <span>{t("shell.pluginsPage.selectPluginFolderBtn")}</span>
-                      <input
-                        type="file"
-                        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-                        multiple
-                        onChange={handleLocalPluginFileUpload}
-                        className="hidden"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      aria-label={t("shell.pluginsPage.closeImportModalAria")}
-                      onClick={() => setPluginImportModalOpen(false)}
-                      className="text-sp-text-muted hover:text-sp-text cursor-pointer"
-                    >
-                      <X className="h-4 w-4" strokeWidth={1.75} />
-                    </button>
-                  </div>
-                </div>
-
-                <input
-                  type="text"
-                  value={pluginImportPath}
-                  onChange={(e) => setPluginImportPath(e.target.value)}
-                  placeholder={t("shell.pluginsPage.localPathPlaceholder")}
-                  data-testid="import-plugin-path-input"
-                  className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
-                />
-
-                <p
-                  data-testid="import-plugin-security-hint"
-                  className="rounded-sp-sm border border-sp-line/80 bg-sp-canvas px-2.5 py-1.5 text-xs leading-relaxed text-sp-text-muted"
-                >
-                  {t("shell.pluginsPage.pluginImportSecurityHint")}
-                </p>
-
-                <input
-                  type="text"
-                  value={pluginImportName}
-                  onChange={(e) => setPluginImportName(e.target.value)}
-                  placeholder={t("shell.pluginsPage.pluginNamePlaceholder")}
-                  data-testid="import-plugin-name-input"
-                  className="h-8 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
-                />
-
-                <textarea
-                  rows={5}
-                  value={pluginImportText}
-                  onChange={(e) => setPluginImportText(e.target.value)}
-                  placeholder={t("shell.pluginsPage.pluginJsonPlaceholder")}
-                  data-testid="import-plugin-textarea"
-                  className="w-full rounded-sp-sm border border-sp-line bg-sp-surface p-2.5 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
-                />
-
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setPluginImportModalOpen(false)}
-                    className="h-7 px-3 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text whitespace-nowrap cursor-pointer"
-                  >
-                    {t("shell.pluginsPage.cancel")}
-                  </button>
-                  <button
-                    type="submit"
-                    data-testid="confirm-import-plugin-btn"
-                    className="h-7 px-3 rounded-sp-sm border border-sp-line bg-sp-text text-xs font-medium text-sp-surface hover:opacity-90 whitespace-nowrap cursor-pointer"
-                  >
-                    {t("shell.pluginsPage.confirmImportBtn")}
-                  </button>
-                </div>
-              </form>
-              </ModalOverlay>
-            )}
-
-            {/* 视图 A：已添加插件列表 (pluginFilter === "added") */}
-            {pluginFilter === "added" && (
-              <div
-                data-testid="plugins-added-view"
-                className="grid grid-cols-1 gap-3.5"
-              >
-                {addedPlugins.map((suite) => {
-                  const suiteSkills = getSuiteSkills(suite);
-                  const isEnabled = !disabledPluginIds.has(suite.id);
-
-                  return (
-                    <div
-                      key={suite.id}
-                      data-testid={`plugin-suite-card-${suite.id}`}
-                      className="rounded-sp-md border border-sp-line bg-sp-surface p-4 space-y-3"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <Package
-                              className="h-4 w-4 text-sp-text-secondary shrink-0"
-                              strokeWidth={1.75}
-                            />
-                            <h3 className="text-sm font-semibold text-sp-text">
-                              {suite.name}
-                            </h3>
-                            <span className="rounded bg-sp-card px-2 py-0.5 text-xs text-sp-text-secondary border border-sp-line">
-                              {localizeSkillAuthor(suite.author, locale)}
-                            </span>
-                            <code className="rounded bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-muted">
-                              v{suite.version}
-                            </code>
-                            {suite.isRetired && (
-                              <span
-                                data-testid={`plugin-retired-badge-${suite.id}`}
-                                className="rounded bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-muted border border-sp-line"
-                              >
-                                {t("shell.pluginsPage.archivedPluginBadge")}
-                              </span>
-                            )}
-                            <span
-                              className={cn(
-                                "text-xs font-medium",
-                                isEnabled
-                                  ? "text-sp-success-text"
-                                  : "text-sp-text-muted",
-                              )}
-                            >
-                              {isEnabled
-                                ? t("shell.pluginsPage.statusEnabled")
-                                : t("shell.pluginsPage.stateDisabled")}
-                            </span>
-                          </div>
-                          <p className="mt-1.5 text-xs text-sp-text-secondary leading-relaxed">
-                            {suite.description}
-                          </p>
-                          {suite.installPath && (
-                            <p
-                              data-testid={`plugin-install-path-${suite.id}`}
-                              className="mt-1 font-mono text-xs text-sp-text-muted truncate"
-                            >
-                              {t("shell.pluginsPage.installPathPrefix", { path: suite.installPath })}
-                              {suite.sha256
-                                ? ` · SHA-256: ${suite.sha256.slice(0, 12)}…`
-                                : ""}
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                          <button
-                            type="button"
-                            data-testid={`plugin-view-skills-btn-${suite.id}`}
-                            onClick={() => setPreviewPluginSuite(suite)}
-                            className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
-                          >
-                            {t("shell.pluginsPage.viewSuiteSkillsCount", { count: suiteSkills.length })}
-                          </button>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={isEnabled}
-                            aria-label={
-                              isEnabled
-                                ? t("shell.pluginsPage.disablePluginAria", { name: suite.name })
-                                : t("shell.pluginsPage.enablePluginAria", { name: suite.name })
-                            }
-                            title={
-                              isEnabled
-                                ? t("shell.pluginsPage.toggleDisableTitle")
-                                : t("shell.pluginsPage.toggleEnableTitle")
-                            }
-                            data-state={isEnabled ? "checked" : "unchecked"}
-                            data-testid={`plugin-toggle-btn-${suite.id}`}
-                            onClick={() => handleTogglePluginSuite(suite)}
-                            className="eo-settings-switch shrink-0 outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
-                          >
-                            <span className="eo-settings-switch-thumb" />
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`plugin-remove-btn-${suite.id}`}
-                            onClick={(e) => handleRemovePlugin(suite, e.currentTarget)}
-                            className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-danger-text hover:bg-sp-danger-bg cursor-pointer"
-                          >
-                            {t("shell.pluginsPage.moveOutBtn")}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 flex-wrap pt-2 border-t border-sp-line/60">
-                        <span className="text-xs text-sp-text-muted mr-1">
-                          {t("shell.pluginsPage.includedSkillsCount", { count: suiteSkills.length })}
-                        </span>
-                        {suiteSkills.map((sk) => (
-                          <button
-                            key={sk.id}
-                            type="button"
-                            onClick={() => {
-                              setActiveTab("skills");
-                              handleInspectSkill(sk);
-                            }}
-                            className="rounded bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text hover:bg-sp-hover border border-sp-line cursor-pointer"
-                          >
-                            {sk.name}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {addedPlugins.length === 0 && (
-                  <EmptyState
-                    kind="first-use"
-                    size="page"
-                    testId="plugins-added-empty"
-                    visual={<EmptyStateWireframe variant="plugin-grid" showAccentAction />}
-                    title={t("shell.pluginsPage.noAddedPluginsTitle")}
-                    className="rounded-sp-md border border-sp-line bg-sp-surface"
-                  />
-                )}
-              </div>
-            )}
-
-            {/* 视图 B：浏览插件目录视图 (pluginFilter === "browse") */}
-            {pluginFilter === "browse" && (
-              <div
-                data-testid="plugins-browse-view"
-                className="sp-grid-cards-lg"
-              >
-                {browsePlugins.map((suite) => {
-                  const suiteSkills = getSuiteSkills(suite);
-                  const isInstalled = installedPluginIds.has(suite.id);
-
-                  return (
-                    <div
-                      key={suite.id}
-                      data-testid={`browse-plugin-card-${suite.id}`}
-                      className="rounded-sp-md border border-sp-line bg-sp-surface p-4 flex flex-col justify-between gap-3"
-                    >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <Package
-                                className="h-4 w-4 text-sp-text-secondary shrink-0"
-                                strokeWidth={1.75}
-                              />
-                              <h3 className="text-sm font-semibold text-sp-text">
-                                {suite.name}
-                              </h3>
-                            </div>
-                            <div className="mt-1 flex items-center gap-2 text-xs text-sp-text-muted flex-wrap">
-                              <span>
-                                {t("shell.pluginsPage.authorPrefix", {
-                                  author: localizeSkillAuthor(suite.author, locale),
-                                })}
-                              </span>
-                              <span>·</span>
-                              <span className="font-mono">v{suite.version}</span>
-                              <span>·</span>
-                              <span>{t("shell.pluginsPage.skillsCountBadge", { count: suiteSkills.length })}</span>
-                            </div>
-                          </div>
-
-                          <span
-                            className={cn(
-                              "shrink-0 rounded px-2 py-0.5 text-xs font-medium border",
-                              isInstalled
-                                ? "bg-sp-success-bg text-sp-success-text border-sp-line"
-                                : "bg-sp-card text-sp-text-secondary border-sp-line",
-                            )}
-                          >
-                            {isInstalled
-                              ? t("shell.pluginsPage.addedBadge")
-                              : t("shell.pluginsPage.addableBadge")}
-                          </span>
-                        </div>
-
-                        <p className="mt-2 text-xs text-sp-text-secondary leading-relaxed">
-                          {suite.description}
-                        </p>
-
-                        {suite.tags && suite.tags.length > 0 && (
-                          <div className="mt-2.5 flex items-center gap-1.5 flex-wrap">
-                            {suite.tags.map((tag) => (
-                              <span
-                                key={tag}
-                                className="rounded bg-sp-card px-2 py-0.5 text-xs text-sp-text-muted border border-sp-line/70"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-sp-line/60">
-                        <button
-                          type="button"
-                          data-testid={`btn-preview-plugin-skills-${suite.id}`}
-                          onClick={() => setPreviewPluginSuite(suite)}
-                          className="text-xs font-medium text-sp-text hover:underline cursor-pointer"
-                        >
-                          {t("shell.pluginsPage.previewIncludedSkills", { count: suiteSkills.length })}
-                        </button>
-
-                        {isInstalled ? (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              data-testid={`browse-manage-plugin-btn-${suite.id}`}
-                              onClick={() => setPluginFilter("added")}
-                              className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-card px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
-                            >
-                              {t("shell.pluginsPage.addedManageLink")}
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`browse-remove-plugin-btn-${suite.id}`}
-                              onClick={(e) => handleRemovePlugin(suite, e.currentTarget)}
-                              className="inline-flex h-7 items-center rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-danger-text hover:bg-sp-danger-bg cursor-pointer"
-                            >
-                              {t("shell.pluginsPage.moveOutBtn")}
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid={`browse-install-plugin-btn-${suite.id}`}
-                            onClick={() => handleInstallPlugin(suite)}
-                            className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-text px-3 text-xs font-medium text-sp-surface hover:opacity-90 cursor-pointer"
-                          >
-                            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            <span>{t("shell.pluginsPage.addPluginBtn")}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-          </div>
-        )}
       </main>
 
       {inspectedConnector && (
@@ -5022,19 +4799,23 @@ export function PluginsAndSkillsPage({
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-sp-line px-5 py-3 bg-sp-card/60">
-              <button
-                type="button"
-                data-testid="plugin-preview-goto-skills-btn"
-                onClick={() => {
-                  const disc = previewPluginSuite.discipline;
-                  setPreviewPluginSuite(null);
-                  setSkillFilter(disc);
-                  setActiveTab("skills");
-                }}
-                className="text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
-              >
-                {t("shell.pluginsPage.viewAllIndependentSkills")}
-              </button>
+              {installedPluginIds.has(previewPluginSuite.id) ? (
+                <button
+                  type="button"
+                  data-testid="plugin-preview-goto-skills-btn"
+                  onClick={() => {
+                    const disc = previewPluginSuite.discipline;
+                    setPreviewPluginSuite(null);
+                    setSkillFilter(disc);
+                    setActiveTab("skills");
+                  }}
+                  className="text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:underline cursor-pointer"
+                >
+                  {t("shell.pluginsPage.viewAllIndependentSkills")}
+                </button>
+              ) : (
+                <span />
+              )}
               <div className="flex items-center gap-2">
                 {!installedPluginIds.has(previewPluginSuite.id) && (
                   <button
@@ -5290,6 +5071,7 @@ function resolveHostMirrorPackage(
   packageUrl: string;
   sha256: string;
   size: number;
+  unpackedSize: number;
   disabledReason?: string;
 } {
   const platforms = Array.isArray(entry.platforms)
@@ -5313,6 +5095,7 @@ function resolveHostMirrorPackage(
       packageUrl: "",
       sha256: "",
       size: 0,
+      unpackedSize: 0,
       disabledReason: isGenuineNonApplicable
         ? tr("shell.pluginsPage.packageNotRequiredOs")
         : tr("shell.pluginsPage.packagePendingRelease"),
@@ -5327,6 +5110,7 @@ function resolveHostMirrorPackage(
         packageUrl: hostPkg.package.trim(),
         sha256: hostPkg.sha256 || entry.sha256,
         size: hostPkg.size ?? entry.size,
+        unpackedSize: hostPkg.unpacked_size || entry.unpacked_size || 0,
       };
     }
     return {
@@ -5335,6 +5119,7 @@ function resolveHostMirrorPackage(
       packageUrl: "",
       sha256: "",
       size: 0,
+      unpackedSize: 0,
       disabledReason: tr("shell.pluginsPage.packagePendingRelease"),
     };
   }
@@ -5346,6 +5131,7 @@ function resolveHostMirrorPackage(
       packageUrl: entry.package.trim(),
       sha256: entry.sha256,
       size: entry.size,
+      unpackedSize: entry.unpacked_size || 0,
     };
   }
   return {
@@ -5354,6 +5140,7 @@ function resolveHostMirrorPackage(
     packageUrl: "",
     sha256: "",
     size: 0,
+    unpackedSize: 0,
     disabledReason: tr("shell.pluginsPage.packagePendingRelease"),
   };
 }
@@ -5532,8 +5319,11 @@ export function RuntimeToolsSettingsSection({
     }
   }, [persistMirrorSelection, t]);
 
+  const runtimeRegistryLoadGenRef = useRef(0);
+
   const handleLoadRegistry = useCallback(
     async (overrideUrl?: string, manual = false) => {
+      const reqGen = ++runtimeRegistryLoadGenRef.current;
       const targetUrl =
         overrideUrl !== undefined ? overrideUrl : registryUrlRef.current.trim();
       const fetcher = fetchRegistryOverride ?? fetchExtensionRegistry;
@@ -5548,6 +5338,10 @@ export function RuntimeToolsSettingsSection({
         : null;
       try {
         const report = await fetcher(targetUrl ? targetUrl : undefined);
+        if (reqGen !== runtimeRegistryLoadGenRef.current) {
+          if (lwId) dismissLongWork(lwId);
+          return;
+        }
         setRegistryReport(report);
         if (manual) {
           emitTopToast({ text: t("shell.pluginsPage.registryUpdatedToast"), tone: "success" });
@@ -5561,6 +5355,10 @@ export function RuntimeToolsSettingsSection({
           }
         }
       } catch (err: any) {
+        if (reqGen !== runtimeRegistryLoadGenRef.current) {
+          if (lwId) dismissLongWork(lwId);
+          return;
+        }
         setRegistryReport(null);
         const msg =
           err?.context || err?.message || String(err || t("shell.pluginsPage.registryLoadFailed"));
@@ -5569,7 +5367,9 @@ export function RuntimeToolsSettingsSection({
           failLongWork(lwId, msg);
         }
       } finally {
-        setRegistryLoading(false);
+        if (reqGen === runtimeRegistryLoadGenRef.current) {
+          setRegistryLoading(false);
+        }
       }
     },
     [fetchRegistryOverride, t],
@@ -6125,20 +5925,24 @@ export function RuntimeToolsSettingsSection({
                         !isUnderDev &&
                         canInstall &&
                         hostPkg?.available &&
-                        hostPkg.size > 0 && (
-                          <span
-                            data-testid={`runtime-size-hint-${comp.id}`}
-                            className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-muted whitespace-nowrap"
-                          >
-                            {comp.id === "native-gis-runtime"
-                              ? t("shell.pluginsPage.downloadSizeUnpackedNote", {
-                                  size: formatBytes(hostPkg.size),
-                                })
-                              : t("shell.pluginsPage.downloadSizeHint", {
-                                  size: formatBytes(hostPkg.size),
-                                })}
-                          </span>
-                        )}
+                        hostPkg.size > 0 && (() => {
+                          const estimatedDiskBytes = resolveComponentEstimatedDiskBytes(
+                            comp.id,
+                            mirrorEntry,
+                            { unpacked_size: hostPkg.unpackedSize, size: hostPkg.size },
+                            hostPlatformTag,
+                          );
+                          return estimatedDiskBytes > 0 ? (
+                            <span
+                              data-testid={`runtime-size-hint-${comp.id}`}
+                              className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-muted whitespace-nowrap"
+                            >
+                              {t("shell.pluginsPage.downloadSizeHint", {
+                                size: formatBytes(estimatedDiskBytes),
+                              })}
+                            </span>
+                          ) : null;
+                        })()}
                     </div>
 
                     {!isUnderDev &&
@@ -6326,15 +6130,6 @@ export function RuntimeToolsSettingsSection({
                         </span>
                         <span className="font-semibold text-sp-text font-mono block">
                           {formatBytes(comp.total_bytes)}
-                          {comp.id !== "eostage-core" &&
-                            hostPkg?.available &&
-                            hostPkg.size > 0 && (
-                              <span className="ml-1 font-normal text-sp-text-muted">
-                                ({t("shell.pluginsPage.diskSizeWithPackage", {
-                                  size: formatBytes(hostPkg.size),
-                                })})
-                              </span>
-                            )}
                         </span>
                       </div>
                       <div>

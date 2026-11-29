@@ -154,7 +154,7 @@ export function detectMissingComponentsFromError(
 export function resolveRegistryPackageForHost(
   entry: ExtensionRegistryEntry,
   hostPlatform?: string | null,
-): { url: string; sha256?: string; size?: number } | null {
+): { url: string; sha256?: string; size?: number; unpacked_size?: number } | null {
   const platformKey = String(hostPlatform || "").trim();
   if (platformKey && entry.platform_packages && entry.platform_packages[platformKey]) {
     const pkg = entry.platform_packages[platformKey];
@@ -163,6 +163,7 @@ export function resolveRegistryPackageForHost(
         url: pkg.package.trim(),
         sha256: pkg.sha256,
         size: pkg.size,
+        ...(typeof pkg.unpacked_size === "number" ? { unpacked_size: pkg.unpacked_size } : {}),
       };
     }
   }
@@ -171,7 +172,52 @@ export function resolveRegistryPackageForHost(
       url: entry.package.trim(),
       sha256: entry.sha256,
       size: entry.size,
+      ...(typeof entry.unpacked_size === "number" ? { unpacked_size: entry.unpacked_size } : {}),
     };
   }
   return null;
+}
+
+const KNOWN_UNPACKED_RUNTIME_BYTES: Record<string, { macos: number; windows: number; defaultBytes: number }> = {
+  "native-gis-runtime": {
+    macos: 45_700_000,
+    windows: 82_000_000,
+    defaultBytes: 45_700_000,
+  },
+  "vertical-grid-egm96": {
+    macos: 2_710_815,
+    windows: 2_710_815,
+    defaultBytes: 2_710_815,
+  },
+  "vertical-grid-egm2008": {
+    macos: 80_585_622,
+    windows: 80_585_622,
+    defaultBytes: 80_585_622,
+  },
+};
+
+export function resolveComponentEstimatedDiskBytes(
+  componentId: string,
+  entry?: { unpacked_size?: number; size?: number } | null,
+  hostPkg?: { unpacked_size?: number; size?: number } | null,
+  hostPlatform?: string | null,
+): number {
+  if (hostPkg?.unpacked_size && hostPkg.unpacked_size > 0) {
+    return hostPkg.unpacked_size;
+  }
+  if (entry?.unpacked_size && entry.unpacked_size > 0) {
+    return entry.unpacked_size;
+  }
+  const known = KNOWN_UNPACKED_RUNTIME_BYTES[componentId];
+  if (known) {
+    const lower = String(hostPlatform || "").toLowerCase();
+    if (lower.startsWith("win") || lower.includes("windows") || lower.includes("win32") || lower.includes("win64")) {
+      return known.windows;
+    }
+    if (lower.includes("mac") || lower.includes("darwin")) return known.macos;
+    return known.defaultBytes;
+  }
+  if (hostPkg?.size && hostPkg.size > 0) return hostPkg.size;
+  if (entry?.size && entry.size > 0) return entry.size;
+  return 0;
 }

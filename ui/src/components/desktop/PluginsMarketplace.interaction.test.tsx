@@ -77,19 +77,18 @@ test("Slice 7 Item 11: 移除应用内 DSH 外部市场、保留 EOStage 官方�
       />,
     );
 
-    fireEvent.click(getByTestId("plugins-subtab-browse"));
-
     await waitFor(() => {
       assert.ok(getByTestId("plugin-marketplace-sources-bar"));
-      assert.ok(getByTestId("plugins-browse-view"));
+      assert.ok(getByTestId("plugins-unified-grid"));
     });
 
     assert.equal(queryByTestId("eo-market-source-switcher"), null);
     assert.equal(queryByTestId("market-source-pill-dsh-market"), null);
     assert.equal(queryByTestId("market-source-pill-deepseek-stream"), null);
     assert.equal(queryByTestId("market-source-pill-dsh-plugin-hub"), null);
-    assert.ok(getByTestId("plugin-author-filter-all"));
-    assert.ok(getByTestId("plugin-author-filter-EOStage"));
+    assert.equal(queryByTestId("plugins-subtab-browse"), null);
+    assert.ok(getByTestId("skills-category-sidebar"));
+    assert.ok(getByTestId("skills-search-input"));
   });
 
   await t.test("2. skill-edit-modal 保持 Slice 1 ModalOverlay closeOnBackdropClick={false}", async () => {
@@ -486,7 +485,7 @@ test("真实厂商商标图标与超长模型名省略号回归测试", async (t
     assert.ok(freeRowBadge.className.includes("eo-settings-badge-free"));
     assert.equal(picker.queryByTestId("model-picker-free-badge-glm-5.3-flash"), null);
 
-    fireEvent.click(picker.getByRole("menuitemradio", { name: /GLM-5\.3 Flash/i }));
+    fireEvent.click(picker.getByRole("menuitemradio", { name: /glm-5\.3-flash/i }));
     await waitFor(() => {
       assert.equal(picker.queryByTestId("agent-model-picker-free-badge"), null);
     });
@@ -510,11 +509,11 @@ test("真实厂商商标图标与超长模型名省略号回归测试", async (t
       />,
     );
     await waitFor(() => {
-      assert.equal(customPicker.getByTestId("agent-model-picker-label").textContent, "Spoof Free");
+      assert.equal(customPicker.getByTestId("agent-model-picker-label").textContent, "gpt-spoof-free");
     });
     assert.equal(customPicker.queryByTestId("agent-model-picker-free-badge"), null);
     fireEvent.click(customPicker.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => customPicker.getByRole("menuitemradio", { name: "Spoof Free" }));
+    await waitFor(() => customPicker.getByRole("menuitemradio", { name: "gpt-spoof-free" }));
     assert.equal(customPicker.queryByTestId("model-picker-free-badge-gpt-spoof-free"), null);
   });
 });

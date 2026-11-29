@@ -845,13 +845,18 @@ fn ensure_cached_catalog_json(
 
     if let Ok(resp) = client.get(url).send() {
         if resp.status().is_success() {
-            if let Ok(text) = resp.text() {
+            if let Ok(text) = crate::geodata_tools::read_text_response_bounded(
+                resp,
+                32 * 1024 * 1024,
+                "GEE_CATALOG_INDEX",
+            ) {
                 if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) {
                     if !arr.is_empty() {
-                        if let Some(parent) = cache_file.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let _ = fs::write(cache_file, &text);
+                        let _ = crate::geodata_tools::atomic_write_bytes_exclusive(
+                            cache_file,
+                            text.as_bytes(),
+                            "GEE_CATALOG_CACHE",
+                        );
                         return Some(arr);
                     }
                 }
@@ -2525,7 +2530,11 @@ pub fn verify_gee_dataset(
                             if resp.status().is_success() {
                                 live_exists = Some(true);
                                 live_status = "verified".to_owned();
-                                if let Ok(doc) = resp.json::<Value>() {
+                                if let Ok(doc) = crate::geodata_tools::read_json_response_bounded(
+                                    resp,
+                                    16 * 1024 * 1024,
+                                    "GEE_CATALOG_VERIFY",
+                                ) {
                                     let band_names: Vec<String> = doc["bands"]
                                         .as_array()
                                         .map(|arr| {
@@ -2627,7 +2636,11 @@ pub fn fetch_dataset_stac_bands(
             format!("https://earthengine-stac.storage.googleapis.com/catalog/{prefix}/{flat}.json");
         if let Ok(resp) = client.get(&stac_url).send() {
             if resp.status().is_success() {
-                if let Ok(doc) = resp.json::<Value>() {
+                if let Ok(doc) = crate::geodata_tools::read_json_response_bounded(
+                    resp,
+                    16 * 1024 * 1024,
+                    "GEE_CATALOG_STAC",
+                ) {
                     let summaries = &doc["summaries"];
                     let bands = summaries["eo:bands"]
                         .as_array()

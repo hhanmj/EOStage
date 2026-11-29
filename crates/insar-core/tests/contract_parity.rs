@@ -1387,7 +1387,10 @@ fn agent_channel_reasoning_mode_reads_default_when_absent_and_keeps_saved_on_sav
         "model": "glm-5.3-flash", "key_ready": true, "is_default": true
     }))
     .unwrap();
-    assert_eq!(legacy.reasoning_mode, insar_core::AgentReasoningMode::Default);
+    assert_eq!(
+        legacy.reasoning_mode,
+        insar_core::AgentReasoningMode::Default
+    );
     // W3o: a host older than the remembered refusal reads as not refused.
     assert!(!legacy.reasoning_switch_unsupported);
     let remembered: insar_core::AgentChannelView = serde_json::from_value(serde_json::json!({

@@ -13,6 +13,7 @@ import {
   type RuntimeComponentsReport,
 } from "@/lib/bridge";
 import {
+  resolveComponentEstimatedDiskBytes,
   resolveRegistryPackageForHost,
   type RequiredRuntimeComponentId,
   type RuntimeComponentPromptReason,
@@ -267,7 +268,13 @@ export function RuntimeComponentPromptModal({
             const meta = labelForComponent(id);
             const entry = registryEntries.find((item) => item.id === id);
             const pkg = entry ? resolveRegistryPackageForHost(entry, hostPlatform) : null;
-            const sizeLabel = formatByteSize(pkg?.size);
+            const estimatedBytes = resolveComponentEstimatedDiskBytes(
+              id,
+              entry,
+              pkg,
+              hostPlatform,
+            );
+            const sizeLabel = formatByteSize(estimatedBytes);
             return (
               <div
                 key={id}

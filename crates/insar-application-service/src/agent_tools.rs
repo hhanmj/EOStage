@@ -165,14 +165,12 @@ fn batch_page_item_summary(item: &SnapshotItem) -> Value {
     if let Some(dir) = item_meta_str(item, &["flight_direction", "orbit_direction"])
         .and_then(normalize_flight_direction_str)
     {
-        map.insert(
-            "flight_direction".to_owned(),
-            Value::String(dir.to_owned()),
-        );
+        map.insert("flight_direction".to_owned(), Value::String(dir.to_owned()));
     }
-    if let Some(orbit) =
-        item_meta_i64(item, &["relative_orbit", "path", "path_number", "track_number"])
-    {
+    if let Some(orbit) = item_meta_i64(
+        item,
+        &["relative_orbit", "path", "path_number", "track_number"],
+    ) {
         map.insert("relative_orbit".to_owned(), Value::from(orbit));
     }
     if let Some(frame) = item_meta_i64(item, &["frame", "frame_number"]) {

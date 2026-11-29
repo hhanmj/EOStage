@@ -10308,6 +10308,7 @@ export interface ExtensionPlatformPackage {
   package: string;
   sha256: string;
   size: number;
+  unpacked_size?: number;
 }
 
 export interface ExtensionRegistrySkillPayload {
@@ -10329,6 +10330,7 @@ export interface ExtensionRegistryEntry {
   package: string;
   sha256: string;
   size: number;
+  unpacked_size?: number;
   install_root: string;
   capabilities: string[];
   platforms?: string[];

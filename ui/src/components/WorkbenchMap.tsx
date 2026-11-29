@@ -466,12 +466,13 @@ function polarizationLabel(value: string | null | undefined, missing = "-"): str
 
 export const MAP_ASC_COLOR = "#2563eb";
 export const MAP_DESC_COLOR = "#f97316";
+export const MAP_GENERAL_FOOTPRINT_COLOR = "#22d3ee";
 
 function orbitDirectionColor(value: string | null | undefined): string {
   const upper = (value || "").toUpperCase();
   if (upper === "ASCENDING" || upper === "A") return MAP_ASC_COLOR;
   if (upper === "DESCENDING" || upper === "D") return MAP_DESC_COLOR;
-  return "#64748b";
+  return MAP_GENERAL_FOOTPRINT_COLOR;
 }
 
 function unionBbox(boxes: (Bbox | null | undefined)[]): Bbox | null {
@@ -902,12 +903,14 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
       renderPart={({ key, positions, className, selected: partSelected, onClick }) => {
         const isHovered = Boolean(hovered && !partSelected);
         const isSelectedAndHovered = Boolean(hovered && partSelected);
+        const isGeneralFootprint =
+          !isOpticalScene(scene) && footprintColor === MAP_GENERAL_FOOTPRINT_COLOR;
         const options = {
           color: footprintColor,
-          weight: partSelected ? 4.8 : isHovered ? 3.2 : 1.8,
-          opacity: partSelected ? 1 : isHovered ? 0.95 : 0.82,
+          weight: partSelected ? 4.8 : isHovered ? 3.2 : isGeneralFootprint ? 2.2 : 1.8,
+          opacity: partSelected ? 1 : isHovered ? 0.95 : isGeneralFootprint ? 0.92 : 0.82,
           fillColor: footprintColor,
-          fillOpacity: 0,
+          fillOpacity: isGeneralFootprint ? (partSelected || isHovered ? 0.14 : 0.08) : 0,
           className: cn(className, isHovered && "scene-footprint--hovered"),
         };
         const haloOptions = {
@@ -1187,21 +1190,27 @@ function ResizeMapWithContainer() {
         ? window.cancelAnimationFrame.bind(window)
         : (handle: number) => window.clearTimeout(handle);
     let frame = 0;
+    const syncInvalidate = () => {
+      map.invalidateSize({ animate: false, pan: true });
+      const rect = container.getBoundingClientRect();
+      markUiSmoke("map_width", Math.round(rect.width));
+      markUiSmoke("map_height", Math.round(rect.height));
+      markUiSmoke("map_resized", true);
+    };
     const invalidate = () => {
+      syncInvalidate();
       cancel(frame);
       frame = schedule(() => {
-        map.invalidateSize({ animate: false });
-        const rect = container.getBoundingClientRect();
-        markUiSmoke("map_width", Math.round(rect.width));
-        markUiSmoke("map_height", Math.round(rect.height));
-        markUiSmoke("map_resized", true);
+        syncInvalidate();
       });
     };
     const observer = new ResizeObserver(invalidate);
     observer.observe(container);
+    window.addEventListener("resize", invalidate);
     invalidate();
     return () => {
       observer.disconnect();
+      window.removeEventListener("resize", invalidate);
       cancel(frame);
     };
   }, [map]);
@@ -2853,7 +2862,12 @@ function WorkbenchMapComponent({
       if (hasUnknown && hasOrbitDirection) {
         items.push({
           key: "unknown",
-          dot: <span className="w-2 h-2 rounded-full bg-[#64748b] shrink-0" />,
+          dot: (
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+            />
+          ),
           label: orbitLabels?.unknown ?? t("panels.map.unknown"),
         });
       }
@@ -4282,7 +4296,10 @@ function WorkbenchMapComponent({
                   {orbitLabels?.descending ?? t("panels.map.descending")}
                 </span>
                 <span className="hidden shrink-0 items-center gap-1 md:inline-flex">
-                  <span className="h-2 w-2 rounded-full bg-[#64748b]" />
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{ background: MAP_GENERAL_FOOTPRINT_COLOR }}
+                  />
                   {orbitLabels?.unknown ?? t("panels.map.unknown")}
                 </span>
               </>

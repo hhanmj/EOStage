@@ -3609,25 +3609,14 @@ fn arcpy_default_output_param_name(alg: &str) -> &'static str {
     let lower = trimmed.to_ascii_lowercase();
     let leaf = lower.rsplit('.').next().unwrap_or(lower.as_str());
     match leaf {
-        "createtable"
-        | "tabletotable"
-        | "createfeatureclass"
-        | "featureclasstofeatureclass" => "out_path+out_name",
+        "createtable" | "tabletotable" | "createfeatureclass" | "featureclasstofeatureclass" => {
+            "out_path+out_name"
+        }
         "mosaictonewraster" => "output_location+raster_dataset_name_with_extension",
-        "copyraster"
-        | "projectraster"
-        | "resample"
-        | "compositebands"
-        | "polygontoraster"
-        | "featuretoraster"
-        | "pointtoraster" => "out_rasterdataset",
-        "extractbymask"
-        | "slope"
-        | "aspect"
-        | "hillshade"
-        | "focalstatistics"
-        | "zonalstatistics"
-        | "reclassify" => "out_raster",
+        "copyraster" | "projectraster" | "resample" | "compositebands" | "polygontoraster"
+        | "featuretoraster" | "pointtoraster" => "out_rasterdataset",
+        "extractbymask" | "slope" | "aspect" | "hillshade" | "focalstatistics"
+        | "zonalstatistics" | "reclassify" => "out_raster",
         "clip" if lower.starts_with("management.") || lower.starts_with("arcpy.management.") => {
             "out_raster"
         }
@@ -3946,14 +3935,17 @@ exit 1
         )
         .unwrap();
         let src_tif = dir.path().join("sample_raw.tif");
-        crate::geodata_tools::execute_gis_raster_process(&RasterProcessRequest {
-            sources: vec![raw_dat.to_string_lossy().to_string()],
-            output_path: src_tif.clone(),
-            operation: "translate".to_string(),
-            output_format: Some("GTiff".to_string()),
-            preserve_dtype: Some(true),
-            ..RasterProcessRequest::default()
-        })
+        crate::geodata_tools::execute_gis_raster_process(
+            &app_data,
+            &RasterProcessRequest {
+                sources: vec![raw_dat.to_string_lossy().to_string()],
+                output_path: src_tif.clone(),
+                operation: "translate".to_string(),
+                output_format: Some("GTiff".to_string()),
+                preserve_dtype: Some(true),
+                ..RasterProcessRequest::default()
+            },
+        )
         .expect("translate seed ENVI raster to GeoTIFF");
         assert!(src_tif.is_file());
 
@@ -4125,14 +4117,17 @@ exit 1
         )
         .unwrap();
         let dem_tif = dir.path().join("hefei_dem.tif");
-        crate::geodata_tools::execute_gis_raster_process(&RasterProcessRequest {
-            sources: vec![raw_dat.to_string_lossy().to_string()],
-            output_path: dem_tif.clone(),
-            operation: "translate".to_string(),
-            output_format: Some("GTiff".to_string()),
-            preserve_dtype: Some(true),
-            ..RasterProcessRequest::default()
-        })
+        crate::geodata_tools::execute_gis_raster_process(
+            &app_data,
+            &RasterProcessRequest {
+                sources: vec![raw_dat.to_string_lossy().to_string()],
+                output_path: dem_tif.clone(),
+                operation: "translate".to_string(),
+                output_format: Some("GTiff".to_string()),
+                preserve_dtype: Some(true),
+                ..RasterProcessRequest::default()
+            },
+        )
         .expect("translate seed DEM");
 
         // 1) Live QGIS list_algorithms + native:buffer + deliver_project + PyQGIS load

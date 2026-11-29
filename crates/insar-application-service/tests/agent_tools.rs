@@ -392,6 +392,9 @@ fn application_batch_page_projects_sentinel1_orbital_metadata_without_exposing_p
     assert!(first.get("download_url").is_none());
 
     let second = &batch["items"][1];
-    assert!(second.get("flight_direction").is_none(), "missing metadata must not be fabricated");
+    assert!(
+        second.get("flight_direction").is_none(),
+        "missing metadata must not be fabricated"
+    );
     service.shutdown().unwrap();
 }

@@ -411,14 +411,12 @@ test("[HIGH-09] Bundled eostage-gee-plugin is visible in PluginsAndSkillsPage wi
 
   const view = render(<PluginsAndSkillsPage initialTab="plugins" />);
   try {
-    fireEvent.click(view.getByTestId("plugins-subtab-browse"));
+    assert.ok(view.getByTestId("plugins-unified-grid"));
     const browseCard = view.getByTestId("browse-plugin-card-eostage-gee-plugin");
     assert.ok(browseCard);
     assert.ok(browseCard.textContent?.includes("Google Earth Engine 科学目录与云端计算插件"));
 
     fireEvent.click(view.getByTestId("browse-install-plugin-btn-eostage-gee-plugin"));
-    assert.equal(view.getByTestId("plugins-subtab-added").textContent, "已添加 (1)");
-    fireEvent.click(view.getByTestId("plugins-subtab-added"));
     assert.ok(view.getByTestId("plugin-suite-card-eostage-gee-plugin"));
   } finally {
     cleanup();

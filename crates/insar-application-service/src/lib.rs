@@ -21663,9 +21663,7 @@ mod tests {
     #[test]
     fn dynamic_capability_observations_hot_refresh_unlocks_local_dem_without_restart() {
         use crate::CapabilityRuntimeObservations;
-        use insar_core::{
-            BuildCapabilityState, EffectiveCapabilityState, RuntimeReadinessState,
-        };
+        use insar_core::{BuildCapabilityState, EffectiveCapabilityState, RuntimeReadinessState};
 
         let store_path = std::env::temp_dir().join(format!(
             "insar-dynamic-cap-hot-refresh-{}-{}.sqlite3",
@@ -21677,8 +21675,14 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&store_path);
         let initial_obs = CapabilityRuntimeObservations::default()
-            .with_build("dem-provider.user-local.v1", BuildCapabilityState::Unavailable)
-            .with_runtime("dem-provider.user-local.v1", RuntimeReadinessState::NotReady);
+            .with_build(
+                "dem-provider.user-local.v1",
+                BuildCapabilityState::Unavailable,
+            )
+            .with_runtime(
+                "dem-provider.user-local.v1",
+                RuntimeReadinessState::NotReady,
+            );
         let service = ApplicationService::new(
             ApplicationServiceConfig::business_store(store_path.clone())
                 .with_capability_runtime_observations(initial_obs),
@@ -21688,11 +21692,17 @@ mod tests {
             .effective_capability("capability.dem.user-local.convert.v1")
             .expect("lookup succeeds")
             .expect("local dem capability");
-        assert_ne!(before.projection.state, EffectiveCapabilityState::Executable);
+        assert_ne!(
+            before.projection.state,
+            EffectiveCapabilityState::Executable
+        );
 
         service.update_capability_runtime_observations(
             CapabilityRuntimeObservations::default()
-                .with_build("dem-provider.user-local.v1", BuildCapabilityState::Available)
+                .with_build(
+                    "dem-provider.user-local.v1",
+                    BuildCapabilityState::Available,
+                )
                 .with_runtime("dem-provider.user-local.v1", RuntimeReadinessState::Ready),
         );
 

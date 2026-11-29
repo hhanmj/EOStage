@@ -444,6 +444,181 @@ fn is_wgs84_geographic_crs(projection: &str) -> bool {
     is_geographic && is_wgs84
 }
 
+static AUTHORIZED_LOOPBACK_BRIDGE_PREFIXES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub struct AuthorizedLoopbackBridgeGuard(String);
+
+impl Drop for AuthorizedLoopbackBridgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = AUTHORIZED_LOOPBACK_BRIDGE_PREFIXES.lock() {
+            if let Some(pos) = guard.iter().position(|p| p == &self.0) {
+                guard.remove(pos);
+            }
+        }
+    }
+}
+
+pub fn authorize_loopback_bridge_prefix(
+    prefix: impl Into<String>,
+) -> AuthorizedLoopbackBridgeGuard {
+    let prefix = prefix.into();
+    if let Ok(mut guard) = AUTHORIZED_LOOPBACK_BRIDGE_PREFIXES.lock() {
+        guard.push(prefix.clone());
+    }
+    AuthorizedLoopbackBridgeGuard(prefix)
+}
+
+pub(crate) fn is_authorized_loopback_bridge_url(url: &str) -> bool {
+    if let Ok(guard) = AUTHORIZED_LOOPBACK_BRIDGE_PREFIXES.lock() {
+        return guard.iter().any(|prefix| url.starts_with(prefix.as_str()));
+    }
+    false
+}
+
+fn is_forbidden_gdal_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000)
+                || oct[0] == 0
+                || oct[0] >= 240
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((segs[0] & 0xfe00) == 0xfc00)
+                || ((segs[0] & 0xffc0) == 0xfe80)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_forbidden_gdal_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+pub(crate) fn ensure_bridged_remote_gdal_url(gdal_source: &str) -> Result<(), NativeGisError> {
+    let inner = gdal_source.strip_prefix("/vsicurl/").unwrap_or("");
+    validate_remote_gdal_url(inner, true)?;
+    if !is_authorized_loopback_bridge_url(inner) {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_UNBRIDGED_REMOTE_GDAL_URL: 远程 /vsicurl/ 数据源必须经 SSRF 安全桥接访问",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_gdal_url(url: &str, resolve_dns: bool) -> Result<(), NativeGisError> {
+    if is_authorized_loopback_bridge_url(url) {
+        return Ok(());
+    }
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_NON_HTTPS_URL: 远程 /vsicurl/ 数据源仅允许 HTTPS 协议",
+        )
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_CREDENTIALS_OR_EMPTY_HOST: 远程 /vsicurl/ URL 含非法凭据或空主机",
+        ));
+    }
+    let (host_raw, port_opt) = if let Some(stripped) = authority.strip_prefix('[') {
+        let end = stripped.find(']').ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "SSRF_REJECTED_INVALID_HOST: IPv6 主机格式无效",
+            )
+        })?;
+        let host = &stripped[..end];
+        let after = &stripped[end + 1..];
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            Some(p_str.parse::<u16>().map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "SSRF_REJECTED_NONSTANDARD_PORT: 端口无效",
+                )
+            })?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "SSRF_REJECTED_INVALID_HOST: 主机格式无效",
+            ));
+        };
+        (host, port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "SSRF_REJECTED_NONSTANDARD_PORT: 端口无效",
+            )
+        })?;
+        (h, Some(port))
+    } else {
+        (authority, None)
+    };
+    if port_opt.is_some_and(|p| p != 443) {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_NONSTANDARD_PORT: 仅允许标准 443 端口",
+        ));
+    }
+    let host_lc = host_raw.trim().to_ascii_lowercase();
+    if host_lc.is_empty()
+        || host_lc == "localhost"
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".internal")
+    {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("SSRF_REJECTED_UNTRUSTED_HOST: 拒绝本地或内网域名 {host_lc}"),
+        ));
+    }
+    if let Ok(ip) = host_lc.parse::<std::net::IpAddr>() {
+        if is_forbidden_gdal_ip(ip) {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("SSRF_REJECTED_PRIVATE_IP: 拒绝私网或保留 IP {host_lc}"),
+            ));
+        }
+    }
+    if resolve_dns {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<_> = (host_raw, port_opt.unwrap_or(443))
+            .to_socket_addrs()
+            .map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host_lc}"),
+                )
+            })?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| is_forbidden_gdal_ip(a.ip())) {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host_lc}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeGisError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -452,13 +627,25 @@ pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeG
             "栅格数据源路径或 URL 不能为空",
         ));
     }
-    if trimmed.starts_with("/vsicurl/http://") || trimmed.starts_with("/vsicurl/https://") {
+    if let Some(inner) = trimmed.strip_prefix("/vsicurl/") {
+        validate_remote_gdal_url(inner, false)?;
         return Ok((trimmed.to_owned(), true));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        validate_remote_gdal_url(trimmed, false)?;
         return Ok((format!("/vsicurl/{trimmed}"), true));
     }
     let path = Path::new(trimmed);
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vrt"))
+    {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 禁止直接打开 VRT 外部数据源引用文件",
+        ));
+    }
     let metadata = fs::metadata(path)
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "本地栅格文件不可读"))?;
     if !metadata.is_file() {
@@ -514,13 +701,15 @@ pub(crate) fn inspect_raster_source(
     source: &str,
 ) -> Result<Value, NativeGisError> {
     let (gdal_source, is_remote) = normalize_gdal_source_string(source)?;
+    if is_remote {
+        ensure_bridged_remote_gdal_url(&gdal_source)?;
+    }
     let source_c = CString::new(gdal_source.as_str())
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格源编码无效"))?;
     let _proj_context = runtime.create_proj_context()?;
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -529,7 +718,6 @@ pub(crate) fn inspect_raster_source(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
     unsafe {
@@ -741,13 +929,15 @@ pub(crate) fn probe_raster_pixel(
         ));
     }
     let (gdal_source, is_remote) = normalize_gdal_source_string(&req.source)?;
+    if is_remote {
+        ensure_bridged_remote_gdal_url(&gdal_source)?;
+    }
     let source_c = CString::new(gdal_source.as_str())
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格源编码无效"))?;
     let proj_context = runtime.create_proj_context()?;
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -756,7 +946,6 @@ pub(crate) fn probe_raster_pixel(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
 
@@ -1058,12 +1247,14 @@ unsafe fn open_raster_dataset_ro(
     source: &str,
 ) -> Result<(GdalDatasetGuard, bool), NativeGisError> {
     let (gdal_source, is_remote) = normalize_gdal_source_string(source)?;
+    if is_remote {
+        ensure_bridged_remote_gdal_url(&gdal_source)?;
+    }
     let source_c = CString::new(gdal_source.as_str())
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格源编码无效"))?;
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -1072,7 +1263,6 @@ unsafe fn open_raster_dataset_ro(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
     configure_gdal_runtime_for_source(runtime, is_remote)?;
@@ -1527,10 +1717,21 @@ fn execute_exact_dtype_clip_or_translate(
     out_fmt: &str,
 ) -> Result<Value, NativeGisError> {
     let output = &request.output_path;
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
     let _proj_ctx = runtime.create_proj_context()?;
 
-    let (width, height, band_count, dtypes, projection, out_transform, nodata, is_remote, stats) = unsafe {
+    let (
+        staging,
+        staging_file,
+        width,
+        height,
+        band_count,
+        dtypes,
+        projection,
+        out_transform,
+        nodata,
+        is_remote,
+        stats,
+    ) = unsafe {
         let (src_guard, is_remote) = open_raster_dataset_ro(runtime, &request.sources[0])?;
         let (full_width, full_height, src_band_count, projection, transform) =
             match read_dataset_georef(runtime, src_guard.raw()) {
@@ -1654,6 +1855,7 @@ fn execute_exact_dtype_clip_or_translate(
         }
         let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let (staging, staging_file) = StagingDirGuard::create(output)?;
         let staging_c = c_path(
             &staging_file,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -1750,6 +1952,8 @@ fn execute_exact_dtype_clip_or_translate(
         let dtypes = vec![dtype_label; raw_bands.len()];
         let band1_nodata = raw_bands.first().and_then(|(nd, _)| *nd);
         (
+            staging,
+            staging_file,
             out_w,
             out_h,
             raw_bands.len(),
@@ -1820,10 +2024,9 @@ fn execute_gdal_warp_operation(
     }
 
     let output = &request.output_path;
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
     let _proj_ctx = runtime.create_proj_context()?;
 
-    let is_remote = unsafe {
+    let (staging, staging_file, is_remote) = unsafe {
         let mut src_guards = Vec::with_capacity(request.sources.len());
         let mut any_remote = false;
         let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
@@ -1951,6 +2154,7 @@ fn execute_gdal_warp_operation(
             ));
         }
         let warp_opts_guard = GdalWarpOptionsGuard::new(warp_options, options_free);
+        let (staging, staging_file) = StagingDirGuard::create(output)?;
         let staging_c = c_path(
             &staging_file,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -1980,7 +2184,7 @@ fn execute_gdal_warp_operation(
         flush(out_guard.raw());
         drop(out_guard);
         drop(src_guards);
-        any_remote
+        (staging, staging_file, any_remote)
     };
 
     staging.promote_outputs(&staging_file, output, out_fmt)?;
@@ -2106,8 +2310,6 @@ pub(crate) fn process_raster_window(
         return execute_exact_dtype_clip_or_translate(runtime, request, &op, out_fmt);
     }
 
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
-
     let (out_values, width, height, mut out_transform, projection, out_nodata, is_remote) = unsafe {
         if matches!(op.as_str(), "ndvi" | "ndwi" | "nbr" | "band_math") {
             let (band_a_vals, w_a, h_a, tf_a, proj_a, nd_a, rem_a) = read_source_window_f32(
@@ -2203,6 +2405,7 @@ pub(crate) fn process_raster_window(
         }
         let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let (staging, staging_file) = StagingDirGuard::create(output)?;
         let output_c = c_path(
             &staging_file,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -2269,9 +2472,9 @@ pub(crate) fn process_raster_window(
         }
         let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
         flush(ds_guard.raw());
-        Ok::<_, NativeGisError>(())
+        Ok::<_, NativeGisError>((staging, staging_file))
     };
-    write_res?;
+    let (staging, staging_file) = write_res?;
     staging.promote_outputs(&staging_file, output, out_fmt)?;
 
     let mut min_val = f64::INFINITY;
@@ -2339,14 +2542,6 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     let rows = (y_max - y_min + 1) as c_int;
     let out_w = cols * 256;
     let out_h = rows * 256;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|_| {
-            error(
-                NativeGisErrorCode::DemReprojectionFailed,
-                "无法创建拼接 GeoTIFF 输出目录",
-            )
-        })?;
-    }
     let _proj_context = runtime.create_proj_context()?;
     let out_c = c_path(
         output_path,
@@ -2436,6 +2631,25 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             None
         };
 
+        // Create output parent dir ONLY after all driver/capability validations succeed.
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if fs::symlink_metadata(parent)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "拼接 GeoTIFF 输出父目录为符号链接，拒绝写入",
+                ));
+            }
+            fs::create_dir_all(parent).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "无法创建拼接 GeoTIFF 输出目录",
+                )
+            })?;
+        }
+
         // When exporting native COG, stitch into an uncompressed staging GTiff first so we
         // can invoke GDAL's native COG CreateCopy driver for true front-IFD layout without
         // double-compressing lossy JPEG/WEBP payloads.
@@ -2512,10 +2726,25 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             ) else {
                 continue;
             };
+            let allowed_driver_names = [
+                CString::new("PNG").expect("static GDAL driver"),
+                CString::new("JPEG").expect("static GDAL driver"),
+                CString::new("WEBP").expect("static GDAL driver"),
+                CString::new("GTiff").expect("static GDAL driver"),
+                CString::new("ENVI").expect("static GDAL driver"),
+            ];
+            let allowed_driver_ptrs = [
+                allowed_driver_names[0].as_ptr(),
+                allowed_driver_names[1].as_ptr(),
+                allowed_driver_names[2].as_ptr(),
+                allowed_driver_names[3].as_ptr(),
+                allowed_driver_names[4].as_ptr(),
+                std::ptr::null(),
+            ];
             let src_ds = open(
                 tile_c.as_ptr(),
                 GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-                std::ptr::null(),
+                allowed_driver_ptrs.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
             );
@@ -2761,10 +2990,25 @@ pub(crate) fn crop_and_upsample_subtile(
         let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
 
         let (bands, crop_w, crop_h, band_buffers) = {
+            let allowed_driver_names = [
+                CString::new("GTiff").expect("static GDAL driver"),
+                CString::new("PNG").expect("static GDAL driver"),
+                CString::new("JPEG").expect("static GDAL driver"),
+                CString::new("WEBP").expect("static GDAL driver"),
+                CString::new("ENVI").expect("static GDAL driver"),
+            ];
+            let allowed_driver_ptrs = [
+                allowed_driver_names[0].as_ptr(),
+                allowed_driver_names[1].as_ptr(),
+                allowed_driver_names[2].as_ptr(),
+                allowed_driver_names[3].as_ptr(),
+                allowed_driver_names[4].as_ptr(),
+                std::ptr::null(),
+            ];
             let src_ds = open(
                 tile_c.as_ptr(),
                 GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-                std::ptr::null(),
+                allowed_driver_ptrs.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
             );
@@ -3237,10 +3481,25 @@ pub(crate) fn render_raster_preview_png(
             *runtime.gdal_symbol::<GdalGetRasterNoDataValue>(b"GDALGetRasterNoDataValue\0")?;
         let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
 
+        let allowed_driver_names = [
+            CString::new("GTiff").expect("static GDAL driver"),
+            CString::new("JP2OpenJPEG").expect("static GDAL driver"),
+            CString::new("ENVI").expect("static GDAL driver"),
+            CString::new("PNG").expect("static GDAL driver"),
+            CString::new("JPEG").expect("static GDAL driver"),
+        ];
+        let allowed_driver_ptrs = [
+            allowed_driver_names[0].as_ptr(),
+            allowed_driver_names[1].as_ptr(),
+            allowed_driver_names[2].as_ptr(),
+            allowed_driver_names[3].as_ptr(),
+            allowed_driver_names[4].as_ptr(),
+            std::ptr::null(),
+        ];
         let ds = open(
             raster_c.as_ptr(),
             GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-            std::ptr::null(),
+            allowed_driver_ptrs.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
         );
@@ -3568,6 +3827,36 @@ mod tests {
             normalize_gdal_source_string("https://example.com/cog/dem.tif").unwrap();
         assert!(is_remote);
         assert_eq!(resolved, "/vsicurl/https://example.com/cog/dem.tif");
+        assert!(normalize_gdal_source_string("http://127.0.0.1/cog/dem.tif").is_err());
+        assert!(normalize_gdal_source_string("/vsicurl/http://169.254.169.254/latest").is_err());
+        assert!(normalize_gdal_source_string("https://127.0.0.1/secret.tif").is_err());
+        assert!(
+            normalize_gdal_source_string("/vsicurl/https://metadata.local/secret.tif").is_err()
+        );
+        let _guard = authorize_loopback_bridge_prefix("http://127.0.0.1:43210/tok123/");
+        let (bridged, br_remote) =
+            normalize_gdal_source_string("/vsicurl/http://127.0.0.1:43210/tok123/cog.tif").unwrap();
+        assert!(br_remote);
+        assert_eq!(bridged, "/vsicurl/http://127.0.0.1:43210/tok123/cog.tif");
+        assert!(ensure_bridged_remote_gdal_url(&bridged).is_ok());
+        assert!(
+            ensure_bridged_remote_gdal_url("/vsicurl/https://example.com/unbridged.tif").is_err()
+        );
+
+        // Reserved IPv4 / IPv6 & VRT rejection
+        let cgnat_ip: std::net::IpAddr = [100, 64, 0, 1].into();
+        let bench_ip: std::net::IpAddr = [198, 18, 0, 1].into();
+        let doc_ip: std::net::IpAddr = [192, 0, 2, 1].into();
+        let ietf_ip: std::net::IpAddr = [192, 0, 0, 1].into();
+        let zero_ip: std::net::IpAddr = [0, 0, 0, 1].into();
+        let class_e: std::net::IpAddr = [240, 0, 0, 1].into();
+        let v6_doc: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        for bad_ip in [
+            cgnat_ip, bench_ip, doc_ip, ietf_ip, zero_ip, class_e, v6_doc,
+        ] {
+            assert!(is_forbidden_gdal_ip(bad_ip), "must block {bad_ip}");
+        }
+        assert!(normalize_gdal_source_string("/tmp/evil_external.vrt").is_err());
     }
 
     #[test]

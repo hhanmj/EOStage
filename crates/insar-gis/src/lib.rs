@@ -34,7 +34,10 @@ pub use optical_clip::{
     OpticalSceneFailureRecord, OpticalSceneInput, OpticalSourceKind, TestGeoTiffReadU16,
     OPTICAL_MOSAIC_MAX_SCENES,
 };
-pub use stream_ops::{normalize_gdal_source_string, RasterPixelProbeRequest, RasterProcessRequest};
+pub use stream_ops::{
+    authorize_loopback_bridge_prefix, normalize_gdal_source_string, AuthorizedLoopbackBridgeGuard,
+    RasterPixelProbeRequest, RasterProcessRequest,
+};
 pub use vector_ops::VectorProcessRequest;
 
 pub use runtime::{
@@ -852,8 +855,14 @@ fn discovered_product_roots_with_candidates(
         } else {
             push_unique_path(&mut gis_candidates, env_path.join("runtime/gis"));
             push_unique_path(&mut gis_candidates, env_path.to_path_buf());
-            push_unique_path(&mut grid_candidates, env_path.join("runtime/vertical-grids"));
-            push_unique_path(&mut grid_candidates, env_path.join("runtime/gis/vertical-grids"));
+            push_unique_path(
+                &mut grid_candidates,
+                env_path.join("runtime/vertical-grids"),
+            );
+            push_unique_path(
+                &mut grid_candidates,
+                env_path.join("runtime/gis/vertical-grids"),
+            );
             push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
         }
     }
@@ -864,14 +873,17 @@ fn discovered_product_roots_with_candidates(
             push_unique_path(&mut grid_candidates, exe_grids);
         }
         if let Some(product_root) = exe_path.parent() {
-            push_unique_path(&mut grid_candidates, product_root.join("runtime/vertical-grids"));
-            push_unique_path(&mut grid_candidates, product_root.join("runtime/gis/vertical-grids"));
+            push_unique_path(
+                &mut grid_candidates,
+                product_root.join("runtime/vertical-grids"),
+            );
+            push_unique_path(
+                &mut grid_candidates,
+                product_root.join("runtime/gis/vertical-grids"),
+            );
             if product_root.file_name() == Some(std::ffi::OsStr::new("MacOS")) {
                 if let Some(contents) = product_root.parent() {
-                    push_unique_path(
-                        &mut gis_candidates,
-                        contents.join("Resources/runtime/gis"),
-                    );
+                    push_unique_path(&mut gis_candidates, contents.join("Resources/runtime/gis"));
                     push_unique_path(
                         &mut grid_candidates,
                         contents.join("Resources/runtime/vertical-grids"),
@@ -887,7 +899,10 @@ fn discovered_product_roots_with_candidates(
 
     if let Some(user_root) = user_data_root {
         push_unique_path(&mut gis_candidates, user_root.join("runtime/gis"));
-        push_unique_path(&mut grid_candidates, user_root.join("runtime/vertical-grids"));
+        push_unique_path(
+            &mut grid_candidates,
+            user_root.join("runtime/vertical-grids"),
+        );
         push_unique_path(
             &mut grid_candidates,
             user_root.join("runtime/gis/vertical-grids"),
@@ -1567,7 +1582,11 @@ mod tests {
         fs::create_dir_all(user_root.join("runtime/gis")).unwrap();
         fs::write(user_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
         fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
-        fs::write(user_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
+        fs::write(
+            user_root.join("runtime/vertical-grids/manifest.json"),
+            b"[]",
+        )
+        .unwrap();
 
         // 1. Exe dir has no runtime/gis -> falls back cleanly to user_root/runtime/gis
         let (gis_1, grid_1) = super::discovered_product_roots_with_candidates(

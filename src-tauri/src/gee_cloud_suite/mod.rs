@@ -252,6 +252,7 @@ pub fn build_gee_http_client(
     timeout_secs: u64,
 ) -> Result<reqwest::blocking::Client, String> {
     let mut builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(timeout_secs.clamp(10, 180)))
         .user_agent("EOStage-GeeCloudSuite/1.0");
@@ -335,12 +336,15 @@ fn parse_credential_payload(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
-        let token_uri = doc
+        let raw_token_uri = doc
             .get("token_uri")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| s.starts_with("https://"))
-            .unwrap_or(DEFAULT_TOKEN_URI);
+            .filter(|s| !s.is_empty());
+        let token_uri = match raw_token_uri {
+            Some(tu) => crate::geodata_tools::validate_gee_token_uri(tu)?,
+            None => DEFAULT_TOKEN_URI.to_owned(),
+        };
 
         // Case B1: Direct access_token JSON
         if let Some(tok) = doc
@@ -552,8 +556,7 @@ pub fn save_gee_credentials(
         raw_secret_input.trim(),
     );
 
-    // Save secret-free metadata file in app_data_dir
-    let _ = fs::create_dir_all(app_data_dir);
+    // Save secret-free metadata file in app_data_dir atomically (symlink-safe)
     let meta = json!({
         "configured": true,
         "project_id": parsed.project_id,
@@ -562,9 +565,10 @@ pub fn save_gee_credentials(
         "updated_at": now_epoch_secs(),
     });
     let meta_path = app_data_dir.join("gee_credentials.json");
-    let _ = fs::write(
+    let _ = crate::geodata_tools::atomic_write_bytes_exclusive(
         &meta_path,
-        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        &serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        "GEE_CRED_META",
     );
 
     // Invalidate token and quota caches so new key takes effect immediately
@@ -757,20 +761,26 @@ pub fn resolve_gee_access_token(
     let mut last_net_err: Option<String> = None;
 
     for retry_delay in retry_delays_ms {
-        match client
-            .post(&mat.token_uri)
-            .form(&[
+        match crate::geodata_tools::execute_ssrf_guarded_gee_post_form(
+            app_data_dir,
+            &mat.token_uri,
+            &[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", jwt.as_str()),
-            ])
-            .send()
-        {
+            ],
+            30,
+            "GEE_OAUTH_TOKEN_EXCHANGE",
+        ) {
             Ok(resp) => {
                 let st = resp.status().as_u16();
-                match resp.bytes() {
-                    Ok(bytes) => {
+                match crate::geodata_tools::read_text_response_bounded(
+                    resp,
+                    16 * 1024 * 1024,
+                    "GEE_OAUTH_RESPONSE",
+                ) {
+                    Ok(text) => {
                         status_code = st;
-                        raw_bytes = bytes.to_vec();
+                        raw_bytes = text.into_bytes();
                         last_net_err = None;
                         if let (502..=504, Some(delay_ms)) = (st, retry_delay) {
                             std::thread::sleep(Duration::from_millis(delay_ms));
@@ -1212,7 +1222,13 @@ fn gee_post_json(
         let status = resp.status();
         let status_u16 = status.as_u16();
         let resp_headers = resp.headers().clone();
-        let bytes = match resp.bytes() {
+        let bytes = match crate::geodata_tools::read_bytes_response_bounded(
+            resp,
+            16 * 1024 * 1024,
+            "GEE_API_JSON",
+            status.is_success(),
+            false,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 let wall_secs = call_t0.elapsed().as_secs_f64();
@@ -1281,7 +1297,13 @@ fn gee_post_bytes(
         let status = resp.status();
         let status_u16 = status.as_u16();
         let resp_headers = resp.headers().clone();
-        let bytes = match resp.bytes() {
+        let bytes = match crate::geodata_tools::read_bytes_response_bounded(
+            resp,
+            128 * 1024 * 1024,
+            "GEE_PIXELS",
+            status.is_success(),
+            false,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 let wall_secs = call_t0.elapsed().as_secs_f64();
@@ -1743,11 +1765,9 @@ pub fn store_gee_artifact(app_data_dir: &Path, record: GeeArtifactRecord) -> Str
         guard.insert(id.clone(), record.clone());
     }
     let dir = app_data_dir.join("gee_artifacts");
-    if fs::create_dir_all(&dir).is_ok() {
-        let path = dir.join(format!("{id}.json"));
-        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
-            let _ = fs::write(path, bytes);
-        }
+    let path = dir.join(format!("{id}.json"));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+        let _ = crate::geodata_tools::atomic_write_bytes_exclusive(&path, &bytes, "GEE_ARTIFACT");
     }
     id
 }

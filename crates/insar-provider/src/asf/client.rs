@@ -559,8 +559,8 @@ impl AsfHttpClient {
             .map(str::trim)
             .filter(|token| !token.is_empty())
             .collect();
-        let include_slc = level_tokens.is_empty()
-            || level_tokens.iter().any(|token| token.contains("SLC"));
+        let include_slc =
+            level_tokens.is_empty() || level_tokens.iter().any(|token| token.contains("SLC"));
         let include_grd = level_tokens.iter().any(|token| token.contains("GRD"));
         let mut collections: Vec<&'static str> = Vec::new();
         if include_slc {
@@ -582,7 +582,9 @@ impl AsfHttpClient {
                 .get(key)
                 .is_some_and(|value| !value.trim().is_empty())
         };
-        let has_specific_grd_level = level_tokens.iter().any(|token| *token != "SLC" && *token != "GRD");
+        let has_specific_grd_level = level_tokens
+            .iter()
+            .any(|token| *token != "SLC" && *token != "GRD");
         let has_post_filter = has_non_empty_param("polarization")
             || has_non_empty_param("beamMode")
             || has_non_empty_param("flightDirection")
@@ -2025,8 +2027,12 @@ fn cmr_feature_matches_asf_params(
     if let Some(raw_orbit) = params.get("relativeOrbit") {
         let has_tokens = raw_orbit.split(',').any(|t| !t.trim().is_empty());
         if has_tokens {
-            let actual = feature_u64_property(&feature.properties, &["relativeOrbit", "pathNumber"]);
-            if !actual.and_then(|v| matches_numeric_spec(raw_orbit, v)).unwrap_or(false) {
+            let actual =
+                feature_u64_property(&feature.properties, &["relativeOrbit", "pathNumber"]);
+            if !actual
+                .and_then(|v| matches_numeric_spec(raw_orbit, v))
+                .unwrap_or(false)
+            {
                 return false;
             }
         }
@@ -2037,7 +2043,10 @@ fn cmr_feature_matches_asf_params(
         if has_tokens {
             let actual =
                 feature_u64_property(&feature.properties, &["frameNumber", "frame", "asfFrame"]);
-            if !actual.and_then(|v| matches_numeric_spec(raw_frame, v)).unwrap_or(false) {
+            if !actual
+                .and_then(|v| matches_numeric_spec(raw_frame, v))
+                .unwrap_or(false)
+            {
                 return false;
             }
         }
@@ -2060,9 +2069,9 @@ fn cmr_feature_matches_asf_params(
             if actual.is_empty() {
                 return false;
             }
-            let matched = wanted.iter().any(|w| {
-                w == &actual || (w == "SENTINEL-1" && actual.starts_with("SENTINEL-1"))
-            });
+            let matched = wanted
+                .iter()
+                .any(|w| w == &actual || (w == "SENTINEL-1" && actual.starts_with("SENTINEL-1")));
             if !matched {
                 return false;
             }
@@ -2156,10 +2165,7 @@ mod cmr_fallback_tests {
             Some("ASCENDING")
         );
         assert_eq!(
-            feature
-                .properties
-                .get("pathNumber")
-                .and_then(Value::as_u64),
+            feature.properties.get("pathNumber").and_then(Value::as_u64),
             Some(128)
         );
         assert_eq!(
@@ -2237,18 +2243,15 @@ mod cmr_fallback_tests {
             "attribute[]".to_string(),
             "string,ASCENDING_DESCENDING,DESCENDING".to_string()
         )));
-        assert!(built.contains(&(
-            "attribute[]".to_string(),
-            "int,PATH_NUMBER,128".to_string()
-        )));
-        assert!(built.contains(&(
-            "attribute[]".to_string(),
-            "int,FRAME_NUMBER,74".to_string()
-        )));
+        assert!(built.contains(&("attribute[]".to_string(), "int,PATH_NUMBER,128".to_string())));
+        assert!(built.contains(&("attribute[]".to_string(), "int,FRAME_NUMBER,74".to_string())));
 
         let range_params = BTreeMap::from([
             ("processingLevel".to_string(), "SLC".to_string()),
-            ("flightDirection".to_string(), "ASCENDING,DESCENDING".to_string()),
+            (
+                "flightDirection".to_string(),
+                "ASCENDING,DESCENDING".to_string(),
+            ),
             ("relativeOrbit".to_string(), "120-130".to_string()),
         ]);
         let (range_built, _, _, _) =
@@ -2316,10 +2319,16 @@ mod cmr_fallback_tests {
                 let req = String::from_utf8_lossy(&buf[..total]);
                 let first_line = req.lines().next().unwrap_or("").to_string();
                 let body = if first_line.contains("page_num=2") {
-                    seen_pages_srv.lock().unwrap().push("page_num=2".to_string());
+                    seen_pages_srv
+                        .lock()
+                        .unwrap()
+                        .push("page_num=2".to_string());
                     serde_json::json!({ "items": page2_items }).to_string()
                 } else {
-                    seen_pages_srv.lock().unwrap().push("page_num=1".to_string());
+                    seen_pages_srv
+                        .lock()
+                        .unwrap()
+                        .push("page_num=1".to_string());
                     serde_json::json!({ "items": page1_items }).to_string()
                 };
                 let resp = format!(
@@ -2336,7 +2345,10 @@ mod cmr_fallback_tests {
         let client = AsfHttpClient::with_test_endpoints(endpoints, HttpLimits::default()).unwrap();
         let params = BTreeMap::from([
             ("processingLevel".to_string(), "SLC".to_string()),
-            ("flightDirection".to_string(), "ASCENDING,DESCENDING".to_string()),
+            (
+                "flightDirection".to_string(),
+                "ASCENDING,DESCENDING".to_string(),
+            ),
             ("relativeOrbit".to_string(), "120-130".to_string()),
             ("platform".to_string(), "S1A".to_string()),
             ("maxResults".to_string(), "5".to_string()),

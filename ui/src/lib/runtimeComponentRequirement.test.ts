@@ -177,3 +177,19 @@ test("resolveRegistryPackageForHost selects matching platform_packages entry fir
     size: 100,
   });
 });
+
+test("resolveComponentEstimatedDiskBytes distinguishes darwin-arm64 from windows hosts", async () => {
+  const { resolveComponentEstimatedDiskBytes } = await import("./runtimeComponentRequirement.ts");
+  assert.equal(
+    resolveComponentEstimatedDiskBytes("native-gis-runtime", null, null, "darwin-arm64"),
+    45_700_000,
+  );
+  assert.equal(
+    resolveComponentEstimatedDiskBytes("native-gis-runtime", null, null, "macos-aarch64"),
+    45_700_000,
+  );
+  assert.equal(
+    resolveComponentEstimatedDiskBytes("native-gis-runtime", null, null, "windows-x86_64"),
+    82_000_000,
+  );
+});

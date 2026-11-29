@@ -434,6 +434,8 @@ export const mapWorkbench = {
     enmapSearchOnlyNotice: "DLR EnMAP L2A 仅支持公开目录检索；原始影像归档受 DLR EOC CAS 单点登录保护，请前往 https://eoweb.dlr.de 门户登录下载。",
     dataAlreadyExistsInDir: "该数据已存在于目标目录 ({dir})，无需重复下载",
     dedicatedDownloadSaved: "{source}：已加入下载中心并落盘至 {path}",
+    taskRecordSaveFailed: "下载记录写入失败",
+    downloadSavedButRecordFailed: "{base}（任务记录未能保存：{error}）",
     authHintEarthdataScience: " · 点击行内下载可拉取原始科学影像（需 NASA Earthdata 账号）",
     authHintDlrEnmap: " · 仅支持公开目录检索（原始影像受 DLR EOC CAS 保护，请前往 https://eoweb.dlr.de 下载）",
     authHintNisarOrbit: " · 点击行内下载可拉取 .xml 轨道历书（需 NASA Earthdata 账号）",

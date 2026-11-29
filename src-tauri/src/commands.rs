@@ -271,7 +271,9 @@ pub fn shell_window_toggle_maximize(
             });
 
         if is_currently_zoomed {
-            let _ = window.unmaximize();
+            if window.is_maximized().unwrap_or(false) {
+                let _ = window.unmaximize();
+            }
             let cached = saved.0.lock().ok().and_then(|mut guard| guard.take());
             let (restore_pos, restore_size) = if let Some((p, s)) = cached.filter(|(_, s)| {
                 work_area.is_none_or(|wa| {
@@ -5257,9 +5259,13 @@ pub async fn application_runtime_component_uninstall(
     let app = window.app_handle().clone();
     let trimmed_id = component_id.trim().to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        let result = crate::application::uninstall_runtime_component(&trimmed_id).map_err(|err| {
-            ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_UNINSTALL_FAILED", err)
-        })?;
+        let result =
+            crate::application::uninstall_runtime_component(&trimmed_id).map_err(|err| {
+                ShellError::application_service_with_context(
+                    "V3_RUNTIME_COMPONENT_UNINSTALL_FAILED",
+                    err,
+                )
+            })?;
         if matches!(
             trimmed_id.as_str(),
             "native-gis-runtime" | "vertical-grid-egm96" | "vertical-grid-egm2008"
@@ -5424,16 +5430,19 @@ pub async fn application_custom_connector_probe_tools(
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        let connector =
-            crate::application::resolve_connector_for_probe_at(&app_data, &rt_plugins, &connector_id)
-                .map_err(|err| {
-                    let code = if err.starts_with("PLUGIN_DISABLED:") {
-                        "PLUGIN_DISABLED"
-                    } else {
-                        "V3_CONNECTOR_NOT_FOUND"
-                    };
-                    ShellError::application_service_with_context(code, err)
-                })?;
+        let connector = crate::application::resolve_connector_for_probe_at(
+            &app_data,
+            &rt_plugins,
+            &connector_id,
+        )
+        .map_err(|err| {
+            let code = if err.starts_with("PLUGIN_DISABLED:") {
+                "PLUGIN_DISABLED"
+            } else {
+                "V3_CONNECTOR_NOT_FOUND"
+            };
+            ShellError::application_service_with_context(code, err)
+        })?;
         crate::mcp_client::invalidate_connector_cache(Some(&connector.id));
         Ok(crate::mcp_client::probe_connector_tools(&connector))
     })
@@ -5591,11 +5600,13 @@ pub async fn clear_disposable_caches(
 #[tauri::command]
 pub async fn application_gis_raster_inspect(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
     request: crate::geodata_tools::GisRasterInspectRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::geodata_tools::execute_gis_raster_inspect(&request).map_err(|err| {
+        crate::geodata_tools::execute_gis_raster_inspect(&app_data, &request).map_err(|err| {
             ShellError::application_service_with_context("V3_GIS_RASTER_INSPECT_FAILED", err)
         })
     })
@@ -5606,11 +5617,13 @@ pub async fn application_gis_raster_inspect(
 #[tauri::command]
 pub async fn application_gis_raster_pixel_probe(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
     request: insar_gis::RasterPixelProbeRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::geodata_tools::execute_gis_raster_pixel_probe(&request).map_err(|err| {
+        crate::geodata_tools::execute_gis_raster_pixel_probe(&app_data, &request).map_err(|err| {
             ShellError::application_service_with_context("V3_GIS_RASTER_PIXEL_PROBE_FAILED", err)
         })
     })
@@ -5621,11 +5634,13 @@ pub async fn application_gis_raster_pixel_probe(
 #[tauri::command]
 pub async fn application_gis_raster_process(
     window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
     request: insar_gis::RasterProcessRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    let app_data = crate::application::resolve_app_data_dir(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::geodata_tools::execute_gis_raster_process(&request).map_err(|err| {
+        crate::geodata_tools::execute_gis_raster_process(&app_data, &request).map_err(|err| {
             ShellError::application_service_with_context("V3_GIS_RASTER_PROCESS_FAILED", err)
         })
     })
@@ -9546,8 +9561,7 @@ pub fn dispatch_macos_cdp_command(
             }
         }
         "application_runtime_component_uninstall" => {
-            let arg_component_id: String =
-                extract_cdp_arg(args, "component_id", "componentId")?;
+            let arg_component_id: String = extract_cdp_arg(args, "component_id", "componentId")?;
             match tauri::async_runtime::block_on(application_runtime_component_uninstall(
                 window.clone(),
                 arg_component_id,
@@ -9768,6 +9782,7 @@ pub fn dispatch_macos_cdp_command(
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_gis_raster_inspect(
                 window.clone(),
+                app.state::<ApplicationServiceState>(),
                 arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
@@ -9783,6 +9798,7 @@ pub fn dispatch_macos_cdp_command(
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_gis_raster_pixel_probe(
                 window.clone(),
+                app.state::<ApplicationServiceState>(),
                 arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
@@ -9798,6 +9814,7 @@ pub fn dispatch_macos_cdp_command(
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_gis_raster_process(
                 window.clone(),
+                app.state::<ApplicationServiceState>(),
                 arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(

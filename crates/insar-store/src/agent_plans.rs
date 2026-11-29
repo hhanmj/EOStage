@@ -179,7 +179,10 @@ pub struct AgentApprovalRow {
 }
 
 impl TaskStore {
-    pub fn save_agent_plan(&mut self, row: &AgentPlanRow) -> Result<(), StoreError> {
+    fn insert_agent_plan_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        row: &AgentPlanRow,
+    ) -> Result<(), StoreError> {
         let value: serde_json::Value = serde_json::from_str(&row.plan_json)
             .map_err(|_| StoreError::invalid("agent plan JSON invalid"))?;
         let canonical = serde_json::to_string(&value)
@@ -192,11 +195,42 @@ impl TaskStore {
                 "agent plan hash must match canonical JSON",
             ));
         }
-        self.connection.execute(
+        tx.execute(
             "INSERT INTO agent_plans(plan_id,session_id,run_id,created_at,model_route,plan_json,plan_hash,max_tier,status,expires_at,store_revision_seen) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![row.plan_id, row.session_id, row.run_id, row.created_at, row.model_route, row.plan_json, row.plan_hash, row.max_tier, row.status, row.expires_at, row.store_revision_seen],
         )?;
         Ok(())
+    }
+
+    pub fn save_agent_plan(&mut self, row: &AgentPlanRow) -> Result<(), StoreError> {
+        let tx = self.connection.transaction()?;
+        Self::insert_agent_plan_in_tx(&tx, row)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves a proposed agent plan and records its approval/rejection inside one
+    /// atomic SQLite transaction so failures can never strand orphan `'proposed'` rows.
+    pub fn save_and_decide_agent_plan_atomic(
+        &mut self,
+        row: &AgentPlanRow,
+        approval: &AgentApprovalRow,
+        current_revision: i64,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::insert_agent_plan_in_tx(&tx, row)?;
+        Self::decide_plan_in_tx(
+            tx,
+            approval,
+            &row.plan_hash,
+            None,
+            current_revision,
+            now,
+            false,
+        )
     }
 
     pub fn agent_plan(&self, plan_id: &str) -> Result<Option<AgentPlanRow>, StoreError> {
@@ -246,6 +280,26 @@ impl TaskStore {
         now: &str,
     ) -> Result<(), StoreError> {
         let tx = self.connection.transaction()?;
+        Self::decide_plan_in_tx(
+            tx,
+            approval,
+            expected_hash,
+            rewritten_json,
+            current_revision,
+            now,
+            true,
+        )
+    }
+
+    fn decide_plan_in_tx(
+        tx: rusqlite::Transaction<'_>,
+        approval: &AgentApprovalRow,
+        expected_hash: &str,
+        rewritten_json: Option<&str>,
+        current_revision: i64,
+        now: &str,
+        commit_on_expire: bool,
+    ) -> Result<(), StoreError> {
         let plan: Option<(String,String,i64,String,i64)> = tx.query_row("SELECT plan_hash,plan_json,store_revision_seen,expires_at,max_tier FROM agent_plans WHERE plan_id=?1 AND status IN ('draft','proposed')", [&approval.plan_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
         let Some((hash, json, seen, expiry, max_tier)) = plan else {
             return Err(StoreError::NotFound);
@@ -271,11 +325,13 @@ impl TaskStore {
             || expiry.as_str() <= now
             || json.is_empty()
         {
-            tx.execute(
-                "UPDATE agent_plans SET status='expired' WHERE plan_id=?1",
-                [&approval.plan_id],
-            )?;
-            tx.commit()?;
+            if commit_on_expire {
+                tx.execute(
+                    "UPDATE agent_plans SET status='expired' WHERE plan_id=?1",
+                    [&approval.plan_id],
+                )?;
+                tx.commit()?;
+            }
             return Err(StoreError::RevisionConflict);
         }
         match rewritten_json {

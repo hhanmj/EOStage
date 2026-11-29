@@ -231,8 +231,7 @@ fn macos_integration_tests_isolate_credentials_to_temp_vault_without_keychain() 
     };
 
     assert!(
-        std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH")
-            .is_none_or(|v| v.is_empty()),
+        std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH").is_none_or(|v| v.is_empty()),
         "test must verify automatic integration-test isolation without env override"
     );
     assert_eq!(desktop_cdse_status(), "none");

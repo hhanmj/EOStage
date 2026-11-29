@@ -718,9 +718,8 @@ fn dem_command_carries_exact_aoi_identity_and_derives_windows_in_application_ser
     assert!(command.contains("StandaloneDemAoiTaskRequest"));
     assert!(!command.contains("StandaloneDemTaskRequest"));
     assert!(application.contains("self.service.create_standalone_dem_aoi_task(request)"));
-    assert!(application.contains(
-        "\"dem_finalize_windows\" => native_dem_finalize_windows(&engine, &payload)"
-    ));
+    assert!(application
+        .contains("\"dem_finalize_windows\" => native_dem_finalize_windows(&engine, &payload)"));
     assert!(application.contains(".merge_antimeridian_dem(&inputs[0], &inputs[1], &merged_input)"));
 }
 

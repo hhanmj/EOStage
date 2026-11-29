@@ -12,9 +12,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::geodata_tools::{
-    build_http_client_with_timeout, is_valid_tile_image_bytes, OpenGeodataQueryRequest,
-    EOSTAGE_TILE_USER_AGENT,
+    atomic_write_bytes_exclusive, execute_ssrf_guarded_get, is_valid_tile_image_bytes,
+    read_bytes_response_bounded, read_json_response_bounded, OpenGeodataQueryRequest,
 };
+#[cfg(test)]
+use crate::geodata_tools::{build_http_client_with_timeout, EOSTAGE_TILE_USER_AGENT};
 
 pub(crate) const WAYBACK_CONFIG_URL: &str =
     "https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com/waybackconfig.json";
@@ -257,37 +259,11 @@ fn cascade_layers_from(primary: u32) -> Vec<u32> {
     out
 }
 
-/// Writes JSON atomically and overwrites an existing destination cleanly on Windows and Unix.
+/// Writes JSON atomically using an exclusive temp handle and symlink-safe atomic rename.
 fn atomic_write_json<T: Serialize>(dest: &Path, payload: &T) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("WAYBACK_CACHE_MKDIR_FAILED: {e}"))?;
-    }
     let bytes = serde_json::to_vec_pretty(payload)
         .map_err(|e| format!("WAYBACK_CACHE_SERIALIZE_FAILED: {e}"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
-        std::process::id(),
-        nanos
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(|e| format!("WAYBACK_CACHE_WRITE_FAILED: {e}"))?;
-    if let Err(first_err) = fs::rename(&tmp_path, dest) {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-        }
-        if let Err(second_err) = fs::rename(&tmp_path, dest) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "WAYBACK_CACHE_RENAME_FAILED: {first_err}; retry={second_err}"
-            ));
-        }
-    }
-    Ok(())
+    atomic_write_bytes_exclusive(dest, &bytes, "WAYBACK_CACHE")
 }
 
 fn extract_yyyy_mm_dd(text: &str) -> String {
@@ -387,13 +363,21 @@ pub(crate) fn get_wayback_versions(
         }
     }
 
-    let client = build_http_client_with_timeout(app_data_dir, 25)?;
-    let fetched = client
-        .get(WAYBACK_CONFIG_URL)
-        .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json::<Value>());
+    let fetched = execute_ssrf_guarded_get(
+        app_data_dir,
+        WAYBACK_CONFIG_URL,
+        None,
+        None,
+        None,
+        false,
+        25,
+        "WAYBACK_VERSIONS",
+    )
+    .and_then(|r| {
+        r.error_for_status()
+            .map_err(|e| format!("WAYBACK_VERSIONS_HTTP_ERROR: {e}"))
+    })
+    .and_then(|r| read_json_response_bounded(r, 8 * 1024 * 1024, "WAYBACK_VERSIONS"));
 
     match fetched {
         Ok(json_val) => {
@@ -655,7 +639,6 @@ pub(crate) fn probe_wayback_max_zoom(
             .ok_or_else(|| "WAYBACK_VERSIONS_EMPTY: 无法获取默认 Wayback 版本".to_owned())?
     };
 
-    let client = build_http_client_with_timeout(app_data_dir, 12)?;
     let mut saw_not_found = false;
     let mut network_errors = 0usize;
     let mut last_error_msg = String::new();
@@ -663,15 +646,26 @@ pub(crate) fn probe_wayback_max_zoom(
     for z in (1..=20u32).rev() {
         let (tx, ty) = lon_lat_to_tile(center_lon, center_lat, z);
         let url = wayback_tile_url(&resolved_id, z, tx, ty);
-        match client
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
-            .send()
-        {
+        match execute_ssrf_guarded_get(
+            app_data_dir,
+            &url,
+            None,
+            None,
+            None,
+            false,
+            12,
+            "WAYBACK_PROBE",
+        ) {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 200 || code == 206 {
-                    match resp.bytes() {
+                    match read_bytes_response_bounded(
+                        resp,
+                        4 * 1024 * 1024,
+                        "WAYBACK_PROBE",
+                        true,
+                        false,
+                    ) {
                         Ok(bytes) if !bytes.is_empty() && is_valid_tile_image_bytes(&bytes) => {
                             return Ok(json!({
                                 "ok": true,
@@ -688,7 +682,7 @@ pub(crate) fn probe_wayback_max_zoom(
                         }
                         Err(e) => {
                             network_errors += 1;
-                            last_error_msg = e.to_string();
+                            last_error_msg = e;
                         }
                     }
                 } else if code == 404 || code == 204 || code == 400 {
@@ -759,7 +753,7 @@ enum MetadataQueryOutcome {
 }
 
 fn query_metadata_layer_once(
-    client: &reqwest::blocking::Client,
+    app_data_dir: &Path,
     validated_base: &Url,
     layer_id: u32,
     bbox: [f64; 4],
@@ -799,17 +793,45 @@ fn query_metadata_layer_once(
         ),
         ("outSR", "3857"),
     ];
+    query_url.query_pairs_mut().extend_pairs(params);
 
     for attempt in 0..3usize {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(150 * attempt as u64));
         }
-        match client
-            .get(query_url.clone())
-            .query(&params)
-            .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
-            .send()
-        {
+        #[cfg(test)]
+        let resp_res = if query_url.scheme() == "http" {
+            build_http_client_with_timeout(app_data_dir, METADATA_TIMEOUT_SECS).and_then(|c| {
+                c.get(query_url.clone())
+                    .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
+                    .send()
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            execute_ssrf_guarded_get(
+                app_data_dir,
+                query_url.as_str(),
+                None,
+                None,
+                None,
+                false,
+                METADATA_TIMEOUT_SECS,
+                "WAYBACK_META",
+            )
+        };
+        #[cfg(not(test))]
+        let resp_res = execute_ssrf_guarded_get(
+            app_data_dir,
+            query_url.as_str(),
+            None,
+            None,
+            None,
+            false,
+            METADATA_TIMEOUT_SECS,
+            "WAYBACK_META",
+        );
+
+        match resp_res {
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code >= 500 {
@@ -821,7 +843,7 @@ fn query_metadata_layer_once(
                 if !resp.status().is_success() {
                     return MetadataQueryOutcome::TransientError(format!("HTTP {code}"));
                 }
-                match resp.json::<Value>() {
+                match read_json_response_bounded(resp, 16 * 1024 * 1024, "WAYBACK_META") {
                     Ok(body) => {
                         if let Some(err_obj) = body.get("error") {
                             let err_code = err_obj["code"].as_i64().unwrap_or(0);
@@ -984,20 +1006,6 @@ fn run_wayback_scan_worker(
         }
     }
 
-    let client = match build_http_client_with_timeout(&app_data_dir, METADATA_TIMEOUT_SECS) {
-        Ok(c) => c,
-        Err(err) => {
-            if let Ok(mut guard) = scan_jobs().lock() {
-                if let Some(job) = guard.get_mut(&scan_id) {
-                    job.status = "failed".to_owned();
-                    job.error = Some(err);
-                    job.updated_at = Instant::now();
-                }
-            }
-            return;
-        }
-    };
-
     // Determine effective metadata layer with L3 -> L4 -> L5 auto-cascade on the newest release.
     let primary_layer = select_layer_for_zoom(zoom);
     let mut effective_layer = primary_layer;
@@ -1008,7 +1016,7 @@ fn run_wayback_scan_worker(
                 if cancel_flag.load(Ordering::Acquire) {
                     break;
                 }
-                match query_metadata_layer_once(&client, &valid_url, candidate, bbox, false) {
+                match query_metadata_layer_once(&app_data_dir, &valid_url, candidate, bbox, false) {
                     MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
                         effective_layer = candidate;
                         used_fallback_layer = candidate != primary_layer;
@@ -1042,60 +1050,51 @@ fn run_wayback_scan_worker(
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
-            scope.spawn(|| {
-                let Ok(w_client) =
-                    build_http_client_with_timeout(&app_data_dir, METADATA_TIMEOUT_SECS)
-                else {
-                    return;
-                };
-                loop {
-                    if cancel_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
-                        break;
-                    }
-                    let ver = target_versions[idx].clone();
-                    let is_blacklisted = dead_metadata_services()
-                        .lock()
-                        .map(|d| d.contains(&ver.metadata_layer_url))
-                        .unwrap_or(false);
-                    let (feats, dead_hit) = if is_blacklisted || ver.metadata_layer_url.is_empty() {
-                        (Vec::new(), is_blacklisted)
-                    } else if let Ok(valid_url) =
-                        validate_metadata_layer_url(&ver.metadata_layer_url)
-                    {
-                        match query_metadata_layer_once(
-                            &w_client,
-                            &valid_url,
-                            effective_layer,
-                            bbox,
-                            return_geom,
-                        ) {
-                            MetadataQueryOutcome::Features(f) => (f, false),
-                            MetadataQueryOutcome::DeadService5xx(_) => {
-                                if let Ok(mut dead) = dead_metadata_services().lock() {
-                                    dead.insert(ver.metadata_layer_url.clone());
-                                }
-                                (Vec::new(), true)
+            scope.spawn(|| loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let ver = target_versions[idx].clone();
+                let is_blacklisted = dead_metadata_services()
+                    .lock()
+                    .map(|d| d.contains(&ver.metadata_layer_url))
+                    .unwrap_or(false);
+                let (feats, dead_hit) = if is_blacklisted || ver.metadata_layer_url.is_empty() {
+                    (Vec::new(), is_blacklisted)
+                } else if let Ok(valid_url) = validate_metadata_layer_url(&ver.metadata_layer_url) {
+                    match query_metadata_layer_once(
+                        &app_data_dir,
+                        &valid_url,
+                        effective_layer,
+                        bbox,
+                        return_geom,
+                    ) {
+                        MetadataQueryOutcome::Features(f) => (f, false),
+                        MetadataQueryOutcome::DeadService5xx(_) => {
+                            if let Ok(mut dead) = dead_metadata_services().lock() {
+                                dead.insert(ver.metadata_layer_url.clone());
                             }
-                            MetadataQueryOutcome::TransientError(_) => (Vec::new(), false),
+                            (Vec::new(), true)
                         }
-                    } else {
-                        (Vec::new(), false)
-                    };
-
-                    if let Ok(mut out) = raw_results.lock() {
-                        out.push((idx, ver, feats, dead_hit));
+                        MetadataQueryOutcome::TransientError(_) => (Vec::new(), false),
                     }
-                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if done == total || done.is_multiple_of(4) {
-                        if let Ok(mut jobs) = scan_jobs().lock() {
-                            if let Some(job) = jobs.get_mut(&scan_id) {
-                                job.completed = done;
-                                job.updated_at = Instant::now();
-                            }
+                } else {
+                    (Vec::new(), false)
+                };
+
+                if let Ok(mut out) = raw_results.lock() {
+                    out.push((idx, ver, feats, dead_hit));
+                }
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if done == total || done.is_multiple_of(4) {
+                    if let Ok(mut jobs) = scan_jobs().lock() {
+                        if let Some(job) = jobs.get_mut(&scan_id) {
+                            job.completed = done;
+                            job.updated_at = Instant::now();
                         }
                     }
                 }
@@ -1259,6 +1258,15 @@ pub(crate) fn handle_wayback_dataset(
     dataset: &str,
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
+    let allowed_tools: &[&str] = match dataset {
+        "esri_wayback_versions" | "esri_wayback_probe_zoom" | "esri_wayback_scan_start" => {
+            &["search", "preview"]
+        }
+        "esri_wayback_scan_status" => &["search", "status"],
+        "esri_wayback_scan_cancel" => &["cancel"],
+        _ => &["search"],
+    };
+    crate::geodata_tools::validate_supported_tool_name(req, allowed_tools, dataset)?;
     match dataset {
         "esri_wayback_versions" => {
             let force_refresh = req
@@ -1666,9 +1674,8 @@ mod tests {
 
         let tmp_dir = std::env::temp_dir().join(format!("wb_retry_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
-        let client = build_http_client_with_timeout(&tmp_dir, 10).unwrap();
         let url = validate_metadata_layer_url(&format!("http://{addr}/MapServer")).unwrap();
-        let out = query_metadata_layer_once(&client, &url, 4, [117.1, 31.8, 117.2, 31.9], false);
+        let out = query_metadata_layer_once(&tmp_dir, &url, 4, [117.1, 31.8, 117.2, 31.9], false);
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&tmp_dir);
 

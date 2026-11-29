@@ -395,6 +395,27 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: string;
       ovAddresses: string;
       ovBase: string;
+      jrcRecurrence: string;
+      jrcTransitions: string;
+      alosLinci: string;
+      igsEsa: string;
+      era5ModeSingle: string;
+      era5ModeRange: string;
+      era5ObsDate: string;
+      era5UtcHourLabel: string;
+      era5DailyHourHint: string;
+      singleObsDate: string;
+      globalNoAoiHint: string;
+      yearRangeStart: string;
+      yearRangeEnd: string;
+      trackLabel: string;
+      trackPlaceholder: string;
+      frameLabel: string;
+      framePlaceholder: string;
+      eqMinMagLabel: string;
+      eqMaxMagLabel: string;
+      eqMaxDepthLabel: string;
+      optionalPlaceholder: string;
     };
   }
 > = {
@@ -791,6 +812,27 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · 行政边界划分",
       ovAddresses: "addresses · 开源门址数据",
       ovBase: "base · 地表水系与土地基础要素",
+      jrcRecurrence: "recurrence · 年际地表水复现频率 (%)",
+      jrcTransitions: "transitions · 1984-2021 水体类型演变转移",
+      alosLinci: "linci · 局部入射角 (Local Incidence Angle)",
+      igsEsa: "ESA (欧空局快速/最终电离层)",
+      era5ModeSingle: "指定日期 + UTC 整点时刻",
+      era5ModeRange: "时间段序列",
+      era5ObsDate: "观测日期 (UTC)",
+      era5UtcHourLabel: "UTC 整点时刻 (00:00–23:00)",
+      era5DailyHourHint: "已选「日汇总 (Daily Summary)」，整天合并输出不区分单小时整点。",
+      singleObsDate: "观测日期",
+      globalNoAoiHint: "当前数据源为全球统一格网/历书产品，无需划定局部研究区 AOI。",
+      yearRangeStart: "起始年份",
+      yearRangeEnd: "结束年份",
+      trackLabel: "轨道 Path / Track（可选）",
+      trackPlaceholder: "例如 142（留空不限）",
+      frameLabel: "景号 Frame（可选）",
+      framePlaceholder: "例如 104 / 104A_05298_131313",
+      eqMinMagLabel: "最小震级 (Mw ≥)",
+      eqMaxMagLabel: "最大震级（可选）",
+      eqMaxDepthLabel: "最大震源深度 km（可选）",
+      optionalPlaceholder: "留空不限",
     },
   },
   en: {
@@ -1186,6 +1228,27 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · Administrative Boundaries",
       ovAddresses: "addresses · Open Address Points",
       ovBase: "base · Land & Hydrography Base Layers",
+      jrcRecurrence: "recurrence · Inter-Annual Water Recurrence (%)",
+      jrcTransitions: "transitions · Water Class Transitions (1984-2021)",
+      alosLinci: "linci · Local Incidence Angle",
+      igsEsa: "ESA (ESA Rapid/Final GIM)",
+      era5ModeSingle: "Single Date + UTC Hour",
+      era5ModeRange: "Date Range Series",
+      era5ObsDate: "Observation Date (UTC)",
+      era5UtcHourLabel: "UTC Hour (00:00–23:00)",
+      era5DailyHourHint: "Daily Summary outputs daily aggregates without per-hour slicing.",
+      singleObsDate: "Observation Date",
+      globalNoAoiHint: "Global grid/ephemeris product — no local AOI boundary required.",
+      yearRangeStart: "Start Year",
+      yearRangeEnd: "End Year",
+      trackLabel: "Track / Path (Optional)",
+      trackPlaceholder: "e.g. 142 (blank = all)",
+      frameLabel: "Frame ID (Optional)",
+      framePlaceholder: "e.g. 104 / 104A_05298_131313",
+      eqMinMagLabel: "Min Magnitude (Mw ≥)",
+      eqMaxMagLabel: "Max Magnitude (Optional)",
+      eqMaxDepthLabel: "Max Depth km (Optional)",
+      optionalPlaceholder: "Optional",
     },
   },
   ja: {
@@ -1581,6 +1644,27 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · 行政区画境界",
       ovAddresses: "addresses · オープン住所データ",
       ovBase: "base · 水系・基盤土地地物",
+      jrcRecurrence: "recurrence · 年間水域再現頻度 (%)",
+      jrcTransitions: "transitions · 水域遷移クラス (1984-2021)",
+      alosLinci: "linci · 局所入射角 (Local Incidence Angle)",
+      igsEsa: "ESA (ESA 高速・最終電離圏)",
+      era5ModeSingle: "日付 + UTC 正時指定",
+      era5ModeRange: "期間指定（連続時系列）",
+      era5ObsDate: "観測日 (UTC)",
+      era5UtcHourLabel: "UTC 正時 (00:00–23:00)",
+      era5DailyHourHint: "日別集計 (Daily Summary) は時間帯指定なしで日単位出力します。",
+      singleObsDate: "観測日",
+      globalNoAoiHint: "全地球グリッド／軌道暦製品のため、ローカル AOI 範囲は不要です。",
+      yearRangeStart: "開始年",
+      yearRangeEnd: "終了年",
+      trackLabel: "軌道 Track / Path（任意）",
+      trackPlaceholder: "例: 142（空欄＝全軌道）",
+      frameLabel: "フレーム ID（任意）",
+      framePlaceholder: "例: 104 / 104A_05298_131313",
+      eqMinMagLabel: "最小マグニチュード (Mw ≥)",
+      eqMaxMagLabel: "最大マグニチュード（任意）",
+      eqMaxDepthLabel: "最大震源深さ km（任意）",
+      optionalPlaceholder: "任意（空欄可）",
     },
   },
 };

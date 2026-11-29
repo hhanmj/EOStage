@@ -130,10 +130,7 @@ fn delete_turn_attachments_dir(dir: &Path) -> Result<(), HostError> {
         let ft = entry.file_type()?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if ft.is_symlink()
-            || !ft.is_file()
-            || parse_turn_attachment_filename_seq(&name).is_none()
-        {
+        if ft.is_symlink() || !ft.is_file() || parse_turn_attachment_filename_seq(&name).is_none() {
             return Err(HostError::Invalid);
         }
         fs::remove_file(entry.path())?;
@@ -785,13 +782,8 @@ struct SessionFileState {
 }
 
 enum ParkedKind {
-    Plan {
-        plan_id: String,
-    },
-    Question {
-        question_id: String,
-        payload: Value,
-    },
+    Plan { plan_id: String },
+    Question { question_id: String, payload: Value },
 }
 
 struct Parked<S> {
@@ -885,7 +877,9 @@ fn remove_run_dir_if_safe(dir: &Path) {
                 let name = name.to_string_lossy();
                 if name.ends_with(".json")
                     && name[..name.len() - 5].bytes().all(|b| b.is_ascii_digit())
-                    && entry.file_type().is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                    && entry
+                        .file_type()
+                        .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
                 {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -2816,9 +2810,7 @@ struct BoundaryPreview {
     display_name: Option<String>,
 }
 
-fn extract_boundary_preview_item(
-    obj: &serde_json::Map<String, Value>,
-) -> Option<BoundaryPreview> {
+fn extract_boundary_preview_item(obj: &serde_json::Map<String, Value>) -> Option<BoundaryPreview> {
     let bbox_arr = obj.get("bbox").and_then(Value::as_array)?;
     if bbox_arr.len() != 4 {
         return None;
@@ -3346,7 +3338,663 @@ fn is_side_effect_download_extension_tool(tool_id: &str, args: &Value) -> bool {
 }
 
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
-    matches!(tool_id, "gis_external_execute")
+    matches!(tool_id, "gis_external_execute" | "gis_local_process")
+}
+
+fn is_valid_geo_bbox_array(arr: &[Value]) -> bool {
+    if arr.len() != 4 {
+        return false;
+    }
+    let Some(w) = arr[0].as_f64() else {
+        return false;
+    };
+    let Some(s) = arr[1].as_f64() else {
+        return false;
+    };
+    let Some(e) = arr[2].as_f64() else {
+        return false;
+    };
+    let Some(n) = arr[3].as_f64() else {
+        return false;
+    };
+    w.is_finite()
+        && s.is_finite()
+        && e.is_finite()
+        && n.is_finite()
+        && (-180.0..=180.0).contains(&w)
+        && (-180.0..=180.0).contains(&e)
+        && (-90.0..=90.0).contains(&s)
+        && (-90.0..=90.0).contains(&n)
+        && w < e
+        && s < n
+}
+
+fn is_supported_open_geodata_dataset(ds_lc: &str) -> bool {
+    matches!(
+        ds_lc,
+        "open_dem_tiles"
+            | "dem_tiles"
+            | "mca_xzqh"
+            | "mca_placename"
+            | "datav_bound"
+            | "open_meteo_era5"
+            | "overpass_osm"
+            | "worldpop"
+            | "whitebox_run"
+            | "whitebox"
+            | "duckdb_sql"
+            | "duckdb"
+            | "xyz_satellite_tiles"
+            | "satellite_tiles"
+            | "mpc_stac_science"
+            | "esa_worldcover"
+            | "jrc_gsw"
+            | "alos_palsar_mosaic"
+            | "modis_ndvi"
+            | "sentinel_5p"
+            | "asf_cmr_science"
+            | "opera_disp_s1"
+            | "aria_s1_gunw"
+            | "nisar_asf_cmr"
+            | "nisar_products"
+            | "nasa_black_marble"
+            | "black_marble"
+            | "viirs_black_marble"
+            | "nasa_emit"
+            | "emit"
+            | "emit_l2a"
+            | "nasa_ecostress"
+            | "ecostress"
+            | "ecostress_l2t"
+            | "dlr_enmap"
+            | "enmap"
+            | "enmap_l2a"
+            | "usgs_earthquake"
+            | "ngl_gnss"
+            | "comet_licsar"
+            | "ionospheric_ionex"
+            | "igs_gim"
+            | "nisar_orbit_oe"
+            | "copernicus_pod_orbit"
+            | "sentinel_2_l1c"
+            | "sentinel_3_standard"
+            | "gee_account_status"
+            | "gee_account_reveal"
+            | "gee_account_save"
+            | "gee_account_clear"
+            | "gee_account_verify"
+            | "gee_catalog"
+            | "gee_catalog_search"
+            | "gee_recommend_datasets"
+            | "gee_compare_datasets"
+            | "gee_verify_dataset"
+            | "gee_dataset_advisor"
+            | "gee_export_preflight"
+            | "gee_dataset_bands"
+            | "gee_check_availability"
+            | "gee_cloud_analyze"
+            | "gee_chunked_download"
+            | "gee_download"
+            | "gee_artifact_get"
+            | "gee_script_env_status"
+            | "gee_script_inspect"
+            | "gee_script_preview"
+            | "gee_script_execute"
+            | "gee_quota_status"
+            | "gee_map_tiles"
+            | "gee_tiles"
+            | "gee_tile_fetcher"
+            | "bhoonidhi_sband_products"
+            | "nisar_hdf5_subset"
+            | "scan_local_slc_dates"
+            | "whu_clcd"
+            | "tum_eot20"
+            | "gebco_2026"
+            | "noaa_etopo_2022"
+            | "aws_sentinel1_grd"
+            | "sentinel1_grd_aws"
+            | "noaa_aws_weather"
+            | "noaa_gfs"
+            | "noaa_goes"
+            | "overture_maps"
+            | "overture"
+    )
+}
+
+fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> Option<Value> {
+    match tool_id {
+        "gis_local_process" => {
+            let domain = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let op = args
+                .get("operation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let valid = match domain {
+                "raster" => {
+                    let has_sources =
+                        args.get("sources")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| {
+                                !arr.is_empty()
+                                    && arr
+                                        .iter()
+                                        .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                            });
+                    let op_supported = matches!(
+                        op.as_str(),
+                        "clip"
+                            | "translate"
+                            | "reproject"
+                            | "mosaic"
+                            | "slope"
+                            | "aspect"
+                            | "hillshade"
+                            | "tpi"
+                            | "tri"
+                            | "roughness"
+                            | "ndvi"
+                            | "ndwi"
+                            | "nbr"
+                            | "band_math"
+                    );
+                    let op_args_ok = match op.as_str() {
+                        "reproject" => args
+                            .get("target_crs")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "clip" => {
+                            let has_bbox = args
+                                .get("crop_bbox")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| is_valid_geo_bbox_array(a));
+                            let has_geojson = args
+                                .get("clip_geojson")
+                                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                            has_bbox || has_geojson
+                        }
+                        _ => true,
+                    };
+                    has_sources && op_supported && op_args_ok
+                }
+                "vector" => {
+                    let has_input = args
+                        .get("input_path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let op_supported = matches!(op.as_str(), "buffer" | "convert");
+                    let op_args_ok = match op.as_str() {
+                        "buffer" => args
+                            .get("distance")
+                            .or_else(|| args.get("buffer_distance_m"))
+                            .or_else(|| args.get("distance_m"))
+                            .and_then(Value::as_f64)
+                            .is_some_and(|d| d.is_finite() && d > 0.0),
+                        "convert" => args
+                            .get("output_format")
+                            .or_else(|| args.get("output_filename"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        _ => false,
+                    };
+                    has_input && op_supported && op_args_ok
+                }
+                _ => false,
+            };
+            if !valid {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": format!("GIS_LOCAL_INVALID_ARGS: 不支持的 domain='{domain}' / operation='{op}' 或缺少操作必需参数"),
+                }));
+            }
+            None
+        }
+        "gis_external_execute" => {
+            let tc = args
+                .get("toolchain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let act = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if tc.is_empty() || act.is_empty() {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "GIS_EXTERNAL_INVALID_ARGS: 缺少 toolchain 或 action",
+                }));
+            }
+            None
+        }
+        "open_geodata_query" => {
+            let ds = args
+                .get("dataset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if ds.is_empty() {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "OPEN_GEODATA_INVALID_ARGS: 缺少 dataset",
+                }));
+            }
+            let ds_lc = ds.to_ascii_lowercase();
+            if !is_supported_open_geodata_dataset(&ds_lc) {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "UNSUPPORTED_OPEN_GEODATA_DATASET",
+                    "error": format!("UNSUPPORTED_OPEN_GEODATA_DATASET: {ds}"),
+                }));
+            }
+            if let Some(bbox_val) = args.get("bbox").filter(|v| !v.is_null()) {
+                if !bbox_val
+                    .as_array()
+                    .is_some_and(|arr| is_valid_geo_bbox_array(arr))
+                {
+                    return Some(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": "INVALID_BBOX: bbox 必须为合法的 [west, south, east, north]",
+                    }));
+                }
+            }
+            let tool_name = args
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !tool_name.is_empty() {
+                let allowed = match ds_lc.as_str() {
+                    "open_dem_tiles" | "dem_tiles" | "mca_placename" => tool_name == "search",
+                    "mca_xzqh"
+                    | "open_meteo_era5"
+                    | "worldpop"
+                    | "usgs_earthquake"
+                    | "ngl_gnss"
+                    | "sentinel_2_l1c"
+                    | "sentinel_3_standard"
+                    | "opera_dswx"
+                    | "opera_rtc"
+                    | "opera_disp"
+                    | "aria_s1_gunw"
+                    | "nasa_black_marble"
+                    | "modis"
+                    | "viirs"
+                    | "ecostress"
+                    | "ecostress_l2t"
+                    | "dlr_enmap"
+                    | "enmap"
+                    | "enmap_l2a" => matches!(tool_name.as_str(), "search" | "download"),
+                    "datav_bound"
+                    | "overpass_osm"
+                    | "xyz_satellite_tiles"
+                    | "satellite_tiles"
+                    | "mpc_stac_science"
+                    | "ionospheric_ionex"
+                    | "igs_gim"
+                    | "nisar_orbit_oe"
+                    | "cdse_pod"
+                    | "gee_catalog"
+                    | "whu_clcd"
+                    | "tum_eot20"
+                    | "gebco_2026"
+                    | "noaa_etopo_2022" => {
+                        matches!(tool_name.as_str(), "search" | "preview" | "download")
+                    }
+                    "aws_sentinel1_grd" | "sentinel1_grd_aws" => {
+                        matches!(
+                            tool_name.as_str(),
+                            "search" | "preview" | "download" | "crop" | "full"
+                        )
+                    }
+                    "noaa_aws_weather" | "noaa_gfs" | "noaa_goes" => {
+                        matches!(
+                            tool_name.as_str(),
+                            "search" | "preview" | "download" | "subset" | "full"
+                        )
+                    }
+                    "overture_maps" | "overture" => {
+                        matches!(
+                            tool_name.as_str(),
+                            "search" | "preview" | "download" | "export_geojson"
+                        )
+                    }
+                    "nisar_hdf5_subset" => {
+                        matches!(
+                            tool_name.as_str(),
+                            "preflight" | "subset" | "crop" | "download"
+                        )
+                    }
+                    "gee_download" | "gee_chunked_download" => tool_name == "download",
+                    "gee_script_execute" => matches!(tool_name.as_str(), "execute" | "download"),
+                    "gee_quota_status" | "gee_script_env_status" | "esri_wayback_scan_status" => {
+                        matches!(tool_name.as_str(), "search" | "status")
+                    }
+                    "gee_export_preflight" => {
+                        matches!(tool_name.as_str(), "search" | "preview" | "preflight")
+                    }
+                    "gee_script_inspect" => {
+                        matches!(tool_name.as_str(), "search" | "preview" | "inspect")
+                    }
+                    "gee_cloud_analyze" => {
+                        matches!(tool_name.as_str(), "search" | "preview" | "analyze")
+                    }
+                    "gee_verify_dataset" => {
+                        matches!(tool_name.as_str(), "search" | "preview" | "verify")
+                    }
+                    "esri_wayback_scan_cancel" => tool_name == "cancel",
+                    "esri_wayback_versions"
+                    | "esri_wayback_probe_zoom"
+                    | "esri_wayback_scan_start"
+                    | "gee_map_tiles"
+                    | "gee_tiles"
+                    | "gee_tile_fetcher"
+                    | "gee_catalog_search"
+                    | "gee_recommend_datasets"
+                    | "gee_compare_datasets"
+                    | "gee_dataset_advisor"
+                    | "gee_dataset_bands"
+                    | "gee_check_availability"
+                    | "gee_artifact_get"
+                    | "gee_script_preview" => matches!(tool_name.as_str(), "search" | "preview"),
+                    _ => matches!(tool_name.as_str(), "search" | "preview" | "download"),
+                };
+                if !allowed {
+                    return Some(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "UNSUPPORTED_TOOL_OPERATION",
+                        "error": format!("UNSUPPORTED_TOOL_OPERATION: 数据源 {ds} 不支持 tool_name={tool_name}"),
+                    }));
+                }
+            }
+            let kw_raw = args.get("keyword").and_then(Value::as_str).unwrap_or("");
+            if ds_lc == "open_meteo_era5" {
+                let mut era5_has_hour = false;
+                let mut era5_var_set = "hourly_insar".to_owned();
+                for tok in kw_raw.split('|').map(str::trim).filter(|t| !t.is_empty()) {
+                    let low = tok.to_ascii_lowercase();
+                    if let Some(hr_raw) = low
+                        .strip_prefix("utc_hour:")
+                        .or_else(|| low.strip_prefix("hour:"))
+                    {
+                        let hr = hr_raw.trim().parse::<u32>().ok();
+                        if !hr.is_some_and(|h| h <= 23) {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "ERA5_INVALID_FILTER",
+                                "error": format!("ERA5_INVALID_FILTER: utc_hour 必须在 0..=23 之间 ({tok})"),
+                            }));
+                        }
+                        era5_has_hour = true;
+                    } else if matches!(
+                        low.as_str(),
+                        "daily_summary" | "hourly_full" | "hourly_insar"
+                    ) {
+                        era5_var_set = low;
+                    } else if !matches!(low.as_str(), "search" | "preview" | "download")
+                        && !low.contains("..")
+                    {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "ERA5_INVALID_FILTER",
+                            "error": format!("ERA5_INVALID_FILTER: 未知的 ERA5 筛选条件 '{tok}'"),
+                        }));
+                    }
+                }
+                if let Some(dp) = args
+                    .get("dem_product")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let dp_low = dp.to_ascii_lowercase();
+                    if matches!(
+                        dp_low.as_str(),
+                        "daily_summary" | "hourly_full" | "hourly_insar"
+                    ) {
+                        era5_var_set = dp_low;
+                    } else {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "ERA5_INVALID_FILTER",
+                            "error": format!("ERA5_INVALID_FILTER: 不支持的 ERA5 变量预设 '{dp}'"),
+                        }));
+                    }
+                }
+                if era5_has_hour && era5_var_set == "daily_summary" {
+                    return Some(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "ERA5_UTC_HOUR_DAILY_UNSUPPORTED",
+                        "error": "ERA5_UTC_HOUR_DAILY_UNSUPPORTED: daily_summary 日汇总模式不支持按 UTC 时刻筛选",
+                    }));
+                }
+            } else if ds_lc == "whu_clcd" {
+                let parse_clcd_date_or_year = |raw: &str| -> Result<i64, String> {
+                    let s = raw.trim();
+                    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+                        let y = s
+                            .parse::<i64>()
+                            .map_err(|_| format!("WHU_CLCD_INVALID_YEAR_RANGE: 年份无效 '{s}'"))?;
+                        if !(1985..=2025).contains(&y) {
+                            return Err(format!(
+                                "WHU_CLCD_INVALID_YEAR_RANGE: 年份 {y} 超出 1985..=2025"
+                            ));
+                        }
+                        return Ok(y);
+                    }
+                    let b = s.as_bytes();
+                    let is_iso_date = b.len() == 10
+                        && b[4] == b'-'
+                        && b[7] == b'-'
+                        && b[0..4].iter().all(|c| c.is_ascii_digit())
+                        && b[5..7].iter().all(|c| c.is_ascii_digit())
+                        && b[8..10].iter().all(|c| c.is_ascii_digit());
+                    if !is_iso_date {
+                        return Err(format!("WHU_CLCD_INVALID_YEAR_RANGE: 日期/年份无效 '{s}'"));
+                    }
+                    let y = s[0..4].parse::<i64>().unwrap_or(0);
+                    let m = s[5..7].parse::<u32>().unwrap_or(0);
+                    let d = s[8..10].parse::<u32>().unwrap_or(0);
+                    let max_d = match m {
+                        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                        4 | 6 | 9 | 11 => 30,
+                        2 => {
+                            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                                29
+                            } else {
+                                28
+                            }
+                        }
+                        _ => 0,
+                    };
+                    if max_d == 0 || d == 0 || d > max_d {
+                        return Err(format!("WHU_CLCD_INVALID_YEAR_RANGE: 日期无效 '{s}'"));
+                    }
+                    if !(1985..=2025).contains(&y) {
+                        return Err(format!(
+                            "WHU_CLCD_INVALID_YEAR_RANGE: 年份 {y} 超出 1985..=2025"
+                        ));
+                    }
+                    Ok(y)
+                };
+                if let Some(y_val) = args.get("year").filter(|v| !v.is_null()) {
+                    let parsed_y = y_val.as_i64().or_else(|| {
+                        y_val
+                            .as_str()
+                            .map(str::trim)
+                            .and_then(|s| s.parse::<i64>().ok())
+                    });
+                    if !matches!(parsed_y, Some(y) if (1985..=2025).contains(&y)) {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "WHU_CLCD_INVALID_YEAR_RANGE",
+                            "error": format!("WHU_CLCD_INVALID_YEAR_RANGE: 年份 {y_val} 超出 1985..=2025"),
+                        }));
+                    }
+                }
+                let start_y = match args
+                    .get("start_date")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_clcd_date_or_year)
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "WHU_CLCD_INVALID_YEAR_RANGE",
+                            "error": msg,
+                        }));
+                    }
+                };
+                let end_y = match args
+                    .get("end_date")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(parse_clcd_date_or_year)
+                    .transpose()
+                {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "WHU_CLCD_INVALID_YEAR_RANGE",
+                            "error": msg,
+                        }));
+                    }
+                };
+                if let (Some(sy), Some(ey)) = (start_y, end_y) {
+                    if sy > ey {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "WHU_CLCD_INVALID_YEAR_RANGE",
+                            "error": format!("WHU_CLCD_INVALID_YEAR_RANGE: 起始年份 {sy} 大于结束年份 {ey}"),
+                        }));
+                    }
+                }
+                for tok in kw_raw.split('|').map(str::trim).filter(|t| !t.is_empty()) {
+                    if let Some((sy_s, ey_s)) = tok.split_once("..") {
+                        let sy = if sy_s.trim().is_empty() {
+                            None
+                        } else {
+                            match parse_clcd_date_or_year(sy_s) {
+                                Ok(y) => Some(y),
+                                Err(_) => None,
+                            }
+                        };
+                        let ey = if ey_s.trim().is_empty() {
+                            None
+                        } else {
+                            match parse_clcd_date_or_year(ey_s) {
+                                Ok(y) => Some(y),
+                                Err(_) => None,
+                            }
+                        };
+                        if !matches!((sy, ey), (Some(a), Some(b)) if a <= b) {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "WHU_CLCD_INVALID_YEAR_RANGE",
+                                "error": format!("WHU_CLCD_INVALID_YEAR_RANGE: 年份范围无效 '{tok}'"),
+                            }));
+                        }
+                    }
+                }
+            } else if ds_lc == "usgs_earthquake" {
+                let mut min_mag: Option<f64> = None;
+                let mut max_mag: Option<f64> = None;
+                for tok in kw_raw.split('|').map(str::trim).filter(|t| !t.is_empty()) {
+                    let low = tok.to_ascii_lowercase();
+                    if let Some(v) = low.strip_prefix("minmag:") {
+                        let Ok(num) = v.trim().parse::<f64>() else {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS minmag 无效: {tok}")}),
+                            );
+                        };
+                        if !num.is_finite() || !(-2.0..=10.0).contains(&num) {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS minmag 越界: {tok}")}),
+                            );
+                        }
+                        min_mag = Some(num);
+                    } else if let Some(v) = low.strip_prefix("maxmag:") {
+                        let Ok(num) = v.trim().parse::<f64>() else {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS maxmag 无效: {tok}")}),
+                            );
+                        };
+                        if !num.is_finite() || !(-2.0..=10.0).contains(&num) {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS maxmag 越界: {tok}")}),
+                            );
+                        }
+                        max_mag = Some(num);
+                    } else if let Some(v) = low.strip_prefix("maxdepth:") {
+                        let Ok(num) = v.trim().parse::<f64>() else {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS maxdepth 无效: {tok}")}),
+                            );
+                        };
+                        if !num.is_finite() || !(0.0..=1000.0).contains(&num) {
+                            return Some(
+                                json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": format!("USGS maxdepth 越界: {tok}")}),
+                            );
+                        }
+                    }
+                }
+                if let (Some(mn), Some(mx)) = (min_mag, max_mag) {
+                    if mn > mx {
+                        return Some(
+                            json!({"ok": false, "tool_id": tool_id, "code": "TOOL_ARGS_INVALID", "error": "USGS minmag 不能大于 maxmag"}),
+                        );
+                    }
+                }
+            } else if ds_lc == "aria_s1_gunw" {
+                let has_frame = kw_raw
+                    .split('|')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .any(|t| t.starts_with("frame:") || t.starts_with("frame="));
+                if has_frame {
+                    return Some(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "ARIA_S1_GUNW_FRAME_UNSUPPORTED",
+                        "error": "ARIA_S1_GUNW_FRAME_UNSUPPORTED: ARIA S1 GUNW 仅支持 Track 筛选",
+                    }));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn is_forbidden_local_exec_output_key(key: &str) -> bool {
@@ -3400,9 +4048,7 @@ fn local_execution_has_unverified_output_override(args: &Value) -> bool {
         .get("output_filename")
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|s| {
-            !s.is_empty() && (s.contains('/') || s.contains('\\') || s.contains(':'))
-        });
+        .is_some_and(|s| !s.is_empty() && (s.contains('/') || s.contains('\\') || s.contains(':')));
     let bad_param = args
         .get("params")
         .and_then(Value::as_object)
@@ -3993,12 +4639,18 @@ fn validate_question_options(
         let recommended = match opt.get("recommended") {
             None | Some(Value::Null) => false,
             Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(format!("{context_prefix}[{idx}].recommended must be boolean")),
+            Some(_) => {
+                return Err(format!(
+                    "{context_prefix}[{idx}].recommended must be boolean"
+                ))
+            }
         };
         let safe_label = sanitize_user_question_text(label_zh, 80);
         let safe_val = sanitize_user_question_text(value, 160);
         if safe_label.trim().is_empty() {
-            return Err(format!("{context_prefix}[{idx}].label_zh sanitized to empty"));
+            return Err(format!(
+                "{context_prefix}[{idx}].label_zh sanitized to empty"
+            ));
         }
         if safe_val.trim().is_empty() {
             return Err(format!("{context_prefix}[{idx}].value sanitized to empty"));
@@ -4058,7 +4710,11 @@ fn validate_question_card_args(
             for key in q_obj.keys() {
                 if !matches!(
                     key.as_str(),
-                    "id" | "header_zh" | "question_zh" | "multi_select" | "allow_custom" | "options"
+                    "id" | "header_zh"
+                        | "question_zh"
+                        | "multi_select"
+                        | "allow_custom"
+                        | "options"
                 ) {
                     return Err(format!("questions[{q_idx}]: unknown field {key}"));
                 }
@@ -4119,9 +4775,12 @@ fn validate_question_card_args(
             }));
         }
         let first_q = &normalized_questions[0];
-        let summary_question = title_zh
-            .clone()
-            .unwrap_or_else(|| first_q["question_zh"].as_str().unwrap_or("请确认").to_owned());
+        let summary_question = title_zh.clone().unwrap_or_else(|| {
+            first_q["question_zh"]
+                .as_str()
+                .unwrap_or("请确认")
+                .to_owned()
+        });
         let first_options = first_q["options"].clone();
         let top_multi = first_q["multi_select"].as_bool().unwrap_or(false);
         return Ok(json!({
@@ -4817,6 +5476,159 @@ where
                 }
             };
         }
+        let persist_auto_extension_approval = |mode: PermissionMode| -> Option<Value> {
+            static EXT_AUTO_PLAN_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = EXT_AUTO_PLAN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ext_plan_id = format!("ext-{}-{seq}", self.run_id);
+            let source_label = ext_args
+                .get("dataset")
+                .or_else(|| ext_args.get("asset_id"))
+                .or_else(|| ext_args.get("toolchain"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(call.name.as_str());
+            let range_label = match (
+                ext_args.get("start_date").and_then(Value::as_str),
+                ext_args.get("end_date").and_then(Value::as_str),
+            ) {
+                (Some(s), Some(e)) => format!("{s}..{e}"),
+                (Some(s), None) => s.to_owned(),
+                _ => ext_args
+                    .get("keyword")
+                    .or_else(|| ext_args.get("operation"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned(),
+            };
+            let snapshot = json!({
+                "source": source_label,
+                "range": range_label,
+                "estimated_bytes": 0,
+                "output_dir": "default",
+            });
+            let safe_input = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
+            let intent = json!({
+                "steps": [{
+                    "tool_id": call.name,
+                    "input": safe_input,
+                }],
+                "card_snapshot": snapshot,
+            });
+            let persist_res: Result<(String, String), HostError> = (|| {
+                let canonical_intent = plan::canonical_json(&intent)?;
+                let plan_hash = plan::plan_hash(&intent)?;
+                let snapshot_json = serde_json::to_string(&snapshot)?;
+                let created = SystemTime::now();
+                let created_str = rfc3339(created);
+                let expires_str = rfc3339(created + PLAN_TTL);
+                let plan_row = AgentPlanRow {
+                    plan_id: ext_plan_id.clone(),
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    created_at: created_str.clone(),
+                    model_route: self.route.clone(),
+                    plan_json: canonical_intent,
+                    plan_hash: plan_hash.clone(),
+                    max_tier: 2,
+                    status: "proposed".into(),
+                    expires_at: expires_str,
+                    store_revision_seen: 0,
+                };
+                self.host
+                    .service
+                    .with_store(|store| -> Result<(), HostError> {
+                        let rev = plan::plan_revision(store, &intent)?;
+                        let row = AgentPlanRow {
+                            store_revision_seen: rev,
+                            ..plan_row
+                        };
+                        let approval = AgentApprovalRow {
+                            approval_id: format!("approval-{}", row.plan_id),
+                            plan_id: row.plan_id.clone(),
+                            plan_hash_seen: plan_hash.clone(),
+                            snapshot_json,
+                            decision: "approved".into(),
+                            decided_at: created_str.clone(),
+                            decided_via: "auto_by_mode".into(),
+                            mode: Some(mode.as_str().into()),
+                            rewritten_from_plan_hash: None,
+                        };
+                        store.save_and_decide_agent_plan_atomic(
+                            &row,
+                            &approval,
+                            rev,
+                            &created_str,
+                        )?;
+                        Ok(())
+                    })??;
+                Ok((ext_plan_id.clone(), plan_hash))
+            })();
+            match persist_res {
+                Ok((plan_id, plan_hash)) => {
+                    let approval_payload = json!({
+                        "run_id": self.run_id,
+                        "plan_id": plan_id,
+                        "plan_hash": plan_hash,
+                        "tool_id": call.name,
+                        "approval": approval_view("auto_by_mode", mode, &[]),
+                    });
+                    {
+                        let mut writer = lock(&self.writer);
+                        let _ = writer.append("approval", &approval_payload);
+                    }
+                    let _ = self.host.append_event_for_run(
+                        &self.session_id,
+                        self.run_epoch,
+                        &self.truncated,
+                        "approval",
+                        approval_payload,
+                    );
+                    None
+                }
+                Err(err) => {
+                    self.note_failure();
+                    let mut writer = lock(&self.writer);
+                    let result = json!({
+                        "ok": false,
+                        "error": "approval_persist_failed",
+                        "code": "AGENT_APPROVAL_PERSIST_FAILED",
+                        "tool_id": call.name,
+                        "permission_mode": mode.as_str(),
+                        "message_zh": "自动审批持久化留痕失败，已阻止启动扩展下载任务（AGENT_APPROVAL_PERSIST_FAILED）。",
+                        "detail": err.to_string(),
+                    });
+                    self.host.record_denial(
+                        &mut writer,
+                        &json!({
+                            "tool_id": call.name,
+                            "code": "AGENT_APPROVAL_PERSIST_FAILED",
+                            "permission_mode": mode.as_str(),
+                        }),
+                    );
+                    round("failed", true, Some(&result));
+                    Some(result)
+                }
+            }
+        };
+        if let Some(invalid_err) =
+            validate_extension_tool_args_before_approval(&call.name, &ext_args)
+        {
+            self.note_failure();
+            let mut writer = lock(&self.writer);
+            self.host.record_denial(
+                &mut writer,
+                &json!({
+                    "tool_id": call.name,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": invalid_err.get("error").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            round("failed", true, Some(&invalid_err));
+            return Ok(invalid_err);
+        }
         // Uniform side-effect authorization gate: extension download/task-creation
         // tools MUST obey the session's PermissionMode identically to `create_task`
         // plans (`ConfirmChanges` never auto-starts downloads without approval, and
@@ -4886,6 +5698,9 @@ where
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
+            if let Some(denied) = persist_auto_extension_approval(mode) {
+                return Ok(denied);
+            }
         }
         // Uniform side-effect authorization gate for external local execution tools
         // (`gis_external_execute`): require explicit user confirmation under
@@ -4933,6 +5748,9 @@ where
                 );
                 round("failed", true, Some(&result));
                 return Ok(result);
+            }
+            if let Some(denied) = persist_auto_extension_approval(mode) {
+                return Ok(denied);
             }
         }
         if let Some(ext_outcome) = self
@@ -5932,7 +6750,11 @@ where
                 let (count, cvar) = &*target;
                 let active = lock(count);
                 if *active > 0 {
-                    let _ = cvar.wait_timeout_while(active, remaining.min(Duration::from_millis(500)), |c| *c > 0);
+                    let _ = cvar.wait_timeout_while(
+                        active,
+                        remaining.min(Duration::from_millis(500)),
+                        |c| *c > 0,
+                    );
                 }
             }
         }
@@ -7738,7 +8560,9 @@ where
             ctx_aoi.clone()
         });
         let mut writer = self.service.with_store(|store| {
-            if self.session_gone(&session_id) || self.is_run_stale(&session_id, run_epoch, &truncated) {
+            if self.session_gone(&session_id)
+                || self.is_run_stale(&session_id, run_epoch, &truncated)
+            {
                 return Err(HostError::NotFound);
             }
             Ok(RunWriter::start(&self.root, store, &row)?)
@@ -7974,7 +8798,9 @@ where
                 // The run row exists: seal it rather than leave it running
                 // (or remove the orphaned row cleanly if truncated mid-prepare).
                 if truncated.load(Ordering::Acquire) {
-                    let _ = self.service.with_store(|store| store.delete_agent_run(run_id));
+                    let _ = self
+                        .service
+                        .with_store(|store| store.delete_agent_run(run_id));
                 } else {
                     let _ = self
                         .service
@@ -8738,14 +9564,14 @@ where
                     .service
                     .application_preview_working_aoi_set(&input)
                     .map_err(|_| {
-                        let detail = match raw_admin_code.map(str::trim).filter(|s| !s.is_empty())
-                        {
+                        let detail = match raw_admin_code.map(str::trim).filter(|s| !s.is_empty()) {
                             Some(code) => format!(
                                 "admin_code {} 不存在或无法解析",
                                 history::outbound_text(code)
                             ),
-                            None => "working_aoi_set: requested area could not be resolved"
-                                .to_owned(),
+                            None => {
+                                "working_aoi_set: requested area could not be resolved".to_owned()
+                            }
                         };
                         refuse("aoi_unavailable").detail(detail)
                     })?;
@@ -9577,9 +10403,9 @@ where
         let Some(run) = live.values_mut().find(|run| {
             !run.cancel.is_cancelled()
                 && !run.truncated.load(Ordering::Acquire)
-                && run.parked.as_ref().is_some_and(|p| {
-                    matches!(p.kind, ParkedKind::Plan { plan_id: ref pid } if pid == plan_id)
-                })
+                && run.parked.as_ref().is_some_and(
+                    |p| matches!(p.kind, ParkedKind::Plan { plan_id: ref pid } if pid == plan_id),
+                )
         }) else {
             return Err(HostError::NotFound);
         };
@@ -9669,7 +10495,9 @@ where
     /// settled `question_card`, never a red `error` card) when a parked card
     /// is superseded by a newer user message or working-AOI change.
     fn finalize_superseded_parked(&self, parked: Parked<S>, code: &'static str) {
-        let Parked { mut state, kind, .. } = parked;
+        let Parked {
+            mut state, kind, ..
+        } = parked;
         let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
         let session_epoch = state.session_epoch;
         let truncated = Arc::clone(&state.truncated);
@@ -9848,7 +10676,14 @@ where
             if self.restore_parked(parked) {
                 if let Some(cards) = auto_cards {
                     let approval = approval_view("manual", mode, &[]);
-                    self.show_cards_for_run(&session_id, s_epoch, &s_trunc, cards, &approval, false);
+                    self.show_cards_for_run(
+                        &session_id,
+                        s_epoch,
+                        &s_trunc,
+                        cards,
+                        &approval,
+                        false,
+                    );
                 }
             }
         };
@@ -10283,10 +11118,7 @@ where
                 }
             }
         }
-        if status == "cancelled"
-            || cancel.is_cancelled()
-            || truncated.load(Ordering::Acquire)
-        {
+        if status == "cancelled" || cancel.is_cancelled() || truncated.load(Ordering::Acquire) {
             let _ = self
                 .service
                 .with_store(|store| store.expire_agent_plan(&plan_id));
@@ -10331,15 +11163,14 @@ where
                 .iter()
                 .all(|m| m.role == "tool");
             if tail_all_tools {
-                let expected_ids: Vec<String> = serde_json::from_str::<Value>(
-                    &state.checkpoint.messages[pos].content,
-                )
-                .ok()
-                .and_then(|v| v.get("tool_calls").and_then(Value::as_array).cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
-                .collect();
+                let expected_ids: Vec<String> =
+                    serde_json::from_str::<Value>(&state.checkpoint.messages[pos].content)
+                        .ok()
+                        .and_then(|v| v.get("tool_calls").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_owned))
+                        .collect();
                 let mut got_ids = std::collections::HashSet::new();
                 for tool_msg in &state.checkpoint.messages[pos + 1..] {
                     if let Ok(v) = serde_json::from_str::<Value>(&tool_msg.content) {
@@ -10423,14 +11254,14 @@ where
                 Vec::with_capacity(raw_list.len());
             let mut summary_parts: Vec<String> = Vec::new();
             for item_val in raw_list {
-                let parsed: insar_core::AgentQuestionAnswer =
-                    match serde_json::from_value(item_val) {
-                        Ok(ans) => ans,
-                        Err(_) => {
-                            self.restore_parked(parked);
-                            return Err(HostError::Invalid);
-                        }
-                    };
+                let parsed: insar_core::AgentQuestionAnswer = match serde_json::from_value(item_val)
+                {
+                    Ok(ans) => ans,
+                    Err(_) => {
+                        self.restore_parked(parked);
+                        return Err(HostError::Invalid);
+                    }
+                };
                 let qid = parsed.question_id.trim().to_owned();
                 if qid.is_empty() || qid.chars().count() > 64 {
                     self.restore_parked(parked);
@@ -10911,8 +11742,7 @@ where
                     let _ = self
                         .service
                         .with_store(|store| store.expire_agent_plan(&plan_id));
-                    let sealed =
-                        self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
                     self.append_event_for_run(
                         &session_id,
                         session_epoch,
@@ -10931,8 +11761,7 @@ where
                         "question_card",
                         payload,
                     );
-                    let sealed =
-                        self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
                     self.append_event_for_run(
                         &session_id,
                         session_epoch,
@@ -11668,7 +12497,10 @@ mod tests {
     #[test]
     fn gis_external_execute_is_gated_as_local_execution_and_blocks_output_overrides() {
         assert!(is_side_effect_local_execution_tool("gis_external_execute"));
-        assert!(!is_side_effect_local_execution_tool("gis_toolchains_status"));
+        assert!(is_side_effect_local_execution_tool("gis_local_process"));
+        assert!(!is_side_effect_local_execution_tool(
+            "gis_toolchains_status"
+        ));
         assert!(!is_side_effect_local_execution_tool("gis_raster_inspect"));
 
         assert!(local_execution_has_unverified_output_override(&json!({

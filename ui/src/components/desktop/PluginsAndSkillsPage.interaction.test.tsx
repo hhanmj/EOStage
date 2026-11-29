@@ -25,6 +25,7 @@ import {
   SKILLS_STORAGE_KEY,
 } from "@/lib/agentSkills";
 import { GEOSCIENCE_SKILL_PACKAGES } from "@/lib/geoscienceSkillsCatalog";
+import { savePersistedExtensionMirror } from "@/lib/bridge";
 
 if (typeof globalThis.localStorage === "undefined" && typeof window !== "undefined") {
   (globalThis as any).localStorage = window.localStorage;
@@ -39,33 +40,32 @@ test.afterEach(() => {
 });
 
 test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) => {
-  await t.test("1. 页面渲染与自解释能力页签（分析技能、扩展与工具连接）切换与运行组件剥离", async () => {
+  await t.test("1. 页面渲染与自解释能力页签（模块与技能、MCP 与外部工具）切换与运行组件剥离", async () => {
     const { getByTestId, queryByTestId } = render(<PluginsAndSkillsPage />);
 
-    // 默认在「分析技能」页签；运行组件与旧系统设置按钮已从该页面移除
+    // 默认在「模块与技能」统一单页；功能模块与分析技能同页呈现，运行组件与旧系统设置按钮已从该页面移除
     assert.ok(getByTestId("skills-panel"));
+    assert.ok(getByTestId("plugins-panel"));
+    assert.ok(getByTestId("plugins-unified-grid"));
     assert.equal(queryByTestId("tools-panel"), null);
-    assert.equal(queryByTestId("plugins-panel"), null);
+    assert.equal(queryByTestId("tab-extensions"), null);
+    assert.equal(queryByTestId("tab-plugins"), null);
     assert.equal(queryByTestId("runtime-panel"), null);
     assert.equal(queryByTestId("tab-runtime"), null);
     assert.equal(queryByTestId("jump-to-settings-btn"), null);
 
-    // 切换到「扩展与工具连接」页签 -> 默认进入插件包（目录 / .zip），并可切至 MCP 与外部工具
-    fireEvent.click(getByTestId("tab-extensions"));
-    assert.ok(getByTestId("plugins-panel"));
-    assert.ok(getByTestId("tab-plugins"));
-    assert.ok(getByTestId("tab-tools"));
-    assert.equal(queryByTestId("skills-panel"), null);
-
-    // 切换到「MCP 与外部工具」子页签：聚焦连接器管理，不再暴露内部测试算子台与工具契约清单一览
+    // 切换到「MCP 与外部工具」页签：聚焦连接器管理，不再暴露内部测试算子台与工具契约清单一览
     fireEvent.click(getByTestId("tab-tools"));
     assert.ok(getByTestId("tools-panel"));
+    assert.equal(queryByTestId("skills-panel"), null);
+    assert.equal(queryByTestId("plugins-panel"), null);
     assert.equal(queryByTestId("tools-truth-banner"), null);
     assert.equal(queryByTestId("geodata-native-workbench"), null);
 
-    // 切换回「分析技能」页签
+    // 切换回「模块与技能」页签
     fireEvent.click(getByTestId("tab-skills"));
     assert.ok(getByTestId("skills-panel"));
+    assert.ok(getByTestId("plugins-panel"));
   });
 
   await t.test("2. 技能管理：内置模板归属规范、搜索、查看提示词展开、新建/编辑/删除自定义技能 (作者默认为 User)", async () => {
@@ -352,9 +352,9 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     );
     const mirrorBtn08 = rendered.getByTestId("mirror-install-btn-vertical-grid-egm2008");
     assert.equal((mirrorBtn08.textContent || "").includes("(v1.0.0)"), false);
-    assert.ok(
-      (rendered.getByTestId("runtime-size-hint-vertical-grid-egm2008").textContent || "").includes("安装包约"),
-    );
+    const egm08SizeHint = rendered.getByTestId("runtime-size-hint-vertical-grid-egm2008").textContent || "";
+    assert.ok(egm08SizeHint.includes("约 "));
+    assert.equal(egm08SizeHint.includes("解压后占用更大"), false);
 
     // 从本地包导入安装
     const openLocalBtn = rendered.getByTestId("open-local-install-btn-vertical-grid-egm2008");
@@ -711,8 +711,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     fireEvent.click(getByTestId("confirm-import-skills-btn"));
     assert.ok(getByTestId("skill-card-custom-ps-insar-urban-subsidence"));
 
-    // 5) 切换到「扩展与工具连接 → MCP 与外部工具」，验证无假内置 eostage:// 连接器，并可新建/查看/停用/启用自定义 MCP 连接器
-    fireEvent.click(getByTestId("tab-extensions"));
+    // 5) 切换到「MCP 与外部工具」，验证无假内置 eostage:// 连接器，并可新建/查看/停用/启用自定义 MCP 连接器
     fireEvent.click(getByTestId("tab-tools"));
     assert.equal(queryByTestId("connector-card-connector-workbench-map-mcp"), null);
     assert.ok(getByTestId("connectors-empty-state"));
@@ -727,18 +726,13 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.equal(queryByTestId("connectors-empty-state"), null);
     assert.ok(getByText("PostGIS Local MCP"));
 
-    // 6) 切换到「插件」页签，验证「已添加」初始为 0（不将内置技能伪装成默认已装插件），与「浏览插件」是两个完全不同的真实视图
-    // Note: Per Owner feedback #5, prompt-only fake solver plugins (eostage-sbas-insar-plugin etc.) and unbundled CLI stubs were removed; only native/Rust-backed plugins remain.
-    fireEvent.click(getByTestId("tab-plugins"));
+    // 6) 切回「模块与技能」统一页面，验证「已添加 / 浏览市场」拆分已取消，所有 4 个官方模块直接平铺在卡片矩阵中并可就地安装/启停
+    fireEvent.click(getByTestId("tab-skills"));
     assert.ok(getByTestId("plugins-panel"));
-    assert.ok(getByTestId("plugins-added-view"));
-    assert.ok(getByTestId("plugins-added-empty"));
-    assert.equal(getByTestId("plugins-subtab-added").textContent, "已添加 (0)");
+    assert.ok(getByTestId("plugins-unified-grid"));
+    assert.equal(queryByTestId("plugins-subtab-added"), null);
+    assert.equal(queryByTestId("plugins-subtab-browse"), null);
     assert.equal(queryByTestId("plugin-suite-card-eostage-gdal-stream-plugin"), null);
-
-    // 切换到「浏览插件」视图，验证仅展示有真实底层能力支撑的插件并可点击「添加插件」
-    fireEvent.click(getByTestId("plugins-subtab-browse"));
-    assert.ok(getByTestId("plugins-browse-view"));
     assert.equal(queryByTestId("browse-plugin-card-eostage-sbas-insar-plugin"), null);
     assert.equal(queryByTestId("browse-plugin-card-eostage-stac-harmonized-plugin"), null);
     assert.equal(queryByTestId("browse-plugin-card-eostage-whitebox-duckdb-plugin"), null);
@@ -746,11 +740,10 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(getByTestId("browse-plugin-card-eostage-gdal-stream-plugin"));
     assert.ok(getByTestId("browse-plugin-card-eostage-open-geodata-plugin"));
     assert.ok(getByTestId("browse-plugin-card-eostage-mapgis-compat-plugin"));
-    fireEvent.click(getByTestId("browse-install-plugin-btn-eostage-gdal-stream-plugin"));
-    assert.equal(getByTestId("plugins-subtab-added").textContent, "已添加 (1)");
 
-    // 切回「已添加」视图，验证刚添加的 GDAL 流式插件已真实出现且使用统一 switch 开关
-    fireEvent.click(getByTestId("plugins-subtab-added"));
+    fireEvent.click(getByTestId("browse-install-plugin-btn-eostage-gdal-stream-plugin"));
+
+    // 安装后同一卡片就地切换为已安装管理态且使用统一 switch 开关
     assert.ok(getByTestId("plugin-suite-card-eostage-gdal-stream-plugin"));
     const pluginSwitch = getByTestId("plugin-toggle-btn-eostage-gdal-stream-plugin");
     assert.equal(pluginSwitch.getAttribute("role"), "switch");
@@ -760,7 +753,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     fireEvent.click(pluginSwitch);
     assert.equal(pluginSwitch.getAttribute("aria-checked"), "true");
 
-    // 测试右上角「本地导入 .zip」按钮，确认弹窗圆角与蒙版保护，并导入自定义 plugin.json 持久化到「已添加」
+    // 测试右上角「本地导入 .zip」按钮，确认弹窗圆角与蒙版保护，并导入自定义 plugin.json 持久化到统一模块网格
     fireEvent.click(getByTestId("import-plugin-bundle-btn"));
     const importModal = getByTestId("import-plugin-bundle-modal");
     assert.ok(importModal.className.includes("rounded-[16px]"));
@@ -782,7 +775,6 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     });
     fireEvent.click(getByTestId("confirm-import-plugin-btn"));
     assert.ok(getByTestId("plugin-suite-card-custom-hydro-plugin"));
-    assert.equal(getByTestId("plugins-subtab-added").textContent, "已添加 (2)");
   });
 
   await t.test("7. 技能来源与协议准确归属、多源插件市场定位与自定义插件 Popconfirm 移除", async () => {
@@ -833,9 +825,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       workspaceView.getByTestId("plugins-and-skills-page").getAttribute("data-surface"),
       "workspace"
     );
-    assert.ok(workspaceView.getByText("插件与技能"));
-    fireEvent.click(workspaceView.getByTestId("tab-extensions"));
-    fireEvent.click(workspaceView.getByTestId("tab-plugins"));
+    assert.ok(workspaceView.getByText("模块与技能"));
     const sourcesBar = workspaceView.getByTestId("plugin-marketplace-sources-bar");
     assert.equal(sourcesBar.getAttribute("data-registry-state"), "offline-fallback");
     assert.ok(sourcesBar.textContent?.includes("本地内置目录（离线回退）"));
@@ -845,14 +835,14 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     );
     assert.ok(
       !workspaceView.getByTestId("plugins-panel").textContent?.includes("打包安装"),
-      "插件市场页不应再将插件描述为本地打包器"
+      "功能模块区域不应再将插件描述为本地打包器"
     );
 
-    // 验证本地自定义插件移出时保留 Popconfirm 确认，内置市场插件直接移出
-    fireEvent.click(workspaceView.getByTestId("plugins-subtab-browse"));
+    // 验证本地自定义插件移出时保留 Popconfirm 确认，内置市场插件直接移出并返回未安装状态卡片
     fireEvent.click(
       workspaceView.getByTestId("browse-install-plugin-btn-eostage-gdal-stream-plugin")
     );
+    assert.ok(workspaceView.getByTestId("plugin-suite-card-eostage-gdal-stream-plugin"));
     fireEvent.click(workspaceView.getByTestId("import-plugin-bundle-btn"));
     fireEvent.change(workspaceView.getByTestId("import-plugin-textarea"), {
       target: {
@@ -865,21 +855,20 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       },
     });
     fireEvent.click(workspaceView.getByTestId("confirm-import-plugin-btn"));
-    assert.equal(workspaceView.getByTestId("plugins-subtab-added").textContent, "已添加 (2)");
+    assert.ok(workspaceView.getByTestId("plugin-suite-card-custom-local-zip-plugin"));
 
     // 内置市场插件直接移出，无需多余确认
     fireEvent.click(
       workspaceView.getByTestId("plugin-remove-btn-eostage-gdal-stream-plugin")
     );
     assert.equal(workspaceView.queryByTestId("sp-popconfirm"), null);
-    assert.equal(workspaceView.getByTestId("plugins-subtab-added").textContent, "已添加 (1)");
+    assert.ok(workspaceView.getByTestId("browse-plugin-card-eostage-gdal-stream-plugin"));
 
     // 本地导入插件移出触发 Popconfirm 确认后移出
     fireEvent.click(workspaceView.getByTestId("plugin-remove-btn-custom-local-zip-plugin"));
     assert.ok(workspaceView.getByTestId("sp-popconfirm"));
-    assert.equal(workspaceView.getByTestId("plugins-subtab-added").textContent, "已添加 (1)");
     fireEvent.click(workspaceView.getByTestId("popconfirm-confirm-btn"));
-    assert.equal(workspaceView.getByTestId("plugins-subtab-added").textContent, "已添加 (0)");
+    assert.equal(workspaceView.queryByTestId("plugin-suite-card-custom-local-zip-plugin"), null);
     cleanup();
 
     // 2b) 验证远程注册表状态机三态真实跃迁：同步中 (syncing) -> 远端成功 (connected) -> 远端失败回退 (offline-fallback)
@@ -925,6 +914,53 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.equal(liveBar.getAttribute("data-registry-state"), "offline-fallback");
     assert.ok(liveBar.textContent?.includes("本地内置目录（离线回退）"));
     assert.ok(!liveBar.textContent?.includes("已连接市场源："));
+    cleanup();
+
+    // 2c) 验证并发乱序请求：先发起的请求滞后返回时必须被代际版本号静默丢弃，严禁覆盖最新状态
+    savePersistedExtensionMirror("github", "");
+    const resolvers: Array<(val: any) => void> = [];
+    const raceView = render(
+      <PluginsAndSkillsPage
+        initialTab="plugins"
+        fetchRegistryOverride={() =>
+          new Promise((res) => {
+            resolvers.push(res);
+          })
+        }
+      />
+    );
+    const raceBar = raceView.getByTestId("plugin-marketplace-sources-bar");
+    assert.equal(raceBar.getAttribute("data-registry-state"), "syncing");
+    // 通过切换镜像源事件在首个请求未完成时直接触发第二个并发请求
+    savePersistedExtensionMirror("ghproxy", "https://mirror.example.org/registry.json");
+    assert.equal(resolvers.length, 2);
+
+    await act(async () => {
+      // Newer request #2 completes first with empty entries (custom mirror connected)
+      resolvers[1]({
+        ok: true,
+        source_url: "https://mirror.example.org/registry.json",
+        updated_at: "2026-11-29T00:00:00Z",
+        blocked_count: 0,
+        entries: [],
+      });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    assert.equal(raceBar.getAttribute("data-registry-state"), "connected");
+
+    await act(async () => {
+      // Stale request #1 arrives later with broken payload — MUST be ignored!
+      resolvers[0]({
+        ok: false,
+        source_url: "",
+        updated_at: "2026-01-01T00:00:00Z",
+        blocked_count: 0,
+        entries: [],
+      });
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    assert.equal(raceBar.getAttribute("data-registry-state"), "connected");
+    savePersistedExtensionMirror("github", "");
     cleanup();
 
     // 3) 设置弹窗内嵌入口（.eo-settings-card 自动检测为 settings surface）：
@@ -1003,7 +1039,6 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       await new Promise((r) => setTimeout(r, 20));
     });
 
-    fireEvent.click(getByTestId("plugins-subtab-browse"));
     assert.equal(document.querySelectorAll('[data-testid^="browse-plugin-card-"]').length, 4);
     assert.equal(queryByTestId("browse-plugin-card-eostage-sbas-insar-plugin"), null);
     assert.equal(queryByTestId("browse-plugin-card-eostage-grace-hydro-plugin"), null);
@@ -1011,18 +1046,19 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(geeCard);
     assert.ok(geeCard.textContent?.includes("Google Earth Engine 科学目录与云端计算插件"));
 
-    // 点击「预览包含的技能 (1)」应在当前插件页弹出只读详情弹窗，而非盲跳走丢失上下文
+    // 点击「预览包含的技能 (1)」应在当前插件页弹出只读详情弹窗，未安装时不得展示无目标可跳的「前往独立技能页查看全部」按钮
     fireEvent.click(getByTestId("btn-preview-plugin-skills-eostage-gee-plugin"));
     const previewModal = getByTestId("plugin-skills-preview-modal");
     assert.ok(previewModal.textContent?.includes("未安装 · 仅预览内容"));
     assert.ok(previewModal.textContent?.includes("gee_catalog_search"));
     assert.ok(!previewModal.textContent?.includes("eostage-gee-mcp"));
-    assert.ok(getByTestId("plugins-browse-view"));
+    assert.equal(queryByTestId("plugin-preview-goto-skills-btn"), null);
+    assert.ok(getByTestId("plugins-unified-grid"));
     fireEvent.click(getByTestId("plugin-skills-preview-close-btn"));
     assert.ok(queryByTestId("plugin-skills-preview-modal") === null);
   });
 
-  await t.test("8. 移除过时的「镜像源设置」按钮，保留「设置 → 运行环境与工具」跳转并正确标注双平台组件", async () => {
+  await t.test("8. 移除过时的「镜像源设置」按钮，保留「设置 → 运行环境与工具」跳转并直接显示解压后磁盘占用", async () => {
     let runtimeNavCount = 0;
     const { getByTestId, queryByTestId } = render(
       <PluginsAndSkillsPage
@@ -1036,7 +1072,6 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       await new Promise((r) => setTimeout(r, 15));
     });
 
-    fireEvent.click(getByTestId("plugins-subtab-browse"));
     assert.ok(queryByTestId("open-runtime-mirror-settings-btn") === null);
     assert.ok(!(getByTestId("plugin-marketplace-sources-bar").textContent || "").includes("镜像源设置"));
 
@@ -1099,6 +1134,9 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       rtView.getByTestId("runtime-platform-badge-native-gis-runtime").textContent?.trim(),
       "Windows x64 / macOS Apple Silicon"
     );
+    const sizeHintText = rtView.getByTestId("runtime-size-hint-native-gis-runtime").textContent || "";
+    assert.ok(sizeHintText.includes("约 "));
+    assert.ok(!sizeHintText.includes("解压后占用更大"));
   });
 
   await t.test("9. 已安装已归档插件保持可见可管、多 MCP 预览完整渲染、桌面端卸载失败严格回滚", async () => {
@@ -1204,13 +1242,11 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
       assert.ok(getByTestId("plugin-suite-card-multi-mcp-demo"));
     });
 
-    // 浏览市场中只保留现役插件 (4 官方 + 1 非归档自定义 = 5)，绝不显示已归档插件
-    fireEvent.click(getByTestId("plugins-subtab-browse"));
-    assert.equal(getByTestId("plugins-subtab-browse").textContent, "浏览市场 (5)");
+    // 统一模块网格中共有 6 个模块卡片：4 官方未安装 + 1 已安装已归档历史 + 1 已安装非归档自定义；已归档历史插件不应多出 browse 卡
+    assert.equal(document.querySelectorAll('[data-testid^="browse-plugin-card-"]').length, 4);
     assert.ok(queryByTestId("browse-plugin-card-eostage-sbas-insar-plugin") === null);
 
-    // 切回已添加并预览多服务 MCP 插件，必须完整渲染两台服务器
-    fireEvent.click(getByTestId("plugins-subtab-added"));
+    // 预览已安装的多服务 MCP 插件，必须完整渲染两台服务器且不报错
     fireEvent.click(getByTestId("plugin-view-skills-btn-multi-mcp-demo"));
     assert.ok(getByTestId("plugin-preview-connector-plugin-mcp-alpha"));
     assert.ok(getByTestId("plugin-preview-connector-plugin-mcp-beta"));
