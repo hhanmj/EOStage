@@ -6,8 +6,8 @@
  * - 底部：纯图标单行操作栏（复制、重试、悬停用量图标）
  */
 
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, FileText, CheckCircle2, ChevronRight } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { StreamConclusionItem } from "@/shell/api/agentStreamLogic";
@@ -19,12 +19,13 @@ import {
 } from "@/shell/api/agentConversationLogic";
 import { splitConclusionJsonBlock } from "@/shell/api/conclusionBodyLogic";
 import { splitInlineThink } from "@/shell/api/agentThinkSplitLogic";
-import { HoverHintLabel } from "./HoverHintLabel";
-import { ChannelReasoningNote } from "@/shell/components/settings/ChannelReasoningNote";
 import { AgentTaskCard } from "./AgentTaskCard";
 import { AgentMarkdownRenderer } from "./agent/AgentMarkdownRenderer";
 import { AgentThinkingCard } from "./agent/AgentThinkingCard";
-import { AgentMessageActionBar } from "./agent/AgentMessageActionBar";
+import {
+  AgentMessageActionBar,
+  type ActionBarCitationEvidence,
+} from "./agent/AgentMessageActionBar";
 import type { RunUsageDetailState } from "./agentRunUsageHooks";
 
 export interface AgentConclusionCardProps {
@@ -90,8 +91,6 @@ function formatHumanEvidenceRefLabel(
 export function AgentConclusionCard({
   item,
   agentTasks = [],
-  isEvidenceExpanded: controlledExpanded,
-  onToggleEvidenceExpand,
   onTaskAction,
   showActionBar = false,
   turnIndex,
@@ -108,13 +107,6 @@ export function AgentConclusionCard({
   onSelectBatchRef,
 }: AgentConclusionCardProps) {
   const { t } = useI18n();
-  const [internalExpanded, setInternalExpanded] = useState(false);
-  const isExpanded =
-    controlledExpanded !== undefined ? controlledExpanded : internalExpanded;
-  const toggleExpand = onToggleEvidenceExpand
-    ? () => onToggleEvidenceExpand(item.run_id)
-    : () => setInternalExpanded((v) => !v);
-
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const inlineSplit = splitInlineThink(item.text);
   const { body: conclusionBody, jsonBlocks } = splitConclusionJsonBlock(item.text);
@@ -140,25 +132,34 @@ export function AgentConclusionCard({
     }
     return out;
   }, [projEvidence.refs]);
-  const evidenceListRef = useRef<HTMLDivElement | null>(null);
-  const prevEvidenceExpandedRef = useRef(false);
-  useEffect(() => {
-    const wasExpanded = prevEvidenceExpandedRef.current;
-    prevEvidenceExpandedRef.current = isExpanded;
-    if (!wasExpanded && isExpanded) {
-      const target = evidenceListRef.current;
-      if (target && typeof target.scrollIntoView === "function") {
-        target.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      }
-    }
-  }, [isExpanded]);
   const summary = evidenceSummary(item);
-  const summaryHintId = useId();
-  const summaryHint = summary.status === "verified" ? null : summary.reasonZh;
+  const citationEvidence: ActionBarCitationEvidence | null = useMemo(() => {
+    if (
+      projEvidence.status !== "uncited" &&
+      (displayEvidenceRefs.length > 0 || (item.claims?.length ?? 0) > 0)
+    ) {
+      return {
+        status: summary.status,
+        statusLabel: summary.labelZh,
+        count: displayEvidenceRefs.length,
+        reason: summary.reasonZh,
+        uncitedClaims: summary.uncitedClaims,
+        refs: displayEvidenceRefs.map((rf, rIdx) => ({
+          label: formatHumanEvidenceRefLabel(rf, rIdx, batchLabelsById, agentTasks),
+          kindZh: rf.kind_zh,
+          verified: rf.verified,
+          reasonZh: rf.reasonZh,
+          batchId: rf.kind === "batch" && rf.id ? rf.id : null,
+        })),
+      };
+    }
+    return null;
+  }, [agentTasks, batchLabelsById, displayEvidenceRefs, item.claims, projEvidence.status, summary]);
+
   const taskRefs = projEvidence.refs.filter((r) => r.kind === "task");
   const taskModels = buildTaskCardModels(taskRefs, agentTasks);
   const shouldRenderActionBar =
-    showActionBar || Boolean(onRetryTurn || onStopRun || usageTotal);
+    showActionBar || Boolean(onRetryTurn || onStopRun || usageTotal || citationEvidence);
 
   return (
     <div
@@ -211,107 +212,6 @@ export function AgentConclusionCard({
         </div>
       )}
 
-      {/* 仅当存在结构化陈述（status !== "uncited"）时展示轻量核验脚标；彻底隐藏裸 UUID 乱码并支持一键切到对应批次 */}
-      {projEvidence.status !== "uncited" && (
-        <div className="flex flex-col gap-1.5 pt-0.5">
-          {projEvidence.refCount > 0 ? (
-            <>
-              <button
-                type="button"
-                onClick={toggleExpand}
-                aria-expanded={isExpanded}
-                aria-describedby={summaryHint ? summaryHintId : undefined}
-                className="group/evidence flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-sp-text-muted hover:text-sp-text cursor-pointer w-fit transition-colors duration-fast ease-sp"
-              >
-                <FileText className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
-                <span>{t("agent.conclusion.evidence")}</span>
-                <EvidenceSummaryBadge summary={summary} parentTooltipId={summaryHintId} />
-                <span className="text-sp-text-muted">
-                  {t("agent.conclusion.referenceCount", { count: displayEvidenceRefs.length })}
-                </span>
-                <ChevronRight
-                  className={cn(
-                    "h-3 w-3 text-sp-text-muted transition-transform duration-fast ease-sp",
-                    isExpanded && "rotate-90"
-                  )}
-                />
-              </button>
-
-              {isExpanded && (
-                <div ref={evidenceListRef} className="pl-5 space-y-1 py-0.5 select-text">
-                  {displayEvidenceRefs.map((rf, rIdx) => {
-                    const humanLabel = formatHumanEvidenceRefLabel(
-                      rf,
-                      rIdx,
-                      batchLabelsById,
-                      agentTasks
-                    );
-                    const canJumpBatch = Boolean(onSelectBatchRef && rf.kind === "batch" && rf.id);
-                    return (
-                      <div
-                        key={rIdx}
-                        className="flex items-center justify-between rounded-lg bg-sp-card/80 border border-sp-line px-2.5 py-1.5 text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="px-1.5 py-0.5 rounded bg-sp-surface-muted text-xs font-medium text-sp-text-secondary border border-sp-line shrink-0">
-                            {rf.kind_zh}
-                          </span>
-                          {canJumpBatch ? (
-                            <button
-                              type="button"
-                              onClick={() => onSelectBatchRef?.(rf.id)}
-                              className="inline-flex items-center gap-1 min-w-0 text-xs font-medium text-sp-text hover:text-sp-accent cursor-pointer transition-colors"
-                            >
-                              <span className="truncate">{humanLabel}</span>
-                              <ArrowUpRight className="h-3 w-3 shrink-0 text-sp-text-muted" />
-                            </button>
-                          ) : (
-                            <span className="text-xs font-medium text-sp-text truncate select-text">
-                              {humanLabel}
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0 ml-2">
-                          <HoverHintLabel
-                            hint={rf.reasonZh}
-                            focusable
-                            align="end"
-                            className={cn(
-                              "text-xs font-semibold",
-                              rf.verified ? "text-sp-success-text" : "text-sp-text-muted"
-                            )}
-                          >
-                            {rf.verified === true
-                              ? t("agent.conclusion.verified")
-                              : rf.verified === false
-                                ? t("agent.conclusion.unverified")
-                                : t("agent.conclusion.unknown")}
-                          </HoverHintLabel>
-                        </div>
-                      </div>
-                    );
-                  })}
-                  {summary.uncitedClaims > 0 && (
-                    <div className="rounded-lg bg-sp-card/80 border border-sp-line px-2.5 py-1.5 text-xs text-sp-text-muted">
-                      {t("agent.conclusion.uncitedClaims", { count: summary.uncitedClaims })}
-                    </div>
-                  )}
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="flex items-center gap-2 text-xs text-sp-text-muted">
-              <FileText className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
-              <span>{t("agent.conclusion.evidence")}</span>
-              <EvidenceSummaryBadge summary={summary} focusable />
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 思考被拒渠道提示 */}
-      <ChannelReasoningNote refused={item.reasoning_off_refused} />
-
       {/* 关联任务卡 */}
       {taskModels.length > 0 && (
         <div className="space-y-3 pt-1">
@@ -325,7 +225,7 @@ export function AgentConclusionCard({
         </div>
       )}
 
-      {/* 助手轮次单行纯图标操作栏（复制 · 重试 · 悬停用量图标） */}
+      {/* 助手轮次单行纯图标操作栏（复制 · 重试 · 悬停用量图标 · 引用核验图标） */}
       {shouldRenderActionBar && (
         <AgentMessageActionBar
           role="assistant"
@@ -339,40 +239,10 @@ export function AgentConclusionCard({
           usageTotal={usageTotal}
           usageDetail={usageDetail}
           onRequestUsageDetail={onRequestUsageDetail}
+          citationEvidence={citationEvidence}
+          onSelectBatchRef={onSelectBatchRef}
         />
       )}
     </div>
-  );
-}
-
-function EvidenceSummaryBadge({
-  summary,
-  focusable = false,
-  parentTooltipId,
-}: {
-  summary: ReturnType<typeof evidenceSummary>;
-  focusable?: boolean;
-  parentTooltipId?: string;
-}) {
-  if (summary.status === "verified") {
-    return (
-      <span className="inline-flex items-center gap-1 text-sp-success-text font-semibold">
-        <CheckCircle2 className="h-3.5 w-3.5 text-sp-status-success" />
-        <span>{summary.labelZh}</span>
-      </span>
-    );
-  }
-  return (
-    <HoverHintLabel
-      hint={summary.reasonZh}
-      focusable={focusable}
-      parentTooltipId={parentTooltipId}
-      className={cn(
-        "font-semibold",
-        summary.status === "partial" ? "text-sp-warning-text" : "text-sp-text-muted"
-      )}
-    >
-      {summary.labelZh}
-    </HoverHintLabel>
   );
 }

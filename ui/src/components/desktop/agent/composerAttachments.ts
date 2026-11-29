@@ -335,3 +335,53 @@ export function toWireAttachments(
     return wire;
   });
 }
+
+/**
+ * Reconstructs composer attachment state from reverted wire attachments,
+ * re-applying `data:<mime>;base64,` URLs for image thumbnails and filtering out
+ * any legacy image entries whose base64 payload was not persisted.
+ */
+export function fromWireAttachments(
+  items: readonly WireAgentAttachment[] | null | undefined
+): ComposerAttachment[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out: ComposerAttachment[] = [];
+  for (let i = 0; i < items.length && out.length < MAX_COMPOSER_ATTACHMENTS; i++) {
+    const raw = items[i];
+    if (!raw || typeof raw !== "object") continue;
+    const kind: WireAgentAttachmentKind =
+      raw.kind === "image" || raw.kind === "file" ? raw.kind : "text";
+    const name = sanitizeAttachmentBasename(raw.name, kind === "image" ? "image.png" : "attachment.txt");
+    const mimeType = (raw.mime_type || (kind === "image" ? "image/png" : "text/plain")).trim();
+    const sizeBytes =
+      typeof raw.size_bytes === "number" && Number.isFinite(raw.size_bytes) && raw.size_bytes >= 0
+        ? Math.round(raw.size_bytes)
+        : 0;
+    if (kind === "image") {
+      const rawB64 = typeof raw.data_base64 === "string" ? raw.data_base64.trim() : "";
+      if (!rawB64) continue;
+      const dataUrl = rawB64.startsWith("data:")
+        ? rawB64
+        : `data:${mimeType || "image/png"};base64,${rawB64}`;
+      out.push({
+        id: `att-revert-${Date.now().toString(36)}-${i}`,
+        kind: "image",
+        name,
+        mimeType,
+        sizeBytes,
+        previewUrl: dataUrl,
+        dataBase64: dataUrl,
+      });
+    } else {
+      out.push({
+        id: `att-revert-${Date.now().toString(36)}-${i}`,
+        kind,
+        name,
+        mimeType,
+        sizeBytes,
+        ...(typeof raw.text_content === "string" ? { textContent: raw.text_content } : {}),
+      });
+    }
+  }
+  return out;
+}

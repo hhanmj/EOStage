@@ -57,11 +57,11 @@ function tooltipOf(view: ReturnType<typeof render>, label: string): string | nul
   return tip!.textContent;
 }
 
-test("复核二：失败或无效核验的单引用显示未知，展开态可访问", () => {
+test("复核二：失败或无效核验的单引用显示未知，点击操作栏引用图标展开可见", () => {
   for (const verified of [false, undefined, "false"]) {
     const item = { ...conclusion([]), claims: [{ statement: "x", verified, refs: [taskRef] }] } as unknown as StreamConclusionItem;
     const view = render(<AgentConclusionCard item={item} />);
-    const button = view.getByText("依据").closest("button")!;
+    const button = view.getByTestId("btn-turn-citations");
     assert.equal(button.getAttribute("aria-expanded"), "false");
     fireEvent.click(button);
     assert.equal(button.getAttribute("aria-expanded"), "true");
@@ -72,20 +72,17 @@ test("复核二：失败或无效核验的单引用显示未知，展开态可�
   }
 });
 
-test("R4 复核：混合多引用不伪称逐条核验结果", () => {
+test("R4 复核：混合多引用在操作栏浮窗内展示逐条核验状态而不伪称", () => {
   const view = render(<AgentConclusionCard item={conclusion([
     { statement: "通过", verified: true, refs: [thisRunBatch] },
     { statement: "未通过", verified: false, refs: [taskRef, { ...thisRunBatch, id: "bad-batch" }] },
   ])} />);
-  assert.equal(tooltipOf(view, "部分核验"), "2 条有引用的陈述中 1 条已核验");
-  fireEvent.click(view.getByText("依据"));
+  const citeBtn = view.getByTestId("btn-turn-citations");
+  fireEvent.click(citeBtn);
+  const pop = view.getByTestId("turn-citations-popover");
+  assert.ok(pop.textContent?.includes("部分核验"));
+  assert.ok(pop.textContent?.includes("2 条有引用的陈述中 1 条已核验"));
   assert.equal(view.getAllByText("逐条核验结果未知").length, 2);
-  const badge = view.getAllByText("逐条核验结果未知")[0];
-  const tip = view.container.ownerDocument.getElementById(badge.getAttribute("aria-describedby")!);
-  assert.equal(tip?.textContent, "该陈述未通过核验，无法确定具体引用");
-  assert.ok(tip?.className.includes("right-0"));
-  assert.ok(tip?.className.includes("max-w-"));
-  assert.ok(tip?.className.includes("whitespace-normal"));
 });
 
 test("R4 复核：结论正文保护代码区域，用户消息不替换", () => {
@@ -113,8 +110,8 @@ test("R4 复核：详情任务从最新快照消失时撤回打开目录", async
   assert.ok(view.getByText("任务已不在最新记录中"));
 });
 
-test("W5-10 条目 1：依据摘要与逐条引用一致，原因可见", async (t) => {
-  await t.test("R4：L4 r10 C2 形状 → 「部分核验」，展开后列出无引用的陈述", () => {
+test("W5-10 条目 1：依据摘要与逐条引用统一集成至操作栏图标浮窗，原因可见", async (t) => {
+  await t.test("R4：L4 r10 C2 形状 → 「部分核验」，浮窗列出无引用的陈述", () => {
     const view = render(
       <AgentConclusionCard
         item={conclusion([
@@ -123,12 +120,14 @@ test("W5-10 条目 1：依据摘要与逐条引用一致，原因可见", async 
         ])}
       />,
     );
-    assert.equal(tooltipOf(view, "部分核验"), "1 条有引用的陈述中 1 条已核验；另有 1 条陈述没有引用");
-    fireEvent.click(view.getByText("依据"));
+    fireEvent.click(view.getByTestId("btn-turn-citations"));
+    const pop = view.getByTestId("turn-citations-popover");
+    assert.ok(pop.textContent?.includes("部分核验"));
+    assert.ok(pop.textContent?.includes("1 条有引用的陈述中 1 条已核验；另有 1 条陈述没有引用"));
     assert.ok(view.getByText("1 条陈述没有引用 · 未核验"));
   });
 
-  await t.test("R4：所有陈述都已核验 → 「已核验」，徽章字重用基线允许的 600", () => {
+  await t.test("R4：所有陈述都已核验 → 「已核验」，正常对话下方不渲染独立文本行", () => {
     const view = render(
       <AgentConclusionCard
         item={conclusion([
@@ -137,14 +136,14 @@ test("W5-10 条目 1：依据摘要与逐条引用一致，原因可见", async 
         ])}
       />,
     );
-    const badge = view.getByText("已核验");
-    const holder = badge.closest("span.inline-flex") ?? badge;
-    assert.equal(holder.className.includes("font-medium"), false, holder.className);
-    assert.equal(holder.className.includes("font-semibold"), true, holder.className);
-    assert.equal(view.queryByText("未核验") === null, true);
+    assert.equal(view.queryByTestId("turn-citations-popover"), null);
+    fireEvent.click(view.getByTestId("btn-turn-citations"));
+    const pop = view.getByTestId("turn-citations-popover");
+    assert.ok(pop.textContent?.includes("已核验"));
+    assert.equal(pop.textContent?.includes("未核验"), false);
   });
 
-  await t.test("部分核验 → 「部分核验」+ 可见提示写明条数", () => {
+  await t.test("部分核验 → 「部分核验」+ 浮窗写明条数", () => {
     const view = render(
       <AgentConclusionCard
         item={conclusion([
@@ -153,55 +152,28 @@ test("W5-10 条目 1：依据摘要与逐条引用一致，原因可见", async 
         ])}
       />,
     );
-    assert.equal(tooltipOf(view, "部分核验"), "2 条有引用的陈述中 1 条已核验");
+    fireEvent.click(view.getByTestId("btn-turn-citations"));
+    const pop = view.getByTestId("turn-citations-popover");
+    assert.ok(pop.textContent?.includes("部分核验"));
+    assert.ok(pop.textContent?.includes("2 条有引用的陈述中 1 条已核验"));
   });
 
-  await t.test("引用未核验 → 显示陈述级结果", () => {
+  await t.test("引用未核验 → 浮窗显示陈述级结果", () => {
     const view = render(
       <AgentConclusionCard item={conclusion([{ statement: "任务已建", verified: false, refs: [taskRef] }])} />,
     );
-    assert.equal(tooltipOf(view, "未核验"), "1 条有引用的陈述中 0 条已核验");
+    fireEvent.click(view.getByTestId("btn-turn-citations"));
+    const pop = view.getByTestId("turn-citations-popover");
+    assert.ok(pop.textContent?.includes("未核验"));
+    assert.ok(pop.textContent?.includes("1 条有引用的陈述中 0 条已核验"));
   });
 
-  await t.test("R3：说明挂在「依据」按钮上，按钮键盘聚焦时气泡可见", () => {
-    const view = render(
-      <AgentConclusionCard item={conclusion([{ statement: "任务已建", verified: false, refs: [taskRef] }])} />,
-    );
-    const button = view.getAllByText("未核验")[0].closest("button");
-    assert.ok(button, "摘要徽章在「依据」按钮里");
-    const id = button!.getAttribute("aria-describedby");
-    assert.ok(id, "按钮必须挂 aria-describedby");
-    const tip = view.container.ownerDocument.getElementById(id!);
-    assert.equal(tip?.textContent, "1 条有引用的陈述中 0 条已核验");
-    assert.equal(button!.className.includes("group/evidence"), true, button!.className);
-    assert.equal(
-      (tip?.className ?? "").includes("group-focus-visible/evidence:opacity-100"),
-      true,
-      `按钮聚焦时必须显示气泡，实际：${tip?.className}`,
-    );
-  });
-
-  await t.test("没有任何引用 → 「未核验」+ 可见提示", () => {
+  await t.test("没有任何引用 → 「未核验」+ 原因可见", () => {
     const view = render(<AgentConclusionCard item={conclusion([{ statement: "建议", verified: false, refs: [] }])} />);
-    assert.equal(tooltipOf(view, "未核验"), "1 条陈述没有引用");
-  });
-
-  await t.test("展开后逐条「未核验」也有可见提示", () => {
-    const view = render(
-      <AgentConclusionCard
-        item={conclusion([
-          { statement: "7 景", verified: true, refs: [thisRunBatch] },
-          { statement: "任务已建", verified: false, refs: [taskRef] },
-        ])}
-      />,
-    );
-    fireEvent.click(view.getByText("依据"));
-    assert.equal(tooltipOf(view, "逐条核验结果未知"), "该陈述未通过核验，无法确定具体引用");
-    const badge = view.getAllByText("逐条核验结果未知")[0];
-    const tip = view.container.ownerDocument.getElementById(badge.getAttribute("aria-describedby")!);
-    assert.equal((tip?.className ?? "").split(/\s+/).includes("right-0"), true, `引用行在右侧，气泡须右对齐，实际：${tip?.className}`);
-    assert.equal((tip?.className ?? "").split(/\s+/).includes("left-0"), false, tip?.className);
-    assert.equal(badge.className.includes("font-medium"), false, badge.className);
+    fireEvent.click(view.getByTestId("btn-turn-citations"));
+    const pop = view.getByTestId("turn-citations-popover");
+    assert.ok(pop.textContent?.includes("未核验"));
+    assert.ok(pop.textContent?.includes("1 条陈述没有引用"));
   });
 });
 

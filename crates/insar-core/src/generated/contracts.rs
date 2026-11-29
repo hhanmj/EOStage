@@ -79,7 +79,7 @@ fn default_agent_question_card_payload_allow_custom() -> bool {
     true
 }
 fn default_agent_channel_view_reasoning_mode() -> AgentReasoningMode {
-    AgentReasoningMode::Off
+    AgentReasoningMode::Default
 }
 
 pub const V3_CONTRACT_VERSION: &str = "3.43.0";
@@ -7456,6 +7456,14 @@ pub struct AgentToolRoundPayload {
     pub input_summary: Option<String>,
     #[serde(default)]
     pub output_summary: Option<String>,
+    #[serde(default)]
+    pub preview_bbox: Option<Vec<f64>>,
+    #[serde(default)]
+    pub preview_admin_code: Option<String>,
+    #[serde(default)]
+    pub preview_provider: Option<String>,
+    #[serde(default)]
+    pub preview_display_name: Option<String>,
 }
 
 impl AgentToolRoundPayload {
@@ -7474,6 +7482,14 @@ impl AgentToolRoundPayload {
         if let Some(value) = &self.result_count {
             if *value < 0 as _ {
                 return Err("result_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.preview_bbox {
+            if value.len() < 4 {
+                return Err("preview_bbox must contain at least 4 items".to_string());
+            }
+            if value.len() > 4 {
+                return Err("preview_bbox must contain at most 4 items".to_string());
             }
         }
         Ok(())

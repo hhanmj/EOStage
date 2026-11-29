@@ -151,13 +151,13 @@ function run(refused: boolean): AgentRunSummary {
   };
 }
 
-test("W5-10 条目 6：「无法关闭思考」只在运行标记为 true 时出现", async (t) => {
-  await t.test("结论卡", () => {
+test("W5-10 条目 6：正常结论卡隐藏「该渠道无法关闭思考」，仅运行记录条保留标记", async (t) => {
+  await t.test("结论卡正常对话不渲染提示", () => {
     const off = render(<AgentConclusionCard item={conclusion(false)} />);
     assert.equal(off.queryByText("该渠道无法关闭思考") === null, true);
     cleanup();
     const on = render(<AgentConclusionCard item={conclusion(true)} />);
-    assert.ok(on.getByText("该渠道无法关闭思考"));
+    assert.equal(on.queryByText("该渠道无法关闭思考") === null, true);
   });
 
   await t.test("运行记录条", () => {

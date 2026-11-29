@@ -21,6 +21,8 @@ import { AgentConclusionCard } from "../AgentConclusionCard";
 import { AgentToolGroupCard } from "../AgentToolGroupCard";
 import { AgentComposer } from "../AgentComposer";
 import { AgentContextHud } from "../AgentContextHud";
+import { ModalOverlay } from "../../ui/ModalOverlay";
+import { fromWireAttachments } from "./composerAttachments";
 import { toggleSkillEnabled } from "../../../lib/agentSkills";
 import { SettingsModal } from "../../SettingsModal";
 import {
@@ -137,7 +139,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       assert.ok(!(popover.textContent || "").includes("%"), "本轮模型用量严禁与会话平均缓存命中率(%)混淆");
       assert.ok(!(popover.textContent || "").includes("第 1 次"), "不得再罗列第 1 次/第 2 次子调用拆分");
 
-      // 同时验证「依据」对裸 UUID 批次引用自动转为人话标题且支持点击回调，绝不向用户裸露 batch-unified-<uuid>
+      // 引用核验入口已集成到操作栏的纯图标按钮，点击后展示人话标题并支持批次跳转（绝不裸露 UUID）
       let jumpedBatchId = "";
       const uuidConcView = render(
         <AgentConclusionCard
@@ -159,7 +161,6 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
               },
             ],
           }}
-          isEvidenceExpanded
           batchLabelsById={{
             "batch-unified-38ce5bac-0b71-4391-8033-bbb9fbb7cf7c": "Sentinel-1 IW SLC · 12 景",
           }}
@@ -168,7 +169,10 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
           }}
         />
       );
-      const uuidText = uuidConcView.container.textContent || "";
+      const citeBtn = uuidConcView.getByTestId("btn-turn-citations");
+      fireEvent.click(citeBtn);
+      const citePopover = uuidConcView.getByTestId("turn-citations-popover");
+      const uuidText = citePopover.textContent || "";
       assert.ok(!uuidText.includes("38ce5bac"), `不得向用户暴露内部批次 UUID，实际：${uuidText}`);
       assert.ok(uuidText.includes("Sentinel-1 IW SLC · 12 景"), `应展示人话数据源与景数，实际：${uuidText}`);
       fireEvent.click(uuidConcView.getByText("Sentinel-1 IW SLC · 12 景"));
@@ -964,7 +968,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       );
       assert.strictEqual(
         minHeader.getByTestId("agent-turn-process-toggle").textContent,
-        "已思考 32 分 47 秒 · 4 个步骤"
+        "已工作 32 分 47 秒 · 4 个步骤"
       );
       cleanup();
 
@@ -980,7 +984,7 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
       );
       assert.strictEqual(
         hourHeader.getByTestId("agent-turn-process-toggle").textContent,
-        "已思考 1 小时 02 分 05 秒 · 6 个步骤"
+        "已工作 1 小时 02 分 05 秒 · 6 个步骤"
       );
       cleanup();
 
@@ -1378,6 +1382,148 @@ test("Agent 8 项体验打磨与排队/立即引导交互测试套件", async (s
         fallbackLabel: "Sentinel-1",
       });
       assert.strictEqual(fallbackEmpty, "Sentinel-1");
+    }
+  );
+
+  await suite.test(
+    "Batch 2.6: 嵌入思考块独立折叠(concise自动收起/detailed展开)、ModalOverlay防误触闭窗、fromWireAttachments还原大图数据URL",
+    async () => {
+      // 1. embeddedInTurn 思考块：thinking 时默认展开；done + concise 自动收起；done + detailed 展开；点击可随时切换
+      const activeThink = render(
+        <AgentThinkingCard
+          status="thinking"
+          thinkingText="正在推理检索参数"
+          durationMs={1200}
+          embeddedInTurn={true}
+          stepDetailMode="concise"
+        />
+      );
+      const activeToggle = activeThink.getByTestId("agent-thinking-toggle");
+      assert.strictEqual(activeToggle.getAttribute("aria-expanded"), "true");
+      assert.ok(activeThink.getByTestId("agent-thinking-body"));
+      cleanup();
+
+      const doneConcise = render(
+        <AgentThinkingCard
+          status="done"
+          thinkingText="推理已完成"
+          durationMs={3200}
+          embeddedInTurn={true}
+          stepDetailMode="concise"
+        />
+      );
+      const doneToggle = doneConcise.getByTestId("agent-thinking-toggle");
+      assert.strictEqual(doneToggle.getAttribute("aria-expanded"), "false");
+      assert.strictEqual(doneConcise.queryByTestId("agent-thinking-body"), null);
+      fireEvent.click(doneToggle);
+      assert.strictEqual(doneToggle.getAttribute("aria-expanded"), "true");
+      assert.ok(doneConcise.getByTestId("agent-thinking-body"));
+      cleanup();
+
+      const doneDetailed = render(
+        <AgentThinkingCard
+          status="done"
+          thinkingText="详细模式下保持展开"
+          durationMs={2100}
+          embeddedInTurn={true}
+          stepDetailMode="detailed"
+        />
+      );
+      assert.strictEqual(
+        doneDetailed.getByTestId("agent-thinking-toggle").getAttribute("aria-expanded"),
+        "true"
+      );
+      assert.ok(doneDetailed.getByTestId("agent-thinking-body"));
+      cleanup();
+
+      // 2. ModalOverlay 防误触：无模糊、250ms 宽限期防双击误关、弹窗内按下拖出至遮罩不关闭、真正点击遮罩关闭
+      let closeCount = 0;
+      const modalView = render(
+        <ModalOverlay
+          data-testid="guard-overlay"
+          closeOnBackdropClick={true}
+          onClose={() => {
+            closeCount += 1;
+          }}
+        >
+          <div data-testid="guard-modal-inner">内容</div>
+        </ModalOverlay>
+      );
+      const overlayEl = modalView.getByTestId("guard-overlay");
+      const innerEl = modalView.getByTestId("guard-modal-inner");
+      assert.strictEqual(overlayEl.className.includes("backdrop-blur"), false);
+
+      // 打开 250ms 内点击遮罩不触发关闭
+      fireEvent.click(overlayEl);
+      assert.strictEqual(closeCount, 0);
+
+      await new Promise((r) => setTimeout(r, 270));
+      // 弹窗内按下并松开（模拟框内划词拖出到遮罩外）不关闭
+      fireEvent.mouseDown(innerEl);
+      fireEvent.click(overlayEl);
+      assert.strictEqual(closeCount, 0);
+
+      // 真正的遮罩外点击触发关闭
+      fireEvent.pointerDown(overlayEl);
+      fireEvent.click(overlayEl);
+      assert.strictEqual(closeCount, 1);
+      cleanup();
+
+      // 3. fromWireAttachments 还原 base64 前缀并过滤缺失 base64 的旧图
+      const restored = fromWireAttachments([
+        {
+          kind: "image",
+          name: "sar.png",
+          mime_type: "image/png",
+          data_base64: "iVBORw0KGgoA",
+          size_bytes: 1024,
+        },
+        {
+          kind: "image",
+          name: "legacy-stripped.png",
+          mime_type: "image/png",
+          size_bytes: 999999,
+        },
+        {
+          kind: "file",
+          name: "roi.geojson",
+          mime_type: "application/geo+json",
+          text_content: "{\"type\":\"Polygon\"}",
+          size_bytes: 20,
+        },
+      ]);
+      assert.strictEqual(restored.length, 2);
+      assert.strictEqual(restored[0].previewUrl, "data:image/png;base64,iVBORw0KGgoA");
+      assert.strictEqual(restored[0].dataBase64, "data:image/png;base64,iVBORw0KGgoA");
+      assert.strictEqual(restored[1].name, "roi.geojson");
+      assert.strictEqual(restored[1].textContent, "{\"type\":\"Polygon\"}");
+
+      // 4. UnifiedTurnProcessHeader: 活跃转完成态若后端 durationMs 略小于前端已展示实时耗时，不得倒退
+      const startedAt = Date.now() - 2500;
+      const timerView = render(
+        <UnifiedTurnProcessHeader
+          isExpanded={false}
+          onToggle={() => {}}
+          isActive={true}
+          startedAtMs={startedAt}
+          toolStepCount={1}
+        />
+      );
+      assert.match(timerView.container.textContent || "", /2\.\d 秒/);
+      timerView.rerender(
+        <UnifiedTurnProcessHeader
+          isExpanded={false}
+          onToggle={() => {}}
+          isActive={false}
+          startedAtMs={startedAt}
+          durationMs={1200}
+          toolStepCount={1}
+        />
+      );
+      const settledText = timerView.container.textContent || "";
+      assert.doesNotMatch(settledText, /1\.2 秒/);
+      assert.match(settledText, /2\.\d 秒/);
+      cleanup();
     }
   );
 });

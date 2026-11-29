@@ -3176,6 +3176,7 @@ impl AgentHostState {
             DesktopModels {
                 root,
                 application: self.application.clone(),
+                client_cache: std::sync::Mutex::new(None),
             },
         )
         .map_err(agent_error)?;
@@ -3555,7 +3556,7 @@ impl AgentHostState {
                 .model
                 .filter(|model| !model.trim().is_empty())
                 .unwrap_or_else(|| "draft".to_owned()),
-            reasoning_mode: ReasoningMode::Off,
+            reasoning_mode: ReasoningMode::ProviderDefault,
             reasoning_switch_unsupported: false,
             models: vec![],
         };
@@ -3692,8 +3693,8 @@ fn delete_channel(
 }
 
 /// Saves one channel. An absent or null `reasoning_mode` keeps the saved
-/// choice (forms older than contract 3.31.0 do not send it); a new channel
-/// starts with reasoning off.
+/// choice; a new channel starts with `ProviderDefault` (respecting the
+/// provider/model configuration).
 fn save_channel(
     channels: &ChannelStore,
     save: AgentChannelSave,
@@ -4053,6 +4054,23 @@ fn proxy_policy_from_network_settings(
 /// The default channel (or, without one, the first with a saved key) drives
 /// new runs. A refused reasoning switch is written back to that channel
 /// (W3o), so later runs send none.
+fn network_proxy_cache_key(
+    application: &AgentApplication,
+    timeout: Duration,
+) -> Result<(String, String, u64), ModelError> {
+    use insar_application_service::NetworkProxyMode;
+    let settings = application
+        .0
+        .get_network_settings()
+        .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
+    let mode = match settings.proxy_mode() {
+        NetworkProxyMode::Auto => "auto".to_owned(),
+        NetworkProxyMode::Direct => "direct".to_owned(),
+        NetworkProxyMode::Manual => "manual".to_owned(),
+    };
+    Ok((mode, settings.proxy_url.trim().to_owned(), timeout.as_secs()))
+}
+
 fn model_client(
     application: &AgentApplication,
     timeout: Duration,
@@ -4073,6 +4091,9 @@ fn model_client(
 pub struct DesktopModels {
     root: PathBuf,
     application: AgentApplication,
+    /// Warm HTTP client pool keyed by (proxy_mode, proxy_url, timeout_secs)
+    /// so repeated Agent turns reuse TCP/TLS connections and minimize TTFT.
+    client_cache: std::sync::Mutex<Option<(String, String, u64, ModelClient)>>,
 }
 fn session_prompt_cache_key(session_id: &str) -> String {
     use sha2::Digest as _;
@@ -4082,15 +4103,37 @@ fn session_prompt_cache_key(session_id: &str) -> String {
 }
 
 impl DesktopModels {
+    fn cached_model_client(&self, timeout: Duration) -> Result<ModelClient, ModelError> {
+        let key = network_proxy_cache_key(&self.application, timeout)?;
+        if let Ok(guard) = self.client_cache.lock() {
+            if let Some((ref m, ref u, t, ref client)) = *guard {
+                if *m == key.0 && *u == key.1 && t == key.2 {
+                    return Ok(client.clone());
+                }
+            }
+        }
+        let client = model_client(&self.application, timeout)?;
+        if let Ok(mut guard) = self.client_cache.lock() {
+            *guard = Some((key.0, key.1, key.2, client.clone()));
+        }
+        Ok(client)
+    }
+
     fn open_internal(
         &self,
         session_id: Option<&str>,
         selection: Option<&ModelSelection>,
-        prefer_reasoning_off: bool,
+        _prefer_reasoning_off: bool,
     ) -> Result<OpenedModel, HostError> {
         let store = ChannelStore::new(self.root.join("agent"));
         let disabled = load_disabled_items_at(&self.root);
-        let (channel, auto_model_id) = match selection {
+        let load_channel_key = |channel_id: &str| -> Result<Option<Zeroizing<String>>, HostError> {
+            insar_download::with_desktop_agent_model_key(channel_id, |key| {
+                Zeroizing::new(key.to_owned())
+            })
+            .map_err(|_| HostError::ModelUnavailable)
+        };
+        let (channel, auto_model_id, raw_key) = match selection {
             Some(selection) => {
                 if disabled.is_provider_disabled(&selection.channel_id)
                     || disabled.is_model_disabled(&selection.channel_id, &selection.model_id)
@@ -4098,20 +4141,15 @@ impl DesktopModels {
                     return Err(HostError::ModelUnavailable);
                 }
                 let ch = store
-                    .list(&DesktopKeys)
+                    .saved(&selection.channel_id)
                     .map_err(|_| HostError::ModelUnavailable)?
-                    .into_iter()
-                    .find(|(channel, key_ready)| *key_ready && channel.id == selection.channel_id)
-                    .map(|(channel, _)| channel)
                     .ok_or(HostError::ModelUnavailable)?;
-                (ch, None)
+                let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
+                (ch, None, key)
             }
             None => {
                 let default_id = store
                     .default_id()
-                    .map_err(|_| HostError::ModelUnavailable)?;
-                let ready_list = store
-                    .list(&DesktopKeys)
                     .map_err(|_| HostError::ModelUnavailable)?;
                 let pick_enabled_model = |ch: &ChannelConfig| -> Option<String> {
                     if !ch.model.trim().is_empty() && !disabled.is_model_disabled(&ch.id, &ch.model)
@@ -4125,63 +4163,42 @@ impl DesktopModels {
                         })
                         .map(|m| m.id)
                 };
-                let picked = if let Some(ref def_id) = default_id {
-                    ready_list
-                        .into_iter()
-                        .find(|(ch, ready)| {
-                            *ready && &ch.id == def_id && !disabled.is_provider_disabled(&ch.id)
-                        })
-                        .and_then(|(ch, _)| pick_enabled_model(&ch).map(|mid| (ch, mid)))
+                if let Some(ref def_id) = default_id {
+                    if disabled.is_provider_disabled(def_id) {
+                        return Err(HostError::ModelUnavailable);
+                    }
+                    let ch = store
+                        .saved(def_id)
+                        .map_err(|_| HostError::ModelUnavailable)?
+                        .ok_or(HostError::ModelUnavailable)?;
+                    let model_id = pick_enabled_model(&ch).ok_or(HostError::ModelUnavailable)?;
+                    let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
+                    (ch, Some(model_id), key)
                 } else {
-                    ready_list
+                    let ready_list = store
+                        .list(&DesktopKeys)
+                        .map_err(|_| HostError::ModelUnavailable)?;
+                    let (ch, model_id) = ready_list
                         .into_iter()
                         .filter(|(ch, ready)| *ready && !disabled.is_provider_disabled(&ch.id))
                         .find_map(|(ch, _)| pick_enabled_model(&ch).map(|mid| (ch, mid)))
+                        .ok_or(HostError::ModelUnavailable)?;
+                    let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
+                    (ch, Some(model_id), key)
                 }
-                .ok_or(HostError::ModelUnavailable)?;
-                (picked.0, Some(picked.1))
             }
         };
         let (route, model_id) = match selection {
-            Some(selection) => {
-                let effective_reasoning = if prefer_reasoning_off {
-                    let is_auto = selection
-                        .reasoning_level
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(|lvl| {
-                            lvl.is_empty()
-                                || lvl.eq_ignore_ascii_case("auto")
-                                || lvl.eq_ignore_ascii_case("default")
-                        });
-                    if is_auto {
-                        Some("off")
-                    } else {
-                        selection.reasoning_level.as_deref()
-                    }
-                } else {
-                    selection.reasoning_level.as_deref()
-                };
-                (
-                    channel.route_for(&selection.model_id, effective_reasoning),
-                    selection.model_id.clone(),
-                )
-            }
+            Some(selection) => (
+                channel.route_for(&selection.model_id, selection.reasoning_level.as_deref()),
+                selection.model_id.clone(),
+            ),
             None => {
                 let target_model = auto_model_id.unwrap_or_else(|| channel.model.clone());
-                let effective_reasoning = prefer_reasoning_off.then_some("off");
-                (
-                    channel.route_for(&target_model, effective_reasoning),
-                    target_model,
-                )
+                (channel.route_for(&target_model, None), target_model)
             }
         };
         let route = route.map_err(|_| HostError::ModelUnavailable)?;
-        let raw_key = insar_download::with_desktop_agent_model_key(&channel.id, |key| {
-            Zeroizing::new(key.to_owned())
-        })
-        .map_err(|_| HostError::ModelUnavailable)?
-        .ok_or(HostError::ModelUnavailable)?;
         let (key, route) = crate::oauth_login::resolve_runtime_secret_and_route(
             &self.application,
             &channel.id,
@@ -4195,7 +4212,8 @@ impl DesktopModels {
         let route = route.with_prompt_cache_key(cache_key);
         // Idle read timeout (not total wall-clock cap): slow reasoning models
         // streaming chunks over several minutes will never be cut mid-thought.
-        let client = model_client(&self.application, Duration::from_secs(300))
+        let client = self
+            .cached_model_client(Duration::from_secs(300))
             .map_err(|_| HostError::ModelUnavailable)?;
         let effective_protocol = match route.endpoint.protocol() {
             Protocol::ChatCompletions => "chat_completions",
@@ -4513,7 +4531,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_channel_keeps_the_reasoning_choice_when_omitted_and_starts_new_ones_off() {
+    fn saving_a_channel_keeps_the_reasoning_choice_when_omitted_and_starts_new_ones_default() {
         let root = std::env::temp_dir().join(format!(
             "sceneport-agent-channels-{}-{}",
             std::process::id(),
@@ -4523,10 +4541,16 @@ mod tests {
                 .as_nanos()
         ));
         let channels = ChannelStore::new(&root);
-        // New channel without a choice: off.
+        // New channel without a choice starts at ProviderDefault (model config governs thinking).
+        save_channel(&channels, save("fresh", None), &NoKeys).unwrap();
+        assert_eq!(mode(&channels, "fresh"), ReasoningMode::ProviderDefault);
+        // Explicit Off choice is saved.
+        save_channel(&channels, save("fresh", Some(ReasoningMode::Off)), &NoKeys).unwrap();
+        assert_eq!(mode(&channels, "fresh"), ReasoningMode::Off);
+        // An older form omits it: the saved choice is preserved.
         save_channel(&channels, save("fresh", None), &NoKeys).unwrap();
         assert_eq!(mode(&channels, "fresh"), ReasoningMode::Off);
-        // Explicit choice is saved.
+        // Explicit ProviderDefault overrides it back.
         save_channel(
             &channels,
             save("fresh", Some(ReasoningMode::ProviderDefault)),
@@ -4534,12 +4558,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mode(&channels, "fresh"), ReasoningMode::ProviderDefault);
-        // An older form omits it: the saved choice is preserved.
-        save_channel(&channels, save("fresh", None), &NoKeys).unwrap();
-        assert_eq!(mode(&channels, "fresh"), ReasoningMode::ProviderDefault);
-        // An explicit off overrides it.
-        save_channel(&channels, save("fresh", Some(ReasoningMode::Off)), &NoKeys).unwrap();
-        assert_eq!(mode(&channels, "fresh"), ReasoningMode::Off);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7354,5 +7372,26 @@ data: [DONE]
         assert!(k1.starts_with("eostage-"));
         assert_eq!(k1.len(), "eostage-".len() + 24);
         assert!(insar_agent::run::safe_value(&json!(k1)).is_ok());
+    }
+
+    #[test]
+    fn route_respects_channel_default_even_on_fast_path_unless_off_selected() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-agent-fastpath-reasoning-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let channels = ChannelStore::new(&root);
+        save_channel(&channels, save("chan-fast", None), &NoKeys).unwrap();
+        let saved = channels.saved("chan-fast").unwrap().unwrap();
+        assert_eq!(saved.reasoning_mode, ReasoningMode::ProviderDefault);
+        let default_route = saved.route_for("glm-5.3-flash", None).unwrap();
+        assert_eq!(default_route.reasoning, ReasoningMode::ProviderDefault);
+        let explicit_off_route = saved.route_for("glm-5.3-flash", Some("off")).unwrap();
+        assert_eq!(explicit_off_route.reasoning, ReasoningMode::Off);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

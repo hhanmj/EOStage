@@ -23,6 +23,7 @@ import { useI18n } from "@/i18n";
 export interface QueuedComposerMessage {
   id: string;
   text: string;
+  attachmentCount?: number;
 }
 
 export interface AgentComposerEyebrowProps {
@@ -94,7 +95,11 @@ export function AgentComposerEyebrow({
                 className="flex items-center justify-between gap-2 rounded-lg border border-sp-line bg-sp-card px-2.5 py-1 text-xs"
               >
                 <span className="min-w-0 flex-1 truncate text-sp-text select-text">
-                  {msg.text}
+                  {msg.text.trim().length > 0
+                    ? msg.text
+                    : msg.attachmentCount && msg.attachmentCount > 0
+                      ? `[${msg.attachmentCount}]`
+                      : msg.text}
                 </span>
 
                 <div className="flex items-center gap-1 shrink-0">

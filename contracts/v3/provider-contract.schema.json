@@ -7195,6 +7195,43 @@
           ],
           "default": null,
           "description": "Sanitized bounded summary of tool output for clickable row inspection; null while running."
+        },
+        "preview_bbox": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 4,
+          "default": null,
+          "description": "Optional [west, south, east, north] bbox emitted for admin_boundary_search so the map can focus the candidate region immediately."
+        },
+        "preview_admin_code": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Optional authoritative admin_code or provider_object_id for admin_boundary_search map preview."
+        },
+        "preview_provider": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Optional boundary provider (datav or nominatim) for admin_boundary_search map preview."
+        },
+        "preview_display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Optional display name for admin_boundary_search map preview."
         }
       }
     },
@@ -8518,8 +8555,8 @@
         },
         "reasoning_mode": {
           "$ref": "#/$defs/AgentReasoningMode",
-          "default": "off",
-          "description": "Always projected since contract 3.31.0; absent only from hosts older than 3.31.0, which read as off."
+          "default": "default",
+          "description": "Always projected since contract 3.31.0; absent only from legacy hosts, which default to provider default."
         },
         "reasoning_switch_unsupported": {
           "type": "boolean",

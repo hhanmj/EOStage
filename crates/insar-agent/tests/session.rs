@@ -12440,3 +12440,141 @@ fn exhausted_empty_reply_after_tool_call_falls_back_to_nonempty_summary() {
         "expected non-empty fallback summary, got {text:?}"
     );
 }
+
+#[test]
+fn admin_boundary_search_tool_round_emits_schema_valid_preview_metadata() {
+    let f = fixture(
+        "agent2-boundary-preview",
+        vec![
+            tool_turn("b1", "admin_boundary_search", json!({"query": "四川省"})),
+            raw_turn("已定位四川省范围。"),
+        ],
+    );
+    let run_id = f
+        .host
+        .send(&f.session, "查一下四川省边界", SendContext::default())
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &run_id), "completed");
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    check("AgentStreamPage", &serde_json::to_value(&page).unwrap());
+    let done_round = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "tool_round"
+                && e.payload["tool_id"] == "admin_boundary_search"
+                && e.payload["status"] == "done"
+        })
+        .expect("done admin_boundary_search tool_round");
+    check("AgentToolRoundPayload", &done_round.payload);
+    assert!(
+        done_round.payload["preview_bbox"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 4),
+        "expected 4-element preview_bbox in tool_round: {}",
+        done_round.payload
+    );
+    assert_eq!(
+        done_round.payload["preview_admin_code"],
+        json!("510000"),
+        "{}",
+        done_round.payload
+    );
+    assert_eq!(
+        done_round.payload["preview_provider"],
+        json!("datav"),
+        "{}",
+        done_round.payload
+    );
+}
+
+#[test]
+fn session_truncate_restores_large_image_and_text_attachments_and_session_delete_cleans_sidecar() {
+    use insar_agent::session::SendAttachment;
+    let f = fixture(
+        "agent2-att-revert",
+        vec![
+            raw_turn("第一轮完成。"),
+            raw_turn("附件已分析。"),
+            raw_turn("重发后再次分析。"),
+        ],
+    );
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &run1), "completed");
+
+    // >512 KiB image base64 (larger than MAX_PERSISTED_ATTACHMENT_BASE64_BYTES)
+    // with valid PNG magic header + >5 KiB text file (larger than events.jsonl 4096-char snippet).
+    let large_b64 = format!("iVBORw0KGgoA{}", "AAAA".repeat(150 * 1024));
+    let full_text = "x".repeat(6 * 1024);
+    let att_ctx = SendContext {
+        attachments: vec![
+            SendAttachment {
+                kind: "image".into(),
+                name: "big-sar.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: Some(format!("data:image/png;base64,{large_b64}")),
+                text_content: None,
+                size_bytes: Some(450_000),
+            },
+            SendAttachment {
+                kind: "file".into(),
+                name: "aoi.geojson".into(),
+                mime_type: "application/geo+json".into(),
+                data_base64: None,
+                text_content: Some(full_text.clone()),
+                size_bytes: Some(full_text.len() as u64),
+            },
+        ],
+        ..SendContext::default()
+    };
+    let run2 = f.host.send(&f.session, "", att_ctx).unwrap();
+    assert_eq!(wait_run_terminal(&f, &run2), "completed");
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let att_user_seq = page
+        .events
+        .iter()
+        .find(|e| e.kind == "message" && e.payload["role"] == "user" && e.payload["run_id"] == run2)
+        .expect("attachment user message")
+        .seq;
+
+    let truncated = f
+        .host
+        .session_truncate(&f.session, att_user_seq, true)
+        .unwrap();
+    assert_eq!(truncated.reverted_attachments.len(), 2, "{truncated:?}");
+    assert_eq!(truncated.reverted_attachments[0].name, "big-sar.png");
+    assert_eq!(
+        truncated.reverted_attachments[0]
+            .data_base64
+            .as_deref()
+            .map(str::len),
+        Some(large_b64.len())
+    );
+    assert_eq!(truncated.reverted_attachments[1].name, "aoi.geojson");
+    assert_eq!(
+        truncated.reverted_attachments[1]
+            .text_content
+            .as_deref()
+            .map(str::len),
+        Some(full_text.len())
+    );
+
+    // Sidecar cleaned up after truncate, and re-creating + deleting session leaves no DirectoryNotEmpty error.
+    let resend_run = f
+        .host
+        .send(
+            &f.session,
+            "",
+            SendContext {
+                attachments: truncated.reverted_attachments,
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &resend_run), "completed");
+    f.host.session_delete(&f.session).unwrap();
+}

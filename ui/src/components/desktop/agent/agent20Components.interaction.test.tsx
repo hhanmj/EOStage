@@ -670,7 +670,8 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       );
       assert.ok(view.getByTestId("agent-revert-confirm-dialog"));
       assert.ok(view.getByText("确认撤销"));
-      assert.ok(view.getByText("当前回复仍在进行中，确认后将先停止本次生成。"));
+      assert.ok(view.getByText("当前回复正在进行中，确认后将先停止生成。"));
+      assert.equal(view.queryByText("帮我检索阜阳市最近一年的 Sentinel-1 升轨数据"), null);
       const checkbox = view.getByTestId(
         "agent-revert-restore-workspace-checkbox"
       ) as HTMLInputElement;

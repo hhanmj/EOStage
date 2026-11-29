@@ -119,7 +119,9 @@ async fn any_400_to_a_body_with_a_reasoning_switch_is_refused_without_resending(
         "",
     ] {
         let (base, stop, server) = serve(vec![reply("400 Bad Request", "application/json", body)]);
-        let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash").unwrap();
+        let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash")
+            .unwrap()
+            .with_reasoning(ReasoningMode::Off);
         let error = ModelClient::new(Duration::from_secs(5))
             .unwrap()
             .send(
@@ -150,7 +152,9 @@ async fn the_resend_model_sends_the_same_body_minus_the_switch_exactly_once() {
         sse("<think>The user wants pong</think>pong"),
     ]);
     let client = ModelClient::new(Duration::from_secs(5)).unwrap();
-    let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash").unwrap();
+    let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash")
+        .unwrap()
+        .with_reasoning(ReasoningMode::Off);
     let model = CredentialedModel {
         client: &client,
         route: &route,
@@ -240,7 +244,9 @@ async fn a_resend_that_fails_reports_its_own_status() {
         reply("401 Unauthorized", "application/json", r#"{"error":{}}"#),
     ]);
     let client = ModelClient::new(Duration::from_secs(5)).unwrap();
-    let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash").unwrap();
+    let route = ModelRoute::new(Protocol::ChatCompletions, &base, "glm-5.3-flash")
+        .unwrap()
+        .with_reasoning(ReasoningMode::Off);
     let model = CredentialedModel {
         client: &client,
         route: &route,

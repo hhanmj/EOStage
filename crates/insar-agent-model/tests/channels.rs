@@ -341,7 +341,7 @@ fn channels_delete_treats_a_corrupt_default_pointer_as_none_and_removes_it() {
 }
 
 #[test]
-fn a_channel_saved_before_the_reasoning_option_reads_as_off() {
+fn a_channel_saved_without_the_reasoning_option_reads_as_provider_default() {
     let folder = root();
     fs::create_dir_all(&folder).unwrap();
     fs::write(
@@ -354,11 +354,11 @@ fn a_channel_saved_before_the_reasoning_option_reads_as_off() {
         .saved("legacy")
         .unwrap()
         .expect("legacy channel loads");
-    assert_eq!(legacy.reasoning_mode, ReasoningMode::Off);
+    assert_eq!(legacy.reasoning_mode, ReasoningMode::ProviderDefault);
     let route = legacy.validated_route().unwrap();
-    assert_eq!(route.reasoning, ReasoningMode::Off);
+    assert_eq!(route.reasoning, ReasoningMode::ProviderDefault);
     let (_, body) = route.request(&[], &[]).unwrap();
-    assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
+    assert!(body.get("thinking").is_none(), "{body}");
 }
 
 #[test]
@@ -366,19 +366,19 @@ fn the_reasoning_mode_is_saved_with_the_channel_and_reaches_its_route() {
     let folder = root();
     let store = ChannelStore::new(&folder);
     let keys = FakeKeyring::default();
-    let mut config = channel("thinking");
+    let mut config = channel("thinking-off");
     config.model = "glm-5.3-flash".into();
-    config.reasoning_mode = ReasoningMode::ProviderDefault;
+    config.reasoning_mode = ReasoningMode::Off;
     store.save(config, None, &keys).unwrap();
     let contents = fs::read_to_string(folder.join("agent-channels.json")).unwrap();
     assert!(
-        contents.contains(r#""reasoning_mode":"default""#),
+        contents.contains(r#""reasoning_mode":"off""#),
         "{contents}"
     );
-    let saved = store.saved("thinking").unwrap().unwrap();
-    assert_eq!(saved.reasoning_mode, ReasoningMode::ProviderDefault);
+    let saved = store.saved("thinking-off").unwrap().unwrap();
+    assert_eq!(saved.reasoning_mode, ReasoningMode::Off);
     let (_, body) = saved.validated_route().unwrap().request(&[], &[]).unwrap();
-    assert!(body.get("thinking").is_none(), "{body}");
+    assert_eq!(body["thinking"], serde_json::json!({"type": "disabled"}));
     assert_eq!(store.saved("absent").unwrap(), None);
     // An unknown stored value is refused like any other malformed channel.
     fs::write(
@@ -390,11 +390,13 @@ fn the_reasoning_mode_is_saved_with_the_channel_and_reaches_its_route() {
 }
 
 #[test]
-fn an_off_channel_is_written_without_the_field_so_older_builds_still_load_it() {
+fn a_default_channel_is_written_without_the_field_so_older_builds_still_load_it() {
     let folder = root();
     let store = ChannelStore::new(&folder);
     let keys = FakeKeyring::default();
-    store.save(channel("plain"), None, &keys).unwrap();
+    let mut cfg = channel("plain");
+    cfg.reasoning_mode = ReasoningMode::ProviderDefault;
+    store.save(cfg, None, &keys).unwrap();
     let contents = fs::read_to_string(folder.join("agent-channels.json")).unwrap();
     assert!(!contents.contains("reasoning_mode"), "{contents}");
     // The pre-3.31.0 shape (deny_unknown_fields, no reasoning_mode) reads it.
@@ -553,7 +555,8 @@ fn a_keyed_model_without_a_channel_remembers_the_refusal_for_its_run() {
         "https://example.invalid/v1",
         "glm-5.3-flash",
     )
-    .unwrap();
+    .unwrap()
+    .with_reasoning(ReasoningMode::Off);
     let model = KeyedModel::new(
         ModelClient::new(std::time::Duration::from_secs(1)).unwrap(),
         route,

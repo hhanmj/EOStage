@@ -54,6 +54,93 @@ const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 const MAX_CONTEXT_WITH_ATTACHMENTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 6;
 const MAX_PERSISTED_ATTACHMENT_BASE64_BYTES: usize = 512 * 1024;
+const TURN_ATTACHMENTS_DIR: &str = "turn_attachments";
+
+fn parse_turn_attachment_filename_seq(name: &str) -> Option<(u64, bool)> {
+    if let Some(stem) = name.strip_suffix(".json.tmp") {
+        if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+            return stem.parse::<u64>().ok().map(|s| (s, true));
+        }
+    } else if let Some(stem) = name.strip_suffix(".json") {
+        if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+            return stem.parse::<u64>().ok().map(|s| (s, false));
+        }
+    }
+    None
+}
+
+fn load_turn_attachments_sidecar(dir: &Path, seq: u64) -> Option<Vec<SendAttachment>> {
+    let path = dir.join(TURN_ATTACHMENTS_DIR).join(format!("{seq}.json"));
+    if path.is_symlink() || !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice::<Vec<SendAttachment>>(&bytes).ok()
+}
+
+fn prune_turn_attachments_from(dir: &Path, before_seq: u64) {
+    let att_dir = dir.join(TURN_ATTACHMENTS_DIR);
+    if att_dir.is_symlink() || !att_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&att_dir) else {
+        return;
+    };
+    let mut remaining = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            remaining += 1;
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            remaining += 1;
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        match parse_turn_attachment_filename_seq(&name) {
+            Some((file_seq, _)) if file_seq >= before_seq => {
+                if fs::remove_file(entry.path()).is_err() {
+                    remaining += 1;
+                }
+            }
+            _ => {
+                remaining += 1;
+            }
+        }
+    }
+    if remaining == 0 {
+        let _ = fs::remove_dir(&att_dir);
+    }
+}
+
+fn delete_turn_attachments_dir(dir: &Path) -> Result<(), HostError> {
+    let att_dir = dir.join(TURN_ATTACHMENTS_DIR);
+    if att_dir.is_symlink() {
+        return Err(HostError::Invalid);
+    }
+    if !att_dir.exists() {
+        return Ok(());
+    }
+    if !att_dir.is_dir() {
+        return Err(HostError::Invalid);
+    }
+    for entry in fs::read_dir(&att_dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if ft.is_symlink()
+            || !ft.is_file()
+            || parse_turn_attachment_filename_seq(&name).is_none()
+        {
+            return Err(HostError::Invalid);
+        }
+        fs::remove_file(entry.path())?;
+    }
+    fs::remove_dir(&att_dir)?;
+    Ok(())
+}
 /// Accepted `text_content` limit from the composer (matches `#145` / UI `MAX_TEXT_CONTENT_CHARS`).
 const MAX_TEXT_ATTACHMENT_INPUT_CHARS: usize = 65_536;
 /// Outbound snippet clip per text attachment so even 3-byte CJK stays safely under `privacy::MAX_STRING`.
@@ -136,36 +223,17 @@ pub trait ModelSource: Send + Sync {
         let _ = session_id;
         self.open_selected(selection)
     }
-    /// Opens the model for a turn; when `prefer_reasoning_off` is true (e.g.
-    /// turn-0 casual greeting fast-path) and the user did not pin an explicit
-    /// non-auto thinking level, defaults thinking off for lower latency.
+    /// Opens the model for a turn; `prefer_reasoning_off` is retained as a
+    /// fast-path hint for prompt/cache routing, while reasoning mode itself
+    /// strictly follows the model's/channel's configuration (`selection` or
+    /// saved `reasoning_mode`).
     fn open_for_turn(
         &self,
         session_id: &str,
         selection: Option<&ModelSelection>,
-        prefer_reasoning_off: bool,
+        _prefer_reasoning_off: bool,
     ) -> Result<OpenedModel, HostError> {
-        let adjusted = if prefer_reasoning_off {
-            selection.map(|sel| {
-                let mut next = sel.clone();
-                let is_auto = next
-                    .reasoning_level
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(|lvl| {
-                        lvl.is_empty()
-                            || lvl.eq_ignore_ascii_case("auto")
-                            || lvl.eq_ignore_ascii_case("default")
-                    });
-                if is_auto {
-                    next.reasoning_level = Some("off".to_owned());
-                }
-                next
-            })
-        } else {
-            None
-        };
-        self.open_for_session(session_id, adjusted.as_ref().or(selection))
+        self.open_for_session(session_id, selection)
     }
 }
 
@@ -333,6 +401,10 @@ pub struct SessionTruncateResult {
     pub workspace_restored: bool,
     #[serde(default)]
     pub cancelled_task_ids: Vec<String>,
+    /// Full normalized attachments from the reverted user turn (`seq == before_seq`)
+    /// so the composer can restore large images and full text files seamlessly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted_attachments: Vec<SendAttachment>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -2737,6 +2809,75 @@ fn tool_input_summary(args: &Value) -> Option<String> {
     }
 }
 
+struct BoundaryPreview {
+    bbox: [f64; 4],
+    admin_code: Option<String>,
+    provider: Option<String>,
+    display_name: Option<String>,
+}
+
+fn extract_boundary_preview_item(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<BoundaryPreview> {
+    let bbox_arr = obj.get("bbox").and_then(Value::as_array)?;
+    if bbox_arr.len() != 4 {
+        return None;
+    }
+    let bbox = [
+        bbox_arr.first()?.as_f64()?,
+        bbox_arr.get(1)?.as_f64()?,
+        bbox_arr.get(2)?.as_f64()?,
+        bbox_arr.get(3)?.as_f64()?,
+    ];
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))
+            .map(history::outbound_text)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let admin_code = pick(&["admin_code", "code", "adcode", "provider_object_id"]);
+    let provider = pick(&["provider"]).or_else(|| {
+        admin_code.as_deref().and_then(|c| {
+            if c.starts_with("nominatim:") || c.starts_with("relation:") {
+                Some("nominatim".to_owned())
+            } else if c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()) {
+                Some("datav".to_owned())
+            } else {
+                None
+            }
+        })
+    });
+    let display_name = pick(&["display_name", "full_name", "name", "label"]);
+    Some(BoundaryPreview {
+        bbox,
+        admin_code,
+        provider,
+        display_name,
+    })
+}
+
+fn extract_boundary_preview(tool_id: &str, summary: &Value) -> Option<BoundaryPreview> {
+    if tool_id != "admin_boundary_search" {
+        return None;
+    }
+    for key in ["candidates", "items", "results", "matches"] {
+        if let Some(arr) = summary.get(key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(found) = extract_boundary_preview_item(obj) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    summary.as_object().and_then(extract_boundary_preview_item)
+}
+
 fn format_bytes_short(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -4408,20 +4549,38 @@ where
                 ended.then(|| u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX));
             let target_label = tool_target_label(&call.name, &call.arguments, summary);
             let output_summary = summary.and_then(|s| tool_output_summary(&call.name, s));
+            let mut payload = json!({
+                "run_id": self.run_id, "call_id": call.id, "tool_id": call.name, "status": status,
+                "started_at": started_at, "duration_ms": duration_ms,
+                "result_count": summary.and_then(|s| result_count(&call.name, s)),
+                "summary_zh": summary.and_then(|s| summary_zh(&call.name, s)),
+                "target_label": target_label,
+                "input_summary": input_summary,
+                "output_summary": output_summary,
+            });
+            if ended {
+                if let Some(preview) = summary.and_then(|s| extract_boundary_preview(&call.name, s))
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("preview_bbox".into(), json!(preview.bbox));
+                        if let Some(c) = preview.admin_code {
+                            obj.insert("preview_admin_code".into(), Value::String(c));
+                        }
+                        if let Some(p) = preview.provider {
+                            obj.insert("preview_provider".into(), Value::String(p));
+                        }
+                        if let Some(n) = preview.display_name {
+                            obj.insert("preview_display_name".into(), Value::String(n));
+                        }
+                    }
+                }
+            }
             let _ = self.host.append_event_for_run(
                 &self.session_id,
                 self.run_epoch,
                 &self.truncated,
                 "tool_round",
-                json!({
-                    "run_id": self.run_id, "call_id": call.id, "tool_id": call.name, "status": status,
-                    "started_at": started_at, "duration_ms": duration_ms,
-                    "result_count": summary.and_then(|s| result_count(&call.name, s)),
-                    "summary_zh": summary.and_then(|s| summary_zh(&call.name, s)),
-                    "target_label": target_label,
-                    "input_summary": input_summary,
-                    "output_summary": output_summary,
-                }),
+                payload,
             );
         };
         round("running", false, None);
@@ -5834,6 +5993,7 @@ where
                     fs::remove_file(path)?;
                 }
             }
+            delete_turn_attachments_dir(&dir)?;
             fs::remove_dir(&dir)?;
             files.remove(session_id);
             Ok(())
@@ -5877,6 +6037,41 @@ where
         }));
         let tmp = dir.join("turn_snapshots.json.tmp");
         if let Ok(bytes) = serde_json::to_vec(&entries) {
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(tmp, path);
+            }
+        }
+    }
+
+    fn save_turn_attachments_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        seq: u64,
+        attachments: &[SendAttachment],
+    ) {
+        if attachments.is_empty() || truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session_id) else {
+            return;
+        };
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files
+                .get(session_id)
+                .is_some_and(|st| st.truncate_epoch != run_epoch)
+        {
+            return;
+        }
+        let att_dir = dir.join(TURN_ATTACHMENTS_DIR);
+        if fs::create_dir_all(&att_dir).is_err() {
+            return;
+        }
+        let path = att_dir.join(format!("{seq}.json"));
+        let tmp = att_dir.join(format!("{seq}.json.tmp"));
+        if let Ok(bytes) = serde_json::to_vec(attachments) {
             if fs::write(&tmp, bytes).is_ok() {
                 let _ = fs::rename(tmp, path);
             }
@@ -5975,7 +6170,7 @@ where
             (parked_list, waits, dirs)
         };
         if !wait_targets.is_empty() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(800);
+            let deadline = std::time::Instant::now() + Duration::from_millis(2000);
             for target in wait_targets {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
@@ -5984,7 +6179,11 @@ where
                 let (count, cvar) = &*target;
                 let active = lock(count);
                 if *active > 0 {
-                    let _ = cvar.wait_timeout_while(active, remaining.min(Duration::from_millis(500)), |c| *c > 0);
+                    let _ = cvar.wait_timeout_while(
+                        active,
+                        remaining.min(Duration::from_millis(800)),
+                        |c| *c > 0,
+                    );
                 }
             }
         }
@@ -6004,6 +6203,7 @@ where
             dropped_runs,
             dropped_progress_tasks,
             kept_events_fallback_batch,
+            reverted_attachments,
         ) = {
             let mut files = lock(&self.files);
             let prev_epoch = files.get(session_id).map_or(0, |st| st.truncate_epoch);
@@ -6011,20 +6211,39 @@ where
             let events_path = dir.join("events.jsonl");
             let mut kept: Vec<StreamEvent> = Vec::new();
             let mut dropped_progress_tasks: BTreeSet<String> = BTreeSet::new();
+            let mut fallback_reverted_attachments: Vec<SendAttachment> = Vec::new();
             for line in BufReader::new(fs::File::open(&events_path)?).lines() {
-                let event: StreamEvent = serde_json::from_str(&line?)?;
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let event: StreamEvent = serde_json::from_str(&line)?;
                 if event.seq < before_seq {
                     kept.push(event);
-                } else if event.kind == "progress_card" {
-                    if let Some(arr) = event
-                        .payload
-                        .get("created_task_ids")
-                        .and_then(Value::as_array)
+                } else {
+                    if event.seq == before_seq
+                        && event.kind == "message"
+                        && event.payload.get("role").and_then(Value::as_str) == Some("user")
                     {
-                        for tid in arr.iter().filter_map(Value::as_str) {
-                            let trimmed = tid.trim();
-                            if !trimmed.is_empty() {
-                                dropped_progress_tasks.insert(trimmed.to_owned());
+                        if let Some(raw_atts) = event.payload.pointer("/context/attachments") {
+                            if let Ok(parsed) =
+                                serde_json::from_value::<Vec<SendAttachment>>(raw_atts.clone())
+                            {
+                                fallback_reverted_attachments = parsed;
+                            }
+                        }
+                    }
+                    if event.kind == "progress_card" {
+                        if let Some(arr) = event
+                            .payload
+                            .get("created_task_ids")
+                            .and_then(Value::as_array)
+                        {
+                            for tid in arr.iter().filter_map(Value::as_str) {
+                                let trimmed = tid.trim();
+                                if !trimmed.is_empty() {
+                                    dropped_progress_tasks.insert(trimmed.to_owned());
+                                }
                             }
                         }
                     }
@@ -6136,6 +6355,19 @@ where
                     let _ = fs::remove_file(dir.join("compaction.json.tmp"));
                 }
             }
+            let sidecar_attachments = load_turn_attachments_sidecar(&dir, before_seq);
+            prune_turn_attachments_from(&dir, before_seq);
+            let reverted_attachments: Vec<SendAttachment> = sidecar_attachments
+                .unwrap_or(fallback_reverted_attachments)
+                .into_iter()
+                .filter(|att| {
+                    att.kind.trim() != "image"
+                        || att
+                            .data_base64
+                            .as_deref()
+                            .is_some_and(|b64| !b64.trim().is_empty())
+                })
+                .collect();
             let (snap_aoi, snap_ws) = match earliest_removed {
                 Some((_, aoi_opt, ws_opt)) => (aoi_opt, ws_opt),
                 None => (None, None),
@@ -6149,6 +6381,7 @@ where
                 dropped_runs,
                 dropped_progress_tasks,
                 fallback_batch,
+                reverted_attachments,
             )
         };
         let mut kept_task_ids = BTreeSet::new();
@@ -6275,6 +6508,7 @@ where
             aoi_restored,
             workspace_restored,
             cancelled_task_ids,
+            reverted_attachments,
         })
     }
 
@@ -7556,6 +7790,8 @@ where
             let mut outbound_text_attachments: Vec<String> = Vec::new();
             let mut persisted_attachments: Vec<SendAttachment> =
                 Vec::with_capacity(context.attachments.len());
+            let mut revert_attachments: Vec<SendAttachment> =
+                Vec::with_capacity(context.attachments.len());
             for att in &context.attachments {
                 let safe_name = history::outbound_text(
                     att.name
@@ -7583,12 +7819,20 @@ where
                             }));
                             let keep_b64 = (norm_b64.len()
                                 <= MAX_PERSISTED_ATTACHMENT_BASE64_BYTES)
-                                .then_some(norm_b64);
+                                .then(|| norm_b64.clone());
                             persisted_attachments.push(SendAttachment {
+                                kind: "image".to_owned(),
+                                name: safe_name.clone(),
+                                mime_type: norm_mime.clone(),
+                                data_base64: keep_b64,
+                                text_content: None,
+                                size_bytes: att.size_bytes,
+                            });
+                            revert_attachments.push(SendAttachment {
                                 kind: "image".to_owned(),
                                 name: safe_name,
                                 mime_type: norm_mime,
-                                data_base64: keep_b64,
+                                data_base64: Some(norm_b64),
                                 text_content: None,
                                 size_bytes: att.size_bytes,
                             });
@@ -7611,11 +7855,19 @@ where
                     }
                     persisted_attachments.push(SendAttachment {
                         kind: att.kind.trim().to_owned(),
-                        name: safe_name,
-                        mime_type: mime,
+                        name: safe_name.clone(),
+                        mime_type: mime.clone(),
                         data_base64: None,
                         text_content: (!snippet.is_empty())
                             .then(|| clip_summary_text(&snippet, 4096)),
+                        size_bytes: att.size_bytes,
+                    });
+                    revert_attachments.push(SendAttachment {
+                        kind: att.kind.trim().to_owned(),
+                        name: safe_name,
+                        mime_type: mime,
+                        data_base64: None,
+                        text_content: att.text_content.clone(),
                         size_bytes: att.size_bytes,
                     });
                 }
@@ -7644,6 +7896,13 @@ where
                 user_seq,
                 &pre_turn_aoi,
                 &pre_turn_ws_snapshot,
+            );
+            self.save_turn_attachments_for_run(
+                &session_id,
+                run_epoch,
+                &truncated,
+                user_seq,
+                &revert_attachments,
             );
             // The model gets the AOI's name, bbox, area and a reference, never
             // its geometry; search steps name it as {"ref":"context_aoi"}.

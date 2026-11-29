@@ -3,6 +3,7 @@
  * 复用 generated/v3-contracts.ts 中的生成契约，杜绝类型漂移
  */
 
+import type { WireAgentAttachment } from "../../components/desktop/agent/composerAttachments.ts";
 import type {
   AgentSessionSummary,
   AgentSendContext,
@@ -67,6 +68,7 @@ export interface AgentSessionTruncateResult {
   aoi_restored: boolean;
   workspace_restored?: boolean;
   cancelled_task_ids?: string[];
+  reverted_attachments?: WireAgentAttachment[];
 }
 
 export interface AgentDisabledItems {

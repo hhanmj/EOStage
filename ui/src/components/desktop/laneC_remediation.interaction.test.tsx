@@ -575,10 +575,10 @@ test("[SLICE-A] GeeLayerStackHud cleans PROVIDER:: raw IDs, avoids toolbar/legen
     assert.equal(outerOverlay.getAttribute("data-overlay-layer"), "base");
     assert.equal(innerOverlay.getAttribute("data-overlay-layer"), "nested");
     assert.ok(outerOverlay.className.includes("bg-black/45"));
-    assert.ok(outerOverlay.className.includes("backdrop-blur-[2px]"));
+    assert.equal(outerOverlay.className.includes("backdrop-blur"), false);
     assert.ok(innerOverlay.className.includes("bg-transparent"));
     assert.equal(innerOverlay.className.includes("bg-black/45"), false);
-    assert.equal(innerOverlay.className.includes("backdrop-blur-[2px]"), false);
+    assert.equal(innerOverlay.className.includes("backdrop-blur"), false);
 
     fireEvent.click(outerOverlay);
     fireEvent.click(innerOverlay);

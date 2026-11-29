@@ -222,10 +222,10 @@ fn body_for(protocol: Protocol, model: &str, mode: ReasoningMode) -> serde_json:
 }
 
 #[test]
-fn new_routes_default_to_reasoning_off() {
+fn new_routes_default_to_provider_default() {
     let route =
         ModelRoute::new(Protocol::ChatCompletions, "https://example.invalid/v1", "m").unwrap();
-    assert_eq!(route.reasoning, ReasoningMode::Off);
+    assert_eq!(route.reasoning, ReasoningMode::ProviderDefault);
 }
 
 #[test]

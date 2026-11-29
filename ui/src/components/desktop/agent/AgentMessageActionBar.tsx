@@ -6,12 +6,42 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { BarChart2, Check, Copy, Pencil, RotateCcw, Send, Square, Undo2, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  BarChart2,
+  Check,
+  Copy,
+  Pencil,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Undo2,
+  X,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { cleanCopyableMarkdown } from "@/shell/api/agentThinkSplitLogic";
 import { turnUsageText } from "@/shell/api/agentUsage";
 import type { RunUsageDetailState } from "../agentRunUsageHooks";
+
+export interface ActionBarCitationRef {
+  label: string;
+  kindZh: string;
+  verified: boolean | null;
+  reasonZh?: string | null;
+  batchId?: string | null;
+}
+
+export interface ActionBarCitationEvidence {
+  status: "verified" | "partial" | "unverified" | "uncited";
+  statusLabel: string;
+  count: number;
+  reason?: string | null;
+  uncitedClaims?: number;
+  refs: ActionBarCitationRef[];
+}
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -57,6 +87,8 @@ export interface AgentMessageActionBarProps {
   usageTotal?: unknown;
   usageDetail?: RunUsageDetailState;
   onRequestUsageDetail?: () => void;
+  citationEvidence?: ActionBarCitationEvidence | null;
+  onSelectBatchRef?: (batchId: string) => void;
   className?: string;
 }
 
@@ -79,6 +111,8 @@ export function AgentMessageActionBar({
   usageTotal,
   usageDetail,
   onRequestUsageDetail,
+  citationEvidence = null,
+  onSelectBatchRef,
   className,
 }: AgentMessageActionBarProps) {
   const { t } = useI18n();
@@ -87,7 +121,10 @@ export function AgentMessageActionBar({
   const [draftText, setDraftText] = useState(content);
   const [usageHovered, setUsageHovered] = useState(false);
   const [usagePinned, setUsagePinned] = useState(false);
+  const [citationHovered, setCitationHovered] = useState(false);
+  const [citationPinned, setCitationPinned] = useState(false);
   const usageWrapRef = useRef<HTMLDivElement | null>(null);
+  const citationWrapRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isEditing = controlledEditing !== undefined ? controlledEditing : internalEditing;
@@ -106,6 +143,10 @@ export function AgentMessageActionBar({
     return `命中缓存 ${formatted}`;
   })();
   const showUsagePopover = usageSummary !== null && (usageHovered || usagePinned);
+  const hasCitations = Boolean(
+    role === "assistant" && citationEvidence && citationEvidence.status !== "uncited"
+  );
+  const showCitationPopover = hasCitations && (citationHovered || citationPinned);
   void usageDetail;
 
   const setEditing = useCallback(
@@ -130,14 +171,24 @@ export function AgentMessageActionBar({
   }, []);
 
   useEffect(() => {
-    if (!usagePinned) return;
+    if (!usagePinned && !citationPinned) return;
     const handleOutside = (e: MouseEvent) => {
-      if (usageWrapRef.current && !usageWrapRef.current.contains(e.target as Node)) {
+      if (usagePinned && usageWrapRef.current && !usageWrapRef.current.contains(e.target as Node)) {
         setUsagePinned(false);
+      }
+      if (
+        citationPinned &&
+        citationWrapRef.current &&
+        !citationWrapRef.current.contains(e.target as Node)
+      ) {
+        setCitationPinned(false);
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setUsagePinned(false);
+      if (e.key === "Escape") {
+        setUsagePinned(false);
+        setCitationPinned(false);
+      }
     };
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEsc);
@@ -145,7 +196,7 @@ export function AgentMessageActionBar({
       document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [usagePinned]);
+  }, [citationPinned, usagePinned]);
 
   const handleCopy = useCallback(async () => {
     const cleanText = role === "assistant" ? cleanCopyableMarkdown(content) : content.trim();
@@ -378,6 +429,119 @@ export function AgentMessageActionBar({
                   {cachedHitLabel ? ` · ${cachedHitLabel}` : ""}
                 </span>
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasCitations && citationEvidence && (
+        <div
+          ref={citationWrapRef}
+          className="relative inline-flex"
+          onMouseEnter={() => setCitationHovered(true)}
+          onMouseLeave={() => setCitationHovered(false)}
+        >
+          <button
+            type="button"
+            data-testid="btn-turn-citations"
+            aria-label={`${t("agent.conclusion.evidence")} · ${citationEvidence.statusLabel} (${citationEvidence.count})`}
+            title={`${t("agent.conclusion.evidence")} · ${citationEvidence.statusLabel}`}
+            aria-expanded={showCitationPopover}
+            onFocus={() => setCitationHovered(true)}
+            onBlur={() => setCitationHovered(false)}
+            onClick={() => setCitationPinned((prev) => !prev)}
+            className={cn(
+              ICON_BTN_CLASS,
+              showCitationPopover && "bg-sp-hover text-sp-text"
+            )}
+          >
+            {citationEvidence.status === "verified" ? (
+              <ShieldCheck className="h-3.5 w-3.5 text-sp-success-text" />
+            ) : (
+              <ShieldAlert className="h-3.5 w-3.5 text-sp-warning-text" />
+            )}
+          </button>
+
+          {showCitationPopover && (
+            <div
+              role="dialog"
+              aria-label={t("agent.conclusion.evidence")}
+              data-testid="turn-citations-popover"
+              className="absolute -bottom-1.5 left-[calc(100%+8px)] z-50 w-[300px] max-w-[80vw] rounded-lg border border-sp-line bg-sp-surface p-2.5 text-xs text-sp-text shadow-overlay dark:bg-sp-card select-text"
+            >
+              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-sp-divider">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  {citationEvidence.status === "verified" ? (
+                    <ShieldCheck className="h-3.5 w-3.5 text-sp-success-text shrink-0" />
+                  ) : (
+                    <ShieldAlert className="h-3.5 w-3.5 text-sp-warning-text shrink-0" />
+                  )}
+                  <span>{citationEvidence.statusLabel}</span>
+                </span>
+                <span className="text-sp-text-muted">
+                  {t("agent.conclusion.referenceCount", { count: citationEvidence.count })}
+                </span>
+              </div>
+              {citationEvidence.reason && citationEvidence.status !== "verified" && (
+                <p className="mt-1.5 text-xs leading-snug text-sp-text-secondary">
+                  {citationEvidence.reason}
+                </p>
+              )}
+              {citationEvidence.refs.length > 0 && (
+                <div className="mt-2 max-h-48 overflow-y-auto space-y-1">
+                  {citationEvidence.refs.map((rf, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center justify-between gap-2 rounded-md bg-sp-card/80 border border-sp-line px-2 py-1"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1 py-0.5 rounded bg-sp-surface-muted text-xs text-sp-text-secondary border border-sp-line shrink-0">
+                          {rf.kindZh}
+                        </span>
+                        {onSelectBatchRef && rf.batchId ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectBatchRef(rf.batchId!);
+                              setCitationPinned(false);
+                              setCitationHovered(false);
+                            }}
+                            className="inline-flex items-center gap-0.5 min-w-0 text-xs font-medium text-sp-text hover:text-sp-accent cursor-pointer"
+                          >
+                            <span className="truncate">{rf.label}</span>
+                            <ArrowUpRight className="h-3 w-3 shrink-0 text-sp-text-muted" />
+                          </button>
+                        ) : (
+                          <span className="truncate font-medium text-sp-text">{rf.label}</span>
+                        )}
+                      </div>
+                      <span
+                        title={rf.reasonZh ?? undefined}
+                        className={cn(
+                          "text-xs font-medium shrink-0",
+                          rf.verified === true
+                            ? "text-sp-success-text"
+                            : "text-sp-text-muted"
+                        )}
+                      >
+                        {rf.verified === true
+                          ? t("agent.conclusion.verified")
+                          : rf.verified === false
+                            ? t("agent.conclusion.unverified")
+                            : t("agent.conclusion.unknown")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {typeof citationEvidence.uncitedClaims === "number" &&
+                citationEvidence.uncitedClaims > 0 && (
+                  <p className="mt-1.5 text-xs text-sp-text-muted">
+                    {t("agent.conclusion.uncitedClaims", {
+                      count: citationEvidence.uncitedClaims,
+                    })}
+                  </p>
+                )}
             </div>
           )}
         </div>

@@ -56,6 +56,8 @@ export function ModalOverlay({
   const anchorRef = React.useRef<HTMLSpanElement | null>(null);
   const [portalTarget, setPortalTarget] = React.useState<Element | null>(null);
   const [, forceUpdate] = React.useReducer((count: number) => count + 1, 0);
+  const openedAtRef = React.useRef<number>(Date.now());
+  const pointerDownInsideRef = React.useRef<boolean>(false);
 
   React.useLayoutEffect(() => {
     const found = anchorRef.current?.closest?.(".sp-modern") ?? null;
@@ -63,6 +65,8 @@ export function ModalOverlay({
   }, []);
 
   React.useLayoutEffect(() => {
+    openedAtRef.current = Date.now();
+    pointerDownInsideRef.current = false;
     if (!activeOverlayStack.includes(instanceId)) {
       activeOverlayStack.push(instanceId);
     }
@@ -93,12 +97,28 @@ export function ModalOverlay({
         "fixed inset-0 flex items-center justify-center p-4",
         portalTarget ? "z-[1250]" : "z-50",
         isBaseLayer && !transparentBackdrop
-          ? "bg-black/45 dark:bg-black/65 backdrop-blur-[2px]"
+          ? "bg-black/45 dark:bg-black/65"
           : "bg-transparent",
         className
       )}
+      onPointerDown={(e) => {
+        pointerDownInsideRef.current = e.target !== e.currentTarget;
+      }}
+      onMouseDown={(e) => {
+        if (e.target !== e.currentTarget) {
+          pointerDownInsideRef.current = true;
+        }
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && closeOnBackdropClick && onClose) {
+        const startedInside = pointerDownInsideRef.current;
+        pointerDownInsideRef.current = false;
+        if (
+          e.target === e.currentTarget &&
+          closeOnBackdropClick &&
+          onClose &&
+          !startedInside &&
+          Date.now() - openedAtRef.current >= 250
+        ) {
           onClose();
         }
       }}

@@ -10,9 +10,9 @@ import {
 import type { AgentChannelView } from "./agentBridgeTypes.ts";
 
 test("W5-2g R4: 模型渠道思考开关（纯逻辑与往返测试）", async (suite) => {
-  await suite.test("1. newChannelDraft: 新建草稿的 reasoning_mode 默认为 'off'", () => {
+  await suite.test("1. newChannelDraft: 新建草稿的 reasoning_mode 默认为 'default'", () => {
     const draft = newChannelDraft("test-new");
-    assert.equal(draft.reasoning_mode, "off");
+    assert.equal(draft.reasoning_mode, "default");
   });
 
   await suite.test("2. 往返链路 A: 渠道视图 default -> 草稿改为 off -> 保存载荷 off -> 回显视图 -> 显示「关」", () => {
@@ -77,7 +77,7 @@ test("W5-2g R4: 模型渠道思考开关（纯逻辑与往返测试）", async (
     assert.equal(display.reasoning_mode_zh, "默认");
   });
 
-  await suite.test("4. 旧渠道视图容错: 无 reasoning_mode 字段时，草稿读作 off，列表显示「关」", () => {
+  await suite.test("4. 旧渠道视图容错: 无 reasoning_mode 字段时，草稿读作 default，列表显示「默认」", () => {
     const legacyView: AgentChannelView = {
       id: "chan-legacy",
       protocol: "chat_completions",
@@ -88,11 +88,11 @@ test("W5-2g R4: 模型渠道思考开关（纯逻辑与往返测试）", async (
     };
 
     const draft = channelDraftFromView(legacyView);
-    assert.equal(draft.reasoning_mode, "off");
+    assert.equal(draft.reasoning_mode, "default");
 
     const display = projectChannelView(legacyView);
-    assert.equal(display.reasoning_mode, "off");
-    assert.equal(display.reasoning_mode_zh, "关");
+    assert.equal(display.reasoning_mode, "default");
+    assert.equal(display.reasoning_mode_zh, "默认");
   });
 
   await suite.test("5. buildChannelSavePayload 非法值抛错: 不支持的思考设置", () => {

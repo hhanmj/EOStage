@@ -569,7 +569,8 @@ export function DataSourceCatalogModal({
       role="dialog"
       aria-modal={true}
       aria-label={t("panels.catalogModal.title")}
-      closeOnBackdropClick={false}
+      closeOnBackdropClick={true}
+      onClose={onClose}
       transparentBackdrop={true}
     >
       <div

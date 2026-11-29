@@ -41,10 +41,9 @@ pub struct ChannelConfig {
     pub protocol: String,
     pub base_url: String,
     pub model: String,
-    /// Written only when not `off`, so a channel file without a reasoning
-    /// choice still loads in builds before contract 3.31.0 (which refuse
-    /// unknown fields).
-    #[serde(default, skip_serializing_if = "ReasoningMode::is_off")]
+    /// Written only when not `ProviderDefault`, so an omitted field defaults
+    /// to `ProviderDefault` (respecting model/provider configuration).
+    #[serde(default, skip_serializing_if = "ReasoningMode::is_provider_default")]
     pub reasoning_mode: ReasoningMode,
     /// The provider refused the reasoning switch for these settings and the
     /// request resent without it succeeded (W3o, L4 r9 P2-1); set only by

@@ -16,9 +16,9 @@ test.afterEach(() => {
   cleanup();
 });
 
-test("W5-2g R6 (2g-9) 交互测试：结论卡提示、重发步骤与截断错误卡", async (suite) => {
+test("W5-2g R6 (2g-9) 交互测试：正常结论卡隐藏「该渠道无法关闭思考」提示，错误卡保留截断说明", async (suite) => {
   await suite.test(
-    "1. 结论卡在 reasoning_off_refused: true 时显示「该渠道无法关闭思考」恰好一次；false/缺省时不显示",
+    "1. 结论卡即使 reasoning_off_refused: true 也不再在正常对话中渲染「该渠道无法关闭思考」噪声提示",
     () => {
       const itemRefused: StreamConclusionItem = {
         kind: "conclusion",
@@ -30,11 +30,10 @@ test("W5-2g R6 (2g-9) 交互测试：结论卡提示、重发步骤与截断错�
       };
 
       const view1 = render(<AgentConclusionCard item={itemRefused} />);
-      const noteMatches = view1.queryAllByText("该渠道无法关闭思考");
       assert.strictEqual(
-        noteMatches.length,
-        1,
-        "reasoning_off_refused: true 时必须恰好显示一次提示"
+        view1.queryByText("该渠道无法关闭思考"),
+        null,
+        "正常结论卡不应出现「该渠道无法关闭思考」提示"
       );
 
       cleanup();

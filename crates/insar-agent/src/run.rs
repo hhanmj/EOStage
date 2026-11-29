@@ -717,7 +717,33 @@ pub fn delete_run(root: &Path, store: &mut TaskStore, run_id: &str) -> Result<()
         }
         fs::remove_dir(outbound)?;
     }
-    fs::remove_dir(dir)?;
+    if dir.exists() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                return Err(RunError::Unsafe);
+            }
+            if ft.is_file() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // Clean up known run artifacts and `.tmp` files safely so mid-flight
+                // or interrupted run truncation cannot fail with DirectoryNotEmpty.
+                if name.ends_with(".tmp")
+                    || matches!(
+                        name.as_ref(),
+                        "run.json"
+                            | "trace.jsonl"
+                            | "journal.md"
+                            | "turn_messages.json"
+                    )
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let _ = fs::remove_dir(&dir);
+    }
     store.delete_agent_run(run_id)?;
     Ok(())
 }

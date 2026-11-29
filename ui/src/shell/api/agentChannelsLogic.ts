@@ -54,7 +54,7 @@ export function newChannelDraft(id?: string, displayName?: string): ChannelDraft
     base_url: "",
     model: "",
     models: [],
-    reasoning_mode: "off",
+    reasoning_mode: "default",
     apiKeyInput: "",
     key_ready: false,
     is_default: false,
@@ -105,7 +105,7 @@ export function channelDraftFromView(view: AgentChannelView): ChannelDraft {
     base_url: view.base_url,
     model: view.model,
     models: channelModels(view),
-    reasoning_mode: view.reasoning_mode ?? "off",
+    reasoning_mode: view.reasoning_mode ?? "default",
     apiKeyInput: "",
     key_ready: view.key_ready,
     is_default: view.is_default,
@@ -203,7 +203,7 @@ export function projectChannelView(view: AgentChannelView): ChannelViewDisplay {
   const protocol_zh = protocolObj ? protocolObj.label_zh : view.protocol;
   const key_ready_zh = view.key_ready ? t("agent.channels.keyReady") : t("agent.channels.keyMissing");
   const is_default_zh = view.is_default ? t("agent.channels.default") : t("agent.channels.alternate");
-  const reasoning_mode: AgentReasoningMode = view.reasoning_mode === "default" ? "default" : "off";
+  const reasoning_mode: AgentReasoningMode = view.reasoning_mode === "off" ? "off" : "default";
   const reasoning_mode_zh = reasoning_mode === "default" ? t("agent.channels.reasoningDefault") : t("agent.channels.reasoningOff");
 
   return {

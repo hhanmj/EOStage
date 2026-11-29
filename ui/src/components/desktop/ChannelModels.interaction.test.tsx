@@ -1091,7 +1091,7 @@ test("new custom channel uses sequential 新渠道/新渠道1 naming, auto-saves
         base_url: payload.base_url,
         model: payload.model,
         models: payload.models ?? [],
-        reasoning_mode: payload.reasoning_mode ?? "off",
+        reasoning_mode: payload.reasoning_mode ?? "default",
         key_ready: Boolean(payload.api_key),
         is_default: false,
       };

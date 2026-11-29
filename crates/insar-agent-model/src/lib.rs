@@ -22,10 +22,11 @@ pub enum Protocol {
     GoogleGemini,
 }
 
-/// Whether a reasoning model may deliberate before it answers. `Off` asks the
-/// provider to skip its thinking phase where the protocol and model family have
-/// a known switch; `ProviderDefault` sends no reasoning field at all. Channels
-/// saved before the option existed read as `Off`.
+/// Whether a reasoning model may deliberate before it answers. `ProviderDefault`
+/// sends no reasoning switch field so the channel/model respects its own
+/// configuration; `Off` asks the provider to skip its thinking phase where the
+/// protocol and model family have a known switch. Channels saved without an
+/// explicit choice read as `ProviderDefault`.
 ///
 /// Request fields per protocol and model family (family = model id after the
 /// last `/`, case-insensitive, matched top to bottom):
@@ -62,9 +63,9 @@ pub enum Protocol {
 /// once without the field ([`agent::Model::without_reasoning_switch`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ReasoningMode {
+    #[default]
     #[serde(rename = "default")]
     ProviderDefault,
-    #[default]
     #[serde(rename = "off")]
     Off,
 }
@@ -72,6 +73,10 @@ pub enum ReasoningMode {
 impl ReasoningMode {
     pub fn is_off(&self) -> bool {
         *self == Self::Off
+    }
+
+    pub fn is_provider_default(&self) -> bool {
+        *self == Self::ProviderDefault
     }
 }
 

@@ -13,6 +13,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Brain, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import type { AgentStepDetailMode } from "@/lib/performanceAndUsagePrefs";
 import { EO_MONOCHROME_ICON_CLASS } from "./agentToolSemantics";
 
 export interface AgentThinkingCardProps {
@@ -22,8 +23,10 @@ export interface AgentThinkingCardProps {
   durationMs?: number | null;
   /** 当模型未返回推理正文但有真实耗时时，是否渲染紧凑的顶部用时标题（无空展开箭头） */
   showElapsedWithoutText?: boolean;
-  /** 是否嵌入在轮次统一「思考中 / 已思考」时间线内部（无嵌套二级折叠头，平铺展示思考段落） */
+  /** 是否嵌入在轮次统一「工作中 / 已工作」时间线内部（每个思考块可独立展开/收起，完成后按步骤设置自动收起） */
   embeddedInTurn?: boolean;
+  /** 设置中的工作步骤显示模式：detailed 保持展开，concise 思考完成后自动收起 */
+  stepDetailMode?: AgentStepDetailMode;
   defaultExpanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
   onStop?: () => void;
@@ -126,6 +129,7 @@ export function AgentThinkingCard({
   durationMs,
   showElapsedWithoutText = false,
   embeddedInTurn = false,
+  stepDetailMode = "concise",
   defaultExpanded,
   onExpandedChange,
   onStop: _onStop,
@@ -142,7 +146,8 @@ export function AgentThinkingCard({
 
   const [expanded, setExpanded] = useState<boolean>(() => {
     if (defaultExpanded !== undefined) return defaultExpanded;
-    return status === "thinking";
+    if (status === "thinking") return true;
+    return embeddedInTurn && stepDetailMode === "detailed";
   });
   const onExpandedChangeRef = useRef(onExpandedChange);
   onExpandedChangeRef.current = onExpandedChange;
@@ -190,11 +195,17 @@ export function AgentThinkingCard({
           ? durationMs
           : Math.max(100, Date.now() - effectiveStartMs);
       setFrozenElapsedMs(elapsed);
-      if (!userPinnedRef.current) {
-        setExpanded(false);
+      if (!userPinnedRef.current && defaultExpanded === undefined) {
+        setExpanded(embeddedInTurn && stepDetailMode === "detailed");
       }
     }
-  }, [defaultExpanded, durationMs, effectiveStartMs, startedAtMs, status]);
+  }, [defaultExpanded, durationMs, effectiveStartMs, embeddedInTurn, startedAtMs, status, stepDetailMode]);
+
+  useEffect(() => {
+    if (embeddedInTurn && !isThinking && !userPinnedRef.current && defaultExpanded === undefined) {
+      setExpanded(stepDetailMode === "detailed");
+    }
+  }, [defaultExpanded, embeddedInTurn, isThinking, stepDetailMode]);
 
   useEffect(() => {
     if (!isThinking) return;
@@ -260,30 +271,57 @@ export function AgentThinkingCard({
     );
   }
 
-  // 嵌入在轮次统一「思考中 / 已思考」时间线内部时：平铺单色 Brain 节点与思考内容，不重复渲染二级折叠按钮
+  // 嵌入在轮次统一「工作中 / 已工作」时间线内部时：每个思考块可独立点击展开/收起，思考中展开、完成后按步骤模式收起
   if (embeddedInTurn) {
-    const inlineLabel =
-      resolvedMs > 0
+    const inlineLabel = isThinking
+      ? t("agent.thinking.inlineThinkingLive", { duration: formattedDuration })
+      : resolvedMs > 0
         ? t("agent.thinking.inlineDurationLabel", { duration: formattedDuration })
         : t("agent.thinking.inlineStepNoTime");
+    const canToggleBody = trimmedText.length > 0;
     return (
       <div
         data-testid="agent-thinking-card"
         data-thinking-status={status}
-        data-expanded="true"
+        data-expanded={expanded ? "true" : "false"}
         data-reduced-motion={reducedMotion ? "true" : "false"}
-        className={cn("flex flex-col gap-1 px-1.5 py-1 text-xs w-full select-text", className)}
+        className={cn("flex flex-col gap-1 px-1.5 py-0.5 text-xs w-full select-text", className)}
       >
-        <div className="flex items-center gap-2 text-xs text-sp-text-muted select-none">
-          <span className="flex w-4 shrink-0 items-center justify-center">
-            <Brain className={cn("h-3.5 w-3.5 shrink-0 stroke-[1.6]", EO_MONOCHROME_ICON_CLASS)} />
-          </span>
-          <span className="tabular-nums">{renderWidthLockedTimerText(inlineLabel)}</span>
-        </div>
-        {trimmedText.length > 0 && (
+        {canToggleBody ? (
+          <button
+            type="button"
+            data-testid="agent-thinking-toggle"
+            aria-expanded={expanded}
+            aria-label={
+              expanded ? t("agent.thinking.collapseAria") : t("agent.thinking.expandAria")
+            }
+            onClick={handleToggle}
+            className="inline-flex items-center gap-1.5 h-6 px-1.5 -ml-1.5 rounded-md text-xs text-sp-text-muted hover:text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp cursor-pointer w-fit max-w-full select-none"
+          >
+            <ChevronRight
+              className={cn(
+                "h-3 w-3 text-sp-text-muted shrink-0",
+                !reducedMotion && "transition-transform duration-fast ease-sp",
+                expanded && "rotate-90"
+              )}
+            />
+            <Brain
+              className={cn("h-3.5 w-3.5 shrink-0 stroke-[1.6]", EO_MONOCHROME_ICON_CLASS)}
+            />
+            <span className="tabular-nums">{renderWidthLockedTimerText(inlineLabel)}</span>
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5 h-6 text-xs text-sp-text-muted select-none">
+            <Brain
+              className={cn("h-3.5 w-3.5 shrink-0 stroke-[1.6]", EO_MONOCHROME_ICON_CLASS)}
+            />
+            <span className="tabular-nums">{renderWidthLockedTimerText(inlineLabel)}</span>
+          </div>
+        )}
+        {expanded && canToggleBody && (
           <div
             data-testid="agent-thinking-body"
-            className="pl-6 py-0.5 max-h-56 overflow-y-auto text-xs leading-[1.65] text-sp-text-secondary whitespace-pre-wrap break-words select-text"
+            className="ml-2 border-l-[1.5px] border-sp-line pl-3.5 py-1 max-h-56 overflow-y-auto text-xs leading-[1.65] text-sp-text-secondary whitespace-pre-wrap break-words select-text"
           >
             {trimmedText}
           </div>
@@ -435,6 +473,10 @@ export function UnifiedTurnProcessHeader({
     }
     return Math.max(0, Date.now() - effectiveStartMs);
   });
+  const [livePeak, setLivePeak] = useState<{ startMs: number; peakMs: number }>(() => ({
+    startMs: effectiveStartMs,
+    peakMs: isActive ? Math.max(0, Date.now() - effectiveStartMs) : 0,
+  }));
 
   const isMultiMinute = liveElapsedMs >= 60_000;
 
@@ -442,18 +484,28 @@ export function UnifiedTurnProcessHeader({
     if (!isActive) return;
     const tickIntervalMs = reducedMotion || isMultiMinute ? 500 : 100;
     const updateTick = () => {
-      setLiveElapsedMs(Math.max(0, Date.now() - effectiveStartMs));
+      const next = Math.max(0, Date.now() - effectiveStartMs);
+      setLiveElapsedMs(next);
+      setLivePeak((prev) => ({
+        startMs: effectiveStartMs,
+        peakMs: prev.startMs === effectiveStartMs ? Math.max(prev.peakMs, next) : next,
+      }));
     };
     updateTick();
     const id = setInterval(updateTick, tickIntervalMs);
     return () => clearInterval(id);
   }, [effectiveStartMs, isActive, isMultiMinute, reducedMotion]);
 
+  const peakForRunMs = livePeak.startMs === effectiveStartMs ? livePeak.peakMs : 0;
   const resolvedMs = isActive
-    ? liveElapsedMs
+    ? Math.max(liveElapsedMs, peakForRunMs)
     : typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
-      ? durationMs
-      : 0;
+      ? Math.max(durationMs, peakForRunMs)
+      : peakForRunMs > 0
+        ? peakForRunMs
+        : liveElapsedMs > 0
+          ? liveElapsedMs
+          : 0;
 
   const formattedDuration = isActive
     ? formatThinkingElapsed(resolvedMs, t, true)
@@ -462,7 +514,7 @@ export function UnifiedTurnProcessHeader({
       : null;
 
   const liveFullLabel = isActive
-    ? t("agent.thinking.liveDuration", {
+    ? t("agent.thinking.workingLiveDuration", {
         duration: formattedDuration ?? formatThinkingElapsed(0, t, true),
       })
     : "";
@@ -473,12 +525,12 @@ export function UnifiedTurnProcessHeader({
   const settledLabel = !isActive
     ? toolStepCount > 0
       ? formattedDuration
-        ? t("agent.thinking.doneDurationWithSteps", {
+        ? t("agent.thinking.workedDurationWithSteps", {
             duration: formattedDuration,
             count: toolStepCount,
           })
-        : t("agent.thinking.doneStepsOnly", { count: toolStepCount })
-      : t("agent.thinking.doneDuration", {
+        : t("agent.thinking.workedStepsOnly", { count: toolStepCount })
+      : t("agent.thinking.workedDuration", {
           duration: formattedDuration ?? formatThinkingElapsed(100, t, false),
         })
     : "";

@@ -176,7 +176,7 @@ impl ModelRoute {
         Ok(Self {
             endpoint: Endpoint::new(base, protocol)?,
             model: model.to_owned(),
-            reasoning: ReasoningMode::Off,
+            reasoning: ReasoningMode::ProviderDefault,
             reasoning_switch_unsupported: false,
             reasoning_effort: None,
             max_output_tokens: None,

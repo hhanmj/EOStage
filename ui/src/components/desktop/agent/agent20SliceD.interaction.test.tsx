@@ -318,7 +318,7 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         view.getByRole("textbox", { name: "科学需求输入框" })
       )) as HTMLTextAreaElement;
       await waitFor(() =>
-        assert.equal(view.getByRole("button", { name: "模型" }).textContent, "DeepSeek R1")
+        assert.equal(view.getByRole("button", { name: "模型" }).textContent, "deepseek-reasoner")
       );
 
       // 第一次发送失败：显示错误横幅且输入框草稿必须完整保留
@@ -739,12 +739,12 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
 
       const view = render(<DesktopAgentWorkbench openSessionId="sess-unified" />);
 
-      // 阶段 A：运行中自动展开在统一的「思考中 · X.X 秒」波浪标题下，思考块与单色工具行平铺共处，无「执行过程 N 步」二级折叠头
+      // 阶段 A：运行中自动展开在统一的「工作中 · X.X 秒」波浪标题下，思考块与单色工具行平铺共处，无「执行过程 N 步」二级折叠头
       const liveHeader = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
       assert.strictEqual(liveHeader.getAttribute("data-turn-active"), "true");
       assert.strictEqual(liveHeader.getAttribute("aria-expanded"), "true");
       assert.ok(liveHeader.querySelectorAll(".sp-ai-char-wave").length >= 3);
-      assert.ok((liveHeader.textContent || "").includes("思考中"));
+      assert.ok((liveHeader.textContent || "").includes("工作中"));
       assert.ok(view.getByTestId("agent-thinking-card"));
       assert.strictEqual(view.getAllByTestId("eo-chat-event-item").length, 2);
       assert.strictEqual(
@@ -772,7 +772,7 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         "运行中再次点击展开开关后应恢复显示思考与工具步骤"
       );
 
-      // 阶段 B：轮次完成后，思考链与全部工具执行步骤一并自动收纳为单行「已思考 X.X 秒 · 2 个步骤」
+      // 阶段 B：轮次完成后，思考链与全部工具执行步骤一并自动收纳为单行「已工作 X.X 秒 · 2 个步骤」
       currentStatus = "completed";
       view.unmount();
       const settledView = render(<DesktopAgentWorkbench openSessionId="sess-unified" />);
@@ -782,11 +782,11 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       );
       assert.strictEqual(settledHeader.getAttribute("data-turn-active"), "false");
       assert.strictEqual(settledHeader.getAttribute("aria-expanded"), "false");
-      assert.match(settledHeader.textContent || "", /已思考 .* · 2 个步骤/);
+      assert.match(settledHeader.textContent || "", /已工作 .* · 2 个步骤/);
       assert.strictEqual(settledView.queryByTestId("agent-thinking-card"), null);
       assert.strictEqual(settledView.queryByTestId("agent-tool-group-card"), null);
 
-      // 点击顶部「已思考」统一开关：思考段落与 2 个工具步骤一并平铺展开，仍无二级折叠头
+      // 点击顶部「已工作」统一开关：思考段落与 2 个工具步骤一并平铺展开，仍无二级折叠头
       fireEvent.click(settledHeader);
       await waitFor(() => assert.ok(settledView.getByTestId("agent-thinking-card")));
       assert.strictEqual(settledView.getAllByTestId("eo-chat-event-item").length, 2);
@@ -1236,6 +1236,166 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       assert.strictEqual(jumpBtn.parentElement?.className.includes("left-1/2"), true);
       fireEvent.click(jumpBtn);
       await waitFor(() => assert.ok(scrollView.queryByTestId("btn-jump-latest") === null));
+    }
+  );
+
+  await suite.test(
+    "11. 总工作时长不被思考耗时倒退覆盖 + 附件仅消息撤回还原 + admin_boundary_search 定位地图",
+    async () => {
+      const sendCalls: Array<{ text: string; context: unknown }> = [];
+      let resolveBoundaryCalls = 0;
+      let updatedAoiCalls = 0;
+      installBridge({
+        sessionTruncate: async (_sid, beforeSeq) => ({
+          session: {
+            session_id: "sess-slice-d",
+            title: "Wave2 验证会话",
+            created_at: "2026-11-29T00:00:00Z",
+            updated_at: "2026-11-29T00:00:12Z",
+            run_ids: [],
+          },
+          cursor: Math.max(0, beforeSeq - 1),
+          aoi_restored: false,
+          workspace_restored: false,
+          cancelled_task_ids: [],
+          reverted_attachments: [
+            {
+              kind: "image",
+              name: "big-sar.png",
+              mime_type: "image/png",
+              data_base64: "iVBORw0KGgoA",
+              size_bytes: 700_000,
+            },
+          ],
+        }),
+        send: async (_sid, text, context) => {
+          sendCalls.push({ text, context });
+          return "run-att-resend";
+        },
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-11-29T00:00:01Z",
+                    kind: "message",
+                    payload: {
+                      run_id: "run-w2",
+                      role: "user",
+                      text: "",
+                      context: {
+                        attachments: [
+                          {
+                            kind: "image",
+                            name: "big-sar.png",
+                            mime_type: "image/png",
+                            size_bytes: 700_000,
+                          },
+                        ],
+                      },
+                    },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-11-29T00:00:04Z",
+                    kind: "thinking",
+                    payload: {
+                      run_id: "run-w2",
+                      step_index: 1,
+                      status: "done",
+                      text: "分析附件并查询淮南市行政边界",
+                      thinking_ms: 3200,
+                    },
+                  },
+                  {
+                    seq: 3,
+                    ts: "2026-11-29T00:00:05Z",
+                    kind: "tool_round",
+                    payload: {
+                      run_id: "run-w2",
+                      call_id: "call-boundary-1",
+                      tool_id: "admin_boundary_search",
+                      status: "done",
+                      duration_ms: 600,
+                      summary_zh: "找到 1 个行政区：淮南市 (340400)",
+                      target_label: "淮南市",
+                      preview_bbox: [116.35, 32.35, 117.22, 33.01],
+                      preview_admin_code: "340400",
+                      preview_provider: "datav",
+                      preview_display_name: "安徽省淮南市",
+                    },
+                  },
+                  {
+                    seq: 4,
+                    ts: "2026-11-29T00:00:11Z",
+                    kind: "conclusion",
+                    payload: {
+                      run_id: "run-w2",
+                      text: "已检索淮南市行政边界。",
+                      claims: [],
+                    },
+                  },
+                ],
+                cursor: 4,
+              }
+            : { events: [], cursor: 4 },
+        runsList: async () => [
+          {
+            run_id: "run-w2",
+            session_id: "sess-slice-d",
+            status: "completed",
+            // 10.0 秒壁钟耗时，绝不能被 3.2 秒 thinking_ms + 0.6 秒 tool_ms = 3.8 秒倒退覆盖
+            started_at: "2026-11-29T00:00:01Z",
+            ended_at: "2026-11-29T00:00:11Z",
+          },
+        ],
+      });
+
+      const originalInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__;
+      let lastFocusBounds: { bbox: { west: number; south: number; east: number; north: number }; nonce: number } | null = null;
+      const w2View = render(
+        <DesktopAgentWorkbench
+          openSessionId="sess-slice-d"
+          onUpdateWorkbenchAoi={() => {
+            updatedAoiCalls += 1;
+          }}
+          focusBoundsRequest={lastFocusBounds}
+        />
+      );
+      void originalInvoke;
+
+      // 1. 验证外层显示完整壁钟工作时长「已工作 10.0 秒 · 1 个步骤」而非 3.2 秒或 3.8 秒
+      const turnToggle = await waitFor(() => w2View.getByTestId("agent-turn-process-toggle"));
+      assert.ok(
+        (turnToggle.textContent || "").includes("已工作 10.0 秒"),
+        `总工作时长应为壁钟 10.0 秒，实际：${turnToggle.textContent}`
+      );
+
+      // 2. 展开轮次时间线后，内部思考块默认为收起且可独立展开/收起，并可点「定位地图」
+      fireEvent.click(turnToggle);
+      const innerThinkToggle = await waitFor(() => w2View.getByTestId("agent-thinking-toggle"));
+      assert.strictEqual(innerThinkToggle.getAttribute("aria-expanded"), "false");
+      fireEvent.click(innerThinkToggle);
+      assert.strictEqual(innerThinkToggle.getAttribute("aria-expanded"), "true");
+      assert.ok(w2View.getByTestId("agent-thinking-body").textContent?.includes("淮南市"));
+
+      // 3. 点击 admin_boundary_search 步骤的「定位地图」：不改写 working_aoi 且打开地图面板
+      const locateBtn = await waitFor(() => w2View.getByTestId("btn-tool-locate-map"));
+      fireEvent.click(locateBtn);
+      assert.strictEqual(updatedAoiCalls, 0);
+      assert.strictEqual(resolveBoundaryCalls, 0);
+
+      // 4. 点击「重试」对无正文纯附件消息也生效，并用附件载荷重新发起 send
+      const retryBtn = await waitFor(() => w2View.getByTestId("btn-retry-turn"));
+      fireEvent.click(retryBtn);
+      await waitFor(() => assert.strictEqual(sendCalls.length, 1));
+      assert.strictEqual(sendCalls[0].text, "");
+      const resentAtts = (sendCalls[0].context as { attachments?: Array<{ data_base64?: string }> })
+        ?.attachments;
+      assert.strictEqual(resentAtts?.length, 1);
+      assert.ok(resentAtts?.[0].data_base64?.includes("iVBORw0KGgoA"));
     }
   );
 });

@@ -317,6 +317,26 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           typeof payload.output_summary === "string" && payload.output_summary.trim().length > 0
             ? payload.output_summary.trim()
             : undefined;
+        const preview_bbox =
+          Array.isArray(payload.preview_bbox) &&
+          payload.preview_bbox.length === 4 &&
+          payload.preview_bbox.every((v: unknown) => typeof v === "number" && Number.isFinite(v))
+            ? (payload.preview_bbox as [number, number, number, number])
+            : undefined;
+        const preview_admin_code =
+          typeof payload.preview_admin_code === "string" &&
+          payload.preview_admin_code.trim().length > 0
+            ? payload.preview_admin_code.trim()
+            : undefined;
+        const preview_provider =
+          typeof payload.preview_provider === "string" && payload.preview_provider.trim().length > 0
+            ? payload.preview_provider.trim()
+            : undefined;
+        const preview_display_name =
+          typeof payload.preview_display_name === "string" &&
+          payload.preview_display_name.trim().length > 0
+            ? payload.preview_display_name.trim()
+            : undefined;
 
         const roundPayload: AgentToolRoundPayload = {
           run_id: runId,
@@ -330,6 +350,10 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           ...(target_label !== undefined ? { target_label } : {}),
           ...(input_summary !== undefined ? { input_summary } : {}),
           ...(output_summary !== undefined ? { output_summary } : {}),
+          ...(preview_bbox !== undefined ? { preview_bbox } : {}),
+          ...(preview_admin_code !== undefined ? { preview_admin_code } : {}),
+          ...(preview_provider !== undefined ? { preview_provider } : {}),
+          ...(preview_display_name !== undefined ? { preview_display_name } : {}),
         };
 
         const recomputeGroupStatus = (group: StreamToolGroupItem) => {
@@ -379,6 +403,18 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
                 : {}),
               ...(roundPayload.output_summary === undefined && prevRound.output_summary
                 ? { output_summary: prevRound.output_summary }
+                : {}),
+              ...(roundPayload.preview_bbox === undefined && prevRound.preview_bbox
+                ? { preview_bbox: prevRound.preview_bbox }
+                : {}),
+              ...(roundPayload.preview_admin_code === undefined && prevRound.preview_admin_code
+                ? { preview_admin_code: prevRound.preview_admin_code }
+                : {}),
+              ...(roundPayload.preview_provider === undefined && prevRound.preview_provider
+                ? { preview_provider: prevRound.preview_provider }
+                : {}),
+              ...(roundPayload.preview_display_name === undefined && prevRound.preview_display_name
+                ? { preview_display_name: prevRound.preview_display_name }
                 : {}),
             };
           }

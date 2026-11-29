@@ -1201,7 +1201,11 @@ fn agent_tool_round_host_facts_round_trip_and_default_when_absent() {
         "summary_zh": "检索完成，保留 3 景",
         "target_label": "sentinel1 · 合肥市",
         "input_summary": "{\"logical_dataset\":\"sentinel1\"}",
-        "output_summary": "{\"items_kept\":3}"
+        "output_summary": "{\"items_kept\":3}",
+        "preview_bbox": null,
+        "preview_admin_code": null,
+        "preview_provider": null,
+        "preview_display_name": null
     });
     let round: insar_core::AgentToolRoundPayload = serde_json::from_value(full.clone()).unwrap();
     assert!(round.validate().is_ok());
@@ -1376,13 +1380,14 @@ fn agent_card_approval_defaults_when_absent_and_round_trips() {
 }
 
 #[test]
-fn agent_channel_reasoning_mode_reads_off_when_absent_and_keeps_saved_on_save() {
+fn agent_channel_reasoning_mode_reads_default_when_absent_and_keeps_saved_on_save() {
+    // Channels without an explicit reasoning_mode default to ProviderDefault so model configuration governs thinking.
     let legacy: insar_core::AgentChannelView = serde_json::from_value(serde_json::json!({
         "id": "c1", "protocol": "chat_completions", "base_url": "https://example.invalid/v1",
         "model": "glm-5.3-flash", "key_ready": true, "is_default": true
     }))
     .unwrap();
-    assert_eq!(legacy.reasoning_mode, insar_core::AgentReasoningMode::Off);
+    assert_eq!(legacy.reasoning_mode, insar_core::AgentReasoningMode::Default);
     // W3o: a host older than the remembered refusal reads as not refused.
     assert!(!legacy.reasoning_switch_unsupported);
     let remembered: insar_core::AgentChannelView = serde_json::from_value(serde_json::json!({

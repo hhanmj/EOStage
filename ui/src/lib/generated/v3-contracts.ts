@@ -1678,6 +1678,10 @@ export type AgentToolRoundPayload = {
   target_label?: string | null;
   input_summary?: string | null;
   output_summary?: string | null;
+  preview_bbox?: [number, number, number, number, ...number[]] | null;
+  preview_admin_code?: string | null;
+  preview_provider?: string | null;
+  preview_display_name?: string | null;
 };
 
 export type AgentStepStatus = "pending" | "running" | "done" | "failed" | "expired" | "approved" | "rejected";

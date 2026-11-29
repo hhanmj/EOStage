@@ -304,7 +304,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
       aria-modal={true}
       aria-labelledby="admin-boundary-modal-title"
       className="z-[1200] animate-in fade-in duration-fast"
-      closeOnBackdropClick={false}
+      closeOnBackdropClick={query.trim().length === 0 && !selectedCandidate && !submitting}
       onClose={() => {
         if (!submitting) onClose();
       }}
