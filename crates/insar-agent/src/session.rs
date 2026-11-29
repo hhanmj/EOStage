@@ -27,7 +27,7 @@ use insar_agent_model::{
     ToolCall, ToolDescription,
 };
 use insar_core::{SnapshotItem, TaskLifecycleStatus};
-use insar_store::{AgentApprovalRow, AgentPlanRow, AgentRunRow, StoreError};
+use insar_store::{AgentApprovalRow, AgentPlanRow, AgentRunFlags, AgentRunRow, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -3511,6 +3511,7 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
         "repeated_tool_call" => "模型连续两次发出了完全相同的工具调用，本次运行已停止。",
         "tool_not_offered" => "模型调用了不在可用列表里的工具，本次运行已停止。",
         "tool_repeated_result" => "同一个查询连续返回相同的结果，本次运行已停止以免空转。",
+        "tool_execution_panicked" => "工具执行过程中出现内部异常，本次运行已安全停止，请重试。",
         "model_truncated" => "模型回复超出长度上限，本次运行未生成结论。",
         "record_failed" => "运行记录写入失败，本次运行已停止。",
         _ => return None,
@@ -4162,7 +4163,45 @@ where
         call: &'a ToolCall,
         _cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
-        let result = self.handle(call);
+        // Execute every tool on a dedicated scoped OS thread outside the
+        // `current_thread` Tokio runtime entered by `AgentHost::drive`, so
+        // synchronous providers (`reqwest::blocking::Client` / `Runtime::block_on`)
+        // never drop a Tokio runtime inside a blocking-disallowed context.
+        let round_started = AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("agent-tool-exec".into())
+                .spawn_scoped(scope, || self.handle(call, &round_started))
+                .map(|handle| handle.join())
+        });
+        let result = match outcome {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) | Err(_) => {
+                if round_started.load(Ordering::Acquire) {
+                    let _ = self.host.append_event_for_run(
+                        &self.session_id,
+                        self.run_epoch,
+                        &self.truncated,
+                        "tool_round",
+                        json!({
+                            "run_id": self.run_id,
+                            "call_id": call.id,
+                            "tool_id": call.name,
+                            "status": "failed",
+                            "started_at": now(),
+                            "duration_ms": 0,
+                            "result_count": Value::Null,
+                            "summary_zh": "工具执行异常中止",
+                            "target_label": tool_target_label(&call.name, &call.arguments, None),
+                            "input_summary": tool_input_summary(&call.arguments),
+                            "output_summary": Value::Null,
+                        }),
+                    );
+                }
+                *lock(&self.failure) = Some("tool_execution_panicked");
+                Err(ModelError::new(ErrorKind::Capability, None))
+            }
+        };
         Box::pin(async move { result })
     }
 
@@ -4215,7 +4254,7 @@ where
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
-    fn handle(&self, call: &ToolCall) -> Result<Value, ModelError> {
+    fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
         if self.truncated.load(Ordering::Acquire) {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
@@ -4364,6 +4403,7 @@ where
         let clock = std::time::Instant::now();
         let input_summary = tool_input_summary(&call.arguments);
         let round = |status: &str, ended: bool, summary: Option<&Value>| {
+            round_started.store(!ended, Ordering::Release);
             let duration_ms =
                 ended.then(|| u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX));
             let target_label = tool_target_label(&call.name, &call.arguments, summary);
@@ -6797,9 +6837,11 @@ where
             worker_done,
         ) {
             Ok(state) => {
-                let host = Arc::clone(self);
-                std::thread::spawn(move || {
-                    let _guard = send_guard;
+                let s_id = state.session_id.clone();
+                let r_id = state.run_id.clone();
+                let s_epoch = state.session_epoch;
+                let s_trunc = Arc::clone(&state.truncated);
+                self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, send_guard, move |host| {
                     host.drive(state, cancel);
                 });
                 self.announce_activity(&[session_id]);
@@ -8287,6 +8329,68 @@ where
         Ok(())
     }
 
+    fn spawn_guarded_worker<F>(
+        self: &Arc<Self>,
+        session_id: String,
+        run_id: String,
+        session_epoch: u64,
+        truncated: Arc<AtomicBool>,
+        guard: WorkerDoneGuard,
+        work: F,
+    ) where
+        F: FnOnce(Arc<Self>) + Send + 'static,
+    {
+        let host = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let host_for_work = Arc::clone(&host);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                work(host_for_work);
+            }));
+            if outcome.is_err() {
+                host.recover_panicked_worker(&session_id, &run_id, session_epoch, &truncated);
+            }
+        });
+    }
+
+    fn recover_panicked_worker(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        session_epoch: u64,
+        truncated: &Arc<AtomicBool>,
+    ) {
+        lock(&self.live).remove(run_id);
+        let zero_sha = "0".repeat(64);
+        let _ = self.service.with_store(|store| {
+            store.finish_agent_run(
+                run_id,
+                "failed",
+                &now(),
+                0,
+                &zero_sha,
+                AgentRunFlags::default(),
+            )
+        });
+        if !self.is_run_stale(session_id, session_epoch, truncated) {
+            let msg = host_error_zh("tool_execution_panicked")
+                .unwrap_or("工具执行过程中出现内部异常，本次运行已安全停止，请重试。");
+            let _ = self.append_event_for_run(
+                session_id,
+                session_epoch,
+                truncated,
+                "error",
+                json!({
+                    "run_id": run_id,
+                    "code": "tool_execution_panicked",
+                    "status": null,
+                    "message_zh": msg,
+                }),
+            );
+        }
+        self.announce_activity(&[session_id]);
+    }
+
     /// Freezes and saves a proposed plan, or says why the host refuses it
     /// (`PlanRefusal`): nothing is saved or shown for a refused plan.
     #[allow(clippy::too_many_arguments)]
@@ -9637,7 +9741,6 @@ where
         if self.is_run_stale(&parked.state.session_id, session_epoch, &truncated) {
             return Err(HostError::NotFound);
         }
-        let host = Arc::clone(self);
         let cancel = self.cancel_token(&parked.state.run_id);
         if status == "approved" {
             if let Some(dir) = decision
@@ -9654,8 +9757,11 @@ where
                 &parked.state.truncated,
                 &parked.state.run_dir,
             );
-            std::thread::spawn(move || {
-                let _guard = spawn_guard;
+            let s_id = parked.state.session_id.clone();
+            let r_id = parked.state.run_id.clone();
+            let s_epoch = parked.state.session_epoch;
+            let s_trunc = Arc::clone(&parked.state.truncated);
+            self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
                 host.execute_plan(parked, row, cancel);
             });
         } else {
@@ -9681,8 +9787,11 @@ where
                 &parked.state.truncated,
                 &parked.state.run_dir,
             );
-            std::thread::spawn(move || {
-                let _guard = spawn_guard;
+            let s_id = parked.state.session_id.clone();
+            let r_id = parked.state.run_id.clone();
+            let s_epoch = parked.state.session_epoch;
+            let s_trunc = Arc::clone(&parked.state.truncated);
+            self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
                 host.resume(parked, result, cancel);
             });
         }
@@ -10205,14 +10314,16 @@ where
             return Err(HostError::NotFound);
         }
 
-        let host = Arc::clone(self);
         let spawn_guard = WorkerDoneGuard::acquire(
             &parked.state.worker_done,
             &parked.state.truncated,
             &parked.state.run_dir,
         );
-        std::thread::spawn(move || {
-            let _guard = spawn_guard;
+        let s_id = parked.state.session_id.clone();
+        let r_id = parked.state.run_id.clone();
+        let s_epoch = parked.state.session_epoch;
+        let s_trunc = Arc::clone(&parked.state.truncated);
+        self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
             host.resume(parked, tool_result, cancel);
         });
         payload["ok"] = json!(true);

@@ -414,6 +414,23 @@ impl UnifiedApplication for Fake {
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+        if query == "__nested_runtime_probe__" {
+            let value = insar_agent_model::block_on(async { 42_u64 });
+            assert_eq!(value, 42);
+            return Ok(json!({
+                "query": query,
+                "items": [{
+                    "admin_code": "340100",
+                    "display_name": "安徽省合肥市",
+                    "level": "city",
+                    "country_code": "CN",
+                    "bbox": [116.68, 30.95, 117.97, 32.54]
+                }]
+            }));
+        }
+        if query == "__panic_probe__" {
+            panic!("synthetic panic with secret path /Users/secret/private/leak.rs:99");
+        }
         let items = if query.contains("四川") || query == "510000" {
             json!([{
                 "admin_code": "510000",
@@ -12273,4 +12290,125 @@ fn concurrent_session_truncate_cancels_late_landing_extension_download_task() {
         !f.root.join("agent").join("runs").join(&run_id).exists(),
         "dropped active run directory should be cleaned up once worker exits"
     );
+}
+
+fn wait_run_terminal(f: &Fixture, run_id: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = f.run_status(run_id);
+        if st != "running" {
+            return st;
+        }
+        assert!(Instant::now() < deadline, "run {run_id} stayed running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn tool_runs_off_tokio_runtime_allowing_nested_runtime_build_and_drop() {
+    let f = fixture(
+        "nested_rt",
+        vec![
+            tool_turn(
+                "nested-rt-call",
+                "admin_boundary_search",
+                json!({"query": "__nested_runtime_probe__"}),
+            ),
+            text_turn(json!({"text": "嵌套运行时探针成功返回合肥市候选。", "claims": []})),
+        ],
+    );
+
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "测试工具内构建并释放独立 Tokio 运行时",
+            SendContext::default(),
+        )
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &run_id), "completed");
+
+    let rounds = tool_rounds(&f);
+    assert!(
+        rounds
+            .iter()
+            .any(|r| r["tool_id"] == "admin_boundary_search" && r["status"] == "done"),
+        "expected completed admin_boundary_search round: {rounds:?}"
+    );
+}
+
+#[test]
+fn panicking_tool_closes_tool_round_fails_run_clears_live_and_redacts_payload() {
+    let f = fixture(
+        "panic_tool",
+        vec![
+            tool_turn(
+                "panic-tool-call",
+                "admin_boundary_search",
+                json!({"query": "__panic_probe__"}),
+            ),
+            text_turn(json!({"text": "后续对话应正常恢复。", "claims": []})),
+        ],
+    );
+
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "触发工具异常测试清理与脱敏",
+            SendContext::default(),
+        )
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &run_id), "failed");
+
+    let err_ev = f.wait_for("error");
+    assert_eq!(err_ev.payload["code"], "tool_execution_panicked");
+
+    let rounds = tool_rounds(&f);
+    let panic_rounds: Vec<_> = rounds
+        .iter()
+        .filter(|r| r["call_id"] == "panic-tool-call")
+        .collect();
+    assert!(
+        panic_rounds.iter().any(|r| r["status"] == "running"),
+        "missing running round: {panic_rounds:?}"
+    );
+    assert!(
+        panic_rounds.iter().any(|r| r["status"] == "failed"),
+        "missing closing failed round: {panic_rounds:?}"
+    );
+
+    let events_raw = f
+        .host
+        .stream_poll(&f.session, 0)
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|e| serde_json::to_string(&e).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !events_raw.contains("/Users/secret") && !events_raw.contains("leak.rs"),
+        "raw panic path leaked into stream events: {events_raw}"
+    );
+    let trace_path = f
+        .root
+        .join("agent")
+        .join("runs")
+        .join(&run_id)
+        .join("trace.jsonl");
+    if trace_path.is_file() {
+        let trace_raw = fs::read_to_string(&trace_path).unwrap();
+        assert!(
+            !trace_raw.contains("/Users/secret") && !trace_raw.contains("leak.rs"),
+            "raw panic path leaked into trace.jsonl: {trace_raw}"
+        );
+    }
+
+    // Verify `self.live` was cleared so a follow-up turn runs cleanly (no HostError::Busy).
+    let next_run = f
+        .host
+        .send(&f.session, "确认会话锁已释放", SendContext::default())
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &next_run), "completed");
 }
