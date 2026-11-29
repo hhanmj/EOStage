@@ -56,6 +56,7 @@ fn channel_config_is_local_and_secret_only_enters_keyring_not_file_or_queries() 
     let keys = FakeKeyring::default();
     let config = ChannelConfig {
         id: "route-a".into(),
+        display_name: None,
         protocol: "chat_completions".into(),
         base_url: "https://example.invalid/v1".into(),
         model: "m".into(),
@@ -69,7 +70,32 @@ fn channel_config_is_local_and_secret_only_enters_keyring_not_file_or_queries() 
     assert_eq!(store.list(&keys).unwrap(), vec![(config, true)]);
     let contents = fs::read_to_string(folder.join("agent-channels.json")).unwrap();
     assert!(!contents.contains("not-a-real-secret"));
+    assert!(!contents.contains("display_name"));
     assert!(!format!("{:?}", store.list(&keys).unwrap()).contains("not-a-real-secret"));
+
+    // Unicode/CJK display_name persists alongside internal ASCII id.
+    let named = ChannelConfig {
+        id: "chan-custom-1".into(),
+        display_name: Some("新渠道1".into()),
+        protocol: "chat_completions".into(),
+        base_url: "https://example.invalid/v1".into(),
+        model: "m".into(),
+        reasoning_mode: ReasoningMode::Off,
+        reasoning_switch_unsupported: false,
+        models: vec![],
+    };
+    store.save(named.clone(), Some("k2"), &keys).unwrap();
+    assert_eq!(store.saved("chan-custom-1").unwrap(), Some(named));
+
+    // Reject control chars, empty string, or >64 chars on display_name.
+    for bad in ["", "   ", "bad\nname", &"a".repeat(65)] {
+        let mut invalid = channel("chan-invalid-dn");
+        invalid.display_name = Some(bad.into());
+        assert!(matches!(
+            invalid.validate_channel_metadata(),
+            Err(ChannelError::Invalid)
+        ));
+    }
 }
 #[test]
 fn unwritable_channel_metadata_never_mutates_the_keyring() {
@@ -79,6 +105,7 @@ fn unwritable_channel_metadata_never_mutates_the_keyring() {
     let keys = FakeKeyring::default();
     let config = ChannelConfig {
         id: "route-b".into(),
+        display_name: None,
         protocol: "responses".into(),
         base_url: "https://example.invalid/v1".into(),
         model: "m".into(),
@@ -106,6 +133,7 @@ fn channel_url_with_query_or_embedded_user_is_rejected_before_credential_write()
             .save(
                 ChannelConfig {
                     id: "x".into(),
+                    display_name: None,
                     protocol: "responses".into(),
                     base_url: url.into(),
                     model: "m".into(),
@@ -124,6 +152,7 @@ fn channel_url_with_query_or_embedded_user_is_rejected_before_credential_write()
 fn channel(id: &str) -> ChannelConfig {
     ChannelConfig {
         id: id.into(),
+        display_name: None,
         protocol: "chat_completions".into(),
         base_url: "https://example.invalid/v1".into(),
         model: "m".into(),

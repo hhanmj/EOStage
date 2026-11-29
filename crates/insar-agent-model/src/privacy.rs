@@ -460,11 +460,11 @@ fn unix_path_after_slash(previous: Option<char>, rest: &str) -> bool {
     let has_second_slash = rest[seg_end..].starts_with('/');
 
     if first.is_ascii_alphabetic() {
-        if is_unix_root_segment(first_seg) {
-            return true;
-        }
         let after_non_path_word = previous
             .is_some_and(|prev| prev.is_alphabetic() && !matches!(prev, '到' | '在' | '至' | '入'));
+        if is_unix_root_segment(first_seg) && (!after_non_path_word || has_second_slash) {
+            return true;
+        }
         !after_non_path_word
             && has_second_slash
             && first_seg.len() >= 2
@@ -472,7 +472,7 @@ fn unix_path_after_slash(previous: Option<char>, rest: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     } else {
-        matches!(previous, Some('到' | '在' | '至' | '入'))
+        matches!(previous, Some('到' | '在' | '至'))
             || (previous == Some('他') && first_seg.starts_with('她'))
             || (has_second_slash
                 && matches!(

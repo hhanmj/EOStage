@@ -171,7 +171,7 @@ export const settings: Messages["settings"] = {
     loading: "Reading", loadFailed: "Read failed", saving: "Saving", unsaved: "Not saved", checking: "Checking",
     notConfigured: "Not configured",
     states: {
-      loggedIn: "Configured", loginRequired: "Configured", credentialsMissing: "Pending setup",
+      loggedIn: "Configured", loginRequired: "Configured", credentialsMissing: "Not configured",
       serviceUnavailable: "Service unavailable", notRequired: "No authentication required",
     }, incomplete: "Incomplete", unavailable: "Status unavailable",
     earthdataValid: "Check passed", valid: "Login available", invalid: "Check failed", unchecked: "Not checked", saved: "Saved",
@@ -222,7 +222,8 @@ export const settings: Messages["settings"] = {
     probeFailed: "Connection test failed: {error}", fetchFailed: "Could not fetch models: {error}",
     noModelsFetched: "No models returned", fetchModelsFailed: "Could not fetch models",
     missingV1: "URL does not end in /v1", appendedV1: "/v1 appended. Test again.", appendV1: "Append /v1",
-    name: "Name", nameHint: "Letters, numbers, hyphens, and underscores; cannot be changed after saving",
+    name: "Name", nameHint: "Channel display name shown in the interface; saves automatically",
+    newChannelDefaultName: "New Channel",
     nameRules: "Name rules", protocol: "API protocol", baseUrl: "Service base URL",
     baseUrlHint: "OpenAI-compatible endpoints usually end in /v1", baseUrlHintLabel: "URL help", apiKey: "API key",
     apiKeyHint: "The key is written only to the operating system's protected credential store; read APIs never return plaintext",

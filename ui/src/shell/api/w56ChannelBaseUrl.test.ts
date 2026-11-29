@@ -76,7 +76,11 @@ test("W5-6 R3 渠道 base URL /v1 提示与设置弹窗高度/标题/渠道名",
       "ModelChannelsSettingsTab.tsx 的「模型设置」标题块未保留 sticky 标题",
     );
     const row = fs.readFileSync(path.resolve(here, "../components/settings/ChannelListItem.tsx"), "utf-8");
-    assert.ok(row.includes("title={channel.id}"), "渠道名称保留完整值悬停查看入口");
+    // User-directed update (2026-11-29): hover title displays resolved `displayName` (`display_name?.trim() || channel.id`).
+    assert.ok(
+      row.includes("title={displayName}") && row.includes("channelDisplayName(channel)"),
+      "渠道名称保留完整值悬停查看入口",
+    );
   });
 
   // Owner 2026-10-29: 对齐对话区排版语言，设置页标题由 font-bold 调整为 text-lg font-semibold

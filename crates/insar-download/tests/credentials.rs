@@ -221,3 +221,33 @@ fn dedicated_burst_profile_is_basic_only_and_token_only_stays_typed() {
     .unwrap();
     assert!(format!("{standard:?}").contains("bearer"));
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_integration_tests_isolate_credentials_to_temp_vault_without_keychain() {
+    use insar_download::{
+        clear_desktop_opentopography_key, desktop_cdse_status, desktop_opentopography_status,
+        store_desktop_opentopography_key,
+    };
+
+    assert!(
+        std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH")
+            .is_none_or(|v| v.is_empty()),
+        "test must verify automatic integration-test isolation without env override"
+    );
+    assert_eq!(desktop_cdse_status(), "none");
+    assert_eq!(desktop_opentopography_status(), "none");
+
+    store_desktop_opentopography_key("test-ot-key-isolated").expect("store temp vault key");
+    assert_eq!(desktop_opentopography_status(), "set");
+    assert!(clear_desktop_opentopography_key().expect("clear temp vault key"));
+    assert_eq!(desktop_opentopography_status(), "none");
+
+    let base = std::env::temp_dir().join(format!(
+        "eostage-test-credential-vault-{}.json",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&base);
+    let _ = fs::remove_file(base.with_extension("json.key"));
+    let _ = fs::remove_file(base.with_extension("json.lock"));
+}

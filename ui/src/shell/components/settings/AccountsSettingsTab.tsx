@@ -538,7 +538,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       case "login_required":
         return <span className={`${className} bg-sp-success-bg text-sp-success-text`}><CheckCircle2 className="h-3 w-3" />{label}</span>;
       case "credentials_missing":
-        return <span className={`${className} bg-sp-surface-muted text-sp-text-secondary`}><KeyRound className="h-3 w-3" />{label}</span>;
+        return <span className={`${className} bg-sp-warning-bg text-sp-warning-text`}><KeyRound className="h-3 w-3" />{label}</span>;
       case "service_unavailable":
         return <span className={`${className} bg-sp-danger-bg text-sp-danger-text`}><AlertCircle className="h-3 w-3" />{label}</span>;
       case "not_required":

@@ -798,7 +798,7 @@ export function applyModelPresetDefaults(
   const preset = matchModelPreset(model.id, protocol);
   return {
     ...model,
-    name: model.name || preset.name || null,
+    name: model.name ?? null,
     context_window: model.context_window ?? preset.context_window ?? null,
     max_output_tokens: model.max_output_tokens ?? preset.max_output_tokens ?? null,
     input_types:

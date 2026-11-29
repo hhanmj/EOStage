@@ -70,4 +70,27 @@ fn outbound_scrubbing_removes_glued_encoded_and_tilde_home_paths() {
     // review).
     assert_eq!(insar_agent_model::privacy::scrub_text("%2F%20x"), "%2F%20x");
     assert_eq!(insar_agent_model::privacy::scrub_text("%2F%2Fy"), "%2F%2Fy");
+
+    // Bilingual Chinese slash option labels must not be misread as Unix root paths,
+    // while multi-segment paths and real Unix root paths still redact (`AGENT-REG-002`).
+    for safe_phrase in [
+        "强度/data",
+        "分类/media",
+        "工作/work",
+        "说明/help",
+        "输入/输出",
+        "导入/导出",
+    ] {
+        assert_eq!(
+            insar_agent_model::privacy::scrub_text(safe_phrase),
+            safe_phrase,
+            "{safe_phrase}"
+        );
+    }
+    for redacted_path in ["/data", "/help 一下", "下载到/data", "强度/home/alice"] {
+        assert!(
+            insar_agent_model::privacy::scrub_text(redacted_path).contains("[local-reference]"),
+            "{redacted_path}"
+        );
+    }
 }

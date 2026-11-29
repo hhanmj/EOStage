@@ -61,6 +61,7 @@ impl Live {
     fn route(&self, reasoning_mode: ReasoningMode) -> ModelRoute {
         ChannelConfig {
             id: "live-probe".into(),
+            display_name: None,
             protocol: "chat_completions".into(),
             base_url: self.base_url.clone(),
             model: self.model.clone(),

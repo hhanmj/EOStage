@@ -1936,6 +1936,7 @@ export type AgentReasoningMode = "default" | "off";
 
 export type AgentChannelView = {
   id: string;
+  display_name?: string | null;
   protocol: string;
   base_url: string;
   model: string;
@@ -1948,6 +1949,7 @@ export type AgentChannelView = {
 
 export type AgentChannelSave = {
   id: string;
+  display_name?: string | null;
   protocol: string;
   base_url: string;
   model: string;

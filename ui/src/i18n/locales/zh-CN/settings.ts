@@ -188,7 +188,7 @@ export const settings = {
     states: {
       loggedIn: "已配置",
       loginRequired: "已配置",
-      credentialsMissing: "待配置",
+      credentialsMissing: "未配置",
       serviceUnavailable: "服务不可达",
       notRequired: "无需认证",
     },
@@ -314,7 +314,8 @@ export const settings = {
     appendedV1: "已补全 /v1，请重新测试",
     appendV1: "追加 /v1",
     name: "名称",
-    nameHint: "英文字母、数字、短横线与下划线，保存后不可更改",
+    nameHint: "用于界面的渠道显示名称，填写后自动保存",
+    newChannelDefaultName: "新渠道",
     nameRules: "名称规则",
     protocol: "接口协议",
     baseUrl: "服务基地址",

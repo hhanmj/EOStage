@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentChannelView } from "../../lib/generated/v3-contracts.ts";
+import { buildChannelSavePayload } from "./agentChannelsLogic.ts";
 import {
   buildModelSelection,
   channelModels,
@@ -75,7 +76,8 @@ test("picker groups only ready channels and resolves exact models and levels", (
   assert.equal(resolveModelSelection([channel], { channel_id: "main", model_id: "o3", reasoning_level: "maximum" }), null);
   assert.equal(resolveModelSelection([channel], { channel_id: "main", model_id: "removed" }), null);
   assert.equal(resolveModelSelection([unavailable], { channel_id: "no-key", model_id: "o3" }), null);
-  assert.equal(modelSelectionLabel([channel], null), "GPT");
+  // Models always display by their real model id (no guessed or overridden display name)
+  assert.equal(modelSelectionLabel([channel], null), "gpt-default");
   assert.equal(modelSelectionLabel([channel], { channel_id: "main", model_id: "o3", reasoning_level: "low" }), "o3 · low");
 
   const official: AgentChannelView = {
@@ -248,4 +250,35 @@ test("normalizeChannelModels preserves is_free and resolveActiveModelMeta surfac
     model_id: "gpt-spoof-free",
   });
   assert.equal(customMeta.isFree, false);
+});
+
+test("buildChannelSavePayload preserves omitted display_name and emits empty string on explicit clear", () => {
+  const omitted = buildChannelSavePayload({
+    id: "chan-omitted",
+    protocol: "chat_completions",
+    base_url: "https://example.invalid/v1",
+    model: "gpt-default",
+    reasoning_mode: "off",
+  });
+  assert.equal("display_name" in omitted, false);
+
+  const cleared = buildChannelSavePayload({
+    id: "chan-cleared",
+    display_name: "   ",
+    protocol: "chat_completions",
+    base_url: "https://example.invalid/v1",
+    model: "gpt-default",
+    reasoning_mode: "off",
+  });
+  assert.equal(cleared.display_name, "");
+
+  const named = buildChannelSavePayload({
+    id: "chan-named",
+    display_name: "  新渠道  ",
+    protocol: "chat_completions",
+    base_url: "https://example.invalid/v1",
+    model: "gpt-default",
+    reasoning_mode: "off",
+  });
+  assert.equal(named.display_name, "新渠道");
 });

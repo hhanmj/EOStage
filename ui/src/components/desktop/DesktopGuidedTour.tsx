@@ -86,6 +86,8 @@ export interface GuidedTourStepConfig {
   expandSearchPanel?: boolean;
   openAddProviderCatalog?: boolean;
   selector: string;
+  secondarySelector?: string;
+  secondaryPadding?: number;
   preferredPlacement: GuidedTourPlacement;
   icon: "message" | "mapPin" | "radar" | "database" | "download" | "cpu" | "key";
 }
@@ -106,6 +108,8 @@ export const DESKTOP_GUIDED_TOUR_STEPS: readonly GuidedTourStepConfig[] = [
     route: "agent",
     openAdminModal: true,
     selector: "[data-testid='admin-boundary-modal'], [data-testid='titlebar-aoi-pill']",
+    secondarySelector: "[data-testid='titlebar-aoi-pill']",
+    secondaryPadding: 6,
     preferredPlacement: "right",
     icon: "mapPin",
   },
@@ -124,6 +128,8 @@ export const DESKTOP_GUIDED_TOUR_STEPS: readonly GuidedTourStepConfig[] = [
     route: "workbench",
     openCatalog: true,
     selector: "[data-testid='catalog-sidebar-nav'], [data-testid='data-source-catalog-modal']",
+    secondarySelector: "[data-testid='rail-nav-data-catalog'], [data-testid='data-source-card']",
+    secondaryPadding: 6,
     preferredPlacement: "right",
     icon: "database",
   },
@@ -206,6 +212,38 @@ function sameSpotRect(a: SpotRect | null, b: SpotRect | null): boolean {
     Math.abs(a.left - b.left) < 0.5 &&
     Math.abs(a.width - b.width) < 0.5 &&
     Math.abs(a.height - b.height) < 0.5
+  );
+}
+
+interface SpotlightBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function clampSpotBox(rect: SpotRect | null, pad: number): SpotlightBox | null {
+  if (!rect) return null;
+  const vw = typeof window === "undefined" ? 1280 : window.innerWidth;
+  const vh = typeof window === "undefined" ? 800 : window.innerHeight;
+  const x = Math.max(4, rect.left - pad);
+  const y = Math.max(4, rect.top - pad);
+  const maxW = Math.max(16, vw - x - 4);
+  const maxH = Math.max(16, vh - y - 4);
+  return {
+    x,
+    y,
+    width: Math.min(rect.width + pad * 2, maxW),
+    height: Math.min(rect.height + pad * 2, maxH),
+  };
+}
+
+function boxesOverlapWithinTolerance(a: SpotlightBox, b: SpotlightBox, tol = 2): boolean {
+  return (
+    Math.abs(a.x - b.x) <= tol &&
+    Math.abs(a.y - b.y) <= tol &&
+    Math.abs(a.width - b.width) <= tol &&
+    Math.abs(a.height - b.height) <= tol
   );
 }
 
@@ -323,6 +361,7 @@ export function DesktopGuidedTour({
   const maskId = useId();
   const [stepIndex, setStepIndex] = useState(0);
   const [targetRect, setTargetRect] = useState<SpotRect | null>(null);
+  const [secondaryRect, setSecondaryRect] = useState<SpotRect | null>(null);
   const [cardSize, setCardSize] = useState<{ width: number; height: number }>({
     width: 368,
     height: 270,
@@ -339,6 +378,7 @@ export function DesktopGuidedTour({
     if (!open) {
       setStepIndex(0);
       setTargetRect(null);
+      setSecondaryRect(null);
       return;
     }
     setStepIndex(0);
@@ -374,6 +414,7 @@ export function DesktopGuidedTour({
     let rafHandle: number | null = null;
     let resizeObs: ResizeObserver | null = null;
     let observedTarget: Element | null = null;
+    let observedSecondaryTarget: Element | null = null;
 
     const syncRect = () => {
       if (stopped) return;
@@ -384,6 +425,23 @@ export function DesktopGuidedTour({
       if (hit?.element && hit.element !== observedTarget && typeof ResizeObserver === "function") {
         observedTarget = hit.element;
         resizeObs?.observe(hit.element);
+      }
+
+      const secondaryHit = currentStep.secondarySelector
+        ? measureVisibleTarget(currentStep.secondarySelector)
+        : null;
+      const nextSecondaryRect = secondaryHit?.rect ?? null;
+      setSecondaryRect((prev) =>
+        sameSpotRect(prev, nextSecondaryRect) ? prev : nextSecondaryRect
+      );
+
+      if (
+        secondaryHit?.element &&
+        secondaryHit.element !== observedSecondaryTarget &&
+        typeof ResizeObserver === "function"
+      ) {
+        observedSecondaryTarget = secondaryHit.element;
+        resizeObs?.observe(secondaryHit.element);
       }
     };
 
@@ -461,21 +519,15 @@ export function DesktopGuidedTour({
   }, [open, isLast, totalSteps, onFinish]);
 
   const spotPad = 6;
-  const spotBox = useMemo(() => {
-    if (!targetRect) return null;
-    const vw = typeof window === "undefined" ? 1280 : window.innerWidth;
-    const vh = typeof window === "undefined" ? 800 : window.innerHeight;
-    const x = Math.max(4, targetRect.left - spotPad);
-    const y = Math.max(4, targetRect.top - spotPad);
-    const maxW = Math.max(16, vw - x - 4);
-    const maxH = Math.max(16, vh - y - 4);
-    return {
-      x,
-      y,
-      width: Math.min(targetRect.width + spotPad * 2, maxW),
-      height: Math.min(targetRect.height + spotPad * 2, maxH),
-    };
-  }, [targetRect]);
+  const spotBox = useMemo(() => clampSpotBox(targetRect, spotPad), [targetRect]);
+  const secondarySpotBox = useMemo(() => {
+    const pad = currentStep?.secondaryPadding ?? spotPad;
+    const raw = clampSpotBox(secondaryRect, pad);
+    if (!raw || (spotBox && boxesOverlapWithinTolerance(raw, spotBox))) {
+      return null;
+    }
+    return raw;
+  }, [secondaryRect, currentStep?.secondaryPadding, spotBox]);
 
   const cardPositionStyle = useMemo<React.CSSProperties>(() => {
     const vw = typeof window === "undefined" ? 1280 : window.innerWidth;
@@ -607,6 +659,16 @@ export function DesktopGuidedTour({
                 fill="black"
               />
             )}
+            {secondarySpotBox && (
+              <rect
+                x={secondarySpotBox.x}
+                y={secondarySpotBox.y}
+                width={secondarySpotBox.width}
+                height={secondarySpotBox.height}
+                rx={10}
+                fill="black"
+              />
+            )}
           </mask>
         </defs>
         <rect
@@ -627,6 +689,18 @@ export function DesktopGuidedTour({
             top: spotBox.y,
             width: spotBox.width,
             height: spotBox.height,
+          }}
+        />
+      )}
+      {secondarySpotBox && (
+        <div
+          data-testid="guided-tour-secondary-spotlight-ring"
+          className="pointer-events-none fixed rounded-[10px] border-2 border-sp-accent shadow-modal transition-opacity duration-150 motion-reduce:transition-none"
+          style={{
+            left: secondarySpotBox.x,
+            top: secondarySpotBox.y,
+            width: secondarySpotBox.width,
+            height: secondarySpotBox.height,
           }}
         />
       )}

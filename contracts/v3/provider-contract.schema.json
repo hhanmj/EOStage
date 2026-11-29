@@ -8497,6 +8497,14 @@
           "type": "string",
           "minLength": 1
         },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64,
+          "default": null
+        },
         "protocol": {
           "type": "string",
           "minLength": 1
@@ -8548,6 +8556,14 @@
         "id": {
           "type": "string",
           "minLength": 1
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 64,
+          "default": null
         },
         "protocol": {
           "type": "string",

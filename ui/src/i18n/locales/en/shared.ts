@@ -486,7 +486,7 @@ export const shared: Messages["shared"] = {
     workbench: "Map Workbench",
     downloads: "Download Center",
     plugins: "Plugins & Skills",
-    settings: "Settings",
+    settings: "Preferences",
   },
   statusState: {
     emptyTitle: "No Data",

@@ -1275,3 +1275,93 @@ async fn step_limit_and_repeated_call_attach_checkpoint_for_host_persistence() {
         .expect("step_limit must attach checkpoint");
     assert_eq!(cp.messages.len(), 3);
 }
+
+#[tokio::test]
+async fn nudges_when_model_finishes_with_empty_text_after_tool_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EmptyAfterToolsModel(AtomicUsize);
+    impl Model for EmptyAfterToolsModel {
+        fn complete<'a>(
+            &'a self,
+            messages: &'a [Message],
+            _: &'a [ToolDescription],
+            _: &'a CancellationToken,
+            _: &'a mut (dyn FnMut(ModelEvent) + Send),
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Completion, ModelError>> + Send + 'a>,
+        > {
+            let step = self.0.fetch_add(1, Ordering::SeqCst);
+            let saw_nudge = messages.iter().any(|m| m.content.contains("[host]"));
+            Box::pin(async move {
+                Ok(match step {
+                    0 => Completion {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call_1".into(),
+                            name: "task_overview".into(),
+                            arguments: json!({}),
+                        }],
+                        ..Completion::default()
+                    },
+                    1 => Completion::default(),
+                    _ => {
+                        assert!(saw_nudge);
+                        Completion {
+                            text: "已完成状态检查，共有 0 个运行中任务。".into(),
+                            ..Completion::default()
+                        }
+                    }
+                })
+            })
+        }
+        fn request_body(
+            &self,
+            _: &[Message],
+            _: &[ToolDescription],
+        ) -> Option<Result<Value, ModelError>> {
+            None
+        }
+    }
+
+    struct OkDispatcher;
+    impl Dispatcher for OkDispatcher {
+        fn execute<'a>(
+            &'a self,
+            _: &'a ToolCall,
+            _: &'a CancellationToken,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Value, ModelError>> + Send + 'a>,
+        > {
+            Box::pin(async move { Ok(json!({"active": 0})) })
+        }
+    }
+
+    let tools = [
+        ToolDescription {
+            name: "task_overview".into(),
+            description: "overview".into(),
+            parameters: json!({"type": "object"}),
+        },
+        ToolDescription {
+            name: "propose_plan".into(),
+            description: "propose".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    let result = AgentLoop { max_steps: 5 }
+        .run(
+            &EmptyAfterToolsModel(AtomicUsize::new(0)),
+            &OkDispatcher,
+            &tools,
+            Checkpoint::new(vec![Message {
+                role: "user".into(),
+                content: "检查任务".into(),
+            }]),
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .expect("nudge recovers empty final answer after tools");
+    assert_eq!(result.answer.text, "已完成状态检查，共有 0 个运行中任务。");
+}

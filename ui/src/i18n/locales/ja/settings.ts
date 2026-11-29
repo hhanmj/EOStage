@@ -171,7 +171,7 @@ export const settings: Messages["settings"] = {
     loading: "読み込み中", loadFailed: "読み込み失敗", saving: "保存中", unsaved: "未保存", checking: "確認中",
     notConfigured: "未設定",
     states: {
-      loggedIn: "設定済み", loginRequired: "設定済み", credentialsMissing: "設定待ち",
+      loggedIn: "設定済み", loginRequired: "設定済み", credentialsMissing: "未設定",
       serviceUnavailable: "サービスに接続できません", notRequired: "認証不要",
     }, incomplete: "入力未完了", unavailable: "状態を取得できません",
     earthdataValid: "確認成功", valid: "ログイン可能", invalid: "確認失敗", unchecked: "未確認", saved: "保存済み",
@@ -222,7 +222,8 @@ export const settings: Messages["settings"] = {
     probeFailed: "接続テストに失敗しました: {error}", fetchFailed: "モデル一覧を取得できませんでした：{error}",
     noModelsFetched: "モデルを取得できませんでした", fetchModelsFailed: "モデルを取得できませんでした",
     missingV1: "アドレスが /v1 で終わっていません", appendedV1: "/v1 を追加しました。再テストしてください。", appendV1: "/v1 を追加",
-    name: "名前", nameHint: "英数字、ハイフン、アンダースコアを使用。保存後は変更できません",
+    name: "名前", nameHint: "画面に表示されるチャネル名です。入力すると自動保存されます",
+    newChannelDefaultName: "新しいチャネル",
     nameRules: "名前の規則", protocol: "API プロトコル", baseUrl: "サービスベース URL",
     baseUrlHint: "OpenAI 互換エンドポイントは通常 /v1 で終わります", baseUrlHintLabel: "アドレスのヘルプ", apiKey: "API キー",
     apiKeyHint: "キーは OS の保護された認証情報ストアにのみ保存され、読み取り API は平文を返しません",

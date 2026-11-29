@@ -8456,6 +8456,8 @@ pub enum AgentReasoningMode {
 #[serde(deny_unknown_fields)]
 pub struct AgentChannelView {
     pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -8473,6 +8475,11 @@ impl AgentChannelView {
     pub fn validate(&self) -> Result<(), String> {
         if self.id.chars().count() < 1 {
             return Err("id is too short".to_string());
+        }
+        if let Some(value) = &self.display_name {
+            if value.chars().count() > 64 {
+                return Err("display_name is too long".to_string());
+            }
         }
         if self.protocol.chars().count() < 1 {
             return Err("protocol is too short".to_string());
@@ -8494,6 +8501,8 @@ impl AgentChannelView {
 #[serde(deny_unknown_fields)]
 pub struct AgentChannelSave {
     pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -8509,6 +8518,11 @@ impl AgentChannelSave {
     pub fn validate(&self) -> Result<(), String> {
         if self.id.chars().count() < 1 {
             return Err("id is too short".to_string());
+        }
+        if let Some(value) = &self.display_name {
+            if value.chars().count() > 64 {
+                return Err("display_name is too long".to_string());
+            }
         }
         if self.protocol.chars().count() < 1 {
             return Err("protocol is too short".to_string());

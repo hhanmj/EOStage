@@ -46,9 +46,12 @@ test("account-backed sources (including OpenTopography, GACOS, GEE) precede anon
   assert.ok(ids.indexOf("account-card-gacos") < ids.indexOf("account-card-mpc"));
   assert.ok(ids.indexOf("account-card-gee") < ids.indexOf("account-card-mpc"));
 
-  // A4: unconfigured badge uses 待配置 instead of 未配置
+  // Unconfigured providers render yellow "未配置" warning badge
   const cdseCard = view.container.querySelector("#account-card-cdse") as HTMLElement;
-  assert.ok(within(cdseCard).getByText("待配置"));
+  const cdseBadge = within(cdseCard).getByText("未配置");
+  assert.ok(cdseBadge);
+  assert.ok(cdseBadge.className.includes("bg-sp-warning-bg"));
+  assert.ok(cdseBadge.className.includes("text-sp-warning-text"));
 
   assert.ok(view.queryByTestId("accounts-51-channel-summary") === null);
   const bhoonidhiCard = view.container.querySelector("#account-card-bhoonidhi") as HTMLElement;

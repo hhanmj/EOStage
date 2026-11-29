@@ -145,25 +145,24 @@ test("获取可用模型 merges a checked model and save sends models", async ()
   assert.equal(saves[0].models?.find((model) => model.id === "gpt-default")?.context_window, 128000);
 });
 
-test("model dialog applies parameters to the first model, presets, and keeps the default payload", async () => {
+test("model dialog applies parameters to the first model, presets, and keeps the default payload without display name", async () => {
   const saves: AgentChannelSave[] = [];
   installBridge({ channelsSave: async (payload) => { saves.push(payload); return [{ ...channel, model: payload.model, models: payload.models ?? [] }]; } });
   const view = render(<ModelChannelsSettingsTab />);
-  const gear = await waitFor(() => view.getByRole("button", { name: "设置模型 GPT" }));
+  const gear = await waitFor(() => view.getByRole("button", { name: "设置模型 gpt-default" }));
   fireEvent.click(gear);
-  const dialog = view.getByRole("dialog", { name: "GPT" });
+  const dialog = view.getByRole("dialog", { name: "gpt-default" });
   assert.ok(dialog);
+  assert.equal(view.queryByRole("textbox", { name: "模型 1 显示名称" }), null);
   const context = view.getByRole("spinbutton", { name: "模型 1 上下文窗口" });
   fireEvent.change(context, { target: { value: "256000" } });
-  fireEvent.change(view.getByRole("textbox", { name: "模型 1 显示名称" }), { target: { value: "GPT 5" } });
   fireEvent.click(view.getByRole("checkbox", { name: "模型 1 图像输入" }));
   fireEvent.click(view.getByRole("button", { name: "应用预设" }));
   fireEvent.click(view.getByRole("button", { name: "完成" }));
-  assert.equal(view.queryByRole("dialog", { name: "GPT 5" }), null);
+  assert.equal(view.queryByRole("dialog", { name: "gpt-default" }), null);
   assert.equal(document.activeElement, gear);
   await waitFor(() => assert.equal(saves.length, 1));
   assert.equal(saves[0].model, "gpt-default");
-  assert.equal(saves[0].models?.[0].name, "GPT 5");
   assert.equal(saves[0].models?.[0].context_window, 256000);
   assert.deepEqual(saves[0].models?.[0].input_types, ["text", "image"]);
   assert.deepEqual(saves[0].models?.[0].reasoning_levels, [
@@ -178,13 +177,13 @@ test("model dialog cancel and Escape discard edits, and moving the first model u
   const saves: AgentChannelSave[] = [];
   installBridge({ channelsSave: async (payload) => { saves.push(payload); return [{ ...channel, model: payload.model, models: payload.models ?? [] }]; } });
   const view = render(<ModelChannelsSettingsTab />);
-  const gear = await waitFor(() => view.getByRole("button", { name: "设置模型 GPT" }));
+  const gear = await waitFor(() => view.getByRole("button", { name: "设置模型 gpt-default" }));
   fireEvent.click(gear);
   fireEvent.change(view.getByRole("textbox", { name: "模型 1 标识" }), { target: { value: "discarded" } });
   fireEvent.keyDown(document, { key: "Escape" });
   assert.ok(view.getByTestId("model-unsaved-confirm-dialog"));
   fireEvent.click(view.getByTestId("model-unsaved-confirm-discard"));
-  assert.equal(view.queryByRole("dialog", { name: "GPT" }), null);
+  assert.equal(view.queryByRole("dialog", { name: "gpt-default" }), null);
   assert.equal(document.activeElement, gear);
   assert.ok(view.queryByText("discarded") === null);
 
@@ -214,7 +213,7 @@ test("add model opens its dialog and save retains the default model", async () =
   assert.equal(saves[0].model, "gpt-default");
   assert.deepEqual(saves[0].models?.map((model) => model.id), ["gpt-default", "o3", "gpt-added"]);
 });
-test("typing recognized model id auto-fills preset parameters into inline editor", async () => {
+test("typing recognized model id auto-fills preset parameters into inline editor without inventing a display name", async () => {
   const saves: AgentChannelSave[] = [];
   installBridge({
     channelsSave: async (payload) => {
@@ -228,7 +227,7 @@ test("typing recognized model id auto-fills preset parameters into inline editor
   fireEvent.change(idInput, { target: { value: "deepseek-reasoner" } });
 
   assert.equal((view.getByRole("spinbutton", { name: "模型 3 上下文窗口" }) as HTMLInputElement).value, "131072");
-  assert.equal((view.getByRole("textbox", { name: "模型 3 显示名称" }) as HTMLInputElement).value, "DeepSeek R1");
+  assert.equal(view.queryByRole("textbox", { name: "模型 3 显示名称" }), null);
   assert.equal((view.getByRole("checkbox", { name: "模型 3 支持工具调用" }) as HTMLInputElement).checked, true);
 
   fireEvent.click(view.getByRole("button", { name: "完成" }));
@@ -236,7 +235,7 @@ test("typing recognized model id auto-fills preset parameters into inline editor
   const savedR1 = saves[0].models?.find((m) => m.id === "deepseek-reasoner");
   assert.ok(savedR1);
   assert.equal(savedR1?.context_window, 131072);
-  assert.equal(savedR1?.name, "DeepSeek R1");
+  assert.equal(savedR1?.name, undefined);
   assert.equal(savedR1?.supports_tools, true);
   assert.ok((savedR1?.reasoning_levels?.length ?? 0) >= 2);
 });
@@ -274,7 +273,7 @@ test("A2 + B1: floating speed-test HUD distinguishes per-row model plug vs chann
   fireEvent.click(view.getByTestId("provider-menu-test-connection-btn"));
   await waitFor(() => assert.equal(testedDrafts.length, 2));
   assert.equal(testedDrafts[1].model, "gpt-default");
-  await waitFor(() => assert.equal(view.getByTestId("speed-test-hud-model").textContent, "默认 · GPT (gpt-default)"));
+  await waitFor(() => assert.equal(view.getByTestId("speed-test-hud-model").textContent, "默认 · gpt-default"));
 
   fireEvent.click(view.getByTestId("close-speed-test-hud-btn"));
   assert.equal(view.queryByTestId("channel-speed-test-hud"), null);
@@ -421,7 +420,7 @@ test("composer sends picked model and level without pseudo default-model row", a
   });
   const view = render(<DesktopAgentWorkbench openSessionId="session-1" />);
   const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
-  await waitFor(() => assert.equal(view.getByRole("button", { name: "模型" }).textContent, "GPT"));
+  await waitFor(() => assert.equal(view.getByRole("button", { name: "模型" }).textContent, "gpt-default"));
   fireEvent.change(input, { target: { value: "默认模型请求" } });
   fireEvent.click(view.getByRole("button", { name: "发送" }));
   await waitFor(() => assert.equal(contexts.length, 1));
@@ -439,7 +438,7 @@ test("composer sends picked model and level without pseudo default-model row", a
   assert.deepEqual(contexts[1]?.model, { channel_id: "main", model_id: "o3", reasoning_level: "high" });
 
   fireEvent.click(view.getByRole("button", { name: "模型" }));
-  fireEvent.click(view.getByRole("menuitemradio", { name: "GPT" }));
+  fireEvent.click(view.getByRole("menuitemradio", { name: "gpt-default" }));
   fireEvent.change(input, { target: { value: "切换回主模型请求" } });
   await waitFor(() => assert.equal((view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled, false), { timeout: 3000 });
   fireEvent.click(view.getByRole("button", { name: "发送" }));
@@ -568,9 +567,10 @@ test("Items 1-3 & 8a: defaults to EOStage 官方 before restoring last channel, 
       assert.equal(remounted.getByRole("button", { name: "渠道 tokenh" }).getAttribute("aria-pressed"), "true")
     );
 
-    // Brand-new custom draft still shows footer 取消 + 保存渠道配置, uses neutral custom cube logo (not OpenAI), and starts with gray missing_key dot
+    // Brand-new custom draft removes manual footer save button, names itself "新渠道" (not chan-xxx), uses neutral custom cube logo, and starts with gray missing_key dot
     fireEvent.click(remounted.getByRole("button", { name: "新建渠道" }));
-    assert.ok(remounted.getByRole("button", { name: "保存渠道配置" }));
+    assert.equal(remounted.queryByRole("button", { name: "保存渠道配置" }), null);
+    assert.equal((remounted.getByRole("textbox", { name: "名称" }) as HTMLInputElement).value, "新渠道");
     const draftUrlInput = remounted.getByRole("textbox", { name: "服务基地址" }) as HTMLInputElement;
     assert.equal(draftUrlInput.value, "");
     const selectedDraftPill = remounted.container.querySelector('[aria-pressed="true"]');
@@ -659,7 +659,7 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
     channelsGet: async () => [customWithSpoof],
   });
   const customView = render(<ModelChannelsSettingsTab />);
-  const customGear = await waitFor(() => customView.getByRole("button", { name: "设置模型 Spoof" }));
+  const customGear = await waitFor(() => customView.getByRole("button", { name: "设置模型 gpt-spoof" }));
   assert.equal(customView.queryByTestId("model-free-badge-0"), null);
   fireEvent.click(customGear);
   assert.equal(customView.queryByTestId("model-modal-toggle-free"), null);
@@ -695,7 +695,7 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
     await waitFor(() => officialView.getByTestId("official-provider-eostage-official"))
   );
   const officialGear = await waitFor(() =>
-    officialView.getByRole("button", { name: "设置模型 NeoHorse 1.5 Flash Preview" })
+    officialView.getByRole("button", { name: "设置模型 neohorse-1.5-flash-preview" })
   );
   const freeBadge = officialView.getByTestId("model-free-badge-0");
   assert.equal(freeBadge.textContent, "Free");
@@ -901,10 +901,8 @@ test("re-clicking open-pkce-browser-btn starts a fresh native PKCE session after
     await waitFor(() => assert.equal(pkceStartCount, 1));
     await waitFor(() => assert.equal(openBrowserCalls, 1));
 
-    // Wait for poller to receive terminal error & stop listener cleanly
-    await waitFor(() =>
-      assert.ok(view.getByText(/授权码仅能使用一次/))
-    );
+    // Wait for poller (1000ms interval) to receive terminal error & stop listener cleanly
+    await waitFor(() => assert.ok(view.getByText(/授权码仅能使用一次/)), { timeout: 2500 });
 
     // Re-clicking "打开授权网页" MUST restart a fresh live listener session instead of reopening dead URL
     fireEvent.click(view.getByTestId("open-pkce-browser-btn"));
@@ -1065,4 +1063,82 @@ test("Copilot quota labels, Device Flow UI, and 3-dot callback URL guard against
       });
     }
   }
+});
+
+test("new custom channel uses sequential 新渠道/新渠道1 naming, auto-saves without a Save button, and survives slow initial loadChannels()", async () => {
+  let resolveInitialLoad!: (value: AgentChannelView[]) => void;
+  const savedPayloads: AgentChannelSave[] = [];
+  let serverChannels: AgentChannelView[] = [
+    {
+      ...channel,
+      id: "chan-existing-1",
+      display_name: "新渠道",
+      is_default: false,
+    },
+  ];
+
+  installBridge({
+    channelsGet: () =>
+      new Promise<AgentChannelView[]>((resolve) => {
+        resolveInitialLoad = resolve;
+      }),
+    channelsSave: async (payload) => {
+      savedPayloads.push(payload);
+      const nextView: AgentChannelView = {
+        id: payload.id,
+        display_name: payload.display_name ?? null,
+        protocol: payload.protocol,
+        base_url: payload.base_url,
+        model: payload.model,
+        models: payload.models ?? [],
+        reasoning_mode: payload.reasoning_mode ?? "off",
+        key_ready: Boolean(payload.api_key),
+        is_default: false,
+      };
+      serverChannels = [...serverChannels.filter((c) => c.id !== payload.id), nextView];
+      return serverChannels;
+    },
+  });
+
+  const view = render(<ModelChannelsSettingsTab />);
+
+  // Click "+ 添加供应商" -> "创建自定义供应商" BEFORE initial channelsGet() resolves
+  fireEvent.click(view.getByRole("button", { name: "添加供应商" }));
+  const customCard = await waitFor(() => view.getByTestId("create-custom-provider-card"));
+  fireEvent.click(customCard);
+
+  // Now resolve initial loadChannels() late — must NOT clobber the user's new draft,
+  // and because "新渠道" already exists on the backend, the untouched draft bumps to "新渠道1".
+  resolveInitialLoad(serverChannels);
+  await waitFor(() =>
+    assert.equal((view.getByRole("textbox", { name: "名称" }) as HTMLInputElement).value, "新渠道1")
+  );
+  assert.ok(view.getByRole("button", { name: /渠道 新渠道$/ }));
+  assert.ok(view.getByRole("button", { name: /渠道 新渠道1$/ }));
+
+  // No manual Save button exists; filling URL + API key auto-saves immediately on blur
+  assert.equal(view.queryByRole("button", { name: "保存渠道配置" }), null);
+  const urlInput = view.getByRole("textbox", { name: "服务基地址" });
+  fireEvent.change(urlInput, { target: { value: "https://relay.example.invalid/v1" } });
+  const keyInput = view.getByLabelText("API 密钥");
+  fireEvent.change(keyInput, { target: { value: "sk-auto-save-test" } });
+  fireEvent.blur(keyInput);
+
+  await waitFor(() => assert.equal(savedPayloads.length, 1));
+  assert.equal(savedPayloads[0].display_name, "新渠道1");
+  assert.equal(savedPayloads[0].base_url, "https://relay.example.invalid/v1");
+  assert.equal(savedPayloads[0].api_key, "sk-auto-save-test");
+
+  // Starting another custom channel after "新渠道" + "新渠道1" exist picks "新渠道2"
+  const newBtn = await waitFor(() => view.getByRole("button", { name: "新建渠道" }));
+  fireEvent.click(newBtn);
+  assert.equal((view.getByRole("textbox", { name: "名称" }) as HTMLInputElement).value, "新渠道2");
+
+  // Switching back to "新渠道1" and clearing 名称 emits empty string ("") so Rust clears persisted display_name
+  fireEvent.click(view.getByRole("button", { name: /渠道 新渠道1$/ }));
+  const savedNameInput = view.getByRole("textbox", { name: "名称" }) as HTMLInputElement;
+  fireEvent.change(savedNameInput, { target: { value: "" } });
+  fireEvent.blur(savedNameInput);
+  await waitFor(() => assert.equal(savedPayloads.length, 2));
+  assert.equal(savedPayloads[1].display_name, "");
 });

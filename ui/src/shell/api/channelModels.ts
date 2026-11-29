@@ -121,8 +121,12 @@ export function isOfficialChannelId(channelId: string | null | undefined): boole
   return clean === OFFICIAL_CHANNEL_ID || clean === LEGACY_OFFICIAL_CHANNEL_ID;
 }
 
-export function channelDisplayName(channel: Pick<AgentChannelView, "id">): string {
-  return isOfficialChannelId(channel.id) ? t("settings.channels.officialProviderName") : channel.id;
+export function channelDisplayName(channel: Pick<AgentChannelView, "id" | "display_name">): string {
+  if (isOfficialChannelId(channel.id)) {
+    return t("settings.channels.officialProviderName");
+  }
+  const custom = channel.display_name?.trim();
+  return custom || channel.id;
 }
 
 export interface ChannelModelGroup {
@@ -198,7 +202,7 @@ export function modelSelectionLabel(
   }
   const group = groupChannelModels(channels).find((item) => item.channel.id === resolved.channel_id);
   const model = group?.models.find((item) => item.id === resolved.model_id);
-  return `${model?.name?.trim() || model?.id || resolved.model_id}${resolved.reasoning_level ? ` · ${resolved.reasoning_level}` : ""}`;
+  return `${model?.id || resolved.model_id}${resolved.reasoning_level ? ` · ${resolved.reasoning_level}` : ""}`;
 }
 
 export function resolveActiveModelMeta(
@@ -215,7 +219,7 @@ export function resolveActiveModelMeta(
   const targetModelId = resolved ? resolved.model_id : targetGroup.channel.model;
   const modelObj =
     targetGroup.models.find((m) => m.id === targetModelId) ?? targetGroup.models[0];
-  const modelLabel = (modelObj?.name?.trim() || modelObj?.id || targetModelId || "").trim() || undefined;
+  const modelLabel = (modelObj?.id || targetModelId || "").trim() || undefined;
   const rawCtx = modelObj?.context_window;
   const contextWindow =
     typeof rawCtx === "number" && Number.isFinite(rawCtx) && rawCtx > 0 ? rawCtx : undefined;

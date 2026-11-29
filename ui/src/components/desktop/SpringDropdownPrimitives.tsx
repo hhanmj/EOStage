@@ -722,6 +722,12 @@ export function SpringSlotTriggerValue({
     const incoming = incomingRef.current;
     const prev = lastSnapshotRef.current;
 
+    const measureIncomingWidth = () => {
+      if (!incoming) return 0;
+      const rectW = Math.ceil(incoming.getBoundingClientRect().width);
+      return Math.max(rectW, incoming.offsetWidth);
+    };
+
     if (prev.key !== routeKey) {
       const canAnimateSlot =
         Boolean(wrap && incoming) &&
@@ -741,13 +747,36 @@ export function SpringSlotTriggerValue({
         key: routeKey,
         Icon,
         label,
-        width: incoming ? incoming.offsetWidth : prev.width,
+        width: measureIncomingWidth() || prev.width,
       };
       return;
     }
 
-    if (incoming && incoming.offsetWidth > 0 && !outgoingGhost) {
-      lastSnapshotRef.current.width = incoming.offsetWidth;
+    if (prev.label !== label) {
+      if (rafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (wrap) wrap.style.width = "";
+      if (incoming) {
+        incoming.style.transform = "";
+        incoming.style.opacity = "";
+      }
+      if (outgoingGhost !== null) {
+        setOutgoingGhost(null);
+      }
+      lastSnapshotRef.current = {
+        key: routeKey,
+        Icon,
+        label,
+        width: measureIncomingWidth() || prev.width,
+      };
+      return;
+    }
+
+    const measuredWidth = measureIncomingWidth();
+    if (measuredWidth > 0 && !outgoingGhost) {
+      lastSnapshotRef.current.width = measuredWidth;
     }
   }, [Icon, label, outgoingGhost, routeKey]);
 
@@ -764,7 +793,7 @@ export function SpringSlotTriggerValue({
 
     const fromW = outgoingGhost.width;
     wrap.style.width = "";
-    const toW = incoming.offsetWidth;
+    const toW = Math.max(Math.ceil(incoming.getBoundingClientRect().width), incoming.offsetWidth);
     const roll = createSpring(0, SPRING_PRESETS.settle.k, SPRING_PRESETS.settle.c);
     roll.t = 1;
     const expanding = toW > fromW;
@@ -833,7 +862,10 @@ export function SpringSlotTriggerValue({
     <span
       ref={wrapRef}
       data-testid="titlebar-workspace-slot"
-      className="relative inline-flex h-[18px] items-center overflow-hidden align-middle"
+      className={cn(
+        "relative inline-flex h-[18px] items-center align-middle",
+        outgoingGhost && "overflow-hidden"
+      )}
     >
       {outgoingGhost && OutgoingIcon && (
         <span

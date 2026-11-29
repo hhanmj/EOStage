@@ -34,6 +34,7 @@ export const CHANNEL_PROTOCOLS: readonly ChannelProtocolOption[] = [
 
 export interface ChannelDraft {
   id: string;
+  display_name: string;
   protocol: ChannelProtocolValue;
   base_url: string;
   model: string;
@@ -44,10 +45,11 @@ export interface ChannelDraft {
   is_default: boolean;
 }
 
-export function newChannelDraft(id?: string): ChannelDraft {
+export function newChannelDraft(id?: string, displayName?: string): ChannelDraft {
   const generatedId = id || `chan-${Date.now().toString(36)}`;
   return {
     id: generatedId,
+    display_name: displayName?.trim() || "",
     protocol: "chat_completions",
     base_url: "",
     model: "",
@@ -59,9 +61,46 @@ export function newChannelDraft(id?: string): ChannelDraft {
   };
 }
 
+export function nextDefaultChannelDisplayName(
+  existingChannels: readonly Pick<AgentChannelView, "id" | "display_name">[],
+  baseName: string,
+  spaceBeforeNumber = false
+): string {
+  const taken = new Set(
+    existingChannels.map((c) => (c.display_name?.trim() || c.id.trim()).toLowerCase())
+  );
+  const trimmedBase = baseName.trim() || "New Channel";
+  if (!taken.has(trimmedBase.toLowerCase())) {
+    return trimmedBase;
+  }
+  let suffix = 1;
+  while (true) {
+    const candidate = `${trimmedBase}${spaceBeforeNumber ? " " : ""}${suffix}`;
+    if (!taken.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    suffix += 1;
+  }
+}
+
+export function isValidChannelBaseUrl(url: string | null | undefined): boolean {
+  const trimmed = url?.trim() ?? "";
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.trim().length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function channelDraftFromView(view: AgentChannelView): ChannelDraft {
   return {
     id: view.id,
+    display_name: view.display_name?.trim() || view.id,
     protocol: (view.protocol as ChannelProtocolValue) || "chat_completions",
     base_url: view.base_url,
     model: view.model,
@@ -75,6 +114,7 @@ export function channelDraftFromView(view: AgentChannelView): ChannelDraft {
 
 export function buildChannelSavePayload(draft: {
   id: string;
+  display_name?: string | null;
   protocol: string;
   base_url: string;
   model: string;
@@ -123,6 +163,9 @@ export function buildChannelSavePayload(draft: {
 
   const payload: AgentChannelSave = {
     id,
+    ...(draft.display_name !== undefined
+      ? { display_name: draft.display_name === null ? "" : draft.display_name.trim() }
+      : {}),
     protocol,
     base_url: baseUrl,
     model,

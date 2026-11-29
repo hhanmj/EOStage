@@ -36,6 +36,8 @@ pub fn is_reserved_channel_id(id: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ChannelConfig {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -197,6 +199,15 @@ impl ChannelConfig {
         })
     }
 
+    fn valid_display_name(&self) -> bool {
+        self.display_name.as_deref().is_none_or(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty()
+                && trimmed.chars().count() <= 64
+                && !trimmed.chars().any(char::is_control)
+        })
+    }
+
     fn route_with_model_protocol(
         &self,
         model: &str,
@@ -209,6 +220,7 @@ impl ChannelConfig {
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !self.valid_display_name()
             || !self.valid_models()
         {
             return Err(ChannelError::Invalid);
@@ -234,6 +246,7 @@ impl ChannelConfig {
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !self.valid_display_name()
             || !self.valid_models()
         {
             return Err(ChannelError::Invalid);

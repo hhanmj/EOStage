@@ -510,10 +510,11 @@ test("W5-5 R9 渠道 id 完整显示与滚动可见性（源码断言）", () =>
   const channelItemPath = path.resolve(uiSrcDir, "shell/components/settings/ChannelListItem.tsx");
   assert.ok(fs.existsSync(channelItemPath), "ChannelListItem.tsx not found");
   const channelItemContent = fs.readFileSync(channelItemPath, "utf8");
+  // User-directed update (2026-11-29): ChannelListItem renders `displayName` from `channelDisplayName(channel)`
+  // (preferring user-editable `display_name` with fallback to `channel.id`) in the UI font with truncate + break-all.
   assert.ok(
-    // Owner 2026-10-29: Task C 将列表项精简为单行 h-9，渠道名称使用 truncate 截断（仍保留 break-all 兜底）
-    /<span[^>]*className=["'][^"']*truncate[^"']*["'][^>]*>\s*\{channel\.id\}\s*<\/span>/.test(channelItemContent),
-    "ChannelListItem must render channel id with 'break-all' in the UI font"
+    /<span[^>]*className=["'][^"']*truncate[^"']*break-all[^"']*["'][^>]*>\s*\{displayName\}\s*<\/span>/.test(channelItemContent),
+    "ChannelListItem must render displayName with 'truncate break-all' in the UI font"
   );
   assert.strictEqual(
     /font-mono\s+truncate/.test(channelItemContent),

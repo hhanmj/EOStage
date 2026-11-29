@@ -16,23 +16,59 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
+function AnchorBox({
+  left,
+  top,
+  width,
+  height,
+  ...rest
+}: {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  "data-testid"?: string;
+  "data-column"?: string;
+}) {
+  const ref = React.useCallback(
+    (el: HTMLDivElement | null) => {
+      if (!el) return;
+      el.getBoundingClientRect = () =>
+        ({
+          left,
+          top,
+          width,
+          height,
+          right: left + width,
+          bottom: top + height,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        }) as DOMRect;
+    },
+    [left, top, width, height]
+  );
+  return (
+    <div
+      ref={ref}
+      style={{ position: "fixed", left, top, width, height }}
+      {...rest}
+    />
+  );
+}
+
 function MockWorkspaceAnchors() {
-  const box = (left: number, top: number, width: number, height: number): React.CSSProperties => ({
-    position: "fixed",
-    left,
-    top,
-    width,
-    height,
-  });
   return (
     <div className="sp-modern">
-      <div data-testid="agent-home-composer-shell" style={box(320, 260, 560, 140)} />
-      <div data-testid="admin-boundary-modal" style={box(420, 160, 480, 420)} />
-      <div data-column="search" style={box(60, 48, 320, 620)} />
-      <div data-testid="catalog-sidebar-nav" style={box(180, 120, 196, 480)} />
-      <div data-testid="download-center-tour-anchor" style={box(250, 48, 900, 96)} />
-      <div data-testid="add-provider-catalog-view" style={box(620, 110, 580, 540)} />
-      <div data-testid="settings-accounts-tour-anchor" style={box(280, 48, 860, 64)} />
+      <AnchorBox data-testid="agent-home-composer-shell" left={320} top={260} width={560} height={140} />
+      <AnchorBox data-testid="titlebar-aoi-pill" left={900} top={8} width={120} height={24} />
+      <AnchorBox data-testid="admin-boundary-modal" left={420} top={160} width={480} height={420} />
+      <AnchorBox data-column="search" left={60} top={48} width={320} height={620} />
+      <AnchorBox data-testid="rail-nav-data-catalog" left={14} top={150} width={160} height={32} />
+      <AnchorBox data-testid="catalog-sidebar-nav" left={180} top={120} width={196} height={480} />
+      <AnchorBox data-testid="download-center-tour-anchor" left={250} top={48} width={900} height={96} />
+      <AnchorBox data-testid="add-provider-catalog-view" left={620} top={110} width={580} height={540} />
+      <AnchorBox data-testid="settings-accounts-tour-anchor" left={280} top={48} width={860} height={64} />
     </div>
   );
 }
@@ -70,22 +106,27 @@ test("DesktopGuidedTour steps through all 7 EOStage features, orchestrates panel
   assert.match(view.getByTestId("guided-tour-step-title").textContent || "", /多源遥感数据/);
   assert.equal(view.queryByTestId("guided-tour-prev-btn"), null);
 
-  // Next -> Step 2 (AdminBoundaryModal opened from dual AOI entry points)
+  // Next -> Step 2 (AdminBoundaryModal opened from dual AOI entry points; keeps persistent secondary highlight on titlebar AOI pill)
   fireEvent.click(view.getByTestId("guided-tour-next-btn"));
   assert.equal(view.getByTestId("guided-tour-step-counter").textContent?.trim(), "2 / 7");
   assert.equal(enteredSteps.at(-1)?.openAdminModal, true);
   assert.match(view.getByTestId("guided-tour-step-title").textContent || "", /行政区/);
+  assert.ok(view.queryByTestId("guided-tour-spotlight-ring") !== null);
+  assert.ok(view.queryByTestId("guided-tour-secondary-spotlight-ring") !== null);
 
   // Keyboard ArrowRight -> Step 3 (Map Workbench with Search panel expanded)
   fireEvent.keyDown(window, { key: "ArrowRight" });
   assert.equal(view.getByTestId("guided-tour-step-counter").textContent?.trim(), "3 / 7");
   assert.equal(enteredSteps.at(-1)?.route, "workbench");
   assert.equal(enteredSteps.at(-1)?.expandSearchPanel, true);
+  assert.ok(view.queryByTestId("guided-tour-secondary-spotlight-ring") === null);
 
-  // Next -> Step 4 (Data Catalog modal opened with accurate registry counts)
+  // Next -> Step 4 (Data Catalog modal opened with accurate registry counts + persistent trigger highlight)
   fireEvent.click(view.getByTestId("guided-tour-next-btn"));
   assert.equal(view.getByTestId("guided-tour-step-counter").textContent?.trim(), "4 / 7");
   assert.equal(enteredSteps.at(-1)?.openCatalog, true);
+  assert.ok(view.queryByTestId("guided-tour-spotlight-ring") !== null);
+  assert.ok(view.queryByTestId("guided-tour-secondary-spotlight-ring") !== null);
   const step4CardText = view.getByTestId("guided-tour-card").textContent || "";
   assert.match(step4CardText, /53 个卫星源 \+ 14 个 GEE 专题/);
   assert.match(step4CardText, /共收录 67 项/);

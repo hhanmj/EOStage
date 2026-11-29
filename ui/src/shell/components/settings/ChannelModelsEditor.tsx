@@ -254,7 +254,7 @@ export function ChannelModelsEditor({
             if (isCreatingModal && index === editingIndex && !model.id.trim()) {
               return null;
             }
-            const label = model.name?.trim() || model.id.trim() || t("settings.channels.unnamed");
+            const label = model.id.trim() || t("settings.channels.unnamed");
             const modelKey = model.id || `idx-${index}`;
             const isModelEnabled = !disabledModels[modelKey];
             const isEditing = editingIndex === index;
@@ -277,11 +277,6 @@ export function ChannelModelsEditor({
                   >
                     {label}
                   </span>
-                  {model.id && model.name && model.name.trim() !== model.id.trim() && (
-                    <span className="shrink-0 font-mono text-xs text-sp-text-muted">
-                      {model.id}
-                    </span>
-                  )}
                   <span className="eo-settings-badge shrink-0 font-mono">
                     {formatContextBadge(effectiveContextWindow)}
                   </span>
@@ -563,43 +558,34 @@ function ChannelModelInlineEditor({
   const handleIdChange = (newId: string) => {
     const specific = matchSpecificPreset(newId, effectiveProtocol);
     if (smartConfigEnabled && specific.matched) {
-      setDraft((previous) => {
-        const prevSpecific = matchSpecificPreset(previous.id, effectiveProtocol);
-        const isAutoName =
-          !manualFields.name &&
-          (!previous.name ||
-            previous.name.trim() === "" ||
-            previous.name === previous.id ||
-            (prevSpecific.matched && previous.name === prevSpecific.preset.name));
-        return {
-          ...previous,
-          id: newId,
-          name: isAutoName ? specific.preset.name || newId : previous.name,
-          context_window: manualFields.context_window
-            ? previous.context_window
-            : (specific.preset.context_window ?? previous.context_window),
-          max_output_tokens: manualFields.max_output_tokens
-            ? previous.max_output_tokens
-            : (specific.preset.max_output_tokens ?? previous.max_output_tokens),
-          supports_tools: manualFields.supports_tools
-            ? previous.supports_tools
-            : (specific.preset.supports_tools ?? previous.supports_tools),
-          input_types: manualFields.input_types
-            ? previous.input_types
-            : buildInputTypesWithPreset(
-                specific.preset.input_types ?? previous.input_types,
-                specific.supports_video,
-                specific.supports_pdf,
-              ),
-          reasoning_levels: manualFields.reasoning_levels
-            ? previous.reasoning_levels
-            : specific.preset.reasoning_levels
-              ? [...specific.preset.reasoning_levels]
-              : previous.reasoning_levels,
-        };
-      });
+      setDraft((previous) => ({
+        ...previous,
+        id: newId,
+        name: null,
+        context_window: manualFields.context_window
+          ? previous.context_window
+          : (specific.preset.context_window ?? previous.context_window),
+        max_output_tokens: manualFields.max_output_tokens
+          ? previous.max_output_tokens
+          : (specific.preset.max_output_tokens ?? previous.max_output_tokens),
+        supports_tools: manualFields.supports_tools
+          ? previous.supports_tools
+          : (specific.preset.supports_tools ?? previous.supports_tools),
+        input_types: manualFields.input_types
+          ? previous.input_types
+          : buildInputTypesWithPreset(
+              specific.preset.input_types ?? previous.input_types,
+              specific.supports_video,
+              specific.supports_pdf,
+            ),
+        reasoning_levels: manualFields.reasoning_levels
+          ? previous.reasoning_levels
+          : specific.preset.reasoning_levels
+            ? [...specific.preset.reasoning_levels]
+            : previous.reasoning_levels,
+      }));
     } else {
-      setDraft((previous) => ({ ...previous, id: newId }));
+      setDraft((previous) => ({ ...previous, id: newId, name: null }));
     }
   };
 
@@ -630,7 +616,7 @@ function ChannelModelInlineEditor({
     const preservedFree = draft.is_free ?? initialModelRef.current?.is_free;
     setDraft({
       id: baselineId,
-      name: baselineId ? preset.name || baselineId : "",
+      name: null,
       protocol: null,
       context_window: preset.context_window ?? 128000,
       max_output_tokens: preset.max_output_tokens ?? 16384,
@@ -665,7 +651,7 @@ function ChannelModelInlineEditor({
       if (specific.matched) {
         setDraft((prev) => ({
           ...prev,
-          name: manualFields.name ? prev.name : (specific.preset.name || prev.name),
+          name: null,
           context_window: manualFields.context_window
             ? prev.context_window
             : (specific.preset.context_window ?? prev.context_window),
@@ -690,7 +676,7 @@ function ChannelModelInlineEditor({
     }
   };
 
-  const label = model.name?.trim() || model.id.trim() || t("settings.channels.modelSettings");
+  const label = model.id.trim() || t("settings.channels.modelSettings");
   const isImageEnabled = draft.input_types?.includes("image") ?? false;
   const isVideoEnabled = draft.input_types?.includes("video") ?? false;
   const isPdfEnabled = draft.input_types?.includes("pdf") ?? false;
@@ -841,7 +827,7 @@ function ChannelModelInlineEditor({
           </div>
         </div>
 
-        {/* 核心参数区：模型 ID、显示名称、上下文窗口、最大输出 Token */}
+        {/* 核心参数区：模型 ID、上下文窗口、最大输出 Token */}
         <div className="space-y-3">
           <div className="relative space-y-1 text-[13px] text-sp-text-secondary">
             <label htmlFor={`${fieldUid}-id`} className="block">
@@ -855,21 +841,6 @@ function ChannelModelInlineEditor({
               value={draft.id}
               disabled={disabled}
               onChange={(event) => handleIdChange(event.target.value)}
-              className="eo-settings-control-input h-9"
-            />
-          </div>
-
-          <div className="space-y-1 text-[13px] text-sp-text-secondary">
-            <label htmlFor={`${fieldUid}-name`} className="block">
-              {t("settings.channels.displayName")}
-            </label>
-            <input
-              id={`${fieldUid}-name`}
-              aria-label={t("settings.channels.displayNameLabel", { index: modelIndex + 1 })}
-              placeholder={t("settings.channels.displayNamePlaceholder")}
-              value={draft.name ?? ""}
-              disabled={disabled}
-              onChange={(event) => update({ name: event.target.value }, "name")}
               className="eo-settings-control-input h-9"
             />
           </div>

@@ -8,6 +8,7 @@ import {
   type ChannelHealthDotState,
 } from "../../api/channelHealth.ts";
 import { resolveChannelAuthKind, type ChannelAuthKind } from "../../api/agentChannelsLogic.ts";
+import { channelDisplayName } from "../../api/channelModels.ts";
 import { ProviderBrandLogo } from "./ProviderBrandLogo.tsx";
 
 export interface ChannelListItemProps {
@@ -51,11 +52,12 @@ export function ChannelListItem({
     .filter(Boolean)
     .join(" ");
 
+  const displayName = channelDisplayName(channel);
   return (
     <div
       role="button"
       tabIndex={0}
-      aria-label={t("settings.channels.channelLabel", { id: channel.id, default: channel.is_default ? t("settings.channels.defaultSuffix") : "" })}
+      aria-label={t("settings.channels.channelLabel", { id: displayName, default: channel.is_default ? t("settings.channels.defaultSuffix") : "" })}
       aria-pressed={isSelected}
       onClick={() => onSelect(channel)}
       onKeyDown={(e) => {
@@ -78,10 +80,10 @@ export function ChannelListItem({
 
       {/* 渠道名称标识（单行截断，支持界面字体 break-all 兜底） */}
       <span
-        title={channel.id}
+        title={displayName}
         className="truncate break-all text-[13px] font-semibold text-sp-text flex-1 min-w-0"
       >
-        {channel.id}
+        {displayName}
       </span>
 
       {/* 渠道计费/认证类型标识（API vs 订阅） */}

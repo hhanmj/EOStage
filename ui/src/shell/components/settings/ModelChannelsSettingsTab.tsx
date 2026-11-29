@@ -33,6 +33,8 @@ import { HoverHintLabel } from "@/components/desktop/HoverHintLabel.tsx";
 import {
   CHANNEL_PROTOCOLS,
   newChannelDraft,
+  nextDefaultChannelDisplayName,
+  isValidChannelBaseUrl,
   channelDraftFromView,
   buildChannelSavePayload,
   formatChannelTestResult,
@@ -384,7 +386,7 @@ interface ProtocolSelectProps {
 function ProtocolSelect({ value, onChange, disabled }: ProtocolSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const selectedOption = useMemo(
     () => CHANNEL_PROTOCOLS.find((p) => p.value === value) || CHANNEL_PROTOCOLS[0],
@@ -484,7 +486,7 @@ export interface ModelChannelsSettingsTabProps {
 export function ModelChannelsSettingsTab({
   tourOpenAddProviderSignal = 0,
 }: ModelChannelsSettingsTabProps = {}) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const isTauri = isTauriDesktopHost();
   const isDevFixture = Boolean((import.meta.env?.DEV ?? true) && (isFixtureBackend() || !isTauri));
 
@@ -527,6 +529,11 @@ export function ModelChannelsSettingsTab({
   const lastAutoSavePayloadSigRef = useRef<string | null>(null);
   const isNewDraftRef = useRef<boolean>(isNewDraft);
   isNewDraftRef.current = isNewDraft;
+  const isAddingProviderCatalogRef = useRef<boolean>(isAddingProviderCatalog);
+  isAddingProviderCatalogRef.current = isAddingProviderCatalog;
+  const userActionSeqRef = useRef<number>(0);
+  const channelsRef = useRef<AgentChannelView[]>(channels);
+  channelsRef.current = channels;
   const draftRef = useRef<ChannelDraft>(draft);
   draftRef.current = draft;
   const apiKeyInputRef = useRef<string>(apiKeyInput);
@@ -621,7 +628,7 @@ export function ModelChannelsSettingsTab({
   }, [clearTestToastTimer]);
 
   const [initialLoading, setInitialLoading] = useState<boolean>(true);
-  const [saving, setSaving] = useState<boolean>(false);
+  const saving = false;
   const [testing, setTesting] = useState<boolean>(false);
   const [testingModelId, setTestingModelId] = useState<string | null>(null);
   const [loadingModels, setLoadingModels] = useState<boolean>(false);
@@ -630,7 +637,6 @@ export function ModelChannelsSettingsTab({
 
   const { spinClass: providersRefreshSpinClass } = useFullTurnSpin(initialLoading);
   const showChannelsSkeleton = useDelayedFlag(initialLoading);
-  const showSavingSpinner = useDelayedFlag(saving);
   const showProviderTestSpinner = useDelayedFlag(testing && testingModelId === null);
   const handledTourSignalRef = useRef(0);
 
@@ -694,7 +700,7 @@ export function ModelChannelsSettingsTab({
 
   const helperPollTimerRef = useRef<number | null>(null);
   const pkcePollInFlightRef = useRef<boolean>(false);
-  const loadChannelsRef = useRef<(() => Promise<void>) | null>(null);
+  const loadChannelsRef = useRef<((options?: { forceSelect?: boolean }) => Promise<void>) | null>(null);
 
   const stopHelperPolling = useCallback(() => {
     if (helperPollTimerRef.current !== null) {
@@ -714,7 +720,7 @@ export function ModelChannelsSettingsTab({
 
   const refreshChannelsAfterOAuth = useCallback(async () => {
     if (loadChannelsRef.current) {
-      await loadChannelsRef.current();
+      await loadChannelsRef.current({ forceSelect: true });
     }
     notifyChannelsChanged();
   }, []);
@@ -777,6 +783,7 @@ export function ModelChannelsSettingsTab({
       const presetModel = provider.default_model;
       const nextDraft: ChannelDraft = {
         id: nextId,
+        display_name: provider.name_zh || nextId,
         protocol: provider.protocol,
         base_url: provider.base_url,
         model: presetModel || "",
@@ -1458,6 +1465,7 @@ export function ModelChannelsSettingsTab({
 
   const handleSelectChannel = useCallback(
     (channel: AgentChannelView) => {
+      userActionSeqRef.current += 1;
       if (
         activeChannelId === channel.id &&
         !isNewDraft &&
@@ -1480,6 +1488,7 @@ export function ModelChannelsSettingsTab({
 
   const handleApplyProviderPreset = useCallback(
     (preset: ProviderCatalogPreset) => {
+      userActionSeqRef.current += 1;
       checkUnsavedAndProceed(() => {
         invalidateProbe();
         setSelectedOfficialLoggedOut(false);
@@ -1491,6 +1500,7 @@ export function ModelChannelsSettingsTab({
         const resolvedModels = preset.models.map((m) => ({ ...m }));
         const presetDraft: ChannelDraft = {
           id: preset.id,
+          display_name: getPresetDisplayName(preset),
           protocol: preset.protocol,
           base_url: preset.base_url,
           model: resolvedModels[0]?.id || "",
@@ -1521,7 +1531,8 @@ export function ModelChannelsSettingsTab({
     [channels, checkUnsavedAndProceed, invalidateProbe, resetAutoSaveState, selectChannel]
   );
 
-  const loadChannels = useCallback(async () => {
+  const loadChannels = useCallback(async (options?: { forceSelect?: boolean }) => {
+    const actionSeqAtStart = userActionSeqRef.current;
     if (!isTauri) {
       if (
         (import.meta.env?.DEV ?? true) &&
@@ -1533,7 +1544,15 @@ export function ModelChannelsSettingsTab({
         setIsNewDraft(false);
       } else if (isDevFixture) {
         setChannels(__fixture_DEV_CHANNELS);
-        if (__fixture_DEV_CHANNELS.length > 0) selectChannel(__fixture_DEV_CHANNELS[0]);
+        if (
+          __fixture_DEV_CHANNELS.length > 0 &&
+          (options?.forceSelect ||
+            (actionSeqAtStart === userActionSeqRef.current &&
+              !isNewDraftRef.current &&
+              !isAddingProviderCatalogRef.current))
+        ) {
+          selectChannel(__fixture_DEV_CHANNELS[0]);
+        }
       }
       setInitialLoading(false);
       return;
@@ -1564,6 +1583,44 @@ export function ModelChannelsSettingsTab({
       setOfficialAccount(acct);
       setChannels(list);
       setDisabledProviders(loadDisabledProviders());
+
+      const shouldAutoSelect =
+        options?.forceSelect ||
+        (actionSeqAtStart === userActionSeqRef.current &&
+          !isNewDraftRef.current &&
+          !isAddingProviderCatalogRef.current);
+      if (!shouldAutoSelect) {
+        if (isNewDraftRef.current) {
+          const defaultPrefix = t("settings.channels.newChannelDefaultName");
+          const currentName = draftRef.current.display_name.trim();
+          const initialName = initialDraftRef.current?.draft.display_name.trim() ?? "";
+          if (
+            currentName === defaultPrefix &&
+            initialName === defaultPrefix &&
+            list.some(
+              (c) => channelDisplayName(c).trim().toLowerCase() === currentName.toLowerCase()
+            )
+          ) {
+            const nextName = nextDefaultChannelDisplayName(
+              list,
+              defaultPrefix,
+              locale === "en"
+            );
+            if (nextName !== currentName) {
+              if (initialDraftRef.current) {
+                initialDraftRef.current = {
+                  ...initialDraftRef.current,
+                  draft: { ...initialDraftRef.current.draft, display_name: nextName },
+                };
+              }
+              draftRef.current = { ...draftRef.current, display_name: nextName };
+              setDraft((prev) => ({ ...prev, display_name: nextName }));
+            }
+          }
+        }
+        return;
+      }
+
       const official = list.find((channel) => isOfficialChannelId(channel.id)) ?? null;
       const rememberedId = readLastViewedChannelId();
       const rememberedCustom =
@@ -1597,7 +1654,7 @@ export function ModelChannelsSettingsTab({
     } finally {
       setInitialLoading(false);
     }
-  }, [isTauri, isDevFixture, selectChannel, showNotice, t]);
+  }, [isTauri, isDevFixture, locale, selectChannel, showNotice, t]);
 
   loadChannelsRef.current = loadChannels;
 
@@ -1616,10 +1673,16 @@ export function ModelChannelsSettingsTab({
   }, [loadChannels]);
 
   const handleStartCreate = () => {
+    userActionSeqRef.current += 1;
     checkUnsavedAndProceed(() => {
       resetAutoSaveState();
       invalidateProbe();
-      const newChannel = newChannelDraft();
+      const defaultDisplayName = nextDefaultChannelDisplayName(
+        channelsRef.current,
+        t("settings.channels.newChannelDefaultName"),
+        locale === "en"
+      );
+      const newChannel = newChannelDraft(undefined, defaultDisplayName);
       ++keyLoadGenRef.current;
       loadedChannelKeyRef.current = "";
       setShowApiKey(false);
@@ -1689,12 +1752,28 @@ export function ModelChannelsSettingsTab({
     []
   );
 
+  const canAutoSaveChannel = useCallback(
+    (targetDraft: ChannelDraft, targetKey: string): boolean => {
+      const trimmedId = targetDraft.id.trim();
+      if (!trimmedId) return false;
+      if (targetDraft.models.some((m) => !m.id.trim())) return false;
+      if (isOfficialChannelId(trimmedId)) return true;
+      if (!isValidChannelBaseUrl(targetDraft.base_url)) return false;
+      if (isNewDraftRef.current) {
+        return Boolean(
+          targetKey.trim() || targetDraft.models.length > 0 || targetDraft.key_ready
+        );
+      }
+      return true;
+    },
+    []
+  );
+
   const performAutoSave = useCallback(
     async (targetDraft: ChannelDraft, targetKey: string) => {
-      if (!isTauri || isNewDraftRef.current || !targetDraft.id.trim()) return;
-      if (!isOfficialChannelId(targetDraft.id) && !targetDraft.base_url.trim()) return;
-      if (targetDraft.models.some((m) => !m.id.trim())) return;
-      const payload = prepareChannelSavePayload(targetDraft, targetKey, false);
+      if (!isTauri || !canAutoSaveChannel(targetDraft, targetKey)) return;
+      const wasNewDraft = isNewDraftRef.current;
+      const payload = prepareChannelSavePayload(targetDraft, targetKey, wasNewDraft);
       const payloadSig = JSON.stringify(payload);
       if (lastAutoSavePayloadSigRef.current === payloadSig) return;
       clearAutoSaveTimers();
@@ -1708,21 +1787,37 @@ export function ModelChannelsSettingsTab({
         if (gen !== autoSaveGenRef.current) return;
         clearChannelHealth(payload.id);
         setChannels(refreshed);
-        if (targetKey.trim()) {
-          loadedChannelKeyRef.current = targetKey.trim();
-        }
-        const savedChannel = refreshed.find((channel) => channel.id === payload.id);
-        if (savedChannel && draftRef.current.id === payload.id) {
-          const syncedDraft = channelDraftFromView(savedChannel);
-          initialDraftRef.current = { draft: syncedDraft, apiKey: loadedChannelKeyRef.current };
-          lastAutoSavePayloadSigRef.current = JSON.stringify(
-            prepareChannelSavePayload(syncedDraft, loadedChannelKeyRef.current, false)
+        if (draftRef.current.id === payload.id) {
+          isNewDraftRef.current = false;
+          setIsNewDraft(false);
+          writeLastViewedChannelId(
+            isOfficialChannelId(payload.id) ? OFFICIAL_CHANNEL_ID : payload.id
           );
-          setDraft((prev) =>
-            prev.id === payload.id ? { ...prev, key_ready: syncedDraft.key_ready } : prev
-          );
+          if (targetKey.trim()) {
+            loadedChannelKeyRef.current = targetKey.trim();
+          }
+          const savedChannel = refreshed.find((channel) => channel.id === payload.id);
+          if (savedChannel) {
+            const syncedDraft = channelDraftFromView(savedChannel);
+            initialDraftRef.current = {
+              draft: syncedDraft,
+              apiKey: loadedChannelKeyRef.current,
+            };
+            lastAutoSavePayloadSigRef.current = JSON.stringify(
+              prepareChannelSavePayload(syncedDraft, loadedChannelKeyRef.current, false)
+            );
+            setDraft((prev) =>
+              prev.id === payload.id
+                ? {
+                    ...prev,
+                    key_ready: syncedDraft.key_ready,
+                    is_default: syncedDraft.is_default,
+                  }
+                : prev
+            );
+          }
+          notifyChannelsChanged();
         }
-        notifyChannelsChanged();
         setAutoSaveSync({ state: "saved" });
         autoSaveClearTimerRef.current = window.setTimeout(() => {
           if (gen === autoSaveGenRef.current) {
@@ -1741,14 +1836,13 @@ export function ModelChannelsSettingsTab({
         });
       }
     },
-    [clearAutoSaveTimers, isTauri, prepareChannelSavePayload, t]
+    [canAutoSaveChannel, clearAutoSaveTimers, isTauri, prepareChannelSavePayload, t]
   );
 
   const scheduleAutoSave = useCallback(
     (targetDraft: ChannelDraft, targetKey: string, delayMs = 500) => {
-      if (isNewDraftRef.current || !targetDraft.id.trim()) return;
-      if (targetDraft.models.some((m) => !m.id.trim())) return;
       clearAutoSaveTimers();
+      if (!canAutoSaveChannel(targetDraft, targetKey)) return;
       if (delayMs <= 0) {
         void performAutoSave(targetDraft, targetKey);
         return;
@@ -1758,7 +1852,7 @@ export function ModelChannelsSettingsTab({
         void performAutoSave(targetDraft, targetKey);
       }, delayMs);
     },
-    [clearAutoSaveTimers, performAutoSave]
+    [canAutoSaveChannel, clearAutoSaveTimers, performAutoSave]
   );
 
   const updateModels = (models: AgentChannelModel[]) => {
@@ -1770,42 +1864,8 @@ export function ModelChannelsSettingsTab({
     };
     draftRef.current = nextDraft;
     setDraft(nextDraft);
-    if (!isNewDraftRef.current && !models.some((m) => !m.id.trim())) {
+    if (!models.some((m) => !m.id.trim())) {
       scheduleAutoSave(nextDraft, apiKeyInputRef.current, 0);
-    }
-  };
-
-  const handleSaveConfig = async () => {
-    if (!isTauri) {
-      showNotice("info", t("settings.channels.demoWriteUnsupported"));
-      return;
-    }
-    try {
-      clearAutoSaveTimers();
-      ++autoSaveGenRef.current;
-      setSaving(true);
-      const payload = prepareChannelSavePayload(draft, apiKeyInput, isNewDraft);
-      const bridge = getDesktopShellBridge();
-      if (!bridge.agent) throw new Error(t("settings.channels.bridgeUnavailable"));
-      const refreshed = await bridge.agent.channelsSave(payload);
-      clearChannelHealth(payload.id);
-      setChannels(refreshed);
-      const effectiveSavedKey = apiKeyInput.trim() ? apiKeyInput.trim() : loadedChannelKeyRef.current;
-      const savedChannel = refreshed.find((channel) => channel.id === payload.id);
-      if (savedChannel) {
-        selectChannel(
-          savedChannel,
-          effectiveSavedKey ? { preserveLoadedKey: effectiveSavedKey } : undefined
-        );
-      } else {
-        setIsNewDraft(false);
-      }
-      notifyChannelsChanged();
-      showNotice("success", t("settings.channels.saveSucceeded"));
-    } catch (err: any) {
-      showNotice("error", err?.message || t("settings.channels.saveFailed"));
-    } finally {
-      setSaving(false);
     }
   };
 
@@ -2043,15 +2103,10 @@ export function ModelChannelsSettingsTab({
     const matchedModelObj = testModel
       ? draft.models.find((m) => m.id.trim() === testModel)
       : undefined;
-    const displayModelName = matchedModelObj?.name?.trim()
-      ? matchedModelObj.name.trim() !== testModel
-        ? `${matchedModelObj.name.trim()} (${testModel})`
-        : matchedModelObj.name.trim()
-      : testModel;
-    const resolvedModelLabel = displayModelName
+    const resolvedModelLabel = testModel
       ? explicitModelId
-        ? displayModelName
-        : t("settings.channels.defaultPrefixLabel", { model: displayModelName })
+        ? testModel
+        : t("settings.channels.defaultPrefixLabel", { model: testModel })
       : t("settings.channels.channelDefault");
 
     if (!isTauri) {
@@ -2217,6 +2272,7 @@ export function ModelChannelsSettingsTab({
   const hasSelectedChannel = (isNewDraft || Boolean(activeChannelId)) && !selectedOfficialLoggedOut;
 
   const handleSelectOfficialChannel = () => {
+    userActionSeqRef.current += 1;
     checkUnsavedAndProceed(() => {
       resetAutoSaveState();
       invalidateProbe();
@@ -2326,7 +2382,10 @@ export function ModelChannelsSettingsTab({
           <button
             type="button"
             data-testid="toggle-oauth-pkce-helper"
-            onClick={() => setIsAddingProviderCatalog(true)}
+            onClick={() => {
+              userActionSeqRef.current += 1;
+              setIsAddingProviderCatalog(true);
+            }}
             className="eo-settings-btn-primary"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -2818,9 +2877,7 @@ export function ModelChannelsSettingsTab({
                     <h4 className="text-sm font-semibold text-sp-text">
                       {isOfficialSelected
                         ? t("settings.channels.officialProviderName")
-                        : isNewDraft
-                          ? draft.id || t("settings.channels.addModelChannel")
-                          : draft.id}
+                        : channelDisplayName(draft)}
                     </h4>
                     {isNewDraft ? (
                       <span className="eo-settings-badge">
@@ -3082,35 +3139,38 @@ export function ModelChannelsSettingsTab({
                     </div>
                   ) : (
                     <>
-                  <div
-                    className={cn("space-y-1", !isNewDraft && "sr-only")}
-                    aria-hidden={!isNewDraft || undefined}
-                  >
+                  <div className="space-y-1">
                     <div className="flex items-center gap-1">
                       <label htmlFor={`channel-name-${draft.id}`} className="text-[13px] text-sp-text-secondary">
                         {t("settings.channels.name")}
                       </label>
-                      {isNewDraft && (
-                        <HoverHintLabel hint={t("settings.channels.nameHint")} focusable>
-                          <Info
-                            className="h-3.5 w-3.5 text-sp-text-muted"
-                            aria-label={t("settings.channels.nameRules")}
-                          />
-                        </HoverHintLabel>
-                      )}
+                      <HoverHintLabel hint={t("settings.channels.nameHint")} focusable>
+                        <Info
+                          className="h-3.5 w-3.5 text-sp-text-muted"
+                          aria-label={t("settings.channels.nameRules")}
+                        />
+                      </HoverHintLabel>
                     </div>
                     <input
                       id={`channel-name-${draft.id}`}
                       aria-label={t("settings.channels.name")}
                       type="text"
-                      value={draft.id}
-                      tabIndex={!isNewDraft ? -1 : undefined}
-                      disabled={!isNewDraft || saving}
+                      value={draft.display_name}
+                      disabled={saving}
                       onChange={(event) => {
                         invalidateProbe();
-                        const nextDraft = { ...draftRef.current, id: event.target.value };
+                        const nextDraft = { ...draftRef.current, display_name: event.target.value };
                         draftRef.current = nextDraft;
                         setDraft(nextDraft);
+                        scheduleAutoSave(nextDraft, apiKeyInputRef.current, 500);
+                      }}
+                      onBlur={() => {
+                        if (
+                          initialDraftRef.current &&
+                          draftRef.current.display_name !== initialDraftRef.current.draft.display_name
+                        ) {
+                          scheduleAutoSave(draftRef.current, apiKeyInputRef.current, 0);
+                        }
                       }}
                       className={cn(inputClass, "h-9")}
                     />
@@ -3140,13 +3200,10 @@ export function ModelChannelsSettingsTab({
                         const nextDraft = { ...draftRef.current, base_url: event.target.value };
                         draftRef.current = nextDraft;
                         setDraft(nextDraft);
-                        if (!isNewDraftRef.current) {
-                          scheduleAutoSave(nextDraft, apiKeyInputRef.current, 500);
-                        }
+                        scheduleAutoSave(nextDraft, apiKeyInputRef.current, 500);
                       }}
                       onBlur={() => {
                         if (
-                          !isNewDraftRef.current &&
                           initialDraftRef.current &&
                           draftRef.current.base_url !== initialDraftRef.current.draft.base_url
                         ) {
@@ -3171,9 +3228,7 @@ export function ModelChannelsSettingsTab({
                         const nextDraft = { ...draftRef.current, protocol: newProtocol };
                         draftRef.current = nextDraft;
                         setDraft(nextDraft);
-                        if (!isNewDraftRef.current) {
-                          scheduleAutoSave(nextDraft, apiKeyInputRef.current, 0);
-                        }
+                        scheduleAutoSave(nextDraft, apiKeyInputRef.current, 0);
                       }}
                     />
                   </div>
@@ -3365,13 +3420,10 @@ export function ModelChannelsSettingsTab({
                             const nextKey = event.target.value;
                             apiKeyInputRef.current = nextKey;
                             setApiKeyInput(nextKey);
-                            if (!isNewDraftRef.current) {
-                              scheduleAutoSave(draftRef.current, nextKey, 500);
-                            }
+                            scheduleAutoSave(draftRef.current, nextKey, 500);
                           }}
                           onBlur={() => {
                             if (
-                              !isNewDraftRef.current &&
                               initialDraftRef.current &&
                               apiKeyInputRef.current !== initialDraftRef.current.apiKey
                             ) {
@@ -3442,34 +3494,6 @@ export function ModelChannelsSettingsTab({
                   />
                 </div>
               </div>
-
-              {/* 右侧面板底部：仅新建草稿时保留「取消 / 保存」操作栏，已有渠道随改随存 */}
-              {isNewDraft && (
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-sp-divider">
-                  <button
-                    type="button"
-                    onClick={handleCancelDraft}
-                    className={quietButtonClass}
-                  >
-                    {t("settings.channels.cancel")}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleSaveConfig()}
-                    disabled={saving || deleting}
-                    aria-busy={saving}
-                    className="eo-settings-btn-primary min-w-[74px] justify-center disabled:opacity-50"
-                    aria-label={t("settings.channels.saveConfig")}
-                  >
-                    {saving && showSavingSpinner ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                    ) : (
-                      <Check className="h-3.5 w-3.5 shrink-0" />
-                    )}
-                    <span>{t("settings.channels.save")}</span>
-                  </button>
-                </div>
-              )}
             </div>
           ) : (
             <div className="flex min-h-64 items-center justify-center p-4">
@@ -3718,9 +3742,7 @@ export function ModelChannelsSettingsTab({
                       };
                       draftRef.current = nextDraft;
                       setDraft(nextDraft);
-                      if (!isNewDraftRef.current) {
-                        scheduleAutoSave(nextDraft, apiKeyInputRef.current, 0);
-                      }
+                      scheduleAutoSave(nextDraft, apiKeyInputRef.current, 0);
                       showNotice("info", t("settings.channels.appendedV1"));
                     }}
                     aria-label={t("settings.channels.appendV1")}

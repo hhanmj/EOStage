@@ -53,7 +53,7 @@ test("W5-6 R1 渠道保存与设默认后即时刷新（发布订阅与源码接
     unsubB();
   });
 
-  await t.test("4. ModelChannelsSettingsTab.tsx 在 handleSaveConfig 与 handleSetDefault 成功路径调用 notifyChannelsChanged", () => {
+  await t.test("4. ModelChannelsSettingsTab.tsx 在 performAutoSave 与 handleSetDefault 成功路径调用 notifyChannelsChanged", () => {
     const tabPath = path.resolve(
       here,
       "../components/settings/ModelChannelsSettingsTab.tsx",
@@ -61,19 +61,19 @@ test("W5-6 R1 渠道保存与设默认后即时刷新（发布订阅与源码接
     const src = fs.readFileSync(tabPath, "utf-8");
 
     const saveMatch = src.match(
-      /const handleSaveConfig = async \(\) => \{([\s\S]*?)\n  \};/,
+      /const performAutoSave = useCallback\([\s\S]*?\n  \);/,
     );
-    assert.ok(saveMatch, "ModelChannelsSettingsTab.tsx 缺少 handleSaveConfig 定义");
-    const saveTryBlock = saveMatch[1].split("catch")[0] ?? "";
+    assert.ok(saveMatch, "ModelChannelsSettingsTab.tsx 缺少 performAutoSave 定义");
+    const saveTryBlock = saveMatch[0].split("catch")[0] ?? "";
     assert.match(
       saveTryBlock,
       /channelsSave[\s\S]*setChannels\(refreshed\)[\s\S]*notifyChannelsChanged\(\)/,
-      "ModelChannelsSettingsTab.tsx 缺少接线点：handleSaveConfig 成功路径（channelsSave 与 setChannels 之后）未调用 notifyChannelsChanged()",
+      "ModelChannelsSettingsTab.tsx 缺少接线点：performAutoSave 成功路径（channelsSave 与 setChannels 之后）未调用 notifyChannelsChanged()",
     );
-    const saveCatchBlock = saveMatch[1].split("catch")[1] ?? "";
+    const saveCatchBlock = saveMatch[0].split("catch")[1] ?? "";
     assert.ok(
       !saveCatchBlock.includes("notifyChannelsChanged"),
-      "ModelChannelsSettingsTab.tsx handleSaveConfig 失败路径不应调用 notifyChannelsChanged()",
+      "ModelChannelsSettingsTab.tsx performAutoSave 失败路径不应调用 notifyChannelsChanged()",
     );
 
     const setDefaultMatch = src.match(

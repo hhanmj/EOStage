@@ -518,7 +518,7 @@ export const shell: Messages["shell"] = {
     mapWorkbench: "Map workbench",
     downloads: "Downloads",
     plugins: "Plugins & Skills",
-    settings: "Settings",
+    settings: "Preferences",
     backToWorkspace: "Back to workspace",
     back: "Back",
     collapseSidebar: "Collapse sidebar",

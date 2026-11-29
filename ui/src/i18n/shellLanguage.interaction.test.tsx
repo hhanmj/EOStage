@@ -56,6 +56,7 @@ test("English switches representative titlebar, rail, and settings labels immedi
   assert.ok(view.getByText("Chat"));
   assert.ok(view.getByRole("button", { name: "Map workbench" }));
   assert.ok(view.getByRole("dialog", { name: "Preferences" }));
+  assert.ok(view.getByRole("button", { name: "Preferences" }));
   assert.ok(view.getByRole("button", { name: "Provider accounts" }));
   assert.ok(view.getByText("Appearance & display"));
   assert.ok(view.getByText("Diagnostics & crash reporting"));
@@ -69,6 +70,20 @@ test("English switches representative titlebar, rail, and settings labels immedi
   });
   assert.equal(/[\u4e00-\u9fff]/.test(view.getByTestId("usage-stats-settings-tab").textContent || ""), false, "Usage stats settings in English mode must not contain hardcoded Chinese");
   assert.equal(document.documentElement.lang, "en");
+});
+
+test("English settings route displays Preferences cleanly without Settings or clipped slot width", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const view = render(
+    <I18nProvider>
+      <DesktopTitlebar activeRoute="settings" title="Preferences" />
+    </I18nProvider>,
+  );
+  const slot = view.getByTestId("titlebar-workspace-slot") as HTMLElement;
+  assert.equal(slot.textContent?.trim(), "Preferences");
+  assert.equal(slot.style.width, "");
+  assert.equal(slot.className.includes("overflow-hidden"), false);
+  assert.equal(view.queryByText("Settings"), null);
 });
 
 test("Japanese switches representative titlebar, rail, and settings labels immediately", () => {

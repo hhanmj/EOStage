@@ -840,7 +840,7 @@ export function AgentModelPicker({
                       model.id,
                       preservedLevel
                     );
-                    const modelDisplayName = model.name?.trim() || model.id;
+                    const modelDisplayName = model.id;
                     return (
                       <div
                         key={model.id}
@@ -883,7 +883,7 @@ export function AgentModelPicker({
               {/* Bottom Reasoning Intensity Slider */}
               {sliderTargetModel && (
                 <ReasoningIntensitySlider
-                  modelDisplayName={sliderTargetModel.name?.trim() || sliderTargetModel.id}
+                  modelDisplayName={sliderTargetModel.id}
                   levels={sliderTargetModel.reasoning_levels ?? []}
                   activeLevel={activeSliderLevel}
                   onSelectLevel={(level) =>

@@ -252,11 +252,18 @@ fn upsert_channel_config(
 
 fn upsert_channel_config_with(
     data_root: &Path,
-    channel: ChannelConfig,
+    mut channel: ChannelConfig,
     secret: &str,
     keys: &impl insar_agent_model::channels::ChannelKeys,
 ) -> Result<(), String> {
     let store = ChannelStore::new(data_root.join("agent"));
+    if channel.display_name.is_none() {
+        channel.display_name = store
+            .saved(&channel.id)
+            .ok()
+            .flatten()
+            .and_then(|c| c.display_name);
+    }
     let existing_default = store.default_id().ok().flatten();
     let existing_channels = store.list(keys).unwrap_or_default();
     store
@@ -272,6 +279,7 @@ fn upsert_channel_config_with(
 fn openai_codex_channel_config() -> ChannelConfig {
     ChannelConfig {
         id: "openai-codex-oauth".into(),
+        display_name: None,
         protocol: "responses".into(),
         base_url: "https://chatgpt.com/backend-api/codex".into(),
         model: String::new(),
@@ -284,6 +292,7 @@ fn openai_codex_channel_config() -> ChannelConfig {
 fn github_copilot_channel_config() -> ChannelConfig {
     ChannelConfig {
         id: "github-copilot-oauth".into(),
+        display_name: None,
         protocol: "chat_completions".into(),
         base_url: "https://api.githubcopilot.com".into(),
         model: String::new(),
@@ -296,6 +305,7 @@ fn github_copilot_channel_config() -> ChannelConfig {
 fn claude_oauth_channel_config() -> ChannelConfig {
     ChannelConfig {
         id: "claude-oauth".into(),
+        display_name: None,
         protocol: "anthropic_messages".into(),
         base_url: "https://api.anthropic.com".into(),
         model: String::new(),
@@ -308,6 +318,7 @@ fn claude_oauth_channel_config() -> ChannelConfig {
 fn openrouter_channel_config() -> ChannelConfig {
     ChannelConfig {
         id: "openrouter-oauth".into(),
+        display_name: None,
         protocol: "chat_completions".into(),
         base_url: "https://openrouter.ai/api/v1".into(),
         model: String::new(),

@@ -10544,6 +10544,17 @@ where
             None
         };
         let verified = checked.claims.iter().filter(|c| c.verified).count();
+        if answer.text.trim().is_empty() {
+            let tool_steps = events
+                .iter()
+                .filter(|event| matches!(event.kind.as_str(), "tool_result" | "execution"))
+                .count();
+            if tool_steps > 0 {
+                answer.text = format!(
+                    "已完成 {tool_steps} 项工具调用，但模型未返回文字总结；相关检索结果与工作区状态已在页面更新，可查看面板或继续追问。"
+                );
+            }
+        }
         if broken_json {
             state.writer.append(
                 "conclusion_unparsed",

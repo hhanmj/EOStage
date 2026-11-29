@@ -556,6 +556,7 @@ fn upsert_official_channel_with_keys(
 
     let channel = ChannelConfig {
         id: OFFICIAL_CHANNEL_ID.to_owned(),
+        display_name: existing.as_ref().and_then(|c| c.display_name.clone()),
         protocol: existing
             .as_ref()
             .map(|c| c.protocol.clone())

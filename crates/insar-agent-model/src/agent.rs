@@ -1106,16 +1106,24 @@ impl AgentLoop {
                     && !inline_norm.think_block_unclosed
                     && !completion.truncated;
                 let saw_tools = !checkpoint.tool_results.is_empty();
+                let parsed_text_empty = clean_text.trim().is_empty()
+                    || parse_answer(&clean_text).answer.text.trim().is_empty();
                 let is_phantom = is_phantom_tool_or_plan_prose(&clean_text, saw_tools);
                 let is_thinking_only =
-                    !is_phantom && clean_text.trim().is_empty() && had_closed_reasoning;
+                    !is_phantom && parsed_text_empty && had_closed_reasoning;
+                let is_empty_after_tools = !is_phantom
+                    && !is_thinking_only
+                    && saw_tools
+                    && parsed_text_empty
+                    && !completion.truncated;
                 let is_unfulfilled = !is_phantom
                     && !is_thinking_only
+                    && !is_empty_after_tools
                     && is_unfulfilled_action_promise(&clean_text, saw_tools);
                 if checkpoint.steps < self.max_steps
                     && phantom_nudges < 2
                     && tools.iter().any(|t| t.name == "propose_plan")
-                    && (is_phantom || is_thinking_only || is_unfulfilled)
+                    && (is_phantom || is_thinking_only || is_empty_after_tools || is_unfulfilled)
                 {
                     phantom_nudges += 1;
                     previous = None;
@@ -1131,6 +1139,8 @@ impl AgentLoop {
                     }
                     let nudge = if is_phantom {
                         "[host] 检测到你仅输出了占位符文本（如 [plan-ref] 或伪造的运行记录），实际上并未发起任何 function tool_calls！严禁输出 [plan-ref] 或伪造执行记录。请立即通过 function tool_calls 调用真实工具（例如调用 propose_plan 提交 working_aoi_set 或 search_start 步骤）；若确实无需执行操作，请直接用正常中文回复。"
+                    } else if is_empty_after_tools || (is_thinking_only && saw_tools) {
+                        "[host] 检测到你已完成本轮工具调用，但尚未输出面向用户的正式结论。请基于已获得的工具返回结果，用简洁中文直接向用户总结结论，不要只输出思考或留空。"
                     } else if is_thinking_only {
                         "[host] 检测到你刚才仅输出了思考过程，尚未发起任何 function tool_calls 也未输出正式回复。请立即通过 function tool_calls 调用所需工具（如 admin_boundary_search、source_list、propose_plan、map_workspace_action 等），或直接输出面向用户的正式中文结论，严禁将（思考：…）作为最终正文返回。"
                     } else {

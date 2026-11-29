@@ -987,7 +987,7 @@ mod platform_keyring {
     const VAULT_AAD: &[u8] = b"eostage-mac-vault-v2";
 
     #[derive(serde::Serialize, serde::Deserialize)]
-    struct EncryptedVaultEnvelope {
+    pub(super) struct EncryptedVaultEnvelope {
         v: u8,
         alg: String,
         nonce: String,
@@ -997,10 +997,39 @@ mod platform_keyring {
     pub(super) trait MasterKeyStore {
         fn read_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DesktopCredentialError>;
         fn write_key(&self, key: &[u8; 32]) -> Result<(), DesktopCredentialError>;
+        fn read_legacy_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DesktopCredentialError> {
+            Ok(None)
+        }
+    }
+
+    /// Returns `true` when executing inside a Cargo unit or integration test binary
+    /// (`<target>/<profile>/deps/...`), isolating macOS tests to a per-process
+    /// temporary vault file + sidecar key unless `EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS=1`.
+    fn is_cargo_test_binary() -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        if std::env::var_os("EOSTAGE_ALLOW_REAL_KEYCHAIN_IN_TESTS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            return false;
+        }
+        let in_deps_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.parent()
+                    .and_then(|dir| dir.file_name())
+                    .map(|name| name == std::ffi::OsStr::new("deps"))
+            })
+            .unwrap_or(false);
+        let under_cargo =
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some() || std::env::var_os("CARGO").is_some();
+        in_deps_dir && under_cargo
     }
 
     pub(super) struct MacKeychainMasterKeyStore {
         pub(super) account: String,
+        legacy_account: Option<String>,
     }
 
     impl MacKeychainMasterKeyStore {
@@ -1025,17 +1054,26 @@ mod platform_keyring {
             base
         }
 
-        pub(super) fn for_vault(vault_path: &Path) -> Self {
+        pub(super) fn for_vault(target_vault_path: &Path) -> Self {
             use sha2::{Digest, Sha256};
-            let normalized = Self::canonicalize_with_missing_suffix(vault_path);
+            let normalized = Self::canonicalize_with_missing_suffix(target_vault_path);
             let digest = Sha256::digest(normalized.to_string_lossy().as_bytes());
             let mut suffix = String::with_capacity(24);
             for byte in &digest[..12] {
                 use std::fmt::Write as _;
                 let _ = write!(&mut suffix, "{byte:02x}");
             }
+            let has_vault_override = std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH")
+                .is_some_and(|v| !v.is_empty());
+            let is_default_vault = !is_cargo_test_binary()
+                && !has_vault_override
+                && vault_path().ok().is_some_and(|default_path| {
+                    Self::canonicalize_with_missing_suffix(&default_path) == normalized
+                });
             Self {
                 account: format!("{KEYCHAIN_MASTER_ACCOUNT_PREFIX}-{suffix}"),
+                legacy_account: is_default_vault
+                    .then(|| KEYCHAIN_MASTER_ACCOUNT_PREFIX.to_owned()),
             }
         }
     }
@@ -1061,6 +1099,22 @@ mod platform_keyring {
             entry
                 .set_password(&encoded)
                 .map_err(|_| DesktopCredentialError::StoreUnavailable)
+        }
+
+        fn read_legacy_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DesktopCredentialError> {
+            let Some(legacy) = self.legacy_account.as_deref() else {
+                return Ok(None);
+            };
+            let entry = keyring::Entry::new(KEYCHAIN_MASTER_SERVICE, legacy)
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            match entry.get_password() {
+                Ok(raw_b64) => {
+                    let raw_b64 = Zeroizing::new(raw_b64);
+                    decode_master_key_b64(raw_b64.trim()).map(Some)
+                }
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Err(DesktopCredentialError::StoreUnavailable),
+            }
         }
     }
 
@@ -1120,6 +1174,13 @@ mod platform_keyring {
             match self {
                 Self::Keychain(s) => s.write_key(key),
                 Self::Sidecar(s) => s.write_key(key),
+            }
+        }
+
+        fn read_legacy_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>, DesktopCredentialError> {
+            match self {
+                Self::Keychain(s) => s.read_legacy_key(),
+                Self::Sidecar(s) => s.read_legacy_key(),
             }
         }
     }
@@ -1197,7 +1258,7 @@ mod platform_keyring {
     fn active_key_store(vault_path: &Path) -> ActiveKeyStore {
         let has_override = std::env::var_os("EOSTAGE_MAC_CREDENTIAL_VAULT_PATH")
             .is_some_and(|v| !v.is_empty());
-        if cfg!(test) || has_override {
+        if is_cargo_test_binary() || has_override {
             ActiveKeyStore::Sidecar(SidecarFileMasterKeyStore::for_vault(vault_path))
         } else {
             ActiveKeyStore::Keychain(MacKeychainMasterKeyStore::for_vault(vault_path))
@@ -1321,25 +1382,68 @@ mod platform_keyring {
                 return Ok(path);
             }
         }
-        #[cfg(test)]
-        {
-            Ok(std::env::temp_dir().join(format!(
-                "eostage-unit-test-credential-vault-{}.json",
+        if is_cargo_test_binary() {
+            return Ok(std::env::temp_dir().join(format!(
+                "eostage-test-credential-vault-{}.json",
                 std::process::id()
-            )))
+            )));
         }
-        #[cfg(not(test))]
-        {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or(DesktopCredentialError::StoreUnavailable)?;
-            Ok(home
-                .join("Library")
-                .join("Application Support")
-                .join("EOStage")
-                .join("v3")
-                .join("credentials-vault.v1.json"))
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or(DesktopCredentialError::StoreUnavailable)?;
+        Ok(home
+            .join("Library")
+            .join("Application Support")
+            .join("EOStage")
+            .join("v3")
+            .join("credentials-vault.v1.json"))
+    }
+
+    pub(super) fn decrypt_existing_envelope_with_fallback(
+        vault_path: &Path,
+        envelope: &EncryptedVaultEnvelope,
+        store: &dyn MasterKeyStore,
+        use_process_cache: bool,
+        promote_legacy: bool,
+    ) -> Result<(VaultMap, Zeroizing<[u8; 32]>), DesktopCredentialError> {
+        if use_process_cache {
+            let guard = master_key_cache()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            if let Some((cached_path, cached_key)) = guard.as_ref() {
+                if cached_path == vault_path {
+                    let vault = decrypt_vault_envelope(envelope, cached_key)?;
+                    return Ok((vault, cached_key.clone()));
+                }
+            }
         }
+        if let Some(primary_key) = store.read_key()? {
+            let vault = decrypt_vault_envelope(envelope, &primary_key)?;
+            if use_process_cache {
+                let mut guard = master_key_cache()
+                    .lock()
+                    .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+                *guard = Some((vault_path.to_path_buf(), primary_key.clone()));
+            }
+            return Ok((vault, primary_key));
+        }
+        // Only fall back to the legacy unscoped Keychain item when an existing v2
+        // envelope is on disk and the per-vault primary key entry was absent (Ok(None)),
+        // and only promote the legacy key after decryption succeeds.
+        let Some(legacy_key) = store.read_legacy_key()? else {
+            return Err(DesktopCredentialError::StoreUnavailable);
+        };
+        let vault = decrypt_vault_envelope(envelope, &legacy_key)?;
+        if promote_legacy {
+            let _ = store.write_key(&legacy_key);
+        }
+        if use_process_cache {
+            let mut guard = master_key_cache()
+                .lock()
+                .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
+            *guard = Some((vault_path.to_path_buf(), legacy_key.clone()));
+        }
+        Ok((vault, legacy_key))
     }
 
     pub(super) fn load_vault_from_disk_with_store(
@@ -1366,8 +1470,13 @@ mod platform_keyring {
         if is_encrypted_envelope {
             let envelope: EncryptedVaultEnvelope = serde_json::from_value(parsed_val)
                 .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
-            let key = load_or_create_master_key(path, store, false, use_process_cache)?;
-            let vault = decrypt_vault_envelope(&envelope, &key)?;
+            let (vault, _) = decrypt_existing_envelope_with_fallback(
+                path,
+                &envelope,
+                store,
+                use_process_cache,
+                true,
+            )?;
             return Ok((vault, true));
         }
         // Legacy plaintext VaultMap: transparently migrate in place to AES-256-GCM
@@ -1578,8 +1687,7 @@ mod platform_keyring {
         let envelope: EncryptedVaultEnvelope = serde_json::from_value(parsed_val)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
         let store = active_key_store(path);
-        let key = load_or_create_master_key(path, &store, false, true)?;
-        let vault = decrypt_vault_envelope(&envelope, &key)?;
+        let (vault, _) = decrypt_existing_envelope_with_fallback(path, &envelope, &store, true, false)?;
         serde_json::to_value(vault)
             .map(Some)
             .map_err(|_| DesktopCredentialError::StoreUnavailable)
@@ -1617,8 +1725,8 @@ mod platform_keyring {
             let envelope: EncryptedVaultEnvelope = serde_json::from_value(parsed_val)
                 .map_err(|_| DesktopCredentialError::StoreUnavailable)?;
             let store = active_key_store(path);
-            let key = load_or_create_master_key(path, &store, false, true)?;
-            let mut vault = decrypt_vault_envelope(&envelope, &key)?;
+            let (mut vault, key) =
+                decrypt_existing_envelope_with_fallback(path, &envelope, &store, true, true)?;
             let before_len = vault.len();
             vault.retain(|k, _| !should_remove(k));
             if vault.len() == before_len {
@@ -3961,6 +4069,136 @@ mod chunked_secret_tests {
         );
         assert_eq!(kc_before_mkdir.account, kc_after_mkdir.account);
         assert_eq!(kc_before_mkdir.account, kc_real_path.account);
+
+        // 13. Legacy macOS Keychain fallback decrypts existing v2 envelope and promotes only after decryption succeeds.
+        struct LegacyFallbackMockStore {
+            primary: Mutex<Option<Zeroizing<[u8; 32]>>>,
+            legacy: Mutex<Option<Zeroizing<[u8; 32]>>>,
+            legacy_reads: AtomicUsize,
+            writes: AtomicUsize,
+        }
+        impl super::platform_keyring::MasterKeyStore for LegacyFallbackMockStore {
+            fn read_key(
+                &self,
+            ) -> Result<Option<Zeroizing<[u8; 32]>>, super::DesktopCredentialError> {
+                Ok(self.primary.lock().unwrap().clone())
+            }
+            fn write_key(&self, key: &[u8; 32]) -> Result<(), super::DesktopCredentialError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                *self.primary.lock().unwrap() = Some(Zeroizing::new(*key));
+                Ok(())
+            }
+            fn read_legacy_key(
+                &self,
+            ) -> Result<Option<Zeroizing<[u8; 32]>>, super::DesktopCredentialError> {
+                self.legacy_reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.legacy.lock().unwrap().clone())
+            }
+        }
+        let legacy_key_bytes = Zeroizing::new([0x42u8; 32]);
+        let legacy_vault_path = dir.join("legacy-keychain-fallback.v1.json");
+        let seed_store = LegacyFallbackMockStore {
+            primary: Mutex::new(Some(legacy_key_bytes.clone())),
+            legacy: Mutex::new(None),
+            legacy_reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let mut seed_map = std::collections::BTreeMap::new();
+        let mut seed_cdse = std::collections::BTreeMap::new();
+        seed_cdse.insert("username".to_owned(), "alice@example.com".to_owned());
+        seed_map.insert("eostage:cdse".to_owned(), seed_cdse);
+        super::platform_keyring::save_vault_to_disk_with_store(
+            &legacy_vault_path,
+            &seed_map,
+            &seed_store,
+            false,
+        )
+        .expect("seed v2 encrypted vault");
+
+        // 13a. Wrong legacy key fails decryption and does NOT promote primary key.
+        let wrong_legacy_store = LegacyFallbackMockStore {
+            primary: Mutex::new(None),
+            legacy: Mutex::new(Some(Zeroizing::new([0x99u8; 32]))),
+            legacy_reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            super::platform_keyring::load_vault_from_disk_with_store(
+                &legacy_vault_path,
+                &wrong_legacy_store,
+                false,
+            ),
+            Err(super::DesktopCredentialError::StoreUnavailable)
+        ));
+        assert_eq!(wrong_legacy_store.writes.load(Ordering::SeqCst), 0);
+        assert!(wrong_legacy_store.primary.lock().unwrap().is_none());
+
+        // 13b. Readonly fallback decrypts without promoting primary key.
+        let readonly_raw = std::fs::read_to_string(&legacy_vault_path).unwrap();
+        let readonly_env = serde_json::from_str(&readonly_raw).unwrap();
+        let readonly_legacy_store = LegacyFallbackMockStore {
+            primary: Mutex::new(None),
+            legacy: Mutex::new(Some(legacy_key_bytes.clone())),
+            legacy_reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let (readonly_decrypted, _) =
+            super::platform_keyring::decrypt_existing_envelope_with_fallback(
+                &legacy_vault_path,
+                &readonly_env,
+                &readonly_legacy_store,
+                false,
+                false,
+            )
+            .expect("readonly legacy fallback succeeds");
+        assert_eq!(
+            readonly_decrypted["eostage:cdse"]["username"],
+            "alice@example.com"
+        );
+        assert_eq!(readonly_legacy_store.writes.load(Ordering::SeqCst), 0);
+
+        // 13c. Normal load decrypts with matching legacy key and promotes copy to primary key.
+        let promote_store = LegacyFallbackMockStore {
+            primary: Mutex::new(None),
+            legacy: Mutex::new(Some(legacy_key_bytes.clone())),
+            legacy_reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        let (loaded_via_legacy, existed) =
+            super::platform_keyring::load_vault_from_disk_with_store(
+                &legacy_vault_path,
+                &promote_store,
+                false,
+            )
+            .expect("legacy fallback decrypts existing vault");
+        assert!(existed);
+        assert_eq!(
+            loaded_via_legacy["eostage:cdse"]["username"],
+            "alice@example.com"
+        );
+        assert_eq!(promote_store.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            promote_store.primary.lock().unwrap().as_deref(),
+            Some(&*legacy_key_bytes)
+        );
+
+        // 13d. Fresh vault creation never consults read_legacy_key.
+        let fresh_vault_path = dir.join("fresh-vault.v1.json");
+        let fresh_store = LegacyFallbackMockStore {
+            primary: Mutex::new(None),
+            legacy: Mutex::new(Some(legacy_key_bytes)),
+            legacy_reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+        super::platform_keyring::save_vault_to_disk_with_store(
+            &fresh_vault_path,
+            &seed_map,
+            &fresh_store,
+            false,
+        )
+        .expect("fresh vault save succeeds");
+        assert_eq!(fresh_store.legacy_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(fresh_store.writes.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

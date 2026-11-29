@@ -3227,6 +3227,7 @@ impl AgentHostState {
                     is_default: default.as_deref() == Some(channel.id.as_str()),
                     models,
                     id: channel.id,
+                    display_name: channel.display_name,
                     protocol: channel.protocol,
                     base_url: channel.base_url,
                     model: channel.model,
@@ -3404,6 +3405,7 @@ impl AgentHostState {
         let is_chat_completions = draft.protocol == "chat_completions";
         let channel = ChannelConfig {
             id: id.unwrap_or("draft").to_owned(),
+            display_name: None,
             protocol: draft.protocol,
             base_url: draft.base_url,
             model: model.clone(),
@@ -3546,6 +3548,7 @@ impl AgentHostState {
         let id = draft.id.as_deref().filter(|id| !id.is_empty());
         let channel = ChannelConfig {
             id: id.unwrap_or("draft").to_owned(),
+            display_name: None,
             protocol: draft.protocol,
             base_url: draft.base_url,
             model: draft
@@ -3698,6 +3701,7 @@ fn save_channel(
 ) -> Result<(), HostError> {
     let AgentChannelSave {
         mut id,
+        display_name,
         protocol,
         mut base_url,
         model,
@@ -3762,6 +3766,15 @@ fn save_channel(
             None
         };
     }
+    let display_name = match display_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => saved
+            .as_ref()
+            .and_then(|channel| channel.display_name.clone()),
+    };
     let model = if model.trim().is_empty() && !models.is_empty() {
         models[0].id.clone()
     } else {
@@ -3771,6 +3784,7 @@ fn save_channel(
         .save(
             ChannelConfig {
                 id,
+                display_name,
                 protocol,
                 base_url,
                 model,
@@ -3913,7 +3927,9 @@ fn rename_channel(
     for m in &mut validated_target.models {
         m.is_free = None;
     }
-    validated_target.validated_route().map_err(channel_error)?;
+    validated_target
+        .validate_channel_metadata()
+        .map_err(channel_error)?;
 
     // Resolve secret to write under `new_id` BEFORE modifying any file or key.
     // If `old_id` had a saved key (`old_key_ready`) and reading it fails or
@@ -4237,6 +4253,8 @@ impl ModelSource for DesktopModels {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentChannelView {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -4255,6 +4273,8 @@ pub struct AgentChannelView {
 #[serde(deny_unknown_fields)]
 pub struct AgentChannelSave {
     pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub protocol: String,
     pub base_url: String,
     pub model: String,
@@ -4345,6 +4365,7 @@ mod tests {
     fn save(id: &str, reasoning_mode: Option<ReasoningMode>) -> AgentChannelSave {
         AgentChannelSave {
             id: id.into(),
+            display_name: None,
             protocol: "chat_completions".into(),
             base_url: "https://example.invalid/v1".into(),
             model: "glm-5.3-flash".into(),
@@ -4386,6 +4407,7 @@ mod tests {
     fn saved_key_fallback_requires_same_endpoint_and_valid_protocol() {
         let saved = ChannelConfig {
             id: "saved".into(),
+            display_name: None,
             protocol: "chat_completions".into(),
             base_url: "https://example.invalid/v1".into(),
             model: "fixture".into(),
@@ -4427,6 +4449,7 @@ mod tests {
         let channels = ChannelStore::new(root.join("agent"));
         let empty_save = AgentChannelSave {
             id: "fresh-oauth".into(),
+            display_name: None,
             protocol: "google_gemini".into(),
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             model: String::new(),
@@ -4438,6 +4461,42 @@ mod tests {
         let loaded = channels.saved("fresh-oauth").unwrap().unwrap();
         assert!(loaded.model.is_empty());
         assert!(loaded.effective_models().is_empty());
+
+        // CJK display_name saves, preserves when display_name is None, and clears on Some("").
+        let mut named_save = save("chan-display-test", None);
+        named_save.display_name = Some("  新渠道  ".into());
+        save_channel(&channels, named_save, &NoKeys).unwrap();
+        assert_eq!(
+            channels
+                .saved("chan-display-test")
+                .unwrap()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("新渠道")
+        );
+        let preserve_save = save("chan-display-test", Some(ReasoningMode::ProviderDefault));
+        save_channel(&channels, preserve_save, &NoKeys).unwrap();
+        assert_eq!(
+            channels
+                .saved("chan-display-test")
+                .unwrap()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("新渠道")
+        );
+        let mut clear_save = save("chan-display-test", None);
+        clear_save.display_name = Some("  ".into());
+        save_channel(&channels, clear_save, &NoKeys).unwrap();
+        assert_eq!(
+            channels
+                .saved("chan-display-test")
+                .unwrap()
+                .unwrap()
+                .display_name,
+            None
+        );
 
         let items = AgentDisabledItems {
             disabled_providers: vec!["fresh-oauth".into()],
@@ -4937,6 +4996,7 @@ data: [DONE]
             .save(
                 ChannelConfig {
                     id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+                    display_name: None,
                     protocol: "chat_completions".into(),
                     base_url: official_url.clone(),
                     model: "glm-5.3-flash".into(),
@@ -5043,6 +5103,7 @@ data: [DONE]
             .save(
                 ChannelConfig {
                     id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+                    display_name: None,
                     protocol: "chat_completions".into(),
                     base_url: official_url.clone(),
                     model: "neohorse-1.5-flash-preview".into(),

@@ -12412,3 +12412,31 @@ fn panicking_tool_closes_tool_round_fails_run_clears_live_and_redacts_payload() 
         .unwrap();
     assert_eq!(wait_run_terminal(&f, &next_run), "completed");
 }
+
+#[test]
+fn exhausted_empty_reply_after_tool_call_falls_back_to_nonempty_summary() {
+    let f = fixture(
+        "empty_after_tools",
+        vec![
+            tool_turn("empty-fallback-1", "task_overview", json!({})),
+            text_turn(json!({"text": "", "claims": []})),
+            text_turn(json!({"text": "", "claims": []})),
+            text_turn(json!({"text": "", "claims": []})),
+        ],
+    );
+    let run_id = f
+        .host
+        .send(&f.session, "查看当前任务", SendContext::default())
+        .unwrap();
+    assert_eq!(wait_run_terminal(&f, &run_id), "completed");
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let conclusion = events
+        .iter()
+        .find(|e| e.kind == "conclusion")
+        .expect("conclusion event present");
+    let text = conclusion.payload["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("已完成 1 项工具调用"),
+        "expected non-empty fallback summary, got {text:?}"
+    );
+}
