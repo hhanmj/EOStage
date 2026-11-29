@@ -45,7 +45,7 @@ export function WorkStepsSettingsTab() {
 
   return (
     <div className="eo-settings-section" data-testid="work-steps-settings-tab">
-      <h3 className="text-[14px] font-medium text-sp-text">
+      <h3 className="text-[13px] font-semibold text-sp-text-secondary">
         {t("settings.transcript.title")}
       </h3>
 
@@ -54,9 +54,9 @@ export function WorkStepsSettingsTab() {
         <div className="eo-settings-card-content">
           {/* 行 1：工作步骤显示（简洁 / 详细） */}
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <h4 className="text-[14px] font-normal text-sp-text">
                   {t("settings.transcript.modeRowLabel")}
                 </h4>
               </div>
@@ -92,9 +92,9 @@ export function WorkStepsSettingsTab() {
 
           {/* 行 2：工作步骤收起时机 */}
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <h4 className="text-[14px] font-normal text-sp-text">
                   {t("settings.transcript.collapseTitle")}
                 </h4>
                 <div className="text-[12.5px] text-sp-text-secondary">
@@ -133,9 +133,9 @@ export function WorkStepsSettingsTab() {
 
           {/* 行 3：收起后显示的回复 */}
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <h4 className="text-[14px] font-normal text-sp-text">
                   {t("settings.transcript.foldedRepliesTitle")}
                 </h4>
                 <div className="text-[12.5px] text-sp-text-secondary">
@@ -179,7 +179,7 @@ export function WorkStepsSettingsTab() {
             <div className="flex items-center gap-2">
               <Layers className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
               <span>
-                <strong className="font-medium text-sp-text">
+                <strong className="font-semibold text-sp-text">
                   {t("settings.transcript.compactSummaryTitle")}
                 </strong>
                 {t("settings.transcript.compactSummaryBody")}
@@ -189,7 +189,7 @@ export function WorkStepsSettingsTab() {
             <div className="flex items-center gap-2">
               <Layers className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
               <span>
-                <strong className="font-medium text-sp-text">
+                <strong className="font-semibold text-sp-text">
                   {t("settings.transcript.detailedSummaryTitle")}
                 </strong>
                 {t("settings.transcript.detailedSummaryBody")}

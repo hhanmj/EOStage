@@ -52,6 +52,11 @@ import {
   executeExternalGis,
   loadApplicationTaskPage,
 } from "../../lib/bridge.ts";
+import {
+  detectMissingComponentsFromError,
+  type RequiredRuntimeComponentId,
+  type RuntimeComponentPromptReason,
+} from "../../lib/runtimeComponentRequirement.ts";
 import { MAX_UI_TASK_PAGE_SIZE } from "../../lib/coreRestoreProjection.ts";
 import {
   StatusBadge,
@@ -246,6 +251,7 @@ export function DownloadTaskRow({
   onOrbitAction = orbitItemAction,
   onOrbitAnnouncement,
   onConfigureAccount,
+  onInstallRuntimeComponents,
 }: TaskCardProps) {
   const { t } = useI18n();
   const eta = useTaskEta(task);
@@ -762,19 +768,45 @@ export function DownloadTaskRow({
                 ? `共 ${task.failed_items_count} 项下载失败，点击详情查看原因`
                 : "");
             const visibleError = stripInternalDiagnosticSuffix(directError || summaryError) || (directError || summaryError);
+            const errorCode =
+              (typeof task.error === "object" && task.error ? task.error.code : undefined) ??
+              task.failure?.codes?.[0];
             const accountAction = resolveAccountActionFromError(
               {
-                code: (typeof task.error === "object" && task.error ? task.error.code : undefined) ?? task.failure?.codes?.[0],
+                code: errorCode,
                 needs_account: typeof task.error === "object" && task.error ? task.error.needs_account : undefined,
                 message_zh: visibleError,
               },
               task.dataset || task.provider || task.source_provider_id,
             );
+            const missingRuntimeComponents = onInstallRuntimeComponents
+              ? detectMissingComponentsFromError(
+                  {
+                    code: errorCode,
+                    message_zh: visibleError,
+                    error: task.error,
+                  },
+                  { sourceDatumOrDataset: task.dataset || task.name },
+                )
+              : [];
             return visibleError ? (
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-sp-danger-text">
                 <span className="min-w-0 truncate" title={visibleError}>
                   {visibleError}
                 </span>
+                {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
+                  <button
+                    type="button"
+                    data-testid="task-install-runtime-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onInstallRuntimeComponents(missingRuntimeComponents, "failed_task");
+                    }}
+                    className="shrink-0 font-semibold text-sp-accent underline hover:opacity-80 cursor-pointer"
+                  >
+                    {t("shell.runtimeComponentPrompt.installBtn")}
+                  </button>
+                )}
                 {accountAction.actionAccountId && onConfigureAccount && (
                   <button
                     type="button"

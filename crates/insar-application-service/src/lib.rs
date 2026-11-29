@@ -1235,6 +1235,10 @@ pub trait DemOperationPort: Send + Sync + 'static {
     ) -> Result<Value, String> {
         self.call(operation, payload)
     }
+
+    fn is_native_gis_available(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// Native HTTP body activity only; never raster size or estimated output progress.
@@ -2790,6 +2794,15 @@ fn native_dem_download_failure(error: Option<&str>) -> DownloadFailure {
         "NATIVE_DEM_OUTPUT_ESCAPE" => "DEM 输出路径未通过任务目录安全检查",
         "NATIVE_DEM_INVALID_PAYLOAD" => "DEM 原生任务参数无效",
         "NATIVE_DEM_INVALID_RASTER" => "DEM 源数据未通过栅格有效性检查",
+        "GIS_ENGINE_UNAVAILABLE" => {
+            "本地地理读写组件未安装或未就绪，请先前往「设置 → 运行环境与工具」一键安装 Native GIS 引擎"
+        }
+        "VERTICAL_GRID_MISSING" => {
+            "缺少对应的高程基准转换网格（EGM96/EGM2008），请前往「设置 → 运行环境与工具」一键安装"
+        }
+        "VERTICAL_GRID_IDENTITY_MISMATCH" => {
+            "高程基准网格校验失败，请前往「设置 → 运行环境与工具」重新安装"
+        }
         _ => {
             return DownloadFailure {
                 code: "NATIVE_DEM_OPERATION_FAILED".to_owned(),
@@ -3134,25 +3147,31 @@ impl DownloadWorker for NativeDemDownloadWorker {
         }
         match operation_result {
             Ok(result) if result.get("ok").and_then(Value::as_bool) == Some(true) => {
-                if operation.approved_worker_operation == "dem_download"
-                    && self
-                        .finalize_dem_windows_if_ready(&work, operation)
-                        .is_err()
-                {
-                    return DownloadItemResult {
-                        task_id,
-                        item_id,
-                        outcome: DownloadOutcome::Failed,
-                        destination,
-                        bytes_written: 0,
-                        attempt_count: 1,
-                        failure: Some(DownloadFailure {
-                            code: "NATIVE_DEM_FINALIZATION_FAILED".to_owned(),
-                            reason_zh: "DEM 跨日期变更线窗口合并或转换失败".to_owned(),
-                            retryable: false,
-                        }),
-                        finished_at: now(),
-                    };
+                if operation.approved_worker_operation == "dem_download" {
+                    if let Err(err) = self.finalize_dem_windows_if_ready(&work, operation) {
+                        let failure = if err.starts_with("GIS_ENGINE_UNAVAILABLE")
+                            || err.starts_with("VERTICAL_GRID_MISSING")
+                            || err.starts_with("VERTICAL_GRID_IDENTITY_MISMATCH")
+                        {
+                            native_dem_download_failure(Some(&err))
+                        } else {
+                            DownloadFailure {
+                                code: "NATIVE_DEM_FINALIZATION_FAILED".to_owned(),
+                                reason_zh: "DEM 跨日期变更线窗口合并或转换失败".to_owned(),
+                                retryable: false,
+                            }
+                        };
+                        return DownloadItemResult {
+                            task_id,
+                            item_id,
+                            outcome: DownloadOutcome::Failed,
+                            destination,
+                            bytes_written: 0,
+                            attempt_count: 1,
+                            failure: Some(failure),
+                            finished_at: now(),
+                        };
+                    }
                 }
                 progress(DownloadItemProgress {
                     task_id: task_id.clone(),
@@ -3565,6 +3584,7 @@ pub struct ApplicationService {
     nisar_subset_v2_fixture_evidence:
         Option<Arc<[nisar_subset::NisarSubsetDependencyEvidenceV2Fixture]>>,
     dem_operation_port: Option<Arc<dyn DemOperationPort>>,
+    dynamic_capability_observations: std::sync::RwLock<CapabilityRuntimeObservations>,
     // Serializes a catalogue request's registration with a CDSE network-policy
     // replacement, preserving the Dispatcher that owns its cancellation lease.
     catalogue_policy_gate: Mutex<()>,
@@ -3658,6 +3678,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -3979,6 +4002,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4030,6 +4056,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4159,6 +4188,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4209,6 +4241,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4259,6 +4294,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4309,6 +4347,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4359,6 +4400,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -4433,6 +4477,9 @@ impl ApplicationService {
             nisar_subset_fixture_evidence: None,
             nisar_subset_v2_fixture_evidence: None,
             dem_operation_port: None,
+            dynamic_capability_observations: std::sync::RwLock::new(
+                CapabilityRuntimeObservations::default(),
+            ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
@@ -12004,6 +12051,15 @@ impl ApplicationService {
         self.shutting_down.load(Ordering::Acquire)
     }
 
+    pub fn update_capability_runtime_observations(
+        &self,
+        observations: CapabilityRuntimeObservations,
+    ) {
+        if let Ok(mut guard) = self.dynamic_capability_observations.write() {
+            *guard = observations.without_admission_and_policy();
+        }
+    }
+
     fn capability_query_service(
         &self,
     ) -> Result<EffectiveCapabilityService<'static>, ApplicationServiceError> {
@@ -12059,6 +12115,9 @@ impl ApplicationService {
             &insar_download::desktop_opentopography_status(),
         );
         observations.merge(self.config.capability_observations.clone());
+        if let Ok(dynamic_obs) = self.dynamic_capability_observations.read() {
+            observations.merge(dynamic_obs.clone());
+        }
         if self.config.suppress_embedded_nisar_admission {
             observations = observations
                 .without_admission(resource_capabilities::NISAR_SUBSET_ADMISSION_POLICY);
@@ -21599,5 +21658,71 @@ mod tests {
                 "{provider_id}"
             );
         }
+    }
+
+    #[test]
+    fn dynamic_capability_observations_hot_refresh_unlocks_local_dem_without_restart() {
+        use crate::CapabilityRuntimeObservations;
+        use insar_core::{
+            BuildCapabilityState, EffectiveCapabilityState, RuntimeReadinessState,
+        };
+
+        let store_path = std::env::temp_dir().join(format!(
+            "insar-dynamic-cap-hot-refresh-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&store_path);
+        let initial_obs = CapabilityRuntimeObservations::default()
+            .with_build("dem-provider.user-local.v1", BuildCapabilityState::Unavailable)
+            .with_runtime("dem-provider.user-local.v1", RuntimeReadinessState::NotReady);
+        let service = ApplicationService::new(
+            ApplicationServiceConfig::business_store(store_path.clone())
+                .with_capability_runtime_observations(initial_obs),
+        );
+
+        let before = service
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .expect("lookup succeeds")
+            .expect("local dem capability");
+        assert_ne!(before.projection.state, EffectiveCapabilityState::Executable);
+
+        service.update_capability_runtime_observations(
+            CapabilityRuntimeObservations::default()
+                .with_build("dem-provider.user-local.v1", BuildCapabilityState::Available)
+                .with_runtime("dem-provider.user-local.v1", RuntimeReadinessState::Ready),
+        );
+
+        let after = service
+            .effective_capability("capability.dem.user-local.convert.v1")
+            .expect("lookup succeeds")
+            .expect("local dem capability");
+        assert_eq!(after.projection.state, EffectiveCapabilityState::Executable);
+
+        service.shutdown().unwrap();
+        let _ = std::fs::remove_file(store_path);
+    }
+
+    #[test]
+    fn native_dem_download_failure_preserves_missing_gis_and_grid_codes() {
+        let missing_gis = super::native_dem_download_failure(Some(
+            "GIS_ENGINE_UNAVAILABLE: native runtime missing",
+        ));
+        assert_eq!(missing_gis.code, "GIS_ENGINE_UNAVAILABLE");
+        assert!(missing_gis.reason_zh.contains("Native GIS"));
+
+        let missing_grid = super::native_dem_download_failure(Some(
+            "VERTICAL_GRID_MISSING: EGM2008 is not bundled",
+        ));
+        assert_eq!(missing_grid.code, "VERTICAL_GRID_MISSING");
+        assert!(missing_grid.reason_zh.contains("EGM96/EGM2008"));
+
+        let mismatch_grid = super::native_dem_download_failure(Some(
+            "VERTICAL_GRID_IDENTITY_MISMATCH: hash mismatch",
+        ));
+        assert_eq!(mismatch_grid.code, "VERTICAL_GRID_IDENTITY_MISMATCH");
     }
 }

@@ -4362,6 +4362,7 @@ export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
       ok: false,
       error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
       code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
+      context: typeof value?.context === "string" ? value.context : undefined,
     };
   }
   if (hasBridge()) return api().preview_aoi_file(path);
@@ -4460,6 +4461,7 @@ export async function previewAoiFileContent(fileName: string, text: string): Pro
       ok: false,
       error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
       code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
+      context: typeof value?.context === "string" ? value.context : undefined,
     };
   }
   if (hasBridge()) {
@@ -4484,6 +4486,7 @@ export async function previewAoiFileBytes(fileName: string, base64Data: string):
       ok: false,
       error: String(value?.error ?? "ApplicationService 未返回有效 AOI 预览"),
       code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
+      context: typeof value?.context === "string" ? value.context : undefined,
     };
   }
   if (hasBridge()) {
@@ -10098,6 +10101,7 @@ export async function previewAoiFileBundle(
       ok: false,
       error: String(value?.error ?? "兼容 Worker 未返回有效 AOI Bundle 预览"),
       code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
+      context: typeof value?.context === "string" ? value.context : undefined,
     };
   }
   if (hasBridge()) {
@@ -10471,6 +10475,31 @@ export async function fetchExtensionRegistry(
     updated_at: "2026-11-05T12:00:00Z",
     blocked_count: 0,
     entries: [
+      {
+        id: "native-gis-runtime",
+        name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)",
+        kind: "component",
+        version: "1.0.0",
+        description: "GDAL/PROJ 私有动态库闭包与投影基准数据库，支持 DEM 椭球高重投影、GeoTIFF 与 SARscape 标准交付（已提供 Windows x64 与 macOS Apple Silicon 双端包）",
+        package: "https://gitcode.com/hhanmj/eostage-hub/releases/download/v1.1.0/native-gis-runtime-1.0.0.zip",
+        sha256: "f69bdf07618afa25350c9098247a7cc4a3c5b5ee2a4f0aec34d0e6563551b662",
+        size: 14025059,
+        install_root: "runtime/gis",
+        capabilities: ["dem-gdal-proj", "gtiff", "envi", "sarscape-output"],
+        platforms: ["macos-aarch64", "windows-x86_64"],
+        platform_packages: {
+          "macos-aarch64": {
+            package: "https://gitcode.com/hhanmj/eostage-hub/releases/download/v1.1.0/native-gis-runtime-1.0.0.zip",
+            sha256: "f69bdf07618afa25350c9098247a7cc4a3c5b5ee2a4f0aec34d0e6563551b662",
+            size: 14025059,
+          },
+          "windows-x86_64": {
+            package: "https://gitcode.com/hhanmj/eostage-hub/releases/download/v1.1.0/native-gis-runtime-1.0.0-windows-x86_64.zip",
+            sha256: "63cc8a405f7da43a85a8b5ebb584b813f10fe783cb97aacb21a5e61a8ab8d3e6",
+            size: 25572230,
+          },
+        },
+      },
       {
         id: "vertical-grid-egm96",
         name: "EGM96 大地水准面高程基准数据",

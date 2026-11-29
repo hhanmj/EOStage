@@ -113,6 +113,7 @@ import {
   getAgentSessionWorkspaceState,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
+  reconcileAgentSessionWorkspaceAfterTruncate,
   resolveAgentSessionSourceLabel,
   sceneIntersectsAoiBbox,
   setAgentSessionBatchFilter,
@@ -181,6 +182,14 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StorageSettingsTab } from "@/shell/components/settings/StorageSettingsTab";
 import { AdminBoundaryModal } from "./AdminBoundaryModal";
+import { RuntimeComponentPromptModal } from "./RuntimeComponentPromptModal";
+import {
+  detectMissingComponentsFromError,
+  findMissingRuntimeComponents,
+  requiredComponentsForDemConversion,
+  type RequiredRuntimeComponentId,
+  type RuntimeComponentPromptReason,
+} from "@/lib/runtimeComponentRequirement";
 import { EOStageLoginModal } from "./EOStageLoginModal";
 import { EOStageBillingModal, type BillingModalTab } from "./EOStageBillingModal";
 import {
@@ -1068,6 +1077,62 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // 2. 空间范围 (AOI) 核心状态
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [runtimeComponentPrompt, setRuntimeComponentPrompt] = useState<{
+    open: boolean;
+    missingComponents: RequiredRuntimeComponentId[];
+    reason: RuntimeComponentPromptReason;
+    fallbackActionLabel?: string;
+    onFallbackAction?: () => void;
+    onInstalledContinue?: () => void | Promise<void>;
+  } | null>(null);
+
+  const ensureRuntimeComponentsReady = useCallback(
+    async (
+      required: readonly RequiredRuntimeComponentId[],
+      reason: RuntimeComponentPromptReason,
+      options?: {
+        fallbackActionLabel?: string;
+        onFallbackAction?: () => void;
+        onInstalledContinue?: () => void | Promise<void>;
+      },
+    ): Promise<boolean> => {
+      if (required.length === 0) return true;
+      if (!isTauriDesktopHost()) return true;
+      let report = null;
+      try {
+        report = await getRuntimeComponents();
+      } catch {
+        return true;
+      }
+      if (!report || !Array.isArray(report.components) || report.components.length === 0) {
+        return true;
+      }
+      const missing = findMissingRuntimeComponents(report, required);
+      if (missing.length === 0) return true;
+      setRuntimeComponentPrompt({
+        open: true,
+        missingComponents: missing,
+        reason,
+        fallbackActionLabel: options?.fallbackActionLabel,
+        onFallbackAction: options?.onFallbackAction,
+        onInstalledContinue: options?.onInstalledContinue,
+      });
+      return false;
+    },
+    [],
+  );
+
+  const handleOpenRuntimePromptFromTask = useCallback(
+    (missing: RequiredRuntimeComponentId[], reason: RuntimeComponentPromptReason) => {
+      if (missing.length === 0) return;
+      setRuntimeComponentPrompt({
+        open: true,
+        missingComponents: missing,
+        reason,
+      });
+    },
+    [],
+  );
   const [eostageAccount, setEostageAccount] = useState<EOStageAccountStatus | null>(null);
   const [eostageLoginOpen, setEostageLoginOpen] = useState(false);
   const [eostageBillingState, setEostageBillingState] = useState<{
@@ -2735,6 +2800,48 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     [handleAgentActiveSessionChange, hydrateAgentSessionBatch]
   );
 
+  const handleAgentSessionTruncated = useCallback(
+    async (info: {
+      sessionId: string;
+      keptBatchIds: string[];
+      restoreWorkspace: boolean;
+      aoiRestored: boolean;
+      workspaceRestored: boolean;
+      cancelledTaskIds: string[];
+    }) => {
+      const sid = info.sessionId;
+      if (info.restoreWorkspace) {
+        const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
+        const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {
+          keptBatchIds: info.keptBatchIds,
+          remoteState: remote,
+          restoreWorkspace: true,
+        });
+        if (activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(reconciled);
+        }
+        if (
+          remote?.batchId &&
+          !reconciled?.batches?.some((b) => b.batchId === remote.batchId)
+        ) {
+          await hydrateAgentSessionBatch(
+            sid,
+            remote.batchId,
+            0,
+            remote.resourceId,
+            undefined,
+            false
+          );
+        }
+        await syncWorkingAoiFromStoreRef.current().catch(() => {});
+      }
+      if (info.cancelledTaskIds.length > 0) {
+        await taskOverviewSource.refreshNow().catch(() => {});
+      }
+    },
+    [hydrateAgentSessionBatch, taskOverviewSource]
+  );
+
   const handleAgentSessionCreatedSnapshot = useCallback(
     async (newSessionId: string) => {
       const currentBatchId =
@@ -3098,7 +3205,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean }) => {
     const isExplicitDownload = Boolean(
       execOpts && typeof execOpts === "object" && "forceDownload" in execOpts && execOpts.forceDownload,
     );
@@ -3108,6 +3215,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const bypassCache = Boolean(
       execOpts && typeof execOpts === "object" && "bypassCache" in execOpts && execOpts.bypassCache,
     );
+    const overrideAutoConvertEllipsoid =
+      execOpts && typeof execOpts === "object" && "overrideAutoConvertEllipsoid" in execOpts
+        ? execOpts.overrideAutoConvertEllipsoid
+        : undefined;
     const explicitTargetItemId =
       execOpts && typeof execOpts === "object" && "targetItemId" in execOpts
         ? execOpts.targetItemId
@@ -4533,6 +4644,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           finishSearchBusy();
           return false;
         }
+        const effectiveAutoConvert =
+          typeof overrideAutoConvertEllipsoid === "boolean"
+            ? overrideAutoConvertEllipsoid
+            : autoConvertEllipsoid;
+        const isAntimeridianDem = workingAoi.west > workingAoi.east;
+        if (effectiveAutoConvert || isAntimeridianDem) {
+          const needed = requiredComponentsForDemConversion(
+            effectiveAutoConvert ? demSource : "WGS84_ELLIPSOID",
+          );
+          const ready = await ensureRuntimeComponentsReady(
+            needed,
+            isAntimeridianDem ? "dem_antimeridian" : "dem_download_convert",
+            {
+              fallbackActionLabel: !isAntimeridianDem
+                ? translate("shell.runtimeComponentPrompt.rawOnlyBtn")
+                : undefined,
+              onFallbackAction: !isAntimeridianDem
+                ? () => {
+                    setAutoConvertEllipsoid(false);
+                    void handleTriggerSearch({
+                      ...(execOpts || {}),
+                      overrideAutoConvertEllipsoid: false,
+                    });
+                  }
+                : undefined,
+              onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+            },
+          );
+          if (!ready) {
+            finishSearchBusy();
+            return false;
+          }
+        }
         const plan = await planDemDownloadBbox(
           workingAoi.west,
           workingAoi.east,
@@ -4561,9 +4707,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ? "WGS84_ELLIPSOID"
                       : "EGM96"),
               ),
-              targetDatum: autoConvertEllipsoid ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
+              targetDatum: effectiveAutoConvert ? "WGS84_ELLIPSOID" : String(p.source_vertical_datum || "EGM2008"),
               rawDemPath: String(p.raw_dem_path || ""),
-              sarscapeDemPath: autoConvertEllipsoid ? String(p.sarscape_ready_dem_path || "") : "",
+              sarscapeDemPath: effectiveAutoConvert ? String(p.sarscape_ready_dem_path || "") : "",
               outputDir: targetDemDir,
             },
           });
@@ -4581,7 +4727,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   dedicated_action: "dem_download",
                   dem_provider: "standard",
                   dem_source: demSource,
-                  auto_convert_ellipsoid: autoConvertEllipsoid,
+                  auto_convert_ellipsoid: effectiveAutoConvert,
                   plan_msg: planMsg,
                   dataset_label: `${demSource} DEM (${tileCount} 块)`,
                   resource_id: activeResourceId,
@@ -4606,14 +4752,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetDemDir,
               demSource,
               "auto",
-              autoConvertEllipsoid
+              effectiveAutoConvert
             );
             if (startRes && !startRes.ok && (startRes as any).code === "DEM_AOI_BBOX_STALE") {
               startRes = await startDemDownload(
                 targetDemDir,
                 demSource,
                 "auto",
-                autoConvertEllipsoid
+                effectiveAutoConvert
               );
             }
             if (startRes && startRes.ok) {
@@ -4624,11 +4770,45 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             } else {
               const failMsg = demStartResultLine(startRes as Record<string, unknown>, planMsg);
               setInlineToolResult({ ok: false, message: failMsg });
+              const missing = detectMissingComponentsFromError(startRes, { sourceDatumOrDataset: demSource });
+              if (missing.length > 0) {
+                setRuntimeComponentPrompt({
+                  open: true,
+                  missingComponents: missing,
+                  reason: isAntimeridianDem ? "dem_antimeridian" : "dem_download_convert",
+                  fallbackActionLabel: !isAntimeridianDem
+                    ? translate("shell.runtimeComponentPrompt.rawOnlyBtn")
+                    : undefined,
+                  onFallbackAction: !isAntimeridianDem
+                    ? () => {
+                        setAutoConvertEllipsoid(false);
+                        void handleTriggerSearch({
+                          ...(execOpts || {}),
+                          overrideAutoConvertEllipsoid: false,
+                        });
+                      }
+                    : undefined,
+                  onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+                });
+              }
             }
           }
         } else if (plan && !plan.ok) {
           const msg = toolResultLine("dem", plan as Record<string, unknown>);
           setInlineToolResult({ ok: false, message: msg });
+          const missing = detectMissingComponentsFromError(plan, { sourceDatumOrDataset: demSource });
+          if (missing.length > 0) {
+            setRuntimeComponentPrompt({
+              open: true,
+              missingComponents: missing,
+              reason: isAntimeridianDem ? "dem_antimeridian" : "dem_download_convert",
+              onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+            });
+          }
           if ((demSource === "COP30" || activeResourceId === "dem.cop30.v1") && isUpstreamDemError(plan)) {
             setFailoverBanner({
               datasetKey: "COP30",
@@ -4787,6 +4967,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         const toolOpts = getWorkbenchToolOptions();
         const resolvedDatum = resolveEffectiveDemSourceDatum(localDemPath, toolOpts.convertSourceDatum);
+        const needed = requiredComponentsForDemConversion(resolvedDatum.datum);
+        const ready = await ensureRuntimeComponentsReady(needed, "local_dem_convert", {
+          onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+        });
+        if (!ready) {
+          finishSearchBusy();
+          return false;
+        }
         const effectiveOut =
           toolOpts.convertOutputDir.trim() ||
           parentDirFromPath(localDemPath) ||
@@ -4835,6 +5025,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         } else if (res && !res.ok) {
           const msg = toolResultLine("convert", res as Record<string, unknown>);
           setInlineToolResult({ ok: false, message: msg });
+          const missing = detectMissingComponentsFromError(res, { sourceDatumOrDataset: resolvedDatum.datum });
+          if (missing.length > 0) {
+            setRuntimeComponentPrompt({
+              open: true,
+              missingComponents: missing,
+              reason: "local_dem_convert",
+              onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+            });
+          }
         }
         finishSearchBusy();
       }
@@ -4852,6 +5053,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           // 静默切换备用光学数据源并重试
         } else {
           setSearchError(`${code}${msg}`);
+          if (scientificMode === "dem" || scientificMode === "convert") {
+            const missing = detectMissingComponentsFromError(err, {
+              sourceDatumOrDataset:
+                scientificMode === "dem"
+                  ? demSource
+                  : resolveEffectiveDemSourceDatum(localDemPath, getWorkbenchToolOptions().convertSourceDatum).datum,
+            });
+            if (missing.length > 0) {
+              setRuntimeComponentPrompt({
+                open: true,
+                missingComponents: missing,
+                reason:
+                  scientificMode === "convert"
+                    ? "local_dem_convert"
+                    : workingAoi && workingAoi.west > workingAoi.east
+                      ? "dem_antimeridian"
+                      : "dem_download_convert",
+                onInstalledContinue: async () => {
+                  await handleTriggerSearch(execOpts);
+                },
+              });
+            }
+          }
         }
       }
       if (scientificMode !== "sar") {
@@ -4903,6 +5127,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     batchFor,
     locale,
     translate,
+    ensureRuntimeComponentsReady,
   ]);
   triggerSearchRef.current = handleTriggerSearch;
 
@@ -5065,6 +5290,100 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       });
     },
     [sarDownloadPolicy?.mode],
+  );
+
+  const runCompanionCop30DemWithPrompt = useCallback(
+    async (
+      bbox: Bbox,
+      outputDir: string,
+      onPostCreated?: () => void | Promise<void>,
+    ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
+      const handleCop30Outcome = async (res: {
+        ok: boolean;
+        prompted?: boolean;
+        error?: string;
+      }) => {
+        if (res.ok) {
+          await taskOverviewSource.refreshNow().catch(() => {});
+          await onPostCreated?.();
+        } else if (!res.prompted) {
+          setTaskOutcomeNotice({
+            tone: "danger",
+            text: res.error || "创建伴随参考 DEM 失败",
+          });
+        }
+      };
+
+      const promptForMissing = (
+        missing: RequiredRuntimeComponentId[],
+        startCop30Fn: (convert: boolean) => Promise<{ ok: boolean; prompted?: boolean; error?: string }>,
+      ) => {
+        setRuntimeComponentPrompt({
+          open: true,
+          missingComponents: missing,
+          reason: "dem_download_convert",
+          fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
+          onFallbackAction: () => {
+            void startCop30Fn(false).then(handleCop30Outcome);
+          },
+          onInstalledContinue: async () => {
+            const res = await startCop30Fn(true);
+            await handleCop30Outcome(res);
+          },
+        });
+      };
+
+      const startCop30 = async (
+        convert: boolean,
+      ): Promise<{ ok: boolean; prompted?: boolean; error?: string }> => {
+        try {
+          const res = await startDemDownloadBbox(
+            bbox.west,
+            bbox.east,
+            bbox.south,
+            bbox.north,
+            outputDir,
+            "COP30",
+            "auto",
+            convert,
+          );
+          if (res && res.ok) {
+            return { ok: true };
+          }
+          const missing = detectMissingComponentsFromError(res, { sourceDatumOrDataset: "COP30" });
+          if (missing.length > 0) {
+            promptForMissing(missing, startCop30);
+            return { ok: false, prompted: true, error: (res as any)?.error };
+          }
+          return { ok: false, error: (res as any)?.error || "创建失败" };
+        } catch (err) {
+          const missing = detectMissingComponentsFromError(err, { sourceDatumOrDataset: "COP30" });
+          if (missing.length > 0) {
+            promptForMissing(missing, startCop30);
+            return { ok: false, prompted: true, error: err instanceof Error ? err.message : String(err) };
+          }
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      };
+
+      const ready = await ensureRuntimeComponentsReady(
+        ["native-gis-runtime", "vertical-grid-egm2008"],
+        "dem_download_convert",
+        {
+          fallbackActionLabel: translate("shell.runtimeComponentPrompt.rawOnlyBtn"),
+          onFallbackAction: () => {
+            void startCop30(false).then(handleCop30Outcome);
+          },
+          onInstalledContinue: async () => {
+            const res = await startCop30(true);
+            await handleCop30Outcome(res);
+          },
+        },
+      );
+      if (!ready) return { ok: false, prompted: true };
+      return startCop30(true);
+    },
+    [ensureRuntimeComponentsReady, taskOverviewSource, translate],
   );
 
   const executeDownloadTask = useCallback(async ({
@@ -5456,17 +5775,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           demScenes
         );
         if (demBbox) {
-          const demRes = await startDemDownloadBbox(
-            demBbox.west,
-            demBbox.east,
-            demBbox.south,
-            demBbox.north,
-            outputRoot,
-            "COP30",
-            "auto",
-            true
-          ).catch(() => null);
-          if (demRes && demRes.ok && notice) {
+          const demRes = await runCompanionCop30DemWithPrompt(demBbox, outputRoot, () => {
+            setTaskOutcomeNotice({
+              tone: "neutral",
+              text: "已同步创建 30m 参考 DEM 下载任务",
+            });
+          });
+          if (demRes.ok && notice) {
             notice = {
               ...notice,
               text: `${notice.text} · 已同步创建 30m 参考 DEM 下载任务`,
@@ -5582,6 +5897,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         if (isCurrentRequest()) {
           setTaskOutcomeNotice(outcome);
+          const missingInErr = detectMissingComponentsFromError(err, { sourceDatumOrDataset: currentResourceId });
+          if (missingInErr.length > 0) {
+            setRuntimeComponentPrompt({
+              open: true,
+              missingComponents: missingInErr,
+              reason: "failed_task",
+            });
+          }
         }
       }
     } finally {
@@ -5597,7 +5920,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       }
     }
-  }, [batchFor, refreshLoadedRowStates, taskOverviewSource, translate, aoiLabel, workingGeometry, workingAoi]);
+  }, [batchFor, refreshLoadedRowStates, runCompanionCop30DemWithPrompt, taskOverviewSource, translate, aoiLabel, workingGeometry, workingAoi]);
 
   const handleOpenNisarSubsetWorkspace = useCallback(async () => {
     const resId = activeResourceIdRef.current;
@@ -5731,6 +6054,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const openOpticalAoiClipModal = useCallback(
     (targetScenes: readonly SceneRow[]) => {
+      const startGeneration = sourceSwitchGenerationRef.current;
       const currentView = batchFor(activeResourceIdRef.current);
       if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id) {
         return;
@@ -5753,8 +6077,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         || nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root)
         || nonTemporaryOutputDir(storageRootPath)
         || "";
-      setOpticalAoiClipSession({
-        sourceGeneration: sourceSwitchGenerationRef.current,
+      const nextSession = {
+        sourceGeneration: startGeneration,
         batchId: currentView.batch_id,
         revision: currentView.revision ?? 0,
         scenes: structuredClone([...targetScenes]),
@@ -5763,9 +6087,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         aoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
         aoiBbox: workingAoi ? structuredClone(workingAoi) : null,
         aoiLabel: aoiLabel || null,
+      };
+      void ensureRuntimeComponentsReady(["native-gis-runtime"], "optical_aoi_clip", {
+        onInstalledContinue: () => openOpticalAoiClipModal(targetScenes),
+      }).then((ready) => {
+        if (!ready) return;
+        const latestView = batchFor(activeResourceIdRef.current);
+        if (
+          sourceSwitchGenerationRef.current !== startGeneration
+          || !latestView?.batch_id
+          || latestView.batch_id !== nextSession.batchId
+          || displayedBatchRef.current !== nextSession.batchId
+        ) {
+          return;
+        }
+        setOpticalAoiClipSession(nextSession);
       });
     },
-    [aoiLabel, batchFor, sarDownloadPolicy, storageRootPath, translate, workingAoi, workingGeometry],
+    [aoiLabel, batchFor, ensureRuntimeComponentsReady, sarDownloadPolicy, storageRootPath, translate, workingAoi, workingGeometry],
   );
 
   const handleOpenBatchOpticalAoiClip = useCallback(() => {
@@ -8436,20 +8775,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (wantDem) {
         const demBbox = resolveAuxiliaryExtent(curCompanion.extentMode, workingAoi, targetScenes);
         if (demBbox) {
-          const demRes = await startDemDownloadBbox(
-            demBbox.west,
-            demBbox.east,
-            demBbox.south,
-            demBbox.north,
-            targetOutput,
-            "COP30",
-            "auto",
-            true
-          ).catch((e) => ({ ok: false as const, error: e instanceof Error ? e.message : String(e) }));
-          if (demRes && demRes.ok) {
+          const demRes = await runCompanionCop30DemWithPrompt(demBbox, targetOutput, () => {
+            const msg = "已单独创建配套下载：30m 参考 DEM";
+            setTaskOutcomeNotice({ tone: "neutral", text: msg });
+            emitTopToast({ text: msg, tone: "success" });
+          });
+          if (demRes.ok) {
             notes.push("30m 参考 DEM");
-          } else {
-            errors.push(`30m 参考 DEM：${(demRes as any)?.error || "创建失败"}`);
+          } else if (!demRes.prompted) {
+            errors.push(`30m 参考 DEM：${demRes.error || "创建失败"}`);
           }
         } else {
           errors.push("30m 参考 DEM：请先确定研究区或勾选影像");
@@ -8500,7 +8834,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     workingGeometry,
     aoiLabel,
     batchFor,
+    runCompanionCop30DemWithPrompt,
     taskOverviewSource,
+    translate,
   ]);
 
   const handleOpenDataCatalog = useCallback((opts?: { geeOnly?: boolean }) => {
@@ -8726,7 +9062,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   return (
     <div
       data-ui-smoke-workbench="true"
-      className="relative sp-modern sp-quiet-window-shell flex h-screen w-screen flex-col overflow-hidden bg-sp-canvas text-sp-text select-none"
+      className="relative sp-modern sp-quiet-window-shell flex h-screen w-screen flex-col overflow-hidden bg-sp-canvas text-sp-text"
       style={{ "--sp-font-size": `${shellFontSize}px` } as React.CSSProperties}
     >
       <DesktopWindowResizeHandles />
@@ -8926,6 +9262,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 newChatNonce={newChatNonce}
                 onActiveSessionChange={handleAgentActiveSessionChangeIsolated}
                 onSessionCreatedSnapshot={handleAgentSessionCreatedSnapshot}
+                onAgentSessionTruncated={handleAgentSessionTruncated}
                 onAgentSearchSettled={handleAgentSearchSettled}
                 onAgentSessionBatchSettled={handleAgentSessionBatchSettled}
                 onAgentActivityChange={handleAgentActivityChange}
@@ -9042,6 +9379,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setSettingsCategory("auth");
                   navigate("settings");
                 }}
+                onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
               />
             </div>
           )}
@@ -9325,6 +9663,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onCompanionStateChange={handleCompanionStateChange}
               onTriggerStandaloneCompanion={handleTriggerStandaloneCompanion}
               standaloneCompanionBusy={standaloneCompanionBusy}
+              onRequireRuntimeComponents={(missing, reason, onContinue) => {
+                setRuntimeComponentPrompt({
+                  open: true,
+                  missingComponents: missing,
+                  reason,
+                  onInstalledContinue: onContinue,
+                });
+              }}
             />
             </div>
           )}
@@ -9540,16 +9886,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               allKnownScenes
             );
             if (demBbox) {
-              await startDemDownloadBbox(
-                demBbox.west,
-                demBbox.east,
-                demBbox.south,
-                demBbox.north,
-                outputDir,
-                "COP30",
-                "auto",
-                true,
-              ).catch(() => {});
+              await runCompanionCop30DemWithPrompt(demBbox, outputDir, () => {
+                setTaskOutcomeNotice({
+                  tone: "neutral",
+                  text: "已同步创建 30m 参考 DEM 下载任务",
+                });
+              });
               void taskOverviewSource.refreshNow().catch(() => {});
             }
           }}
@@ -9584,6 +9926,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   await handleTriggerSearch({
                     forceDownload: true,
                     overrideOutputDir: cleanOut,
+                    overrideAutoConvertEllipsoid:
+                      typeof frozen?.auto_convert_ellipsoid === "boolean"
+                        ? frozen.auto_convert_ellipsoid
+                        : undefined,
                   });
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } finally {
@@ -9907,8 +10253,39 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
-              const res = await startOpticalDerivedClipOrMosaicTask(request);
+              let res;
+              try {
+                res = await startOpticalDerivedClipOrMosaicTask(request);
+              } catch (submitErr) {
+                const missing = detectMissingComponentsFromError(submitErr);
+                if (missing.length > 0) {
+                  setOpticalAoiClipSession((current) => current === session ? null : current);
+                  setRuntimeComponentPrompt({
+                    open: true,
+                    missingComponents: missing,
+                    reason: "optical_aoi_clip",
+                    onInstalledContinue: () => {
+                      setOpticalAoiClipSession(session);
+                    },
+                  });
+                  return;
+                }
+                throw submitErr;
+              }
               if (!res.ok) {
+                const missing = detectMissingComponentsFromError(res);
+                if (missing.length > 0) {
+                  setOpticalAoiClipSession((current) => current === session ? null : current);
+                  setRuntimeComponentPrompt({
+                    open: true,
+                    missingComponents: missing,
+                    reason: "optical_aoi_clip",
+                    onInstalledContinue: () => {
+                      setOpticalAoiClipSession(session);
+                    },
+                  });
+                  return;
+                }
                 throw new Error(res.error || translate("mapWorkbench.landsat.createFailed"));
               }
               setOpticalAoiClipSession((current) => current === session ? null : current);
@@ -10221,6 +10598,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setSettingsCategory("auth");
           navigate("settings");
         }}
+        onInstallRuntimeComponents={handleOpenRuntimePromptFromTask}
         onOpenFullPage={() => {
           setDownloadDrawerOpen(false);
           navigate("downloads");
@@ -10296,6 +10674,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         catalogSummary={guidedTourCatalogSummary}
         onStepEnter={handleGuidedTourStepEnter}
         onFinish={finishGuidedTour}
+      />
+
+      <RuntimeComponentPromptModal
+        open={Boolean(runtimeComponentPrompt?.open)}
+        missingComponents={runtimeComponentPrompt?.missingComponents ?? []}
+        reason={runtimeComponentPrompt?.reason ?? "dem_download_convert"}
+        fallbackActionLabel={runtimeComponentPrompt?.fallbackActionLabel}
+        onFallbackAction={runtimeComponentPrompt?.onFallbackAction}
+        onOpenRuntimeSettings={() => {
+          setRuntimeComponentPrompt(null);
+          setDownloadDrawerOpen(false);
+          setSettingsCategory("runtime_tools");
+          navigate("settings");
+        }}
+        onInstalledContinue={async () => {
+          const cb = runtimeComponentPrompt?.onInstalledContinue;
+          setRuntimeComponentPrompt(null);
+          if (cb) {
+            await cb();
+          }
+        }}
+        onClose={() => setRuntimeComponentPrompt(null)}
       />
     </div>
   );

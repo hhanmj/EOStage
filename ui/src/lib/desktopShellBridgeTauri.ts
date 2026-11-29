@@ -4828,6 +4828,16 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_plan_approve", { planId, snapshot, outputDir: outputDir ?? null }) as Promise<void>,
       planReject: (planId: string) =>
         dependencies.invoke("agent_plan_reject", { planId }) as Promise<void>,
+      questionAnswer: (
+        questionId: string,
+        answers: unknown[],
+        dismissed?: boolean,
+      ) =>
+        dependencies.invoke("agent_question_answer", {
+          questionId,
+          answers,
+          dismissed: Boolean(dismissed),
+        }) as Promise<{ ok: boolean; question_id: string; run_id?: string; status?: string }>,
       runCancel: (runId: string) =>
         dependencies.invoke("agent_run_cancel", { runId }) as Promise<boolean>,
       runsList: (sessionId: string) =>
@@ -4836,11 +4846,12 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_runs_open", { runId }) as Promise<AgentRunDetail>,
       sessionWork: (sessionId: string) =>
         dependencies.invoke("agent_session_work", { sessionId }) as Promise<AgentWorkItem[]>,
-      sessionTruncate: (sessionId: string, beforeSeq: number, restoreAoi?: boolean) =>
+      sessionTruncate: (sessionId: string, beforeSeq: number, restoreWorkspace?: boolean) =>
         dependencies.invoke("agent_session_truncate", {
           sessionId,
           beforeSeq,
-          restoreAoi: restoreAoi ?? true,
+          restoreAoi: restoreWorkspace ?? true,
+          restoreWorkspace: restoreWorkspace ?? true,
         }) as Promise<AgentSessionTruncateResult>,
       channelsGet: () => dependencies.invoke("agent_channels_get") as Promise<AgentChannelView[]>,
       channelsSave: (channel: AgentChannelSave) =>

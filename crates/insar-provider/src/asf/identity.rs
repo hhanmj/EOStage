@@ -101,9 +101,21 @@ fn merge_asset(target: &mut ProviderAsset, incoming: ProviderAsset) -> Result<()
     Ok(())
 }
 
-fn merge_product_assets(target: &mut SarProduct, incoming: SarProduct) -> Result<(), &'static str> {
+fn merge_product_assets(target: &mut SarProduct, mut incoming: SarProduct) -> Result<(), &'static str> {
     if let Some(reason) = product_conflict_reason(target, &incoming) {
         return Err(reason);
+    }
+    if target.flight_direction.is_none() {
+        target.flight_direction = incoming.flight_direction.take();
+    }
+    if target.relative_orbit.is_none() {
+        target.relative_orbit = incoming.relative_orbit;
+    }
+    if target.path.is_none() {
+        target.path = incoming.path;
+    }
+    if target.frame.is_none() {
+        target.frame = incoming.frame;
     }
     for asset in incoming.assets {
         let stable_key = asset

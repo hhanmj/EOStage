@@ -774,9 +774,157 @@ impl Default for LazyNativeGisEngine {
     }
 }
 
+/// Default per-user writable runtime root, aligned with `insar_application_service::default_store_path`
+/// parent directory (`<local_app_data>/EOStage`), used when optional runtime components cannot live beside
+/// a read-only application executable.
+pub fn default_user_runtime_root() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .map(|home| home.join("Library").join("Application Support"))
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(std::path::PathBuf::from)
+                            .map(|home| home.join(".local").join("share"))
+                    })
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("EOStage")
+}
+
 fn discovered_product_roots() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let executable_path = std::env::current_exe().ok()?;
-    discovered_product_roots_for_executable(&executable_path)
+    let env_override = std::env::var_os("INSAR_GIS_RUNTIME_ROOT")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let executable_path = std::env::current_exe().ok();
+    let user_data_root = default_user_runtime_root();
+    discovered_product_roots_with_candidates(
+        env_override.as_deref(),
+        executable_path.as_deref(),
+        Some(&user_data_root),
+    )
+}
+
+fn push_unique_path(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+fn discovered_product_roots_with_candidates(
+    env_override: Option<&Path>,
+    executable_path: Option<&Path>,
+    user_data_root: Option<&Path>,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let mut gis_candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut grid_candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Some(env_path) = env_override {
+        if env_path.file_name() == Some(std::ffi::OsStr::new("gis")) {
+            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
+            if let Some(parent) = env_path.parent() {
+                push_unique_path(&mut grid_candidates, parent.join("vertical-grids"));
+            }
+            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
+        } else {
+            push_unique_path(&mut gis_candidates, env_path.join("runtime/gis"));
+            push_unique_path(&mut gis_candidates, env_path.to_path_buf());
+            push_unique_path(&mut grid_candidates, env_path.join("runtime/vertical-grids"));
+            push_unique_path(&mut grid_candidates, env_path.join("runtime/gis/vertical-grids"));
+            push_unique_path(&mut grid_candidates, env_path.join("vertical-grids"));
+        }
+    }
+
+    if let Some(exe_path) = executable_path {
+        if let Some((exe_gis, exe_grids)) = discovered_product_roots_for_executable(exe_path) {
+            push_unique_path(&mut gis_candidates, exe_gis);
+            push_unique_path(&mut grid_candidates, exe_grids);
+        }
+        if let Some(product_root) = exe_path.parent() {
+            push_unique_path(&mut grid_candidates, product_root.join("runtime/vertical-grids"));
+            push_unique_path(&mut grid_candidates, product_root.join("runtime/gis/vertical-grids"));
+            if product_root.file_name() == Some(std::ffi::OsStr::new("MacOS")) {
+                if let Some(contents) = product_root.parent() {
+                    push_unique_path(
+                        &mut gis_candidates,
+                        contents.join("Resources/runtime/gis"),
+                    );
+                    push_unique_path(
+                        &mut grid_candidates,
+                        contents.join("Resources/runtime/vertical-grids"),
+                    );
+                    push_unique_path(
+                        &mut grid_candidates,
+                        contents.join("Resources/runtime/gis/vertical-grids"),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(user_root) = user_data_root {
+        push_unique_path(&mut gis_candidates, user_root.join("runtime/gis"));
+        push_unique_path(&mut grid_candidates, user_root.join("runtime/vertical-grids"));
+        push_unique_path(
+            &mut grid_candidates,
+            user_root.join("runtime/gis/vertical-grids"),
+        );
+    }
+
+    if gis_candidates.is_empty() {
+        return None;
+    }
+
+    let selected_gis_root = gis_candidates
+        .iter()
+        .find(|dir| dir.join("manifest.json").is_file())
+        .cloned()
+        .unwrap_or_else(|| gis_candidates[0].clone());
+
+    let sibling_grid = selected_gis_root
+        .parent()
+        .map(|parent| parent.join("vertical-grids"));
+    let child_grid = selected_gis_root.join("vertical-grids");
+    let selected_grid_root = sibling_grid
+        .filter(|dir| dir.join("manifest.json").is_file())
+        .or_else(|| {
+            if child_grid.join("manifest.json").is_file() {
+                Some(child_grid)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            grid_candidates
+                .into_iter()
+                .find(|dir| dir.join("manifest.json").is_file())
+        })
+        .unwrap_or_else(|| vertical_grid_root_for_runtime(&selected_gis_root));
+
+    Some((selected_gis_root, selected_grid_root))
 }
 
 fn discovered_product_roots_for_executable(
@@ -1398,6 +1546,64 @@ mod tests {
         let (unbundled_gis, _) = super::discovered_product_roots_for_executable(&unbundled_exe)
             .expect("unbundled exe should compute direct fallback without walking parents");
         assert_eq!(unbundled_gis, root.join("target/debug/deps/runtime/gis"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn product_discovery_supports_user_root_fallback_and_cross_dir_vertical_grids() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-cross-dir-discovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        let exe_dir = root.join("readonly_app");
+        let exe_path = exe_dir.join("EOStage.exe");
+        let user_root = root.join("user_local_app_data/EOStage");
+        let env_root = root.join("env_override");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::write(&exe_path, b"").unwrap();
+        fs::create_dir_all(user_root.join("runtime/gis")).unwrap();
+        fs::write(user_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        fs::create_dir_all(user_root.join("runtime/vertical-grids")).unwrap();
+        fs::write(user_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
+
+        // 1. Exe dir has no runtime/gis -> falls back cleanly to user_root/runtime/gis
+        let (gis_1, grid_1) = super::discovered_product_roots_with_candidates(
+            None,
+            Some(&exe_path),
+            Some(&user_root),
+        )
+        .expect("discovery should fall back to user runtime root");
+        assert_eq!(gis_1, user_root.join("runtime/gis"));
+        assert_eq!(grid_1, user_root.join("runtime/vertical-grids"));
+
+        // 2. Exe dir has runtime/gis ONLY, user_root has vertical-grids ONLY -> resolves cross-directory!
+        fs::create_dir_all(exe_dir.join("runtime/gis")).unwrap();
+        fs::write(exe_dir.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        let (gis_2, grid_2) = super::discovered_product_roots_with_candidates(
+            None,
+            Some(&exe_path),
+            Some(&user_root),
+        )
+        .expect("cross-dir discovery");
+        assert_eq!(gis_2, exe_dir.join("runtime/gis"));
+        assert_eq!(grid_2, user_root.join("runtime/vertical-grids"));
+
+        // 3. INSAR_GIS_RUNTIME_ROOT override preserves highest priority when present
+        fs::create_dir_all(env_root.join("runtime/gis")).unwrap();
+        fs::write(env_root.join("runtime/gis/manifest.json"), b"{}").unwrap();
+        fs::create_dir_all(env_root.join("runtime/vertical-grids")).unwrap();
+        fs::write(env_root.join("runtime/vertical-grids/manifest.json"), b"[]").unwrap();
+        let (gis_3, grid_3) = super::discovered_product_roots_with_candidates(
+            Some(&env_root),
+            Some(&exe_path),
+            Some(&user_root),
+        )
+        .expect("env override discovery");
+        assert_eq!(gis_3, env_root.join("runtime/gis"));
+        assert_eq!(grid_3, env_root.join("runtime/vertical-grids"));
 
         let _ = fs::remove_dir_all(&root);
     }

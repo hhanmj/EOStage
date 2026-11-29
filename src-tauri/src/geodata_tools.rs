@@ -106,9 +106,22 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
             }
         }
     }
+    let user_grids = insar_gis::default_user_runtime_root().join("runtime/vertical-grids");
     for cand in candidates {
         if cand.join("manifest.json").is_file() {
-            if let Ok(engine) = LazyNativeGisEngine::from_product_root(&cand) {
+            let sibling_grids = cand
+                .parent()
+                .map(|p| p.join("vertical-grids"))
+                .filter(|p| p.join("manifest.json").is_file());
+            let child_grids = cand.join("vertical-grids");
+            let selected_grids = sibling_grids
+                .or_else(|| child_grids.join("manifest.json").is_file().then_some(child_grids))
+                .or_else(|| user_grids.join("manifest.json").is_file().then_some(user_grids.clone()));
+            let res = match selected_grids {
+                Some(grids) => LazyNativeGisEngine::from_product_roots(&cand, grids),
+                None => LazyNativeGisEngine::from_product_root(&cand),
+            };
+            if let Ok(engine) = res {
                 return engine;
             }
         }

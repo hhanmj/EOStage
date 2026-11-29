@@ -2303,7 +2303,7 @@ export function ModelChannelsSettingsTab({
         className="sticky top-0 z-10 bg-sp-surface eo-settings-page-header pb-2"
       >
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h2 className="text-lg font-semibold text-sp-text">
+          <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
             {t("settings.categories.models")}
           </h2>
         </div>
@@ -3350,11 +3350,6 @@ export function ModelChannelsSettingsTab({
                             aria-label={t("settings.channels.apiKeyHintLabel")}
                           />
                         </HoverHintLabel>
-                        {draft.key_ready && (
-                          <span className="ml-auto eo-settings-badge">
-                            {t("settings.accounts.saved")}
-                          </span>
-                        )}
                       </div>
                       <div className="relative">
                         <input

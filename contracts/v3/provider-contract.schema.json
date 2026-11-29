@@ -6832,6 +6832,90 @@
         }
       }
     },
+    "AgentQuestionStatus": {
+      "type": "string",
+      "enum": [
+        "waiting",
+        "answered",
+        "dismissed",
+        "superseded",
+        "cancelled"
+      ]
+    },
+    "AgentQuestionItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "question_zh",
+        "options"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "header_zh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "question_zh": {
+          "type": "string",
+          "minLength": 1
+        },
+        "multi_select": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_custom": {
+          "type": "boolean",
+          "default": true
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AgentQuestionOption"
+          }
+        }
+      }
+    },
+    "AgentQuestionAnswer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question_id"
+      ],
+      "properties": {
+        "question_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "labels_zh": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "custom_text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      }
+    },
     "AgentQuestionCardPayload": {
       "type": "object",
       "additionalProperties": false,
@@ -6845,15 +6929,69 @@
           "type": "string",
           "minLength": 1
         },
+        "question_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "title_zh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "question_zh": {
           "type": "string",
           "minLength": 1
+        },
+        "multi_select": {
+          "type": "boolean",
+          "default": false
+        },
+        "allow_custom": {
+          "type": "boolean",
+          "default": true
         },
         "options": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/AgentQuestionOption"
           }
+        },
+        "status": {
+          "$ref": "#/$defs/AgentQuestionStatus",
+          "x-insar-nullable": true,
+          "default": null
+        },
+        "questions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AgentQuestionItem"
+          },
+          "default": null
+        },
+        "answers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/AgentQuestionAnswer"
+          },
+          "default": null
+        },
+        "answer_summary_zh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       }
     },

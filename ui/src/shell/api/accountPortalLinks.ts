@@ -24,6 +24,7 @@ export interface AccountPortalLinkSpec {
   target: AccountPortalTarget;
   url: string;
   readonly label: string;
+  readonly shortLabel?: string;
 }
 
 /**
@@ -65,6 +66,9 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     get label() {
       return t("accounts.portalLinks.earthdataToken");
     },
+    get shortLabel() {
+      return t("accounts.portalLinks.earthdataTokenShort");
+    },
   },
   bhoonidhi: {
     target: "bhoonidhi",
@@ -100,6 +104,9 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     get label() {
       return t("accounts.portalLinks.usgsToken");
     },
+    get shortLabel() {
+      return t("accounts.portalLinks.usgsTokenShort");
+    },
   },
   gacos: {
     target: "gacos",
@@ -128,6 +135,9 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     get label() {
       return t("accounts.portalLinks.opentopographyKey");
     },
+    get shortLabel() {
+      return t("accounts.portalLinks.opentopographyKeyShort");
+    },
   },
   gee: {
     target: "gee",
@@ -142,6 +152,9 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     get label() {
       return t("accounts.portalLinks.geeProjectId");
     },
+    get shortLabel() {
+      return t("accounts.portalLinks.geeProjectIdShort");
+    },
   },
   gee_service_account: {
     target: "gee_service_account",
@@ -149,12 +162,18 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     get label() {
       return t("accounts.portalLinks.geeServiceAccount");
     },
+    get shortLabel() {
+      return t("accounts.portalLinks.geeServiceAccountShort");
+    },
   },
   gee_oauth_token: {
     target: "gee_oauth_token",
     url: "https://developers.google.com/earth-engine/guides/auth",
     get label() {
       return t("accounts.portalLinks.geeOauthToken");
+    },
+    get shortLabel() {
+      return t("accounts.portalLinks.geeOauthTokenShort");
     },
   },
 };

@@ -295,3 +295,103 @@ fn agent_task_tools_create_control_and_read_back_by_frozen_event_id() {
     service.shutdown().unwrap();
     let _ = fs::remove_dir_all(output);
 }
+
+#[test]
+fn application_batch_page_projects_sentinel1_orbital_metadata_without_exposing_payload() {
+    let db = TempStore::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    let mut s1_meta = Map::new();
+    s1_meta.insert("flight_direction".to_owned(), json!("ascending"));
+    s1_meta.insert("path".to_owned(), json!(128));
+    s1_meta.insert("frame".to_owned(), json!(74));
+    s1_meta.insert("polarization".to_owned(), json!("VV+VH"));
+    s1_meta.insert("beam_mode".to_owned(), json!("IW"));
+    s1_meta.insert("processing_level".to_owned(), json!("SLC"));
+    s1_meta.insert("platform".to_owned(), json!("Sentinel-1A"));
+    let mut s1_payload = Map::new();
+    s1_payload.insert("file_size_remote".to_owned(), json!(4793296860_u64));
+    s1_payload.insert(
+        "download_url".to_owned(),
+        json!("https://datapool.asf.alaska.edu/SLC/SA/S1A.zip"),
+    );
+
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "s1-batch".to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                created_at: "2026-10-20T00:00:00Z".to_owned(),
+                aoi_name: "安徽省阜阳市".to_owned(),
+                aoi_geojson: Some(aoi()),
+                query: json!({"logical_dataset": "sar.sentinel1"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                search_stats: None,
+                candidates: vec![
+                    SnapshotItem {
+                        item_id: "s1-asc-1".to_owned(),
+                        provider_id: "asf.catalog".to_owned(),
+                        display_name: "S1A_IW_SLC__1SDV_1.zip".to_owned(),
+                        acquisition_datetime: Some("2026-10-18T11:06:26Z".to_owned()),
+                        footprint_geojson: None,
+                        metadata: s1_meta,
+                        payload: s1_payload,
+                        asset_access: None,
+                        execution_policy: None,
+                    },
+                    SnapshotItem {
+                        item_id: "s1-nodir-2".to_owned(),
+                        provider_id: "asf.catalog".to_owned(),
+                        display_name: "S1A_IW_SLC__1SDV_2.zip".to_owned(),
+                        acquisition_datetime: Some("2026-10-19T11:06:26Z".to_owned()),
+                        footprint_geojson: None,
+                        metadata: Map::new(),
+                        payload: Map::new(),
+                        asset_access: None,
+                        execution_policy: None,
+                    },
+                ],
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "s1-batch".to_owned(),
+                checked_item_ids: vec![],
+                page_index: 0,
+                page_size: 24,
+                revision: 0,
+            },
+            activate_workbench: true,
+        })
+        .unwrap();
+    drop(store);
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog(fixture())),
+        Arc::new(HeldWorker),
+    ));
+    let mut port = HostPort::new(AgentApplication(Arc::clone(&service)));
+    let batch = read(
+        &mut port,
+        "application_batch_page",
+        json!({"batch_id": "s1-batch", "revision": 0, "page": 0, "page_size": 10}),
+    );
+
+    let first = &batch["items"][0];
+    assert_eq!(first["flight_direction"], "ASCENDING");
+    assert_eq!(first["relative_orbit"], 128);
+    assert_eq!(first["frame"], 74);
+    assert_eq!(first["polarization"], "VV+VH");
+    assert_eq!(first["beam_mode"], "IW");
+    assert_eq!(first["processing_level"], "SLC");
+    assert_eq!(first["platform"], "Sentinel-1A");
+    assert_eq!(first["size_bytes"], 4793296860_u64);
+    assert!(first.get("payload").is_none());
+    assert!(first.get("download_url").is_none());
+
+    let second = &batch["items"][1];
+    assert!(second.get("flight_direction").is_none(), "missing metadata must not be fabricated");
+    service.shutdown().unwrap();
+}

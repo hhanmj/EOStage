@@ -291,88 +291,95 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
     <div className="space-y-4">
       <div className="eo-settings-card">
         <div className="eo-settings-card-content">
-          {/* 行 1：当前路径与选择目录 */}
+          {/* 统一存储目录配置行（消除路径文本与输入框上下重复展示） */}
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <h4 className="text-[13px] font-normal text-sp-text">{t("settings.storage.title")}</h4>
-                <div
-                  title={storageRootPath?.trim() || undefined}
-                  className="font-mono text-xs text-sp-text-secondary [overflow-wrap:anywhere] select-all"
-                >
-                  {storageRootPath?.trim()
-                    ? storageRootPath
-                        .trim()
-                        .split(/([/\\])/)
-                        .map((seg, i) => (
-                          <React.Fragment key={i}>
-                            {seg}
-                            {(seg === "/" || seg === "\\") && <wbr />}
-                          </React.Fragment>
-                        ))
-                    : t("settings.storage.unconfiguredPath")}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <h4 className="text-[14px] font-normal text-sp-text">{t("settings.storage.title")}</h4>
+                  <div className="text-[12.5px] text-sp-text-secondary">
+                    {onSaveStoragePath
+                      ? t("settings.storage.customPath")
+                      : storageRootPath?.trim()
+                        ? storageRootPath
+                            .trim()
+                            .split(/([/\\])/)
+                            .map((seg, i) => (
+                              <React.Fragment key={i}>
+                                {seg}
+                                {(seg === "/" || seg === "\\") && <wbr />}
+                              </React.Fragment>
+                            ))
+                        : t("settings.storage.unconfiguredPath")}
+                  </div>
                 </div>
+                {onChangeStoragePath && !onSaveStoragePath && (
+                  <button
+                    type="button"
+                    onClick={onChangeStoragePath}
+                    disabled={busy || savingText}
+                    className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>{t("settings.storage.pickLocation")}</span>
+                  </button>
+                )}
               </div>
-              {onChangeStoragePath && (
-                <button
-                  type="button"
-                  onClick={onChangeStoragePath}
-                  disabled={busy || savingText}
-                  className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  <span>{t("settings.storage.pickLocation")}</span>
-                </button>
+
+              {onSaveStoragePath && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={textInput}
+                    title={textInput.trim() || undefined}
+                    onChange={(e) => {
+                      setTextInput(e.target.value);
+                      setValidationError(null);
+                      setSavedSuccess(false);
+                    }}
+                    disabled={busy || savingText}
+                    placeholder={t("settings.storage.pathPlaceholder")}
+                    className="eo-settings-input min-w-0 flex-1 font-mono"
+                  />
+                  {onChangeStoragePath && (
+                    <button
+                      type="button"
+                      onClick={onChangeStoragePath}
+                      disabled={busy || savingText}
+                      className="eo-settings-btn-secondary h-8 shrink-0 disabled:opacity-50"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>{t("settings.storage.pickLocation")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleSave()}
+                    disabled={busy || savingText || textInput.trim() === (storageRootPath || "").trim()}
+                    aria-busy={savingText}
+                    className="eo-settings-btn-primary h-8 min-w-[92px] justify-center shrink-0 disabled:opacity-50"
+                  >
+                    {showSavingSpinner ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        <span>{t("settings.storage.savePath")}</span>
+                      </>
+                    ) : savedSuccess ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-sp-status-success shrink-0 sp-check-morph-in" />
+                        <span>{t("settings.storage.saved")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Save className="h-3.5 w-3.5 shrink-0" />
+                        <span>{t("settings.storage.savePath")}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               )}
             </div>
           </div>
-
-          {/* 行 2：自定义路径输入与保存 */}
-          {onSaveStoragePath && (
-            <div className="eo-settings-card-row border-t border-sp-divider">
-              <div className="text-[12.5px] text-sp-text-secondary">
-                {t("settings.storage.customPath")}
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={textInput}
-                  onChange={(e) => {
-                    setTextInput(e.target.value);
-                    setValidationError(null);
-                    setSavedSuccess(false);
-                  }}
-                  disabled={busy || savingText}
-                  placeholder={t("settings.storage.pathPlaceholder")}
-                  className="eo-settings-input flex-1 font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={busy || savingText || textInput.trim() === (storageRootPath || "").trim()}
-                  aria-busy={savingText}
-                  className="eo-settings-btn-primary h-8 min-w-[92px] justify-center shrink-0 disabled:opacity-50"
-                >
-                  {showSavingSpinner ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                      <span>{t("settings.storage.savePath")}</span>
-                    </>
-                  ) : savedSuccess ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-sp-status-success shrink-0 sp-check-morph-in" />
-                      <span>{t("settings.storage.saved")}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Save className="h-3.5 w-3.5 shrink-0" />
-                      <span>{t("settings.storage.savePath")}</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          )}
 
           {validationError && (
             <div className="mx-3 mb-2 flex items-center gap-2 rounded-sp-sm bg-sp-danger-bg/40 border border-sp-danger-text/20 p-3 text-xs text-sp-danger-text">
@@ -397,9 +404,9 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
       <div data-testid="storage-cache-card" className="eo-settings-card">
         <div className="eo-settings-card-content">
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center justify-between gap-3">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
-                <h4 className="text-[13px] font-semibold text-sp-text">{t("settings.storage.cache.title")}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{t("settings.storage.cache.title")}</h4>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button

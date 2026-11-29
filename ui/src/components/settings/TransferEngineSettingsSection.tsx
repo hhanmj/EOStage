@@ -434,9 +434,9 @@ export function TransferEngineSettingsSection({
         <div className="eo-settings-card-content">
           {/* Tier 1. Global Maximum Concurrent Tasks (unified SAR / Optical / DEM / Orbit) */}
           <div className="eo-settings-card-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">{copy.tier1Title}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{copy.tier1Title}</h4>
                 <p className="text-[12.5px] text-sp-text-secondary">{copy.tier1Desc}</p>
               </div>
               <div
@@ -458,7 +458,7 @@ export function TransferEngineSettingsSection({
                       onClick={() => {
                         void commitTier1Tasks(count);
                       }}
-                      className="eo-segmented-pill h-[26px] px-2.5 text-[12px] cursor-pointer disabled:opacity-50"
+                      className="eo-segmented-pill h-[26px] px-2 text-[12px] cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       <span>
                         {count} {copy.tier1Suffix}
@@ -474,7 +474,7 @@ export function TransferEngineSettingsSection({
           <div className="eo-settings-card-row border-t border-sp-divider">
             <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">
+                <h4 className="text-[14px] font-normal text-sp-text">
                   {copy.smartConcurrencyTitle}
                 </h4>
                 <p className="text-[12.5px] text-sp-text-secondary">
@@ -506,9 +506,9 @@ export function TransferEngineSettingsSection({
 
           {/* Tier 2. Multi-Segment Range Connections */}
           <div className="eo-settings-card-row border-t border-sp-divider">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">{copy.segmentsTitle}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{copy.segmentsTitle}</h4>
                 <p className="text-[12.5px] text-sp-text-secondary">{copy.segmentsDesc}</p>
               </div>
               <div
@@ -534,7 +534,7 @@ export function TransferEngineSettingsSection({
                           copy.segmentsUpdated(count),
                         )
                       }
-                      className="eo-segmented-pill h-[26px] px-2.5 text-[12px] cursor-pointer disabled:opacity-50"
+                      className="eo-segmented-pill h-[26px] px-2.5 text-[12px] cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       <span>
                         {count} {copy.segmentsSuffix}
@@ -548,9 +548,9 @@ export function TransferEngineSettingsSection({
 
           {/* Tier 3. Satellite Tile & GEE Chunked Concurrency */}
           <div className="eo-settings-card-row border-t border-sp-divider">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">{copy.tileChunkTitle}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{copy.tileChunkTitle}</h4>
                 <p className="text-[12.5px] text-sp-text-secondary">{copy.tileChunkDesc}</p>
               </div>
               <div
@@ -576,7 +576,7 @@ export function TransferEngineSettingsSection({
                           copy.tileConcurrencyUpdated(count),
                         )
                       }
-                      className="eo-segmented-pill h-[26px] px-2.5 text-[12px] cursor-pointer disabled:opacity-50"
+                      className="eo-segmented-pill h-[26px] px-2.5 text-[12px] cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       <span>
                         {count} {copy.tileChunkSuffix}
@@ -590,9 +590,9 @@ export function TransferEngineSettingsSection({
 
           {/* 2b. Live-Adjustable Global File Download Speed Limit */}
           <div className="eo-settings-card-row border-t border-sp-divider" data-testid="transfer-speed-limit-row">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">{copy.speedLimitTitle}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{copy.speedLimitTitle}</h4>
                 <p className="text-[12.5px] text-sp-text-secondary">{copy.speedLimitDesc}</p>
               </div>
               <div
@@ -666,7 +666,7 @@ export function TransferEngineSettingsSection({
           <div className="eo-settings-card-row border-t border-sp-divider">
             <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">
+                <h4 className="text-[14px] font-normal text-sp-text">
                   {copy.stallReconnectTitle}
                 </h4>
                 <p className="text-[12.5px] text-sp-text-secondary">
@@ -698,9 +698,9 @@ export function TransferEngineSettingsSection({
 
           {/* 4. Unified 3-Mode SSD Staging Control + Staging Directory */}
           <div className="eo-settings-card-row border-t border-sp-divider">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <h4 className="text-[13px] font-normal text-sp-text">{copy.ssdModeTitle}</h4>
+                <h4 className="text-[14px] font-normal text-sp-text">{copy.ssdModeTitle}</h4>
                 <p className="text-[12.5px] text-sp-text-secondary">{copy.ssdModeDesc}</p>
               </div>
               <div

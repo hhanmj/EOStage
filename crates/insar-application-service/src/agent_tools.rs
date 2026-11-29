@@ -8,8 +8,8 @@ use insar_agent::{
     session::{HostError, StoreAccess},
 };
 use insar_core::{
-    AgentWorkingAoiSetInput, StoreTaskCommand, StoreTaskPageRequest, StoreUpdateTaskRequest,
-    TaskStateCommandKind, TypedError, UnifiedSearchRequest,
+    AgentWorkingAoiSetInput, SnapshotItem, StoreTaskCommand, StoreTaskPageRequest,
+    StoreUpdateTaskRequest, TaskStateCommandKind, TypedError, UnifiedSearchRequest,
 };
 use insar_store::{StoreTaskEventPageRequest, StoreWorkbenchPageRequest, TaskStore};
 use serde_json::{json, Map, Value};
@@ -48,6 +48,145 @@ fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, ErrorClass> {
 }
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn normalize_flight_direction_str(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "A" | "ASC" | "ASCENDING" => Some("ASCENDING"),
+        "D" | "DESC" | "DESCENDING" => Some("DESCENDING"),
+        _ => None,
+    }
+}
+
+fn item_meta_str<'a>(item: &'a SnapshotItem, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        item.metadata
+            .get(*key)
+            .or_else(|| item.payload.get(*key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn parse_i64_value(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|v| i64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn parse_u64_value(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|v| u64::try_from(v).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn item_meta_i64(item: &SnapshotItem, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        item.metadata
+            .get(*key)
+            .or_else(|| item.payload.get(*key))
+            .and_then(parse_i64_value)
+    })
+}
+
+fn item_size_bytes(item: &SnapshotItem) -> Option<u64> {
+    if let Some(expected) = item
+        .asset_access
+        .as_ref()
+        .and_then(|access| access.expected_size_bytes)
+    {
+        return Some(expected);
+    }
+    for key in ["size_bytes", "file_size_remote"] {
+        if let Some(bytes) = item
+            .metadata
+            .get(key)
+            .or_else(|| item.payload.get(key))
+            .and_then(parse_u64_value)
+        {
+            return Some(bytes);
+        }
+    }
+    let asset_entry_bytes = |entry: &Value| -> Option<u64> {
+        let obj = entry.as_object()?;
+        ["size_bytes", "bytes", "file_size", "file:size"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(parse_u64_value))
+    };
+    for assets in [item.metadata.get("assets"), item.payload.get("assets")]
+        .into_iter()
+        .flatten()
+    {
+        let mut total: u64 = 0;
+        let mut any = false;
+        match assets {
+            Value::Array(entries) => {
+                for entry in entries {
+                    if let Some(bytes) = asset_entry_bytes(entry) {
+                        total = total.saturating_add(bytes);
+                        any = true;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for entry in map.values() {
+                    if let Some(bytes) = asset_entry_bytes(entry) {
+                        total = total.saturating_add(bytes);
+                        any = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if any {
+            return Some(total);
+        }
+    }
+    None
+}
+
+fn batch_page_item_summary(item: &SnapshotItem) -> Value {
+    let mut map = Map::new();
+    map.insert("item_id".to_owned(), Value::String(item.item_id.clone()));
+    map.insert(
+        "display_name".to_owned(),
+        Value::String(item.display_name.clone()),
+    );
+    map.insert(
+        "acquisition_datetime".to_owned(),
+        item.acquisition_datetime
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    );
+    if let Some(dir) = item_meta_str(item, &["flight_direction", "orbit_direction"])
+        .and_then(normalize_flight_direction_str)
+    {
+        map.insert(
+            "flight_direction".to_owned(),
+            Value::String(dir.to_owned()),
+        );
+    }
+    if let Some(orbit) =
+        item_meta_i64(item, &["relative_orbit", "path", "path_number", "track_number"])
+    {
+        map.insert("relative_orbit".to_owned(), Value::from(orbit));
+    }
+    if let Some(frame) = item_meta_i64(item, &["frame", "frame_number"]) {
+        map.insert("frame".to_owned(), Value::from(frame));
+    }
+    for key in ["polarization", "beam_mode", "processing_level", "platform"] {
+        if let Some(val) = item_meta_str(item, &[key]) {
+            map.insert(key.to_owned(), Value::String(val.to_owned()));
+        }
+    }
+    if let Some(size_bytes) = item_size_bytes(item) {
+        map.insert("size_bytes".to_owned(), Value::from(size_bytes));
+    }
+    Value::Object(map)
 }
 
 /// Desktop composition of the Agent `HostPort`. Cloning shares the same service.
@@ -702,7 +841,7 @@ impl UnifiedApplication for AgentApplication {
                 page_size: u64::from(page_size),
             })
             .map_err(service_error)?;
-        // Provider payloads stay in the Store; the model sees identity and state.
+        // Provider payloads stay in the Store; the model sees normalized scalar identity and orbital metadata.
         Ok(json!({
             // Citation evidence key for a frozen batch the run actually read.
             "search_batch_id": page.batch_id,
@@ -711,11 +850,7 @@ impl UnifiedApplication for AgentApplication {
             "page": page.page,
             "page_size": page.page_size,
             "total_count": page.total_count,
-            "items": page.items.iter().map(|item| json!({
-                "item_id": item.item_id,
-                "display_name": item.display_name,
-                "acquisition_datetime": item.acquisition_datetime,
-            })).collect::<Vec<_>>(),
+            "items": page.items.iter().map(batch_page_item_summary).collect::<Vec<_>>(),
             "rows": page.rows,
         }))
     }

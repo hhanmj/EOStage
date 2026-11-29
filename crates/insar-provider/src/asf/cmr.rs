@@ -151,16 +151,152 @@ pub fn cmr_entry_to_feature(entry: &Map<String, Value>) -> Option<AsfRawFeature>
             Value::Number(Number::from(frame)),
         );
     }
-    if let Some(direction) = attribute(
+    let direction = attribute(
         &attributes,
         &["ascendingdescending", "flightdirection", "orbitdirection"],
     )
     .and_then(|value| text_value(Some(value)))
-    .and_then(normalize_direction)
-    {
+    .or_else(|| {
+        text_value(
+            entry
+                .get("orbit_direction")
+                .or_else(|| entry.get("flight_direction"))
+                .or_else(|| entry.get("flightDirection"))
+                .or_else(|| entry.get("orbitDirection")),
+        )
+    })
+    .and_then(normalize_direction);
+    if let Some(direction) = direction {
         properties.insert("flightDirection".to_string(), Value::String(direction));
     }
     let geometry = polygon_geometry(entry);
+    Some(AsfRawFeature {
+        r#type: "Feature".to_string(),
+        properties,
+        geometry,
+    })
+}
+
+pub fn cmr_umm_item_to_feature(item: &Map<String, Value>) -> Option<AsfRawFeature> {
+    let umm = item.get("umm").and_then(Value::as_object).unwrap_or(item);
+    let meta = item.get("meta").and_then(Value::as_object);
+    let producer_granule_id = umm
+        .get("DataGranule")
+        .and_then(Value::as_object)
+        .and_then(|dg| dg.get("Identifiers"))
+        .and_then(Value::as_array)
+        .and_then(|ids| {
+            ids.iter().find_map(|entry| {
+                let obj = entry.as_object()?;
+                let kind = obj.get("IdentifierType").and_then(Value::as_str)?;
+                (kind == "ProducerGranuleId")
+                    .then(|| text_value(obj.get("Identifier")))
+                    .flatten()
+            })
+        });
+    let mut source = producer_granule_id
+        .or_else(|| text_value(umm.get("GranuleUR")))
+        .or_else(|| meta.and_then(|m| text_value(m.get("native-id"))))
+        .or_else(|| text_value(item.get("title")))
+        .or_else(|| text_value(item.get("id")))?;
+    if let Some(stripped) = source.strip_suffix(".zip") {
+        source = stripped.to_string();
+    }
+    if let Some(stripped) = source.strip_suffix("-SLC") {
+        source = stripped.to_string();
+    }
+    if parse_sentinel1_identifier(&source).is_err() {
+        if let Some((prefix, _)) = source.rsplit_once("-GRD") {
+            source = prefix.to_string();
+        }
+    }
+    let parsed = parse_sentinel1_identifier(&source).ok()?;
+    let attributes = attribute_map(item);
+    let mut properties = Map::from_iter([("sceneName".to_string(), Value::String(source))]);
+
+    if let Some(url) = umm_feature_url(umm).or_else(|| feature_url(item)) {
+        properties.insert("url".to_string(), Value::String(url));
+    }
+    if let Some(bytes) = umm_archive_bytes(umm)
+        .or_else(|| {
+            attribute(&attributes, &["bytes", "filesize", "size"]).and_then(unsigned_value)
+        })
+        .or_else(|| {
+            item.get("granule_size")
+                .and_then(numeric_value)
+                .map(|mb| (mb.trunc().max(0.0) as u64).saturating_mul(1024 * 1024))
+        })
+    {
+        properties.insert("bytes".to_string(), Value::Number(Number::from(bytes)));
+    }
+    let remote_orbit = umm
+        .get("OrbitCalculatedSpatialDomains")
+        .and_then(Value::as_array)
+        .and_then(|domains| domains.first())
+        .and_then(Value::as_object)
+        .and_then(|domain| {
+            domain
+                .get("OrbitNumber")
+                .or_else(|| domain.get("orbit_number"))
+        })
+        .and_then(unsigned_value);
+    if let Some(orbit) = remote_orbit {
+        properties.insert("orbit".to_string(), Value::Number(Number::from(orbit)));
+    }
+    let path = attribute(
+        &attributes,
+        &["pathnumber", "path", "relativeorbit", "relativeorbitnumber"],
+    )
+    .and_then(unsigned_value)
+    .or_else(|| {
+        sentinel1_relative_orbit(
+            &parsed.platform,
+            remote_orbit.or(Some(parsed.absolute_orbit)),
+        )
+        .map(u64::from)
+    });
+    if let Some(path) = path {
+        properties.insert("pathNumber".to_string(), Value::Number(Number::from(path)));
+    }
+    if let Some(frame) =
+        attribute(&attributes, &["framenumber", "frame", "frameid"]).and_then(unsigned_value)
+    {
+        properties.insert(
+            "frameNumber".to_string(),
+            Value::Number(Number::from(frame)),
+        );
+    }
+    let direction = attribute(
+        &attributes,
+        &["ascendingdescending", "flightdirection", "orbitdirection"],
+    )
+    .and_then(|value| text_value(Some(value)))
+    .or_else(|| {
+        text_value(
+            umm.get("orbit_direction")
+                .or_else(|| umm.get("flight_direction"))
+                .or_else(|| umm.get("flightDirection"))
+                .or_else(|| umm.get("orbitDirection")),
+        )
+    })
+    .and_then(normalize_direction);
+    if let Some(direction) = direction {
+        properties.insert("flightDirection".to_string(), Value::String(direction));
+    }
+    if let Some(range) = umm
+        .get("TemporalExtent")
+        .and_then(Value::as_object)
+        .and_then(|te| te.get("RangeDateTime"))
+        .and_then(Value::as_object)
+    {
+        if let Some(start) = text_value(range.get("BeginningDateTime")) {
+            properties.insert("startTime".to_string(), Value::String(start));
+        }
+        if let Some(stop) = text_value(range.get("EndingDateTime")) {
+            properties.insert("stopTime".to_string(), Value::String(stop));
+        }
+    }
+    let geometry = umm_polygon_geometry(umm).or_else(|| polygon_geometry(item));
     Some(AsfRawFeature {
         r#type: "Feature".to_string(),
         properties,
@@ -283,14 +419,136 @@ fn attribute<'a>(attributes: &'a Map<String, Value>, names: &[&str]) -> Option<&
 }
 
 fn normalize_direction(value: String) -> Option<String> {
-    let value = value.to_ascii_uppercase();
-    if value.starts_with("ASC") {
-        Some("ASCENDING".to_string())
-    } else if value.starts_with("DESC") {
-        Some("DESCENDING".to_string())
-    } else {
-        None
+    match value.trim().to_ascii_uppercase().as_str() {
+        "A" => Some("ASCENDING".to_string()),
+        "D" => Some("DESCENDING".to_string()),
+        upper if upper.starts_with("ASC") => Some("ASCENDING".to_string()),
+        upper if upper.starts_with("DESC") => Some("DESCENDING".to_string()),
+        _ => None,
     }
+}
+
+fn umm_feature_url(umm: &Map<String, Value>) -> Option<String> {
+    let urls = umm.get("RelatedUrls")?.as_array()?;
+    let mut fallback_https = None;
+    for item in urls.iter().filter_map(Value::as_object) {
+        let Some(locator) = item.get("URL").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !locator.starts_with("https://") {
+            continue;
+        }
+        let relation = item
+            .get("Type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        if matches!(relation.as_str(), "GET DATA" | "GET DATA VIA DIRECT ACCESS") {
+            if locator.to_ascii_lowercase().ends_with(".zip") {
+                return Some(locator.to_string());
+            }
+            if fallback_https.is_none() {
+                fallback_https = Some(locator.to_string());
+            }
+        }
+    }
+    fallback_https
+}
+
+fn umm_archive_bytes(umm: &Map<String, Value>) -> Option<u64> {
+    let archives = umm
+        .get("DataGranule")?
+        .as_object()?
+        .get("ArchiveAndDistributionInformation")?
+        .as_array()?;
+    for archive in archives.iter().filter_map(Value::as_object) {
+        if let Some(size_bytes) = archive.get("SizeInBytes").and_then(unsigned_value) {
+            if size_bytes > 0 {
+                return Some(size_bytes);
+            }
+        }
+    }
+    for archive in archives.iter().filter_map(Value::as_object) {
+        if let Some(size) = archive.get("Size").and_then(numeric_value) {
+            let unit = archive
+                .get("SizeUnit")
+                .and_then(Value::as_str)
+                .unwrap_or("MB")
+                .trim()
+                .to_ascii_uppercase();
+            let multiplier = match unit.as_str() {
+                "KB" => 1024.0,
+                "MB" => 1024.0 * 1024.0,
+                "GB" => 1024.0 * 1024.0 * 1024.0,
+                _ => 1024.0 * 1024.0,
+            };
+            let bytes = (size.max(0.0) * multiplier).round() as u64;
+            if bytes > 0 {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn umm_polygon_geometry(umm: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let polygons = umm
+        .get("SpatialExtent")?
+        .as_object()?
+        .get("HorizontalSpatialDomain")?
+        .as_object()?
+        .get("Geometry")?
+        .as_object()?
+        .get("GPolygons")?
+        .as_array()?;
+    let mut rings = Vec::new();
+    for polygon in polygons.iter().filter_map(Value::as_object) {
+        let Some(points) = polygon
+            .get("Boundary")
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("Points"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut ring = points
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|point| {
+                let lat = point.get("Latitude").and_then(numeric_value)?;
+                let lon = point.get("Longitude").and_then(numeric_value)?;
+                ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon))
+                    .then(|| vec![Value::from(lon), Value::from(lat)])
+            })
+            .collect::<Vec<_>>();
+        if ring.len() >= 3 {
+            if ring.first() != ring.last() {
+                ring.push(ring[0].clone());
+            }
+            rings.push(Value::Array(ring.into_iter().map(Value::Array).collect()));
+        }
+    }
+    if rings.is_empty() {
+        return None;
+    }
+    let (kind, coordinates) = if rings.len() == 1 {
+        ("Polygon", Value::Array(rings))
+    } else {
+        (
+            "MultiPolygon",
+            Value::Array(
+                rings
+                    .into_iter()
+                    .map(|ring| Value::Array(vec![ring]))
+                    .collect(),
+            ),
+        )
+    };
+    Some(Map::from_iter([
+        ("type".to_string(), Value::String(kind.to_string())),
+        ("coordinates".to_string(), coordinates),
+    ]))
 }
 
 fn polygon_geometry(entry: &Map<String, Value>) -> Option<Map<String, Value>> {

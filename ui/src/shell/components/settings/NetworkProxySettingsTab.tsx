@@ -53,7 +53,6 @@ export function NetworkProxySettingsTab() {
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<SaveToast>(null);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -182,7 +181,6 @@ export function NetworkProxySettingsTab() {
         lastSavedSignatureRef.current = signature;
         setLoadError(null);
         const okMsg = t("settings.network.autoSaved");
-        setSaveSuccessMsg(okMsg);
         showToast("success", okMsg);
       } catch (err: any) {
         const errMsg = t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") });
@@ -255,7 +253,7 @@ export function NetworkProxySettingsTab() {
       <div className="eo-settings-page-header">
         <div className="flex min-w-0 flex-1 flex-col gap-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <h2 className="text-[17px] font-semibold text-sp-text tracking-[-0.015em]">
+            <h2 className="text-[24px] font-bold text-sp-text tracking-[-0.02em] leading-tight">
               {t("settings.network.title")}
             </h2>
             {Boolean(import.meta.env?.DEV && isFixtureBackend()) && (
@@ -277,15 +275,15 @@ export function NetworkProxySettingsTab() {
 
       {/* 1. 全局模式选择 (点击即自动保存生效，无需手动保存按钮) */}
       <div className="eo-settings-section">
-        <h3 className="text-[14px] font-semibold text-sp-text">{t("settings.network.modeTitle")}</h3>
+        <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.network.modeTitle")}</h3>
 
         <div className="eo-settings-card">
           <div className="eo-settings-card-content">
             <div className="eo-settings-card-row">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <h4 className="text-[13px] font-normal text-sp-text">{t("settings.network.outboundModeTitle")}</h4>
+              <div className="flex items-center justify-between gap-4">
+                <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">{t("settings.network.outboundModeTitle")}</h4>
 
-                <div className="eo-segmented-track">
+                <div className="eo-segmented-track shrink-0">
                   {PROXY_MODE_OPTIONS.map((opt) => (
                     <label
                       key={opt.value}
@@ -379,11 +377,6 @@ export function NetworkProxySettingsTab() {
                   <AlertCircle className="h-3.5 w-3.5" />
                   {validationError}
                 </span>
-              ) : saveSuccessMsg ? (
-                <span role="status" className="text-xs text-sp-success-text flex items-center gap-1">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {saveSuccessMsg}
-                </span>
               ) : null}
             </div>
           </div>
@@ -394,7 +387,7 @@ export function NetworkProxySettingsTab() {
       <div className="eo-settings-section">
         <div className="flex items-center justify-between gap-4">
           <div className="flex flex-col gap-1">
-            <h3 className="text-[14px] font-semibold text-sp-text">{t("settings.network.probeTitle")}</h3>
+            <h3 className="text-[13px] font-semibold text-sp-text-secondary">{t("settings.network.probeTitle")}</h3>
             <p className="text-[13px] text-sp-text-secondary">{t("settings.network.probeDescription")}</p>
           </div>
           <button

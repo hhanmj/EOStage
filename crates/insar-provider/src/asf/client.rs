@@ -26,6 +26,8 @@ use sha2::{Digest, Sha256};
 
 use super::search::CmrUmmPage;
 
+type CmrFallbackBaseParams = (Vec<(String, String)>, u64, u64, bool);
+
 const ASF_SEARCH_URL: &str = "https://api.daac.asf.alaska.edu/services/search/param";
 const CMR_GRANULES_URL: &str = "https://cmr.earthdata.nasa.gov/search/granules.json";
 const CMR_UMM_GRANULES_URL: &str = "https://cmr.earthdata.nasa.gov/search/granules.umm_json";
@@ -540,23 +542,26 @@ impl AsfHttpClient {
         }))
     }
 
-    fn asf_sentinel1_cmr_geojson_fallback(
-        &self,
+    fn build_cmr_fallback_base_params(
         params: &BTreeMap<String, String>,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> ProviderResult<Value> {
-        self.check_cancelled(cancelled)?;
+    ) -> Option<CmrFallbackBaseParams> {
         let requested_max = params
             .get("maxResults")
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(250);
-        let page_size = requested_max.clamp(1, 260);
+        let target_limit = requested_max.clamp(1, 260);
         let level_upper = params
             .get("processingLevel")
-            .map(|level| level.to_ascii_uppercase())
+            .map(|level| level.trim().to_ascii_uppercase())
             .unwrap_or_default();
-        let include_slc = level_upper.is_empty() || level_upper.contains("SLC");
-        let include_grd = level_upper.contains("GRD");
+        let level_tokens: Vec<&str> = level_upper
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .collect();
+        let include_slc = level_tokens.is_empty()
+            || level_tokens.iter().any(|token| token.contains("SLC"));
+        let include_grd = level_tokens.iter().any(|token| token.contains("GRD"));
         let mut collections: Vec<&'static str> = Vec::new();
         if include_slc {
             if let Some(ids) = super::cmr::collection_ids("SLC") {
@@ -569,10 +574,29 @@ impl AsfHttpClient {
             }
         }
         if collections.is_empty() {
-            if let Some(ids) = super::cmr::collection_ids("SLC") {
-                collections.extend_from_slice(ids);
-            }
+            return None;
         }
+
+        let has_non_empty_param = |key: &str| {
+            params
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        let has_specific_grd_level = level_tokens.iter().any(|token| *token != "SLC" && *token != "GRD");
+        let has_post_filter = has_non_empty_param("polarization")
+            || has_non_empty_param("beamMode")
+            || has_non_empty_param("flightDirection")
+            || has_non_empty_param("relativeOrbit")
+            || has_non_empty_param("frame")
+            || has_non_empty_param("asfFrame")
+            || has_non_empty_param("platform")
+            || has_specific_grd_level;
+        let page_size = if has_post_filter {
+            target_limit.clamp(200, 250)
+        } else {
+            target_limit
+        };
+
         let mut cmr_params = vec![
             ("page_size".to_string(), page_size.to_string()),
             ("sort_key".to_string(), "-start_date".to_string()),
@@ -596,27 +620,176 @@ impl AsfHttpClient {
                 ));
             }
         }
-        let request = self
-            .client
-            .get(self.endpoints.cmr_granules.clone())
-            .query(&cmr_params)
-            .timeout(Duration::from_secs(35));
-        let value = self.send_json(request, self.limits.max_json_bytes, cancelled)?;
-        let entries = value
-            .get("feed")
-            .and_then(|feed| feed.get("entry"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let features = entries
-            .iter()
-            .filter_map(Value::as_object)
-            .filter_map(cmr_entry_to_asf_geojson_feature)
-            .filter(|feature| cmr_feature_matches_asf_params(feature, params))
-            .collect::<Vec<_>>();
+        if let Some(raw_dir) = params.get("flightDirection") {
+            let mut dirs: Vec<&'static str> = raw_dir
+                .split(',')
+                .filter_map(|token| match token.trim().to_ascii_uppercase().as_str() {
+                    "A" | "ASC" | "ASCENDING" => Some("ASCENDING"),
+                    "D" | "DESC" | "DESCENDING" => Some("DESCENDING"),
+                    _ => None,
+                })
+                .collect();
+            dirs.sort_unstable();
+            dirs.dedup();
+            if let [single_dir] = dirs.as_slice() {
+                super::query::push_cmr_attribute(
+                    &mut cmr_params,
+                    "ASCENDING_DESCENDING",
+                    single_dir,
+                );
+            }
+        }
+        if let Some(orbit) = params
+            .get("relativeOrbit")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|val| *val > 0)
+        {
+            super::query::push_cmr_integer_attribute(&mut cmr_params, "PATH_NUMBER", orbit);
+        }
+        if let Some(frame) = params
+            .get("frame")
+            .or_else(|| params.get("asfFrame"))
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        {
+            super::query::push_cmr_integer_attribute(&mut cmr_params, "FRAME_NUMBER", frame);
+        }
+
+        Some((cmr_params, target_limit, page_size, has_post_filter))
+    }
+
+    fn asf_sentinel1_cmr_geojson_fallback(
+        &self,
+        params: &BTreeMap<String, String>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<Value> {
+        const MAX_CMR_FALLBACK_PAGES: u64 = 4;
+
+        self.check_cancelled(cancelled)?;
+        let Some((base_params, target_limit, page_size, has_post_filter)) =
+            Self::build_cmr_fallback_base_params(params)
+        else {
+            return Ok(serde_json::json!({
+                "type": "FeatureCollection",
+                "features": [],
+            }));
+        };
+
+        let mut cmr_urls = vec![self.endpoints.cmr_umm_granules.clone()];
+        if self.endpoints.cmr_granules != self.endpoints.cmr_umm_granules {
+            cmr_urls.push(self.endpoints.cmr_granules.clone());
+        }
+        let max_pages = if has_post_filter {
+            MAX_CMR_FALLBACK_PAGES
+        } else {
+            1
+        };
+        let mut active_url: Option<Url> = None;
+        let mut matched_features: Vec<insar_core::AsfRawFeature> = Vec::new();
+        let mut seen_keys = std::collections::BTreeSet::new();
+
+        for page_num in 1..=max_pages {
+            self.check_cancelled(cancelled)?;
+            let mut page_params = base_params.clone();
+            page_params.push(("page_num".to_string(), page_num.to_string()));
+
+            let mut page_value = None;
+            let mut last_error = None;
+            let urls_to_try: Vec<Url> = match &active_url {
+                Some(url) => vec![url.clone()],
+                None => cmr_urls.clone(),
+            };
+            for url in urls_to_try {
+                let request = self
+                    .client
+                    .get(url.clone())
+                    .query(&page_params)
+                    .timeout(Duration::from_secs(35));
+                match self.send_json(request, self.limits.max_json_bytes, cancelled) {
+                    Ok(parsed) => {
+                        active_url = Some(url);
+                        page_value = Some(parsed);
+                        break;
+                    }
+                    Err(error) if error.code == "DL001" => return Err(error),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+
+            let value = match page_value {
+                Some(v) => v,
+                None => {
+                    if page_num == 1 {
+                        return Err(last_error.unwrap_or_else(|| {
+                            http_error(
+                                "ASF002",
+                                "CMR 降级元数据检索失败",
+                                "cmr_fallback_failed",
+                                None,
+                            )
+                        }));
+                    }
+                    break;
+                }
+            };
+
+            let (raw_count, page_features): (usize, Vec<insar_core::AsfRawFeature>) =
+                if let Some(items) = value.get("items").and_then(Value::as_array) {
+                    (
+                        items.len(),
+                        items
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .filter_map(cmr_umm_item_to_asf_geojson_feature)
+                            .collect(),
+                    )
+                } else {
+                    let entries = value
+                        .get("feed")
+                        .and_then(|feed| feed.get("entry"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        entries.len(),
+                        entries
+                            .iter()
+                            .filter_map(Value::as_object)
+                            .filter_map(cmr_entry_to_asf_geojson_feature)
+                            .collect(),
+                    )
+                };
+
+            for feature in page_features {
+                if !cmr_feature_matches_asf_params(&feature, params) {
+                    continue;
+                }
+                let dedup_key = feature
+                    .properties
+                    .get("fileID")
+                    .or_else(|| feature.properties.get("sceneName"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("idx:{}", matched_features.len()));
+                if seen_keys.insert(dedup_key) {
+                    matched_features.push(feature);
+                    if matched_features.len() >= target_limit as usize {
+                        break;
+                    }
+                }
+            }
+
+            if matched_features.len() >= target_limit as usize
+                || raw_count == 0
+                || (raw_count as u64) < page_size
+            {
+                break;
+            }
+        }
+
+        matched_features.truncate(target_limit as usize);
         Ok(serde_json::json!({
             "type": "FeatureCollection",
-            "features": features,
+            "features": matched_features,
         }))
     }
 
@@ -1603,19 +1776,19 @@ fn wkt_bounding_box(wkt: &str) -> Option<(f64, f64, f64, f64)> {
     (any && west < east && south < north).then_some((west, south, east, north))
 }
 
-fn cmr_entry_to_asf_geojson_feature(
-    entry: &Map<String, Value>,
+fn enrich_sentinel1_cmr_feature(
+    mut feature: insar_core::AsfRawFeature,
+    title: Option<&str>,
+    start: Option<&str>,
+    stop: Option<&str>,
 ) -> Option<insar_core::AsfRawFeature> {
-    let mut feature = super::cmr::cmr_entry_to_feature(entry)?;
     let scene_name = feature
         .properties
         .get("sceneName")
         .and_then(Value::as_str)?
         .to_string();
     let parsed = insar_core::parse_sentinel1_identifier(&scene_name).ok()?;
-    let title = entry
-        .get("title")
-        .and_then(Value::as_str)
+    let title = title
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(scene_name.as_str());
@@ -1688,27 +1861,86 @@ fn cmr_entry_to_asf_geojson_feature(
     if let Some(path) = feature.properties.get("pathNumber").cloned() {
         feature.properties.insert("relativeOrbit".to_string(), path);
     }
-    if let Some(start) = entry
-        .get("time_start")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(start) = start.map(str::trim).filter(|value| !value.is_empty()) {
         feature
             .properties
-            .insert("startTime".to_string(), Value::String(start.to_string()));
+            .entry("startTime".to_string())
+            .or_insert_with(|| Value::String(start.to_string()));
     }
-    if let Some(stop) = entry
-        .get("time_end")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(stop) = stop.map(str::trim).filter(|value| !value.is_empty()) {
         feature
             .properties
-            .insert("stopTime".to_string(), Value::String(stop.to_string()));
+            .entry("stopTime".to_string())
+            .or_insert_with(|| Value::String(stop.to_string()));
     }
     Some(feature)
+}
+
+fn cmr_entry_to_asf_geojson_feature(
+    entry: &Map<String, Value>,
+) -> Option<insar_core::AsfRawFeature> {
+    let feature = super::cmr::cmr_entry_to_feature(entry)?;
+    enrich_sentinel1_cmr_feature(
+        feature,
+        entry.get("title").and_then(Value::as_str),
+        entry.get("time_start").and_then(Value::as_str),
+        entry.get("time_end").and_then(Value::as_str),
+    )
+}
+
+fn cmr_umm_item_to_asf_geojson_feature(
+    item: &Map<String, Value>,
+) -> Option<insar_core::AsfRawFeature> {
+    let feature = super::cmr::cmr_umm_item_to_feature(item)?;
+    let umm = item.get("umm").and_then(Value::as_object).unwrap_or(item);
+    let title = umm
+        .get("GranuleUR")
+        .or_else(|| item.get("title"))
+        .and_then(Value::as_str);
+    enrich_sentinel1_cmr_feature(feature, title, None, None)
+}
+
+fn feature_u64_property(properties: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| {
+        properties.get(*key).and_then(|value| match value {
+            Value::Number(num) => num.as_u64(),
+            Value::String(text) => text.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+    })
+}
+
+fn matches_numeric_spec(spec: &str, actual: u64) -> Option<bool> {
+    let tokens: Vec<&str> = spec
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let hit = tokens.into_iter().any(|token| {
+        if let Some((start, end)) = token.split_once('-') {
+            match (start.trim().parse::<u64>(), end.trim().parse::<u64>()) {
+                (Ok(lo), Ok(hi)) if lo <= hi => (lo..=hi).contains(&actual),
+                _ => false,
+            }
+        } else {
+            token.parse::<u64>().is_ok_and(|single| single == actual)
+        }
+    });
+    Some(hit)
+}
+
+fn normalize_platform_token(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "SA" | "S1A" | "SENTINEL-1A" | "SENTINEL1A" => "SENTINEL-1A".to_string(),
+        "SB" | "S1B" | "SENTINEL-1B" | "SENTINEL1B" => "SENTINEL-1B".to_string(),
+        "SC" | "S1C" | "SENTINEL-1C" | "SENTINEL1C" => "SENTINEL-1C".to_string(),
+        "SD" | "S1D" | "SENTINEL-1D" | "SENTINEL1D" => "SENTINEL-1D".to_string(),
+        "S1" | "SENTINEL-1" | "SENTINEL1" => "SENTINEL-1".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn cmr_feature_matches_asf_params(
@@ -1790,6 +2022,53 @@ fn cmr_feature_matches_asf_params(
         }
     }
 
+    if let Some(raw_orbit) = params.get("relativeOrbit") {
+        let has_tokens = raw_orbit.split(',').any(|t| !t.trim().is_empty());
+        if has_tokens {
+            let actual = feature_u64_property(&feature.properties, &["relativeOrbit", "pathNumber"]);
+            if !actual.and_then(|v| matches_numeric_spec(raw_orbit, v)).unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(raw_frame) = params.get("frame").or_else(|| params.get("asfFrame")) {
+        let has_tokens = raw_frame.split(',').any(|t| !t.trim().is_empty());
+        if has_tokens {
+            let actual =
+                feature_u64_property(&feature.properties, &["frameNumber", "frame", "asfFrame"]);
+            if !actual.and_then(|v| matches_numeric_spec(raw_frame, v)).unwrap_or(false) {
+                return false;
+            }
+        }
+    }
+
+    if let Some(raw_platform) = params.get("platform") {
+        let wanted: Vec<String> = raw_platform
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_platform_token)
+            .collect();
+        if !wanted.is_empty() {
+            let actual = feature
+                .properties
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(normalize_platform_token)
+                .unwrap_or_default();
+            if actual.is_empty() {
+                return false;
+            }
+            let matched = wanted.iter().any(|w| {
+                w == &actual || (w == "SENTINEL-1" && actual.starts_with("SENTINEL-1"))
+            });
+            if !matched {
+                return false;
+            }
+        }
+    }
+
     true
 }
 
@@ -1838,5 +2117,245 @@ mod cmr_fallback_tests {
 
         let desc_only = BTreeMap::from([("flightDirection".to_string(), "DESCENDING".to_string())]);
         assert!(!cmr_feature_matches_asf_params(&feature, &desc_only));
+    }
+
+    #[test]
+    fn cmr_umm_fallback_extracts_flight_direction_and_passes_direction_filter() {
+        let umm_item = serde_json::json!({
+            "meta": {"native-id": "S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AB-SLC"},
+            "umm": {
+                "GranuleUR": "S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AB-SLC",
+                "AdditionalAttributes": [
+                    {"Name": "ASCENDING_DESCENDING", "Values": ["ASCENDING"]},
+                    {"Name": "PATH_NUMBER", "Values": ["128"]},
+                    {"Name": "FRAME_NUMBER", "Values": ["74"]}
+                ],
+                "TemporalExtent": {
+                    "RangeDateTime": {
+                        "BeginningDateTime": "2026-10-28T11:05:12Z",
+                        "EndingDateTime": "2026-10-28T11:05:39Z"
+                    }
+                },
+                "DataGranule": {
+                    "ArchiveAndDistributionInformation": [
+                        {"Name": "S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AB.zip", "SizeInBytes": 4096000_u64}
+                    ]
+                },
+                "RelatedUrls": [
+                    {"Type": "GET DATA", "URL": "https://datapool.asf.alaska.edu/SLC/SA/S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AB.zip"}
+                ]
+            }
+        });
+        let feature = cmr_umm_item_to_asf_geojson_feature(umm_item.as_object().unwrap())
+            .expect("UMM-JSON item parses cleanly");
+        assert_eq!(
+            feature
+                .properties
+                .get("flightDirection")
+                .and_then(Value::as_str),
+            Some("ASCENDING")
+        );
+        assert_eq!(
+            feature
+                .properties
+                .get("pathNumber")
+                .and_then(Value::as_u64),
+            Some(128)
+        );
+        assert_eq!(
+            feature
+                .properties
+                .get("relativeOrbit")
+                .and_then(Value::as_u64),
+            Some(128)
+        );
+        let asc_filter = BTreeMap::from([("flightDirection".to_string(), "ASCENDING".to_string())]);
+        assert!(cmr_feature_matches_asf_params(&feature, &asc_filter));
+    }
+
+    #[test]
+    fn cmr_fallback_post_filter_enforces_orbit_frame_and_platform() {
+        let umm_item = serde_json::json!({
+            "meta": {"native-id": "S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AC-SLC"},
+            "umm": {
+                "GranuleUR": "S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AC-SLC",
+                "AdditionalAttributes": [
+                    {"Name": "ASCENDING_DESCENDING", "Values": ["ASCENDING"]},
+                    {"Name": "PATH_NUMBER", "Values": ["128"]},
+                    {"Name": "FRAME_NUMBER", "Values": ["74"]}
+                ],
+                "RelatedUrls": [
+                    {"Type": "GET DATA", "URL": "https://datapool.asf.alaska.edu/SLC/SA/S1A_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_12AC.zip"}
+                ]
+            }
+        });
+        let feature = cmr_umm_item_to_asf_geojson_feature(umm_item.as_object().unwrap())
+            .expect("UMM-JSON item parses cleanly");
+
+        assert!(cmr_feature_matches_asf_params(
+            &feature,
+            &BTreeMap::from([
+                ("relativeOrbit".to_string(), "128".to_string()),
+                ("frame".to_string(), "70-80".to_string()),
+                ("platform".to_string(), "SA,S1B".to_string()),
+            ])
+        ));
+        assert!(cmr_feature_matches_asf_params(
+            &feature,
+            &BTreeMap::from([("platform".to_string(), "SENTINEL-1".to_string())])
+        ));
+        assert!(!cmr_feature_matches_asf_params(
+            &feature,
+            &BTreeMap::from([("relativeOrbit".to_string(), "129".to_string())])
+        ));
+        assert!(!cmr_feature_matches_asf_params(
+            &feature,
+            &BTreeMap::from([("asfFrame".to_string(), "75".to_string())])
+        ));
+        assert!(!cmr_feature_matches_asf_params(
+            &feature,
+            &BTreeMap::from([("platform".to_string(), "S1C".to_string())])
+        ));
+    }
+
+    #[test]
+    fn cmr_fallback_base_params_push_down_single_values_and_reject_unsupported_levels() {
+        let single_params = BTreeMap::from([
+            ("processingLevel".to_string(), "SLC".to_string()),
+            ("flightDirection".to_string(), "desc".to_string()),
+            ("relativeOrbit".to_string(), "128".to_string()),
+            ("frame".to_string(), "74".to_string()),
+            ("maxResults".to_string(), "10".to_string()),
+        ]);
+        let (built, target_limit, page_size, has_post) =
+            AsfHttpClient::build_cmr_fallback_base_params(&single_params)
+                .expect("SLC params supported");
+        assert_eq!(target_limit, 10);
+        assert_eq!(page_size, 200);
+        assert!(has_post);
+        assert!(built.contains(&(
+            "attribute[]".to_string(),
+            "string,ASCENDING_DESCENDING,DESCENDING".to_string()
+        )));
+        assert!(built.contains(&(
+            "attribute[]".to_string(),
+            "int,PATH_NUMBER,128".to_string()
+        )));
+        assert!(built.contains(&(
+            "attribute[]".to_string(),
+            "int,FRAME_NUMBER,74".to_string()
+        )));
+
+        let range_params = BTreeMap::from([
+            ("processingLevel".to_string(), "SLC".to_string()),
+            ("flightDirection".to_string(), "ASCENDING,DESCENDING".to_string()),
+            ("relativeOrbit".to_string(), "120-130".to_string()),
+        ]);
+        let (range_built, _, _, _) =
+            AsfHttpClient::build_cmr_fallback_base_params(&range_params).unwrap();
+        assert!(!range_built.iter().any(|(k, _)| k == "attribute[]"));
+
+        let unsupported = BTreeMap::from([("processingLevel".to_string(), "RAW".to_string())]);
+        assert!(AsfHttpClient::build_cmr_fallback_base_params(&unsupported).is_none());
+    }
+
+    #[test]
+    fn cmr_fallback_paginates_across_pages_when_first_page_is_filtered_out() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let make_item = |suffix: usize, platform: &str, dir: &str, orbit: u64| {
+            let scene = format!(
+                "{platform}_IW_SLC__1SDV_20261028T110512_20261028T110539_004512_008A1F_{suffix:04}"
+            );
+            serde_json::json!({
+                "meta": {"native-id": format!("{scene}-SLC")},
+                "umm": {
+                    "GranuleUR": format!("{scene}-SLC"),
+                    "AdditionalAttributes": [
+                        {"Name": "ASCENDING_DESCENDING", "Values": [dir]},
+                        {"Name": "PATH_NUMBER", "Values": [orbit.to_string()]},
+                        {"Name": "FRAME_NUMBER", "Values": ["74"]}
+                    ],
+                    "RelatedUrls": [
+                        {"Type": "GET DATA", "URL": format!("https://datapool.asf.alaska.edu/SLC/SA/{scene}.zip")}
+                    ]
+                }
+            })
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let seen_pages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_pages_srv = Arc::clone(&seen_pages);
+
+        let page1_items: Vec<Value> = (0..200)
+            .map(|i| make_item(i, "S1B", "ASCENDING", 99))
+            .collect();
+        let page2_items: Vec<Value> = vec![
+            make_item(901, "S1A", "ASCENDING", 99),
+            make_item(902, "S1A", "DESCENDING", 128),
+        ];
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let mut total = 0usize;
+                loop {
+                    let n = stream.read(&mut buf[total..]).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") || total == buf.len() {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..total]);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let body = if first_line.contains("page_num=2") {
+                    seen_pages_srv.lock().unwrap().push("page_num=2".to_string());
+                    serde_json::json!({ "items": page2_items }).to_string()
+                } else {
+                    seen_pages_srv.lock().unwrap().push("page_num=1".to_string());
+                    serde_json::json!({ "items": page1_items }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let endpoints = RemoteEndpoints::loopback_for_tests(&base, &base).unwrap();
+        let client = AsfHttpClient::with_test_endpoints(endpoints, HttpLimits::default()).unwrap();
+        let params = BTreeMap::from([
+            ("processingLevel".to_string(), "SLC".to_string()),
+            ("flightDirection".to_string(), "ASCENDING,DESCENDING".to_string()),
+            ("relativeOrbit".to_string(), "120-130".to_string()),
+            ("platform".to_string(), "S1A".to_string()),
+            ("maxResults".to_string(), "5".to_string()),
+        ]);
+
+        let result = client
+            .asf_sentinel1_cmr_geojson_fallback(&params, &|| false)
+            .expect("paginated fallback succeeds");
+        server.join().unwrap();
+
+        let features = result["features"].as_array().unwrap();
+        assert_eq!(features.len(), 1);
+        assert_eq!(
+            features[0]["properties"]["relativeOrbit"].as_u64(),
+            Some(128)
+        );
+        assert_eq!(
+            seen_pages.lock().unwrap().as_slice(),
+            &["page_num=1", "page_num=2"]
+        );
     }
 }

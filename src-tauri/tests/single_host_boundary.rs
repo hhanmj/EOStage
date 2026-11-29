@@ -499,6 +499,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "agent_stream_poll",
         "agent_plan_approve",
         "agent_plan_reject",
+        "agent_question_answer",
         "agent_run_cancel",
         "agent_runs_list",
         "agent_session_work",
@@ -717,7 +718,7 @@ fn dem_command_carries_exact_aoi_identity_and_derives_windows_in_application_ser
     assert!(!command.contains("StandaloneDemTaskRequest"));
     assert!(application.contains("self.service.create_standalone_dem_aoi_task(request)"));
     assert!(application.contains(
-        "\"dem_finalize_windows\" => native_dem_finalize_windows(&self.engine, &payload)"
+        "\"dem_finalize_windows\" => native_dem_finalize_windows(&engine, &payload)"
     ));
     assert!(application.contains(".merge_antimeridian_dem(&inputs[0], &inputs[1], &merged_input)"));
 }
@@ -907,6 +908,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "agent_stream_poll",
         "agent_plan_approve",
         "agent_plan_reject",
+        "agent_question_answer",
         "agent_run_cancel",
         "agent_runs_list",
         "agent_session_work",

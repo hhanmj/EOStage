@@ -322,3 +322,73 @@ fn recorded_sentinel_1d_slc_scenes_map_with_their_identity() {
         assert!(product.footprint_geojson.is_some());
     }
 }
+
+#[test]
+fn sentinel1_mapper_normalizes_flight_direction_and_falls_back_relative_orbit_to_path_number() {
+    let asc_raw: AsfRawFeature = serde_json::from_value(serde_json::json!({
+        "type": "Feature",
+        "properties": {
+            "granuleName": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7760",
+            "fileID": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7760-SLC",
+            "platform": "Sentinel-1A",
+            "processingLevel": "SLC",
+            "beamModeType": "IW",
+            "polarization": "VV+VH",
+            "flightDirection": "Ascending",
+            "pathNumber": 128,
+            "frameNumber": 74,
+            "fileName": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7760.zip",
+            "url": "https://datapool.asf.alaska.edu/SLC/SA/S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7760.zip",
+            "bytes": 4793296860_u64
+        },
+        "geometry": null
+    }))
+    .unwrap();
+    let asc = map_sar_feature("SENTINEL-1", &asc_raw).unwrap();
+    assert_eq!(asc.flight_direction.as_deref(), Some("ASCENDING"));
+    assert_eq!(asc.relative_orbit, Some(128));
+    assert_eq!(asc.path, Some(128));
+    assert_eq!(asc.frame, Some(74));
+
+    let desc_raw: AsfRawFeature = serde_json::from_value(serde_json::json!({
+        "type": "Feature",
+        "properties": {
+            "granuleName": "S1C_IW_SLC__1SDV_20261019T220626_20261019T220653_005069_009970_7761",
+            "fileID": "S1C_IW_SLC__1SDV_20261019T220626_20261019T220653_005069_009970_7761-SLC",
+            "platform": "Sentinel-1C",
+            "processingLevel": "SLC",
+            "orbitDirection": "desc",
+            "pathNumber": 42,
+            "fileName": "S1C_IW_SLC__1SDV_20261019T220626_20261019T220653_005069_009970_7761.zip",
+            "url": "https://datapool.asf.alaska.edu/SLC/SC/S1C_IW_SLC__1SDV_20261019T220626_20261019T220653_005069_009970_7761.zip",
+            "bytes": 1024_u64
+        },
+        "geometry": null
+    }))
+    .unwrap();
+    let desc = map_sar_feature("SENTINEL-1", &desc_raw).unwrap();
+    assert_eq!(desc.flight_direction.as_deref(), Some("DESCENDING"));
+    assert_eq!(desc.relative_orbit, Some(42));
+}
+
+#[test]
+fn sentinel1_mapper_scans_flight_direction_aliases_until_first_valid_match() {
+    let raw: AsfRawFeature = serde_json::from_value(serde_json::json!({
+        "type": "Feature",
+        "properties": {
+            "granuleName": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7762",
+            "fileID": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7762-SLC",
+            "platform": "Sentinel-1A",
+            "processingLevel": "SLC",
+            "flightDirection": "UNKNOWN",
+            "orbitDirection": "DESCENDING",
+            "fileName": "S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7762.zip",
+            "url": "https://datapool.asf.alaska.edu/SLC/SA/S1A_IW_SLC__1SDV_20261018T110626_20261018T110653_005069_009970_7762.zip",
+            "bytes": 1024_u64
+        },
+        "geometry": null
+    }))
+    .unwrap();
+    let product = map_sar_feature("SENTINEL-1", &raw).unwrap();
+    assert_eq!(product.flight_direction.as_deref(), Some("DESCENDING"));
+}

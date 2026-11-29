@@ -137,12 +137,12 @@ test("Saved credential inputs display masked placeholder, keep-blank notice, and
     assert.equal(userElem.value, "fixture-user");
   });
 
-  // 2. 密码框显示遮罩占位符与「已保存」徽标（无冗余留空提示）
+  // 2. 密码框显示遮罩占位符且不在字段标签旁堆叠冗余「已保存」徽标
   const pwdElem = view.getByLabelText("CDSE 密码") as HTMLInputElement;
   assert.equal(pwdElem.value, "");
   assert.equal(pwdElem.placeholder, "••••••••");
   assert.ok(view.queryByText("已保存，留空即保持不变") === null);
-  assert.ok(view.getAllByText("已保存").length >= 1);
+  assert.equal(view.queryByText("已保存"), null);
 
   // 3. 点击眼睛按钮触发 reveal，显示真实明文密码
   const eyeBtn = view.getByRole("button", { name: "显示" });

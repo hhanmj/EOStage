@@ -11,17 +11,21 @@ import {
 
 export interface AccountPortalLinkButtonProps {
   target: AccountPortalTarget | string;
+  variant?: "icon" | "text";
+  shortLabel?: string;
   testId?: string;
   className?: string;
   onError?: (message: string) => void;
 }
 
 /**
- * 简约透明底官网/凭据获取直达图标按钮。
- * 采用与在线裁剪角标一致的右上斜向轻量线条视觉，默认全透明底色，悬停仅微弱浮现中性底纹。
+ * 简约透明底官网/凭据获取直达按钮。
+ * 卡片头部使用 icon（右上斜向箭头），表单内部使用纯文字语义链避免双箭头重复。
  */
 export function AccountPortalLinkButton({
   target,
+  variant = "icon",
+  shortLabel,
   testId,
   className,
   onError,
@@ -31,6 +35,7 @@ export function AccountPortalLinkButton({
   if (!spec) return null;
 
   const label = spec.label;
+  const displayText = shortLabel ?? spec.shortLabel ?? label;
   const portalUrl = spec.url;
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
@@ -53,11 +58,17 @@ export function AccountPortalLinkButton({
       title={`${label} (${spec.url})`}
       onClick={(event) => void handleClick(event)}
       className={cn(
-        "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer",
+        variant === "text"
+          ? "inline-flex shrink-0 items-center rounded-sp-sm bg-transparent px-1 py-0 text-[13px] font-normal text-sp-accent hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
+          : "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer",
         className,
       )}
     >
-      <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      {variant === "text" ? (
+        <span>{displayText}</span>
+      ) : (
+        <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      )}
     </button>
   );
 }

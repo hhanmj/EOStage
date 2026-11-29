@@ -180,13 +180,14 @@ fn item_line(entry: &Value) -> Option<String> {
         parts.push(time.to_owned());
     }
     for key in ["flight_direction", "processing_level", "beam_mode"] {
-        if let Some(value) = text(&metadata, key) {
+        if let Some(value) = text(item, key).or_else(|| text(&metadata, key)) {
             parts.push(value.to_owned());
         }
     }
     if let Some(bytes) = item
-        .pointer("/payload/file_size_remote")
+        .get("size_bytes")
         .and_then(Value::as_u64)
+        .or_else(|| item.pointer("/payload/file_size_remote").and_then(Value::as_u64))
     {
         parts.push(format!("{bytes} 字节"));
     }

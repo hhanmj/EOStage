@@ -580,7 +580,15 @@ test("Issue #45: .eo-settings-input & .eo-settings-control-input live in @layer 
   const accountPanels = fs.readFileSync(path.resolve(uiSrcDir, "components/desktop/DesktopAccountPanels.tsx"), "utf8");
   assert.ok(accountPanels.includes("pr-9"), "CredentialInputField must keep pr-9 for reveal toggle");
   assert.ok(accountPanels.includes("flex-wrap gap-2"), "CredentialInputField label must allow flex-wrap in narrow grids");
-  assert.ok(accountPanels.includes("whitespace-nowrap shrink-0"), "Saved badge must not wrap into vertical characters");
+  assert.ok(
+    accountPanels.includes('<span className="whitespace-nowrap">{label}</span>'),
+    "CredentialInputField label text must keep whitespace-nowrap"
+  );
+  assert.equal(
+    accountPanels.includes('t("accounts.fields.saved")'),
+    false,
+    "CredentialInputField must not render redundant per-field Saved badge"
+  );
 
   const accountsTab = fs.readFileSync(path.resolve(uiSrcDir, "shell/components/settings/AccountsSettingsTab.tsx"), "utf8");
   assert.ok(accountsTab.includes("pr-10"), "GEE secret textarea must apply pr-10 to clear top-right eye button");

@@ -822,10 +822,10 @@ test("10. AccountsSettingsTab (#account-card-gee) renders cardless Community 150
   const tierBadge = within(geeCard).getByTestId("gee-quota-tier-badge");
   assert.match(tierBadge.textContent || "", /非商业科研档 \(Community\) · 每月 150 小时/);
 
-  // Quota & Compute Ledger panel shows official cap, read rate, normal status, and cardless safe-mode note
-  assert.ok(within(geeCard).getByText(/每月 150 计算小时上限/));
+  // Quota & Compute Ledger panel keeps non-duplicate read rate and cardless safe-mode note without repeating header cap/throttle badges
+  assert.equal(within(geeCard).queryByText(/每月 150 计算小时上限/), null);
   assert.ok(within(geeCard).getByText(/6000 次\/分钟/));
-  assert.ok(within(geeCard).getByText("正常未限流"));
+  assert.equal(within(geeCard).queryByText("正常未限流"), null);
   const cardlessNote = within(geeCard).getByTestId("gee-cloud-quota-cardless-note");
   assert.equal(
     cardlessNote.textContent,
@@ -932,7 +932,7 @@ test("11. AccountsSettingsTab (#account-card-gee) auto-unlocks real remaining-ho
     /进阶科研档 \(Contributor\) · 每月 1000 小时/
   );
   assert.equal(within(geeCard).getByTestId("gee-quota-throttle-badge").textContent, "云端并发降速中");
-  assert.ok(within(geeCard).getByText("超额降速保护中"));
+  assert.equal(within(geeCard).queryByText("超额降速保护中"), null);
 
   // Cardless note disappears and real remaining progress bar unlocks automatically
   assert.equal(within(geeCard).queryByTestId("gee-cloud-quota-cardless-note"), null);

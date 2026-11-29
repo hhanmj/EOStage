@@ -14,6 +14,12 @@ import {
 } from "@/lib/desktopShellBridge";
 import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import {
+  clearAgentSessionWorkspaceCache,
+  reconcileAgentSessionWorkspaceAfterTruncate,
+  setAgentSessionWorkspaceState,
+  type AgentSessionBatchEntry,
+} from "@/shell/api/agentSessionWorkspace";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
 import type {
   AgentChannelView,
@@ -347,7 +353,11 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
   await suite.test(
     "3. 对话文本允许自由选取 (select-text)，支持回退此轮 (sessionTruncate) 与编辑重发",
     async () => {
-      const truncateCalls: Array<{ sessionId: string; beforeSeq: number; restoreAoi?: boolean }> = [];
+      const truncateCalls: Array<{
+        sessionId: string;
+        beforeSeq: number;
+        restoreWorkspace?: boolean;
+      }> = [];
       const resends: string[] = [];
       let aoiSyncedCount = 0;
 
@@ -401,13 +411,20 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
             ended_at: "2026-11-11T00:00:03Z",
           },
         ],
-        sessionTruncate: async (sessionId, beforeSeq, restoreAoi) => {
-          truncateCalls.push({ sessionId, beforeSeq, restoreAoi });
+        sessionTruncate: async (sessionId, beforeSeq, restoreWorkspace) => {
+          truncateCalls.push({ sessionId, beforeSeq, restoreWorkspace });
           return {
-            deleted_events: 3,
-            deleted_runs: 1,
+            session: {
+              session_id: sessionId,
+              title: "合肥 InSAR 协同测试",
+              created_at: "2026-11-11T00:00:00Z",
+              updated_at: "2026-11-11T00:00:03Z",
+              run_ids: [],
+            },
             cursor: 0,
-            aoi_restored: true,
+            aoi_restored: restoreWorkspace ?? true,
+            workspace_restored: restoreWorkspace ?? true,
+            cancelled_task_ids: [],
           };
         },
         send: async (_sid, text) => {
@@ -438,17 +455,28 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
       await waitFor(() => assert.ok(view.getByTestId("agent-thinking-card")));
       assert.ok(view.getByTestId("agent-markdown-renderer").textContent?.includes("合肥市"));
 
-      // 测试「回退到此轮之前」动作：调用 sessionTruncate(sess, 1, true) 并同步恢复 AOI
+      // 测试「撤回并编辑」统一交互：点击弹出「确认撤销」弹窗（默认勾选回退工作区）-> 确认后调用 sessionTruncate 并回填输入框
       const revertBtn = await waitFor(() => view.getByTestId("btn-revert-turn"));
       assert.equal((revertBtn as HTMLButtonElement).disabled, false);
       fireEvent.click(revertBtn);
+      const confirmDialog = await waitFor(() => view.getByTestId("agent-revert-confirm-dialog"));
+      assert.ok(confirmDialog);
+      const restoreCheckbox = view.getByTestId(
+        "agent-revert-restore-workspace-checkbox"
+      ) as HTMLInputElement;
+      assert.strictEqual(restoreCheckbox.checked, true);
+      fireEvent.click(view.getByTestId("btn-confirm-revert-action"));
       await waitFor(() => assert.equal(truncateCalls.length, 1));
       assert.deepEqual(truncateCalls[0], {
         sessionId: "sess-slice-d",
         beforeSeq: 1,
-        restoreAoi: true,
+        restoreWorkspace: true,
       });
       assert.equal(aoiSyncedCount, 1, "aoi_restored 为 true 时必须回调同步工作台 AOI");
+      const refilledInput = view.getByRole("textbox", {
+        name: "科学需求输入框",
+      }) as HTMLTextAreaElement;
+      assert.strictEqual(refilledInput.value, "帮我检索合肥 Sentinel-1 数据");
     }
   );
 
@@ -930,6 +958,284 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
         view.getByRole("textbox", { name: "科学需求输入框" })
       )) as HTMLTextAreaElement;
       assert.strictEqual(inputARestored.value, "会话 A 草稿：成都平原形变分析");
+    }
+  );
+
+  await suite.test(
+    "9. 提问卡同 run 回答锁定 / 历史防重发、运行中撤回并编辑（含不回退工作区分支）与工作区批次对账",
+    async () => {
+      // 9.1 历史中残留状态 waiting 且无 activeRunId（如重启后）不得停靠且只读锁定
+      const sendCalls: string[] = [];
+      const qAnswerCalls: Array<{ questionId: string; dismissed: boolean }> = [];
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-11-28T00:00:01Z",
+                    kind: "message",
+                    payload: { run_id: "run-old", role: "user", text: "查合肥 SAR", context: null },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-11-28T00:00:02Z",
+                    kind: "question_card",
+                    payload: {
+                      run_id: "run-old",
+                      question_id: "q-old-1",
+                      question_zh: "历史上已失效的等待问题",
+                      options: [{ label_zh: "升轨", value: "ASCENDING", recommended: true }],
+                      status: "waiting",
+                    },
+                  },
+                ],
+                cursor: 2,
+              }
+            : { events: [], cursor: 2 },
+        runsList: async () => [
+          {
+            run_id: "run-old",
+            session_id: "sess-slice-d",
+            status: "interrupted",
+            started_at: "2026-11-28T00:00:01Z",
+            ended_at: "2026-11-28T00:00:02Z",
+          },
+        ],
+        send: async (_sid, text) => {
+          sendCalls.push(text);
+          return "run-unexpected";
+        },
+        questionAnswer: async (questionId, _answers, dismissed) => {
+          qAnswerCalls.push({ questionId, dismissed: Boolean(dismissed) });
+          return { question_id: questionId, status: "answered" };
+        },
+      });
+      const oldView = render(<DesktopAgentWorkbench openSessionId="sess-slice-d" />);
+      const oldOpt0 = (await waitFor(() =>
+        oldView.getByTestId("agent-question-option-0")
+      )) as HTMLButtonElement;
+      assert.strictEqual(oldOpt0.disabled, true, "重启后的历史提问卡必须只读锁定");
+      fireEvent.click(oldOpt0);
+      assert.strictEqual(sendCalls.length, 0);
+      assert.strictEqual(qAnswerCalls.length, 0);
+      cleanup();
+
+      // 9.2 活跃 Run 停靠的 question_card 提交直接调用 questionAnswer（不走 send），并且运行中允许点击「撤回并编辑」取消勾选工作区回退
+      const truncateLogs: Array<{ beforeSeq: number; restoreWorkspace?: boolean }> = [];
+      let aoiSyncCalls = 0;
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 10,
+                    ts: "2026-11-28T01:00:01Z",
+                    kind: "message",
+                    payload: { run_id: "run-live-q", role: "user", text: "帮我筛选阜阳 SAR", context: null },
+                  },
+                  {
+                    seq: 11,
+                    ts: "2026-11-28T01:00:02Z",
+                    kind: "question_card",
+                    payload: {
+                      run_id: "run-live-q",
+                      question_id: "q-live-1",
+                      question_zh: "请选择时间范围：",
+                      options: [{ label_zh: "近 3 个月", value: "3m", recommended: true }],
+                      status: "waiting",
+                    },
+                  },
+                ],
+                cursor: 11,
+              }
+            : { events: [], cursor: 11 },
+        runsList: async () => [
+          {
+            run_id: "run-live-q",
+            session_id: "sess-slice-d",
+            status: "running",
+            started_at: "2026-11-28T01:00:01Z",
+            ended_at: null,
+          },
+        ],
+        questionAnswer: async (questionId, _answers, dismissed) => {
+          qAnswerCalls.push({ questionId, dismissed: Boolean(dismissed) });
+          return { question_id: questionId, status: "answered" };
+        },
+        sessionTruncate: async (sessionId, beforeSeq, restoreWorkspace) => {
+          truncateLogs.push({ beforeSeq, restoreWorkspace });
+          return {
+            session: {
+              session_id: sessionId,
+              title: "合肥 InSAR 协同测试",
+              created_at: "2026-11-28T01:00:00Z",
+              updated_at: "2026-11-28T01:00:05Z",
+              run_ids: [],
+            },
+            cursor: 0,
+            aoi_restored: restoreWorkspace ?? false,
+            workspace_restored: restoreWorkspace ?? false,
+            cancelled_task_ids: [],
+          };
+        },
+        send: async (_sid, text) => {
+          sendCalls.push(text);
+          return "run-unexpected";
+        },
+      });
+      const liveView = render(
+        <DesktopAgentWorkbench
+          openSessionId="sess-slice-d"
+          onSyncWorkingAoi={async () => {
+            aoiSyncCalls += 1;
+          }}
+        />
+      );
+      const dockOpt0 = await waitFor(() => liveView.getByTestId("agent-question-option-0"));
+      await act(async () => {
+        fireEvent.click(dockOpt0);
+      });
+      assert.strictEqual(qAnswerCalls.length, 1);
+      assert.deepStrictEqual(qAnswerCalls[0], { questionId: "q-live-1", dismissed: false });
+      assert.strictEqual(sendCalls.length, 0);
+
+      // 运行中点击用户气泡「撤回并编辑」-> 弹窗取消勾选「同时回退工作区改动」-> 确认传 false
+      const revertBtn = await waitFor(() => liveView.getByTestId("btn-revert-turn"));
+      assert.strictEqual((revertBtn as HTMLButtonElement).disabled, false);
+      fireEvent.click(revertBtn);
+      const dialog = await waitFor(() => liveView.getByTestId("agent-revert-confirm-dialog"));
+      assert.ok(dialog);
+      const cb = liveView.getByTestId(
+        "agent-revert-restore-workspace-checkbox"
+      ) as HTMLInputElement;
+      fireEvent.click(cb);
+      assert.strictEqual(cb.checked, false);
+      fireEvent.click(liveView.getByTestId("btn-confirm-revert-action"));
+      await waitFor(() => assert.strictEqual(truncateLogs.length, 1));
+      assert.deepStrictEqual(truncateLogs[0], { beforeSeq: 10, restoreWorkspace: false });
+      assert.strictEqual(aoiSyncCalls, 0);
+      await waitFor(() => {
+        const refilled = liveView.getByRole("textbox", {
+          name: "科学需求输入框",
+        }) as HTMLTextAreaElement;
+        assert.strictEqual(refilled.value, "帮我筛选阜阳 SAR");
+      });
+      cleanup();
+
+      // 9.3 reconcileAgentSessionWorkspaceAfterTruncate 工作区批次精确裁剪对账
+      clearAgentSessionWorkspaceCache();
+      const batch1: AgentSessionBatchEntry = {
+        batchId: "b-keep",
+        resourceId: "science.sentinel-1.standard.v1",
+        revision: 0,
+        totalCount: 12,
+        scenes: [],
+        rowStates: new Map(),
+        updatedAtMs: 1000,
+      };
+      const batch2: AgentSessionBatchEntry = {
+        batchId: "b-drop",
+        resourceId: "science.landsat.c2-l2.v1",
+        revision: 0,
+        totalCount: 5,
+        scenes: [],
+        rowStates: new Map(),
+        updatedAtMs: 2000,
+      };
+      await setAgentSessionWorkspaceState("sess-recon", {
+        batches: [batch1, batch2],
+        batchId: "b-drop",
+        resourceId: "science.landsat.c2-l2.v1",
+        scenes: [],
+        rowStates: new Map(),
+        batchTotalCount: 5,
+        activeBatchFilter: "b-drop",
+      });
+      const afterSkipRestore = reconcileAgentSessionWorkspaceAfterTruncate("sess-recon", {
+        keptBatchIds: ["b-keep"],
+        restoreWorkspace: false,
+      });
+      assert.strictEqual(afterSkipRestore?.batches?.length, 2);
+      assert.strictEqual(afterSkipRestore?.batchId, "b-drop");
+
+      const afterRestore = reconcileAgentSessionWorkspaceAfterTruncate("sess-recon", {
+        keptBatchIds: ["b-keep"],
+        remoteState: {
+          sessionId: "sess-recon",
+          workingAoi: null,
+          workingGeometry: null,
+          aoiLabel: "",
+          batchId: "b-keep",
+          resourceId: "science.sentinel-1.standard.v1",
+          scenes: [],
+          rowStates: new Map(),
+          batchTotalCount: 12,
+        },
+        restoreWorkspace: true,
+      });
+      assert.ok(afterRestore !== null);
+      assert.deepStrictEqual(
+        (afterRestore!.batches ?? []).map((b) => b.batchId),
+        ["b-keep"]
+      );
+      assert.strictEqual(afterRestore!.batchId, "b-keep");
+      assert.strictEqual(afterRestore!.activeBatchFilter, "all");
+      clearAgentSessionWorkspaceCache();
+
+      // 9.4 居中圆形「跳至最新」回底按钮：独立渲染含消息的稳定会话，距底 >120px 浮现、纯图标无文字、带 aria-label/title 且居中 left-1/2
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0
+            ? {
+                events: [
+                  {
+                    seq: 1,
+                    ts: "2026-11-28T02:00:01Z",
+                    kind: "message",
+                    payload: { run_id: "run-scroll", role: "user", text: "显示历史长对话内容", context: null },
+                  },
+                  {
+                    seq: 2,
+                    ts: "2026-11-28T02:00:02Z",
+                    kind: "conclusion",
+                    payload: {
+                      run_id: "run-scroll",
+                      text: "已检索到多景历史影像用于滚动检查。",
+                      claims: [],
+                    },
+                  },
+                ],
+                cursor: 2,
+              }
+            : { events: [], cursor: 2 },
+        runsList: async () => [
+          {
+            run_id: "run-scroll",
+            session_id: "sess-slice-d",
+            status: "completed",
+            started_at: "2026-11-28T02:00:01Z",
+            ended_at: "2026-11-28T02:00:02Z",
+          },
+        ],
+      });
+      const scrollView = render(<DesktopAgentWorkbench openSessionId="sess-slice-d" />);
+      await waitFor(() => scrollView.getByTestId("eo-user-bubble"));
+      const scroller = scrollView.container.querySelector(".cds-scroll-fade-y") as HTMLDivElement;
+      assert.ok(scroller !== null);
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1200 });
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroller, "scrollTop", { configurable: true, writable: true, value: 200 });
+      fireEvent.scroll(scroller, { target: { scrollTop: 200 } });
+      const jumpBtn = await waitFor(() => scrollView.getByTestId("btn-jump-latest"));
+      assert.strictEqual(jumpBtn.textContent, "");
+      assert.ok((jumpBtn.getAttribute("aria-label") || "").length > 0);
+      assert.ok((jumpBtn.getAttribute("title") || "").length > 0);
+      assert.strictEqual(jumpBtn.parentElement?.className.includes("left-1/2"), true);
+      fireEvent.click(jumpBtn);
+      await waitFor(() => assert.ok(scrollView.queryByTestId("btn-jump-latest") === null));
     }
   );
 });

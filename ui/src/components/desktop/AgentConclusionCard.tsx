@@ -186,7 +186,7 @@ export function AgentConclusionCard({
             type="button"
             aria-expanded={detailsExpanded}
             onClick={() => setDetailsExpanded((v) => !v)}
-            className="flex items-center gap-1.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer w-fit select-none"
+            className="flex items-center gap-1.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer w-fit"
           >
             <ChevronRight
               className={cn(
@@ -221,7 +221,7 @@ export function AgentConclusionCard({
                 onClick={toggleExpand}
                 aria-expanded={isExpanded}
                 aria-describedby={summaryHint ? summaryHintId : undefined}
-                className="group/evidence flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-sp-text-muted hover:text-sp-text cursor-pointer w-fit select-none transition-colors duration-fast ease-sp"
+                className="group/evidence flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-sp-text-muted hover:text-sp-text cursor-pointer w-fit transition-colors duration-fast ease-sp"
               >
                 <FileText className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
                 <span>{t("agent.conclusion.evidence")}</span>
@@ -300,7 +300,7 @@ export function AgentConclusionCard({
               )}
             </>
           ) : (
-            <div className="flex items-center gap-2 text-xs text-sp-text-muted select-none">
+            <div className="flex items-center gap-2 text-xs text-sp-text-muted">
               <FileText className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
               <span>{t("agent.conclusion.evidence")}</span>
               <EvidenceSummaryBadge summary={summary} focusable />

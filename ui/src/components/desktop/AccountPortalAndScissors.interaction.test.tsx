@@ -53,7 +53,7 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
     />,
   );
 
-  // Every card header has a clickable portal icon button with transparent background
+  // Every card header has a clickable portal icon button (with svg arrow) and transparent background
   for (const target of [
     "cdse",
     "earthdata",
@@ -67,6 +67,7 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
     const btn = view.getByTestId(`account-portal-link-${target}`);
     assert.ok(btn.className.includes("bg-transparent"), `Expected bg-transparent on ${target}`);
     assert.ok(!btn.className.includes("bg-sp-accent"), `Must not use blue fill on ${target}`);
+    assert.ok(btn.querySelector("svg"), `Header link ${target} should keep arrow icon`);
   }
 
   // Expand USGS, Earthdata, OpenTopography, and GEE cards directly inside AccountsSettingsTab
@@ -81,20 +82,27 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
 
   fireEvent.click(view.getByTestId("gee-account-expand-btn"));
 
+  const usgsTokenBtn = view.getByTestId("account-portal-link-usgs_token");
+  const earthdataTokenBtn = view.getByTestId("account-portal-link-earthdata_token");
+  const otgKeyBtn = view.getByTestId("account-portal-link-opentopography_key");
   const geeProjectBtn = view.getByTestId("account-portal-link-gee_project_id");
   const geeSaBtn = view.getByTestId("account-portal-link-gee_service_account");
-  assert.ok(geeProjectBtn.className.includes("bg-transparent"));
-  assert.ok(geeSaBtn.className.includes("bg-transparent"));
+  for (const innerBtn of [usgsTokenBtn, earthdataTokenBtn, otgKeyBtn, geeProjectBtn, geeSaBtn]) {
+    assert.ok(innerBtn.className.includes("bg-transparent"));
+    assert.equal(innerBtn.querySelector("svg"), null, "Secondary field link must render text without duplicate arrow icon");
+    assert.ok((innerBtn.textContent || "").trim().length > 0);
+  }
 
-  fireEvent.click(view.getByTestId("account-portal-link-usgs_token"));
-  fireEvent.click(view.getByTestId("account-portal-link-opentopography_key"));
+  fireEvent.click(usgsTokenBtn);
+  fireEvent.click(otgKeyBtn);
   fireEvent.click(geeProjectBtn);
   fireEvent.click(geeSaBtn);
 
-  // Switch GEE credential mode to OAuth Token and verify oauth link updates dynamically
+  // Switch GEE credential mode to OAuth Token and verify oauth link updates dynamically without arrow icon
   fireEvent.click(view.getByTestId("gee-auth-mode-oauth"));
   const geeOauthBtn = view.getByTestId("account-portal-link-gee_oauth_token");
   assert.ok(geeOauthBtn.className.includes("bg-transparent"));
+  assert.equal(geeOauthBtn.querySelector("svg"), null);
   fireEvent.click(geeOauthBtn);
 
   await waitFor(() => {

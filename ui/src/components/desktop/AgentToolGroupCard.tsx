@@ -325,11 +325,12 @@ export function AgentToolGroupCard({
                   <button
                     type="button"
                     data-testid="btn-tool-view-map"
+                    aria-label={t("agent.toolSteps.viewOnMap")}
+                    title={t("agent.toolSteps.viewOnMap")}
                     onClick={() => onViewOnMap?.(rawRound)}
-                    className="inline-flex items-center gap-1 rounded-full bg-sp-surface-muted px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-sp-surface-muted text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
                   >
-                    <Eye className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
-                    <span>{t("agent.toolSteps.viewOnMap")}</span>
+                    <Eye className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} aria-hidden="true" />
                   </button>
                 )}
               </div>
@@ -420,7 +421,7 @@ export function AgentToolGroupCard({
                   {/* 左侧定宽制表耗时列（杜绝右端抖动，严格统一交互布局 竖向单色时间轴） */}
                   <span
                     data-testid="agent-tool-left-duration"
-                    className="w-[58px] shrink-0 text-right font-mono text-xs tabular-nums text-sp-text-muted pt-[2px] select-none"
+                    className="w-[58px] shrink-0 text-right font-mono text-xs tabular-nums text-sp-text-muted pt-[2px]"
                   >
                     {row.durationZh
                       ? renderWidthLockedTimerText(row.durationZh)
@@ -468,12 +469,12 @@ export function AgentToolGroupCard({
                                 </span>
                               )}
                               {row.status === "failed" && (
-                                <span className="shrink-0 text-xs text-sp-text-muted underline decoration-sp-line underline-offset-2 select-none">
+                                <span className="shrink-0 text-xs text-sp-text-muted underline decoration-sp-line underline-offset-2">
                                   {t("agent.status.failure")}
                                 </span>
                               )}
                               {row.status === "running" && (
-                                <span className="shrink-0 text-xs text-sp-text-muted select-none">
+                                <span className="shrink-0 text-xs text-sp-text-muted">
                                   {t("agent.status.running")}
                                 </span>
                               )}
@@ -578,14 +579,15 @@ export function AgentToolGroupCard({
                             <button
                               type="button"
                               data-testid="btn-tool-view-map"
+                              aria-label={t("agent.toolSteps.viewOnMap")}
+                              title={t("agent.toolSteps.viewOnMap")}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onViewOnMap?.(rawRound);
                               }}
-                              className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
                             >
-                              <Eye className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
-                              <span>{t("agent.toolSteps.viewOnMap")}</span>
+                              <Eye className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} aria-hidden="true" />
                             </button>
                           )}
                         </div>

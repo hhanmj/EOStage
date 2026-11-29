@@ -33,6 +33,10 @@ import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import type {
+  RequiredRuntimeComponentId,
+  RuntimeComponentPromptReason,
+} from "@/lib/runtimeComponentRequirement";
 import type { SceneRow, Bbox } from "@/lib/bridge";
 import type {
   SourceDescriptor,
@@ -277,6 +281,11 @@ export interface ManualWorkbenchProps {
   onRetryGacosBatch?: (batchIndex: number, dates: readonly string[]) => void;
   gacosSubmitting?: boolean;
   forceExpandSearchSignal?: number;
+  onRequireRuntimeComponents?: (
+    missing: RequiredRuntimeComponentId[],
+    reason: RuntimeComponentPromptReason,
+    onContinue?: () => void | Promise<void>
+  ) => void;
 }
 
 export function ManualWorkbench({
@@ -414,6 +423,7 @@ export function ManualWorkbench({
   onRetryGacosBatch,
   gacosSubmitting = false,
   forceExpandSearchSignal = 0,
+  onRequireRuntimeComponents,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -1250,6 +1260,7 @@ export function ManualWorkbench({
         onDismissToolResult={onDismissToolResult}
         onSyncGeeResults={handleSyncedGeeResults}
         onPreviewWaybackOverlay={onPreviewWaybackOverlay}
+        onRequireRuntimeComponents={onRequireRuntimeComponents}
       />
 
       {/* 2. 地图列（中）：依托 resolveManualColumnLayout 保持常驻停靠至 920px 最小窗口，杜绝窄屏白屏 */}
@@ -1336,7 +1347,7 @@ export function ManualWorkbench({
         style={{ width: columnLayout.widths.results }}
       >
         {/* 顶部统计与操作条 (.sumbar — EOStage 42px 紧凑工具栏，窄屏允许温和换行不裁切核心操作) */}
-        <div className="min-h-[42px] py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 xl:px-3.5 border-b border-sp-line bg-[#fafafa] dark:bg-[#141416] select-none min-w-0">
+        <div className="min-h-[42px] py-1.5 shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 xl:px-3.5 border-b border-sp-line bg-[#fafafa] dark:bg-[#141416] min-w-0">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
             {activeResourceId === "atmospheric.gacos.ztd.v1" ? (
               <span className="text-[13px] font-semibold text-sp-text tracking-tight whitespace-nowrap shrink-0">
@@ -1559,7 +1570,7 @@ export function ManualWorkbench({
         {/* 排序表头 (.sorthead) */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
           !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) && (
-        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1.5 px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary select-none">
+        <div className="min-h-9 py-1 shrink-0 flex flex-wrap items-center gap-1.5 px-3 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary">
           {/* 三态全选复选框 */}
           <button
             type="button"
@@ -2187,7 +2198,7 @@ export function ManualWorkbench({
 
         {/* 分页栏（当场景总数超过 50 时展示） */}
         {paginated.pageCount > 1 && (
-          <div className="h-10 shrink-0 flex items-center justify-between px-4 border-t border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary select-none">
+          <div className="h-10 shrink-0 flex items-center justify-between px-4 border-t border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary">
             <span className="tabular-nums">
               {t("mapWorkbench.results.pageCount", { page: paginated.page, pages: paginated.pageCount })}
             </span>
@@ -2219,7 +2230,7 @@ export function ManualWorkbench({
         {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
         <div
           data-testid="results-footer-bar"
-          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 border-t border-sp-line bg-sp-card select-none"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 border-t border-sp-line bg-sp-card"
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-xs text-sp-text-secondary truncate">
