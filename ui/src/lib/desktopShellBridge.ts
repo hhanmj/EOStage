@@ -1667,12 +1667,24 @@ export interface RuntimeComponentInstallResult {
   detail: string;
 }
 
+export interface RuntimeComponentUninstallResult {
+  ok: boolean;
+  component_id: string;
+  bytes_freed: number;
+  files_removed: number;
+  status: string;
+  detail: string;
+}
+
 export type DesktopApplicationBridge = {
   getRuntimeComponents?(): Promise<RuntimeComponentsReport>;
   fetchExtensionRegistry?(registryUrl?: string): Promise<ExtensionRegistryReport>;
   installRuntimeComponent?(
     request: RuntimeComponentInstallRequest,
   ): Promise<RuntimeComponentInstallResult>;
+  uninstallRuntimeComponent?(
+    componentId: string,
+  ): Promise<RuntimeComponentUninstallResult>;
   getPluginsStatus?(): Promise<any>;
   installPluginPackage?(request: any): Promise<any>;
   setPluginEnabled?(pluginId: string, enabled: boolean): Promise<any>;

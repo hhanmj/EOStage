@@ -10477,10 +10477,10 @@ export async function fetchExtensionRegistry(
     entries: [
       {
         id: "native-gis-runtime",
-        name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)",
+        name: "Native GIS 高级地理信息引擎",
         kind: "component",
         version: "1.0.0",
-        description: "GDAL/PROJ 私有动态库闭包与投影基准数据库，支持 DEM 椭球高重投影、GeoTIFF 与 SARscape 标准交付（已提供 Windows x64 与 macOS Apple Silicon 双端包）",
+        description: "内置地理信息引擎与投影基准数据库，支持本地 DEM 拼接裁剪、高程基准转换与 SARscape 交付、光学裁剪镶嵌及矢量/栅格重投影",
         package: "https://gitcode.com/hhanmj/eostage-hub/releases/download/v1.1.0/native-gis-runtime-1.0.0.zip",
         sha256: "f69bdf07618afa25350c9098247a7cc4a3c5b5ee2a4f0aec34d0e6563551b662",
         size: 14025059,
@@ -10526,20 +10526,38 @@ export async function fetchExtensionRegistry(
         capabilities: ["egm2008"],
         platforms: ["windows-x86_64", "macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64"],
       },
-      {
-        id: "compat-worker",
-        name: "Compatibility Worker 兼容性隔离工作进程",
-        kind: "component",
-        version: "1.0.0",
-        description: "受控隔离进程（SARscape 交付与特定矢量/DEM 兼容桥接）",
-        package: `${baseDir}components/compat-worker-1.0.0.zip`,
-        sha256: "fd643c2412da8ba7799b422edc111ab7763b113f9f1857eb4e8b2a8838e202e8",
-        size: 64903286,
-        install_root: "runtime/compat-worker",
-        capabilities: ["bounded-compatibility-operations"],
-        platforms: ["windows-x86_64"],
-      },
     ],
+  };
+}
+
+export interface RuntimeComponentUninstallResult {
+  ok: boolean;
+  component_id: string;
+  bytes_freed: number;
+  files_removed: number;
+  status: string;
+  detail: string;
+}
+
+export async function uninstallRuntimeComponent(
+  componentId: string,
+): Promise<RuntimeComponentUninstallResult> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (
+      bridge?.application &&
+      typeof bridge.application.uninstallRuntimeComponent === "function"
+    ) {
+      return await bridge.application.uninstallRuntimeComponent(componentId);
+    }
+  }
+  return {
+    ok: true,
+    component_id: componentId,
+    bytes_freed: 0,
+    files_removed: 0,
+    status: "missing",
+    detail: `已清理组件 ${componentId}`,
   };
 }
 
@@ -10604,7 +10622,7 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
       },
       {
         id: "native-gis-runtime",
-        name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)",
+        name: "Native GIS 高级地理信息引擎",
         kind: "runtime",
         version: "3.9.0",
         install_root: "runtime/gis",
@@ -10612,7 +10630,7 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
         file_count: 18,
         total_bytes: 83886080,
         verified: true,
-        detail: "包含 GDAL/PROJ 私有动态库与投影定义",
+        detail: "内置地理信息动态库与投影定义",
         capabilities: ["dem-gdal-proj", "gtiff", "envi", "sarscape-output"],
       },
       {
@@ -10640,19 +10658,6 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
         verified: false,
         detail: "EGM2008.tif 缺失 (可选高精度组件，约 117 MB)",
         capabilities: ["egm2008"],
-      },
-      {
-        id: "compat-worker",
-        name: "Compatibility Worker 兼容性隔离工作进程",
-        kind: "managed_runtime",
-        version: "artifact-defined",
-        install_root: "runtime/compat-worker",
-        status: "ready",
-        file_count: 2,
-        total_bytes: 15728640,
-        verified: true,
-        detail: "独立受控进程 (15.00 MB)",
-        capabilities: ["bounded-compatibility-operations"],
       },
     ],
   };

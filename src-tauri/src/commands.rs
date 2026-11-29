@@ -5249,6 +5249,31 @@ pub async fn application_runtime_component_install(
 }
 
 #[tauri::command]
+pub async fn application_runtime_component_uninstall(
+    window: tauri::WebviewWindow,
+    component_id: String,
+) -> Result<crate::application::RuntimeComponentUninstallResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let trimmed_id = component_id.trim().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = crate::application::uninstall_runtime_component(&trimmed_id).map_err(|err| {
+            ShellError::application_service_with_context("V3_RUNTIME_COMPONENT_UNINSTALL_FAILED", err)
+        })?;
+        if matches!(
+            trimmed_id.as_str(),
+            "native-gis-runtime" | "vertical-grid-egm96" | "vertical-grid-egm2008"
+        ) {
+            let state = app.state::<ApplicationServiceState>();
+            state.refresh_native_gis_runtime();
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_plugins_status(
     window: tauri::WebviewWindow,
 ) -> Result<crate::application::ApplicationPluginsStatusResponse, ShellError> {
@@ -9511,6 +9536,21 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_runtime_component_install(
                 window.clone(),
                 arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_runtime_component_uninstall" => {
+            let arg_component_id: String =
+                extract_cdp_arg(args, "component_id", "componentId")?;
+            match tauri::async_runtime::block_on(application_runtime_component_uninstall(
+                window.clone(),
+                arg_component_id,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

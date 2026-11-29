@@ -60,6 +60,7 @@ import {
 import { syncDisabledPreferencesToBackend } from "@/lib/channelPreferences";
 import {
   type RuntimeComponentsReport,
+  type RuntimeComponentUninstallResult,
   type ExtensionRegistryReport,
   type ExtensionRegistryEntry,
   type PluginsStatusResponse,
@@ -73,6 +74,7 @@ import {
   getRuntimeComponents,
   fetchExtensionRegistry,
   installRuntimeComponent,
+  uninstallRuntimeComponent,
   getPluginsStatus,
   installPluginPackage,
   setPluginEnabledBackend,
@@ -155,7 +157,7 @@ const RUNTIME_COMPONENT_META: Record<
     underDevelopment: false,
     sortOrder: 1,
     capabilitySummary:
-      "本地栅格重投影、高程基准转换、光学影像裁剪镶嵌与标准格式导出。",
+      "本地 DEM 拼接裁剪与跨日期变更线合并、高程基准转换（转 WGS84 椭球高）与 SARscape 格式（.hdr / .sml）导出、光学影像 AOI 裁剪镶嵌及矢量/栅格坐标重投影。",
   },
   "vertical-grid-egm96": {
     underDevelopment: false,
@@ -168,12 +170,6 @@ const RUNTIME_COMPONENT_META: Record<
     sortOrder: 3,
     capabilitySummary:
       "2.5 分高精度 EGM2008 大地水准面转换，适用于 InSAR 与精密地形对齐。",
-  },
-  "compat-worker": {
-    underDevelopment: false,
-    sortOrder: 4,
-    capabilitySummary:
-      "Windows 专用兼容隔离进程，用于 SARscape 交付与特定矢量/高程格式桥接。",
   },
   "whitebox-cli": {
     underDevelopment: true,
@@ -216,6 +212,9 @@ export interface PluginsAndSkillsPageProps {
 export interface RuntimeToolsSettingsSectionProps {
   fetchRegistryOverride?: (registryUrl?: string) => Promise<ExtensionRegistryReport>;
   getRuntimeComponentsOverride?: () => Promise<RuntimeComponentsReport>;
+  uninstallRuntimeComponentOverride?: (
+    componentId: string,
+  ) => Promise<RuntimeComponentUninstallResult>;
 }
 
 function formatBytes(bytes: number): string {
@@ -5147,13 +5146,13 @@ function detectClientPlatformTag(hostPlatform?: string | null): string {
   ).toLowerCase();
   const plat = gProcess?.platform || navPlat;
   const arch = (gProcess?.arch || "").toLowerCase();
-  if (plat === "win32" || navPlat.includes("win")) {
-    return arch === "arm64" ? "windows-aarch64" : "windows-x86_64";
-  }
-  if (plat === "darwin" || navPlat.includes("mac")) {
+  if (plat === "darwin" || (plat !== "win32" && (navPlat.includes("mac") || navPlat.includes("darwin")))) {
     if (arch === "x64") return "macos-x86_64";
     if (arch === "arm64") return "macos-aarch64";
     return navPlat.includes("intel") ? "macos-x86_64" : "macos-aarch64";
+  }
+  if (plat === "win32" || (!navPlat.includes("darwin") && navPlat.includes("win"))) {
+    return arch === "arm64" ? "windows-aarch64" : "windows-x86_64";
   }
   if (plat === "linux" || navPlat.includes("linux") || navPlat.includes("x11")) {
     return arch === "arm64" || navPlat.includes("aarch64")
@@ -5177,8 +5176,6 @@ function runtimeComponentName(
       return tr("shell.pluginsPage.runtimeNames.vertical-grid-egm96");
     case "vertical-grid-egm2008":
       return tr("shell.pluginsPage.runtimeNames.vertical-grid-egm2008");
-    case "compat-worker":
-      return tr("shell.pluginsPage.runtimeNames.compat-worker");
     case "whitebox-cli":
       return tr("shell.pluginsPage.runtimeNames.whitebox-cli");
     case "duckdb-cli":
@@ -5204,8 +5201,6 @@ function runtimeCapabilitySummary(
       return tr("shell.pluginsPage.runtimeCapabilities.vertical-grid-egm96");
     case "vertical-grid-egm2008":
       return tr("shell.pluginsPage.runtimeCapabilities.vertical-grid-egm2008");
-    case "compat-worker":
-      return tr("shell.pluginsPage.runtimeCapabilities.compat-worker");
     case "whitebox-cli":
       return tr("shell.pluginsPage.runtimeCapabilities.whitebox-cli");
     case "duckdb-cli":
@@ -5259,18 +5254,12 @@ function condaPackageSummary(
 
 function formatPlatformSupportBadge(
   platforms: string[] | null | undefined,
-  componentId: string | undefined,
+  _componentId: string | undefined,
   tr: ReturnType<typeof useI18n>["t"],
 ): string {
-  const list = Array.isArray(platforms)
+  const effective = Array.isArray(platforms)
     ? platforms.map((p) => p.trim()).filter(Boolean)
     : [];
-  const effective =
-    list.length > 0
-      ? list
-      : componentId === "compat-worker"
-        ? ["windows-x86_64"]
-        : [];
   if (effective.length === 0) return tr("shell.pluginsPage.platformAll");
   const hasWin = effective.some((p) => p.startsWith("windows-"));
   const hasMac = effective.some((p) => p.startsWith("macos-"));
@@ -5305,9 +5294,7 @@ function resolveHostMirrorPackage(
 } {
   const platforms = Array.isArray(entry.platforms)
     ? entry.platforms.map((p) => p.trim()).filter(Boolean)
-    : entry.id === "compat-worker"
-      ? ["windows-x86_64"]
-      : [];
+    : [];
   const hostInPlatforms =
     platforms.length === 0 || platforms.includes(hostTag);
   const platformPkgs = entry.platform_packages;
@@ -5317,11 +5304,9 @@ function resolveHostMirrorPackage(
 
   if (!hostInPlatforms) {
     const winOnlyComponent =
-      entry.id === "compat-worker" ||
-      (platforms.length > 0 && platforms.every((p) => p.startsWith("windows-")));
+      platforms.length > 0 && platforms.every((p) => p.startsWith("windows-"));
     const isGenuineNonApplicable =
-      entry.id === "compat-worker" ||
-      (winOnlyComponent && entry.id !== "native-gis-runtime");
+      winOnlyComponent && entry.id !== "native-gis-runtime";
     return {
       supported: false,
       available: false,
@@ -5380,6 +5365,7 @@ function resolveHostMirrorPackage(
 export function RuntimeToolsSettingsSection({
   fetchRegistryOverride,
   getRuntimeComponentsOverride,
+  uninstallRuntimeComponentOverride,
 }: RuntimeToolsSettingsSectionProps) {
   const { t } = useI18n();
   const persistedMirrorInit = useMemo(() => loadPersistedExtensionMirror(), []);
@@ -5395,6 +5381,14 @@ export function RuntimeToolsSettingsSection({
   const [installingComponentId, setInstallingComponentId] = useState<
     string | null
   >(null);
+  const [uninstallingComponentId, setUninstallingComponentId] = useState<
+    string | null
+  >(null);
+  const [uninstallTarget, setUninstallTarget] = useState<{
+    id: string;
+    name: string;
+    bytes: number;
+  } | null>(null);
   const [localInstallOpenId, setLocalInstallOpenId] = useState<string | null>(
     null,
   );
@@ -5614,7 +5608,9 @@ export function RuntimeToolsSettingsSection({
   }, [fetchRuntimeComponents, fetchExternalGis, handleLoadRegistry]);
 
   const sortedRuntimeComponents = useMemo(() => {
-    const list = runtimeReport?.components || [];
+    const list = (runtimeReport?.components || []).filter(
+      (comp) => comp.id !== "compat-worker",
+    );
     return [...list].sort((a, b) => {
       const aOrder = RUNTIME_COMPONENT_META[a.id]?.sortOrder ?? 50;
       const bOrder = RUNTIME_COMPONENT_META[b.id]?.sortOrder ?? 50;
@@ -5745,6 +5741,39 @@ export function RuntimeToolsSettingsSection({
       failLongWork(lwId, msg);
     } finally {
       setInstallingComponentId(null);
+    }
+  };
+
+  const handleConfirmUninstallComponent = async () => {
+    const target = uninstallTarget;
+    if (!target || uninstallingComponentId) return;
+    setUninstallingComponentId(target.id);
+    setRuntimeBanner(null);
+    try {
+      const runner =
+        uninstallRuntimeComponentOverride ?? uninstallRuntimeComponent;
+      const res = await runner(target.id);
+      setUninstallTarget(null);
+      await fetchRuntimeComponents(false);
+      setRuntimeBanner({
+        type: "success",
+        text: t("shell.pluginsPage.uninstallCompSuccess", {
+          id: target.id,
+          detail: res.detail,
+        }),
+      });
+    } catch (err: any) {
+      const msg =
+        err?.context ||
+        err?.message ||
+        String(err || t("shell.pluginsPage.uninstallCompFailed", { id: target.id }));
+      setUninstallTarget(null);
+      setRuntimeBanner({
+        type: "error",
+        text: msg,
+      });
+    } finally {
+      setUninstallingComponentId(null);
     }
   };
 
@@ -6001,8 +6030,20 @@ export function RuntimeToolsSettingsSection({
           const meta = RUNTIME_COMPONENT_META[comp.id];
           const isUnderDev = Boolean(meta?.underDevelopment && !isReady);
           const canInstall = comp.id !== "eostage-core" && !isUnderDev;
+          const canUninstall = canInstall && (isReady || isPartial);
           const mirrorEntry = componentRegistryMap.get(comp.id);
+          const hostPkg = mirrorEntry
+            ? resolveHostMirrorPackage(mirrorEntry, hostPlatformTag, t)
+            : null;
+          const versionPill = mirrorEntry?.version
+            ? `v${mirrorEntry.version}`
+            : comp.id === "eostage-core" && comp.version
+              ? `v${comp.version.replace(/^v/i, "")}`
+              : (isReady || isPartial) && comp.version
+                ? comp.version
+                : "";
           const isInstalling = installingComponentId === comp.id;
+          const isUninstalling = uninstallingComponentId === comp.id;
           const isLocalPanelOpen = localInstallOpenId === comp.id;
           const capabilityLine = runtimeCapabilitySummary(
             comp.id,
@@ -6024,7 +6065,16 @@ export function RuntimeToolsSettingsSection({
                         {runtimeComponentName(comp.id, comp.name, t)}
                       </h4>
 
-                      {(mirrorEntry || comp.id === "compat-worker") && !isUnderDev && (
+                      {versionPill && !isUnderDev && (
+                        <span
+                          data-testid={`runtime-version-badge-${comp.id}`}
+                          className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-muted whitespace-nowrap"
+                        >
+                          {versionPill}
+                        </span>
+                      )}
+
+                      {mirrorEntry && !isUnderDev && (
                         <span
                           data-testid={`runtime-platform-badge-${comp.id}`}
                           className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs text-sp-text-muted whitespace-nowrap"
@@ -6069,6 +6119,26 @@ export function RuntimeToolsSettingsSection({
                                 : t("shell.pluginsPage.statusNotInstalled")}
                         </span>
                       </span>
+
+                      {!isReady &&
+                        !isPartial &&
+                        !isUnderDev &&
+                        canInstall &&
+                        hostPkg?.available &&
+                        hostPkg.size > 0 && (
+                          <span
+                            data-testid={`runtime-size-hint-${comp.id}`}
+                            className="rounded border border-sp-line bg-sp-card px-1.5 py-0.5 font-mono text-xs text-sp-text-muted whitespace-nowrap"
+                          >
+                            {comp.id === "native-gis-runtime"
+                              ? t("shell.pluginsPage.downloadSizeUnpackedNote", {
+                                  size: formatBytes(hostPkg.size),
+                                })
+                              : t("shell.pluginsPage.downloadSizeHint", {
+                                  size: formatBytes(hostPkg.size),
+                                })}
+                          </span>
+                        )}
                     </div>
 
                     {!isUnderDev &&
@@ -6076,22 +6146,14 @@ export function RuntimeToolsSettingsSection({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <button
                             type="button"
-                            disabled={isInstalling}
+                            disabled={isInstalling || isUninstalling}
                             onClick={() => {
                               setLocalInstallOpenId(
                                 isLocalPanelOpen ? null : comp.id,
                               );
                               setLocalSourceInput("");
                               setLocalSha256Input(
-                                (mirrorEntry
-                                  ? resolveHostMirrorPackage(
-                                      mirrorEntry,
-                                      hostPlatformTag,
-                                      t,
-                                    ).sha256
-                                  : "") ||
-                                  mirrorEntry?.sha256 ||
-                                  "",
+                                hostPkg?.sha256 || mirrorEntry?.sha256 || "",
                               );
                             }}
                             data-testid={`open-local-install-btn-${comp.id}`}
@@ -6100,14 +6162,9 @@ export function RuntimeToolsSettingsSection({
                             {t("shell.pluginsPage.installFromLocal")}
                           </button>
 
-                          {mirrorEntry && (() => {
-                            const hostPkg = resolveHostMirrorPackage(
-                              mirrorEntry,
-                              hostPlatformTag,
-                              t,
-                            );
+                          {mirrorEntry && hostPkg && (() => {
                             const mirrorDisabled =
-                              isInstalling || !hostPkg.available;
+                              isInstalling || isUninstalling || !hostPkg.available;
                             return (
                               <button
                                 type="button"
@@ -6128,12 +6185,37 @@ export function RuntimeToolsSettingsSection({
                                 )}
                                 <span>
                                   {hostPkg.available
-                                    ? `${t("shell.pluginsPage.installFromMirror")} (v${mirrorEntry.version})`
+                                    ? isReady
+                                      ? t("shell.pluginsPage.reinstallFromMirror")
+                                      : t("shell.pluginsPage.installFromMirror")
                                     : hostPkg.disabledReason || t("shell.pluginsPage.packagePendingRelease")}
                                 </span>
                               </button>
                             );
                           })()}
+
+                          {canUninstall && (
+                            <button
+                              type="button"
+                              disabled={isInstalling || isUninstalling}
+                              onClick={() =>
+                                setUninstallTarget({
+                                  id: comp.id,
+                                  name: runtimeComponentName(comp.id, comp.name, t),
+                                  bytes: comp.total_bytes,
+                                })
+                              }
+                              data-testid={`uninstall-runtime-btn-${comp.id}`}
+                              className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-danger-text hover:bg-sp-danger-bg transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                              <span>
+                                {isUninstalling
+                                  ? t("shell.pluginsPage.uninstalling")
+                                  : t("shell.pluginsPage.uninstallComponent")}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       )}
                   </div>
@@ -6244,6 +6326,15 @@ export function RuntimeToolsSettingsSection({
                         </span>
                         <span className="font-semibold text-sp-text font-mono block">
                           {formatBytes(comp.total_bytes)}
+                          {comp.id !== "eostage-core" &&
+                            hostPkg?.available &&
+                            hostPkg.size > 0 && (
+                              <span className="ml-1 font-normal text-sp-text-muted">
+                                ({t("shell.pluginsPage.diskSizeWithPackage", {
+                                  size: formatBytes(hostPkg.size),
+                                })})
+                              </span>
+                            )}
                         </span>
                       </div>
                       <div>
@@ -6819,6 +6910,70 @@ export function RuntimeToolsSettingsSection({
           })();
         }}
       />
+
+      {uninstallTarget && (
+        <ModalOverlay
+          closeOnBackdropClick={false}
+          onClose={() => {
+            if (!uninstallingComponentId) {
+              setUninstallTarget(null);
+            }
+          }}
+          role="dialog"
+          aria-modal={true}
+          aria-labelledby="runtime-uninstall-confirm-title"
+          className="z-[2700]"
+        >
+          <div
+            data-testid="runtime-uninstall-confirm-modal"
+            className="w-full max-w-md rounded-modal border border-sp-line bg-sp-surface p-5 shadow-modal space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h4
+              id="runtime-uninstall-confirm-title"
+              className="text-sm font-semibold text-sp-text"
+            >
+              {t("shell.pluginsPage.uninstallConfirmTitle", {
+                name: uninstallTarget.name,
+              })}
+            </h4>
+            <p className="text-xs leading-relaxed text-sp-text-secondary">
+              {uninstallTarget.bytes > 0
+                ? t("shell.pluginsPage.uninstallConfirmDesc", {
+                    size: formatBytes(uninstallTarget.bytes),
+                  })
+                : t("shell.pluginsPage.uninstallConfirmDescNoSize")}
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={Boolean(uninstallingComponentId)}
+                onClick={() => setUninstallTarget(null)}
+                data-testid="cancel-uninstall-runtime-btn"
+                className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50"
+              >
+                {t("shell.pluginsPage.cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(uninstallingComponentId)}
+                onClick={() => void handleConfirmUninstallComponent()}
+                data-testid="confirm-uninstall-runtime-btn"
+                className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 text-xs font-medium text-sp-danger-text hover:opacity-90 cursor-pointer disabled:opacity-50"
+              >
+                {uninstallingComponentId && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
+                )}
+                <span>
+                  {uninstallingComponentId
+                    ? t("shell.pluginsPage.uninstalling")
+                    : t("shell.pluginsPage.uninstallConfirmBtn")}
+                </span>
+              </button>
+            </div>
+          </div>
+        </ModalOverlay>
+      )}
     </div>
   );
 }

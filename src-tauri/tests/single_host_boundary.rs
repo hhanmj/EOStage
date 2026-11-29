@@ -270,6 +270,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_runtime_components_inspect",
         "application_extension_registry_fetch",
         "application_runtime_component_install",
+        "application_runtime_component_uninstall",
         "application_plugins_status",
         "plugin_list",
         "application_plugin_install",

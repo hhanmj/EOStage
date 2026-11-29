@@ -101,8 +101,12 @@ test("renders missing components and installs platform-matched packages then con
   );
 
   await waitFor(() => {
-    assert.ok(view.queryByTestId("runtime-prompt-item-native-gis-runtime") !== null);
+    const nativeEl = view.queryByTestId("runtime-prompt-item-native-gis-runtime");
+    assert.ok(nativeEl !== null);
     assert.ok(view.queryByTestId("runtime-prompt-item-vertical-grid-egm2008") !== null);
+    const txt = nativeEl.textContent || "";
+    assert.equal(txt.includes("(GDAL / PROJ)"), false);
+    assert.ok(txt.includes("下载包 "));
   });
 
   fireEvent.click(view.getByTestId("runtime-prompt-install-btn"));

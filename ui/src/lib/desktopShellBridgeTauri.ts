@@ -3858,6 +3858,9 @@ export function createTauriDesktopShellBridge(
       installRuntimeComponent: async (request: any): Promise<any> => {
         return tauriInvoke("application_runtime_component_install", { request });
       },
+      uninstallRuntimeComponent: async (componentId: string): Promise<any> => {
+        return tauriInvoke("application_runtime_component_uninstall", { componentId });
+      },
       getPluginsStatus: async (): Promise<any> => {
         return tauriInvoke("application_plugins_status");
       },

@@ -278,7 +278,7 @@ export function RuntimeComponentPromptModal({
                   <span className="text-[13px] font-semibold text-sp-text">{meta.name}</span>
                   {sizeLabel && (
                     <span className="shrink-0 font-mono text-xs text-sp-text-muted">
-                      {sizeLabel}
+                      {t("shell.runtimeComponentPrompt.downloadSizeTag", { size: sizeLabel })}
                     </span>
                   )}
                 </div>

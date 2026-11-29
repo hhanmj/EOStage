@@ -333,19 +333,28 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     }
     devReportView.unmount();
 
-    // 真实组件应明确告知「安装后可用功能：」
+    // 真实组件应明确告知「安装后可用功能：」，且不再显示历史遗留 compat-worker 或 (GDAL / PROJ)
     assert.ok(
       rendered.getByTestId("runtime-capability-vertical-grid-egm2008").textContent?.includes("安装后可用功能："),
     );
+    assert.equal(rendered.queryByTestId("runtime-card-compat-worker"), null);
+    const nativeCardText = rendered.getByTestId("runtime-card-native-gis-runtime").textContent || "";
+    assert.ok(nativeCardText.includes("Native GIS 高级地理信息引擎"));
+    assert.equal(nativeCardText.includes("(GDAL / PROJ)"), false);
+    assert.ok(
+      rendered.getByTestId("runtime-capability-native-gis-runtime").textContent?.includes("SARscape"),
+    );
 
-    // 平台范围标签与非当前宿主平台禁用保护
-    const compatBadge = rendered.getByTestId("runtime-platform-badge-compat-worker");
-    assert.ok(compatBadge.textContent?.includes("仅 Windows x64"));
-    const compatMirrorBtn = rendered.getByTestId("mirror-install-btn-compat-worker") as HTMLButtonElement;
-    if (process.platform !== "win32") {
-      assert.equal(compatMirrorBtn.disabled, true);
-      assert.ok(compatMirrorBtn.textContent?.includes("当前系统无需此组件"));
-    }
+    // 版本号单独挂在标题标签后，不再拼接进「从镜像源安装」按钮文案；未安装卡片显示安装包体积提示
+    assert.equal(
+      rendered.getByTestId("runtime-version-badge-native-gis-runtime").textContent,
+      "v1.0.0",
+    );
+    const mirrorBtn08 = rendered.getByTestId("mirror-install-btn-vertical-grid-egm2008");
+    assert.equal((mirrorBtn08.textContent || "").includes("(v1.0.0)"), false);
+    assert.ok(
+      (rendered.getByTestId("runtime-size-hint-vertical-grid-egm2008").textContent || "").includes("安装包约"),
+    );
 
     // 从本地包导入安装
     const openLocalBtn = rendered.getByTestId("open-local-install-btn-vertical-grid-egm2008");
@@ -370,6 +379,79 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     });
     assert.ok(rendered.getByTestId("runtime-install-banner"));
     rendered.unmount();
+
+    // 已安装组件支持「卸载/清理」二次确认并刷新状态（eostage-core 主程序不展示卸载按钮）
+    const uninstalledCalls: string[] = [];
+    let egm96Installed = true;
+    const uninstallView = render(
+      <RuntimeToolsSettingsSection
+        getRuntimeComponentsOverride={async () => ({
+          ok: true,
+          install_root: "/tmp/runtime",
+          manifest_found: true,
+          app_version: "2.2.0",
+          host_platform: "macos-aarch64",
+          components: [
+            {
+              id: "eostage-core",
+              name: "EOStage 主程序与核心服务",
+              kind: "application",
+              version: "2.2.0",
+              install_root: ".",
+              status: "ready",
+              file_count: 1,
+              total_bytes: 31457280,
+              verified: true,
+              detail: "core",
+              capabilities: ["desktop-ui"],
+            },
+            {
+              id: "vertical-grid-egm96",
+              name: "EGM96 大地水准面高程基准数据",
+              kind: "scientific_resource",
+              version: "1.0.0",
+              install_root: "runtime/vertical-grids",
+              status: egm96Installed ? "ready" : "missing",
+              file_count: egm96Installed ? 1 : 0,
+              total_bytes: egm96Installed ? 2710815 : 0,
+              verified: egm96Installed,
+              detail: "egm96",
+              capabilities: ["egm96"],
+            },
+          ],
+        })}
+        uninstallRuntimeComponentOverride={async (id) => {
+          uninstalledCalls.push(id);
+          egm96Installed = false;
+          return {
+            ok: true,
+            component_id: id,
+            bytes_freed: 2710815,
+            files_removed: 1,
+            status: "missing",
+            detail: "已清理 1 个文件，释放 2.59 MB 磁盘空间",
+          };
+        }}
+      />
+    );
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    assert.equal(uninstallView.queryByTestId("uninstall-runtime-btn-eostage-core"), null);
+    fireEvent.click(uninstallView.getByTestId("uninstall-runtime-btn-vertical-grid-egm96"));
+    assert.ok(uninstallView.getByTestId("runtime-uninstall-confirm-modal"));
+    fireEvent.click(uninstallView.getByTestId("confirm-uninstall-runtime-btn"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.deepEqual(uninstalledCalls, ["vertical-grid-egm96"]);
+    assert.ok(
+      uninstallView.getByTestId("runtime-status-badge-vertical-grid-egm96").textContent?.includes("未安装"),
+    );
+    assert.ok(
+      (uninstallView.getByTestId("runtime-install-banner").textContent || "").includes("释放 2.59 MB"),
+    );
+    uninstallView.unmount();
 
     // 验证当 platform_packages 仅包含其他系统包时，按钮诚实禁用为「当前系统包待上架」
     const pendingPlatformView = render(

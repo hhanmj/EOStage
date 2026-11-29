@@ -5797,7 +5797,7 @@ pub fn inspect_runtime_components_at(
                 let all_present = expected_files > 0 && existing_files == expected_files;
                 components.push(RuntimeComponentItem {
                     id: "native-gis-runtime".to_string(),
-                    name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)".to_string(),
+                    name: "Native GIS 高级地理信息引擎".to_string(),
                     kind: "runtime".to_string(),
                     version: identity.runtime_id().to_string(),
                     install_root: "runtime/gis".to_string(),
@@ -5825,7 +5825,7 @@ pub fn inspect_runtime_components_at(
             Err(err) => {
                 components.push(RuntimeComponentItem {
                     id: "native-gis-runtime".to_string(),
-                    name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)".to_string(),
+                    name: "Native GIS 高级地理信息引擎".to_string(),
                     kind: "runtime".to_string(),
                     version: "unverified".to_string(),
                     install_root: "runtime/gis".to_string(),
@@ -5841,7 +5841,7 @@ pub fn inspect_runtime_components_at(
     } else {
         components.push(RuntimeComponentItem {
             id: "native-gis-runtime".to_string(),
-            name: "Native GIS 高级地理信息引擎 (GDAL / PROJ)".to_string(),
+            name: "Native GIS 高级地理信息引擎".to_string(),
             kind: "runtime".to_string(),
             version: "未就绪".to_string(),
             install_root: "runtime/gis".to_string(),
@@ -6006,65 +6006,7 @@ pub fn inspect_runtime_components_at(
         });
     }
 
-    // 5. compat-worker
-    let worker_dir = root.join("runtime/compat-worker");
-    let worker_manifest = worker_dir.join("component-manifest.json");
-    if let Some(worker_exe) = resolve_component_binary(&worker_dir, &["eostage-compat-worker"]) {
-        let size = std::fs::metadata(&worker_exe).map(|m| m.len()).unwrap_or(0);
-        let count = if worker_manifest.is_file() { 2 } else { 1 };
-        let valid_pe = is_pe_executable_header(&worker_exe);
-        let mut version = "1.0.0".to_string();
-        if let Ok(raw) = std::fs::read(&worker_manifest) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                if let Some(ver) = v.get("version").and_then(|s| s.as_str()) {
-                    version = ver.to_string();
-                }
-            }
-        }
-        components.push(RuntimeComponentItem {
-            id: "compat-worker".to_string(),
-            name: "Compatibility Worker 兼容性隔离工作进程".to_string(),
-            kind: "managed_runtime".to_string(),
-            version,
-            install_root: "runtime/compat-worker".to_string(),
-            status: if valid_pe && size > 0 {
-                "ready".to_string()
-            } else {
-                "partial".to_string()
-            },
-            file_count: count,
-            total_bytes: size,
-            verified: valid_pe && size > 0,
-            detail: if valid_pe && size > 0 {
-                format!("独立受控进程 ({:.2} MB)", size as f64 / 1_048_576.0)
-            } else {
-                format!(
-                    "{} 不是有效的可执行文件",
-                    worker_exe
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("eostage-compat-worker")
-                )
-            },
-            capabilities: vec!["bounded-compatibility-operations".into()],
-        });
-    } else {
-        components.push(RuntimeComponentItem {
-            id: "compat-worker".to_string(),
-            name: "Compatibility Worker 兼容性隔离工作进程".to_string(),
-            kind: "managed_runtime".to_string(),
-            version: "未就绪".to_string(),
-            install_root: "runtime/compat-worker".to_string(),
-            status: "missing".to_string(),
-            file_count: 0,
-            total_bytes: 0,
-            verified: false,
-            detail: "runtime/compat-worker 可执行文件缺失".to_string(),
-            capabilities: vec!["bounded-compatibility-operations".into()],
-        });
-    }
-
-    // 6. whitebox-cli (WhiteboxTools v2.4.0)
+    // 5. whitebox-cli (WhiteboxTools v2.4.0)
     let wbt_dir = root.join("runtime/whitebox-cli");
     let wbt_manifest = wbt_dir.join("component-manifest.json");
     if let Some(wbt_exe) = resolve_component_binary(&wbt_dir, &["whitebox_tools"]) {
@@ -9670,6 +9612,451 @@ fn install_directory_component_staged(
             ))
         }
     }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeComponentUninstallResult {
+    pub ok: bool,
+    pub component_id: String,
+    pub bytes_freed: u64,
+    pub files_removed: usize,
+    pub status: String,
+    pub detail: String,
+}
+
+fn is_inside_macos_app_bundle(path: &std::path::Path) -> bool {
+    if is_macos_app_bundle_readonly_dir(path) {
+        return true;
+    }
+    let mut saw_contents = false;
+    for ancestor in path.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if saw_contents && name.ends_with(".app") {
+            return true;
+        }
+        saw_contents = name == "Contents";
+    }
+    false
+}
+
+fn ensure_safe_path_inside_runtime(
+    runtime_dir: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<bool, String> {
+    if std::fs::symlink_metadata(target).is_err() {
+        return Ok(false);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(runtime_dir) {
+        if meta.file_type().is_symlink() {
+            return Err("RUNTIME_COMPONENT_UNSAFE_SYMLINK: runtime 目录为符号链接，已拒绝清理".to_string());
+        }
+    }
+    let target_meta = std::fs::symlink_metadata(target)
+        .map_err(|e| format!("RUNTIME_COMPONENT_STAT_FAILED: {e}"))?;
+    if target_meta.file_type().is_symlink() {
+        return Err(format!(
+            "RUNTIME_COMPONENT_UNSAFE_SYMLINK: 组件路径 {} 为符号链接，已拒绝卸载",
+            target.display()
+        ));
+    }
+    if runtime_dir.exists() && target.exists() {
+        let can_base = std::fs::canonicalize(runtime_dir)
+            .map_err(|e| format!("RUNTIME_COMPONENT_CANONICALIZE_FAILED: {e}"))?;
+        let can_target = std::fs::canonicalize(target)
+            .map_err(|e| format!("RUNTIME_COMPONENT_CANONICALIZE_FAILED: {e}"))?;
+        if can_target != can_base && !can_target.starts_with(&can_base) {
+            return Err(format!(
+                "RUNTIME_COMPONENT_UNSAFE_PATH: 目标路径 {} 越界 runtime 目录",
+                target.display()
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn measure_path_stats(path: &std::path::Path) -> (usize, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (1, meta.len());
+    }
+    if meta.is_dir() {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let (f, b) = measure_path_stats(&entry.path());
+                files = files.saturating_add(f);
+                bytes = bytes.saturating_add(b);
+            }
+        }
+        return (files, bytes);
+    }
+    (0, 0)
+}
+
+fn safe_relative_subpath(rel: &str) -> Option<std::path::PathBuf> {
+    let normalized = rel.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    let candidate = std::path::Path::new(&normalized);
+    let mut out = std::path::PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::Normal(seg) => out.push(seg),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn format_uninstall_remove_error(prefix: &str, err: &std::io::Error) -> String {
+    let busy_hint = if matches!(err.kind(), std::io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(5) | Some(32))
+    {
+        "（组件动态库可能正在使用中，请重启 EOStage 后重试卸载）"
+    } else {
+        ""
+    };
+    format!("{prefix}: {err}{busy_hint}")
+}
+
+fn uninstall_vertical_grid_at_dir(
+    runtime_dir: &std::path::Path,
+    vg_dir: &std::path::Path,
+    component_id: &str,
+) -> Result<(usize, u64), String> {
+    if !ensure_safe_path_inside_runtime(runtime_dir, vg_dir)? || !vg_dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let (target_model, subdir_name, default_files): (&str, &str, [&str; 4]) =
+        if component_id == "vertical-grid-egm96" {
+            (
+                "EGM96",
+                "egm96",
+                [
+                    "egm96/us_nga_egm96_15.tif",
+                    "egm96/us_nga_egm96_15.tif.old",
+                    "EGM96.tif",
+                    "EGM96.tif.old",
+                ],
+            )
+        } else {
+            (
+                "EGM2008",
+                "egm2008",
+                [
+                    "egm2008/us_nga_egm08_25.tif",
+                    "egm2008/us_nga_egm08_25.tif.old",
+                    "EGM2008.tif",
+                    "EGM2008.tif.old",
+                ],
+            )
+        };
+
+    let mut target_rel_files: Vec<std::path::PathBuf> = default_files
+        .iter()
+        .filter_map(|p| safe_relative_subpath(p))
+        .collect();
+
+    let manifest_path = vg_dir.join("manifest.json");
+    let mut kept_entries: Option<Vec<serde_json::Value>> = None;
+    let mut manifest_had_target = false;
+    if std::fs::symlink_metadata(&manifest_path).is_ok() {
+        if !ensure_safe_path_inside_runtime(runtime_dir, &manifest_path)? {
+            return Ok((0, 0));
+        }
+        let raw = std::fs::read(&manifest_path)
+            .map_err(|e| format!("RUNTIME_COMPONENT_MANIFEST_READ_FAILED: {e}"))?;
+        let arr = serde_json::from_slice::<Vec<serde_json::Value>>(&raw).map_err(|e| {
+            format!("RUNTIME_COMPONENT_MANIFEST_INVALID: manifest.json 解析失败，已拒绝修改 ({e})")
+        })?;
+        let mut kept = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let matches_target = entry
+                .get("model")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case(target_model));
+            if matches_target {
+                manifest_had_target = true;
+                if let Some(rel) = entry
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .and_then(safe_relative_subpath)
+                {
+                    if !target_rel_files.contains(&rel) {
+                        target_rel_files.push(rel.clone());
+                    }
+                    if let Some(old_rel) = rel.to_str().map(|s| format!("{s}.old")) {
+                        if let Some(old_pb) = safe_relative_subpath(&old_rel) {
+                            if !target_rel_files.contains(&old_pb) {
+                                target_rel_files.push(old_pb);
+                            }
+                        }
+                    }
+                }
+            } else {
+                kept.push(entry);
+            }
+        }
+        kept_entries = Some(kept);
+    }
+
+    let mut files_removed = 0usize;
+    let mut bytes_freed = 0u64;
+
+    for rel in &target_rel_files {
+        let candidate = vg_dir.join(rel);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            continue;
+        }
+        ensure_safe_path_inside_runtime(runtime_dir, &candidate)?;
+        let (f, b) = measure_path_stats(&candidate);
+        if f > 0 {
+            std::fs::remove_file(&candidate)
+                .map_err(|e| format_uninstall_remove_error("RUNTIME_COMPONENT_FILE_REMOVE_FAILED", &e))?;
+            files_removed = files_removed.saturating_add(f);
+            bytes_freed = bytes_freed.saturating_add(b);
+        }
+    }
+
+    let subdir_path = vg_dir.join(subdir_name);
+    if std::fs::symlink_metadata(&subdir_path).is_ok()
+        && ensure_safe_path_inside_runtime(runtime_dir, &subdir_path)?
+    {
+        let _ = std::fs::remove_dir(&subdir_path);
+    }
+
+    if let Some(kept) = kept_entries {
+        if kept.is_empty() {
+            let (f, b) = measure_path_stats(&manifest_path);
+            if f > 0 {
+                std::fs::remove_file(&manifest_path).map_err(|e| {
+                    format_uninstall_remove_error("RUNTIME_COMPONENT_MANIFEST_REMOVE_FAILED", &e)
+                })?;
+                files_removed = files_removed.saturating_add(f);
+                bytes_freed = bytes_freed.saturating_add(b);
+            }
+            let backup_manifest = manifest_path.with_extension("json.old");
+            if std::fs::symlink_metadata(&backup_manifest).is_ok()
+                && ensure_safe_path_inside_runtime(runtime_dir, &backup_manifest)?
+            {
+                let (bf, bb) = measure_path_stats(&backup_manifest);
+                if bf > 0 && std::fs::remove_file(&backup_manifest).is_ok() {
+                    files_removed = files_removed.saturating_add(bf);
+                    bytes_freed = bytes_freed.saturating_add(bb);
+                }
+            }
+        } else if manifest_had_target {
+            let encoded = serde_json::to_vec_pretty(&kept)
+                .map_err(|e| format!("RUNTIME_COMPONENT_MANIFEST_SERIALIZE_FAILED: {e}"))?;
+            std::fs::write(&manifest_path, encoded)
+                .map_err(|e| format!("RUNTIME_COMPONENT_MANIFEST_WRITE_FAILED: {e}"))?;
+        }
+    }
+
+    let _ = std::fs::remove_dir(vg_dir);
+    Ok((files_removed, bytes_freed))
+}
+
+pub fn uninstall_runtime_component_at(
+    root: &std::path::Path,
+    component_id: &str,
+) -> Result<RuntimeComponentUninstallResult, String> {
+    let component_id = component_id.trim();
+    if !matches!(
+        component_id,
+        "native-gis-runtime"
+            | "vertical-grid-egm96"
+            | "vertical-grid-egm2008"
+            | "whitebox-cli"
+            | "duckdb-cli"
+            | "rustgis-cli"
+    ) {
+        return Err(format!(
+            "RUNTIME_COMPONENT_UNSUPPORTED_ID: 不支持卸载的组件 ID '{component_id}'"
+        ));
+    }
+
+    if is_inside_macos_app_bundle(root) {
+        return Err(format!(
+            "RUNTIME_COMPONENT_READONLY_BUNDLE: 组件 {component_id} 位于只读应用目录内，无法卸载"
+        ));
+    }
+
+    let runtime_dir = root.join("runtime");
+    let mut files_removed = 0usize;
+    let mut bytes_freed = 0u64;
+
+    if matches!(component_id, "vertical-grid-egm96" | "vertical-grid-egm2008") {
+        for vg_dir in [
+            runtime_dir.join("vertical-grids"),
+            runtime_dir.join("gis/vertical-grids"),
+        ] {
+            let (f, b) = uninstall_vertical_grid_at_dir(&runtime_dir, &vg_dir, component_id)?;
+            files_removed = files_removed.saturating_add(f);
+            bytes_freed = bytes_freed.saturating_add(b);
+        }
+    } else {
+        let folder_name = match component_id {
+            "native-gis-runtime" => "gis",
+            "whitebox-cli" => "whitebox-cli",
+            "duckdb-cli" => "duckdb-cli",
+            "rustgis-cli" => "rustgis-cli",
+            _ => unreachable!(),
+        };
+        let mut dirs_to_remove = vec![runtime_dir.join(folder_name)];
+        let old_exact = format!("{folder_name}.old");
+        let old_prefix = format!("{folder_name}.old-");
+        if runtime_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name == old_exact || name.starts_with(&old_prefix) {
+                            dirs_to_remove.push(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        for dir in dirs_to_remove {
+            if !ensure_safe_path_inside_runtime(&runtime_dir, &dir)? {
+                continue;
+            }
+            let (f, b) = measure_path_stats(&dir);
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format_uninstall_remove_error("RUNTIME_COMPONENT_REMOVE_FAILED", &e))?;
+            files_removed = files_removed.saturating_add(f);
+            bytes_freed = bytes_freed.saturating_add(b);
+        }
+    }
+
+    let post_report = inspect_runtime_components_at(root)?;
+    if let Some(item) = post_report
+        .components
+        .iter()
+        .find(|c| c.id == component_id && c.status != "missing")
+    {
+        return Err(format!(
+            "RUNTIME_COMPONENT_UNINSTALL_INCOMPLETE: 组件 {component_id} 卸载后仍处于 {} 状态 ({})",
+            item.status, item.detail
+        ));
+    }
+
+    Ok(RuntimeComponentUninstallResult {
+        ok: true,
+        component_id: component_id.to_string(),
+        bytes_freed,
+        files_removed,
+        status: "missing".to_string(),
+        detail: if files_removed > 0 {
+            format!(
+                "已清理 {files_removed} 个文件，释放 {:.2} MB 磁盘空间",
+                bytes_freed as f64 / 1_048_576.0
+            )
+        } else {
+            "组件目录已清理".to_string()
+        },
+    })
+}
+
+pub fn uninstall_runtime_component(
+    component_id: &str,
+) -> Result<RuntimeComponentUninstallResult, String> {
+    let component_id = component_id.trim();
+    if !matches!(
+        component_id,
+        "native-gis-runtime"
+            | "vertical-grid-egm96"
+            | "vertical-grid-egm2008"
+            | "whitebox-cli"
+            | "duckdb-cli"
+            | "rustgis-cli"
+    ) {
+        return Err(format!(
+            "RUNTIME_COMPONENT_UNSUPPORTED_ID: 不支持卸载的组件 ID '{component_id}'"
+        ));
+    }
+
+    let raw_roots = [
+        discover_writable_runtime_root(),
+        discover_runtime_root(),
+        insar_gis::default_user_runtime_root(),
+    ];
+    let mut unique_roots: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    for root in raw_roots {
+        let canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if !unique_roots.iter().any(|(c, _)| *c == canon) {
+            unique_roots.push((canon, root));
+        }
+    }
+
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+    let mut readonly_blocked = false;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (_, root) in unique_roots {
+        let has_at_root = inspect_runtime_components_at(&root)
+            .ok()
+            .is_some_and(|r| r.components.iter().any(|c| c.id == component_id && c.status != "missing"));
+        if is_inside_macos_app_bundle(&root) || !is_directory_writable(&root) {
+            if has_at_root {
+                readonly_blocked = true;
+            }
+            continue;
+        }
+        match uninstall_runtime_component_at(&root, component_id) {
+            Ok(res) => {
+                total_files = total_files.saturating_add(res.files_removed);
+                total_bytes = total_bytes.saturating_add(res.bytes_freed);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+
+    let final_report = inspect_runtime_components()?;
+    if final_report
+        .components
+        .iter()
+        .any(|c| c.id == component_id && c.status != "missing")
+    {
+        if readonly_blocked {
+            return Err(format!(
+                "RUNTIME_COMPONENT_READONLY_BUNDLE: 组件 {component_id} 位于只读应用目录内，无法卸载"
+            ));
+        }
+        return Err(format!(
+            "RUNTIME_COMPONENT_UNINSTALL_INCOMPLETE: 组件 {component_id} 卸载后仍检测到残留文件，请重启 EOStage 后重试"
+        ));
+    }
+
+    Ok(RuntimeComponentUninstallResult {
+        ok: true,
+        component_id: component_id.to_string(),
+        bytes_freed: total_bytes,
+        files_removed: total_files,
+        status: "missing".to_string(),
+        detail: if total_files > 0 {
+            format!(
+                "已清理 {total_files} 个文件，释放 {:.2} MB 磁盘空间",
+                total_bytes as f64 / 1_048_576.0
+            )
+        } else {
+            "组件目录已清理".to_string()
+        },
+    })
 }
 
 // ============================================================================
@@ -13774,7 +14161,6 @@ mod extension_hub_and_component_install_tests {
                 "native-gis-runtime",
                 "vertical-grid-egm96",
                 "vertical-grid-egm2008",
-                "compat-worker",
             ] {
                 let comp = report
                     .components
@@ -13800,6 +14186,87 @@ mod extension_hub_and_component_install_tests {
                 .iter()
                 .any(|e| e.id == "skill-alos2-stripmap-insar"));
         }
+    }
+
+    #[test]
+    fn runtime_components_inspect_omits_compat_worker_and_uninstall_isolates_sibling_grids() {
+        let root = temp_test_root("runtime-uninstall-isolation");
+        let report_initial = inspect_runtime_components_at(&root).unwrap();
+        assert!(
+            !report_initial.components.iter().any(|c| c.id == "compat-worker"),
+            "compat-worker must be removed from inspect_runtime_components_at"
+        );
+        let native_item = report_initial
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(native_item.name, "Native GIS 高级地理信息引擎");
+
+        // Core app cannot be uninstalled
+        let core_err = uninstall_runtime_component_at(&root, "eostage-core").unwrap_err();
+        assert!(core_err.contains("RUNTIME_COMPONENT_UNSUPPORTED_ID"), "{core_err}");
+
+        // Seed both EGM96 and EGM2008 grids with valid TIFF headers + merged manifest.json
+        let vg_dir = root.join("runtime/vertical-grids");
+        std::fs::create_dir_all(vg_dir.join("egm96")).unwrap();
+        std::fs::create_dir_all(vg_dir.join("egm2008")).unwrap();
+        std::fs::write(vg_dir.join("egm96/us_nga_egm96_15.tif"), b"II\x2a\x00EGM96_PAYLOAD").unwrap();
+        std::fs::write(vg_dir.join("egm2008/us_nga_egm08_25.tif"), b"II\x2a\x00EGM2008_PAYLOAD").unwrap();
+        let manifest_entries = serde_json::json!([
+            {
+                "grid_id": "egm96-global",
+                "model": "EGM96",
+                "filename": "egm96/us_nga_egm96_15.tif"
+            },
+            {
+                "grid_id": "egm2008-global",
+                "model": "EGM2008",
+                "filename": "egm2008/us_nga_egm08_25.tif"
+            }
+        ]);
+        std::fs::write(
+            vg_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest_entries).unwrap(),
+        )
+        .unwrap();
+
+        // Uninstalling EGM96 removes EGM96 file & entry while preserving EGM2008 ready + intact
+        let res96 = uninstall_runtime_component_at(&root, "vertical-grid-egm96").unwrap();
+        assert!(res96.ok && res96.bytes_freed > 0 && res96.status == "missing");
+        assert!(!vg_dir.join("egm96/us_nga_egm96_15.tif").exists());
+        assert!(vg_dir.join("egm2008/us_nga_egm08_25.tif").is_file());
+        let remaining_manifest: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(vg_dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(remaining_manifest.len(), 1);
+        assert_eq!(remaining_manifest[0]["model"], "EGM2008");
+        let mid_report = inspect_runtime_components_at(&root).unwrap();
+        assert_eq!(
+            mid_report.components.iter().find(|c| c.id == "vertical-grid-egm96").unwrap().status,
+            "missing"
+        );
+        assert_eq!(
+            mid_report.components.iter().find(|c| c.id == "vertical-grid-egm2008").unwrap().status,
+            "ready"
+        );
+
+        // Uninstalling EGM2008 removes its file AND cleans up now-empty manifest.json + vertical-grids dir
+        let res08 = uninstall_runtime_component_at(&root, "vertical-grid-egm2008").unwrap();
+        assert!(res08.ok && res08.bytes_freed > 0 && res08.status == "missing");
+        assert!(!vg_dir.join("manifest.json").exists());
+        assert!(!vg_dir.exists());
+
+        // Directory component + .old backup cleanup
+        let gis_dir = root.join("runtime/gis");
+        let gis_old = root.join("runtime/gis.old-test");
+        std::fs::create_dir_all(&gis_dir).unwrap();
+        std::fs::create_dir_all(&gis_old).unwrap();
+        std::fs::write(gis_dir.join("manifest.json"), b"{}").unwrap();
+        std::fs::write(gis_old.join("stale.bin"), b"12345").unwrap();
+        let res_gis = uninstall_runtime_component_at(&root, "native-gis-runtime").unwrap();
+        assert!(res_gis.ok && res_gis.bytes_freed >= 7 && !gis_dir.exists() && !gis_old.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
