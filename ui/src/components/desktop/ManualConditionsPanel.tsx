@@ -5262,42 +5262,48 @@ export function ManualConditionsPanel({
 
         {(() => {
           const B = WORKBENCH_LOCALE_TEXT[locale].bottomSummary;
-          return (
-        <div className="eo-concentric-band">
-          <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[#1e293b] dark:text-[#bfdbfe]">
-            <span className="truncate font-medium">
-              {activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local"
-                ? (localSlcPath
-                    ? B.localSlcFolder.replace("{name}", localSlcPath.split(/[/\\]/).pop() || localSlcPath)
-                    : B.chooseLocalSlc)
-                : workingAoi
-                  ? B.restrictedAoi.replace("{aoi}", aoiLabel || B.customAoiName)
-                  : B.globalOrView}
-            </span>
-            <span
-              className="font-mono text-xs opacity-80 shrink-0 ml-2 max-w-[120px] truncate"
-              title={
-                activeResourceId === "auxiliary.xyz-tiles.v1" && selectedXyzZooms.length > 0
-                  ? `Z${selectedXyzZooms.join(",")}`
-                  : undefined
-              }
-            >
-              {activeResourceId === "auxiliary.xyz-tiles.v1"
-                ? (selectedXyzZooms.length > 0 ? `Z${selectedXyzZooms.join(",")}` : "")
-                : activeResourceId === "atmospheric.gacos.ztd.v1"
+          const leftSummaryText =
+            activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local"
+              ? localSlcPath
+                ? B.localSlcFolder.replace("{name}", localSlcPath.split(/[/\\]/).pop() || localSlcPath)
+                : B.chooseLocalSlc
+              : workingAoi
+                ? B.restrictedAoi.replace("{aoi}", aoiLabel || B.customAoiName)
+                : B.globalOrView;
+          const rightSummaryText =
+            activeResourceId === "auxiliary.xyz-tiles.v1"
+              ? selectedXyzZooms.length > 0
+                ? `Z${selectedXyzZooms.join(",")}`
+                : ""
+              : activeResourceId === "atmospheric.gacos.ztd.v1"
                 ? B.gacosSummary
                     .replace("{dates}", String(gacosAudit.validDates.length))
                     .replace("{h}", String(gacosAudit.utcHourNum).padStart(2, "0"))
                     .replace("{m}", String(gacosAudit.utcMinuteNum).padStart(2, "0"))
                     .replace("{fmt}", toolOptions.gacosOutputFormat === "binary" ? "ZTD" : "GeoTIFF")
                 : scientificMode === "dem"
-                ? (workingAoi
+                  ? workingAoi
                     ? B.approxDemTiles.replace("{count}", String(estimatedDemTileCount))
-                    : "")
-                : scientificMode === "convert"
-                ? ""
-                : (lastSearchText && scientificMode === "sar" ? lastSearchText : timeInfo)}
+                    : ""
+                  : scientificMode === "convert"
+                    ? ""
+                    : lastSearchText && scientificMode === "sar"
+                      ? lastSearchText
+                      : timeInfo;
+          return (
+        <div className="eo-concentric-band">
+          <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[#1e293b] dark:text-[#bfdbfe]">
+            <span className="min-w-0 flex-1 truncate font-medium" title={leftSummaryText || undefined}>
+              {leftSummaryText}
             </span>
+            {rightSummaryText ? (
+              <span
+                className="font-mono text-xs opacity-80 shrink-0 ml-2 max-w-[55%] truncate"
+                title={rightSummaryText}
+              >
+                {rightSummaryText}
+              </span>
+            ) : null}
           </div>
           <div className="flex items-center gap-1.5">
             <button

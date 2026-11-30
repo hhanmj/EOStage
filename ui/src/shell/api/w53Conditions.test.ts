@@ -270,26 +270,26 @@ test("W5-3a Conditions Logic - Pure Module Unit Tests", async (t) => {
   });
 
   // (f) lastSearchSummary
-  await t.test("(f) lastSearchSummary formats local time and item count", () => {
+  await t.test("(f) lastSearchSummary formats cached status and item count without timestamps", () => {
     const fixedNow = new Date(2026, 9, 25, 14, 0, 0);
 
     // Today at 10:12
     const todaySearch = new Date(2026, 9, 25, 10, 12, 0).toISOString();
-    assert.equal(lastSearchSummary(todaySearch, 8, fixedNow), "上次检索 10:12，共 8 景");
+    assert.equal(lastSearchSummary(todaySearch, 8, fixedNow), "已缓存 8 景");
 
     // Yesterday or another date (October 22 at 09:30)
     const pastSearch = new Date(2026, 9, 22, 9, 30, 0).toISOString();
-    assert.equal(lastSearchSummary(pastSearch, 15, fixedNow), "上次检索 10月22日 09:30，共 15 景");
+    assert.equal(lastSearchSummary(pastSearch, 15, fixedNow), "已缓存 15 景");
 
     // Invalid / null searchedAt -> ""
     assert.equal(lastSearchSummary(null, 5, fixedNow), "");
     assert.equal(lastSearchSummary("", 5, fixedNow), "");
     assert.equal(lastSearchSummary("invalid-date", 5, fixedNow), "");
 
-    // R2a: When itemCount is not a finite number, return "上次检索 HH:mm" without count
-    assert.equal(lastSearchSummary(todaySearch, null, fixedNow), "上次检索 10:12");
-    assert.equal(lastSearchSummary(todaySearch, undefined, fixedNow), "上次检索 10:12");
-    assert.equal(lastSearchSummary(pastSearch, null, fixedNow), "上次检索 10月22日 09:30");
+    // R2a: When itemCount is not a finite number, return cached indicator without count or time
+    assert.equal(lastSearchSummary(todaySearch, null, fixedNow), "有缓存结果");
+    assert.equal(lastSearchSummary(todaySearch, undefined, fixedNow), "有缓存结果");
+    assert.equal(lastSearchSummary(pastSearch, null, fixedNow), "有缓存结果");
   });
 
   // (g) vectorAoiImport pure helpers (R3)

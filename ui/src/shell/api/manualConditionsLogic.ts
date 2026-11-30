@@ -496,12 +496,12 @@ export function sarSourceOptions(
 }
 
 /**
- * 上次检索摘要
+ * 缓存结果摘要
  */
 export function lastSearchSummary(
   searchedAt?: string | null,
   itemCount?: number | null,
-  now: Date = new Date()
+  _now: Date = new Date()
 ): string {
   if (!searchedAt || typeof searchedAt !== "string" || !searchedAt.trim()) {
     return "";
@@ -511,21 +511,10 @@ export function lastSearchSummary(
     return "";
   }
 
-  const hours = String(d.getHours()).padStart(2, "0");
-  const minutes = String(d.getMinutes()).padStart(2, "0");
-  const timeStr = `${hours}:${minutes}`;
-
-  const isToday =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-
-  const timePart = isToday ? timeStr : t("mapWorkbench.helpers.pastDate", { month: d.getMonth() + 1, day: d.getDate(), time: timeStr });
-
   if (typeof itemCount === "number" && Number.isFinite(itemCount)) {
-    return t("mapWorkbench.helpers.lastSearchWithCount", { time: timePart, items: itemCount });
+    return t("mapWorkbench.helpers.lastSearchWithCount", { items: itemCount });
   }
-  return t("mapWorkbench.helpers.lastSearch", { time: timePart });
+  return t("mapWorkbench.helpers.lastSearch");
 }
 
 function formatToolResultError(
