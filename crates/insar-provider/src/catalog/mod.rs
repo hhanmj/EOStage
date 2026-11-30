@@ -159,26 +159,49 @@ pub fn validate_catalog_search_query(
             "optical.sentinel-2.l2a" | "optical.sentinel-2.l1c" | "optical.sentinel-3.standard",
         ) => {
             crate::cdse::query::decode_sentinel2_search_facts_for_use(&clamped, route_use)?;
+            if clamped
+                .aoi_geojson
+                .as_ref()
+                .and_then(authoritative_catalogue_geometry)
+                .is_none()
+            {
+                return Err(insar_core::ContractError::new(
+                    "CDSE_ODATA_AOI_INVALID",
+                    "Sentinel-2 路由需要明确 AOI",
+                    serde_json::Map::from_iter([(
+                        "reason".to_owned(),
+                        serde_json::Value::String("missing".to_owned()),
+                    )]),
+                )
+                .expect("fixed CDSE AOI context is safe"));
+            }
             Ok(())
         }
         (MPC_SENTINEL2_L2A_PROVIDER_ID, "optical.sentinel-2.l2a") => {
-            mpc_sentinel2::normalize_query(&clamped)?;
+            let normalized = mpc_sentinel2::normalize_query(&clamped)?;
+            stac::validate_optional_datetime(&normalized)?;
+            stac::compact_complex_request_aoi(&normalized)?;
             Ok(())
         }
         (EARTH_SEARCH_SENTINEL2_L2A_PROVIDER_ID, "optical.sentinel-2.l2a") => {
-            earth_search_sentinel2::normalize_earth_search_sentinel2_query(&clamped)?;
+            let normalized =
+                earth_search_sentinel2::normalize_earth_search_sentinel2_query(&clamped)?;
+            stac::validate_optional_datetime(&normalized)?;
+            stac::compact_complex_request_aoi(&normalized)?;
             Ok(())
         }
         (MPC_HLS_PROVIDER_ID, MPC_HLS_L30_LOGICAL_DATASET | MPC_HLS_S30_LOGICAL_DATASET) => {
-            mpc_hls::normalize_query(&clamped)?;
+            let (_, normalized) = mpc_hls::normalize_query(&clamped)?;
+            stac::validate_optional_datetime(&normalized)?;
             Ok(())
         }
         (MPC_LANDSAT_PROVIDER_ID, LANDSAT_C2_L2_LOGICAL_DATASET) => {
             crate::planetary_computer::validate_mpc_landsat_query(&clamped)
         }
         (EARTH_SEARCH_LANDSAT_PROVIDER_ID, LANDSAT_C2_L2_LOGICAL_DATASET) => {
+            let (compact, _) = stac::compact_complex_request_aoi(&clamped)?;
             crate::planetary_computer::normalize_earth_search_landsat_query_with_exact_aoi(
-                &clamped,
+                &compact,
             )?;
             Ok(())
         }
@@ -193,7 +216,8 @@ pub fn validate_catalog_search_query(
             PLANETARY_COMPUTER_REVIEWED_PROVIDER_ID,
             MPC_SENTINEL1_GRD_LOGICAL_DATASET | MPC_COPDEM_GLO30_LOGICAL_DATASET,
         ) => {
-            mpc_reviewed::normalize_query(&clamped)?;
+            let normalized = mpc_reviewed::normalize_query(&clamped)?;
+            stac::validate_optional_datetime(&normalized)?;
             Ok(())
         }
         (BHOONIDHI_PROVIDER_ID, BHOONIDHI_LOGICAL_DATASET) => {
@@ -201,5 +225,113 @@ pub fn validate_catalog_search_query(
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod preflight_validation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rect_aoi() -> serde_json::Map<String, serde_json::Value> {
+        json!({
+            "type": "Polygon",
+            "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn validate_catalog_search_query_enforces_stac_datetime_and_cdse_mpc_aoi_parity() {
+        for datetime in [
+            json!("2026-01-01T00:00:00Z/2026-02-01T00:00:00Z"),
+            json!({"start": "2026-01-01T00:00:00+08:00", "end": "2026-02-01T00:00:00Z"}),
+        ] {
+            let mpc_s2: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+                "logical_dataset": "optical.sentinel-2.l2a",
+                "provider_id": MPC_SENTINEL2_L2A_PROVIDER_ID,
+                "native_collection_id": MPC_SENTINEL2_L2A_COLLECTION_ID,
+                "aoi_geojson": rect_aoi(),
+                "result_limit": 25,
+                "filters": {
+                    "product_type": "S2MSI2A",
+                    "datetime": &datetime
+                }
+            }))
+            .unwrap();
+            assert!(validate_catalog_search_query(&mpc_s2, RouteUse::Production, false).is_err());
+
+            let es_s2: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+                "logical_dataset": "optical.sentinel-2.l2a",
+                "provider_id": EARTH_SEARCH_SENTINEL2_L2A_PROVIDER_ID,
+                "native_collection_id": EARTH_SEARCH_SENTINEL2_L2A_COLLECTION_ID,
+                "aoi_geojson": rect_aoi(),
+                "result_limit": 25,
+                "filters": {
+                    "product_type": "S2MSI2A",
+                    "datetime": &datetime
+                }
+            }))
+            .unwrap();
+            assert!(validate_catalog_search_query(&es_s2, RouteUse::Production, false).is_err());
+
+            let mpc_hls: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+                "logical_dataset": MPC_HLS_L30_LOGICAL_DATASET,
+                "provider_id": MPC_HLS_PROVIDER_ID,
+                "native_collection_id": MPC_HLS_L30_COLLECTION_ID,
+                "aoi_geojson": rect_aoi(),
+                "result_limit": 25,
+                "filters": {
+                    "datetime": &datetime
+                }
+            }))
+            .unwrap();
+            assert!(validate_catalog_search_query(&mpc_hls, RouteUse::Production, false).is_err());
+
+            let mpc_dem: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+                "logical_dataset": MPC_COPDEM_GLO30_LOGICAL_DATASET,
+                "provider_id": PLANETARY_COMPUTER_REVIEWED_PROVIDER_ID,
+                "native_collection_id": MPC_COPDEM_GLO30_COLLECTION_ID,
+                "aoi_geojson": rect_aoi(),
+                "result_limit": 25,
+                "filters": {
+                    "datetime": &datetime
+                }
+            }))
+            .unwrap();
+            assert!(validate_catalog_search_query(&mpc_dem, RouteUse::Production, false).is_err());
+        }
+
+        let cdse_no_aoi: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": null,
+            "result_limit": 25,
+            "filters": {
+                "product_type": "S2MSI2A",
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        assert!(validate_catalog_search_query(&cdse_no_aoi, RouteUse::Production, false).is_err());
+
+        let mpc_landsat_no_aoi: insar_core::CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": LANDSAT_C2_L2_LOGICAL_DATASET,
+            "provider_id": MPC_LANDSAT_PROVIDER_ID,
+            "native_collection_id": MPC_LANDSAT_COLLECTION_ID,
+            "aoi_geojson": null,
+            "result_limit": 25,
+            "filters": {
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        assert!(
+            validate_catalog_search_query(&mpc_landsat_no_aoi, RouteUse::Production, false)
+                .is_err()
+        );
     }
 }

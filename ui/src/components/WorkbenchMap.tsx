@@ -4394,7 +4394,7 @@ function WorkbenchMapComponent({
               ? "right-3 top-14 w-[290px] origin-top-right"
               : declutter
                 ? "left-14 top-2 w-[min(290px,calc(100%-4.25rem))] origin-top-left"
-                : "left-16 top-4 w-[290px] origin-top-left",
+                : "left-16 top-4 w-[min(290px,calc(100%-4.5rem))] origin-top-left",
           )}
           style={{ zIndex: 790 }}
           onPointerDown={(event) => event.stopPropagation()}

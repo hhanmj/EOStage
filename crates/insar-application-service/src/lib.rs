@@ -20034,7 +20034,7 @@ fn sar_batch_is_complete(
             return false;
         }
         if let Some(matched) = stats.matched_count {
-            return matched <= candidate_count;
+            return matched == candidate_count;
         }
         let limit_cap = requested_limit.unwrap_or(insar_core::SEARCH_SAFETY_CAP);
         candidate_count < limit_cap

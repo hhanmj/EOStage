@@ -1111,4 +1111,107 @@ fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate
         incomplete_2000_decision,
         StoreSarCacheDecision::Reuse { .. }
     ));
+
+    // Legacy pre-upgrade misclassified `complete = 1` 250-item AOI row with `matched_count: None`
+    // must still Reuse under exact max_results=250 (no override) AND Miss under continuation cap 2000.
+    let mut sar_legacy_250_q = sar_aoi_q.clone();
+    sar_legacy_250_q.start = Some("2025-05-01".to_owned());
+    sar_legacy_250_q.end = Some("2025-06-01".to_owned());
+    sar_legacy_250_q.max_results = Some(250);
+    let sar_legacy_250_key = sar_search_cache_key(&sar_legacy_250_q).unwrap();
+    drop(store);
+
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        let mut req_legacy_250 = request("sar-legacy-complete1-250", &sar_legacy_250_q);
+        req_legacy_250.batch.candidates = make_sar_items(250, "LEG250");
+        req_legacy_250.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: None,
+            fetched_record_count: Some(250),
+            mapped_record_count: Some(250),
+            provider_returned_count: 250,
+            frozen_candidate_count: 250,
+            truncated: false,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(&req_legacy_250, &sar_legacy_250_key, now_epoch, true)
+            .unwrap();
+    }
+
+    // Also insert a non-UTF8 `CAST(x'ff78' AS TEXT)` complete=1 sibling row (and healthy SAR superset)
+    // to prove Phase 1 SQLite scans skip non-UTF8 sibling keys/batch IDs without aborting.
+    let sar_wide_ok_q: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2024-01-01",
+        "end": "2024-02-01",
+        "max_results": 250
+    }))
+    .unwrap();
+    let sar_wide_ok_key = sar_search_cache_key(&sar_wide_ok_q).unwrap();
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        let mut req_sar_ok = request("sar-wide-ok", &sar_wide_ok_q);
+        req_sar_ok.batch.candidates = make_sar_items(1, "SAROK");
+        req_sar_ok.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: Some(1),
+            fetched_record_count: Some(1),
+            mapped_record_count: Some(1),
+            provider_returned_count: 1,
+            frozen_candidate_count: 1,
+            truncated: false,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(&req_sar_ok, &sar_wide_ok_key, now_epoch, true)
+            .unwrap();
+    }
+    let connection = Connection::open(database.path()).unwrap();
+    let bad_utf8_64 = format!("CAST(x'ff{}' AS TEXT)", "61".repeat(63));
+    connection
+        .execute(
+            &format!("INSERT INTO search_batches(batch_id,provider_id,created_at,snapshot_json) VALUES({bad_utf8_64},'asf.catalog','2026-02-01T00:00:00Z','{{}}')"),
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            &format!("INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES({bad_utf8_64},{bad_utf8_64},1009,1)"),
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = TaskStore::open(database.path()).unwrap();
+    assert!(matches!(
+        store
+            .load_sar_cache_decision(&sar_legacy_250_q, 1_010, 60)
+            .unwrap(),
+        StoreSarCacheDecision::Reuse { .. }
+    ));
+    let legacy_250_cap_decision = store
+        .load_sar_cache_decision_with_candidate_limit(&sar_legacy_250_q, 1_010, 60, Some(2_000))
+        .unwrap();
+    assert!(
+        matches!(legacy_250_cap_decision, StoreSarCacheDecision::Miss),
+        "legacy complete=1 250-item row with matched_count=None must Miss under cap 2000: {legacy_250_cap_decision:?}"
+    );
+
+    let mut sar_narrow_ok = sar_wide_ok_q.clone();
+    sar_narrow_ok.start = Some("2024-01-10".to_owned());
+    let sar_subset_hit = store
+        .load_sar_cache_decision(&sar_narrow_ok, 1_010, 60)
+        .unwrap();
+    assert!(
+        matches!(sar_subset_hit, StoreSarCacheDecision::SubsetReuse { .. }),
+        "SAR Phase 1 scan must survive non-UTF8 sibling row: {sar_subset_hit:?}"
+    );
+    let cat_after_bad_utf8 = store
+        .load_catalog_cache_hit(&s2_narrow, 1_010, 60)
+        .unwrap()
+        .expect("catalogue Phase 1 scan must survive non-UTF8 sibling row");
+    assert!(cat_after_bad_utf8.reused_from_superset);
 }

@@ -811,6 +811,13 @@ fn queryable_value(binding: &StacQueryableBinding, value: &Value) -> ProviderRes
     }
 }
 
+pub(crate) fn validate_optional_datetime(query: &CatalogSearchQuery) -> ProviderResult<()> {
+    if let Some(datetime) = query.filters.get("datetime") {
+        datetime_filter(datetime)?;
+    }
+    Ok(())
+}
+
 fn datetime_filter(value: &Value) -> ProviderResult<String> {
     let object = value.as_object().ok_or_else(|| query_error("datetime"))?;
     if object.len() != 2 {

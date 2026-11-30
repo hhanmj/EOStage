@@ -1214,3 +1214,46 @@ fn invalid_nisar_subset_filters_are_rejected_even_when_complete_superset_exists(
     assert_eq!(active_batch.batch_id, wide_req.batch_id);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn lowercase_nisar_subset_filters_reuse_superset_without_false_empty() {
+    let database = TempStore::new("lowercase-nisar-subset");
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = counting_service(&database, response(product(), false), Arc::clone(&calls));
+    bind_aoi(&service, "lowercase-nisar-subset", false);
+
+    let mut wide_req = request("nisar-wide-case", false);
+    wide_req.search.filters.remove("flight_direction");
+    wide_req.search.filters.remove("look_direction");
+    service
+        .catalog_search_and_freeze(&wide_req)
+        .expect("wide NISAR search succeeds");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let mut lower_req = request("nisar-lower-case", false);
+    lower_req
+        .search
+        .filters
+        .insert("flight_direction".to_owned(), json!("ascending"));
+    lower_req
+        .search
+        .filters
+        .insert("look_direction".to_owned(), json!("right"));
+    service
+        .catalog_search_and_freeze(&lower_req)
+        .expect("lowercase NISAR subset reuses complete superset");
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "lowercase subset must reuse cached superset with 0 remote calls"
+    );
+    let active_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    assert_eq!(active_batch.batch_id, lower_req.batch_id);
+    assert_eq!(active_batch.candidates.len(), 1);
+    service.shutdown().unwrap();
+}

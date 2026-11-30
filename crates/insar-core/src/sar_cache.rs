@@ -1473,7 +1473,7 @@ pub fn catalog_query_superset_contains(
                         let (Some(cs), Some(rs)) = (cv.as_str(), rv.as_str()) else {
                             return false;
                         };
-                        if cs != rs {
+                        if !cs.trim().eq_ignore_ascii_case(rs.trim()) {
                             return false;
                         }
                     }
@@ -1548,7 +1548,7 @@ pub fn catalog_query_superset_contains(
                         let (Some(cs), Some(rs)) = (cv.as_str(), rv.as_str()) else {
                             return false;
                         };
-                        if !cs.eq_ignore_ascii_case(rs) {
+                        if !cs.trim().eq_ignore_ascii_case(rs.trim()) {
                             return false;
                         }
                     }
@@ -1615,6 +1615,16 @@ pub fn catalog_query_superset_contains(
     }
 
     true
+}
+
+fn catalog_datetime_end_is_exclusive(family: CatalogDatasetFamily, provider_id: &str) -> bool {
+    matches!(
+        family,
+        CatalogDatasetFamily::Nisar | CatalogDatasetFamily::Alos2
+    ) || provider_id
+        .trim()
+        .eq_ignore_ascii_case("copernicus.dataspace.odata")
+        || provider_id.trim().eq_ignore_ascii_case("usgs.eros.m2m")
 }
 
 /// Filters a validated cached typed-catalogue superset batch locally for `requested`.
@@ -1719,13 +1729,10 @@ pub fn filter_catalog_batch_for_subset(
             else {
                 continue;
             };
-            let outside_end = match family {
-                CatalogDatasetFamily::Nisar | CatalogDatasetFamily::Alos2 => acq >= end,
-                CatalogDatasetFamily::Sentinel2
-                | CatalogDatasetFamily::Sentinel3
-                | CatalogDatasetFamily::LandsatC2L2
-                | CatalogDatasetFamily::Hls
-                | CatalogDatasetFamily::DatetimeOnly => acq > end,
+            let outside_end = if catalog_datetime_end_is_exclusive(family, &requested.provider_id) {
+                acq >= end
+            } else {
+                acq > end
             };
             if acq < start || outside_end {
                 continue;
@@ -1827,7 +1834,13 @@ pub fn filter_catalog_batch_for_subset(
                     "look_direction",
                 ] {
                     if let Some(expected) = requested.filters.get(key).and_then(Value::as_str) {
-                        if props.get(key).and_then(Value::as_str) != Some(expected) {
+                        if !props
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|actual| {
+                                actual.trim().eq_ignore_ascii_case(expected.trim())
+                            })
+                        {
                             ok = false;
                             break;
                         }
@@ -1879,7 +1892,9 @@ pub fn filter_catalog_batch_for_subset(
                         if !props
                             .get(key)
                             .and_then(Value::as_str)
-                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                            .is_some_and(|actual| {
+                                actual.trim().eq_ignore_ascii_case(expected.trim())
+                            })
                         {
                             ok = false;
                             break;
@@ -2857,8 +2872,67 @@ mod superset_cache_tests {
         assert_eq!(pol_matched, 2);
         assert_eq!(pol_filtered.candidates.len(), 2);
 
-        // STAC/optical datetime end is inclusive, whereas NISAR/ALOS-2 datetime end is half-open.
-        let s2_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
+        // STAC providers (MPC / Earth Search) use inclusive datetime end, whereas
+        // CDSE OData, USGS M2M, and NISAR/ALOS-2 CMR use half-open [start, end).
+        let mpc_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "microsoft.planetary-computer",
+            "native_collection_id": "sentinel-2-l2a",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 50,
+            "filters": {
+                "product_type": "S2MSI2A",
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        let mut mpc_at_end_item = sar_item(
+            "MPC-S2-END-INCLUSIVE",
+            "2026-01-15T12:00:00Z",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        mpc_at_end_item.provider_id = "microsoft.planetary-computer".to_owned();
+        mpc_at_end_item.display_name = "S2A_END".to_owned();
+        mpc_at_end_item.metadata.insert(
+            "properties".to_owned(),
+            json!({"product_type": "S2MSI2A", "cloud_cover": 10.0}),
+        );
+        mpc_at_end_item.payload.clear();
+        let mpc_boundary_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "mpc-s2-end-boundary".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&mpc_boundary_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![mpc_at_end_item],
+        };
+        let mut mpc_boundary_narrow = mpc_boundary_wide.clone();
+        mpc_boundary_narrow.filters.insert(
+            "datetime".to_owned(),
+            json!({"start": "2026-01-10T00:00:00Z", "end": "2026-01-15T12:00:00Z"}),
+        );
+        let (mpc_filtered, mpc_matched) =
+            filter_catalog_batch_for_subset(&mpc_boundary_batch, &mpc_boundary_narrow)
+                .unwrap()
+                .unwrap();
+        assert_eq!(mpc_matched, 1);
+        assert_eq!(mpc_filtered.candidates.len(), 1);
+
+        let cdse_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
             "logical_dataset": "optical.sentinel-2.l2a",
             "provider_id": "copernicus.dataspace.odata",
             "native_collection_id": "SENTINEL-2",
@@ -2870,8 +2944,8 @@ mod superset_cache_tests {
             }
         }))
         .unwrap();
-        let mut s2_at_end_item = sar_item(
-            "S2-END-INCLUSIVE",
+        let mut cdse_at_end_item = sar_item(
+            "CDSE-END-HALFOPEN",
             "2026-01-15T12:00:00Z",
             None,
             None,
@@ -2881,38 +2955,94 @@ mod superset_cache_tests {
             None,
             None,
         );
-        s2_at_end_item.provider_id = "copernicus.dataspace.odata".to_owned();
-        s2_at_end_item.display_name = "S2A_END".to_owned();
-        s2_at_end_item
+        cdse_at_end_item.provider_id = "copernicus.dataspace.odata".to_owned();
+        cdse_at_end_item.display_name = "S2A_CDSE_END".to_owned();
+        cdse_at_end_item
             .metadata
             .insert("properties".to_owned(), json!({"cloud_cover": 10.0}));
-        s2_at_end_item.payload.clear();
-        let s2_boundary_batch = FrozenSearchBatch {
+        cdse_at_end_item.payload.clear();
+        let cdse_boundary_batch = FrozenSearchBatch {
             schema_version: 1,
-            batch_id: "s2-end-boundary".to_owned(),
+            batch_id: "cdse-end-boundary".to_owned(),
             provider_id: "copernicus.dataspace.odata".to_owned(),
             created_at: "2026-02-01T00:00:00Z".to_owned(),
             aoi_name: "AOI".to_owned(),
             aoi_geojson: Some(sample_polygon()),
-            query: serde_json::to_value(&s2_boundary_wide)
+            query: serde_json::to_value(&cdse_boundary_wide)
                 .unwrap()
                 .as_object()
                 .unwrap()
                 .clone(),
             search_stats: Some(sar_stats(Some(1), 1, false)),
-            candidates: vec![s2_at_end_item],
+            candidates: vec![cdse_at_end_item],
         };
-        let mut s2_boundary_narrow = s2_boundary_wide.clone();
-        s2_boundary_narrow.filters.insert(
+        let mut cdse_boundary_narrow = cdse_boundary_wide.clone();
+        cdse_boundary_narrow.filters.insert(
             "datetime".to_owned(),
             json!({"start": "2026-01-10T00:00:00Z", "end": "2026-01-15T12:00:00Z"}),
         );
-        let (s2_filtered, s2_matched) =
-            filter_catalog_batch_for_subset(&s2_boundary_batch, &s2_boundary_narrow)
+        let (cdse_filtered, cdse_matched) =
+            filter_catalog_batch_for_subset(&cdse_boundary_batch, &cdse_boundary_narrow)
                 .unwrap()
                 .unwrap();
-        assert_eq!(s2_matched, 1);
-        assert_eq!(s2_filtered.candidates.len(), 1);
+        assert_eq!(cdse_matched, 0);
+        assert!(cdse_filtered.candidates.is_empty());
+
+        let usgs_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.landsat.c2.l2",
+            "provider_id": "usgs.eros.m2m",
+            "native_collection_id": "landsat_ot_c2_l2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 50,
+            "filters": {
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"},
+                "cloud_cover_lte": 80.0
+            }
+        }))
+        .unwrap();
+        let mut usgs_at_end_item = sar_item(
+            "USGS-END-HALFOPEN",
+            "2026-01-15T12:00:00Z",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        usgs_at_end_item.provider_id = "usgs.eros.m2m".to_owned();
+        usgs_at_end_item
+            .metadata
+            .insert("properties".to_owned(), json!({"cloud_cover": 10.0}));
+        usgs_at_end_item.payload.clear();
+        let usgs_boundary_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "usgs-end-boundary".to_owned(),
+            provider_id: "usgs.eros.m2m".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&usgs_boundary_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![usgs_at_end_item],
+        };
+        let mut usgs_boundary_narrow = usgs_boundary_wide.clone();
+        usgs_boundary_narrow.filters.insert(
+            "datetime".to_owned(),
+            json!({"start": "2026-01-10T00:00:00Z", "end": "2026-01-15T12:00:00Z"}),
+        );
+        let (usgs_filtered, usgs_matched) =
+            filter_catalog_batch_for_subset(&usgs_boundary_batch, &usgs_boundary_narrow)
+                .unwrap()
+                .unwrap();
+        assert_eq!(usgs_matched, 0);
+        assert!(usgs_filtered.candidates.is_empty());
 
         let nisar_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
             "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
@@ -2938,6 +3068,10 @@ mod superset_cache_tests {
             None,
         );
         nisar_at_end_item.provider_id = "asf.nisar.cmr".to_owned();
+        nisar_at_end_item.metadata.insert(
+            "properties".to_owned(),
+            json!({"flight_direction": "ASCENDING"}),
+        );
         nisar_at_end_item.payload.clear();
         let nisar_boundary_batch = FrozenSearchBatch {
             schema_version: 1,
@@ -2965,5 +3099,17 @@ mod superset_cache_tests {
                 .unwrap();
         assert_eq!(nisar_matched, 0);
         assert!(nisar_filtered.candidates.is_empty());
+
+        // NISAR lowercase filter canonicalizes case-insensitively during superset containment and local filtering.
+        let mut nisar_lowercase_subset = nisar_boundary_wide.clone();
+        nisar_lowercase_subset
+            .filters
+            .insert("flight_direction".to_owned(), json!("ascending"));
+        let (nisar_case_filtered, nisar_case_matched) =
+            filter_catalog_batch_for_subset(&nisar_boundary_batch, &nisar_lowercase_subset)
+                .unwrap()
+                .expect("lowercase flight_direction matches uppercase ASCENDING metadata");
+        assert_eq!(nisar_case_matched, 1);
+        assert_eq!(nisar_case_filtered.candidates.len(), 1);
     }
 }

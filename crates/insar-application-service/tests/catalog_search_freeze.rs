@@ -6013,3 +6013,115 @@ fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache(
     );
     service.shutdown().unwrap();
 }
+
+#[test]
+fn warm_stac_superset_still_rejects_invalid_datetime_string_or_non_utc_offset() {
+    struct SpyCatalog {
+        response: CatalogSearchResponse,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl LiveCatalogSearch for SpyCatalog {
+        fn search_catalog(
+            &self,
+            _query: &CatalogSearchQuery,
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<CatalogSearchResponse> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.response.clone())
+        }
+    }
+
+    let database = TempStore::new("stac-warm-invalid-dt");
+    let calls = Arc::new(AtomicU64::new(0));
+    let response: CatalogSearchResponse = serde_json::from_value(json!({
+        "collection": {
+            "logical_dataset": "optical.hls.l30.v2",
+            "provider_id": "microsoft.planetary-computer",
+            "native_collection_id": "hls2-l30",
+            "collection_profile_id": "planetary-computer.hls2-l30.scene.v1",
+            "identity_rule_id": "planetary-computer.hls2.identity.v1",
+            "filename_rule_id": "planetary-computer.hls2.search-only.v1",
+            "delivery_model": "archive_first",
+            "production_enabled": true
+        },
+        "products": [{
+            "provider_id": "microsoft.planetary-computer",
+            "product_id": "HLS.L30.T49RDP.2024177T030756.v2.0",
+            "display_name": "HLS.L30.T49RDP.2024177T030756.v2.0",
+            "source_kind": "landsat",
+            "product_kind": "optical_scene",
+            "acquisition_datetime": "2024-06-25T03:07:56Z",
+            "footprint_geojson": aoi(),
+            "assets": [],
+            "properties": {"platform": "landsat_8", "cloud_cover": 12.0},
+            "payload": {}
+        }],
+        "stats": catalog_search_stats(50, 1, 1, 1, 0, 0, 1, 1, 1, false),
+        "item_errors": []
+    }))
+    .unwrap();
+    let service = fixture_service(
+        &database,
+        Arc::new(SpyCatalog {
+            response,
+            calls: Arc::clone(&calls),
+        }),
+    );
+
+    let wide_req = ApplicationCatalogSearchAndFreezeRequest {
+        request_id: "hls-wide".to_owned(),
+        search: CatalogSearchQuery {
+            logical_dataset: "optical.hls.l30.v2".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            native_collection_id: "hls2-l30".to_owned(),
+            aoi_geojson: Some(aoi()),
+            cursor: None,
+            result_limit: Some(50),
+            filters: json!({
+                "datetime": {"start": "2024-06-01T00:00:00Z", "end": "2024-07-01T00:00:00Z"},
+                "cloud_cover_lte": 80.0
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        },
+        batch_id: "hls-wide-batch".to_owned(),
+        created_at: "2026-07-29T00:00:00Z".to_owned(),
+        aoi_name: "HLS wide".to_owned(),
+        aoi_geojson: Some(aoi()),
+        workbench_page_size: 25,
+    };
+    service
+        .catalog_search_and_freeze(&wide_req)
+        .expect("initial HLS superset populates cache");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    for bad_dt in [
+        json!("2024-06-10T00:00:00Z/2024-06-28T00:00:00Z"),
+        json!({"start": "2024-06-10T00:00:00+08:00", "end": "2024-06-28T00:00:00Z"}),
+    ] {
+        let mut bad_req = wide_req.clone();
+        bad_req.request_id = "hls-bad-dt".to_owned();
+        bad_req.batch_id = "hls-bad-dt-batch".to_owned();
+        bad_req.search.filters.insert("datetime".to_owned(), bad_dt);
+        let err = service
+            .catalog_search_and_freeze(&bad_req)
+            .expect_err("STAC must reject string or non-UTC datetime before cache lookup");
+        assert!(matches!(
+            err,
+            insar_application_service::ApplicationServiceError::Provider(ref e)
+                if e.code == "STAC_QUERY_INVALID"
+        ));
+    }
+
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let active_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    assert_eq!(active_batch.batch_id, "hls-wide-batch");
+    service.shutdown().unwrap();
+}

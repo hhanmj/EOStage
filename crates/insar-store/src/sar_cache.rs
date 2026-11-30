@@ -14,6 +14,7 @@ use crate::repository::save_search_batch_in_transaction;
 use crate::{StoreError, TaskStore};
 
 const SUPERSET_SCAN_LIMIT: i64 = 64;
+const MAX_SUPERSET_SNAPSHOT_BYTES: i64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoreSarCacheDecision {
@@ -127,27 +128,42 @@ impl TaskStore {
             "SELECT c.cache_key, \
                     c.updated_at_epoch, \
                     b.batch_id, \
-                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.query') = 'object' THEN json_extract(b.snapshot_json, '$.query') ELSE NULL END, \
-                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.search_stats') = 'object' THEN json_extract(b.snapshot_json, '$.search_stats') ELSE NULL END, \
-                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.candidates') = 'array' THEN json_array_length(b.snapshot_json, '$.candidates') ELSE NULL END \
+                    CASE WHEN length(CAST(b.snapshot_json AS BLOB)) <= ?3 AND json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.query') = 'object' THEN json_extract(b.snapshot_json, '$.query') ELSE NULL END, \
+                    CASE WHEN length(CAST(b.snapshot_json AS BLOB)) <= ?3 AND json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.search_stats') = 'object' THEN json_extract(b.snapshot_json, '$.search_stats') ELSE NULL END, \
+                    CASE WHEN length(CAST(b.snapshot_json AS BLOB)) <= ?3 AND json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.candidates') = 'array' THEN json_array_length(b.snapshot_json, '$.candidates') ELSE NULL END \
              FROM sar_search_batch_cache AS c \
              JOIN search_batches AS b ON b.batch_id = c.source_batch_id \
-             WHERE c.updated_at_epoch >= ?1 AND c.complete = 1 \
+             WHERE c.updated_at_epoch >= ?1 \
+               AND c.complete = 1 \
+               AND length(CAST(b.snapshot_json AS BLOB)) <= ?3 \
              ORDER BY c.updated_at_epoch DESC, c.cache_key ASC \
              LIMIT ?2",
         )?;
         let rows = statement
-            .query_map(params![cutoff, SUPERSET_SCAN_LIMIT], |row| {
-                Ok(SupersetScanRow {
-                    cache_key: row.get(0)?,
-                    updated_at_epoch: row.get(1)?,
-                    batch_id: row.get(2)?,
-                    query_json: row.get::<_, Option<String>>(3).ok().flatten(),
-                    stats_json: row.get::<_, Option<String>>(4).ok().flatten(),
-                    candidates_len: row.get::<_, Option<i64>>(5).ok().flatten(),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .query_map(
+                params![cutoff, SUPERSET_SCAN_LIMIT, MAX_SUPERSET_SNAPSHOT_BYTES],
+                |row| {
+                    let (Ok(cache_key), Ok(updated_at_epoch), Ok(batch_id)) = (
+                        row.get::<_, String>(0),
+                        row.get::<_, i64>(1),
+                        row.get::<_, String>(2),
+                    ) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(SupersetScanRow {
+                        cache_key,
+                        updated_at_epoch,
+                        batch_id,
+                        query_json: row.get::<_, Option<String>>(3).ok().flatten(),
+                        stats_json: row.get::<_, Option<String>>(4).ok().flatten(),
+                        candidates_len: row.get::<_, Option<i64>>(5).ok().flatten(),
+                    }))
+                },
+            )?
+            .collect::<Result<Vec<Option<SupersetScanRow>>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         Ok(rows)
     }
 
@@ -203,11 +219,12 @@ impl TaskStore {
             let Some(snapshot_json) = self
                 .connection
                 .query_row(
-                    "SELECT snapshot_json FROM search_batches WHERE batch_id = ?1 LIMIT 1",
-                    params![candidate.batch_id],
-                    |row| row.get::<_, String>(0),
+                    "SELECT snapshot_json FROM search_batches WHERE batch_id = ?1 AND length(CAST(snapshot_json AS BLOB)) <= ?2 LIMIT 1",
+                    params![candidate.batch_id, MAX_SUPERSET_SNAPSHOT_BYTES],
+                    |row| Ok(row.get::<_, String>(0).ok()),
                 )
                 .optional()?
+                .flatten()
             else {
                 continue;
             };
@@ -337,12 +354,20 @@ impl TaskStore {
             let batch: FrozenSearchBatch =
                 serde_json::from_str(&snapshot_json).map_err(StoreError::Corrupt)?;
             batch.validate().map_err(StoreError::invalid)?;
-            match decide_sar_search_cache(query, &batch, complete == 1)
+            let available = u64::try_from(batch.candidates.len()).unwrap_or(u64::MAX);
+            let capped_unknown_total = batch.search_stats.as_ref().is_some_and(|stats| {
+                stats.truncated
+                    || (stats.matched_count.is_none()
+                        && query.max_results.is_some_and(|limit| {
+                            available >= limit || stats.provider_returned_count >= limit
+                        }))
+            });
+            let effective_complete = complete == 1 && !capped_unknown_total;
+            match decide_sar_search_cache(query, &batch, effective_complete)
                 .map_err(|error| StoreError::invalid(error.user_message))?
             {
                 SarSearchCacheDecision::Reuse => {
-                    let available = u64::try_from(batch.candidates.len()).unwrap_or(u64::MAX);
-                    let under_continuation_cap = complete == 0
+                    let under_continuation_cap = !effective_complete
                         && candidate_limit_override.is_some_and(|cap| available < cap);
                     if !under_continuation_cap {
                         return Ok(StoreSarCacheDecision::Reuse { batch });
@@ -453,11 +478,12 @@ impl TaskStore {
             let Some(snapshot_json) = self
                 .connection
                 .query_row(
-                    "SELECT snapshot_json FROM search_batches WHERE batch_id = ?1 LIMIT 1",
-                    params![candidate.batch_id],
-                    |row| row.get::<_, String>(0),
+                    "SELECT snapshot_json FROM search_batches WHERE batch_id = ?1 AND length(CAST(snapshot_json AS BLOB)) <= ?2 LIMIT 1",
+                    params![candidate.batch_id, MAX_SUPERSET_SNAPSHOT_BYTES],
+                    |row| Ok(row.get::<_, String>(0).ok()),
                 )
                 .optional()?
+                .flatten()
             else {
                 continue;
             };
