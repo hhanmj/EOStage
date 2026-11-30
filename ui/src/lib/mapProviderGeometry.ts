@@ -34,7 +34,7 @@ function transformLongitude(longitude: number, latitude: number): number {
   return value;
 }
 
-function wgs84ToGcj02(longitude: number, latitude: number): [number, number] {
+export function wgs84ToGcj02(longitude: number, latitude: number): [number, number] {
   if (outsideChina(longitude, latitude)) return [longitude, latitude];
   let latitudeDelta = transformLatitude(longitude - 105, latitude - 35);
   let longitudeDelta = transformLongitude(longitude - 105, latitude - 35);

@@ -16,7 +16,8 @@ import type {
   LeafletMouseEvent,
   Map as LeafletMap,
 } from "leaflet";
-import { DomEvent } from "leaflet";
+import * as LeafletNs from "leaflet";
+const { DomEvent } = LeafletNs;
 import {
   AttributionControl,
   MapContainer,
@@ -36,6 +37,7 @@ import {
   ChevronDown,
   Eye,
   EyeOff,
+  FolderOpen,
   Info,
   Layers,
   ListTree,
@@ -50,6 +52,11 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import {
+  getDesktopShellBridge,
+  type DesktopShellBridge,
+  type LocalPmTilesInfo,
+} from "@/lib/desktopShellBridge";
 import {
   importVectorFromHtml5Files,
   importVectorFromNativePaths,
@@ -134,6 +141,274 @@ export interface GeodataRasterOverlaySpec {
   maxZoom?: number;
 }
 
+function LocalPmTilesLeafletLayer({
+  archive,
+  visible,
+}: {
+  archive: LocalPmTilesInfo | null;
+  visible: boolean;
+}) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!map || !archive || !visible) return;
+    const L = ((LeafletNs as any).default ?? LeafletNs) as any;
+    if (typeof L?.GridLayer?.extend !== "function") return;
+
+    let bridge: DesktopShellBridge | null = null;
+    try {
+      bridge = getDesktopShellBridge();
+    } catch {
+      bridge = null;
+    }
+    const readTile = bridge?.application?.readLocalPmTilesTile;
+    if (typeof readTile !== "function") return;
+
+    let disposed = false;
+    const PmTilesLayer = L.GridLayer.extend({
+      createTile(
+        coords: { x: number; y: number; z: number },
+        done: (err?: Error | null, tile?: HTMLElement) => void,
+      ) {
+        const img = document.createElement("img");
+        img.alt = "";
+        img.setAttribute("role", "presentation");
+        img.style.width = "256px";
+        img.style.height = "256px";
+        img.style.pointerEvents = "none";
+        (img as any)._pmtActive = true;
+
+        const finishWithSrc = (src: string) => {
+          if (disposed || !(img as any)._pmtActive) {
+            done(null, img);
+            return;
+          }
+          img.onload = () => done(null, img);
+          img.onerror = () => {
+            img.onload = null;
+            img.onerror = null;
+            img.src = TRANSPARENT_1X1_PNG_DATA_URL;
+            done(null, img);
+          };
+          img.src = src;
+        };
+
+        const z = coords.z;
+        const x = coords.x;
+        const y = coords.y;
+        const maxTile = Math.pow(2, z);
+        if (
+          z < archive.min_zoom ||
+          z > archive.max_zoom ||
+          x < 0 ||
+          y < 0 ||
+          x >= maxTile ||
+          y >= maxTile
+        ) {
+          img.src = TRANSPARENT_1X1_PNG_DATA_URL;
+          queueMicrotask(() => done(null, img));
+          return img;
+        }
+
+        void readTile(archive.archive_id, z, x, y)
+          .then((tile) => {
+            if (disposed || !(img as any)._pmtActive) {
+              done(null, img);
+              return;
+            }
+            if (tile && tile.data_base64) {
+              const ct =
+                tile.content_type && tile.content_type.startsWith("image/")
+                  ? tile.content_type
+                  : "image/png";
+              finishWithSrc(`data:${ct};base64,${tile.data_base64}`);
+            } else {
+              finishWithSrc(TRANSPARENT_1X1_PNG_DATA_URL);
+            }
+          })
+          .catch(() => {
+            finishWithSrc(TRANSPARENT_1X1_PNG_DATA_URL);
+          });
+
+        return img;
+      },
+    });
+
+    const [w, s, e, n] = archive.bounds;
+    const layerOpts: Record<string, unknown> = {
+      pane: "local-pmtiles-pane",
+      tileSize: 256,
+      minNativeZoom: archive.min_zoom,
+      maxNativeZoom: archive.max_zoom,
+      minZoom: 0,
+      maxZoom: 22,
+      opacity: 1,
+    };
+    if (
+      [w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v)) &&
+      e > w &&
+      n > s
+    ) {
+      layerOpts.bounds = [
+        [s, w],
+        [n, e],
+      ];
+    }
+
+    const gridLayer = new PmTilesLayer(layerOpts);
+    gridLayer.on("tileunload", (ev: any) => {
+      if (ev?.tile) {
+        ev.tile._pmtActive = false;
+        ev.tile.onload = null;
+        ev.tile.onerror = null;
+      }
+    });
+    gridLayer.addTo(map);
+
+    return () => {
+      disposed = true;
+      try {
+        gridLayer.remove();
+      } catch {
+        // ignore map teardown races
+      }
+    };
+  }, [map, archive, visible]);
+
+  return null;
+}
+
+function GeodataOverlayPaneClipper({
+  bbox,
+  polygons,
+  enabled,
+}: {
+  bbox: Bbox | null;
+  polygons: LatLngExpression[][][];
+  enabled: boolean;
+}) {
+  const map = useMap();
+  const clipPathRef = useRef<SVGPathElement | null>(null);
+  const clipId = `sp-geodata-overlay-clip-${useId().replace(/:/g, "_")}`;
+
+  useEffect(() => {
+    if (
+      !map ||
+      typeof map.getPane !== "function" ||
+      typeof map.latLngToLayerPoint !== "function" ||
+      typeof map.on !== "function"
+    ) {
+      return;
+    }
+    const pane = map.getPane("geodata-raster-overlay-pane");
+    const clearClip = () => {
+      if (pane) {
+        pane.style.clipPath = "";
+        (pane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = "";
+      }
+      if (clipPathRef.current) {
+        clipPathRef.current.removeAttribute("d");
+      }
+    };
+
+    const isBounded = Boolean(
+      enabled &&
+        isValidBbox(bbox) &&
+        bbox.east - bbox.west < 350 &&
+        bbox.north - bbox.south < 165,
+    );
+    if (!pane || !isBounded || !bbox) {
+      clearClip();
+      return;
+    }
+
+    const buildRings = (): [number, number][][] => {
+      if (polygons.length > 0) {
+        const rings: [number, number][][] = [];
+        for (const poly of polygons) {
+          for (const r of poly) {
+            if (Array.isArray(r) && r.length >= 3) {
+              rings.push(r as [number, number][]);
+            }
+          }
+        }
+        if (rings.length > 0) return rings;
+      }
+      return [
+        [
+          [bbox.south, bbox.west],
+          [bbox.north, bbox.west],
+          [bbox.north, bbox.east],
+          [bbox.south, bbox.east],
+        ],
+      ];
+    };
+
+    const rings = buildRings();
+    const updateClip = () => {
+      const targetPane = map.getPane("geodata-raster-overlay-pane");
+      if (!targetPane) return;
+      if (rings.length === 1) {
+        const pts = rings[0]!.map(([lat, lng]) => {
+          const p = map.latLngToLayerPoint([lat, lng]);
+          return `${p.x.toFixed(1)}px ${p.y.toFixed(1)}px`;
+        });
+        const polyCss = `polygon(${pts.join(", ")})`;
+        targetPane.style.clipPath = polyCss;
+        (targetPane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = polyCss;
+        if (clipPathRef.current) {
+          clipPathRef.current.removeAttribute("d");
+        }
+      } else {
+        const dParts: string[] = [];
+        for (const r of rings) {
+          const coords = r.map(([lat, lng]) => map.latLngToLayerPoint([lat, lng]));
+          if (coords.length < 3) continue;
+          const cmd = coords
+            .map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
+            .join(" ");
+          dParts.push(`${cmd} Z`);
+        }
+        if (dParts.length > 0) {
+          if (clipPathRef.current) {
+            clipPathRef.current.setAttribute("d", dParts.join(" "));
+          }
+          const urlCss = `url(#${clipId})`;
+          targetPane.style.clipPath = urlCss;
+          (targetPane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = urlCss;
+        }
+      }
+    };
+
+    updateClip();
+    const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(updateClip) : 0;
+    map.on("viewreset zoomend move moveend resize zoom", updateClip);
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      map.off("viewreset zoomend move moveend resize zoom", updateClip);
+      clearClip();
+    };
+  }, [map, bbox, polygons, enabled, clipId]);
+
+  if (!enabled) return null;
+  return (
+    <svg
+      width={0}
+      height={0}
+      aria-hidden="true"
+      style={{ position: "absolute", width: 0, height: 0, overflow: "hidden", pointerEvents: "none" }}
+    >
+      <defs>
+        <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
+          <path ref={clipPathRef} clipRule="evenodd" />
+        </clipPath>
+      </defs>
+    </svg>
+  );
+}
+
 export const MAP_CHIP_BASE_CLASS =
   "h-7 rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 text-xs text-sp-text-secondary shadow-overlay";
 export const MAP_CHIP_ICON_CLASS =
@@ -168,6 +443,9 @@ export type PreviewRenderAuthority = {
   render_geometry: Json | null;
   render_bbox: Bbox | null;
 };
+
+const TRANSPARENT_1X1_PNG_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 type MapLayerConfig = {
   label: string;
@@ -287,7 +565,7 @@ function boundsFromBbox(bbox: Bbox): LatLngBoundsExpression {
   ];
 }
 
-function centerFromBbox(bbox: Bbox): LatLngExpression {
+function centerFromBbox(bbox: Bbox): [number, number] {
   return [(bbox.south + bbox.north) / 2, (bbox.west + bbox.east) / 2];
 }
 
@@ -382,6 +660,7 @@ export function extractGeodataRasterOverlayFromResponse(
     res.exported_mosaic_path ||
       res.mosaic_geotiff_path ||
       res.mbtiles_path ||
+      res.pmtiles_path ||
       res.zip_archive_path ||
       res.downloaded_file ||
       res.downloaded_path ||
@@ -466,12 +745,13 @@ function polarizationLabel(value: string | null | undefined, missing = "-"): str
 
 export const MAP_ASC_COLOR = "#2563eb";
 export const MAP_DESC_COLOR = "#f97316";
+export const MAP_OTHER_COLOR = "#0891b2";
 
 function orbitDirectionColor(value: string | null | undefined): string {
   const upper = (value || "").toUpperCase();
   if (upper === "ASCENDING" || upper === "A") return MAP_ASC_COLOR;
   if (upper === "DESCENDING" || upper === "D") return MAP_DESC_COLOR;
-  return "#64748b";
+  return MAP_OTHER_COLOR;
 }
 
 function unionBbox(boxes: (Bbox | null | undefined)[]): Bbox | null {
@@ -1211,6 +1491,7 @@ function ResizeMapWithContainer() {
 
 function MapToolButton({
   active,
+  ariaPressed,
   disabled = false,
   children,
   onClick,
@@ -1223,6 +1504,7 @@ function MapToolButton({
   declutter = false,
 }: {
   active?: boolean;
+  ariaPressed?: boolean;
   disabled?: boolean;
   children: ReactNode;
   onClick?: () => void;
@@ -1240,6 +1522,7 @@ function MapToolButton({
       type="button"
       disabled={disabled}
       aria-disabled={disabled ? "true" : undefined}
+      aria-pressed={ariaPressed}
       data-testid={dataTestId}
       title={declutter ? undefined : title}
       aria-label={title}
@@ -1476,10 +1759,16 @@ function MapToolbar({
       ) : (
         <>
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-            <MapToolButton title={t("panels.map.zoomIn")} onClick={() => map?.zoomIn()}>
+            <MapToolButton
+              title={t("panels.map.zoomIn")}
+              onClick={() => map?.zoomIn()}
+            >
               <Plus className="h-4 w-4" />
             </MapToolButton>
-            <MapToolButton title={t("panels.map.zoomOut")} onClick={() => map?.zoomOut()}>
+            <MapToolButton
+              title={t("panels.map.zoomOut")}
+              onClick={() => map?.zoomOut()}
+            >
               <Minus className="h-4 w-4" />
             </MapToolButton>
           </div>
@@ -2154,6 +2443,10 @@ export interface WorkbenchMapProps {
   adminPreviewGeometry?: Json | null;
   /** Real raster overlay (stitched XYZ mosaic PNG/GeoTIFF preview or GEE/XYZ tile layer). */
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
+  /** Offline local PMTiles archive loaded into 2D Leaflet. */
+  localPmTiles?: LocalPmTilesInfo | null;
+  /** Controlled callback when user loads or closes a local PMTiles archive on the map. */
+  onLocalPmTilesChange?: (info: LocalPmTilesInfo | null) => void;
   /** Keep current map zoom/center steady when scenes change across data-source switches. */
   lockViewportOnSceneChange?: boolean;
   /** Optional subset workspace candidate footprints. */
@@ -2238,6 +2531,8 @@ function WorkbenchMapComponent({
   topOverlayOffsetClass = "top-3",
   adminPreviewGeometry = null,
   geodataRasterOverlay = null,
+  localPmTiles,
+  onLocalPmTilesChange,
   lockViewportOnSceneChange = false,
   subsetFootprintGeometries = [],
   subsetPreviewGeometry = null,
@@ -2261,6 +2556,52 @@ function WorkbenchMapComponent({
   const [vectorImportBusy, setVectorImportBusy] = useState(false);
   const [vectorDropError, setVectorDropError] = useState<string | null>(null);
   const vectorDragDepthRef = useRef(0);
+  const [uncontrolledLocalPmTiles, setUncontrolledLocalPmTiles] =
+    useState<LocalPmTilesInfo | null>(null);
+  const [localPmTilesVisible, setLocalPmTilesVisible] = useState(true);
+  const activeLocalPmTiles =
+    localPmTiles !== undefined ? localPmTiles : uncontrolledLocalPmTiles;
+  const lastControlledPmTilesIdRef = useRef<string | null>(null);
+
+  const hasLocalPmTilesSupport = useMemo(() => {
+    try {
+      return typeof getDesktopShellBridge()?.application?.inspectLocalPmTiles === "function";
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const updateActiveLocalPmTiles = useCallback(
+    (next: LocalPmTilesInfo | null) => {
+      if (localPmTiles === undefined) {
+        setUncontrolledLocalPmTiles(next);
+      }
+      onLocalPmTilesChange?.(next);
+      if (next) {
+        setLocalPmTilesVisible(true);
+      }
+    },
+    [localPmTiles, onLocalPmTilesChange],
+  );
+
+  const flyToLocalPmTilesBounds = useCallback(
+    (archive: LocalPmTilesInfo | null, targetMap: LeafletMap | null, crs: string) => {
+      if (!archive || !targetMap) return;
+      const [w, s, e, n] = archive.bounds;
+      if (![w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v)) || e <= w || n <= s) {
+        return;
+      }
+      const rawBbox: Bbox = { west: w, south: s, east: e, north: n };
+      const projected = projectBboxForMapProvider(rawBbox, crs);
+      targetMap.fitBounds(boundsFromBbox(projected), {
+        padding: [24, 24],
+        maxZoom: Math.max(archive.min_zoom, Math.min(18, archive.max_zoom)),
+      });
+    },
+    [],
+  );
+
+  const inspectAndAttachLocalPmTilesRef = useRef<(filePath: string) => Promise<void>>(async () => {});
 
   const applyDroppedVectorResult = useCallback(
     (res: Awaited<ReturnType<typeof importVectorFromNativePaths>>) => {
@@ -2275,10 +2616,15 @@ function WorkbenchMapComponent({
   );
 
   useNativeVectorDropTarget({
-    enabled: Boolean(onVectorAoiImported),
+    enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport),
     priority: 10,
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
+      const pmtPath = paths.find((p) => p.toLowerCase().endsWith(".pmtiles"));
+      if (pmtPath) {
+        void inspectAndAttachLocalPmTilesRef.current(pmtPath);
+        return;
+      }
       if (!onVectorAoiImported) return;
       setVectorImportBusy(true);
       void importVectorFromNativePaths(paths, { persistWorkingAoi: true })
@@ -2563,8 +2909,19 @@ function WorkbenchMapComponent({
     const displayBbox = aoiEnvelope ? shiftBboxToDisplayDomain(rawBbox, aoiEnvelope) : rawBbox;
     return isValidBbox(displayBbox) ? projectBboxForMapProvider(displayBbox, providerCrs) : null;
   }, [aoiEnvelope, effectiveGeodataOverlay?.bbox, providerCrs]);
+  const isGeodataOverlayDuplicatedByPinned = useMemo(() => {
+    if (!effectiveGeodataOverlay || effectiveGeodataOverlay.tileUrlTemplate) return false;
+    if (!pinnedPreviews || pinnedPreviews.length === 0) return false;
+    const overlayUrl = effectiveGeodataOverlay.previewDataUrl?.trim() || "";
+    return pinnedPreviews.some(
+      (entry) =>
+        entry.sceneId === effectiveGeodataOverlay.id ||
+        (overlayUrl.length > 0 && entry.url?.trim() === overlayUrl),
+    );
+  }, [effectiveGeodataOverlay, pinnedPreviews]);
   const hasGeodataOverlayAvailable = Boolean(
     effectiveGeodataOverlay &&
+      !isGeodataOverlayDuplicatedByPinned &&
       (effectiveGeodataOverlay.tileUrlTemplate ||
         (effectiveGeodataOverlay.previewDataUrl && isValidBbox(renderedGeodataOverlayBbox))),
   );
@@ -2653,8 +3010,15 @@ function WorkbenchMapComponent({
       setActiveStackScenes(null);
       setMapHoveredSceneId(null);
       hideSceneTooltip();
+      return;
     }
-  }, [hideSceneTooltip, scenes.length]);
+    setActiveStackScenes((prev) => {
+      if (!prev) return prev;
+      const visibleIds = new Set(scenes.map((s) => s.scene_id));
+      const filtered = prev.filter((s) => visibleIds.has(s.scene_id));
+      return filtered.length >= 2 ? filtered : null;
+    });
+  }, [hideSceneTooltip, scenes]);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -2850,11 +3214,13 @@ function WorkbenchMapComponent({
           label: orbitLabels?.descending ?? t("panels.map.descending"),
         });
       }
-      if (hasUnknown && hasOrbitDirection) {
+      if (hasUnknown) {
         items.push({
           key: "unknown",
-          dot: <span className="w-2 h-2 rounded-full bg-[#64748b] shrink-0" />,
-          label: orbitLabels?.unknown ?? t("panels.map.unknown"),
+          dot: <span className="w-2 h-2 rounded-full shrink-0" style={{ background: MAP_OTHER_COLOR }} />,
+          label: hasOrbitDirection
+            ? (orbitLabels?.unknown ?? t("panels.map.unknown"))
+            : t("panels.map.otherData"),
         });
       }
       if (hasOpt) {
@@ -2983,6 +3349,71 @@ function WorkbenchMapComponent({
         : null,
     );
   }, [previewTileLayer?.identity, previewTileLayerVisible]);
+
+  const inspectAndAttachLocalPmTiles = useCallback(
+    async (filePath: string) => {
+      const trimmed = filePath.trim();
+      if (!trimmed) return;
+      let bridge: DesktopShellBridge | null = null;
+      try {
+        bridge = getDesktopShellBridge();
+      } catch {
+        bridge = null;
+      }
+      const inspectFn = bridge?.application?.inspectLocalPmTiles;
+      if (typeof inspectFn !== "function") return;
+      setVectorImportBusy(true);
+      try {
+        const info = await inspectFn(trimmed);
+        if (info && info.archive_id) {
+          setVectorDropError(null);
+          updateActiveLocalPmTiles(info);
+          flyToLocalPmTilesBounds(info, mapApi, providerCrs);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setVectorDropError(t("panels.map.localPmTilesLoadFailed", { error: msg }));
+      } finally {
+        setVectorImportBusy(false);
+      }
+    },
+    [flyToLocalPmTilesBounds, mapApi, providerCrs, t, updateActiveLocalPmTiles],
+  );
+  inspectAndAttachLocalPmTilesRef.current = inspectAndAttachLocalPmTiles;
+
+  const handlePickLocalPmTiles = useCallback(async () => {
+    let bridge: DesktopShellBridge | null = null;
+    try {
+      bridge = getDesktopShellBridge();
+    } catch {
+      bridge = null;
+    }
+    const pickFile = bridge?.dialog?.pickOpenFile;
+    if (typeof pickFile !== "function") return;
+    try {
+      const picked = await pickFile(t("panels.map.loadLocalPmTiles"), [
+        "PMTiles 瓦片归档 (*.pmtiles)",
+      ]);
+      if (picked && picked.ok && picked.path && picked.path.trim()) {
+        setLayersOpen(false);
+        await inspectAndAttachLocalPmTiles(picked.path.trim());
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setVectorDropError(t("panels.map.localPmTilesLoadFailed", { error: msg }));
+    }
+  }, [inspectAndAttachLocalPmTiles, t]);
+
+  useEffect(() => {
+    const nextId = activeLocalPmTiles?.archive_id ?? null;
+    if (nextId && nextId !== lastControlledPmTilesIdRef.current) {
+      lastControlledPmTilesIdRef.current = nextId;
+      setLocalPmTilesVisible(true);
+      flyToLocalPmTilesBounds(activeLocalPmTiles, mapApi, providerCrs);
+    } else if (!nextId) {
+      lastControlledPmTilesIdRef.current = null;
+    }
+  }, [activeLocalPmTiles, flyToLocalPmTilesBounds, mapApi, providerCrs]);
   useEffect(() => {
     if (
       preview?.status !== "loading"
@@ -3217,7 +3648,7 @@ function WorkbenchMapComponent({
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
       className="relative h-full w-full overflow-hidden bg-[#d9e6e2]"
       onDragEnter={(e) => {
-        if (!onVectorAoiImported) return;
+        if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
         if (!hasFiles && (!e.dataTransfer?.files || e.dataTransfer.files.length === 0)) return;
         vectorDragDepthRef.current += 1;
@@ -3225,27 +3656,33 @@ function WorkbenchMapComponent({
         setHtmlVectorDrag(true);
       }}
       onDragOver={(e) => {
-        if (!onVectorAoiImported) return;
+        if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
         if (!hasFiles && (!e.dataTransfer?.files || e.dataTransfer.files.length === 0)) return;
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
       }}
       onDragLeave={() => {
-        if (!onVectorAoiImported) return;
+        if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         vectorDragDepthRef.current = Math.max(0, vectorDragDepthRef.current - 1);
         if (vectorDragDepthRef.current === 0) {
           setHtmlVectorDrag(false);
         }
       }}
       onDrop={(e) => {
-        if (!onVectorAoiImported) return;
+        if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         vectorDragDepthRef.current = 0;
         setHtmlVectorDrag(false);
         const files = e.dataTransfer?.files;
         if (!files || files.length === 0) return;
         e.preventDefault();
         e.stopPropagation();
+        const droppedList = Array.from(files);
+        if (droppedList.some((f) => f.name.toLowerCase().endsWith(".pmtiles"))) {
+          setVectorDropError(t("panels.map.localPmTilesDropUsePicker"));
+          return;
+        }
+        if (!onVectorAoiImported) return;
         setVectorImportBusy(true);
         void importVectorFromHtml5Files(files, { persistWorkingAoi: true })
           .then(applyDroppedVectorResult)
@@ -3497,8 +3934,15 @@ function WorkbenchMapComponent({
                 bounds={
                   isValidBbox(renderedGeodataOverlayBbox)
                     ? boundsFromBbox(renderedGeodataOverlayBbox)
-                    : undefined
+                    : [[-85, -180], [85, 180]]
                 }
+                {...({
+                  noWrap: !(
+                    isValidBbox(renderedGeodataOverlayBbox) &&
+                    (renderedGeodataOverlayBbox.west < -180 ||
+                      renderedGeodataOverlayBbox.east > 180)
+                  ),
+                } as Pick<L.TileLayerOptions, "noWrap">)}
                 maxNativeZoom={effectiveGeodataOverlay.maxZoom ?? 20}
                 opacity={0.88}
                 updateWhenIdle
@@ -3520,6 +3964,68 @@ function WorkbenchMapComponent({
                   className="geodata-raster-image-overlay"
                 />
               )}
+          </Pane>
+        )}
+        <GeodataOverlayPaneClipper
+          bbox={renderedGeodataOverlayBbox}
+          polygons={aoiPolygons}
+          enabled={Boolean(geodataOverlayVisible && hasGeodataOverlayAvailable && effectiveGeodataOverlay)}
+        />
+        {geodataOverlayVisible &&
+          hasGeodataOverlayAvailable &&
+          effectiveGeodataOverlay &&
+          isValidBbox(renderedGeodataOverlayBbox) &&
+          renderedGeodataOverlayBbox.east - renderedGeodataOverlayBbox.west < 350 &&
+          renderedGeodataOverlayBbox.north - renderedGeodataOverlayBbox.south < 165 && (
+            <Pane
+              name="geodata-overlay-boundary-pane"
+              style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 3, pointerEvents: "none" }}
+            >
+              <AoiOverlay
+                geometry={aoiGeometry}
+                renderGeometry={renderedAoi}
+                bbox={renderedGeodataOverlayBbox}
+                suppressInteriorFill={true}
+                renderPolygon={({ key, positions }) => (
+                  <Polygon
+                    key={`geodata-boundary:${key}`}
+                    positions={positions!}
+                    pathOptions={{
+                      color: "#f59e0b",
+                      weight: 2.5,
+                      opacity: 0.95,
+                      fill: false,
+                      className: "geodata-preview-boundary-frame",
+                    }}
+                    interactive={false}
+                  />
+                )}
+                renderRectangle={({ key, bounds }) => (
+                  <Rectangle
+                    key={`geodata-boundary:${key}`}
+                    bounds={bounds!}
+                    pathOptions={{
+                      color: "#f59e0b",
+                      weight: 2.5,
+                      opacity: 0.95,
+                      fill: false,
+                      className: "geodata-preview-boundary-frame",
+                    }}
+                    interactive={false}
+                  />
+                )}
+              />
+            </Pane>
+          )}
+        {activeLocalPmTiles && localPmTilesVisible && (
+          <Pane
+            name="local-pmtiles-pane"
+            style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 2, pointerEvents: "none" }}
+          >
+            <LocalPmTilesLeafletLayer
+              archive={activeLocalPmTiles}
+              visible={localPmTilesVisible}
+            />
           </Pane>
         )}
         {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
@@ -3741,7 +4247,7 @@ function WorkbenchMapComponent({
               (previewMapVisible && preview?.url) ||
               (previewTileLayer?.urlTemplate && renderedPreviewBbox) ||
               (pinnedPreviews && pinnedPreviews.length > 0) ||
-              (effectiveGeodataOverlay && renderedGeodataOverlayBbox && geodataOverlayVisible) ||
+              (hasGeodataOverlayAvailable && geodataOverlayVisible) ||
               hasVisibleGeeRasterOverlay ||
               swipeLeftLayer ||
               swipeRightLayer,
@@ -4282,7 +4788,7 @@ function WorkbenchMapComponent({
                   {orbitLabels?.descending ?? t("panels.map.descending")}
                 </span>
                 <span className="hidden shrink-0 items-center gap-1 md:inline-flex">
-                  <span className="h-2 w-2 rounded-full bg-[#64748b]" />
+                  <span className="h-2 w-2 rounded-full" style={{ background: MAP_OTHER_COLOR }} />
                   {orbitLabels?.unknown ?? t("panels.map.unknown")}
                 </span>
               </>
@@ -4514,7 +5020,22 @@ function WorkbenchMapComponent({
             {t("panels.map.tiandituNote")}
           </div>
           </div>
-          <div className="mt-2 shrink-0 border-t border-sp-line px-1 pt-2">
+          <div className="mt-2 shrink-0 border-t border-sp-line px-1 pt-2 flex flex-col gap-1.5">
+            {hasLocalPmTilesSupport && (
+              <button
+                type="button"
+                data-testid="map-load-local-pmtiles-btn"
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void handlePickLocalPmTiles();
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-left text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+              >
+                <span>{t("panels.map.loadLocalPmTiles")}</span>
+                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
+              </button>
+            )}
             <button
               type="button"
               data-testid="map-open-tile-download-workbench-btn"
@@ -4558,6 +5079,69 @@ function WorkbenchMapComponent({
               <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
             </button>
           </div>
+        </div>
+      )}
+
+      {activeLocalPmTiles && (
+        <div
+          data-testid="local-pmtiles-hud"
+          className="pointer-events-auto absolute bottom-3 left-1/2 z-[520] flex -translate-x-1/2 flex-col items-center gap-1 max-w-[calc(100%-2rem)]"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-sp-line bg-sp-surface/95 px-2.5 py-1 text-xs text-sp-text shadow-overlay backdrop-blur-md">
+            <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+            <span
+              className="max-w-[14rem] truncate font-medium"
+              title={activeLocalPmTiles.path}
+            >
+              {activeLocalPmTiles.name}
+            </span>
+            <span className="font-mono text-[11px] text-sp-text-muted shrink-0">
+              Z{activeLocalPmTiles.min_zoom}–Z{activeLocalPmTiles.max_zoom}
+            </span>
+            <button
+              type="button"
+              data-testid="local-pmtiles-toggle-visibility"
+              aria-pressed={localPmTilesVisible}
+              title={localPmTilesVisible ? t("panels.map.localPmTilesHide") : t("panels.map.localPmTilesShow")}
+              aria-label={localPmTilesVisible ? t("panels.map.localPmTilesHide") : t("panels.map.localPmTilesShow")}
+              onClick={() => setLocalPmTilesVisible((prev) => !prev)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+            >
+              {localPmTilesVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              data-testid="local-pmtiles-fly-to"
+              title={t("panels.map.localPmTilesFlyTo")}
+              aria-label={t("panels.map.localPmTilesFlyTo")}
+              onClick={() =>
+                flyToLocalPmTilesBounds(activeLocalPmTiles, mapApi, providerCrs)
+              }
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+            >
+              <LocateFixed className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="local-pmtiles-close"
+              title={t("panels.map.localPmTilesClose")}
+              aria-label={t("panels.map.localPmTilesClose")}
+              onClick={() => updateActiveLocalPmTiles(null)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {providerCrs === "GCJ-02" && (
+            <div
+              data-testid="local-pmtiles-gcj02-hint"
+              className="rounded-full border border-sp-line bg-sp-surface/90 px-2.5 py-0.5 text-[11px] text-sp-text-muted shadow-overlay backdrop-blur-md"
+            >
+              {t("panels.map.localPmTilesGcj02Hint")}
+            </div>
+          )}
         </div>
       )}
 

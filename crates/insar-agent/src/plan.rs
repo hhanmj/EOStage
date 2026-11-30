@@ -44,12 +44,17 @@ pub fn build_plan(mut row: AgentPlanRow, intent: &Value) -> Result<AgentPlanRow,
             .get("tool_id")
             .and_then(Value::as_str)
             .ok_or(PlanError::Invalid("each step needs a tool_id"))?;
-        let tool = catalog::resolve(id).map_err(|_| PlanError::Invalid("tool not registered"))?;
-        let tier = match tool.confirmation.as_str() {
-            "none" => 0,
-            "disclose" => 1,
-            "plan_confirm" => 2,
-            _ => return Err(PlanError::Invalid("tool tier denied")),
+        let tier = if crate::permission::is_plannable_extension_side_effect_tool(id) {
+            2
+        } else {
+            let tool =
+                catalog::resolve(id).map_err(|_| PlanError::Invalid("tool not registered"))?;
+            match tool.confirmation.as_str() {
+                "none" => 0,
+                "disclose" => 1,
+                "plan_confirm" => 2,
+                _ => return Err(PlanError::Invalid("tool tier denied")),
+            }
         };
         max_tier = max_tier.max(tier);
     }

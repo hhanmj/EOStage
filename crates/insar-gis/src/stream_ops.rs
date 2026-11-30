@@ -21,6 +21,10 @@ const GDAL_WRITE: c_int = 1;
 const GDAL_BYTE: c_int = 1;
 const GDAL_FLOAT32: c_int = 6;
 const GDAL_FLOAT64: c_int = 7;
+const GCI_RED_BAND: c_int = 3;
+const GCI_GREEN_BAND: c_int = 4;
+const GCI_BLUE_BAND: c_int = 5;
+const GCI_ALPHA_BAND: c_int = 6;
 type GdalGetRasterScale = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
 type GdalGetRasterOffset = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
 
@@ -37,6 +41,8 @@ type GdalGetRasterYSize = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetRasterCount = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetProjectionRef = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
+type GdalGetGCPCount = unsafe extern "C" fn(Dataset) -> c_int;
+type GdalGetGCPProjection = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetRasterBand = unsafe extern "C" fn(Dataset, c_int) -> RasterBand;
 type GdalGetRasterDataType = unsafe extern "C" fn(RasterBand) -> c_int;
 type GdalGetRasterNoDataValue = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
@@ -71,6 +77,7 @@ type GdalCreate = unsafe extern "C" fn(
 type GdalSetProjection = unsafe extern "C" fn(Dataset, *const c_char) -> c_int;
 type GdalSetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
 type GdalSetRasterNoDataValue = unsafe extern "C" fn(RasterBand, f64) -> c_int;
+type GdalSetRasterColorInterpretation = unsafe extern "C" fn(RasterBand, c_int) -> c_int;
 type GdalFlushCache = unsafe extern "C" fn(Dataset);
 type GdalCreateCopy = unsafe extern "C" fn(
     Driver,
@@ -101,6 +108,59 @@ type GdalWarp = unsafe extern "C" fn(
     *const c_void,
     *mut c_int,
 ) -> Dataset;
+type VsiFileFromMemBuffer = unsafe extern "C" fn(*const c_char, *mut u8, u64, c_int) -> *mut c_void;
+type VsiFCloseL = unsafe extern "C" fn(*mut c_void) -> c_int;
+type VsiGetMemFileBuffer = unsafe extern "C" fn(*const c_char, *mut u64, c_int) -> *mut u8;
+type VsiUnlink = unsafe extern "C" fn(*const c_char) -> c_int;
+type GdalGetRasterColorTable = unsafe extern "C" fn(RasterBand) -> *mut c_void;
+type GdalGetColorEntryCount = unsafe extern "C" fn(*mut c_void) -> c_int;
+type GdalGetColorEntry = unsafe extern "C" fn(*mut c_void, c_int) -> *const GdalColorEntry;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GdalColorEntry {
+    c1: i16,
+    c2: i16,
+    c3: i16,
+    c4: i16,
+}
+
+struct VsiMemFileGuard {
+    path: CString,
+    unlink: VsiUnlink,
+}
+
+impl Drop for VsiMemFileGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.unlink)(self.path.as_ptr());
+        }
+    }
+}
+
+struct TempFileCleanupGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileCleanupGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+            let aux = PathBuf::from(format!("{}.aux.xml", path.display()));
+            let _ = fs::remove_file(aux);
+        }
+    }
+}
 
 struct GdalWarpOptionsGuard {
     options: *mut c_void,
@@ -180,6 +240,12 @@ pub struct RasterProcessRequest {
     pub output_format: Option<String>,
     #[serde(default)]
     pub preserve_dtype: Option<bool>,
+    #[serde(skip)]
+    pub http_proxy: Option<String>,
+    #[serde(skip)]
+    pub http_user_agent: Option<String>,
+    #[serde(skip)]
+    pub allow_loopback_test: bool,
 }
 
 fn error(code: NativeGisErrorCode, reason: impl Into<String>) -> NativeGisError {
@@ -347,9 +413,6 @@ impl StagingDirGuard {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if output.exists() {
-            let _ = fs::remove_file(output);
-        }
         promote_single_file(staging_file, output)?;
         if driver.eq_ignore_ascii_case("ENVI") {
             if let Ok(entries) = fs::read_dir(&self.dir) {
@@ -363,9 +426,6 @@ impl StagingDirGuard {
                     {
                         if let Some(hdr_name) = path.file_name() {
                             let dest_hdr = parent.join(hdr_name);
-                            if dest_hdr.exists() {
-                                let _ = fs::remove_file(&dest_hdr);
-                            }
                             promote_single_file(&path, &dest_hdr)?;
                         }
                     }
@@ -383,17 +443,48 @@ impl Drop for StagingDirGuard {
 }
 
 fn promote_single_file(src: &Path, dst: &Path) -> Result<(), NativeGisError> {
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法原子提交栅格处理输出文件",
+            )
+        })?;
+        Ok(())
     }
-    fs::copy(src, dst).map_err(|_| {
-        error(
-            NativeGisErrorCode::DemReprojectionFailed,
-            "无法原子提交栅格处理输出文件",
-        )
-    })?;
-    let _ = fs::remove_file(src);
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_wide: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Win32 MoveFileExW atomically replaces existing dst without a missing-destination gap.
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法原子提交栅格处理输出文件 (MoveFileExW 失败)",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn is_valid_nodata(value: f64, nodata: Option<f64>) -> bool {
@@ -444,7 +535,349 @@ fn is_wgs84_geographic_crs(projection: &str) -> bool {
     is_geographic && is_wgs84
 }
 
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19 || (o[1] == 51 && o[2] == 100)))
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::w.x.y.z)
+            if s[0] == 0
+                && s[1] == 0
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0
+                && !v6.is_unspecified()
+                && !v6.is_loopback()
+            {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(compat_v4));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
+            if s[0] == 0x0064
+                && s[1] == 0xff9b
+                && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1)
+            {
+                let embedded_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(embedded_v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] == 0x2001 && s[1] == 0x0DB8)
+        }
+    }
+}
+
+fn parse_non_canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        nums.push(val);
+    }
+    let last_idx = nums.len() - 1;
+    for &n in &nums[..last_idx] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let shift = 8 * (4 - last_idx);
+    let max_last = (1u64 << shift) - 1;
+    if nums[last_idx] > max_last {
+        return None;
+    }
+    let mut addr: u32 = 0;
+    for (idx, &n) in nums.iter().enumerate() {
+        if idx < last_idx {
+            addr |= (n as u32) << (24 - 8 * idx);
+        } else {
+            addr |= n as u32;
+        }
+    }
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Returns true when local OS DNS returns a proxy-mode sinkhole/placeholder IP
+/// (`0.0.0.0`, `::`, or RFC2544 `198.18.0.0/15` Clash fake-ip) while remote proxy resolution is active.
+fn is_proxy_dns_placeholder_ip(ip: std::net::IpAddr, using_proxy: bool) -> bool {
+    using_proxy
+        && (ip.is_unspecified()
+            || matches!(
+                ip,
+                std::net::IpAddr::V4(v4)
+                    if v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19)
+            ))
+}
+
+fn is_trusted_remote_raster_host(host_clean: &str, loopback_permitted: bool) -> bool {
+    if loopback_permitted
+        && (host_clean == "127.0.0.1"
+            || host_clean == "::1"
+            || host_clean == "localhost"
+            || host_clean.ends_with(".localhost"))
+    {
+        return true;
+    }
+    if cfg!(test) && (host_clean == "example.com" || host_clean.ends_with(".invalid")) {
+        return true;
+    }
+    const TRUSTED_DOMAINS: &[&str] = &[
+        "blob.core.windows.net",
+        "planetarycomputer.microsoft.com",
+        "amazonaws.com",
+        "usgs.gov",
+        "nasa.gov",
+        "earthdata.nasa.gov",
+        "earthdatacloud.nasa.gov",
+        "dataspace.copernicus.eu",
+        "esa.int",
+        "googleapis.com",
+        "sdsc.edu",
+        "opentopography.org",
+        "worldpop.org",
+        "zenodo.org",
+        "jrc.ec.europa.eu",
+        "ceda.ac.uk",
+        "eumetsat.int",
+        "noaa.gov",
+    ];
+    TRUSTED_DOMAINS.iter().any(|domain| {
+        host_clean == *domain
+            || (host_clean.len() > domain.len()
+                && host_clean.ends_with(domain)
+                && host_clean.as_bytes()[host_clean.len() - domain.len() - 1] == b'.')
+    })
+}
+
+fn validate_remote_raster_url_ssrf(
+    raw_url: &str,
+    allow_loopback_test: bool,
+    using_proxy: bool,
+) -> Result<(), NativeGisError> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let trimmed = raw_url.trim();
+    if trimmed.chars().any(char::is_control) {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 URL 包含控制字符",
+        ));
+    }
+    let (is_https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r, 443_u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r, 80_u16)
+    } else {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 URL 协议不受支持",
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 URL 主机非法或包含凭证片段",
+        ));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6_host, tail) = after_bracket.split_once(']').ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "远程栅格 IPv6 主机格式无效",
+            )
+        })?;
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "远程栅格 URL 端口无效",
+                )
+            })?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "远程栅格 URL 主机格式无效",
+            ));
+        };
+        (v6_host, port)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "远程栅格 URL 端口无效",
+            )
+        })?;
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_clean.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 URL 缺少主机名",
+        ));
+    }
+    let loopback_permitted = allow_loopback_test && cfg!(debug_assertions);
+    if !is_https && !loopback_permitted {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 /vsicurl/ 必须使用 HTTPS 协议",
+        ));
+    }
+    if host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+        || host_clean.ends_with(".local")
+        || host_clean.ends_with(".internal")
+        || host_clean.ends_with(".arpa")
+    {
+        if !(loopback_permitted
+            && (host_clean == "localhost" || host_clean.ends_with(".localhost")))
+        {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "拒绝访问本地或内网保留主机名的远程栅格 URL",
+            ));
+        }
+    }
+    if host_clean.contains('%') {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拒绝访问含域内接口标识 (%) 的远程栅格 URL",
+        ));
+    }
+    if let Some(ip) = host_clean
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| parse_non_canonical_ipv4(&host_clean).map(IpAddr::V4))
+    {
+        if loopback_permitted && ip.is_loopback() {
+            return Ok(());
+        }
+        if is_forbidden_ssrf_ip(ip) {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "拒绝访问私网、环回或保留 IP 的远程栅格 URL",
+            ));
+        }
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格 URL 不允许直接使用裸 IP 地址，请使用受信任科学数据域名",
+        ));
+    }
+    if authority.starts_with('[') || host_clean.contains(':') {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法识别的 IPv6 地址格式，已拒绝访问",
+        ));
+    }
+    if !is_trusted_remote_raster_host(&host_clean, loopback_permitted) {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格域名不在受信任的科学数据白名单内，已拒绝访问",
+        ));
+    }
+    match (host_clean.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut saw = false;
+            for sock in addrs {
+                saw = true;
+                let ip = sock.ip();
+                if is_forbidden_ssrf_ip(ip)
+                    && !(loopback_permitted && ip.is_loopback())
+                    && !is_proxy_dns_placeholder_ip(ip, using_proxy)
+                {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "远程栅格域名解析命中私网、环回或保留 IP，已拦截",
+                    ));
+                }
+            }
+            if !saw && !using_proxy {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "远程栅格域名未解析到有效公网地址",
+                ));
+            }
+        }
+        Err(_) => {
+            if !using_proxy
+                && !(cfg!(test)
+                    && (host_clean == "example.com" || host_clean.ends_with(".invalid")))
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "远程栅格域名解析失败，已拒绝访问",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeGisError> {
+    normalize_gdal_source_string_with_options(raw, false, false)
+}
+
+pub(crate) fn normalize_gdal_source_string_with_options(
+    raw: &str,
+    allow_loopback_test: bool,
+    using_proxy: bool,
+) -> Result<(String, bool), NativeGisError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(error(
@@ -452,10 +885,24 @@ pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeG
             "栅格数据源路径或 URL 不能为空",
         ));
     }
-    if trimmed.starts_with("/vsicurl/http://") || trimmed.starts_with("/vsicurl/https://") {
-        return Ok((trimmed.to_owned(), true));
+    if let Some(inner_url) = trimmed.strip_prefix("/vsicurl/") {
+        if inner_url.starts_with("http://") || inner_url.starts_with("https://") {
+            validate_remote_raster_url_ssrf(inner_url, allow_loopback_test, using_proxy)?;
+            return Ok((trimmed.to_owned(), true));
+        }
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "非法的 /vsicurl/ 远程栅格路径",
+        ));
+    }
+    if trimmed.starts_with("/vsi") {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "不支持直接传入底层 GDAL /vsi* 虚拟文件系统路径",
+        ));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        validate_remote_raster_url_ssrf(trimmed, allow_loopback_test, using_proxy)?;
         return Ok((format!("/vsicurl/{trimmed}"), true));
     }
     let path = Path::new(trimmed);
@@ -474,11 +921,53 @@ pub(crate) unsafe fn configure_gdal_runtime_for_source(
     runtime: &NativeGisRuntime,
     allow_remote_stream: bool,
 ) -> Result<(), NativeGisError> {
+    configure_gdal_runtime_for_request(runtime, allow_remote_stream, None, None)
+}
+
+fn sanitize_gdal_http_proxy(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\0', '\r', '\n'])
+        || !(trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("socks5://")
+            || trimmed.starts_with("socks5h://")
+            || trimmed.starts_with("socks4://"))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn sanitize_gdal_user_agent(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub(crate) unsafe fn configure_gdal_runtime_for_request(
+    runtime: &NativeGisRuntime,
+    allow_remote_stream: bool,
+    http_proxy: Option<&str>,
+    http_user_agent: Option<&str>,
+) -> Result<(), NativeGisError> {
     let retry = if allow_remote_stream { "3" } else { "0" };
     let readdir = if allow_remote_stream {
         "EMPTY_DIR"
     } else {
         "NO"
+    };
+    let proxy_val = if allow_remote_stream {
+        sanitize_gdal_http_proxy(http_proxy).unwrap_or("")
+    } else {
+        ""
+    };
+    let ua_val = if allow_remote_stream {
+        sanitize_gdal_user_agent(http_user_agent).unwrap_or("EOStage-GeoDataTools/1.0")
+    } else {
+        ""
     };
     let proj_data = c_path(
         &runtime.root().join(&runtime.manifest().proj_data_dir),
@@ -496,15 +985,66 @@ pub(crate) unsafe fn configure_gdal_runtime_for_source(
             ("CPL_CURL_VERBOSE", "NO"),
             ("GDAL_HTTP_MAX_RETRY", retry),
             ("GDAL_HTTP_RETRY_DELAY", "1"),
+            ("GDAL_HTTP_CONNECTTIMEOUT", "15"),
             ("GDAL_HTTP_TIMEOUT", "30"),
+            ("GDAL_HTTP_LOW_SPEED_LIMIT", "1024"),
+            ("GDAL_HTTP_LOW_SPEED_TIME", "30"),
             ("GDAL_HTTP_MERGE_CONSECUTIVE_RANGES", "YES"),
             ("GDAL_HTTP_MULTIPLEX", "YES"),
+            ("GDAL_HTTP_PROXY", proxy_val),
+            ("GDAL_HTTP_USERAGENT", ua_val),
+            ("CPL_VSIL_CURL_USE_S3_REDIRECT", "NO"),
             ("GDAL_DISABLE_READDIR_ON_OPEN", readdir),
             ("GDAL_DRIVER_PATH", ""),
         ],
         &proj_data,
         &gdal_data,
     )
+}
+
+static GDAL_HTTP_ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+thread_local! {
+    static GDAL_HTTP_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GDAL_HTTP_LOCK_GUARD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct GdalHttpConfigGuard<'a> {
+    runtime: &'a NativeGisRuntime,
+}
+
+impl<'a> GdalHttpConfigGuard<'a> {
+    pub(crate) fn new(runtime: &'a NativeGisRuntime) -> Self {
+        let depth = GDAL_HTTP_LOCK_DEPTH.with(std::cell::Cell::get);
+        if depth == 0 {
+            let lock = GDAL_HTTP_ENV_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            GDAL_HTTP_LOCK_GUARD.with(|slot| {
+                *slot.borrow_mut() = Some(lock);
+            });
+        }
+        GDAL_HTTP_LOCK_DEPTH.with(|d| d.set(depth + 1));
+        Self { runtime }
+    }
+}
+
+impl Drop for GdalHttpConfigGuard<'_> {
+    fn drop(&mut self) {
+        let depth = GDAL_HTTP_LOCK_DEPTH.with(std::cell::Cell::get);
+        let next = depth.saturating_sub(1);
+        GDAL_HTTP_LOCK_DEPTH.with(|d| d.set(next));
+        if next == 0 {
+            unsafe {
+                let _ = configure_gdal_runtime_for_request(self.runtime, false, None, None);
+            }
+            GDAL_HTTP_LOCK_GUARD.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
 }
 
 /// Inspect either a local raster file or a remote COG/STAC asset via `/vsicurl/`
@@ -520,7 +1060,6 @@ pub(crate) fn inspect_raster_source(
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -529,10 +1068,10 @@ pub(crate) fn inspect_raster_source(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, is_remote)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -747,7 +1286,6 @@ pub(crate) fn probe_raster_pixel(
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -756,11 +1294,11 @@ pub(crate) fn probe_raster_pixel(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
 
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, is_remote)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -1057,13 +1595,24 @@ unsafe fn open_raster_dataset_ro(
     runtime: &NativeGisRuntime,
     source: &str,
 ) -> Result<(GdalDatasetGuard, bool), NativeGisError> {
-    let (gdal_source, is_remote) = normalize_gdal_source_string(source)?;
+    open_raster_dataset_ro_with_options(runtime, source, None, None, false)
+}
+
+unsafe fn open_raster_dataset_ro_with_options(
+    runtime: &NativeGisRuntime,
+    source: &str,
+    http_proxy: Option<&str>,
+    http_user_agent: Option<&str>,
+    allow_loopback_test: bool,
+) -> Result<(GdalDatasetGuard, bool), NativeGisError> {
+    let using_proxy = sanitize_gdal_http_proxy(http_proxy).is_some();
+    let (gdal_source, is_remote) =
+        normalize_gdal_source_string_with_options(source, allow_loopback_test, using_proxy)?;
     let source_c = CString::new(gdal_source.as_str())
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格源编码无效"))?;
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("VRT").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
         CString::new("JPEG").expect("static GDAL driver"),
     ];
@@ -1072,10 +1621,9 @@ unsafe fn open_raster_dataset_ro(
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
-        allowed_driver_names[4].as_ptr(),
         std::ptr::null(),
     ];
-    configure_gdal_runtime_for_source(runtime, is_remote)?;
+    configure_gdal_runtime_for_request(runtime, is_remote, http_proxy, http_user_agent)?;
     let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
     let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
     let dataset = open(
@@ -1086,7 +1634,7 @@ unsafe fn open_raster_dataset_ro(
         std::ptr::null(),
     );
     if dataset.is_null() {
-        let _ = configure_gdal_runtime_for_source(runtime, false);
+        let _ = configure_gdal_runtime_for_request(runtime, false, None, None);
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "无法打开输入栅格或远程 /vsicurl/ 数据源",
@@ -1132,6 +1680,52 @@ unsafe fn read_dataset_georef(
     Ok((full_width, full_height, band_count, projection, transform))
 }
 
+unsafe fn read_dataset_georef_or_gcp(
+    runtime: &NativeGisRuntime,
+    dataset: Dataset,
+) -> Result<(c_int, c_int, c_int, String, bool), NativeGisError> {
+    match read_dataset_georef(runtime, dataset) {
+        Ok((w, h, bands, crs, _)) => Ok((w, h, bands, crs, true)),
+        Err(orig_err) => {
+            let get_width = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+            let get_height = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+            let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
+            let full_width = get_width(dataset);
+            let full_height = get_height(dataset);
+            let band_count = get_count(dataset);
+            if full_width <= 0 || full_height <= 0 || band_count <= 0 {
+                return Err(orig_err);
+            }
+            let get_gcp_count = *runtime.gdal_symbol::<GdalGetGCPCount>(b"GDALGetGCPCount\0")?;
+            if get_gcp_count(dataset) <= 0 {
+                return Err(orig_err);
+            }
+            let get_gcp_proj =
+                *runtime.gdal_symbol::<GdalGetGCPProjection>(b"GDALGetGCPProjection\0")?;
+            let gcp_proj_ptr = get_gcp_proj(dataset);
+            let gcp_proj = if gcp_proj_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(gcp_proj_ptr).to_string_lossy().to_string()
+            };
+            if gcp_proj.trim().is_empty() {
+                return Err(orig_err);
+            }
+            Ok((full_width, full_height, band_count, gcp_proj, false))
+        }
+    }
+}
+
+fn validate_crop_bbox(bbox: [f64; 4]) -> Result<(), NativeGisError> {
+    if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            "裁剪窗口 bbox 无效 (需满足有限数值且 west < east, south < north)",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::type_complexity)]
 fn resolve_crop_window(
     runtime: &NativeGisRuntime,
@@ -1142,12 +1736,7 @@ fn resolve_crop_window(
     crop_bbox: Option<[f64; 4]>,
 ) -> Result<(c_int, c_int, c_int, c_int, c_int, c_int, [f64; 6]), NativeGisError> {
     let (xoff, yoff, win_w, win_h, win_transform) = if let Some(bbox) = crop_bbox {
-        if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
-            return Err(error(
-                NativeGisErrorCode::DemReprojectionFailed,
-                "裁剪窗口 bbox 无效 (需满足 west < east 且 south < north)",
-            ));
-        }
+        validate_crop_bbox(bbox)?;
         let is_wgs84_bbox = bbox[0].abs() <= 180.0
             && bbox[2].abs() <= 180.0
             && bbox[1].abs() <= 90.0
@@ -1243,43 +1832,47 @@ fn resolve_crop_window(
     Ok((xoff, yoff, win_w, win_h, out_w, out_h, out_transform))
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 unsafe fn read_source_window_f32(
     runtime: &NativeGisRuntime,
     source: &str,
     band_index: c_int,
     crop_bbox: Option<[f64; 4]>,
+    http_proxy: Option<&str>,
+    http_user_agent: Option<&str>,
+    allow_loopback_test: bool,
+    deadline: std::time::Instant,
 ) -> Result<(Vec<f32>, c_int, c_int, [f64; 6], String, Option<f64>, bool), NativeGisError> {
-    let (guard, is_remote) = open_raster_dataset_ro(runtime, source)?;
+    if std::time::Instant::now() > deadline {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "远程栅格处理总超时预算已耗尽",
+        ));
+    }
+    let _http_reset_guard = GdalHttpConfigGuard::new(runtime);
+    let (guard, is_remote) = open_raster_dataset_ro_with_options(
+        runtime,
+        source,
+        http_proxy,
+        http_user_agent,
+        allow_loopback_test,
+    )?;
     let (full_width, full_height, band_count, projection, transform) =
-        match read_dataset_georef(runtime, guard.raw()) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
-                return Err(err);
-            }
-        };
+        read_dataset_georef(runtime, guard.raw())?;
     if band_index < 1 || band_index > band_count {
-        let _ = configure_gdal_runtime_for_source(runtime, false);
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "请求波段索引或栅格尺寸超出有效范围",
         ));
     }
-    let (xoff, yoff, win_w, win_h, out_w, out_h, out_transform) = match resolve_crop_window(
+    let (xoff, yoff, win_w, win_h, out_w, out_h, out_transform) = resolve_crop_window(
         runtime,
         full_width,
         full_height,
         &transform,
         &projection,
         crop_bbox,
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = configure_gdal_runtime_for_source(runtime, false);
-            return Err(err);
-        }
-    };
+    )?;
 
     let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
     let get_nodata =
@@ -1287,7 +1880,6 @@ unsafe fn read_source_window_f32(
     let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
     let band = get_band(guard.raw(), band_index);
     if band.is_null() {
-        let _ = configure_gdal_runtime_for_source(runtime, false);
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "无法获取栅格波段句柄",
@@ -1312,7 +1904,7 @@ unsafe fn read_source_window_f32(
         0,
         0,
     );
-    let _ = configure_gdal_runtime_for_source(runtime, false);
+    drop(guard);
     if status != 0 {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -1526,38 +2118,59 @@ fn execute_exact_dtype_clip_or_translate(
     op: &str,
     out_fmt: &str,
 ) -> Result<Value, NativeGisError> {
+    if let Some(bbox) = request.crop_bbox {
+        if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "裁剪窗口 bbox 无效 (需满足 west < east 且 south < north)",
+            ));
+        }
+    }
     let output = &request.output_path;
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
     let _proj_ctx = runtime.create_proj_context()?;
 
-    let (width, height, band_count, dtypes, projection, out_transform, nodata, is_remote, stats) = unsafe {
-        let (src_guard, is_remote) = open_raster_dataset_ro(runtime, &request.sources[0])?;
+    let (
+        staging,
+        staging_file,
+        width,
+        height,
+        band_count,
+        dtypes,
+        projection,
+        out_transform,
+        nodata,
+        is_remote,
+        stats,
+    ) = unsafe {
+        let _http_reset_guard = GdalHttpConfigGuard::new(runtime);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(180);
+        let (src_guard, is_remote) = open_raster_dataset_ro_with_options(
+            runtime,
+            &request.sources[0],
+            request.http_proxy.as_deref(),
+            request.http_user_agent.as_deref(),
+            request.allow_loopback_test,
+        )?;
+        if std::time::Instant::now() > deadline {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "远程栅格处理总超时预算已耗尽",
+            ));
+        }
         let (full_width, full_height, src_band_count, projection, transform) =
-            match read_dataset_georef(runtime, src_guard.raw()) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
-                    return Err(err);
-                }
-            };
-        let (xoff, yoff, win_w, win_h, out_w, out_h, mut out_transform) = match resolve_crop_window(
+            read_dataset_georef(runtime, src_guard.raw())?;
+        let (xoff, yoff, win_w, win_h, out_w, out_h, mut out_transform) = resolve_crop_window(
             runtime,
             full_width,
             full_height,
             &transform,
             &projection,
             request.crop_bbox,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
-                return Err(err);
-            }
-        };
+        )?;
 
         let selected_bands: Vec<c_int> = if let Some(b) = request.band_a {
             if b == 0 || b > src_band_count as usize {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
                 return Err(error(
                     NativeGisErrorCode::DemInvalidRaster,
                     "请求波段索引超出源栅格波段范围",
@@ -1579,7 +2192,6 @@ fn execute_exact_dtype_clip_or_translate(
         for &band_idx in &selected_bands {
             let band = get_band(src_guard.raw(), band_idx);
             if band.is_null() {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
                 return Err(error(
                     NativeGisErrorCode::DemInvalidRaster,
                     "无法获取源栅格波段句柄",
@@ -1587,7 +2199,6 @@ fn execute_exact_dtype_clip_or_translate(
             }
             let dt = get_type(band);
             if gdal_dtype_byte_size(dt).is_none() {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
                 return Err(error(
                     NativeGisErrorCode::DemInvalidRaster,
                     format!("暂不支持无损复制的像元类型: {}", gdal_data_type(dt)),
@@ -1595,7 +2206,6 @@ fn execute_exact_dtype_clip_or_translate(
             }
             if let Some(prev) = common_dtype {
                 if prev != dt {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
                     return Err(error(
                         NativeGisErrorCode::DemInvalidRaster,
                         "源栅格各波段像元数据类型不一致，请通过 band_a 指定单波段或关闭 preserve_dtype",
@@ -1608,10 +2218,8 @@ fn execute_exact_dtype_clip_or_translate(
             let nd_val = get_nodata(band, &mut has_nd);
             band_infos.push((band_idx, band, (has_nd != 0).then_some(nd_val)));
         }
-        let dtype_code = common_dtype.ok_or_else(|| {
-            let _ = configure_gdal_runtime_for_source(runtime, false);
-            error(NativeGisErrorCode::DemInvalidRaster, "未找到可用栅格波段")
-        })?;
+        let dtype_code = common_dtype
+            .ok_or_else(|| error(NativeGisErrorCode::DemInvalidRaster, "未找到可用栅格波段"))?;
         let byte_size = gdal_dtype_byte_size(dtype_code).expect("validated dtype");
         let pixel_count = (out_w as usize).saturating_mul(out_h as usize);
         let mut raw_bands: Vec<(Option<f64>, Vec<u8>)> = Vec::with_capacity(band_infos.len());
@@ -1642,6 +2250,7 @@ fn execute_exact_dtype_clip_or_translate(
         }
         drop(src_guard);
         let _ = configure_gdal_runtime_for_source(runtime, false);
+        let (staging, staging_file) = StagingDirGuard::create(output)?;
 
         let drv_c = CString::new(out_fmt).expect("static GDAL driver");
         let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
@@ -1750,6 +2359,8 @@ fn execute_exact_dtype_clip_or_translate(
         let dtypes = vec![dtype_label; raw_bands.len()];
         let band1_nodata = raw_bands.first().and_then(|(nd, _)| *nd);
         (
+            staging,
+            staging_file,
             out_w,
             out_h,
             raw_bands.len(),
@@ -1803,6 +2414,14 @@ fn execute_gdal_warp_operation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    if let Some(ref tcrs) = target_crs {
+        if tcrs.starts_with('-') || tcrs.contains(['\0', '\r', '\n']) {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "target_crs 参数包含非法前缀或控制字符",
+            ));
+        }
+    }
     if op == "reproject" && target_crs.is_none() {
         return Err(error(
             NativeGisErrorCode::DemReprojectionFailed,
@@ -1811,7 +2430,7 @@ fn execute_gdal_warp_operation(
     }
     let resampling = normalize_warp_resampling(request.resampling.as_deref())?;
     if let Some(bbox) = request.crop_bbox {
-        if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "裁剪窗口 bbox 无效 (需满足 west < east 且 south < north)",
@@ -1820,10 +2439,11 @@ fn execute_gdal_warp_operation(
     }
 
     let output = &request.output_path;
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
     let _proj_ctx = runtime.create_proj_context()?;
+    let _http_reset_guard = GdalHttpConfigGuard::new(runtime);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
 
-    let is_remote = unsafe {
+    let (staging, staging_file, is_remote) = unsafe {
         let mut src_guards = Vec::with_capacity(request.sources.len());
         let mut any_remote = false;
         let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
@@ -1832,17 +2452,23 @@ fn execute_gdal_warp_operation(
         let mut ref_dtypes: Option<Vec<c_int>> = None;
 
         for source in &request.sources {
-            let (guard, rem) = open_raster_dataset_ro(runtime, source)?;
+            if std::time::Instant::now() > deadline {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "远程栅格处理总超时预算已耗尽",
+                ));
+            }
+            let (guard, rem) = open_raster_dataset_ro_with_options(
+                runtime,
+                source,
+                request.http_proxy.as_deref(),
+                request.http_user_agent.as_deref(),
+                request.allow_loopback_test,
+            )?;
             any_remote |= rem;
-            let (_, _, band_count, crs, _) = match read_dataset_georef(runtime, guard.raw()) {
-                Ok(v) => v,
-                Err(err) => {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
-                    return Err(err);
-                }
-            };
+            let (_, _, band_count, crs, _has_affine) =
+                read_dataset_georef_or_gcp(runtime, guard.raw())?;
             if op == "reproject" && crs.trim().is_empty() {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     "reproject 源栅格缺少坐标系定义 (CRS)",
@@ -1852,7 +2478,6 @@ fn execute_gdal_warp_operation(
             for b in 1..=band_count {
                 let band = get_band(guard.raw(), b);
                 if band.is_null() {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
                     return Err(error(
                         NativeGisErrorCode::DemInvalidRaster,
                         "无法读取输入栅格波段句柄",
@@ -1863,7 +2488,6 @@ fn execute_gdal_warp_operation(
             if let (Some(expected_cnt), Some(expected_dts)) = (ref_band_count, ref_dtypes.as_ref())
             {
                 if band_count != expected_cnt {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
                     return Err(error(
                         NativeGisErrorCode::DemInvalidRaster,
                         format!(
@@ -1872,7 +2496,6 @@ fn execute_gdal_warp_operation(
                     ));
                 }
                 if &dtypes != expected_dts {
-                    let _ = configure_gdal_runtime_for_source(runtime, false);
                     return Err(error(
                         NativeGisErrorCode::DemInvalidRaster,
                         "镶嵌输入栅格像元数据类型 (dtype) 不一致，无法直接镶嵌",
@@ -1885,7 +2508,12 @@ fn execute_gdal_warp_operation(
             src_guards.push(guard);
         }
 
-        configure_gdal_runtime_for_source(runtime, any_remote)?;
+        configure_gdal_runtime_for_request(
+            runtime,
+            any_remote,
+            request.http_proxy.as_deref(),
+            request.http_user_agent.as_deref(),
+        )?;
         let options_new =
             *runtime.gdal_symbol::<GdalWarpAppOptionsNew>(b"GDALWarpAppOptionsNew\0")?;
         let options_free =
@@ -1944,13 +2572,13 @@ fn execute_gdal_warp_operation(
 
         let warp_options = options_new(arg_ptrs.as_mut_ptr(), std::ptr::null_mut());
         if warp_options.is_null() {
-            let _ = configure_gdal_runtime_for_source(runtime, false);
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "GDALWarp 无法初始化转换选项",
             ));
         }
         let warp_opts_guard = GdalWarpOptionsGuard::new(warp_options, options_free);
+        let (staging, staging_file) = StagingDirGuard::create(output)?;
         let staging_c = c_path(
             &staging_file,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -1969,7 +2597,7 @@ fn execute_gdal_warp_operation(
             warp_opts_guard.raw(),
             &mut usage_error,
         );
-        let _ = configure_gdal_runtime_for_source(runtime, false);
+        let _ = configure_gdal_runtime_for_request(runtime, false, None, None);
         if usage_error != 0 || out_ds.is_null() {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
@@ -1980,19 +2608,17 @@ fn execute_gdal_warp_operation(
         flush(out_guard.raw());
         drop(out_guard);
         drop(src_guards);
-        any_remote
+        (staging, staging_file, any_remote)
     };
 
-    staging.promote_outputs(&staging_file, output, out_fmt)?;
-
     let (width, height, band_count, dtypes, projection, transform, nodata, stats) = unsafe {
-        let output_str = output.to_str().ok_or_else(|| {
+        let stage_str = staging_file.to_str().ok_or_else(|| {
             error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "输出路径包含非 UTF-8 字符",
             )
         })?;
-        let (out_guard, _) = open_raster_dataset_ro(runtime, output_str)?;
+        let (out_guard, _) = open_raster_dataset_ro(runtime, stage_str)?;
         let (width, height, band_count, projection, transform) =
             read_dataset_georef(runtime, out_guard.raw())?;
         let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
@@ -2021,7 +2647,7 @@ fn execute_gdal_warp_operation(
             }
         }
         let stats = collect_raster_band_stats_f64(runtime, band1, width, height, nodata)?;
-        let _ = configure_gdal_runtime_for_source(runtime, false);
+        drop(out_guard);
         (
             width,
             height,
@@ -2033,6 +2659,8 @@ fn execute_gdal_warp_operation(
             stats,
         )
     };
+
+    staging.promote_outputs(&staging_file, output, out_fmt)?;
 
     let bytes_written = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     let west = transform[0];
@@ -2066,6 +2694,17 @@ pub(crate) fn process_raster_window(
     runtime: &NativeGisRuntime,
     request: &RasterProcessRequest,
 ) -> Result<Value, NativeGisError> {
+    let output = &request.output_path;
+    if !output.is_absolute()
+        || output
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            "栅格处理输出路径必须为不含上级遍历的规范绝对路径",
+        ));
+    }
     if request.sources.is_empty() {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2096,8 +2735,12 @@ pub(crate) fn process_raster_window(
         ));
     }
 
-    let output = &request.output_path;
     let out_fmt = normalize_raster_output_format(request.output_format.as_deref(), output)?;
+    if let Some(bbox) = request.crop_bbox {
+        validate_crop_bbox(bbox)?;
+    }
+    let _http_guard = GdalHttpConfigGuard::new(runtime);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
 
     if matches!(op.as_str(), "reproject" | "mosaic") {
         return execute_gdal_warp_operation(runtime, request, &op, out_fmt);
@@ -2106,8 +2749,6 @@ pub(crate) fn process_raster_window(
         return execute_exact_dtype_clip_or_translate(runtime, request, &op, out_fmt);
     }
 
-    let (staging, staging_file) = StagingDirGuard::create(output)?;
-
     let (out_values, width, height, mut out_transform, projection, out_nodata, is_remote) = unsafe {
         if matches!(op.as_str(), "ndvi" | "ndwi" | "nbr" | "band_math") {
             let (band_a_vals, w_a, h_a, tf_a, proj_a, nd_a, rem_a) = read_source_window_f32(
@@ -2115,6 +2756,10 @@ pub(crate) fn process_raster_window(
                 &request.sources[0],
                 request.band_a.unwrap_or(1) as c_int,
                 request.crop_bbox,
+                request.http_proxy.as_deref(),
+                request.http_user_agent.as_deref(),
+                request.allow_loopback_test,
+                deadline,
             )?;
             let (band_b_vals, w_b, h_b, _, _, nd_b, rem_b) = if request.sources.len() >= 2 {
                 read_source_window_f32(
@@ -2122,6 +2767,10 @@ pub(crate) fn process_raster_window(
                     &request.sources[1],
                     request.band_b.unwrap_or(1) as c_int,
                     request.crop_bbox,
+                    request.http_proxy.as_deref(),
+                    request.http_user_agent.as_deref(),
+                    request.allow_loopback_test,
+                    deadline,
                 )?
             } else {
                 read_source_window_f32(
@@ -2129,6 +2778,10 @@ pub(crate) fn process_raster_window(
                     &request.sources[0],
                     request.band_b.unwrap_or(2) as c_int,
                     request.crop_bbox,
+                    request.http_proxy.as_deref(),
+                    request.http_user_agent.as_deref(),
+                    request.allow_loopback_test,
+                    deadline,
                 )?
             };
             if w_a != w_b || h_a != h_b {
@@ -2169,6 +2822,10 @@ pub(crate) fn process_raster_window(
                 &request.sources[0],
                 request.band_a.unwrap_or(1) as c_int,
                 request.crop_bbox,
+                request.http_proxy.as_deref(),
+                request.http_user_agent.as_deref(),
+                request.allow_loopback_test,
+                deadline,
             )?;
             if matches!(op.as_str(), "clip" | "translate") {
                 (vals, w, h, tf, proj, nd, rem)
@@ -2190,6 +2847,7 @@ pub(crate) fn process_raster_window(
         }
     };
 
+    let (staging, staging_file) = StagingDirGuard::create(output)?;
     let write_res = unsafe {
         configure_gdal_runtime_for_source(runtime, false)?;
         let driver_name = CString::new(out_fmt).expect("static GDAL driver");
@@ -2329,16 +2987,120 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     build_pyramids: bool,
     export_format: &str,
 ) -> Result<Value, NativeGisError> {
+    stitch_xyz_tiles_to_geotiff_with_clip(
+        runtime,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        geotransform,
+        projection_wkt,
+        output_path,
+        compression,
+        build_pyramids,
+        export_format,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stitch_xyz_tiles_to_geotiff_with_clip(
+    runtime: &NativeGisRuntime,
+    tiles: &[(u32, u32, PathBuf)],
+    x_min: u32,
+    x_max: u32,
+    y_min: u32,
+    y_max: u32,
+    geotransform: [f64; 6],
+    projection_wkt: &str,
+    output_path: &Path,
+    compression: &str,
+    build_pyramids: bool,
+    export_format: &str,
+    clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+    clip_bbox_mercator: Option<[f64; 4]>,
+) -> Result<Value, NativeGisError> {
+    stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+        runtime,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        geotransform,
+        projection_wkt,
+        output_path,
+        compression,
+        build_pyramids,
+        export_format,
+        clip_rings_lonlat,
+        clip_bbox_mercator,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+    runtime: &NativeGisRuntime,
+    tiles: &[(u32, u32, PathBuf)],
+    x_min: u32,
+    x_max: u32,
+    y_min: u32,
+    y_max: u32,
+    geotransform: [f64; 6],
+    projection_wkt: &str,
+    output_path: &Path,
+    compression: &str,
+    build_pyramids: bool,
+    export_format: &str,
+    clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+    clip_bbox_mercator: Option<[f64; 4]>,
+    target_crs: Option<&str>,
+) -> Result<Value, NativeGisError> {
     if tiles.is_empty() || x_max < x_min || y_max < y_min {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "没有可用于拼接的瓦片",
         ));
     }
-    let cols = (x_max - x_min + 1) as c_int;
-    let rows = (y_max - y_min + 1) as c_int;
-    let out_w = cols * 256;
-    let out_h = rows * 256;
+    let full_w_i64 = i64::from(x_max - x_min + 1) * 256;
+    let full_h_i64 = i64::from(y_max - y_min + 1) * 256;
+    if full_w_i64 <= 0
+        || full_h_i64 <= 0
+        || full_w_i64 > i64::from(c_int::MAX)
+        || full_h_i64 > i64::from(c_int::MAX)
+    {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拼接栅格像素尺寸超出有效范围",
+        ));
+    }
+    let (col_start, col_end, row_start, row_end) =
+        if let Some([bx0, by0, bx1, by1]) = clip_bbox_mercator {
+            if geotransform[1] <= 0.0 || geotransform[5] >= 0.0 {
+                (0, full_w_i64, 0, full_h_i64)
+            } else {
+                let min_x = bx0.min(bx1);
+                let max_x = bx0.max(bx1);
+                let min_y = by0.min(by1);
+                let max_y = by0.max(by1);
+                let cs = (((min_x - geotransform[0]) / geotransform[1]).floor() as i64)
+                    .clamp(0, full_w_i64 - 1);
+                let ce = (((max_x - geotransform[0]) / geotransform[1]).ceil() as i64)
+                    .clamp(cs + 1, full_w_i64);
+                let rs = (((max_y - geotransform[3]) / geotransform[5]).floor() as i64)
+                    .clamp(0, full_h_i64 - 1);
+                let re = (((min_y - geotransform[3]) / geotransform[5]).ceil() as i64)
+                    .clamp(rs + 1, full_h_i64);
+                (cs, ce, rs, re)
+            }
+        } else {
+            (0, full_w_i64, 0, full_h_i64)
+        };
+    let mut out_w = (col_end - col_start) as c_int;
+    let mut out_h = (row_end - row_start) as c_int;
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|_| {
             error(
@@ -2356,9 +3118,19 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     let wkt_c = CString::new(projection_wkt)
         .map_err(|_| error(NativeGisErrorCode::DemCrsMissing, "投影 WKT 字符串编码无效"))?;
     let mut tf = geotransform;
+    tf[0] += (col_start as f64) * geotransform[1];
+    tf[3] += (row_start as f64) * geotransform[5];
+    let mut effective_wkt = projection_wkt.to_owned();
     let mut stitched_count = 0usize;
     let mut pyramids_built = false;
     let mut exported_extra_path: Option<String> = None;
+
+    let warp_target_crs: Option<String> = target_crs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| s != "EPSG:3857" && s != "3857");
+    let needs_warp = warp_target_crs.is_some();
 
     let norm_comp = compression.trim().to_ascii_uppercase();
     let (effective_comp, comp_label) = match norm_comp.as_str() {
@@ -2371,8 +3143,30 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     };
     let fmt_lower = export_format.trim().to_ascii_lowercase();
     let is_native_cog = fmt_lower == "cog";
+    let active_rings = clip_rings_lonlat.filter(|rings| rings.iter().any(|r| r.len() >= 3));
+    let clip_active = active_rings.is_some() || clip_bbox_mercator.is_some();
+    let supports_alpha = !matches!(fmt_lower.as_str(), "jpg" | "jpeg") && comp_label != "JPEG";
+    let mut out_bands: c_int = if clip_active && supports_alpha { 4 } else { 3 };
+    let projected_edges = if let Some(rings) = active_rings {
+        let edges = crate::optical_clip::build_projected_polygon_edges(
+            runtime,
+            &_proj_context,
+            "EPSG:3857",
+            rings,
+        )
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "无法将 AOI 多边形边界投影至底图坐标系",
+            )
+        })?;
+        Some(edges)
+    } else {
+        None
+    };
 
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -2382,6 +3176,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         let set_proj = *runtime.gdal_symbol::<GdalSetProjection>(b"GDALSetProjection\0")?;
         let set_tf = *runtime.gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")?;
         let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
+        let set_color_interp = runtime
+            .gdal_symbol::<GdalSetRasterColorInterpretation>(b"GDALSetRasterColorInterpretation\0")
+            .ok()
+            .map(|sym| *sym);
         let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
@@ -2436,23 +3234,41 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             None
         };
 
-        // When exporting native COG, stitch into an uncompressed staging GTiff first so we
-        // can invoke GDAL's native COG CreateCopy driver for true front-IFD layout without
-        // double-compressing lossy JPEG/WEBP payloads.
+        // When exporting native COG or reprojecting via GDALWarp, keep temporary stage files
+        // under an RAII cleanup guard so failures never leave dangling staging GeoTIFFs.
+        let mut temp_cleanup = TempFileCleanupGuard::new();
         let staging_path = if is_native_cog {
-            output_path.with_extension("cog_staging.tif")
+            let p = output_path.with_extension("cog_staging.tif");
+            temp_cleanup.push(p.clone());
+            p
         } else {
             output_path.to_path_buf()
         };
-        let _ = fs::remove_file(&staging_path);
-        let staging_c = c_path(
-            &staging_path,
+        if is_native_cog {
+            let _ = fs::remove_file(&staging_path);
+        }
+        let merc_stage_path = if needs_warp {
+            let p = output_path.with_extension("merc3857_stage.tif");
+            let _ = fs::remove_file(&p);
+            temp_cleanup.push(p.clone());
+            Some(p)
+        } else {
+            None
+        };
+        let initial_write_path = merc_stage_path.as_ref().unwrap_or(&staging_path);
+        let initial_write_c = c_path(
+            initial_write_path,
             NativeGisErrorCode::DemReprojectionFailed,
             "拼接临时路径编码无效",
         )?;
 
         let mut opt_cstrings: Vec<CString> = vec![CString::new("BIGTIFF=IF_SAFER").unwrap()];
-        if !is_native_cog {
+        if needs_warp {
+            opt_cstrings.push(CString::new("COMPRESS=LZW").unwrap());
+            opt_cstrings.push(CString::new("TILED=YES").unwrap());
+            opt_cstrings.push(CString::new("BLOCKXSIZE=256").unwrap());
+            opt_cstrings.push(CString::new("BLOCKYSIZE=256").unwrap());
+        } else if !is_native_cog {
             if let Some(comp_opt) = effective_comp {
                 if let Ok(cs) = CString::new(comp_opt) {
                     opt_cstrings.push(cs);
@@ -2474,37 +3290,56 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
 
         let out_ds = create(
             driver,
-            if is_native_cog {
-                staging_c.as_ptr()
-            } else {
-                out_c.as_ptr()
-            },
+            initial_write_c.as_ptr(),
             out_w,
             out_h,
-            3,
+            out_bands,
             GDAL_BYTE,
             create_opts,
         );
         if out_ds.is_null() {
-            let _ = if is_native_cog {
-                fs::remove_file(&staging_path)
-            } else {
-                Ok(())
-            };
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "创建拼接 GeoTIFF 数据集失败",
             ));
         }
-        let out_guard = GdalDatasetGuard::new(out_ds, close);
-        set_proj(out_guard.raw(), wkt_c.as_ptr());
-        set_tf(out_guard.raw(), tf.as_mut_ptr());
+        let stage_guard = GdalDatasetGuard::new(out_ds, close);
+        set_proj(stage_guard.raw(), wkt_c.as_ptr());
+        set_tf(stage_guard.raw(), tf.as_mut_ptr());
+        if let Some(set_ci) = set_color_interp {
+            let interps = [GCI_RED_BAND, GCI_GREEN_BAND, GCI_BLUE_BAND, GCI_ALPHA_BAND];
+            for (idx, &ci) in interps.iter().take(out_bands as usize).enumerate() {
+                let db = get_band(stage_guard.raw(), (idx + 1) as c_int);
+                if !db.is_null() {
+                    let _ = set_ci(db, ci);
+                }
+            }
+        }
 
-        let mut tile_buf = vec![0u8; 256 * 256];
+        let mut tile_rgb = [
+            vec![0u8; 256 * 256],
+            vec![0u8; 256 * 256],
+            vec![0u8; 256 * 256],
+        ];
+        let mut tile_alpha = vec![255u8; 256 * 256];
+        let mut sub_buf = Vec::new();
+        let mut mask_buf = Vec::new();
         for (tx, ty, tile_path) in tiles {
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
             }
+            let tile_col0 = i64::from(*tx - x_min) * 256;
+            let tile_col1 = tile_col0 + 256;
+            let tile_row0 = i64::from(*ty - y_min) * 256;
+            let tile_row1 = tile_row0 + 256;
+            let ov_col0 = tile_col0.max(col_start);
+            let ov_col1 = tile_col1.min(col_end);
+            let ov_row0 = tile_row0.max(row_start);
+            let ov_row1 = tile_row1.min(row_end);
+            if ov_col0 >= ov_col1 || ov_row0 >= ov_row1 {
+                continue;
+            }
+
             let Ok(tile_c) = c_path(
                 tile_path,
                 NativeGisErrorCode::DemInvalidRaster,
@@ -2529,32 +3364,99 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             if src_bands < 1 {
                 continue;
             }
-            let dst_x = ((*tx - x_min) * 256) as c_int;
-            let dst_y = ((*ty - y_min) * 256) as c_int;
+            let dst_x = (ov_col0 - col_start) as c_int;
+            let dst_y = (ov_row0 - row_start) as c_int;
+            let copy_w = (ov_col1 - ov_col0) as usize;
+            let copy_h = (ov_row1 - ov_row0) as usize;
+            let local_x0 = (ov_col0 - tile_col0) as usize;
+            let local_y0 = (ov_row0 - tile_row0) as usize;
+            let is_full_tile = copy_w == 256 && copy_h == 256 && local_x0 == 0 && local_y0 == 0;
 
-            for b in 1..=3 {
-                let src_b = if src_bands >= b { b } else { 1 };
+            let mut band_read_ok = [false; 3];
+            for b in 0..3usize {
+                let src_b = if src_bands >= (b as c_int + 1) {
+                    b as c_int + 1
+                } else {
+                    1
+                };
                 let sb = get_band(src_guard.raw(), src_b);
-                let db = get_band(out_guard.raw(), b);
-                if sb.is_null() || db.is_null() {
+                if sb.is_null() {
                     continue;
                 }
-                tile_buf.fill(0);
-                if raster_io(
+                tile_rgb[b].fill(0);
+                band_read_ok[b] = raster_io(
                     sb,
                     GDAL_READ,
                     0,
                     0,
                     src_w,
                     src_h,
-                    tile_buf.as_mut_ptr().cast(),
+                    tile_rgb[b].as_mut_ptr().cast(),
                     256,
                     256,
                     GDAL_BYTE,
                     0,
                     0,
-                ) == 0
-                {
+                ) == 0;
+            }
+
+            if out_bands == 4 {
+                tile_alpha.fill(255);
+                if src_bands >= 4 {
+                    let sa = get_band(src_guard.raw(), 4);
+                    if !sa.is_null() {
+                        let _ = raster_io(
+                            sa,
+                            GDAL_READ,
+                            0,
+                            0,
+                            src_w,
+                            src_h,
+                            tile_alpha.as_mut_ptr().cast(),
+                            256,
+                            256,
+                            GDAL_BYTE,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+
+            let npx = copy_w * copy_h;
+            let use_mask = if let Some(edges) = projected_edges.as_deref() {
+                mask_buf.resize(npx, false);
+                let tile_gt = [
+                    tf[0] + f64::from(dst_x) * tf[1],
+                    tf[1],
+                    0.0,
+                    tf[3],
+                    0.0,
+                    tf[5],
+                ];
+                crate::optical_clip::rasterize_projected_polygon_strip(
+                    edges,
+                    &tile_gt,
+                    dst_y as usize,
+                    copy_w,
+                    copy_h,
+                    &mut mask_buf,
+                );
+                true
+            } else {
+                false
+            };
+
+            sub_buf.resize(npx, 0);
+            for b in 0..3usize {
+                if !band_read_ok[b] {
+                    continue;
+                }
+                let db = get_band(stage_guard.raw(), b as c_int + 1);
+                if db.is_null() {
+                    continue;
+                }
+                if is_full_tile && !use_mask {
                     let _ = raster_io(
                         db,
                         GDAL_WRITE,
@@ -2562,18 +3464,221 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                         dst_y,
                         256,
                         256,
-                        tile_buf.as_mut_ptr().cast(),
+                        tile_rgb[b].as_mut_ptr().cast(),
                         256,
                         256,
                         GDAL_BYTE,
                         0,
                         0,
                     );
+                } else {
+                    for r in 0..copy_h {
+                        let src_row_off = (local_y0 + r) * 256 + local_x0;
+                        let dst_row_off = r * copy_w;
+                        sub_buf[dst_row_off..dst_row_off + copy_w]
+                            .copy_from_slice(&tile_rgb[b][src_row_off..src_row_off + copy_w]);
+                    }
+                    if use_mask {
+                        for i in 0..npx {
+                            if !mask_buf[i] {
+                                sub_buf[i] = 0;
+                            }
+                        }
+                    }
+                    let _ = raster_io(
+                        db,
+                        GDAL_WRITE,
+                        dst_x,
+                        dst_y,
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        sub_buf.as_mut_ptr().cast(),
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    );
                 }
             }
+
+            if out_bands == 4 {
+                let da = get_band(stage_guard.raw(), 4);
+                if !da.is_null() {
+                    for r in 0..copy_h {
+                        let src_row_off = (local_y0 + r) * 256 + local_x0;
+                        let dst_row_off = r * copy_w;
+                        sub_buf[dst_row_off..dst_row_off + copy_w]
+                            .copy_from_slice(&tile_alpha[src_row_off..src_row_off + copy_w]);
+                    }
+                    if use_mask {
+                        for i in 0..npx {
+                            if !mask_buf[i] {
+                                sub_buf[i] = 0;
+                            }
+                        }
+                    }
+                    let _ = raster_io(
+                        da,
+                        GDAL_WRITE,
+                        dst_x,
+                        dst_y,
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        sub_buf.as_mut_ptr().cast(),
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    );
+                }
+            }
+
             stitched_count += 1;
         }
-        flush(out_guard.raw());
+        flush(stage_guard.raw());
+
+        let out_guard = if let (Some(ref target_crs_str), Some(ref merc_path)) =
+            (&warp_target_crs, &merc_stage_path)
+        {
+            drop(stage_guard);
+            let merc_c = c_path(
+                merc_path,
+                NativeGisErrorCode::DemReprojectionFailed,
+                "源投影临时文件路径编码无效",
+            )?;
+            let src_merc_ds = open(
+                merc_c.as_ptr(),
+                GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if src_merc_ds.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "无法重新打开 EPSG:3857 临时拼接文件进行重投影",
+                ));
+            }
+            let src_merc_guard = GdalDatasetGuard::new(src_merc_ds, close);
+
+            let warp_dst_path = if is_native_cog {
+                &staging_path
+            } else {
+                output_path
+            };
+            let _ = fs::remove_file(warp_dst_path);
+            let warp_dst_c = c_path(
+                warp_dst_path,
+                NativeGisErrorCode::DemReprojectionFailed,
+                "重投影输出路径编码无效",
+            )?;
+
+            let warp_options_new =
+                *runtime.gdal_symbol::<GdalWarpAppOptionsNew>(b"GDALWarpAppOptionsNew\0")?;
+            let warp_options_free =
+                *runtime.gdal_symbol::<GdalWarpAppOptionsFree>(b"GDALWarpAppOptionsFree\0")?;
+            let warp = *runtime.gdal_symbol::<GdalWarp>(b"GDALWarp\0")?;
+
+            let mut warp_args = vec![
+                "-of".to_owned(),
+                "GTiff".to_owned(),
+                "-t_srs".to_owned(),
+                target_crs_str.clone(),
+                "-r".to_owned(),
+                "bilinear".to_owned(),
+                "-overwrite".to_owned(),
+                "-co".to_owned(),
+                "TILED=YES".to_owned(),
+                "-co".to_owned(),
+                "BIGTIFF=IF_SAFER".to_owned(),
+            ];
+            if !is_native_cog {
+                if let Some(comp_opt) = effective_comp {
+                    warp_args.push("-co".to_owned());
+                    warp_args.push(comp_opt.to_owned());
+                }
+            }
+            if out_bands == 3
+                && !matches!(fmt_lower.as_str(), "jpg" | "jpeg" | "envi")
+                && comp_label != "JPEG"
+            {
+                warp_args.push("-dstalpha".to_owned());
+            }
+
+            let warp_arg_cstrings = warp_args
+                .into_iter()
+                .map(|v| {
+                    CString::new(v).map_err(|_| {
+                        error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "GDALWarp 重投影参数包含无效空字符",
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut warp_arg_ptrs = warp_arg_cstrings
+                .iter()
+                .map(|c| c.as_ptr().cast_mut())
+                .collect::<Vec<_>>();
+            warp_arg_ptrs.push(std::ptr::null_mut());
+
+            let warp_opts = warp_options_new(warp_arg_ptrs.as_mut_ptr(), std::ptr::null_mut());
+            if warp_opts.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "GDALWarp 无法初始化重投影参数",
+                ));
+            }
+            let warp_opts_guard = GdalWarpOptionsGuard::new(warp_opts, warp_options_free);
+            let mut src_raw = src_merc_guard.raw();
+            let mut usage_error: c_int = 0;
+            let warped_ds = warp(
+                warp_dst_c.as_ptr(),
+                std::ptr::null_mut(),
+                1,
+                &mut src_raw,
+                warp_opts_guard.raw(),
+                &mut usage_error,
+            );
+            drop(warp_opts_guard);
+            drop(src_merc_guard);
+            let _ = fs::remove_file(merc_path);
+            let _ = fs::remove_file(PathBuf::from(format!("{}.aux.xml", merc_path.display())));
+            if usage_error != 0 || warped_ds.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("GDALWarp 将瓦片拼接重投影至 {target_crs_str} 失败"),
+                ));
+            }
+            let warped_guard = GdalDatasetGuard::new(warped_ds, close);
+            flush(warped_guard.raw());
+
+            let (warped_w, warped_h, warped_bands, warped_wkt, warped_tf) =
+                read_dataset_georef(runtime, warped_guard.raw())?;
+            out_w = warped_w;
+            out_h = warped_h;
+            out_bands = warped_bands;
+            tf = warped_tf;
+            if !warped_wkt.trim().is_empty() {
+                effective_wkt = warped_wkt;
+            }
+            if out_bands == 4 {
+                if let Some(set_ci) = set_color_interp {
+                    let interps = [GCI_RED_BAND, GCI_GREEN_BAND, GCI_BLUE_BAND, GCI_ALPHA_BAND];
+                    for (idx, &ci) in interps.iter().enumerate() {
+                        let db = get_band(warped_guard.raw(), (idx + 1) as c_int);
+                        if !db.is_null() {
+                            let _ = set_ci(db, ci);
+                        }
+                    }
+                }
+            }
+            warped_guard
+        } else {
+            stage_guard
+        };
 
         if let Some(cog_drv) = cog_driver {
             let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
@@ -2695,11 +3800,13 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                         tf[1], tf[5], ul_x, ul_y
                     );
                     let _ = fs::write(extra_path.with_extension(w_ext), w_content);
-                    let _ = fs::write(extra_path.with_extension("prj"), projection_wkt);
+                    let _ = fs::write(extra_path.with_extension("prj"), &effective_wkt);
                 }
                 exported_extra_path = Some(extra_path.to_string_lossy().to_string());
             }
+            drop(out_guard);
         }
+        drop(temp_cleanup);
     }
 
     let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
@@ -2714,12 +3821,487 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         "compression": comp_label,
         "pyramids_built": pyramids_built,
         "export_format": fmt_lower,
+        "crs": warp_target_crs.as_deref().unwrap_or("EPSG:3857"),
         "width": out_w,
         "height": out_h,
-        "bands": 3,
+        "bands": out_bands,
+        "clipped_to_aoi": clip_active,
+        "alpha_band": out_bands == 4,
+        "geotransform": tf,
         "stitched_tiles": stitched_count,
         "bytes": bytes,
     }))
+}
+
+unsafe fn decode_vsimem_tile_to_256_rgba(
+    vsi_from_mem: VsiFileFromMemBuffer,
+    vsi_close_l: VsiFCloseL,
+    vsi_unlink: VsiUnlink,
+    open: GdalOpenEx,
+    close: GdalClose,
+    get_count: GdalGetRasterCount,
+    get_x: GdalGetRasterXSize,
+    get_y: GdalGetRasterYSize,
+    get_band: GdalGetRasterBand,
+    raster_io: GdalRasterIo,
+    get_color_table: GdalGetRasterColorTable,
+    get_color_count: GdalGetColorEntryCount,
+    get_color_entry: GdalGetColorEntry,
+    vsi_path: &CString,
+    bytes: &[u8],
+) -> Result<Vec<u8>, NativeGisError> {
+    if bytes.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "瓦片字节内容为空，无法叠加合成",
+        ));
+    }
+    let _vsi_guard = VsiMemFileGuard {
+        path: vsi_path.clone(),
+        unlink: vsi_unlink,
+    };
+    let fp = vsi_from_mem(
+        vsi_path.as_ptr(),
+        bytes.as_ptr().cast_mut(),
+        bytes.len() as u64,
+        0,
+    );
+    if fp.is_null() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法将瓦片字节挂载至 GDAL /vsimem/",
+        ));
+    }
+    let _ = vsi_close_l(fp);
+
+    let ds = open(
+        vsi_path.as_ptr(),
+        GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    if ds.is_null() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "GDAL 无法解码瓦片图像载荷",
+        ));
+    }
+    let guard = GdalDatasetGuard::new(ds, close);
+    let src_w = get_x(guard.raw());
+    let src_h = get_y(guard.raw());
+    let bands = get_count(guard.raw());
+    if src_w <= 0 || src_h <= 0 || bands <= 0 {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "瓦片图像尺寸或波段数无效",
+        ));
+    }
+
+    let npx = 256usize * 256usize;
+    let mut out = vec![0u8; npx * 4];
+    match bands {
+        1 => {
+            let b1 = get_band(guard.raw(), 1);
+            if b1.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法读取单波段瓦片句柄",
+                ));
+            }
+            let mut idx_buf = vec![0u8; npx];
+            if raster_io(
+                b1,
+                GDAL_READ,
+                0,
+                0,
+                src_w,
+                src_h,
+                idx_buf.as_mut_ptr().cast(),
+                256,
+                256,
+                GDAL_BYTE,
+                0,
+                0,
+            ) != 0
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "读取单波段瓦片像元失败",
+                ));
+            }
+            let ct = get_color_table(b1);
+            let ct_count = if ct.is_null() { 0 } else { get_color_count(ct) };
+            if !ct.is_null() && ct_count > 0 {
+                for (i, &idx) in idx_buf.iter().enumerate() {
+                    let off = i * 4;
+                    if (idx as c_int) < ct_count {
+                        let entry = get_color_entry(ct, idx as c_int);
+                        if !entry.is_null() {
+                            let e = *entry;
+                            out[off] = e.c1.clamp(0, 255) as u8;
+                            out[off + 1] = e.c2.clamp(0, 255) as u8;
+                            out[off + 2] = e.c3.clamp(0, 255) as u8;
+                            out[off + 3] = e.c4.clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            } else {
+                for (i, &v) in idx_buf.iter().enumerate() {
+                    let off = i * 4;
+                    out[off] = v;
+                    out[off + 1] = v;
+                    out[off + 2] = v;
+                    out[off + 3] = 255;
+                }
+            }
+        }
+        2 => {
+            let mut g_buf = vec![0u8; npx];
+            let mut a_buf = vec![0u8; npx];
+            let b1 = get_band(guard.raw(), 1);
+            let b2 = get_band(guard.raw(), 2);
+            if b1.is_null() || b2.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法读取灰度透明瓦片波段",
+                ));
+            }
+            if raster_io(
+                b1,
+                GDAL_READ,
+                0,
+                0,
+                src_w,
+                src_h,
+                g_buf.as_mut_ptr().cast(),
+                256,
+                256,
+                GDAL_BYTE,
+                0,
+                0,
+            ) != 0
+                || raster_io(
+                    b2,
+                    GDAL_READ,
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    a_buf.as_mut_ptr().cast(),
+                    256,
+                    256,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "读取灰度透明瓦片像元失败",
+                ));
+            }
+            for i in 0..npx {
+                let off = i * 4;
+                let g = g_buf[i];
+                out[off] = g;
+                out[off + 1] = g;
+                out[off + 2] = g;
+                out[off + 3] = a_buf[i];
+            }
+        }
+        3 => {
+            let mut ch = [vec![0u8; npx], vec![0u8; npx], vec![0u8; npx]];
+            for b in 0..3usize {
+                let sb = get_band(guard.raw(), (b + 1) as c_int);
+                if sb.is_null()
+                    || raster_io(
+                        sb,
+                        GDAL_READ,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        ch[b].as_mut_ptr().cast(),
+                        256,
+                        256,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    ) != 0
+                {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "读取 RGB 瓦片波段像元失败",
+                    ));
+                }
+            }
+            for i in 0..npx {
+                let off = i * 4;
+                out[off] = ch[0][i];
+                out[off + 1] = ch[1][i];
+                out[off + 2] = ch[2][i];
+                out[off + 3] = 255;
+            }
+        }
+        _ => {
+            let mut ch = [
+                vec![0u8; npx],
+                vec![0u8; npx],
+                vec![0u8; npx],
+                vec![0u8; npx],
+            ];
+            for b in 0..4usize {
+                let sb = get_band(guard.raw(), (b + 1) as c_int);
+                if sb.is_null()
+                    || raster_io(
+                        sb,
+                        GDAL_READ,
+                        0,
+                        0,
+                        src_w,
+                        src_h,
+                        ch[b].as_mut_ptr().cast(),
+                        256,
+                        256,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    ) != 0
+                {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "读取 RGBA 瓦片波段像元失败",
+                    ));
+                }
+            }
+            for i in 0..npx {
+                let off = i * 4;
+                out[off] = ch[0][i];
+                out[off + 1] = ch[1][i];
+                out[off + 2] = ch[2][i];
+                out[off + 3] = ch[3][i];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Composites a semi-transparent annotation overlay tile onto a 256x256 base tile
+/// entirely in memory (using GDAL `/vsimem/` without disk temp files) and returns
+/// encoded PNG or JPEG bytes matching `output_is_png`.
+pub(crate) fn composite_xyz_tile_overlay_bytes(
+    runtime: &NativeGisRuntime,
+    base_bytes: &[u8],
+    overlay_bytes: &[u8],
+    output_is_png: bool,
+) -> Result<Vec<u8>, NativeGisError> {
+    runtime.ensure_gdal_registered()?;
+    let pid = std::process::id();
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let base_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_base"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem 路径无效"))?;
+    let ovl_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_ovl"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem 路径无效"))?;
+
+    let out_rgba = unsafe {
+        let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
+        let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
+        let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+        let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+        let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
+        let vsi_from_mem =
+            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_close_l = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+        let get_color_table =
+            *runtime.gdal_symbol::<GdalGetRasterColorTable>(b"GDALGetRasterColorTable\0")?;
+        let get_color_count =
+            *runtime.gdal_symbol::<GdalGetColorEntryCount>(b"GDALGetColorEntryCount\0")?;
+        let get_color_entry = *runtime.gdal_symbol::<GdalGetColorEntry>(b"GDALGetColorEntry\0")?;
+
+        let mut base_rgba = decode_vsimem_tile_to_256_rgba(
+            vsi_from_mem,
+            vsi_close_l,
+            vsi_unlink,
+            open,
+            close,
+            get_count,
+            get_x,
+            get_y,
+            get_band,
+            raster_io,
+            get_color_table,
+            get_color_count,
+            get_color_entry,
+            &base_vsi,
+            base_bytes,
+        )?;
+        let ovl_rgba = decode_vsimem_tile_to_256_rgba(
+            vsi_from_mem,
+            vsi_close_l,
+            vsi_unlink,
+            open,
+            close,
+            get_count,
+            get_x,
+            get_y,
+            get_band,
+            raster_io,
+            get_color_table,
+            get_color_count,
+            get_color_entry,
+            &ovl_vsi,
+            overlay_bytes,
+        )?;
+
+        for idx in 0..(256usize * 256usize) {
+            let off = idx * 4;
+            let ov_a = ovl_rgba[off + 3];
+            if ov_a == 0 {
+                continue;
+            }
+            if ov_a == 255 {
+                base_rgba[off] = ovl_rgba[off];
+                base_rgba[off + 1] = ovl_rgba[off + 1];
+                base_rgba[off + 2] = ovl_rgba[off + 2];
+                base_rgba[off + 3] = 255;
+            } else {
+                let a = f32::from(ov_a) / 255.0;
+                let inv = 1.0 - a;
+                for c in 0..3 {
+                    let blended =
+                        f32::from(ovl_rgba[off + c]) * a + f32::from(base_rgba[off + c]) * inv;
+                    base_rgba[off + c] = blended.round().clamp(0.0, 255.0) as u8;
+                }
+                let alpha = f32::from(ov_a) + f32::from(base_rgba[off + 3]) * inv;
+                base_rgba[off + 3] = alpha.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        base_rgba
+    };
+
+    if output_is_png {
+        return encode_rgba_png(256, 256, &out_rgba);
+    }
+
+    let out_jpg_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_out.jpg"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem 输出路径无效"))?;
+    let out_aux_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_out.jpg.aux.xml"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem aux 路径无效"))?;
+
+    unsafe {
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
+        let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
+        let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
+        let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
+        let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
+        let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let vsi_get_mem = *runtime.gdal_symbol::<VsiGetMemFileBuffer>(b"VSIGetMemFileBuffer\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+
+        let _jpg_vsi_guard = VsiMemFileGuard {
+            path: out_jpg_vsi.clone(),
+            unlink: vsi_unlink,
+        };
+        let _aux_vsi_guard = VsiMemFileGuard {
+            path: out_aux_vsi,
+            unlink: vsi_unlink,
+        };
+
+        let mem_name = CString::new("MEM").expect("static GDAL driver");
+        let mem_drv = get_driver(mem_name.as_ptr());
+        let jpg_name = CString::new("JPEG").expect("static GDAL driver");
+        let jpg_drv = get_driver(jpg_name.as_ptr());
+        if mem_drv.is_null() || jpg_drv.is_null() {
+            return Err(error(
+                NativeGisErrorCode::GisDriverUnavailable,
+                "MEM 或 JPEG GDAL 驱动不可用",
+            ));
+        }
+
+        let empty_c = CString::new("").expect("empty path");
+        let mem_ds = create(
+            mem_drv,
+            empty_c.as_ptr(),
+            256,
+            256,
+            3,
+            GDAL_BYTE,
+            std::ptr::null(),
+        );
+        if mem_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法创建内存 RGB 瓦片数据集",
+            ));
+        }
+        let mem_guard = GdalDatasetGuard::new(mem_ds, close);
+        let npx = 256usize * 256usize;
+        let mut planes = [vec![0u8; npx], vec![0u8; npx], vec![0u8; npx]];
+        for i in 0..npx {
+            let off = i * 4;
+            planes[0][i] = out_rgba[off];
+            planes[1][i] = out_rgba[off + 1];
+            planes[2][i] = out_rgba[off + 2];
+        }
+        for (b_idx, plane) in planes.iter_mut().enumerate() {
+            let db = get_band(mem_guard.raw(), (b_idx + 1) as c_int);
+            if db.is_null()
+                || raster_io(
+                    db,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    256,
+                    256,
+                    plane.as_mut_ptr().cast(),
+                    256,
+                    256,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "写入合成瓦片 RGB 波段失败",
+                ));
+            }
+        }
+
+        let jpg_ds = create_copy(
+            jpg_drv,
+            out_jpg_vsi.as_ptr(),
+            mem_guard.raw(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if jpg_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "GDAL JPEG 编码合成瓦片失败",
+            ));
+        }
+        let jpg_guard = GdalDatasetGuard::new(jpg_ds, close);
+        flush(jpg_guard.raw());
+        drop(jpg_guard);
+
+        let mut mem_len: u64 = 0;
+        let mem_ptr = vsi_get_mem(out_jpg_vsi.as_ptr(), &mut mem_len, 0);
+        if mem_ptr.is_null() || mem_len == 0 {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "读取合成 JPEG 内存缓冲区失败",
+            ));
+        }
+        Ok(std::slice::from_raw_parts(mem_ptr, mem_len as usize).to_vec())
+    }
 }
 
 /// Crop a parent tile at `tile_path` to the child quadrant `(sub_ix, sub_iy)` at zoom
@@ -2748,6 +4330,7 @@ pub(crate) fn crop_and_upsample_subtile(
         .to_ascii_lowercase();
 
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -2920,11 +4503,7 @@ pub(crate) fn crop_and_upsample_subtile(
                                     flush(copy_guard.raw());
                                     drop(copy_guard);
                                     if tmp_out.is_file() {
-                                        let _ = fs::remove_file(tile_path);
-                                        if fs::rename(&tmp_out, tile_path).is_ok() {
-                                            wrote_out = true;
-                                        } else if fs::copy(&tmp_out, tile_path).is_ok() {
-                                            let _ = fs::remove_file(&tmp_out);
+                                        if promote_single_file(&tmp_out, tile_path).is_ok() {
                                             wrote_out = true;
                                         }
                                     }
@@ -2942,14 +4521,8 @@ pub(crate) fn crop_and_upsample_subtile(
             }
             if !wrote_out {
                 drop(tmp_guard);
-                if tmp_tif.is_file() {
-                    let _ = fs::remove_file(tile_path);
-                    if fs::rename(&tmp_tif, tile_path).is_ok() {
-                        wrote_out = true;
-                    } else if fs::copy(&tmp_tif, tile_path).is_ok() {
-                        let _ = fs::remove_file(&tmp_tif);
-                        wrote_out = true;
-                    }
+                if tmp_tif.is_file() && promote_single_file(&tmp_tif, tile_path).is_ok() {
+                    wrote_out = true;
                 }
                 return Ok(wrote_out);
             }
@@ -3222,6 +4795,7 @@ pub(crate) fn render_raster_preview_png(
     let cap_dim = max_dim.clamp(64, 1024);
 
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -4334,5 +5908,1157 @@ mod tests {
         assert_eq!(outside["bands"].as_array().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn stitch_xyz_tiles_exact_aoi_polygon_clip_handles_rgba_cog_png_and_jpeg() {
+        let runtime = require_runtime();
+        let dir =
+            std::env::temp_dir().join(format!("insar-gis-xyz-aoi-clip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tile_path = dir.join("tile_6763_3316.png");
+        let mut rgba = vec![0u8; 256 * 256 * 4];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let idx = (y * 256 + x) * 4;
+                rgba[idx] = 120 + (x as u8 / 2);
+                rgba[idx + 1] = 80 + (y as u8 / 2);
+                rgba[idx + 2] = 200;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let tile_png = encode_rgba_png(256, 256, &rgba).expect("encode source tile");
+        fs::write(&tile_path, tile_png).unwrap();
+
+        let zoom = 13u32;
+        let tx = 6763u32;
+        let ty = 3316u32;
+        let origin_shift = 20037508.342789244_f64;
+        let n_tiles = (1u64 << zoom) as f64;
+        let tile_span = (2.0 * origin_shift) / n_tiles;
+        let ul_min_x = -origin_shift + f64::from(tx) * tile_span;
+        let ul_max_x = -origin_shift + f64::from(tx + 1) * tile_span;
+        let ul_max_y = origin_shift - f64::from(ty) * tile_span;
+        let ul_min_y = origin_shift - f64::from(ty + 1) * tile_span;
+        let px_x = (ul_max_x - ul_min_x) / 256.0;
+        let px_y = -((ul_max_y - ul_min_y) / 256.0);
+        let gt = [ul_min_x, px_x, 0.0, ul_max_y, 0.0, px_y];
+
+        let tile_lon = |col_f: f64| -> f64 { (f64::from(tx) + col_f) / n_tiles * 360.0 - 180.0 };
+        let tile_lat = |row_f: f64| -> f64 {
+            (std::f64::consts::PI * (1.0 - 2.0 * (f64::from(ty) + row_f) / n_tiles))
+                .sinh()
+                .atan()
+                .to_degrees()
+        };
+        // Triangle strictly inside [0.20..0.80] of the tile so output is tightly cropped AND
+        // corners of the cropped bounding box fall cleanly outside the triangle.
+        let p_top = [tile_lon(0.50), tile_lat(0.20)];
+        let p_bl = [tile_lon(0.20), tile_lat(0.80)];
+        let p_br = [tile_lon(0.80), tile_lat(0.80)];
+        let rings = vec![vec![p_top, p_bl, p_br, p_top]];
+        let clip_bbox_merc = [
+            ul_min_x + 0.20 * tile_span,
+            ul_max_y - 0.80 * tile_span,
+            ul_min_x + 0.80 * tile_span,
+            ul_max_y - 0.20 * tile_span,
+        ];
+        let epsg3857_wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+
+        // 1. GeoTIFF DEFLATE -> 4-band RGBA with cropped dimensions and alpha cutout
+        let tif_out = dir.join("clip_deflate.tif");
+        let tif_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &tif_out,
+            "DEFLATE",
+            true,
+            "gtiff",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped GeoTIFF stitch");
+        assert_eq!(tif_res["ok"], true);
+        assert_eq!(tif_res["bands"], 4);
+        assert_eq!(tif_res["clipped_to_aoi"], true);
+        assert_eq!(tif_res["alpha_band"], true);
+        let w = tif_res["width"].as_i64().unwrap() as usize;
+        let h = tif_res["height"].as_i64().unwrap() as usize;
+        assert!(w > 100 && w < 200, "expected cropped width ~154px, got {w}");
+        assert!(
+            h > 100 && h < 200,
+            "expected cropped height ~154px, got {h}"
+        );
+
+        unsafe {
+            configure_gdal_runtime_for_source(&runtime, false).unwrap();
+            let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0").unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let get_band = *runtime
+                .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                .unwrap();
+            let raster_io = *runtime
+                .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                .unwrap();
+            let c_tif = c_path(&tif_out, NativeGisErrorCode::DemInvalidRaster, "bad").unwrap();
+            let ds = open(
+                c_tif.as_ptr(),
+                GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            assert!(!ds.is_null());
+            let guard = GdalDatasetGuard::new(ds, close);
+            let mut r_buf = vec![0u8; w * h];
+            let mut a_buf = vec![0u8; w * h];
+            assert_eq!(
+                raster_io(
+                    get_band(guard.raw(), 1),
+                    GDAL_READ,
+                    0,
+                    0,
+                    w as c_int,
+                    h as c_int,
+                    r_buf.as_mut_ptr().cast(),
+                    w as c_int,
+                    h as c_int,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(
+                raster_io(
+                    get_band(guard.raw(), 4),
+                    GDAL_READ,
+                    0,
+                    0,
+                    w as c_int,
+                    h as c_int,
+                    a_buf.as_mut_ptr().cast(),
+                    w as c_int,
+                    h as c_int,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ),
+                0
+            );
+            // Top-left corner (0,0) is outside the triangle
+            assert_eq!(r_buf[0], 0);
+            assert_eq!(a_buf[0], 0);
+            // Center-lower pixel (w/2, h*2/3) is strictly inside the triangle
+            let inside_idx = (h * 2 / 3) * w + (w / 2);
+            assert!(r_buf[inside_idx] >= 120, "inside red should be preserved");
+            assert_eq!(a_buf[inside_idx], 255, "inside alpha should be 255");
+        }
+
+        // 2. COG DEFLATE & PNG RGBA
+        let cog_out = dir.join("clip_cog.tif");
+        let cog_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &cog_out,
+            "DEFLATE",
+            true,
+            "cog",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped COG stitch");
+        assert_eq!(cog_res["bands"], 4);
+        assert_eq!(cog_res["alpha_band"], true);
+        let cog_info = inspect_raster_source(&runtime, &cog_out.to_string_lossy()).unwrap();
+        assert_eq!(cog_info["metadata"]["layout"], "COG");
+
+        let png_base = dir.join("clip_png.tif");
+        let png_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &png_base,
+            "DEFLATE",
+            false,
+            "png",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped PNG stitch");
+        assert_eq!(png_res["bands"], 4);
+        assert!(dir.join("clip_png.png").is_file());
+
+        // 3. JPEG export and GTiff COMPRESS=JPEG stay 3-band RGB so GDAL succeeds cleanly
+        let jpg_base = dir.join("clip_jpg.tif");
+        let jpg_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &jpg_base,
+            "DEFLATE",
+            false,
+            "jpg",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped JPEG stitch");
+        assert_eq!(jpg_res["bands"], 3);
+        assert_eq!(jpg_res["alpha_band"], false);
+        assert!(dir.join("clip_jpg.jpg").is_file());
+
+        let gtiff_jpg_out = dir.join("clip_gtiff_jpeg.tif");
+        let gtiff_jpg_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path)],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &gtiff_jpg_out,
+            "JPEG",
+            false,
+            "gtiff",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped GTiff JPEG compression stitch");
+        assert_eq!(gtiff_jpg_res["bands"], 3);
+        assert_eq!(gtiff_jpg_res["alpha_band"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn stitch_xyz_tiles_reprojects_to_epsg4326_4490_and_utm_and_cleans_stage() {
+        let runtime = require_runtime();
+        let dir =
+            std::env::temp_dir().join(format!("insar-gis-xyz-crs-warp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let zoom = 13u32;
+        let tx = 6763u32;
+        let ty = 3316u32;
+        let tile_path = dir.join("tile.png");
+        let mut rgba = vec![0u8; 256 * 256 * 4];
+        for i in 0..(256 * 256) {
+            rgba[i * 4] = 90;
+            rgba[i * 4 + 1] = 160;
+            rgba[i * 4 + 2] = 220;
+            rgba[i * 4 + 3] = 255;
+        }
+        fs::write(&tile_path, encode_rgba_png(256, 256, &rgba).unwrap()).unwrap();
+
+        let origin_shift = 20037508.342789244_f64;
+        let n_tiles = (1u64 << zoom) as f64;
+        let tile_span = (2.0 * origin_shift) / n_tiles;
+        let ul_min_x = -origin_shift + f64::from(tx) * tile_span;
+        let ul_max_y = origin_shift - f64::from(ty) * tile_span;
+        let px = tile_span / 256.0;
+        let gt = [ul_min_x, px, 0.0, ul_max_y, 0.0, -px];
+        let epsg3857_wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+
+        // 1. GeoTIFF -> EPSG:4326
+        let out_4326 = dir.join("out_4326.tif");
+        let res_4326 = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &out_4326,
+            "DEFLATE",
+            true,
+            "gtiff",
+            None,
+            None,
+            Some("EPSG:4326"),
+        )
+        .expect("reproject to EPSG:4326");
+        assert_eq!(res_4326["crs"], "EPSG:4326");
+        assert_eq!(res_4326["bands"], 4);
+        assert_eq!(res_4326["alpha_band"], true);
+        let gt_4326 = res_4326["geotransform"].as_array().unwrap();
+        let ul_lon = gt_4326[0].as_f64().unwrap();
+        let ul_lat = gt_4326[3].as_f64().unwrap();
+        assert!(
+            ul_lon > 100.0 && ul_lon < 130.0,
+            "expected lon in deg, got {ul_lon}"
+        );
+        assert!(
+            ul_lat > 20.0 && ul_lat < 45.0,
+            "expected lat in deg, got {ul_lat}"
+        );
+        let info_4326 = inspect_raster_source(&runtime, &out_4326.to_string_lossy()).unwrap();
+        assert!(
+            info_4326["metadata"]["crs"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WGS 84"),
+            "unexpected EPSG:4326 WKT: {}",
+            info_4326["metadata"]["crs"]
+        );
+        assert!(!dir.join("out_4326.merc3857_stage.tif").exists());
+
+        // 2. COG -> EPSG:4490
+        let out_4490 = dir.join("out_4490.tif");
+        let res_4490 = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &out_4490,
+            "DEFLATE",
+            true,
+            "cog",
+            None,
+            None,
+            Some("EPSG:4490"),
+        )
+        .expect("reproject COG to EPSG:4490");
+        assert_eq!(res_4490["crs"], "EPSG:4490");
+        assert_eq!(res_4490["bands"], 4);
+        let info_4490 = inspect_raster_source(&runtime, &out_4490.to_string_lossy()).unwrap();
+        assert_eq!(info_4490["metadata"]["layout"], "COG");
+        assert!(
+            info_4490["metadata"]["crs"]
+                .as_str()
+                .unwrap_or("")
+                .contains("2000"),
+            "unexpected CGCS2000 WKT: {}",
+            info_4490["metadata"]["crs"]
+        );
+        assert!(!dir.join("out_4490.cog_staging.tif").exists());
+        assert!(!dir.join("out_4490.merc3857_stage.tif").exists());
+
+        // 3. PNG + JPG -> UTM EPSG:32650 (JPG stays 3-band)
+        let out_utm_png = dir.join("out_utm_png.tif");
+        let res_utm_png = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &out_utm_png,
+            "DEFLATE",
+            false,
+            "png",
+            None,
+            None,
+            Some("EPSG:32650"),
+        )
+        .expect("reproject PNG to UTM 50N");
+        assert_eq!(res_utm_png["crs"], "EPSG:32650");
+        assert!(dir.join("out_utm_png.png").is_file());
+        assert!(dir.join("out_utm_png.pgw").is_file());
+        let prj_txt = fs::read_to_string(dir.join("out_utm_png.prj")).unwrap();
+        assert!(prj_txt.contains("UTM zone 50N") || prj_txt.contains("32650"));
+
+        let out_utm_jpg = dir.join("out_utm_jpg.tif");
+        let res_utm_jpg = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            &runtime,
+            &[(tx, ty, tile_path)],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &out_utm_jpg,
+            "DEFLATE",
+            false,
+            "jpg",
+            None,
+            None,
+            Some("EPSG:32650"),
+        )
+        .expect("reproject JPG to UTM 50N");
+        assert_eq!(res_utm_jpg["bands"], 3);
+        assert_eq!(res_utm_jpg["alpha_band"], false);
+        assert!(dir.join("out_utm_jpg.jpg").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn composite_xyz_tile_overlay_blends_rgba_and_paletted_png8_to_png_and_jpeg() {
+        let runtime = require_runtime();
+        // Solid blue base tile (0, 0, 200, 255)
+        let mut base_rgba = vec![0u8; 256 * 256 * 4];
+        for i in 0..(256 * 256) {
+            base_rgba[i * 4] = 0;
+            base_rgba[i * 4 + 1] = 0;
+            base_rgba[i * 4 + 2] = 200;
+            base_rgba[i * 4 + 3] = 255;
+        }
+        let base_png = encode_rgba_png(256, 256, &base_rgba).unwrap();
+
+        // Semi-transparent red RGBA overlay tile on top half, fully transparent on bottom half
+        let mut ov_rgba = vec![0u8; 256 * 256 * 4];
+        for y in 0..128usize {
+            for x in 0..256usize {
+                let off = (y * 256 + x) * 4;
+                ov_rgba[off] = 255;
+                ov_rgba[off + 1] = 0;
+                ov_rgba[off + 2] = 0;
+                ov_rgba[off + 3] = 255;
+            }
+        }
+        let ov_png = encode_rgba_png(256, 256, &ov_rgba).unwrap();
+
+        // 1. Composite to PNG
+        let blended_png = composite_xyz_tile_overlay_bytes(&runtime, &base_png, &ov_png, true)
+            .expect("png blend");
+        assert!(blended_png.starts_with(b"\x89PNG"));
+
+        // 2. Composite to JPEG (output magic FFD8FF)
+        let blended_jpg = composite_xyz_tile_overlay_bytes(&runtime, &base_png, &ov_png, false)
+            .expect("jpg blend");
+        assert!(blended_jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // Verify pixels in GDAL: top pixel is red, bottom pixel remains blue; also test 1-band paletted PNG8!
+        unsafe {
+            runtime.ensure_gdal_registered().unwrap();
+            let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0").unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let create_copy = *runtime
+                .gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")
+                .unwrap();
+            let get_band = *runtime
+                .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                .unwrap();
+            let get_count = *runtime
+                .gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")
+                .unwrap();
+            let get_x = *runtime
+                .gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")
+                .unwrap();
+            let get_y = *runtime
+                .gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")
+                .unwrap();
+            let raster_io = *runtime
+                .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let vsi_from_mem = *runtime
+                .gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")
+                .unwrap();
+            let vsi_close_l = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0").unwrap();
+            let vsi_get_mem = *runtime
+                .gdal_symbol::<VsiGetMemFileBuffer>(b"VSIGetMemFileBuffer\0")
+                .unwrap();
+            let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0").unwrap();
+            let get_ct = *runtime
+                .gdal_symbol::<GdalGetRasterColorTable>(b"GDALGetRasterColorTable\0")
+                .unwrap();
+            let get_ct_cnt = *runtime
+                .gdal_symbol::<GdalGetColorEntryCount>(b"GDALGetColorEntryCount\0")
+                .unwrap();
+            let get_ct_entry = *runtime
+                .gdal_symbol::<GdalGetColorEntry>(b"GDALGetColorEntry\0")
+                .unwrap();
+
+            // Build a JPEG base tile from `base_png` first and verify blended PNG pixels
+            let chk_vsi = CString::new("/vsimem/test_chk_blended.png").unwrap();
+            let decoded = decode_vsimem_tile_to_256_rgba(
+                vsi_from_mem,
+                vsi_close_l,
+                vsi_unlink,
+                open,
+                close,
+                get_count,
+                get_x,
+                get_y,
+                get_band,
+                raster_io,
+                get_ct,
+                get_ct_cnt,
+                get_ct_entry,
+                &chk_vsi,
+                &blended_png,
+            )
+            .unwrap();
+            assert_eq!(&decoded[0..4], &[255, 0, 0, 255]);
+            let bot = (200 * 256 + 10) * 4;
+            assert_eq!(&decoded[bot..bot + 4], &[0, 0, 200, 255]);
+
+            // Create an indexed 1-band PNG8 using GDALCreateColorTable + PNG driver to verify color-table decoding
+            type GdalCreateColorTable = unsafe extern "C" fn(c_int) -> *mut c_void;
+            type GdalDestroyColorTable = unsafe extern "C" fn(*mut c_void);
+            type GdalSetColorEntry =
+                unsafe extern "C" fn(*mut c_void, c_int, *const GdalColorEntry);
+            type GdalSetRasterColorTable = unsafe extern "C" fn(RasterBand, *mut c_void) -> c_int;
+            let ct_new = *runtime
+                .gdal_symbol::<GdalCreateColorTable>(b"GDALCreateColorTable\0")
+                .unwrap();
+            let ct_free = *runtime
+                .gdal_symbol::<GdalDestroyColorTable>(b"GDALDestroyColorTable\0")
+                .unwrap();
+            let ct_set = *runtime
+                .gdal_symbol::<GdalSetColorEntry>(b"GDALSetColorEntry\0")
+                .unwrap();
+            let ct_attach = *runtime
+                .gdal_symbol::<GdalSetRasterColorTable>(b"GDALSetRasterColorTable\0")
+                .unwrap();
+
+            let mem_name = CString::new("MEM").unwrap();
+            let mem_drv = get_driver(mem_name.as_ptr());
+            let png_name = CString::new("PNG").unwrap();
+            let png_drv = get_driver(png_name.as_ptr());
+            let empty_c = CString::new("").unwrap();
+            let idx_ds = create(
+                mem_drv,
+                empty_c.as_ptr(),
+                256,
+                256,
+                1,
+                GDAL_BYTE,
+                std::ptr::null(),
+            );
+            let idx_guard = GdalDatasetGuard::new(idx_ds, close);
+            let ct = ct_new(1); // GPI_RGB
+            let transparent_entry = GdalColorEntry {
+                c1: 0,
+                c2: 0,
+                c3: 0,
+                c4: 0,
+            };
+            let green_entry = GdalColorEntry {
+                c1: 0,
+                c2: 240,
+                c3: 0,
+                c4: 255,
+            };
+            ct_set(ct, 0, &transparent_entry);
+            ct_set(ct, 1, &green_entry);
+            let ib = get_band(idx_guard.raw(), 1);
+            assert_eq!(ct_attach(ib, ct), 0);
+            ct_free(ct);
+            let mut idx_pixels = vec![0u8; 256 * 256];
+            for y in 0..64usize {
+                for x in 0..256usize {
+                    idx_pixels[y * 256 + x] = 1;
+                }
+            }
+            assert_eq!(
+                raster_io(
+                    ib,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    256,
+                    256,
+                    idx_pixels.as_mut_ptr().cast(),
+                    256,
+                    256,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ),
+                0
+            );
+            let png8_vsi = CString::new("/vsimem/test_ovl_png8.png").unwrap();
+            let _png8_guard = VsiMemFileGuard {
+                path: png8_vsi.clone(),
+                unlink: vsi_unlink,
+            };
+            let png8_ds = create_copy(
+                png_drv,
+                png8_vsi.as_ptr(),
+                idx_guard.raw(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            assert!(!png8_ds.is_null());
+            let png8_ds_guard = GdalDatasetGuard::new(png8_ds, close);
+            flush(png8_ds_guard.raw());
+            drop(png8_ds_guard);
+            let mut png8_len: u64 = 0;
+            let png8_ptr = vsi_get_mem(png8_vsi.as_ptr(), &mut png8_len, 0);
+            let png8_bytes = std::slice::from_raw_parts(png8_ptr, png8_len as usize).to_vec();
+
+            let pal_blended =
+                composite_xyz_tile_overlay_bytes(&runtime, &blended_jpg, &png8_bytes, false)
+                    .expect("paletted png8 over jpg");
+            assert!(pal_blended.starts_with(&[0xFF, 0xD8, 0xFF]));
+            let chk_pal_vsi = CString::new("/vsimem/test_chk_pal.jpg").unwrap();
+            let pal_dec = decode_vsimem_tile_to_256_rgba(
+                vsi_from_mem,
+                vsi_close_l,
+                vsi_unlink,
+                open,
+                close,
+                get_count,
+                get_x,
+                get_y,
+                get_band,
+                raster_io,
+                get_ct,
+                get_ct_cnt,
+                get_ct_entry,
+                &chk_pal_vsi,
+                &pal_blended,
+            )
+            .unwrap();
+            // Top pixel (green entry) should be green-dominant
+            assert!(pal_dec[1] > 200 && pal_dec[0] < 40 && pal_dec[2] < 40);
+            // Bottom pixel remains blue-dominant from base
+            assert!(pal_dec[bot + 2] > 160 && pal_dec[bot] < 40);
+        }
+    }
+
+    #[test]
+    fn sanitize_gdal_http_proxy_and_user_agent_rejects_control_chars_and_invalid_schemes() {
+        assert_eq!(sanitize_gdal_http_proxy(None), None);
+        assert_eq!(sanitize_gdal_http_proxy(Some("   ")), None);
+        assert_eq!(sanitize_gdal_http_proxy(Some("file:///etc/passwd")), None);
+        assert_eq!(
+            sanitize_gdal_http_proxy(Some("http://127.0.0.1:7897\nBAD")),
+            None
+        );
+        assert_eq!(
+            sanitize_gdal_http_proxy(Some(" http://127.0.0.1:7897 ")),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            sanitize_gdal_user_agent(Some("EOStage-GeoDataTools/1.0\r\nX-Injected: 1")),
+            None
+        );
+        assert_eq!(
+            sanitize_gdal_user_agent(Some(" EOStage-GeoDataTools/1.0 ")),
+            Some("EOStage-GeoDataTools/1.0")
+        );
+        let req = RasterProcessRequest::default();
+        assert!(req.http_proxy.is_none());
+        assert!(req.http_user_agent.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn gcp_georef_in_mem_tiff_warps_and_rejects_ungeoreferenced_raster() {
+        let runtime = require_runtime();
+        let out_dir = std::env::temp_dir().join(format!(
+            "insar_gis_gcp_warp_{}",
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        let ungeoref_path = out_dir.join("ungeoref.tif");
+        let gcp_path = out_dir.join("gcp_only.tif");
+        let warped_path = out_dir.join("warped.tif");
+
+        unsafe {
+            configure_gdal_runtime_for_source(&runtime, false).unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let get_band = *runtime
+                .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                .unwrap();
+            let raster_io = *runtime
+                .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+
+            #[repr(C)]
+            struct GdalGcp {
+                id: *mut c_char,
+                info: *mut c_char,
+                pixel: f64,
+                line: f64,
+                x: f64,
+                y: f64,
+                z: f64,
+            }
+            type GdalSetGcps =
+                unsafe extern "C" fn(Dataset, c_int, *const GdalGcp, *const c_char) -> c_int;
+            let set_gcps = *runtime
+                .gdal_symbol::<GdalSetGcps>(b"GDALSetGCPs\0")
+                .unwrap();
+
+            let drv_c = CString::new("GTiff").unwrap();
+            let drv = get_driver(drv_c.as_ptr());
+            assert!(!drv.is_null());
+
+            // 1. Negative: neither GeoTransform nor GCPs -> reproject must fail with DemInvalidRaster
+            let u_c = CString::new(ungeoref_path.to_string_lossy().as_ref()).unwrap();
+            let uds = create(drv, u_c.as_ptr(), 16, 16, 1, GDAL_BYTE, std::ptr::null());
+            assert!(!uds.is_null());
+            let ug = GdalDatasetGuard::new(uds, close);
+            let mut px = vec![7u8; 16 * 16];
+            assert_eq!(
+                raster_io(
+                    get_band(ug.raw(), 1),
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    16,
+                    16,
+                    px.as_mut_ptr().cast(),
+                    16,
+                    16,
+                    GDAL_BYTE,
+                    0,
+                    0
+                ),
+                0
+            );
+            flush(ug.raw());
+            drop(ug);
+
+            let neg_req = RasterProcessRequest {
+                sources: vec![ungeoref_path.to_string_lossy().to_string()],
+                output_path: warped_path.clone(),
+                operation: "reproject".to_owned(),
+                target_crs: Some("EPSG:4326".to_owned()),
+                ..Default::default()
+            };
+            let neg_err = process_raster_window(&runtime, &neg_req).unwrap_err();
+            assert_eq!(neg_err.code(), NativeGisErrorCode::DemInvalidRaster);
+
+            // 2. Positive: GCPs only (no affine GeoTransform) -> reproject succeeds
+            let g_c = CString::new(gcp_path.to_string_lossy().as_ref()).unwrap();
+            let gds = create(drv, g_c.as_ptr(), 32, 32, 1, GDAL_BYTE, std::ptr::null());
+            assert!(!gds.is_null());
+            let gg = GdalDatasetGuard::new(gds, close);
+            let mut gpx = vec![42u8; 32 * 32];
+            assert_eq!(
+                raster_io(
+                    get_band(gg.raw(), 1),
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    32,
+                    32,
+                    gpx.as_mut_ptr().cast(),
+                    32,
+                    32,
+                    GDAL_BYTE,
+                    0,
+                    0
+                ),
+                0
+            );
+            let srs_wgs84 = CString::new(
+                "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+            )
+            .unwrap();
+            let empty_str = CString::new("").unwrap();
+            let gcps = [
+                GdalGcp {
+                    id: empty_str.as_ptr().cast_mut(),
+                    info: empty_str.as_ptr().cast_mut(),
+                    pixel: 0.0,
+                    line: 0.0,
+                    x: 117.0,
+                    y: 32.0,
+                    z: 0.0,
+                },
+                GdalGcp {
+                    id: empty_str.as_ptr().cast_mut(),
+                    info: empty_str.as_ptr().cast_mut(),
+                    pixel: 32.0,
+                    line: 0.0,
+                    x: 117.5,
+                    y: 32.0,
+                    z: 0.0,
+                },
+                GdalGcp {
+                    id: empty_str.as_ptr().cast_mut(),
+                    info: empty_str.as_ptr().cast_mut(),
+                    pixel: 0.0,
+                    line: 32.0,
+                    x: 117.0,
+                    y: 31.5,
+                    z: 0.0,
+                },
+                GdalGcp {
+                    id: empty_str.as_ptr().cast_mut(),
+                    info: empty_str.as_ptr().cast_mut(),
+                    pixel: 32.0,
+                    line: 32.0,
+                    x: 117.5,
+                    y: 31.5,
+                    z: 0.0,
+                },
+            ];
+            assert_eq!(
+                set_gcps(
+                    gg.raw(),
+                    gcps.len() as c_int,
+                    gcps.as_ptr(),
+                    srs_wgs84.as_ptr()
+                ),
+                0
+            );
+            flush(gg.raw());
+            drop(gg);
+        }
+
+        let pos_req = RasterProcessRequest {
+            sources: vec![gcp_path.to_string_lossy().to_string()],
+            output_path: warped_path.clone(),
+            operation: "reproject".to_owned(),
+            target_crs: Some("EPSG:4326".to_owned()),
+            crop_bbox: Some([117.1, 31.6, 117.4, 31.9]),
+            resampling: Some("bilinear".to_owned()),
+            ..Default::default()
+        };
+        let pos_res = process_raster_window(&runtime, &pos_req).expect("GCP warp reproject");
+        assert_eq!(pos_res["ok"], true);
+        assert!(warped_path.is_file());
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn rejects_invalid_crop_bbox_and_flag_like_target_crs_before_creating_staging_dir() {
+        let runtime = require_runtime();
+        let out_dir = std::env::temp_dir().join(format!(
+            "insar_gis_redline1_neg_{}",
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        let src_path = out_dir.join("valid_src.tif");
+        unsafe {
+            configure_gdal_runtime_for_source(&runtime, false).unwrap();
+            let get_driver = *runtime
+                .gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")
+                .unwrap();
+            let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0").unwrap();
+            let set_gt = *runtime
+                .gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")
+                .unwrap();
+            let set_proj = *runtime
+                .gdal_symbol::<GdalSetProjection>(b"GDALSetProjection\0")
+                .unwrap();
+            let get_band = *runtime
+                .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                .unwrap();
+            let raster_io = *runtime
+                .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                .unwrap();
+            let flush = *runtime
+                .gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")
+                .unwrap();
+            let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+            let drv_c = CString::new("GTiff").unwrap();
+            let s_c = CString::new(src_path.to_string_lossy().as_ref()).unwrap();
+            let ds = create(
+                get_driver(drv_c.as_ptr()),
+                s_c.as_ptr(),
+                16,
+                16,
+                1,
+                GDAL_BYTE,
+                std::ptr::null(),
+            );
+            assert!(!ds.is_null());
+            let g = GdalDatasetGuard::new(ds, close);
+            let mut gt = [117.0, 0.01, 0.0, 32.0, 0.0, -0.01];
+            assert_eq!(set_gt(g.raw(), gt.as_mut_ptr()), 0);
+            let wkt = CString::new(
+                "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]",
+            )
+            .unwrap();
+            assert_eq!(set_proj(g.raw(), wkt.as_ptr()), 0);
+            let mut px = vec![11u8; 16 * 16];
+            assert_eq!(
+                raster_io(
+                    get_band(g.raw(), 1),
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    16,
+                    16,
+                    px.as_mut_ptr().cast(),
+                    16,
+                    16,
+                    GDAL_BYTE,
+                    0,
+                    0
+                ),
+                0
+            );
+            flush(g.raw());
+            drop(g);
+        }
+
+        let untouched_parent = out_dir.join("must_never_exist");
+        let inverted_bbox_req = RasterProcessRequest {
+            sources: vec![src_path.to_string_lossy().to_string()],
+            output_path: untouched_parent.join("out_bad_bbox.tif"),
+            operation: "clip".to_owned(),
+            crop_bbox: Some([118.0, 31.5, 117.0, 32.0]),
+            ..Default::default()
+        };
+        assert!(process_raster_window(&runtime, &inverted_bbox_req).is_err());
+        assert!(
+            !untouched_parent.exists(),
+            "Redline #1: invalid crop_bbox must reject before creating staging/output dirs"
+        );
+
+        let flag_crs_req = RasterProcessRequest {
+            sources: vec![src_path.to_string_lossy().to_string()],
+            output_path: untouched_parent.join("out_bad_crs.tif"),
+            operation: "reproject".to_owned(),
+            target_crs: Some("-t_srs".to_owned()),
+            ..Default::default()
+        };
+        assert!(process_raster_window(&runtime, &flag_crs_req).is_err());
+        assert!(
+            !untouched_parent.exists(),
+            "Redline #1: leading-dash target_crs must reject before creating staging/output dirs"
+        );
+
+        let f32_bad_bbox_req = RasterProcessRequest {
+            sources: vec![src_path.to_string_lossy().to_string()],
+            output_path: untouched_parent.join("out_f32_bad_bbox.tif"),
+            operation: "clip".to_owned(),
+            preserve_dtype: Some(false),
+            crop_bbox: Some([118.0, 31.5, 117.0, 32.0]),
+            ..Default::default()
+        };
+        assert!(process_raster_window(&runtime, &f32_bad_bbox_req).is_err());
+        assert!(
+            !untouched_parent.exists(),
+            "Redline #1: preserve_dtype=false invalid crop_bbox must reject before creating staging/output dirs"
+        );
+
+        let existing_out = out_dir.join("existing_output.tif");
+        fs::write(&existing_out, b"preserve-me").unwrap();
+        let missing_src = out_dir.join("does_not_exist_src.tif");
+        assert!(promote_single_file(&missing_src, &existing_out).is_err());
+        assert_eq!(
+            fs::read(&existing_out).unwrap(),
+            b"preserve-me",
+            "atomic promotion failure must never delete or corrupt pre-existing output"
+        );
+
+        let rel_out_req = RasterProcessRequest {
+            sources: vec![src_path.to_string_lossy().to_string()],
+            output_path: PathBuf::from("relative_out_must_reject/out.tif"),
+            operation: "clip".to_owned(),
+            ..Default::default()
+        };
+        assert!(process_raster_window(&runtime, &rel_out_req).is_err());
+        assert!(!Path::new("relative_out_must_reject").exists());
+
+        for evil_url in [
+            "http://example.com/cog.tif",
+            "http://127.0.0.1:8080/cog.tif",
+            "https://127.0.0.1/cog.tif",
+            "/vsicurl/http://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/secret.tif",
+            "https://192.168.1.1/secret.tif",
+            "https://[::1]/secret.tif",
+            "https://localhost/secret.tif",
+            "https://user:pass@example.com/cog.tif",
+        ] {
+            assert!(
+                normalize_gdal_source_string(evil_url).is_err(),
+                "SSRF guard must block {evil_url}"
+            );
+        }
+
+        // External JSON deserialization must ignore internal-only http_proxy/user_agent/allow_loopback_test fields.
+        let untrusted_ipc_json = serde_json::json!({
+            "sources": ["https://127.0.0.1:9999/secret.tif"],
+            "output_path": out_dir.join("ipc_ssrf_out.tif"),
+            "operation": "clip",
+            "crop_bbox": [117.0, 31.0, 117.1, 31.1],
+            "http_proxy": "http://127.0.0.1:9999",
+            "http_user_agent": "Spoofed/1.0",
+            "allow_loopback_test": true
+        });
+        let deserialized_req: RasterProcessRequest =
+            serde_json::from_value(untrusted_ipc_json).expect("deserialize ipc json");
+        assert_eq!(deserialized_req.http_proxy, None);
+        assert_eq!(deserialized_req.http_user_agent, None);
+        assert!(!deserialized_req.allow_loopback_test);
+        let ssrf_err = process_raster_window(&runtime, &deserialized_req).unwrap_err();
+        assert!(
+            !out_dir.join("ipc_ssrf_out.tif").exists(),
+            "SSRF-blocked IPC request must leave zero output file: {ssrf_err}"
+        );
+
+        // Non-canonical IPv4 literals must still be rejected EVEN when using_proxy == true.
+        for obfuscated in [
+            "https://0177.0.0.1/secret.tif",
+            "https://2130706433/secret.tif",
+            "https://0x7f000001/secret.tif",
+            "https://127.1/secret.tif",
+            "https://2852039166/secret.tif",
+            "https://[::127.0.0.1]/secret.tif",
+            "https://[64:ff9b::169.254.169.254]/secret.tif",
+            "https://rebind.attacker.org/evil.tif",
+            "https://1.2.3.4/evil.tif",
+            "https://0x08080808/evil.tif",
+            "https://[2001:4860:4860::8888]/evil.tif",
+            "/vsizip//vsicurl/https://example.com/a.zip/b.tif",
+        ] {
+            assert!(
+                normalize_gdal_source_string_with_options(obfuscated, false, true).is_err(),
+                "non-canonical IPv4/VSI bypass must reject under proxy: {obfuscated}"
+            );
+        }
+
+        // Redline #1: f32 slope / clip(preserve_dtype=false) must reject NaN/Inf/inverted crop_bbox
+        // BEFORE opening datasets or creating output directories.
+        let untouched_nan_dir = out_dir.join("untouched_nan_dir");
+        for bad_bbox in [
+            [f64::NAN, 31.0, 118.0, 32.0],
+            [117.0, f64::INFINITY, 118.0, 32.0],
+            [118.0, 31.0, 117.0, 32.0],
+        ] {
+            let slope_req = RasterProcessRequest {
+                sources: vec![src_path.to_string_lossy().to_string()],
+                output_path: untouched_nan_dir.join("slope.tif"),
+                operation: "slope".to_owned(),
+                crop_bbox: Some(bad_bbox),
+                ..Default::default()
+            };
+            assert!(process_raster_window(&runtime, &slope_req).is_err());
+            let f32_clip_req = RasterProcessRequest {
+                sources: vec![src_path.to_string_lossy().to_string()],
+                output_path: untouched_nan_dir.join("clip_f32.tif"),
+                operation: "clip".to_owned(),
+                crop_bbox: Some(bad_bbox),
+                preserve_dtype: Some(false),
+                ..Default::default()
+            };
+            assert!(process_raster_window(&runtime, &f32_clip_req).is_err());
+        }
+        assert!(
+            !untouched_nan_dir.exists(),
+            "invalid/NaN crop_bbox on f32 paths must create zero dirs"
+        );
+        for evil_v6 in [
+            "https://[fe80::1%25eth0]/a.tif",
+            "https://[fe80::1%eth0]/a.tif",
+            "https://[::1]/a.tif",
+            "https://0.0.0.0/a.tif",
+            "https://[::]/a.tif",
+            "https://0/a.tif",
+            "https://[::ffff:0.0.0.0]/a.tif",
+            "https://10.0.0.1/a.tif",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost/a.tif",
+            "https://internal.local/a.tif",
+        ] {
+            assert!(
+                validate_remote_raster_url_ssrf(evil_v6, false, true).is_err(),
+                "SSRF must reject {evil_v6} even when using_proxy=true"
+            );
+        }
+        assert!(is_proxy_dns_placeholder_ip(
+            "0.0.0.0".parse().unwrap(),
+            true
+        ));
+        assert!(is_proxy_dns_placeholder_ip("::".parse().unwrap(), true));
+        assert!(is_proxy_dns_placeholder_ip(
+            "198.18.0.1".parse().unwrap(),
+            true
+        ));
+        assert!(!is_proxy_dns_placeholder_ip(
+            "0.0.0.0".parse().unwrap(),
+            false
+        ));
+        assert!(!is_proxy_dns_placeholder_ip("::".parse().unwrap(), false));
+        assert!(!is_proxy_dns_placeholder_ip(
+            "198.18.0.1".parse().unwrap(),
+            false
+        ));
+        for forbidden in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"] {
+            assert!(
+                !is_proxy_dns_placeholder_ip(forbidden.parse().unwrap(), true),
+                "{forbidden} must never be treated as proxy placeholder"
+            );
+        }
+
+        // Major #3: Local .vrt containing remote /vsicurl/ metadata URL must be rejected by all RO openers
+        let evil_vrt = out_dir.join("evil_ssrf.vrt");
+        fs::write(
+            &evil_vrt,
+            r#"<VRTDataset rasterXSize="10" rasterYSize="10"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">/vsicurl/http://169.254.169.254/latest/meta-data/</SourceFilename><SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )
+        .unwrap();
+        let vrt_str = evil_vrt.to_string_lossy().to_string();
+        assert!(inspect_raster_source(&runtime, &vrt_str).is_err());
+        assert!(probe_raster_pixel(
+            &runtime,
+            &RasterPixelProbeRequest {
+                source: vrt_str.clone(),
+                lon: 117.1,
+                lat: 31.8,
+            }
+        )
+        .is_err());
+        assert!(process_raster_window(
+            &runtime,
+            &RasterProcessRequest {
+                sources: vec![vrt_str],
+                output_path: out_dir.join("evil_vrt_out.tif"),
+                operation: "clip".to_owned(),
+                crop_bbox: Some([117.0, 31.0, 118.0, 32.0]),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

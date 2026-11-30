@@ -68,6 +68,7 @@ const props: ManualWorkbenchProps = {
     path: 69,
     frame: 450,
     orbit_direction: "ascending",
+    file_size_remote: 4_200_000_000,
     has_url: true,
   }],
   resultTotalCount: 128,

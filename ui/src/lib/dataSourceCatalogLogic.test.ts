@@ -390,12 +390,20 @@ test("dataSourceCatalogLogic test suite", async (suite) => {
     assert.strictEqual(opticalIds.includes("science.esa.worldcover.v1"), false);
     assert.strictEqual(opticalIds.includes("auxiliary.xyz-tiles.v1"), false);
     assert.strictEqual(opticalIds.includes("science.nasa.emit.l2a.v1"), true);
-    assert.strictEqual(opticalIds.includes("science.dlr.enmap.l2a.v1"), true);
+    assert.strictEqual(opticalIds.includes("science.dlr.enmap.l2a.v1"), false);
+    assert.strictEqual(opticalIds.includes("science.usgs.declass.v1"), true);
 
-    const enmapItem = items.find((i) => i.resourceId === "science.dlr.enmap.l2a.v1");
-    assert.ok(enmapItem);
-    assert.strictEqual(enmapItem.status, "search_only");
-    assert.strictEqual(enmapItem.accountRequirement, "free");
+    const declassItem = items.find((i) => i.resourceId === "science.usgs.declass.v1");
+    assert.ok(declassItem);
+    assert.strictEqual(declassItem.group, "historical");
+    assert.strictEqual(declassItem.accountRequirement, "account_required");
+    assert.deepStrictEqual(declassItem.requiredAccountIds, ["usgs_m2m"]);
+    assert.strictEqual(declassItem.status, "available");
+
+    assert.strictEqual(items.find((i) => i.resourceId === "science.dlr.enmap.l2a.v1"), undefined);
+    clearRecentSources();
+    recordRecentSourceId("science.dlr.enmap.l2a.v1");
+    assert.strictEqual(getRecentSourceIds().includes("science.dlr.enmap.l2a.v1"), false);
 
     const freeIds = filterCatalogItems(items, { category: "primary-all", account: "free" }).map(
       (i) => i.resourceId

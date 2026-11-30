@@ -84,6 +84,18 @@ pub struct OpenGeodataQueryRequest {
     pub gee_params: Option<Value>,
     #[serde(default)]
     pub zooms: Option<Vec<u8>>,
+    #[serde(default)]
+    pub clip_to_aoi: Option<bool>,
+    #[serde(default)]
+    pub max_qps: Option<u32>,
+    #[serde(default)]
+    pub resume: Option<bool>,
+    #[serde(default)]
+    pub output_crs: Option<String>,
+    #[serde(default)]
+    pub overlay_source: Option<String>,
+    #[serde(default)]
+    pub custom_headers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
@@ -116,7 +128,42 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
     LazyNativeGisEngine::unavailable()
 }
 
+fn reject_remote_or_vsi_raster_source(src: &str) -> Result<(), String> {
+    use std::io::Read;
+    let trimmed_raw = src.trim();
+    let trimmed = trimmed_raw.to_ascii_lowercase();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("/vsi")
+    {
+        return Err(
+            "SSRF_BLOCKED: 本地 GIS 工具接口仅支持本地栅格文件，禁止传入远程 URL 或 /vsi* 虚拟路径"
+                .to_owned(),
+        );
+    }
+    if trimmed.ends_with(".vrt") {
+        return Err("SSRF_BLOCKED: 本地 GIS 工具接口禁止加载 GDAL VRT 虚拟栅格文件".to_owned());
+    }
+    let path = Path::new(trimmed_raw);
+    if path.is_file() {
+        if let Ok(mut f) = fs::File::open(path) {
+            let mut head = [0u8; 1024];
+            if let Ok(n) = f.read(&mut head) {
+                let snippet = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                if snippet.contains("<vrtdataset") {
+                    return Err(
+                        "SSRF_BLOCKED: 本地 GIS 工具接口禁止加载包含 VRTDataset 定义的文件"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn execute_gis_raster_inspect(req: &GisRasterInspectRequest) -> Result<Value, String> {
+    reject_remote_or_vsi_raster_source(&req.source)?;
     let engine = discover_native_gis_engine();
     engine
         .inspect_raster_source(&req.source)
@@ -159,11 +206,8 @@ pub fn execute_gis_raster_pixel_probe(
     req: &insar_gis::RasterPixelProbeRequest,
 ) -> Result<Value, String> {
     let trimmed = req.source.trim();
-    let resolved_source = if !trimmed.starts_with("http://")
-        && !trimmed.starts_with("https://")
-        && !trimmed.starts_with("/vsicurl/")
-        && Path::new(trimmed).is_dir()
-    {
+    reject_remote_or_vsi_raster_source(trimmed)?;
+    let resolved_source = if Path::new(trimmed).is_dir() {
         let mut candidates = Vec::new();
         collect_geotiffs_bounded(Path::new(trimmed), 0, &mut candidates);
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -189,6 +233,9 @@ pub fn execute_gis_raster_pixel_probe(
 }
 
 pub fn execute_gis_raster_process(req: &RasterProcessRequest) -> Result<Value, String> {
+    for src in &req.sources {
+        reject_remote_or_vsi_raster_source(src)?;
+    }
     let engine = discover_native_gis_engine();
     engine
         .process_raster_window(req)
@@ -221,10 +268,7 @@ pub fn execute_mapgis_convert(req: &MapGisConvertRequest) -> Result<Value, Strin
     .map_err(|err| format!("{}: {err}", err.code().as_str()))
 }
 
-/// Resolve 1°x1° open DEM tiles (`cop30`, `cop90`, `nasadem`, `aw3d30`) across
-/// AWS Open Data, OpenTopography S3, and Microsoft Planetary Computer Blob,
-/// returning both direct HTTPS URLs and `/vsicurl/` streaming paths.
-pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value, String> {
+pub(crate) fn validate_wgs84_bbox(bbox: [f64; 4]) -> Result<[f64; 4], String> {
     let [west, south, east, north] = bbox;
     if !west.is_finite()
         || !south.is_finite()
@@ -237,8 +281,19 @@ pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value
         || south < -90.0
         || north > 90.0
     {
-        return Err("INVALID_BBOX: 经纬度范围无效，需满足 [west, south, east, north]".to_owned());
+        return Err(
+            "INVALID_BBOX: 空间范围需满足 -180 <= west < east <= 180 且 -90 <= south < north <= 90"
+                .to_owned(),
+        );
     }
+    Ok(bbox)
+}
+
+/// Resolve 1°x1° open DEM tiles (`cop30`, `cop90`, `nasadem`, `aw3d30`) across
+/// AWS Open Data, OpenTopography S3, and Microsoft Planetary Computer Blob,
+/// returning both direct HTTPS URLs and `/vsicurl/` streaming paths.
+pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value, String> {
+    let [west, south, east, north] = validate_wgs84_bbox(bbox)?;
     let product = product_raw.trim().to_ascii_lowercase();
     let lat_min = south.floor() as i32;
     let lat_max = (north - 1e-9).floor() as i32;
@@ -604,13 +659,8 @@ fn read_loopback_mpc_base_url(app_data_dir: &Path) -> Option<String> {
     Some(base.trim_end_matches('/').to_owned())
 }
 
-fn apply_geodata_client_proxy(
-    mut builder: reqwest::blocking::ClientBuilder,
-    app_data_dir: &Path,
-    honor_loopback: bool,
-) -> Result<(reqwest::blocking::ClientBuilder, bool), String> {
-    let mut loopback_tls_bypass =
-        honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
+fn resolve_network_proxy_settings(app_data_dir: &Path) -> (Option<String>, bool, bool) {
+    let mut loopback_tls_bypass = read_loopback_mpc_base_url(app_data_dir).is_some();
     let mut force_direct = loopback_tls_bypass;
     let mut manual_proxy_url: Option<String> = None;
 
@@ -618,8 +668,7 @@ fn apply_geodata_client_proxy(
     if net_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&net_path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
+                if cfg!(debug_assertions)
                     && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
                 {
                     loopback_tls_bypass = true;
@@ -655,6 +704,64 @@ fn apply_geodata_client_proxy(
             }
         }
     }
+    (manual_proxy_url, force_direct, loopback_tls_bypass)
+}
+
+pub(crate) fn resolve_geodata_http_proxy_for_gdal(app_data_dir: &Path) -> Option<String> {
+    let (manual_proxy_url, force_direct, _) = resolve_network_proxy_settings(app_data_dir);
+    if force_direct {
+        return None;
+    }
+    if let Some(proxy_url) = manual_proxy_url {
+        if reqwest::Proxy::all(&proxy_url).is_ok() {
+            return Some(proxy_url);
+        }
+        return None;
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && reqwest::Proxy::all(trimmed).is_ok() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    detect_macos_scutil_proxy_url().filter(|u| reqwest::Proxy::all(u).is_ok())
+}
+
+fn apply_geodata_client_proxy(
+    mut builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    honor_loopback: bool,
+) -> Result<(reqwest::blocking::ClientBuilder, bool), String> {
+    let (manual_proxy_url, mut force_direct, mut loopback_tls_bypass) =
+        resolve_network_proxy_settings(app_data_dir);
+    if !honor_loopback {
+        loopback_tls_bypass = false;
+        // Re-check direct flag strictly from network-settings without loopback override.
+        if read_loopback_mpc_base_url(app_data_dir).is_some() {
+            let net_path = app_data_dir.join("network-settings.json");
+            let explicit_direct = fs::read_to_string(&net_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|parsed| {
+                    parsed
+                        .get("proxy_mode")
+                        .or_else(|| parsed.get("mode"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("direct"))
+                        || parsed.get("proxy_enabled").and_then(Value::as_bool) == Some(false)
+                });
+            force_direct = explicit_direct;
+        }
+    }
 
     if loopback_tls_bypass {
         builder = builder.tls_built_in_root_certs(false);
@@ -679,6 +786,449 @@ fn apply_geodata_client_proxy(
     Ok((builder, loopback_tls_bypass))
 }
 
+fn has_ambient_https_proxy_env() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+}
+
+fn has_wildcard_no_proxy_env() -> bool {
+    ["NO_PROXY", "no_proxy"].iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| v.split(',').any(|tok| tok.trim() == "*"))
+    })
+}
+
+fn extract_proxy_host(raw_proxy_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw_proxy_url.trim()).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn configured_proxy_hosts(app_data_dir: &Path) -> Vec<String> {
+    let (manual_proxy_url, force_direct, _) = resolve_network_proxy_settings(app_data_dir);
+    if force_direct {
+        return Vec::new();
+    }
+    let mut hosts = Vec::new();
+    if let Some(proxy_url) = manual_proxy_url {
+        if reqwest::Proxy::all(&proxy_url).is_ok() {
+            if let Some(h) = extract_proxy_host(&proxy_url) {
+                hosts.push(h);
+            }
+        }
+        return hosts;
+    }
+    if has_wildcard_no_proxy_env() {
+        return Vec::new();
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && reqwest::Proxy::all(trimmed).is_ok() {
+                if let Some(h) = extract_proxy_host(trimmed) {
+                    if !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+        }
+    }
+    if !has_ambient_proxy_env() {
+        if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
+            if reqwest::Proxy::all(&sys_proxy_url).is_ok() {
+                if let Some(h) = extract_proxy_host(&sys_proxy_url) {
+                    if !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+        }
+    }
+    hosts
+}
+
+pub(crate) fn should_bypass_direct_dns_for_proxy(app_data_dir: &Path) -> bool {
+    let (manual_proxy_url, force_direct, _) = resolve_network_proxy_settings(app_data_dir);
+    if force_direct {
+        return false;
+    }
+    if let Some(proxy_url) = manual_proxy_url {
+        return reqwest::Proxy::all(&proxy_url).is_ok();
+    }
+    if has_wildcard_no_proxy_env() {
+        return false;
+    }
+    if has_ambient_https_proxy_env() {
+        return true;
+    }
+    if !has_ambient_proxy_env() {
+        if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
+            return reqwest::Proxy::all(&sys_proxy_url).is_ok();
+        }
+    }
+    false
+}
+
+pub(crate) fn validate_optional_absolute_output_path(
+    raw: Option<&str>,
+    context_tag: &str,
+) -> Result<(), String> {
+    if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(trimmed);
+        let has_parent = p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !p.is_absolute() || has_parent {
+            return Err(format!(
+                "{context_tag}_INVALID_OUTPUT_PATH: 输出路径必须是不含上级遍历的绝对路径"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19 || (o[1] == 51 && o[2] == 100)))
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            if s[0] == 0
+                && s[1] == 0
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0
+                && !v6.is_unspecified()
+                && !v6.is_loopback()
+            {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(compat_v4));
+            }
+            if s[0] == 0x0064
+                && s[1] == 0xff9b
+                && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1)
+            {
+                let embedded_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(embedded_v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] == 0x2001 && s[1] == 0x0DB8)
+        }
+    }
+}
+
+/// Returns true when local OS DNS returns a proxy-mode sinkhole/placeholder IP
+/// (`0.0.0.0`, `::`, or RFC2544 `198.18.0.0/15` Clash fake-ip) while remote proxy resolution is active.
+fn is_proxy_dns_placeholder_ip(ip: std::net::IpAddr, using_proxy: bool) -> bool {
+    using_proxy
+        && (ip.is_unspecified()
+            || matches!(
+                ip,
+                std::net::IpAddr::V4(v4)
+                    if v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19)
+            ))
+}
+
+pub(crate) fn validate_public_https_url_and_resolved_ips(
+    raw_url: &str,
+    allow_loopback_test: bool,
+    using_proxy: bool,
+) -> Result<(), String> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("SSRF_BLOCKED: URL 为空或包含控制字符".to_owned());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("SSRF_BLOCKED: 无法解析目标 URL ({e})"))?;
+    let scheme = parsed.scheme();
+    let loopback_permitted = allow_loopback_test && cfg!(debug_assertions);
+    if scheme != "https" && !(loopback_permitted && scheme == "http") {
+        return Err(format!("SSRF_BLOCKED: 不允许非 HTTPS 协议 ({scheme})"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("SSRF_BLOCKED: URL 不允许携带内嵌认证信息".to_owned());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "SSRF_BLOCKED: URL 缺少主机名".to_owned())?
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("SSRF_BLOCKED: URL 主机名为空".to_owned());
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".arpa")
+    {
+        if !(loopback_permitted && (host == "localhost" || host.ends_with(".localhost"))) {
+            return Err("SSRF_BLOCKED: 拒绝访问本地或内网保留域名".to_owned());
+        }
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) && !(loopback_permitted && ip.is_loopback()) {
+            return Err("SSRF_BLOCKED: 拒绝访问私网、环回或保留 IP".to_owned());
+        }
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match (host.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => {
+            let mut saw = false;
+            for sock in addrs {
+                saw = true;
+                let ip = sock.ip();
+                if is_forbidden_ssrf_ip(ip)
+                    && !(loopback_permitted && ip.is_loopback())
+                    && !is_proxy_dns_placeholder_ip(ip, using_proxy)
+                {
+                    return Err("SSRF_BLOCKED: 目标域名解析命中私网、环回或保留 IP".to_owned());
+                }
+            }
+            if !saw && !using_proxy {
+                return Err("SSRF_BLOCKED: 目标域名未解析到有效公网地址".to_owned());
+            }
+        }
+        Err(_) => {
+            let allow_test_placeholder =
+                cfg!(test) && (host == "example.com" || host.ends_with(".invalid"));
+            if !using_proxy && !allow_test_placeholder {
+                return Err("SSRF_BLOCKED: 目标域名解析失败，已拒绝请求".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct SsrfGuardedDnsResolver {
+    allow_loopback_test: bool,
+    allowed_proxy_hosts: Vec<String>,
+}
+
+impl SsrfGuardedDnsResolver {
+    #[cfg(test)]
+    fn resolve_checked(
+        host: &str,
+        allow_loopback_test: bool,
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        Self::resolve_checked_with_proxies(host, allow_loopback_test, &[])
+    }
+
+    fn resolve_checked_with_proxies(
+        host: &str,
+        allow_loopback_test: bool,
+        allowed_proxy_hosts: &[String],
+    ) -> Result<Vec<std::net::SocketAddr>, String> {
+        use std::net::{IpAddr, ToSocketAddrs};
+        let clean_host = host
+            .trim()
+            .trim_end_matches('.')
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        if clean_host.is_empty() || clean_host.contains('%') {
+            return Err("SSRF_BLOCKED: 拒绝解析空主机名或含作用域后缀地址".to_owned());
+        }
+        // Only the explicitly configured HTTP proxy endpoint itself may resolve to
+        // localhost/private addresses; any direct target (including hosts matched by
+        // NO_PROXY=* or partial NO_PROXY rules) still undergoes full SSRF validation.
+        if allowed_proxy_hosts.iter().any(|p| p == &clean_host) {
+            if let Ok(ip) = clean_host.parse::<IpAddr>() {
+                return Ok(vec![std::net::SocketAddr::new(ip, 0)]);
+            }
+            let addrs: Vec<std::net::SocketAddr> = (clean_host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|e| format!("PROXY_DNS_FAILED: {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err("PROXY_DNS_FAILED: 代理主机未解析到有效地址".to_owned());
+            }
+            return Ok(addrs);
+        }
+        let loopback_permitted = allow_loopback_test && cfg!(debug_assertions);
+        if clean_host == "localhost"
+            || clean_host.ends_with(".localhost")
+            || clean_host.ends_with(".local")
+            || clean_host.ends_with(".internal")
+            || clean_host.ends_with(".arpa")
+        {
+            if !(loopback_permitted
+                && (clean_host == "localhost" || clean_host.ends_with(".localhost")))
+            {
+                return Err("SSRF_BLOCKED: 拒绝解析本地或保留主机名".to_owned());
+            }
+        }
+        if let Ok(ip) = clean_host.parse::<IpAddr>() {
+            if is_forbidden_ssrf_ip(ip) && !(loopback_permitted && ip.is_loopback()) {
+                return Err("SSRF_BLOCKED: 拒绝连接私网、环回或保留 IP".to_owned());
+            }
+            return Ok(vec![std::net::SocketAddr::new(ip, 0)]);
+        }
+        let addrs: Vec<std::net::SocketAddr> = (clean_host.as_str(), 0)
+            .to_socket_addrs()
+            .map_err(|e| format!("SSRF_DNS_FAILED: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err("SSRF_BLOCKED: 目标域名未解析到有效公网地址".to_owned());
+        }
+        for sock in &addrs {
+            let ip = sock.ip();
+            if is_forbidden_ssrf_ip(ip) && !(loopback_permitted && ip.is_loopback()) {
+                return Err("SSRF_BLOCKED: 连接前 DNS 复核命中私网、环回或保留 IP".to_owned());
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+struct SsrfResolveFuture {
+    state: std::sync::Arc<
+        std::sync::Mutex<(
+            Option<Result<Vec<std::net::SocketAddr>, String>>,
+            Option<std::task::Waker>,
+        )>,
+    >,
+}
+
+impl std::future::Future for SsrfResolveFuture {
+    type Output = Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = self.state.lock().unwrap();
+        if let Some(res) = guard.0.take() {
+            let mapped = match res {
+                Ok(addrs) => {
+                    let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                    Ok(iter)
+                }
+                Err(msg) => {
+                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg),
+                    );
+                    Err(err)
+                }
+            };
+            std::task::Poll::Ready(mapped)
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_loopback_test = self.allow_loopback_test;
+        let allowed_proxy_hosts = self.allowed_proxy_hosts.clone();
+        let state = std::sync::Arc::new(std::sync::Mutex::new((None, None::<std::task::Waker>)));
+        let bg_state = state.clone();
+        std::thread::spawn(move || {
+            let resolved = SsrfGuardedDnsResolver::resolve_checked_with_proxies(
+                &host,
+                allow_loopback_test,
+                &allowed_proxy_hosts,
+            );
+            let mut guard = bg_state.lock().unwrap();
+            guard.0 = Some(resolved);
+            if let Some(waker) = guard.1.take() {
+                waker.wake();
+            }
+        });
+        Box::pin(SsrfResolveFuture { state })
+    }
+}
+
+fn attach_ssrf_redirect_policy(
+    builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    loopback_tls_bypass: bool,
+) -> reqwest::blocking::ClientBuilder {
+    let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+    let allowed_proxy_hosts = configured_proxy_hosts(app_data_dir);
+    let builder = builder.dns_resolver(std::sync::Arc::new(SsrfGuardedDnsResolver {
+        allow_loopback_test: loopback_tls_bypass,
+        allowed_proxy_hosts,
+    }));
+    if loopback_tls_bypass && cfg!(debug_assertions) {
+        return builder;
+    }
+    builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("HTTP_REDIRECT_LIMIT_EXCEEDED: 重定向次数过多");
+        }
+        if let Err(err) =
+            validate_public_https_url_and_resolved_ips(attempt.url().as_str(), false, using_proxy)
+        {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    }))
+}
+
+pub(crate) fn build_http_client_builder_with_timeout(
+    app_data_dir: &Path,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::ClientBuilder, String> {
+    let builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("EOStage-GeoDataTools/1.0");
+    let (builder, _) = apply_geodata_client_proxy(builder, app_data_dir, false)?;
+    Ok(attach_ssrf_redirect_policy(builder, app_data_dir, false))
+}
+
 fn build_http_client(app_data_dir: &Path) -> Result<reqwest::blocking::Client, String> {
     build_http_client_with_timeout(app_data_dir, 30)
 }
@@ -688,7 +1238,8 @@ fn build_download_http_client(app_data_dir: &Path) -> Result<reqwest::blocking::
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(1800))
         .user_agent("EOStage-GeoDataTools/1.0");
-    let (builder, _) = apply_geodata_client_proxy(builder, app_data_dir, true)?;
+    let (builder, loopback_tls_bypass) = apply_geodata_client_proxy(builder, app_data_dir, true)?;
+    let builder = attach_ssrf_redirect_policy(builder, app_data_dir, loopback_tls_bypass);
     builder
         .build()
         .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
@@ -702,7 +1253,8 @@ fn build_http_client_with_timeout(
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("EOStage-GeoDataTools/1.0");
-    let (builder, _) = apply_geodata_client_proxy(builder, app_data_dir, true)?;
+    let (builder, loopback_tls_bypass) = apply_geodata_client_proxy(builder, app_data_dir, true)?;
+    let builder = attach_ssrf_redirect_policy(builder, app_data_dir, loopback_tls_bypass);
     builder
         .build()
         .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
@@ -743,13 +1295,634 @@ fn http_get_with_retry(
     Err(last_err)
 }
 
+fn push_geojson_ring(coords: &[Value], out: &mut Vec<Vec<[f64; 2]>>) {
+    let mut ring: Vec<[f64; 2]> = coords
+        .iter()
+        .filter_map(|pt| {
+            let arr = pt.as_array()?;
+            let lon = arr.first()?.as_f64()?;
+            let lat = arr.get(1)?.as_f64()?;
+            (lon.is_finite() && lat.is_finite()).then_some([lon, lat])
+        })
+        .collect();
+    if ring.len() >= 4
+        && (ring[0][0] - ring[ring.len() - 1][0]).abs() < 1e-12
+        && (ring[0][1] - ring[ring.len() - 1][1]).abs() < 1e-12
+    {
+        ring.pop();
+    }
+    if ring.len() >= 3 {
+        out.push(ring);
+    }
+}
+
+pub(crate) fn extract_geojson_polygon_rings(val: &Value) -> Vec<Vec<[f64; 2]>> {
+    let mut rings = Vec::new();
+    let Some(obj) = val.as_object() else {
+        return rings;
+    };
+    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "FeatureCollection" => {
+            if let Some(features) = obj.get("features").and_then(Value::as_array) {
+                for f in features {
+                    rings.extend(extract_geojson_polygon_rings(f));
+                }
+            }
+        }
+        "Feature" => {
+            if let Some(geom) = obj.get("geometry") {
+                rings.extend(extract_geojson_polygon_rings(geom));
+            }
+        }
+        "GeometryCollection" => {
+            if let Some(geoms) = obj.get("geometries").and_then(Value::as_array) {
+                for g in geoms {
+                    rings.extend(extract_geojson_polygon_rings(g));
+                }
+            }
+        }
+        "Polygon" => {
+            if let Some(poly) = obj.get("coordinates").and_then(Value::as_array) {
+                for ring_val in poly {
+                    if let Some(pts) = ring_val.as_array() {
+                        push_geojson_ring(pts, &mut rings);
+                    }
+                }
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polys) = obj.get("coordinates").and_then(Value::as_array) {
+                for poly_val in polys {
+                    if let Some(poly) = poly_val.as_array() {
+                        for ring_val in poly {
+                            if let Some(pts) = ring_val.as_array() {
+                                push_geojson_ring(pts, &mut rings);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    rings
+}
+
+pub(crate) fn transform_rings_wgs84_to_gcj02(rings: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+    rings
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|&[lon, lat]| {
+                    let (g_lon, g_lat) = insar_gis::lbs::wgs84_to_gcj02(lon, lat);
+                    [g_lon, g_lat]
+                })
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) fn box_wgs84_to_gcj02(bbox: [f64; 4]) -> [f64; 4] {
+    let w = bbox[0].min(bbox[2]);
+    let s = bbox[1].min(bbox[3]);
+    let e = bbox[0].max(bbox[2]);
+    let n = bbox[1].max(bbox[3]);
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for (lon, lat) in [(w, s), (w, n), (e, s), (e, n)] {
+        let (glon, glat) = insar_gis::lbs::wgs84_to_gcj02(lon, lat);
+        min_lon = min_lon.min(glon);
+        min_lat = min_lat.min(glat);
+        max_lon = max_lon.max(glon);
+        max_lat = max_lat.max(glat);
+    }
+    [min_lon, min_lat, max_lon, max_lat]
+}
+
+pub(crate) fn box_gcj02_to_wgs84(bbox: [f64; 4]) -> [f64; 4] {
+    let w = bbox[0].min(bbox[2]);
+    let s = bbox[1].min(bbox[3]);
+    let e = bbox[0].max(bbox[2]);
+    let n = bbox[1].max(bbox[3]);
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for (lon, lat) in [(w, s), (w, n), (e, s), (e, n)] {
+        let (wlon, wlat) = insar_gis::lbs::gcj02_to_wgs84(lon, lat);
+        min_lon = min_lon.min(wlon);
+        min_lat = min_lat.min(wlat);
+        max_lon = max_lon.max(wlon);
+        max_lat = max_lat.max(wlat);
+    }
+    [min_lon, min_lat, max_lon, max_lat]
+}
+
+fn lonlat_to_web_mercator(lon: f64, lat: f64) -> [f64; 2] {
+    const EARTH_R: f64 = 6_378_137.0;
+    let x = lon.clamp(-180.0, 180.0).to_radians() * EARTH_R;
+    let lat_rad = lat.clamp(-85.0511, 85.0511).to_radians();
+    let y = (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() * EARTH_R;
+    [x, y]
+}
+
+fn lonlat_box_to_mercator(bbox: [f64; 4]) -> [f64; 4] {
+    let [mx0, my0] = lonlat_to_web_mercator(bbox[0].min(bbox[2]), bbox[1].min(bbox[3]));
+    let [mx1, my1] = lonlat_to_web_mercator(bbox[0].max(bbox[2]), bbox[1].max(bbox[3]));
+    [mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)]
+}
+
+fn lonlat_rings_to_mercator_bbox(rings: &[Vec<[f64; 2]>], fallback_bbox: [f64; 4]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for ring in rings {
+        for &[lon, lat] in ring {
+            let [mx, my] = lonlat_to_web_mercator(lon, lat);
+            min_x = min_x.min(mx);
+            min_y = min_y.min(my);
+            max_x = max_x.max(mx);
+            max_y = max_y.max(my);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        [min_x, min_y, max_x, max_y]
+    } else {
+        lonlat_box_to_mercator(fallback_bbox)
+    }
+}
+
+fn segment_intersects_aabb(p0: [f64; 2], p1: [f64; 2], bbox: [f64; 4]) -> bool {
+    let [xmin, ymin, xmax, ymax] = bbox;
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, p0[0] - xmin),
+        (dx, xmax - p0[0]),
+        (-dy, p0[1] - ymin),
+        (dy, ymax - p0[1]),
+    ] {
+        if p.abs() <= 1e-15 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+#[cfg(test)]
+fn point_in_lonlat_rings(x: f64, y: f64, rings: &[Vec<[f64; 2]>]) -> bool {
+    let mut parity = false;
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut j = n - 1;
+        for i in 0..n {
+            let [xi, yi] = ring[i];
+            let [xj, yj] = ring[j];
+            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi) {
+                parity = !parity;
+            }
+            j = i;
+        }
+    }
+    parity
+}
+
+#[cfg(test)]
+pub(crate) fn tile_intersects_polygon_rings(tile_bbox: [f64; 4], rings: &[Vec<[f64; 2]>]) -> bool {
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            if segment_intersects_aabb(ring[i], ring[(i + 1) % n], tile_bbox) {
+                return true;
+            }
+        }
+    }
+    let cx = (tile_bbox[0] + tile_bbox[2]) * 0.5;
+    let cy = (tile_bbox[1] + tile_bbox[3]) * 0.5;
+    point_in_lonlat_rings(cx, cy, rings)
+}
 pub const XYZ_MAX_TILES_MOSAIC: usize = 50_000;
 pub const XYZ_MAX_TILES_ARCHIVE: usize = 200_000;
+pub const XYZ_MAX_TILES_SINGLE_ARCHIVE: usize = 2_000_000;
 pub const XYZ_JPEG_MAX_DIMENSION: u64 = 65_535;
+const XYZ_MANIFEST_INLINE_TILES_LIMIT: usize = 2_000;
+const XYZ_FALLBACK_PARENT_CACHE_MAX: usize = 256;
 pub(crate) const EOSTAGE_TILE_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 
 #[path = "wayback.rs"]
 pub(crate) mod wayback;
+
+#[path = "usgs_declass.rs"]
+pub(crate) mod usgs_declass;
+
+#[derive(Clone, Copy)]
+struct PolygonSeg {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    bbox: [f64; 4],
+}
+
+struct QuadtreePolygonIndex<'a> {
+    rings: &'a [Vec<[f64; 2]>],
+    ring_bboxes: Vec<[f64; 4]>,
+    all_segs: Vec<PolygonSeg>,
+}
+
+impl<'a> QuadtreePolygonIndex<'a> {
+    fn build(rings: &'a [Vec<[f64; 2]>]) -> Self {
+        let mut ring_bboxes = Vec::with_capacity(rings.len());
+        let mut all_segs = Vec::new();
+        for ring in rings {
+            let n = ring.len();
+            if n < 3 {
+                ring_bboxes.push([
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ]);
+                continue;
+            }
+            let mut rmin_x = f64::INFINITY;
+            let mut rmin_y = f64::INFINITY;
+            let mut rmax_x = f64::NEG_INFINITY;
+            let mut rmax_y = f64::NEG_INFINITY;
+            for &[x, y] in ring {
+                rmin_x = rmin_x.min(x);
+                rmin_y = rmin_y.min(y);
+                rmax_x = rmax_x.max(x);
+                rmax_y = rmax_y.max(y);
+            }
+            ring_bboxes.push([rmin_x, rmin_y, rmax_x, rmax_y]);
+            for i in 0..n {
+                let p0 = ring[i];
+                let p1 = ring[(i + 1) % n];
+                if (p1[0] - p0[0]).abs() > 180.0 {
+                    continue;
+                }
+                all_segs.push(PolygonSeg {
+                    p0,
+                    p1,
+                    bbox: [
+                        p0[0].min(p1[0]),
+                        p0[1].min(p1[1]),
+                        p0[0].max(p1[0]),
+                        p0[1].max(p1[1]),
+                    ],
+                });
+            }
+        }
+        Self {
+            rings,
+            ring_bboxes,
+            all_segs,
+        }
+    }
+
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        let mut parity = false;
+        for (ring, rb) in self.rings.iter().zip(self.ring_bboxes.iter()) {
+            let n = ring.len();
+            if n < 3 || x < rb[0] || x > rb[2] || y < rb[1] || y > rb[3] {
+                continue;
+            }
+            let mut j = n - 1;
+            for i in 0..n {
+                let [xi, yi] = ring[i];
+                let [xj, yj] = ring[j];
+                if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) + 1e-30) + xi) {
+                    parity = !parity;
+                }
+                j = i;
+            }
+        }
+        parity
+    }
+}
+
+fn quadtree_node_lonlat_bbox(nz: u32, nx: u32, ny: u32) -> [f64; 4] {
+    let n = (1u64 << nz) as f64;
+    let lon_w = (nx as f64) / n * 360.0 - 180.0;
+    let lon_e = ((nx + 1) as f64) / n * 360.0 - 180.0;
+    let lat_n = (std::f64::consts::PI * (1.0 - 2.0 * (ny as f64) / n))
+        .sinh()
+        .atan()
+        .to_degrees();
+    let lat_s = (std::f64::consts::PI * (1.0 - 2.0 * ((ny + 1) as f64) / n))
+        .sinh()
+        .atan()
+        .to_degrees();
+    [lon_w, lat_s, lon_e, lat_n]
+}
+
+fn quadtree_lca_node(z: u32, x_min: u32, x_max: u32, y_min: u32, y_max: u32) -> (u32, u32, u32) {
+    let diff = (x_min ^ x_max) | (y_min ^ y_max);
+    let shift = if diff == 0 {
+        0
+    } else {
+        (32 - diff.leading_zeros()).min(z)
+    };
+    let start_z = z - shift;
+    (start_z, x_min >> shift, y_min >> shift)
+}
+
+fn quadtree_node_overlap(
+    nz: u32,
+    nx: u32,
+    ny: u32,
+    target_z: u32,
+    rect: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let shift = target_z - nz;
+    let span = 1u32 << shift;
+    let sx0 = nx.checked_mul(span)?;
+    let sx1 = sx0.checked_add(span - 1)?;
+    let sy0 = ny.checked_mul(span)?;
+    let sy1 = sy0.checked_add(span - 1)?;
+    let ov_x0 = sx0.max(rect.0);
+    let ov_x1 = sx1.min(rect.1);
+    let ov_y0 = sy0.max(rect.2);
+    let ov_y1 = sy1.min(rect.3);
+    if ov_x0 > ov_x1 || ov_y0 > ov_y1 {
+        None
+    } else {
+        Some((ov_x0, ov_x1, ov_y0, ov_y1))
+    }
+}
+
+fn merge_tile_bounds(
+    a: Option<(u32, u32, u32, u32)>,
+    b: Option<(u32, u32, u32, u32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(l), Some(r)) => Some((l.0.min(r.0), l.1.max(r.1), l.2.min(r.2), l.3.max(r.3))),
+    }
+}
+
+fn count_polygon_tiles_rec(
+    node: (u32, u32, u32),
+    target_z: u32,
+    rect: (u32, u32, u32, u32),
+    idx: &QuadtreePolygonIndex<'_>,
+    parent_segs: &[PolygonSeg],
+    acc: &mut u64,
+    limit_stop: u64,
+) -> Option<(u32, u32, u32, u32)> {
+    if *acc >= limit_stop {
+        return None;
+    }
+    let (nz, nx, ny) = node;
+    let (ov_x0, ov_x1, ov_y0, ov_y1) = quadtree_node_overlap(nz, nx, ny, target_z, rect)?;
+    let node_bbox = quadtree_node_lonlat_bbox(nz, nx, ny);
+    let mut sub_segs = Vec::new();
+    for seg in parent_segs {
+        if seg.bbox[2] < node_bbox[0]
+            || seg.bbox[0] > node_bbox[2]
+            || seg.bbox[3] < node_bbox[1]
+            || seg.bbox[1] > node_bbox[3]
+        {
+            continue;
+        }
+        if segment_intersects_aabb(seg.p0, seg.p1, node_bbox) {
+            sub_segs.push(*seg);
+        }
+    }
+    if sub_segs.is_empty() {
+        let cx = (node_bbox[0] + node_bbox[2]) * 0.5;
+        let cy = (node_bbox[1] + node_bbox[3]) * 0.5;
+        if idx.contains_point(cx, cy) {
+            let cnt = u64::from(ov_x1 - ov_x0 + 1).saturating_mul(u64::from(ov_y1 - ov_y0 + 1));
+            *acc = acc.saturating_add(cnt);
+            return Some((ov_x0, ov_x1, ov_y0, ov_y1));
+        }
+        return None;
+    }
+    if nz == target_z {
+        *acc = acc.saturating_add(1);
+        return Some((nx, nx, ny, ny));
+    }
+    let mut bounds = None;
+    for dx in 0..2u32 {
+        for dy in 0..2u32 {
+            if *acc >= limit_stop {
+                break;
+            }
+            let b = count_polygon_tiles_rec(
+                (nz + 1, nx * 2 + dx, ny * 2 + dy),
+                target_z,
+                rect,
+                idx,
+                &sub_segs,
+                acc,
+                limit_stop,
+            );
+            bounds = merge_tile_bounds(bounds, b);
+        }
+    }
+    bounds
+}
+
+pub(crate) fn count_polygon_tiles_at_zoom_capped(
+    z: u32,
+    rect: (u32, u32, u32, u32),
+    rings: &[Vec<[f64; 2]>],
+    limit_stop: u64,
+) -> (u64, Option<(u32, u32, u32, u32)>) {
+    let idx = QuadtreePolygonIndex::build(rings);
+    let start_node = quadtree_lca_node(z, rect.0, rect.1, rect.2, rect.3);
+    let mut acc = 0u64;
+    let bounds = count_polygon_tiles_rec(
+        start_node,
+        z,
+        rect,
+        &idx,
+        &idx.all_segs,
+        &mut acc,
+        limit_stop,
+    );
+    (acc, bounds)
+}
+
+#[cfg(test)]
+pub(crate) fn count_polygon_tiles_at_zoom(
+    z: u32,
+    rect: (u32, u32, u32, u32),
+    rings: &[Vec<[f64; 2]>],
+) -> (u64, Option<(u32, u32, u32, u32)>) {
+    count_polygon_tiles_at_zoom_capped(z, rect, rings, u64::MAX)
+}
+
+fn enumerate_polygon_tiles_rec(
+    node: (u32, u32, u32),
+    target_z: u32,
+    rect: (u32, u32, u32, u32),
+    idx: &QuadtreePolygonIndex<'_>,
+    parent_segs: &[PolygonSeg],
+    out: &mut Vec<(u32, u32, u32)>,
+) {
+    let (nz, nx, ny) = node;
+    let Some((ov_x0, ov_x1, ov_y0, ov_y1)) = quadtree_node_overlap(nz, nx, ny, target_z, rect)
+    else {
+        return;
+    };
+    let node_bbox = quadtree_node_lonlat_bbox(nz, nx, ny);
+    let mut sub_segs = Vec::new();
+    for seg in parent_segs {
+        if seg.bbox[2] < node_bbox[0]
+            || seg.bbox[0] > node_bbox[2]
+            || seg.bbox[3] < node_bbox[1]
+            || seg.bbox[1] > node_bbox[3]
+        {
+            continue;
+        }
+        if segment_intersects_aabb(seg.p0, seg.p1, node_bbox) {
+            sub_segs.push(*seg);
+        }
+    }
+    if sub_segs.is_empty() {
+        let cx = (node_bbox[0] + node_bbox[2]) * 0.5;
+        let cy = (node_bbox[1] + node_bbox[3]) * 0.5;
+        if idx.contains_point(cx, cy) {
+            for x in ov_x0..=ov_x1 {
+                for y in ov_y0..=ov_y1 {
+                    out.push((target_z, x, y));
+                }
+            }
+        }
+        return;
+    }
+    if nz == target_z {
+        out.push((target_z, nx, ny));
+        return;
+    }
+    for dx in 0..2u32 {
+        for dy in 0..2u32 {
+            enumerate_polygon_tiles_rec(
+                (nz + 1, nx * 2 + dx, ny * 2 + dy),
+                target_z,
+                rect,
+                idx,
+                &sub_segs,
+                out,
+            );
+        }
+    }
+}
+
+pub(crate) fn enumerate_polygon_tiles_at_zoom(
+    z: u32,
+    rect: (u32, u32, u32, u32),
+    rings: &[Vec<[f64; 2]>],
+    out: &mut Vec<(u32, u32, u32)>,
+) {
+    let idx = QuadtreePolygonIndex::build(rings);
+    let start_node = quadtree_lca_node(z, rect.0, rect.1, rect.2, rect.3);
+    enumerate_polygon_tiles_rec(start_node, z, rect, &idx, &idx.all_segs, out);
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+struct TileRateLimiter {
+    state: std::sync::Mutex<(Duration, std::time::Instant, std::time::Instant)>,
+}
+
+impl TileRateLimiter {
+    fn new(max_qps: Option<u32>) -> Self {
+        let interval = match max_qps.filter(|&q| q > 0) {
+            Some(qps) => Duration::from_secs_f64(1.0 / f64::from(qps.min(1000))),
+            None => Duration::ZERO,
+        };
+        let now = std::time::Instant::now();
+        Self {
+            state: std::sync::Mutex::new((interval, now, now)),
+        }
+    }
+
+    /// Starts a new cooldown window if no cooldown is currently active.
+    /// Returns `true` when this call opened a fresh cooldown window, or `false` if a
+    /// concurrent worker already pushed cooldown into the future during the same 429 burst.
+    fn try_begin_cooldown_and_throttle(&self, cooldown: Duration, min_interval: Duration) -> bool {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.0 < min_interval {
+                guard.0 = min_interval;
+            }
+            let now = std::time::Instant::now();
+            if now < guard.2 {
+                return false;
+            }
+            let target = now + cooldown;
+            guard.2 = target;
+            if guard.1 < target {
+                guard.1 = target;
+            }
+            return true;
+        }
+        true
+    }
+
+    fn wait_turn(&self, abort_flag: &std::sync::atomic::AtomicBool) -> bool {
+        let slot = {
+            let Ok(mut guard) = self.state.lock() else {
+                return true;
+            };
+            let (interval, ref mut next_slot, _cooldown_until) = *guard;
+            let now = std::time::Instant::now();
+            if interval.is_zero() && *next_slot <= now {
+                return true;
+            }
+            let reserved = if *next_slot > now { *next_slot } else { now };
+            *next_slot = reserved + interval;
+            reserved
+        };
+        loop {
+            if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= slot {
+                return true;
+            }
+            let rem = slot.saturating_duration_since(now);
+            std::thread::sleep(rem.min(Duration::from_millis(50)));
+        }
+    }
+}
 
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
@@ -773,27 +1946,64 @@ pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     }
 }
 
-pub(crate) fn xyz_max_tiles_limit(requires_raster_stitch_or_vrt: bool) -> usize {
-    if requires_raster_stitch_or_vrt {
+pub(crate) fn xyz_max_tiles_limit_for_format(export_format: &str, stitch_mosaic: bool) -> usize {
+    if matches!(export_format, "pmtiles" | "mbtiles") {
+        XYZ_MAX_TILES_SINGLE_ARCHIVE
+    } else if stitch_mosaic || export_format == "vrt" {
         XYZ_MAX_TILES_MOSAIC
     } else {
         XYZ_MAX_TILES_ARCHIVE
     }
 }
 
-pub(crate) fn resolve_tianditu_token(app_data_dir: &Path) -> String {
+pub(crate) fn parse_tianditu_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for piece in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = piece.trim();
+        if !trimmed.is_empty() && !tokens.iter().any(|existing| existing == trimmed) {
+            tokens.push(trimmed.to_owned());
+        }
+    }
+    tokens
+}
+
+pub(crate) fn resolve_tianditu_tokens(app_data_dir: &Path) -> Vec<String> {
+    let mut tokens = Vec::new();
     let net_path = app_data_dir.join("network-settings.json");
     if let Ok(raw) = fs::read_to_string(&net_path) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = parsed.get("tianditu_tokens").and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        for tok in parse_tianditu_tokens(s) {
+                            if !tokens.iter().any(|existing| existing == &tok) {
+                                tokens.push(tok);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(tk) = parsed.get("tianditu_token").and_then(|v| v.as_str()) {
-                let trimmed = tk.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_owned();
+                for tok in parse_tianditu_tokens(tk) {
+                    if !tokens.iter().any(|existing| existing == &tok) {
+                        tokens.push(tok);
+                    }
                 }
             }
         }
     }
-    String::new()
+    if tokens.is_empty() {
+        // Public builds never embed a fallback developer Tianditu key; user must configure their own key.
+    }
+    tokens
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_tianditu_token(app_data_dir: &Path) -> String {
+    resolve_tianditu_tokens(app_data_dir)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 pub(crate) fn percent_encode_query_component(raw: &str) -> String {
@@ -824,7 +2034,7 @@ pub(crate) fn redact_tile_url_secrets(raw_url: &str) -> String {
             let lower_key = key.trim().to_ascii_lowercase();
             if matches!(
                 lower_key.as_str(),
-                "tk" | "token" | "key" | "apikey" | "access_token"
+                "tk" | "token" | "key" | "apikey" | "access_token" | "sig"
             ) && !val.is_empty()
             {
                 redacted_pairs.push(format!("{key}=[REDACTED]"));
@@ -1021,6 +2231,303 @@ pub(crate) fn build_xyz_tile_url(
     }
 }
 
+pub(crate) fn resolve_xyz_output_crs(
+    raw: Option<&str>,
+    norm_bbox: [f64; 4],
+) -> Result<String, String> {
+    let norm = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .unwrap_or_else(|| "EPSG:3857".to_owned());
+    match norm.as_str() {
+        "EPSG:3857" | "3857" => Ok("EPSG:3857".to_owned()),
+        "EPSG:4326" | "4326" | "WGS84" => Ok("EPSG:4326".to_owned()),
+        "EPSG:4490" | "4490" | "CGCS2000" => Ok("EPSG:4490".to_owned()),
+        "AUTO_UTM" | "UTM" => {
+            let center_lon = (norm_bbox[0] + norm_bbox[2]) * 0.5;
+            let center_lat = (norm_bbox[1] + norm_bbox[3]) * 0.5;
+            if !center_lon.is_finite() || !center_lat.is_finite() || center_lat.abs() > 84.0 {
+                return Err(
+                    "XYZ_UNSUPPORTED_OUTPUT_CRS: AUTO_UTM 仅适用于南北纬 84° 以内区域，当前范围超出 UTM 有效覆盖，请改选 EPSG:3857 或 EPSG:4326。"
+                        .to_owned(),
+                );
+            }
+            let zone = (((center_lon + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60);
+            if center_lat >= 0.0 {
+                Ok(format!("EPSG:326{zone:02}"))
+            } else {
+                Ok(format!("EPSG:327{zone:02}"))
+            }
+        }
+        other => {
+            if let Some(code_str) = other.strip_prefix("EPSG:") {
+                if code_str.len() == 5 {
+                    if let Ok(code) = code_str.parse::<u32>() {
+                        if (32601..=32660).contains(&code) || (32701..=32760).contains(&code) {
+                            return Ok(other.to_owned());
+                        }
+                    }
+                }
+            }
+            Err(format!(
+                "XYZ_UNSUPPORTED_OUTPUT_CRS: 不支持的输出坐标系 `{other}`，仅支持 EPSG:3857、EPSG:4326、EPSG:4490、AUTO_UTM 及 UTM 分带 EPSG:326xx/327xx。"
+            ))
+        }
+    }
+}
+
+pub(crate) fn normalize_xyz_overlay_source(raw: Option<&str>) -> Result<Option<String>, String> {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let norm = trimmed.to_ascii_lowercase();
+    match norm.as_str() {
+        "none" => Ok(None),
+        "tianditu_cia" | "tianditu_cva" | "gaode_labels" | "esri_labels" | "carto_labels" => {
+            Ok(Some(norm))
+        }
+        other => Err(format!(
+            "XYZ_UNSUPPORTED_OVERLAY_SOURCE: 不支持的注记叠加图层 `{other}`。"
+        )),
+    }
+}
+
+pub(crate) fn xyz_overlay_max_zoom(overlay_key: &str) -> u32 {
+    match overlay_key {
+        "tianditu_cia" | "tianditu_cva" | "gaode_labels" => 18,
+        "esri_labels" | "carto_labels" => 20,
+        _ => 18,
+    }
+}
+
+pub(crate) fn xyz_overlay_is_gcj02(overlay_key: &str) -> bool {
+    overlay_key == "gaode_labels"
+}
+
+#[cfg(test)]
+pub(crate) static TEST_OVERLAY_URL_TEMPLATE_OVERRIDE: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_OVERLAY_OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn build_xyz_overlay_url(
+    overlay_key: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+    tianditu_token: &str,
+) -> Option<String> {
+    #[cfg(test)]
+    if let Ok(guard) = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+        if let Some(ref tpl) = *guard {
+            return Some(
+                tpl.replace("{overlay}", overlay_key)
+                    .replace("{z}", &z.to_string())
+                    .replace("{x}", &x.to_string())
+                    .replace("{y}", &y.to_string()),
+            );
+        }
+    }
+    match overlay_key {
+        "tianditu_cia" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            Some(format!(
+                "https://t{sub}.tianditu.gov.cn/cia_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cia&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            ))
+        }
+        "tianditu_cva" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            Some(format!(
+                "https://t{sub}.tianditu.gov.cn/cva_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cva&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            ))
+        }
+        "gaode_labels" => {
+            let sub = ((x + y) % 4) + 1;
+            Some(format!(
+                "https://webst0{sub}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}"
+            ))
+        }
+        "esri_labels" => Some(format!(
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+        )),
+        "carto_labels" => {
+            let subs = ["a", "b", "c", "d"];
+            let sub = subs[((x + y) as usize) % subs.len()];
+            Some(format!(
+                "https://{sub}.basemaps.cartocdn.com/light_only_labels/{z}/{x}/{y}.png"
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TiandituKeyStatus {
+    Healthy,
+    CooldownUntil(std::time::Instant),
+    Exhausted,
+}
+
+pub(crate) struct TiandituTokenPool {
+    tokens: Vec<String>,
+    cursor: std::sync::atomic::AtomicUsize,
+    state: std::sync::Mutex<Vec<TiandituKeyStatus>>,
+}
+
+impl TiandituTokenPool {
+    pub(crate) fn new(tokens: Vec<String>) -> Self {
+        let n = tokens.len();
+        Self {
+            tokens,
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+            state: std::sync::Mutex::new(vec![TiandituKeyStatus::Healthy; n]),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub(crate) fn next_token(&self) -> Option<(usize, String)> {
+        let n = self.tokens.len();
+        if n == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let start = self
+            .cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % n;
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            match st[idx] {
+                TiandituKeyStatus::Healthy => return Some((idx, self.tokens[idx].clone())),
+                TiandituKeyStatus::CooldownUntil(until) if now >= until => {
+                    st[idx] = TiandituKeyStatus::Healthy;
+                    return Some((idx, self.tokens[idx].clone()));
+                }
+                TiandituKeyStatus::CooldownUntil(_) | TiandituKeyStatus::Exhausted => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn mark_rate_limited(&self, idx: usize, cooldown: Duration) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = st.get_mut(idx) {
+            if !matches!(*slot, TiandituKeyStatus::Exhausted) {
+                *slot = TiandituKeyStatus::CooldownUntil(std::time::Instant::now() + cooldown);
+            }
+        }
+    }
+
+    pub(crate) fn mark_exhausted(&self, idx: usize) {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = st.get_mut(idx) {
+            *slot = TiandituKeyStatus::Exhausted;
+        }
+    }
+
+    pub(crate) fn has_healthy_alternative(&self, failed_idx: usize) -> bool {
+        let now = std::time::Instant::now();
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.iter().enumerate().any(|(i, s)| {
+            i != failed_idx
+                && match *s {
+                    TiandituKeyStatus::Healthy => true,
+                    TiandituKeyStatus::CooldownUntil(until) => now >= until,
+                    TiandituKeyStatus::Exhausted => false,
+                }
+        })
+    }
+}
+
+pub(crate) fn validate_custom_tile_headers(
+    raw: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<
+    (
+        Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let Some(map) = raw else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if map.len() > 12 {
+        return Err(
+            "XYZ_INVALID_CUSTOM_HEADER: 自定义 HTTP 请求头最多允许 12 项，请精简后重试。"
+                .to_owned(),
+        );
+    }
+    let mut parsed = Vec::with_capacity(map.len());
+    let mut names = Vec::with_capacity(map.len());
+    for (raw_k, raw_v) in map {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.is_empty() || k.len() > 64 {
+            return Err(format!(
+                "XYZ_INVALID_CUSTOM_HEADER: 请求头名称 `{k}` 为空或超过 64 字节。"
+            ));
+        }
+        if v.len() > 512 {
+            return Err(format!(
+                "XYZ_INVALID_CUSTOM_HEADER: 请求头 `{k}` 的值超过 512 字节上限。"
+            ));
+        }
+        if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+            return Err(format!(
+                "XYZ_INVALID_CUSTOM_HEADER: 请求头 `{k}` 包含非法控制字符。"
+            ));
+        }
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "proxy-authorization"
+                | "proxy-connection"
+        ) {
+            return Err(format!(
+                "XYZ_INVALID_CUSTOM_HEADER: 出于安全与传输协议保护，禁止覆盖 `{k}` 请求头。"
+            ));
+        }
+        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+            format!("XYZ_INVALID_CUSTOM_HEADER: 请求头名称 `{k}` 不符合 HTTP 规范。")
+        })?;
+        let val = reqwest::header::HeaderValue::from_str(v).map_err(|_| {
+            format!("XYZ_INVALID_CUSTOM_HEADER: 请求头 `{k}` 包含无效 HTTP 值字符。")
+        })?;
+        names.push(k.to_owned());
+        parsed.push((name, val));
+    }
+    names.sort();
+    names.dedup();
+    Ok((parsed, names))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum XyzTileFetchOutcome {
     Ok(Vec<u8>),
@@ -1030,10 +2537,20 @@ pub(crate) enum XyzTileFetchOutcome {
     TransientError,
 }
 
+#[cfg(test)]
 fn fetch_xyz_tile_bytes(
     client: &reqwest::blocking::Client,
     url: &str,
     abort_flag: &std::sync::atomic::AtomicBool,
+) -> XyzTileFetchOutcome {
+    fetch_xyz_tile_bytes_with_headers(client, url, abort_flag, None)
+}
+
+fn fetch_xyz_tile_bytes_with_headers(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    abort_flag: &std::sync::atomic::AtomicBool,
+    custom_headers: Option<&[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
 ) -> XyzTileFetchOutcome {
     let mut had_error = false;
     let is_tianditu = is_tianditu_host(url);
@@ -1056,6 +2573,11 @@ fn fetch_xyz_tile_bytes(
                 "image/avif,image/webp,image/apng,image/png,image/jpeg,image/*,*/*;q=0.8",
             );
         }
+        if let Some(hdrs) = custom_headers {
+            for (name, val) in hdrs {
+                req_builder = req_builder.header(name, val.clone());
+            }
+        }
         match req_builder.send() {
             Ok(resp) => {
                 let code = resp.status().as_u16();
@@ -1069,10 +2591,11 @@ fn fetch_xyz_tile_bytes(
                     return XyzTileFetchOutcome::NotFoundOrEmpty;
                 }
                 if resp.status().is_success() {
-                    match resp.bytes() {
-                        Ok(bytes) if !bytes.is_empty() => {
+                    const MAX_XYZ_TILE_BYTES: u64 = 16 * 1024 * 1024;
+                    match read_bounded_http_bytes(resp, MAX_XYZ_TILE_BYTES, "XYZ_TILE_FETCH") {
+                        Ok(bytes) => {
                             if is_valid_tile_image_bytes(&bytes) {
-                                return XyzTileFetchOutcome::Ok(bytes.to_vec());
+                                return XyzTileFetchOutcome::Ok(bytes);
                             }
                             let classified = classify_non_image_tile_response(url, &bytes);
                             if matches!(classified, XyzTileFetchOutcome::Forbidden(_)) {
@@ -1080,7 +2603,9 @@ fn fetch_xyz_tile_bytes(
                             }
                             had_error = true;
                         }
-                        Ok(_) => return XyzTileFetchOutcome::NotFoundOrEmpty,
+                        Err(err) if err.contains("empty body") => {
+                            return XyzTileFetchOutcome::NotFoundOrEmpty;
+                        }
                         Err(_) => {
                             had_error = true;
                         }
@@ -2172,11 +3697,10 @@ fn gee_fetch_band_names_for_expr(
     let status = resp.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let body = resp.text().unwrap_or_default();
+        let body = read_bounded_utf8_text(resp, 1024 * 1024, "GEE_EXPR_ERR").unwrap_or_default();
         return Err((code, extract_gee_http_error_summary(&body)));
     }
-    let val: Value = resp
-        .json()
+    let val: Value = read_bounded_json_value(resp, 16 * 1024 * 1024, "GEE_EXPR_BANDS")
         .map_err(|e| (200u16, format!("解析波段元数据失败: {e}")))?;
     let bands = val["result"]
         .as_array()
@@ -2295,9 +3819,9 @@ pub(crate) fn resolve_gee_bearer_token(
                 resp.status()
             ));
         }
-        let tok_json: Value = resp
-            .json()
-            .map_err(|err| format!("GEE_OAUTH_REFRESH_FAILED: 解析 Token 响应失败 ({err})"))?;
+        let tok_json: Value =
+            read_bounded_json_value(resp, 4 * 1024 * 1024, "GEE_OAUTH_REFRESH")
+                .map_err(|err| format!("GEE_OAUTH_REFRESH_FAILED: 解析 Token 响应失败 ({err})"))?;
         return tok_json["access_token"]
             .as_str()
             .map(str::trim)
@@ -2349,8 +3873,7 @@ pub(crate) fn resolve_gee_bearer_token(
             resp.status()
         ));
     }
-    let tok_json: Value = resp
-        .json()
+    let tok_json: Value = read_bounded_json_value(resp, 4 * 1024 * 1024, "GEE_SA_TOKEN")
         .map_err(|err| format!("GEE_SA_TOKEN_EXCHANGE_FAILED: 解析 Token 响应失败 ({err})"))?;
     tok_json["access_token"]
         .as_str()
@@ -2360,19 +3883,182 @@ pub(crate) fn resolve_gee_bearer_token(
         .ok_or_else(|| "GEE_SA_TOKEN_EXCHANGE_FAILED: OAuth2 响应中未包含 access_token".to_owned())
 }
 
-const MAX_SCIENCE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+pub const MAX_SCIENCE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
-fn stream_http_to_file_verified(
-    mut resp: reqwest::blocking::Response,
-    out_file: &Path,
-    max_bytes: u64,
+static SCIENCE_TMP_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn validate_science_http_headers(
+    resp: &reqwest::blocking::Response,
     context_tag: &str,
-) -> Result<u64, String> {
-    use std::io::{Read, Write};
+    expect_binary: bool,
+) -> Result<(), String> {
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("{context_tag}: HTTP {status}"));
     }
+    if let Some(ct_val) = resp.headers().get(reqwest::header::CONTENT_TYPE) {
+        if let Ok(ct_str) = ct_val.to_str() {
+            let ct = ct_str
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let is_html = ct == "text/html" || ct == "application/xhtml+xml";
+            if is_html {
+                return Err(format!("{context_tag}: UNEXPECTED_CONTENT_TYPE ({ct})"));
+            }
+            if expect_binary && !ct.is_empty() {
+                let allowed_binary = ct == "application/octet-stream"
+                    || ct == "application/zip"
+                    || ct == "application/gzip"
+                    || ct == "application/geo+tiff"
+                    || ct == "application/geotiff"
+                    || ct == "application/tiff"
+                    || ct == "application/netcdf"
+                    || ct == "application/parquet"
+                    || ct.starts_with("application/x-")
+                    || ct.starts_with("application/hdf")
+                    || ct.starts_with("application/grib")
+                    || ct.starts_with("application/vnd.")
+                    || ct.starts_with("binary/")
+                    || matches!(
+                        ct.as_str(),
+                        "image/tiff" | "image/geotiff" | "image/png" | "image/jpeg" | "image/webp"
+                    );
+                if !allowed_binary {
+                    return Err(format!("{context_tag}: UNEXPECTED_CONTENT_TYPE ({ct})"));
+                }
+            }
+        }
+    }
+    if expect_binary {
+        if let Some(ce_val) = resp.headers().get(reqwest::header::CONTENT_ENCODING) {
+            if let Ok(ce_str) = ce_val.to_str() {
+                let ce = ce_str.trim().to_ascii_lowercase();
+                if !ce.is_empty() && ce != "identity" {
+                    return Err(format!("{context_tag}: UNEXPECTED_CONTENT_ENCODING ({ce})"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_replace_file(
+    src: &Path,
+    dest: &Path,
+    context_tag: &str,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dest).map_err(|e| format!("{context_tag}: RENAME_FAILED ({e})"))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_wide: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("{context_tag}: RENAME_FAILED (MoveFileExW)"));
+        }
+        Ok(())
+    }
+}
+
+fn create_unique_temp_file_exclusive(
+    final_path: &Path,
+    context_tag: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let parent = final_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{context_tag}: 目标路径缺少父目录"))?;
+    if fs::symlink_metadata(parent)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!(
+            "{context_tag}: UNSAFE_OUTPUT_DIR (拒绝写入符号链接目录)"
+        ));
+    }
+    if fs::symlink_metadata(final_path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!(
+            "{context_tag}: UNSAFE_OUTPUT_PATH (拒绝覆盖符号链接文件)"
+        ));
+    }
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("{context_tag}: CREATE_OUTPUT_DIR_FAILED ({e})"))?;
+
+    let base_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload");
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nonce = SCIENCE_TMP_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.{pid}.{nonce}.download.tmp"));
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{context_tag}: CREATE_TEMP_FILE_FAILED ({e})")),
+        }
+    }
+    Err(format!("{context_tag}: CREATE_TEMP_FILE_EXHAUSTED"))
+}
+
+pub(crate) fn stream_http_to_temp_and_promote_verified(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    expect_binary: bool,
+) -> Result<u64, String> {
+    stream_http_to_temp_and_promote_with_check(
+        resp,
+        dest,
+        max_bytes,
+        context_tag,
+        expect_binary,
+        |_, _| Ok(()),
+    )
+}
+
+fn stream_http_to_unique_temp_file(
+    mut resp: reqwest::blocking::Response,
+    target_hint: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    expect_binary: bool,
+) -> Result<(PathBuf, fs::File, u64), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    validate_science_http_headers(&resp, context_tag, expect_binary)?;
     let expected_len = resp.content_length();
     if let Some(cl) = expected_len {
         if cl == 0 {
@@ -2384,50 +4070,175 @@ fn stream_http_to_file_verified(
             ));
         }
     }
-    if let Some(parent) = out_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
+    let (tmp_path, mut file) = create_unique_temp_file_exclusive(target_hint, context_tag)?;
+    let stream_res: Result<u64, String> = (|| {
+        let mut buf = [0u8; 65536];
+        let mut written: u64 = 0;
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| format!("{context_tag}: 网络流读取中断 ({e})"))?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > max_bytes {
+                return Err(format!(
+                    "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {written} 超过单文件上限 {max_bytes} bytes)"
+                ));
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("{context_tag}: 写入磁盘失败 ({e})"))?;
+        }
+        file.flush()
+            .map_err(|e| format!("{context_tag}: 刷新文件缓冲失败 ({e})"))?;
+        if written == 0 {
+            return Err(format!("{context_tag}: 下载内容为空"));
+        }
+        if let Some(cl) = expected_len {
+            if written != cl {
+                return Err(format!(
+                    "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {written}/{cl} bytes)"
+                ));
+            }
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{context_tag}: 校验定位失败 ({e})"))?;
+        Ok(written)
+    })();
+
+    match stream_res {
+        Ok(written) => Ok((tmp_path, file, written)),
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
     }
-    let mut file =
-        fs::File::create(out_file).map_err(|e| format!("{context_tag}: 创建文件失败 ({e})"))?;
+}
+
+pub(crate) fn stream_http_to_temp_and_promote_with_check<F>(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    expect_binary: bool,
+    extra_check: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File, u64) -> Result<(), String>,
+{
+    use std::io::{Seek, SeekFrom};
+    let (tmp_path, mut file, written) =
+        stream_http_to_unique_temp_file(resp, dest, max_bytes, context_tag, expect_binary)?;
+    let check_res: Result<(), String> = (|| {
+        validate_open_science_file_by_path(&mut file, dest)
+            .map_err(|e| format!("{context_tag}: {e}"))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{context_tag}: 复核定位失败 ({e})"))?;
+        extra_check(&mut file, written)
+    })();
+
+    drop(file);
+    match check_res {
+        Ok(()) => {
+            if let Err(err) = atomic_replace_file(&tmp_path, dest, context_tag) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            Ok(written)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn read_bounded_http_bytes(
+    mut resp: reqwest::blocking::Response,
+    max_bytes: u64,
+    context_tag: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if let Some(cl) = resp.content_length() {
+        if cl == 0 {
+            return Err(format!("{context_tag}: empty body"));
+        }
+        if cl > max_bytes {
+            return Err(format!(
+                "{context_tag}: PAYLOAD_TOO_LARGE (Content-Length {cl} > {max_bytes})"
+            ));
+        }
+    }
+    let cap_hint = resp.content_length().unwrap_or(0).min(1024 * 1024) as usize;
+    let mut out = Vec::with_capacity(cap_hint);
     let mut buf = [0u8; 65536];
-    let mut written: u64 = 0;
     loop {
-        let n = resp.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(out_file);
-            format!("{context_tag}: 网络流读取中断 ({e})")
-        })?;
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("{context_tag}: read error: {e}"))?;
         if n == 0 {
             break;
         }
-        written += n as u64;
-        if written > max_bytes {
-            drop(file);
-            let _ = fs::remove_file(out_file);
+        if (out.len() as u64).saturating_add(n as u64) > max_bytes {
             return Err(format!(
-                "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {written} 超过单文件上限 {max_bytes} bytes)"
+                "{context_tag}: PAYLOAD_TOO_LARGE (> {max_bytes} bytes)"
             ));
         }
-        file.write_all(&buf[..n]).map_err(|e| {
-            let _ = fs::remove_file(out_file);
-            format!("{context_tag}: 写入磁盘失败 ({e})")
-        })?;
+        out.extend_from_slice(&buf[..n]);
     }
-    file.flush()
-        .map_err(|e| format!("{context_tag}: 刷新文件缓冲失败 ({e})"))?;
+    if out.is_empty() {
+        return Err(format!("{context_tag}: empty body"));
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_bounded_utf8_text(
+    resp: reqwest::blocking::Response,
+    max_bytes: u64,
+    context_tag: &str,
+) -> Result<String, String> {
+    let raw = read_bounded_http_bytes(resp, max_bytes, context_tag)?;
+    String::from_utf8(raw).map_err(|e| format!("{context_tag}: UTF-8 decode failed ({e})"))
+}
+
+pub(crate) fn read_bounded_json_value(
+    resp: reqwest::blocking::Response,
+    max_bytes: u64,
+    context_tag: &str,
+) -> Result<Value, String> {
+    let raw = read_bounded_http_bytes(resp, max_bytes, context_tag)?;
+    serde_json::from_slice(&raw).map_err(|e| format!("{context_tag}: JSON parse failed ({e})"))
+}
+
+pub(crate) fn write_bytes_atomic_exclusive(
+    dest: &Path,
+    data: &[u8],
+    context_tag: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let (tmp_path, mut file) = create_unique_temp_file_exclusive(dest, context_tag)?;
+    let write_res = (|| {
+        file.write_all(data)
+            .map_err(|e| format!("{context_tag}: write failed ({e})"))?;
+        file.flush()
+            .map_err(|e| format!("{context_tag}: flush failed ({e})"))
+    })();
     drop(file);
-    if written == 0 {
-        let _ = fs::remove_file(out_file);
-        return Err(format!("{context_tag}: 下载内容为空"));
-    }
-    if let Some(cl) = expected_len {
-        if written != cl {
-            let _ = fs::remove_file(out_file);
-            return Err(format!(
-                "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {written}/{cl} bytes)"
-            ));
+    match write_res {
+        Ok(()) => {
+            if let Err(err) = atomic_replace_file(&tmp_path, dest, context_tag) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
         }
     }
-    Ok(written)
 }
 
 fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
@@ -2861,42 +4672,28 @@ fn execute_gem15_public_gcs_query(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("GEM15"));
-        fs::create_dir_all(&out_dir).map_err(|e| {
-            format!(
-                "CREATE_OUTPUT_DIR_FAILED ({}): {e}",
-                out_dir.to_string_lossy()
-            )
-        })?;
         let dest = out_dir.join(&fname);
-        if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
             already_exists = true;
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+            downloaded_bytes = existing_len;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
+            let allow_loopback =
+                cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+            let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+            validate_public_https_url_and_resolved_ips(&dl_url, allow_loopback, using_proxy)?;
             let dl_client = build_download_http_client(app_data_dir)?;
             let resp = http_get_with_retry(&dl_client, &dl_url, None, 3)
                 .map_err(|e| format!("GEM15_DOWNLOAD_FAILED ({dl_url}): {e}"))?
                 .error_for_status()
                 .map_err(|e| format!("GEM15_HTTP_ERROR ({dl_url}): {e}"))?;
-            let tmp_path = out_dir.join(format!("{fname}.download.tmp"));
-            let _ = fs::remove_file(&tmp_path);
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_temp_and_promote_verified(
                 resp,
-                &tmp_path,
+                &dest,
                 2 * 1024 * 1024 * 1024,
                 &format!("GEM15_DOWNLOAD ({item_id})"),
+                true,
             )?;
-            let head = read_prefix_bytes(&tmp_path, 8)?;
-            if !is_valid_tiff_magic(&head) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "GEM15_INVALID_TIFF: 下载的 {item_id} 非有效 GeoTIFF 文件"
-                ));
-            }
-            fs::rename(&tmp_path, &dest).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                format!("RENAME_FAILED: {e}")
-            })?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         }
@@ -2978,16 +4775,18 @@ fn resolve_mpc_tilejson_template(
     let mut last_stac_err = String::new();
     for attempt in 0..3 {
         match client.post(&search_url).json(&search_body).send() {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
-                Ok(v) => {
-                    stac_resp_opt = Some(v);
-                    break;
+            Ok(resp) if resp.status().is_success() => {
+                match read_bounded_json_value(resp, 16 * 1024 * 1024, "MPC_STAC_TILEJSON") {
+                    Ok(v) => {
+                        stac_resp_opt = Some(v);
+                        break;
+                    }
+                    Err(e) => {
+                        last_stac_err =
+                            format!("MPC_STAC_TILEJSON_SEARCH_PARSE_FAILED ({collection}): {e}")
+                    }
                 }
-                Err(e) => {
-                    last_stac_err =
-                        format!("MPC_STAC_TILEJSON_SEARCH_PARSE_FAILED ({collection}): {e}")
-                }
-            },
+            }
             Ok(resp) => {
                 last_stac_err = format!(
                     "MPC_STAC_TILEJSON_SEARCH_HTTP_ERROR ({collection}): HTTP {}",
@@ -3051,13 +4850,17 @@ fn resolve_mpc_tilejson_template(
         )
     };
 
-    let tj_json: Value = client
+    let allow_loopback = read_loopback_mpc_base_url(app_data_dir).is_some();
+    let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+    validate_public_https_url_and_resolved_ips(&tilejson_url, allow_loopback, using_proxy)?;
+
+    let tj_resp = client
         .get(&tilejson_url)
         .send()
         .map_err(|e| format!("MPC_TILEJSON_FETCH_FAILED ({tilejson_url}): {e}"))?
         .error_for_status()
-        .map_err(|e| format!("MPC_TILEJSON_HTTP_ERROR ({tilejson_url}): {e}"))?
-        .json()
+        .map_err(|e| format!("MPC_TILEJSON_HTTP_ERROR ({tilejson_url}): {e}"))?;
+    let tj_json: Value = read_bounded_json_value(tj_resp, 16 * 1024 * 1024, "MPC_TILEJSON")
         .map_err(|e| format!("MPC_TILEJSON_PARSE_FAILED ({tilejson_url}): {e}"))?;
 
     let tile_tpl = tj_json["tiles"]
@@ -3068,6 +4871,11 @@ fn resolve_mpc_tilejson_template(
         .filter(|s| s.contains("{z}/{x}/{y}"))
         .ok_or_else(|| format!("MPC_TILEJSON_MISSING_TILES_ARRAY ({tilejson_url})"))?
         .to_owned();
+    let probe_tile_url = tile_tpl
+        .replace("{z}", "0")
+        .replace("{x}", "0")
+        .replace("{y}", "0");
+    validate_public_https_url_and_resolved_ips(&probe_tile_url, allow_loopback, using_proxy)?;
 
     Ok((tile_tpl, item_id.to_owned()))
 }
@@ -3189,39 +4997,1280 @@ pub(crate) fn parse_bhoonidhi_orbit_direction(
     infer_orbit_direction_from_granule_id(granule_id)
 }
 
-fn existing_valid_science_file_bytes(path: &Path) -> Option<u64> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() <= 64 {
-        return None;
+pub(crate) fn validate_tiff_structure_file(file: &mut fs::File) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("TIFF_STAT_FAILED: {e}"))?
+        .len();
+    if file_len < 16 {
+        return Err("INVALID_TIFF_STRUCTURE: 文件过短 (< 16 bytes)".to_owned());
     }
-    let head = {
-        use std::io::Read;
-        let mut f = fs::File::open(path).ok()?;
-        let mut buf = [0u8; 256];
-        let n = f.read(&mut buf).ok()?;
-        buf[..n].to_vec()
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("TIFF_SEEK_FAILED: {e}"))?;
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head)
+        .map_err(|e| format!("TIFF_HEAD_READ_FAILED: {e}"))?;
+
+    let little_endian = match &head[0..4] {
+        [0x49, 0x49, 0x2A, 0x00] => (true, false),
+        [0x4D, 0x4D, 0x00, 0x2A] => (false, false),
+        [0x49, 0x49, 0x2B, 0x00] => (true, true),
+        [0x4D, 0x4D, 0x00, 0x2B] => (false, true),
+        _ => return Err("INVALID_TIFF_MAGIC: 缺少 TIFF/BigTIFF 文件头".to_owned()),
     };
-    let sample = String::from_utf8_lossy(&head)
+    let (le, is_bigtiff) = little_endian;
+    let read_u16 = |b: &[u8]| -> u16 {
+        if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let read_u32 = |b: &[u8]| -> u32 {
+        if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    let read_u64 = |b: &[u8]| -> u64 {
+        if le {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        } else {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        }
+    };
+
+    let read_array_u64 = |f: &mut fs::File,
+                          ty: u16,
+                          count: u64,
+                          val_bytes: &[u8],
+                          inline_cap: usize|
+     -> Result<Vec<u64>, String> {
+        let elem_sz: u64 = match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            16 | 17 | 18 => 8,
+            _ => return Err(format!("INVALID_TIFF_FIELD_TYPE: {ty}")),
+        };
+        let total_sz = count
+            .checked_mul(elem_sz)
+            .ok_or_else(|| "INVALID_TIFF_TAG_SIZE".to_owned())?;
+        if count > 2_000_000 {
+            return Err("INVALID_TIFF_ENTRY_COUNT: strip/tile 数组过大".to_owned());
+        }
+        let raw_buf = if total_sz <= inline_cap as u64 {
+            val_bytes[..total_sz as usize].to_vec()
+        } else {
+            let ptr_off = if inline_cap == 4 {
+                u64::from(read_u32(val_bytes))
+            } else {
+                read_u64(val_bytes)
+            };
+            let end_off = ptr_off
+                .checked_add(total_sz)
+                .ok_or_else(|| "INVALID_TIFF_TAG_OVERFLOW".to_owned())?;
+            if end_off > file_len {
+                return Err(format!(
+                    "TRUNCATED_TIFF_TABLE: 偏移表超出文件末尾 ({end_off} > {file_len})"
+                ));
+            }
+            f.seek(SeekFrom::Start(ptr_off))
+                .map_err(|e| format!("TIFF_TABLE_SEEK_FAILED: {e}"))?;
+            let mut buf = vec![0u8; total_sz as usize];
+            f.read_exact(&mut buf)
+                .map_err(|_| "TRUNCATED_TIFF_TABLE_READ".to_owned())?;
+            buf
+        };
+        let mut out = Vec::with_capacity(count as usize);
+        for chunk in raw_buf.chunks_exact(elem_sz as usize) {
+            let v = match elem_sz {
+                1 => u64::from(chunk[0]),
+                2 => u64::from(read_u16(chunk)),
+                4 => u64::from(read_u32(chunk)),
+                8 => read_u64(chunk),
+                _ => 0,
+            };
+            out.push(v);
+        }
+        Ok(out)
+    };
+
+    let mut ifd_offset = if is_bigtiff {
+        if read_u16(&head[4..6]) != 8 || read_u16(&head[6..8]) != 0 {
+            return Err("INVALID_BIGTIFF_HEADER".to_owned());
+        }
+        read_u64(&head[8..16])
+    } else {
+        u64::from(read_u32(&head[4..8]))
+    };
+
+    if ifd_offset == 0 {
+        return Err("INVALID_TIFF_IFD: 首个 IFD 偏移为 0".to_owned());
+    }
+    let mut visited_ifds = 0usize;
+    let mut seen_ifds = std::collections::HashSet::new();
+    let mut ifd0_has_chunks = false;
+    let mut any_ifd_missing_dims = false;
+    while ifd_offset != 0 && visited_ifds < 64 {
+        if !seen_ifds.insert(ifd_offset) {
+            return Err("INVALID_TIFF_IFD_CYCLE".to_owned());
+        }
+        visited_ifds += 1;
+        let (entry_count, entry_size, header_len, inline_cap) = if is_bigtiff {
+            if ifd_offset.saturating_add(16) > file_len {
+                return Err("TRUNCATED_BIGTIFF_IFD".to_owned());
+            }
+            file.seek(SeekFrom::Start(ifd_offset))
+                .map_err(|e| format!("TIFF_IFD_SEEK_FAILED: {e}"))?;
+            let mut cnt_buf = [0u8; 8];
+            file.read_exact(&mut cnt_buf)
+                .map_err(|_| "TRUNCATED_BIGTIFF_IFD_COUNT".to_owned())?;
+            (read_u64(&cnt_buf), 20_u64, 8_u64, 8_usize)
+        } else {
+            if ifd_offset.saturating_add(6) > file_len {
+                return Err("TRUNCATED_TIFF_IFD".to_owned());
+            }
+            file.seek(SeekFrom::Start(ifd_offset))
+                .map_err(|e| format!("TIFF_IFD_SEEK_FAILED: {e}"))?;
+            let mut cnt_buf = [0u8; 2];
+            file.read_exact(&mut cnt_buf)
+                .map_err(|_| "TRUNCATED_TIFF_IFD_COUNT".to_owned())?;
+            (u64::from(read_u16(&cnt_buf)), 12_u64, 2_u64, 4_usize)
+        };
+        if entry_count == 0 || entry_count > 4096 {
+            return Err("INVALID_TIFF_IFD_ENTRY_COUNT".to_owned());
+        }
+        let next_ptr_size = if is_bigtiff { 8_u64 } else { 4_u64 };
+        let ifd_bytes = entry_count
+            .checked_mul(entry_size)
+            .and_then(|s| s.checked_add(header_len + next_ptr_size))
+            .ok_or_else(|| "INVALID_TIFF_IFD_OVERFLOW".to_owned())?;
+        if ifd_offset.saturating_add(ifd_bytes) > file_len {
+            return Err(format!(
+                "TRUNCATED_TIFF_IFD_BODY: IFD 超出文件末尾 ({} > {file_len})",
+                ifd_offset.saturating_add(ifd_bytes)
+            ));
+        }
+        let entries_len = (entry_count * entry_size) as usize;
+        let mut ifd_buf = vec![0u8; entries_len + next_ptr_size as usize];
+        file.read_exact(&mut ifd_buf)
+            .map_err(|_| "TRUNCATED_TIFF_IFD_ENTRIES".to_owned())?;
+
+        let mut image_width: Option<u64> = None;
+        let mut image_length: Option<u64> = None;
+        let mut strip_offsets: Option<(u16, u64, &[u8])> = None;
+        let mut strip_counts: Option<(u16, u64, &[u8])> = None;
+        let mut tile_offsets: Option<(u16, u64, &[u8])> = None;
+        let mut tile_counts: Option<(u16, u64, &[u8])> = None;
+
+        for idx in 0..entry_count as usize {
+            let e = &ifd_buf[idx * entry_size as usize..(idx + 1) * entry_size as usize];
+            let tag = read_u16(&e[0..2]);
+            let ty = read_u16(&e[2..4]);
+            let (cnt, val_slice) = if is_bigtiff {
+                (read_u64(&e[4..12]), &e[12..20])
+            } else {
+                (u64::from(read_u32(&e[4..8])), &e[8..12])
+            };
+            match tag {
+                256 => {
+                    if cnt == 1 && matches!(ty, 3 | 4 | 16) {
+                        let vals = read_array_u64(file, ty, cnt, val_slice, inline_cap)?;
+                        if let Some(&w) = vals.first().filter(|&&v| v > 0) {
+                            image_width = Some(w);
+                        }
+                    }
+                }
+                257 => {
+                    if cnt == 1 && matches!(ty, 3 | 4 | 16) {
+                        let vals = read_array_u64(file, ty, cnt, val_slice, inline_cap)?;
+                        if let Some(&h) = vals.first().filter(|&&v| v > 0) {
+                            image_length = Some(h);
+                        }
+                    }
+                }
+                273 => strip_offsets = Some((ty, cnt, val_slice)),
+                279 => strip_counts = Some((ty, cnt, val_slice)),
+                324 => tile_offsets = Some((ty, cnt, val_slice)),
+                325 => tile_counts = Some((ty, cnt, val_slice)),
+                _ => {}
+            }
+        }
+        let mut ifd_has_chunks = false;
+        for (offs_opt, cnts_opt) in [(strip_offsets, strip_counts), (tile_offsets, tile_counts)] {
+            if let (Some((o_ty, o_cnt, o_val)), Some((c_ty, c_cnt, c_val))) = (offs_opt, cnts_opt) {
+                let offs = read_array_u64(file, o_ty, o_cnt, o_val, inline_cap)?;
+                let cnts = read_array_u64(file, c_ty, c_cnt, c_val, inline_cap)?;
+                if offs.len() != cnts.len() {
+                    return Err("INVALID_TIFF_CHUNK_TABLE_LEN".to_owned());
+                }
+                let mut has_nonzero_chunk = false;
+                for cnt in &cnts {
+                    if *cnt > 0 {
+                        has_nonzero_chunk = true;
+                        break;
+                    }
+                }
+                if !offs.is_empty() && has_nonzero_chunk {
+                    ifd_has_chunks = true;
+                }
+                for (off, cnt) in offs.into_iter().zip(cnts.into_iter()) {
+                    if cnt > 0 {
+                        let end = off
+                            .checked_add(cnt)
+                            .ok_or_else(|| "INVALID_TIFF_DATA_OVERFLOW".to_owned())?;
+                        if end > file_len {
+                            return Err(format!(
+                                "TRUNCATED_TIFF_DATA: 栅格块数据越界 ({end} > {file_len})"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if image_width.is_none() || image_length.is_none() {
+            any_ifd_missing_dims = true;
+        }
+        if visited_ifds == 1 && ifd_has_chunks && image_width.is_some() && image_length.is_some() {
+            ifd0_has_chunks = true;
+        }
+        let next_slice = &ifd_buf[entries_len..];
+        ifd_offset = if is_bigtiff {
+            read_u64(next_slice)
+        } else {
+            u64::from(read_u32(next_slice))
+        };
+    }
+    if ifd_offset != 0 {
+        return Err("INVALID_TIFF_IFD_DEPTH_EXCEEDED".to_owned());
+    }
+    if any_ifd_missing_dims {
+        return Err("INVALID_TIFF_MISSING_DIMENSIONS".to_owned());
+    }
+    if visited_ifds == 0 || !ifd0_has_chunks {
+        return Err("INVALID_TIFF_NO_RASTER_CHUNKS".to_owned());
+    }
+    Ok(file_len)
+}
+
+pub(crate) fn validate_zip_structure_file(file: &mut fs::File) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("ZIP_STAT_FAILED: {e}"))?
+        .len();
+    if file_len < 22 {
+        return Err("INVALID_ZIP_STRUCTURE: 文件过短 (< 22 bytes)".to_owned());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("ZIP_SEEK_FAILED: {e}"))?;
+    let mut head = [0u8; 4];
+    file.read_exact(&mut head)
+        .map_err(|e| format!("ZIP_HEAD_READ_FAILED: {e}"))?;
+    if &head != b"PK\x03\x04" && &head != b"PK\x05\x06" {
+        return Err("INVALID_ZIP_MAGIC: 缺少 PK ZIP 文件头".to_owned());
+    }
+
+    let tail_len = file_len.min(65_557);
+    let tail_start = file_len - tail_len;
+    file.seek(SeekFrom::Start(tail_start))
+        .map_err(|e| format!("ZIP_TAIL_SEEK_FAILED: {e}"))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail)
+        .map_err(|_| "TRUNCATED_ZIP_TAIL".to_owned())?;
+
+    let mut found_eocd: Option<(u64, u16, u32, u32)> = None;
+    if tail.len() >= 22 {
+        for rel in (0..=tail.len() - 22).rev() {
+            if &tail[rel..rel + 4] == b"PK\x05\x06" {
+                let comment_len = u16::from_le_bytes([tail[rel + 20], tail[rel + 21]]) as usize;
+                if rel + 22 + comment_len == tail.len() {
+                    let entries = u16::from_le_bytes([tail[rel + 10], tail[rel + 11]]);
+                    let cd_size = u32::from_le_bytes([
+                        tail[rel + 12],
+                        tail[rel + 13],
+                        tail[rel + 14],
+                        tail[rel + 15],
+                    ]);
+                    let cd_offset = u32::from_le_bytes([
+                        tail[rel + 16],
+                        tail[rel + 17],
+                        tail[rel + 18],
+                        tail[rel + 19],
+                    ]);
+                    found_eocd = Some((tail_start + rel as u64, entries, cd_size, cd_offset));
+                    break;
+                }
+            }
+        }
+    }
+    let (eocd_abs, entries16, cd_size32, cd_offset32) =
+        found_eocd.ok_or_else(|| "TRUNCATED_ZIP_EOCD: 缺少 ZIP 中央目录结束标记".to_owned())?;
+
+    let (cd_size, cd_offset, total_entries) =
+        if entries16 == u16::MAX || cd_size32 == u32::MAX || cd_offset32 == u32::MAX {
+            if eocd_abs < 20 {
+                return Err("INVALID_ZIP64_LOCATOR".to_owned());
+            }
+            file.seek(SeekFrom::Start(eocd_abs - 20))
+                .map_err(|e| format!("ZIP64_SEEK_FAILED: {e}"))?;
+            let mut loc = [0u8; 20];
+            file.read_exact(&mut loc)
+                .map_err(|_| "TRUNCATED_ZIP64_LOCATOR".to_owned())?;
+            if &loc[0..4] != b"PK\x06\x07" {
+                return Err("INVALID_ZIP64_LOCATOR_MAGIC".to_owned());
+            }
+            let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap());
+            if z64_off.saturating_add(56) > eocd_abs {
+                return Err("TRUNCATED_ZIP64_EOCD".to_owned());
+            }
+            file.seek(SeekFrom::Start(z64_off))
+                .map_err(|e| format!("ZIP64_EOCD_SEEK_FAILED: {e}"))?;
+            let mut rec = [0u8; 56];
+            file.read_exact(&mut rec)
+                .map_err(|_| "TRUNCATED_ZIP64_EOCD_READ".to_owned())?;
+            if &rec[0..4] != b"PK\x06\x06" {
+                return Err("INVALID_ZIP64_EOCD_MAGIC".to_owned());
+            }
+            let entries64 = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+            let sz64 = u64::from_le_bytes(rec[40..48].try_into().unwrap());
+            let off64 = u64::from_le_bytes(rec[48..56].try_into().unwrap());
+            (sz64, off64, entries64)
+        } else {
+            (
+                u64::from(cd_size32),
+                u64::from(cd_offset32),
+                u64::from(entries16),
+            )
+        };
+
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "INVALID_ZIP_CD_OVERFLOW".to_owned())?;
+    if cd_end > eocd_abs {
+        return Err("TRUNCATED_ZIP_CENTRAL_DIR: 中央目录超出文件边界".to_owned());
+    }
+    if total_entries > 2_000_000 {
+        return Err("INVALID_ZIP_ENTRY_COUNT".to_owned());
+    }
+    let mut cd_pos = cd_offset;
+    for idx in 0..total_entries {
+        if cd_pos.checked_add(46).is_none_or(|e| e > cd_end) {
+            return Err("TRUNCATED_ZIP_CENTRAL_DIR_ENTRY".to_owned());
+        }
+        file.seek(SeekFrom::Start(cd_pos))
+            .map_err(|e| format!("ZIP_CD_SEEK_FAILED: {e}"))?;
+        let mut cd_hdr = [0u8; 46];
+        file.read_exact(&mut cd_hdr)
+            .map_err(|_| "TRUNCATED_ZIP_CD_ENTRY_READ".to_owned())?;
+        if &cd_hdr[0..4] != b"PK\x01\x02" {
+            return Err("INVALID_ZIP_CENTRAL_DIR_MAGIC".to_owned());
+        }
+        let comp_sz32 = u32::from_le_bytes(cd_hdr[20..24].try_into().unwrap());
+        let uncomp_sz32 = u32::from_le_bytes(cd_hdr[24..28].try_into().unwrap());
+        let name_len = u64::from(u16::from_le_bytes(cd_hdr[28..30].try_into().unwrap()));
+        let extra_len = u64::from(u16::from_le_bytes(cd_hdr[30..32].try_into().unwrap()));
+        let comment_len = u64::from(u16::from_le_bytes(cd_hdr[32..34].try_into().unwrap()));
+        let lho32 = u32::from_le_bytes(cd_hdr[42..46].try_into().unwrap());
+
+        let extra_off = cd_pos + 46 + name_len;
+        let next_cd_pos = extra_off
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "INVALID_ZIP_CD_ENTRY_OVERFLOW".to_owned())?;
+        if next_cd_pos > cd_end {
+            return Err("TRUNCATED_ZIP_CD_ENTRY_FIELDS".to_owned());
+        }
+        let mut comp_sz = u64::from(comp_sz32);
+        let mut lho = u64::from(lho32);
+        if (lho32 == u32::MAX || comp_sz32 == u32::MAX) && extra_len <= 65_535 {
+            file.seek(SeekFrom::Start(extra_off))
+                .map_err(|e| format!("ZIP_EXTRA_SEEK_FAILED: {e}"))?;
+            let mut extra = vec![0u8; extra_len as usize];
+            file.read_exact(&mut extra)
+                .map_err(|_| "TRUNCATED_ZIP_EXTRA".to_owned())?;
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let tag = u16::from_le_bytes([extra[ep], extra[ep + 1]]);
+                let sz = u16::from_le_bytes([extra[ep + 2], extra[ep + 3]]) as usize;
+                ep += 4;
+                if ep + sz > extra.len() {
+                    break;
+                }
+                if tag == 0x0001 {
+                    let mut zp = ep;
+                    if uncomp_sz32 == u32::MAX && zp + 8 <= ep + sz {
+                        zp += 8;
+                    }
+                    if comp_sz32 == u32::MAX && zp + 8 <= ep + sz {
+                        comp_sz = u64::from_le_bytes(extra[zp..zp + 8].try_into().unwrap());
+                        zp += 8;
+                    }
+                    if lho32 == u32::MAX && zp + 8 <= ep + sz {
+                        lho = u64::from_le_bytes(extra[zp..zp + 8].try_into().unwrap());
+                    }
+                    break;
+                }
+                ep += sz;
+            }
+        }
+        let min_cd_member_end = lho
+            .checked_add(30)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(comp_sz));
+        if lho.checked_add(30).is_none_or(|e| e > cd_offset) {
+            return Err("INVALID_ZIP_LOCAL_HEADER_OFFSET".to_owned());
+        }
+        if min_cd_member_end.is_none_or(|e| e > cd_offset) {
+            return Err("INVALID_ZIP_MEMBER_DATA_BOUNDS".to_owned());
+        }
+        if idx < 128 || idx + 128 >= total_entries {
+            file.seek(SeekFrom::Start(lho))
+                .map_err(|e| format!("ZIP_LOCAL_SEEK_FAILED: {e}"))?;
+            let mut lfh = [0u8; 30];
+            file.read_exact(&mut lfh)
+                .map_err(|_| "TRUNCATED_ZIP_LOCAL_HEADER".to_owned())?;
+            if &lfh[0..4] != b"PK\x03\x04" {
+                return Err("INVALID_ZIP_LOCAL_HEADER_MAGIC".to_owned());
+            }
+            let lfh_name_len = u64::from(u16::from_le_bytes([lfh[26], lfh[27]]));
+            let lfh_extra_len = u64::from(u16::from_le_bytes([lfh[28], lfh[29]]));
+            let full_member_end = lho
+                .checked_add(30)
+                .and_then(|v| v.checked_add(lfh_name_len))
+                .and_then(|v| v.checked_add(lfh_extra_len))
+                .and_then(|v| v.checked_add(comp_sz));
+            if full_member_end.is_none_or(|e| e > cd_offset) {
+                return Err("INVALID_ZIP_MEMBER_DATA_BOUNDS".to_owned());
+            }
+        }
+        cd_pos = next_cd_pos;
+    }
+    if cd_pos != cd_end {
+        return Err("INVALID_ZIP_CENTRAL_DIR_END".to_owned());
+    }
+    Ok(file_len)
+}
+
+fn read_hdf5_var_uint(buf: &[u8], off: usize, sz: usize) -> Option<u64> {
+    let slice = buf.get(off..off.checked_add(sz)?)?;
+    match sz {
+        2 => Some(u64::from(u16::from_le_bytes([slice[0], slice[1]]))),
+        4 => Some(u64::from(u32::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3],
+        ]))),
+        8 => Some(u64::from_le_bytes(slice.try_into().unwrap())),
+        _ => None,
+    }
+}
+
+fn validate_tar_stream<R: std::io::Read>(reader: &mut R) -> Result<(), String> {
+    use std::io::Read;
+    let mut saw_member = false;
+    let mut hdr = [0u8; 512];
+    loop {
+        let mut read_so_far = 0usize;
+        while read_so_far < 512 {
+            let n = reader
+                .read(&mut hdr[read_so_far..])
+                .map_err(|e| format!("INVALID_TAR_READ: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_so_far += n;
+        }
+        if read_so_far == 0 {
+            break;
+        }
+        if read_so_far < 512 {
+            return Err("TRUNCATED_TAR_HEADER".to_owned());
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let chk_str = std::str::from_utf8(&hdr[148..156])
+            .map_err(|_| "INVALID_TAR_CHECKSUM_FIELD".to_owned())?
+            .trim_matches(|c: char| c == '\0' || c == ' ');
+        let expected_sum =
+            u32::from_str_radix(chk_str, 8).map_err(|_| "INVALID_TAR_CHECKSUM_PARSE".to_owned())?;
+        let mut actual_sum: u32 = 0;
+        for (i, &b) in hdr.iter().enumerate() {
+            actual_sum += if (148..156).contains(&i) {
+                32
+            } else {
+                u32::from(b)
+            };
+        }
+        if actual_sum != expected_sum {
+            return Err("INVALID_TAR_CHECKSUM_MISMATCH".to_owned());
+        }
+        let member_size: u64 = if (hdr[124] & 0x80) != 0 {
+            let mut v = u64::from(hdr[124] & 0x7F);
+            for &b in &hdr[125..136] {
+                v = (v << 8) | u64::from(b);
+            }
+            v
+        } else {
+            let sz_str = std::str::from_utf8(&hdr[124..136])
+                .map_err(|_| "INVALID_TAR_SIZE_FIELD".to_owned())?
+                .trim_matches(|c: char| c == '\0' || c == ' ');
+            if sz_str.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(sz_str, 8).map_err(|_| "INVALID_TAR_SIZE_PARSE".to_owned())?
+            }
+        };
+        let padded = member_size
+            .checked_add(511)
+            .map(|v| (v / 512) * 512)
+            .ok_or_else(|| "INVALID_TAR_MEMBER_OVERFLOW".to_owned())?;
+        let copied = std::io::copy(&mut reader.by_ref().take(padded), &mut std::io::sink())
+            .map_err(|e| format!("TRUNCATED_TAR_MEMBER_READ: {e}"))?;
+        if copied != padded {
+            return Err("TRUNCATED_TAR_MEMBER_DATA".to_owned());
+        }
+        saw_member = true;
+    }
+    if !saw_member {
+        return Err("INVALID_TAR_ARCHIVE_EMPTY".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_gzip_stream_file(file: &mut fs::File, is_tar_gzip: bool) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("GZIP_SEEK_FAILED: {e}"))?;
+    let mut decoder = flate2::read::GzDecoder::new(file);
+    let max_uncompressed: u64 = 24 * 1024 * 1024 * 1024;
+    if is_tar_gzip {
+        {
+            let mut limited = (&mut decoder).take(max_uncompressed);
+            validate_tar_stream(&mut limited)?;
+        }
+        let drained = std::io::copy(
+            &mut (&mut decoder).take(64 * 1024 * 1024),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| format!("TRUNCATED_OR_CORRUPT_TGZ: {e}"))?;
+        let _ = drained;
+        let mut extra_byte = [0u8; 1];
+        if decoder
+            .read(&mut extra_byte)
+            .map_err(|e| format!("TRUNCATED_OR_CORRUPT_TGZ: {e}"))?
+            > 0
+        {
+            return Err("TGZ_TRAILING_DATA_LIMIT_EXCEEDED".to_owned());
+        }
+    } else {
+        let mut buf = [0u8; 65536];
+        let mut total: u64 = 0;
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| format!("TRUNCATED_OR_CORRUPT_GZIP: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > max_uncompressed {
+                return Err("GZIP_UNCOMPRESSED_LIMIT_EXCEEDED".to_owned());
+            }
+        }
+        if total == 0 {
+            return Err("EMPTY_GZIP_PAYLOAD".to_owned());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_hdf4_structure_file(file: &mut fs::File) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("HDF4_STAT_FAILED: {e}"))?
+        .len();
+    if file_len < 10 {
+        return Err("TRUNCATED_OR_INVALID_HDF4: 文件过短 (< 10 bytes)".to_owned());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("HDF4_SEEK_FAILED: {e}"))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("HDF4_MAGIC_READ_FAILED: {e}"))?;
+    if magic != [0x0E, 0x03, 0x13, 0x01] {
+        return Err("INVALID_HDF4_MAGIC: 缺少 HDF4 文件头魔数".to_owned());
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut block_offset: u64 = 4;
+    for block_idx in 0..4096usize {
+        if !visited.insert(block_offset) {
+            return Err("INVALID_HDF4_DD_CYCLE: DD 块链存在循环引用".to_owned());
+        }
+        if block_offset < 4 || block_offset.checked_add(6).is_none_or(|e| e > file_len) {
+            return Err("TRUNCATED_HDF4_DD_HEADER".to_owned());
+        }
+        file.seek(SeekFrom::Start(block_offset))
+            .map_err(|e| format!("HDF4_DD_SEEK_FAILED: {e}"))?;
+        let mut hdr = [0u8; 6];
+        file.read_exact(&mut hdr)
+            .map_err(|_| "TRUNCATED_HDF4_DD_HEADER".to_owned())?;
+        let ndd = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+        let next_dd = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as u64;
+        if block_idx == 0 && ndd == 0 {
+            return Err("INVALID_HDF4_EMPTY_DD: 首个 DD 块条目数为 0".to_owned());
+        }
+        let entries_bytes = (ndd as u64)
+            .checked_mul(12)
+            .ok_or_else(|| "INVALID_HDF4_DD_LEN".to_owned())?;
+        let block_end = block_offset
+            .checked_add(6)
+            .and_then(|v| v.checked_add(entries_bytes))
+            .ok_or_else(|| "INVALID_HDF4_DD_OVERFLOW".to_owned())?;
+        if block_end > file_len {
+            return Err(format!(
+                "TRUNCATED_HDF4_DATA: DD 表超出文件长度 ({block_end} > {file_len})"
+            ));
+        }
+        if ndd > 0 {
+            let mut entries_buf = vec![0u8; entries_bytes as usize];
+            file.read_exact(&mut entries_buf)
+                .map_err(|_| "TRUNCATED_HDF4_DD_ENTRIES".to_owned())?;
+            for chunk in entries_buf.chunks_exact(12) {
+                let tag = u16::from_be_bytes([chunk[0], chunk[1]]);
+                let offset = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                let length = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                if tag != 1 && offset > 0 && offset != u32::MAX && length > 0 && length != u32::MAX
+                {
+                    let data_end = (offset as u64)
+                        .checked_add(length as u64)
+                        .ok_or_else(|| "INVALID_HDF4_DATA_OFFSET".to_owned())?;
+                    if data_end > file_len {
+                        return Err(format!(
+                            "TRUNCATED_HDF4_DATA: 数据段越界 ({data_end} > {file_len})"
+                        ));
+                    }
+                }
+            }
+        }
+        if next_dd == 0 {
+            return Ok(file_len);
+        }
+        block_offset = next_dd;
+    }
+    Err("INVALID_HDF4_DD_CHAIN_LIMIT".to_owned())
+}
+
+pub(crate) fn validate_open_science_file_by_path(
+    file: &mut fs::File,
+    path: &Path,
+) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("SCIENCE_STAT_FAILED: {e}"))?
+        .len();
+    if file_len == 0 {
+        return Err("EMPTY_SCIENCE_FILE: 文件长度为 0".to_owned());
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("SCIENCE_SEEK_FAILED: {e}"))?;
+    let mut head = [0u8; 256];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("SCIENCE_HEAD_READ_FAILED: {e}"))?;
+    let head = &head[..n];
+    let sample = String::from_utf8_lossy(head)
         .trim_start()
         .to_ascii_lowercase();
-    if sample.starts_with("<!doctype") || sample.starts_with("<html") {
-        return None;
+    if sample.starts_with("<!doctype")
+        || sample.starts_with("<html")
+        || sample.starts_with("<error")
+    {
+        return Err("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD".to_owned());
     }
+    let fname_lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "tif" || ext == "tiff" {
-        let valid_tiff = head.starts_with(b"II*\0")
-            || head.starts_with(b"MM\0*")
-            || head.starts_with(b"II+\0")
-            || head.starts_with(b"MM\0+");
-        if !valid_tiff {
-            return None;
+    match ext.as_str() {
+        "tif" | "tiff" => validate_tiff_structure_file(file),
+        "zip" => validate_zip_structure_file(file),
+        "nc" | "h5" | "he5" | "hdf" => {
+            if ext == "hdf" && head.starts_with(&[0x0E, 0x03, 0x13, 0x01]) {
+                return validate_hdf4_structure_file(file);
+            }
+            if file_len < 64 || !is_valid_netcdf_or_hdf5_magic(head) {
+                return Err(
+                    "TRUNCATED_OR_INVALID_NETCDF_HDF5: 文件过小或缺少 NetCDF/HDF5/HDF4 魔数"
+                        .to_owned(),
+                );
+            }
+            if head.starts_with(&[0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a]) {
+                let ver = *head.get(8).unwrap_or(&255);
+                if ver > 3 || n < 32 {
+                    return Err("INVALID_HDF5_SUPERBLOCK".to_owned());
+                }
+                let (sz_off, sz_len, eof_pos) = if ver <= 1 {
+                    let off_pos = if ver == 0 { 24usize } else { 28usize };
+                    let so = *head.get(13).unwrap_or(&0) as usize;
+                    let sl = *head.get(14).unwrap_or(&0) as usize;
+                    (so, sl, off_pos + 2 * so)
+                } else {
+                    let so = *head.get(9).unwrap_or(&0) as usize;
+                    let sl = *head.get(10).unwrap_or(&0) as usize;
+                    (so, sl, 12usize + 2 * so)
+                };
+                if !matches!(sz_off, 2 | 4 | 8) || !matches!(sz_len, 2 | 4 | 8) {
+                    return Err("INVALID_HDF5_OFFSET_SIZES".to_owned());
+                }
+                let eof_addr = read_hdf5_var_uint(head, eof_pos, sz_off)
+                    .ok_or_else(|| "TRUNCATED_HDF5_SUPERBLOCK".to_owned())?;
+                if eof_addr < 48 || eof_addr > file_len {
+                    return Err(format!(
+                        "TRUNCATED_HDF5_DATA: EOF 地址越界 ({eof_addr} > {file_len})"
+                    ));
+                }
+            } else {
+                // NetCDF-3 / 64-bit / CDF-5: strictly validate version, dim/gatt/var tables, and variable data bounds
+                let ver_byte = *head.get(3).unwrap_or(&0);
+                if !matches!(ver_byte, 1 | 2 | 5) {
+                    return Err("INVALID_NETCDF_VERSION".to_owned());
+                }
+                let is_cdf5 = ver_byte == 5;
+                let is_64bit_offset = ver_byte == 2 || is_cdf5;
+                let hdr_cap = file_len.min(4 * 1024 * 1024) as usize;
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("NETCDF_SEEK_FAILED: {e}"))?;
+                let mut hdr = vec![0u8; hdr_cap];
+                file.read_exact(&mut hdr)
+                    .map_err(|_| "TRUNCATED_NETCDF_HEADER".to_owned())?;
+                let mut pos: usize = 4;
+                let read_u32_be = |buf: &[u8], p: &mut usize| -> Result<u32, String> {
+                    let s = buf
+                        .get(*p..p.checked_add(4).ok_or("INVALID_NETCDF_OFFSET")?)
+                        .ok_or("TRUNCATED_NETCDF_HEADER")?;
+                    *p += 4;
+                    Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+                };
+                let read_u64_be = |buf: &[u8], p: &mut usize| -> Result<u64, String> {
+                    let s = buf
+                        .get(*p..p.checked_add(8).ok_or("INVALID_NETCDF_OFFSET")?)
+                        .ok_or("TRUNCATED_NETCDF_HEADER")?;
+                    *p += 8;
+                    Ok(u64::from_be_bytes(s.try_into().unwrap()))
+                };
+                let read_cnt = |buf: &[u8], p: &mut usize| -> Result<u64, String> {
+                    if is_cdf5 {
+                        read_u64_be(buf, p)
+                    } else {
+                        Ok(u64::from(read_u32_be(buf, p)?))
+                    }
+                };
+                let skip_padded_str = |buf: &[u8], p: &mut usize| -> Result<(), String> {
+                    let slen = read_cnt(buf, p)?;
+                    if slen > 65_536 {
+                        return Err("INVALID_NETCDF_NAME_LEN".to_owned());
+                    }
+                    let padded = ((slen as usize + 3) / 4) * 4;
+                    let next = p.checked_add(padded).ok_or("INVALID_NETCDF_OFFSET")?;
+                    if next > buf.len() {
+                        return Err("TRUNCATED_NETCDF_HEADER".to_owned());
+                    }
+                    *p = next;
+                    Ok(())
+                };
+                let parse_att_list = |buf: &[u8], p: &mut usize| -> Result<(), String> {
+                    let tag = read_u32_be(buf, p)?;
+                    let cnt = read_cnt(buf, p)?;
+                    if tag == 0 && cnt == 0 {
+                        return Ok(());
+                    }
+                    if tag != 0x0000_000C || cnt > 65_536 {
+                        return Err("INVALID_NETCDF_ATT_LIST".to_owned());
+                    }
+                    for _ in 0..cnt {
+                        skip_padded_str(buf, p)?;
+                        let nc_type = read_u32_be(buf, p)?;
+                        let nelems = read_cnt(buf, p)?;
+                        let esize: u64 = match nc_type {
+                            1 | 2 | 7 => 1,
+                            3 | 8 => 2,
+                            4 | 5 | 9 => 4,
+                            6 | 10 | 11 => 8,
+                            _ => return Err("INVALID_NETCDF_ATT_TYPE".to_owned()),
+                        };
+                        let raw = nelems
+                            .checked_mul(esize)
+                            .and_then(|v| v.checked_add(3))
+                            .map(|v| (v / 4) * 4)
+                            .ok_or("INVALID_NETCDF_ATT_SIZE")?;
+                        let padded = usize::try_from(raw).map_err(|_| "INVALID_NETCDF_ATT_SIZE")?;
+                        let next = p.checked_add(padded).ok_or("INVALID_NETCDF_OFFSET")?;
+                        if next > buf.len() {
+                            return Err("TRUNCATED_NETCDF_ATT_DATA".to_owned());
+                        }
+                        *p = next;
+                    }
+                    Ok(())
+                };
+                // numrecs
+                let _numrecs = read_cnt(&hdr, &mut pos)?;
+                // dim_list
+                let dim_tag = read_u32_be(&hdr, &mut pos)?;
+                let dim_cnt = read_cnt(&hdr, &mut pos)?;
+                let mut unlim_dim_idx: Option<u64> = None;
+                if !(dim_tag == 0 && dim_cnt == 0) {
+                    if dim_tag != 0x0000_000A || dim_cnt > 65_536 {
+                        return Err("INVALID_NETCDF_HEADER_STRUCTURE".to_owned());
+                    }
+                    for d_idx in 0..dim_cnt {
+                        skip_padded_str(&hdr, &mut pos)?;
+                        let d_len = read_cnt(&hdr, &mut pos)?;
+                        if d_len == 0 {
+                            unlim_dim_idx = Some(d_idx);
+                        }
+                    }
+                }
+                // gatt_list
+                parse_att_list(&hdr, &mut pos)?;
+                // var_list
+                let var_tag = read_u32_be(&hdr, &mut pos)?;
+                let var_cnt = read_cnt(&hdr, &mut pos)?;
+                if !(var_tag == 0 && var_cnt == 0) {
+                    if var_tag != 0x0000_000B || var_cnt > 65_536 {
+                        return Err("INVALID_NETCDF_VAR_LIST".to_owned());
+                    }
+                    for _ in 0..var_cnt {
+                        skip_padded_str(&hdr, &mut pos)?;
+                        let ndims = read_cnt(&hdr, &mut pos)?;
+                        if ndims > 1024 {
+                            return Err("INVALID_NETCDF_VAR_NDIMS".to_owned());
+                        }
+                        let mut first_dimid: Option<u64> = None;
+                        for di in 0..ndims {
+                            let dimid = read_cnt(&hdr, &mut pos)?;
+                            if di == 0 {
+                                first_dimid = Some(dimid);
+                            }
+                        }
+                        let is_record = first_dimid.is_some_and(|d| Some(d) == unlim_dim_idx);
+                        parse_att_list(&hdr, &mut pos)?;
+                        let nc_type = read_u32_be(&hdr, &mut pos)?;
+                        if !(1..=11).contains(&nc_type) {
+                            return Err("INVALID_NETCDF_VAR_TYPE".to_owned());
+                        }
+                        let vsize = read_cnt(&hdr, &mut pos)?;
+                        let begin = if is_64bit_offset {
+                            read_u64_be(&hdr, &mut pos)?
+                        } else {
+                            u64::from(read_u32_be(&hdr, &mut pos)?)
+                        };
+                        if begin > file_len
+                            || (!is_record
+                                && begin.checked_add(vsize).is_none_or(|end| end > file_len))
+                        {
+                            return Err("TRUNCATED_NETCDF_VAR_DATA".to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(file_len)
+        }
+        "grib2" | "grb2" => {
+            if file_len < 20 {
+                return Err("TRUNCATED_GRIB2_MESSAGE".to_owned());
+            }
+            let mut offset: u64 = 0;
+            let mut msg_count = 0usize;
+            while offset < file_len && msg_count < 4096 {
+                if offset + 16 > file_len {
+                    return Err("TRUNCATED_GRIB2_MESSAGE_HEADER".to_owned());
+                }
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("GRIB2_SEEK_FAILED: {e}"))?;
+                let mut sec0 = [0u8; 16];
+                file.read_exact(&mut sec0)
+                    .map_err(|_| "TRUNCATED_GRIB2_HEADER_READ".to_owned())?;
+                if !is_valid_grib_magic(&sec0) {
+                    return Err("INVALID_GRIB2_MAGIC".to_owned());
+                }
+                let total_msg_len = u64::from_be_bytes(sec0[8..16].try_into().unwrap());
+                let msg_end = offset
+                    .checked_add(total_msg_len)
+                    .ok_or_else(|| "INVALID_GRIB2_LEN_OVERFLOW".to_owned())?;
+                if total_msg_len < 20 || msg_end > file_len {
+                    return Err("TRUNCATED_GRIB2_MESSAGE".to_owned());
+                }
+                file.seek(SeekFrom::Start(msg_end - 4))
+                    .map_err(|e| format!("GRIB2_TAIL_SEEK_FAILED: {e}"))?;
+                let mut end7777 = [0u8; 4];
+                file.read_exact(&mut end7777)
+                    .map_err(|_| "TRUNCATED_GRIB2_END_SECTION".to_owned())?;
+                if &end7777 != b"7777" {
+                    return Err("INVALID_GRIB2_END_MARKER".to_owned());
+                }
+                msg_count += 1;
+                offset = msg_end;
+            }
+            if msg_count == 0 {
+                return Err("INVALID_GRIB2_EMPTY".to_owned());
+            }
+            Ok(file_len)
+        }
+        "parquet" => validate_parquet_structure_file(file),
+        "xml" | "eof" => {
+            if sample.contains("earthdata login") || !sample.starts_with('<') {
+                return Err("INVALID_ORBIT_XML_PAYLOAD".to_owned());
+            }
+            Ok(file_len)
+        }
+        "gz" | "tgz" => {
+            if file_len < 18 || !head.starts_with(&[0x1F, 0x8B]) {
+                return Err("INVALID_GZIP_ARCHIVE".to_owned());
+            }
+            let is_tar_gzip = ext == "tgz" || fname_lower.ends_with(".tar.gz");
+            validate_gzip_stream_file(file, is_tar_gzip)?;
+            Ok(file_len)
+        }
+        "tar" => {
+            if file_len < 1024 {
+                return Err("INVALID_TAR_ARCHIVE".to_owned());
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("TAR_SEEK_FAILED: {e}"))?;
+            validate_tar_stream(file)?;
+            Ok(file_len)
+        }
+        "geojson" | "json" => {
+            if file_len > 64 * 1024 * 1024 {
+                return Err("JSON_PAYLOAD_TOO_LARGE".to_owned());
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("JSON_SEEK_FAILED: {e}"))?;
+            let _: Value =
+                serde_json::from_reader(file).map_err(|e| format!("INVALID_JSON_PAYLOAD: {e}"))?;
+            Ok(file_len)
+        }
+        "tenv3" => {
+            let text = String::from_utf8_lossy(head);
+            let has_cols = text.lines().any(|l| l.split_whitespace().count() >= 10);
+            if !has_cols && file_len < 80 {
+                return Err("INVALID_TENV3_PAYLOAD".to_owned());
+            }
+            Ok(file_len)
+        }
+        _ => Ok(file_len),
+    }
+}
+
+pub(crate) fn existing_valid_science_file_bytes(path: &Path) -> Option<u64> {
+    if fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    validate_open_science_file_by_path(&mut f, path).ok()
+}
+
+const MAX_LEGACY_PREVIEW_BYTES: usize = 2_500_000;
+const MAX_ALLOWLISTED_PREVIEW_BYTES: usize = 6 * 1024 * 1024;
+const MAX_PREVIEW_REDIRECT_HOPS: usize = 3;
+const PREVIEW_STREAM_DEADLINE_SECS: u64 = 12;
+
+fn is_disallowed_preview_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [o0, o1, ..] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || o0 == 0
+        || (o0 == 100 && (64..=127).contains(&o1))
+        || (o0 == 198 && (18..=19).contains(&o1))
+        || o0 >= 240
+}
+
+fn is_disallowed_preview_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_disallowed_preview_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_preview_ipv4(mapped);
+            }
+            let s = v6.segments();
+            if s[0] == 0
+                && s[1] == 0
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0
+                && !v6.is_unspecified()
+                && !v6.is_loopback()
+            {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_disallowed_preview_ipv4(compat_v4);
+            }
+            if s[0] == 0x0064
+                && s[1] == 0xff9b
+                && ((s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) || s[2] == 1)
+            {
+                let embedded_v4 = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    (s[6] & 0xff) as u8,
+                    (s[7] >> 8) as u8,
+                    (s[7] & 0xff) as u8,
+                );
+                return is_disallowed_preview_ipv4(embedded_v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || (s[0] == 0x2001 && s[1] == 0x0DB8)
         }
     }
-    Some(meta.len())
+}
+
+pub(crate) fn resolve_and_verify_public_addrs_for_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS_RESOLVE_FAILED ({host}): {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS_RESOLVE_EMPTY ({host})"));
+    }
+    for addr in &addrs {
+        if is_disallowed_preview_ip(addr.ip()) {
+            return Err(format!("SSRF_IP_REJECTED: {}", addr.ip()));
+        }
+    }
+    Ok(addrs)
+}
+
+fn resolve_and_verify_public_preview_addrs(
+    host: &str,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    resolve_and_verify_public_addrs_for_host(host, 443)
+}
+
+fn validate_preview_png_structure(bytes: &[u8]) -> bool {
+    // Signature (8) + IHDR chunk (4 len + 4 tag + 13 data + 4 crc = 25) + IEND chunk (12) = 45 min
+    if bytes.len() < 45 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut offset = 8usize;
+    let mut saw_ihdr = false;
+    let mut saw_iend = false;
+    while offset + 12 <= bytes.len() {
+        let len_bytes: [u8; 4] = bytes[offset..offset + 4].try_into().unwrap();
+        let chunk_len = u32::from_be_bytes(len_bytes) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let Some(chunk_end) = offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len))
+        else {
+            return false;
+        };
+        if chunk_end > bytes.len() {
+            return false;
+        }
+        if offset == 8 {
+            if chunk_type != b"IHDR" || chunk_len != 13 {
+                return false;
+            }
+            let width = u32::from_be_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+            let height = u32::from_be_bytes(bytes[offset + 12..offset + 16].try_into().unwrap());
+            if width == 0 || height == 0 {
+                return false;
+            }
+            saw_ihdr = true;
+        }
+        if chunk_type == b"IEND" {
+            if chunk_len != 0 {
+                return false;
+            }
+            saw_iend = true;
+            break;
+        }
+        offset = chunk_end;
+    }
+    saw_ihdr && saw_iend
+}
+
+fn validate_preview_jpeg_structure(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return false;
+    }
+    let trimmed = match bytes.iter().rposition(|&b| b != 0) {
+        Some(last) => &bytes[..=last],
+        None => return false,
+    };
+    if !trimmed.ends_with(&[0xff, 0xd9]) {
+        return false;
+    }
+    let mut idx = 2usize;
+    while idx < trimmed.len() {
+        if trimmed[idx] != 0xff {
+            return false;
+        }
+        while idx < trimmed.len() && trimmed[idx] == 0xff {
+            idx += 1;
+        }
+        if idx >= trimmed.len() {
+            return false;
+        }
+        let marker = trimmed[idx];
+        idx += 1;
+        if marker == 0xd9 {
+            return true;
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if idx + 2 > trimmed.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([trimmed[idx], trimmed[idx + 1]]) as usize;
+        if seg_len < 2 || idx + seg_len > trimmed.len() {
+            return false;
+        }
+        idx += seg_len;
+        if marker == 0xda {
+            return idx + 2 <= trimmed.len();
+        }
+    }
+    false
+}
+
+fn validate_preview_webp_structure(bytes: &[u8]) -> bool {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let chunk_tag = &bytes[12..16];
+    if !matches!(chunk_tag, b"VP8 " | b"VP8L" | b"VP8X") {
+        return false;
+    }
+    let declared_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    declared_len
+        .checked_add(8)
+        .is_some_and(|total| total == bytes.len() && total >= 20)
+}
+
+fn encode_validated_preview_data_url(bytes: &[u8]) -> Result<String, String> {
+    if validate_preview_png_structure(bytes) {
+        Ok(format!(
+            "data:image/png;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else if validate_preview_jpeg_structure(bytes) {
+        Ok(format!(
+            "data:image/jpeg;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else if validate_preview_webp_structure(bytes) {
+        Ok(format!(
+            "data:image/webp;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else {
+        Err("PREVIEW_INVALID_OR_TRUNCATED_IMAGE".to_owned())
+    }
+}
+
+fn read_validated_preview_response(
+    mut resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    deadline: std::time::Instant,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    if !resp.status().is_success() {
+        return Err(format!("PREVIEW_HTTP_ERROR: {}", resp.status().as_u16()));
+    }
+    if let Some(enc) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !enc.eq_ignore_ascii_case("identity") {
+            return Err(format!("PREVIEW_UNSUPPORTED_CONTENT_ENCODING: {enc}"));
+        }
+    }
+    if let Some(ct_raw) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let mime = ct_raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let allowed_ct = matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "application/octet-stream"
+        );
+        if !mime.is_empty() && !allowed_ct {
+            return Err(format!("PREVIEW_UNSUPPORTED_CONTENT_TYPE: {mime}"));
+        }
+    }
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!("PREVIEW_PAYLOAD_TOO_LARGE: {cl} > {max_bytes}"));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if std::time::Instant::now() > deadline {
+            return Err("PREVIEW_STREAM_TIMEOUT".to_owned());
+        }
+        let n = resp
+            .read(&mut chunk)
+            .map_err(|e| format!("PREVIEW_STREAM_READ_FAILED: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > max_bytes {
+            return Err(format!("PREVIEW_PAYLOAD_TOO_LARGE: > {max_bytes}"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    encode_validated_preview_data_url(&buf)
 }
 
 fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> Option<String> {
@@ -3233,31 +6282,15 @@ fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> 
         .timeout(Duration::from_secs(6))
         .send()
         .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().ok()?;
-    if bytes.len() < 16 || bytes.len() > 2_500_000 {
-        return None;
-    }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(format!(
-            "data:image/png;base64,{}",
-            base64_standard_encode(&bytes)
-        ))
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(format!(
-            "data:image/jpeg;base64,{}",
-            base64_standard_encode(&bytes)
-        ))
-    } else {
-        None
-    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    read_validated_preview_response(resp, MAX_LEGACY_PREVIEW_BYTES, deadline).ok()
 }
 
 const GEODATA_PREVIEW_ALLOWED_HOSTS: &[&str] = &[
     "sentinel-s1-l1c.s3.eu-central-1.amazonaws.com",
     "sentinel-s1-l1c.s3.amazonaws.com",
+    "ims.cr.usgs.gov",
+    "earthexplorer.usgs.gov",
 ];
 const GEODATA_PREVIEW_CACHE_MAX_ENTRIES: usize = 64;
 const GEODATA_PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -3331,34 +6364,131 @@ pub fn validate_allowlisted_geodata_preview_url(raw: &str) -> Result<reqwest::Ur
     Ok(parsed)
 }
 
+#[cfg(test)]
+fn validate_loopback_test_preview_url(raw: &str) -> Result<reqwest::Url, String> {
+    let parsed =
+        reqwest::Url::parse(raw.trim()).map_err(|err| format!("PREVIEW_URL_INVALID: {err}"))?;
+    if parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    {
+        return Ok(parsed);
+    }
+    validate_allowlisted_geodata_preview_url(raw)
+}
+
+fn build_preview_http_client_for_url(
+    app_data_dir: &Path,
+    url: &reqwest::Url,
+    allow_loopback_test: bool,
+) -> Result<reqwest::blocking::Client, String> {
+    #[cfg(test)]
+    if allow_loopback_test
+        && url.scheme() == "http"
+        && matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    {
+        return reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(PREVIEW_STREAM_DEADLINE_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .no_proxy()
+            .user_agent("EOStage-GeoDataTools/1.0")
+            .build()
+            .map_err(|err| format!("PREVIEW_HTTP_CLIENT_FAILED: {err}"));
+    }
+    let _ = allow_loopback_test;
+
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(PREVIEW_STREAM_DEADLINE_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .user_agent("EOStage-GeoDataTools/1.0");
+    let (next_builder, _) = apply_geodata_client_proxy(builder, app_data_dir, false)?;
+    builder = next_builder;
+
+    if !should_bypass_direct_dns_for_proxy(app_data_dir) {
+        if let Some(host) = url.host_str() {
+            let addrs = resolve_and_verify_public_preview_addrs(host)?;
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|err| format!("PREVIEW_HTTP_CLIENT_FAILED: {err}"))
+}
+
+fn fetch_allowlisted_preview_data_url_with_policy(
+    app_data_dir: &Path,
+    raw_url: &str,
+    allow_loopback_test: bool,
+) -> Result<String, String> {
+    let validate_url = |candidate: &str| -> Result<reqwest::Url, String> {
+        #[cfg(test)]
+        if allow_loopback_test {
+            return validate_loopback_test_preview_url(candidate);
+        }
+        let _ = allow_loopback_test;
+        validate_allowlisted_geodata_preview_url(candidate)
+    };
+
+    let mut current_url = validate_url(raw_url)?;
+    let cache_key = current_url.as_str().to_owned();
+    if !allow_loopback_test {
+        if let Ok(guard) = geodata_preview_cache().lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                return Ok(hit);
+            }
+        }
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(PREVIEW_STREAM_DEADLINE_SECS);
+    let mut final_resp = None;
+    for _hop in 0..=MAX_PREVIEW_REDIRECT_HOPS {
+        let client =
+            build_preview_http_client_for_url(app_data_dir, &current_url, allow_loopback_test)?;
+        let resp = client
+            .get(current_url.as_str())
+            .send()
+            .map_err(|err| format!("PREVIEW_TRANSPORT_FAILED: {err}"))?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "PREVIEW_REDIRECT_MISSING_LOCATION".to_owned())?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|err| format!("PREVIEW_REDIRECT_INVALID: {err}"))?;
+            current_url = validate_url(next_url.as_str())?;
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| "PREVIEW_TOO_MANY_REDIRECTS".to_owned())?;
+    let data_url = read_validated_preview_response(resp, MAX_ALLOWLISTED_PREVIEW_BYTES, deadline)?;
+    if !allow_loopback_test {
+        if let Ok(mut guard) = geodata_preview_cache().lock() {
+            guard.insert(cache_key, data_url.clone());
+        }
+    }
+    Ok(data_url)
+}
+
 pub fn fetch_allowlisted_preview_data_url(
     app_data_dir: &Path,
     raw_url: &str,
 ) -> Result<String, String> {
-    let validated = validate_allowlisted_geodata_preview_url(raw_url)?;
-    let key = validated.as_str().to_owned();
-    if let Ok(guard) = geodata_preview_cache().lock() {
-        if let Some(hit) = guard.get(&key) {
-            return Ok(hit);
-        }
-    }
-    let builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(10))
-        // Reject redirects at the transport boundary so an allowlisted host
-        // cannot bounce to an internal or untrusted destination.
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("EOStage-GeoDataTools/1.0");
-    let (builder, _) = apply_geodata_client_proxy(builder, app_data_dir, false)?;
-    let client = builder
-        .build()
-        .map_err(|err| format!("PREVIEW_HTTP_CLIENT_FAILED: {err}"))?;
-    let data_url = fetch_preview_png_data_url(&client, &key)
-        .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
-    if let Ok(mut guard) = geodata_preview_cache().lock() {
-        guard.insert(key, data_url.clone());
-    }
-    Ok(data_url)
+    fetch_allowlisted_preview_data_url_with_policy(app_data_dir, raw_url, false)
 }
 
 struct EarthdataAuthMaterials {
@@ -3432,20 +6562,29 @@ fn build_edl_manual_redirect_client(
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(1800))
         .user_agent("EOStage-GeoDataTools/1.0");
-    let (edl_builder, _) = apply_geodata_client_proxy(edl_builder, app_data_dir, false)?;
+    let (edl_builder, loopback_tls_bypass) =
+        apply_geodata_client_proxy(edl_builder, app_data_dir, false)?;
+    let edl_builder = edl_builder.dns_resolver(std::sync::Arc::new(SsrfGuardedDnsResolver {
+        allow_loopback_test: loopback_tls_bypass,
+        allowed_proxy_hosts: configured_proxy_hosts(app_data_dir),
+    }));
     edl_builder
         .build()
         .map_err(|e| format!("EDL_HTTP_CLIENT_INIT_FAILED: {e}"))
 }
 
 fn execute_edl_manual_get(
+    app_data_dir: &Path,
     edl_client: &reqwest::blocking::Client,
     data_url: &str,
     auth: &EarthdataAuthMaterials,
     auth_err_msg: &str,
 ) -> Result<reqwest::blocking::Response, String> {
+    let allow_loopback = cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+    let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
     let mut current_url = data_url.to_owned();
     for _hop in 0..10 {
+        validate_public_https_url_and_resolved_ips(&current_url, allow_loopback, using_proxy)?;
         let parsed_url = reqwest::Url::parse(&current_url)
             .map_err(|e| format!("INVALID_DATA_URL ({current_url}): {e}"))?;
         let host = parsed_url.host_str().unwrap_or("").to_ascii_lowercase();
@@ -3486,8 +6625,8 @@ fn execute_edl_manual_get(
             };
             current_url = parsed_url
                 .join(loc)
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| loc.to_owned());
+                .map_err(|e| format!("SSRF_BLOCKED: 无效重定向 URL ({e})"))?
+                .to_string();
             continue;
         }
         if st.as_u16() == 401 || st.as_u16() == 403 {
@@ -3751,6 +6890,17 @@ pub fn execute_open_geodata_query_with_progress(
     on_progress: &(dyn Fn(Value) + Send + Sync),
 ) -> Result<Value, String> {
     let dataset = req.dataset.trim().to_ascii_lowercase();
+    if let Some(bb) = req.bbox {
+        validate_wgs84_bbox(bb)?;
+    }
+    validate_optional_absolute_output_path(
+        req.output_path.as_deref(),
+        &if dataset.is_empty() {
+            "OPEN_GEODATA".to_owned()
+        } else {
+            dataset.to_ascii_uppercase()
+        },
+    )?;
     let is_cloud_suite_dispatch = matches!(
         dataset.as_str(),
         "gee_quota_status"
@@ -3786,7 +6936,6 @@ pub fn execute_open_geodata_query_with_progress(
         );
     }
     let default_out_dir = app_data_dir.join("open_geodata");
-    let _ = fs::create_dir_all(&default_out_dir);
 
     match dataset.as_str() {
         "open_dem_tiles" | "dem_tiles" => {
@@ -3796,24 +6945,25 @@ pub fn execute_open_geodata_query_with_progress(
         }
         "mca_xzqh" => {
             let code = req.code.as_deref().unwrap_or("00").trim();
+            if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err("MCA_XZQH_INVALID_CODE: 行政区划代码无效".to_owned());
+            }
             let url = format!("https://dmfw.mca.gov.cn/9095/xzqh/getList?code={code}&maxLevel=2");
             let client = build_http_client(app_data_dir)?;
-            let body: Value = client
+            let resp = client
                 .get(&url)
                 .send()
-                .map_err(|err| format!("MCA_XZQH_REQUEST_FAILED: {err}"))?
-                .json()
+                .map_err(|err| format!("MCA_XZQH_REQUEST_FAILED: {err}"))?;
+            let raw_bytes = read_bounded_http_bytes(resp, 16 * 1024 * 1024, "MCA_XZQH_READ")?;
+            let body: Value = serde_json::from_slice(&raw_bytes)
                 .map_err(|err| format!("MCA_XZQH_PARSE_FAILED: {err}"))?;
             let out_path = req
                 .output_path
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_out_dir.join(format!("mca_xzqh_{code}.json")));
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
             let bytes = serde_json::to_vec_pretty(&body).unwrap_or_default();
-            let _ = fs::write(&out_path, &bytes);
+            write_bytes_atomic_exclusive(&out_path, &bytes, "MCA_XZQH_WRITE")?;
             Ok(json!({
                 "ok": true,
                 "dataset": "mca_xzqh",
@@ -3840,8 +6990,9 @@ pub fn execute_open_geodata_query_with_progress(
                 ])
                 .send()
                 .map_err(|err| format!("MCA_PLACENAME_REQUEST_FAILED: {err}"))?;
-            let body: Value = resp
-                .json()
+            let raw_bytes =
+                read_bounded_http_bytes(resp, 16 * 1024 * 1024, "MCA_PLACENAME_READ")?;
+            let body: Value = serde_json::from_slice(&raw_bytes)
                 .map_err(|err| format!("MCA_PLACENAME_PARSE_FAILED: {err}"))?;
             Ok(json!({
                 "ok": true,
@@ -3852,6 +7003,9 @@ pub fn execute_open_geodata_query_with_progress(
         }
         "datav_bound" => {
             let adcode = req.code.as_deref().unwrap_or("340100").trim();
+            if adcode.is_empty() || !adcode.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err("DATAV_INVALID_ADCODE: 行政区编码无效".to_owned());
+            }
             let suffix = if req.full_children.unwrap_or(true) {
                 "_full"
             } else {
@@ -3860,11 +7014,12 @@ pub fn execute_open_geodata_query_with_progress(
             let url =
                 format!("https://geo.datav.aliyun.com/areas_v3/bound/{adcode}{suffix}.json");
             let client = build_http_client(app_data_dir)?;
-            let body: Value = client
+            let resp = client
                 .get(&url)
                 .send()
-                .map_err(|err| format!("DATAV_BOUND_REQUEST_FAILED: {err}"))?
-                .json()
+                .map_err(|err| format!("DATAV_BOUND_REQUEST_FAILED: {err}"))?;
+            let raw_bytes = read_bounded_http_bytes(resp, 32 * 1024 * 1024, "DATAV_BOUND_READ")?;
+            let body: Value = serde_json::from_slice(&raw_bytes)
                 .map_err(|err| format!("DATAV_BOUND_PARSE_FAILED: {err}"))?;
             let feature_count = body
                 .get("features")
@@ -3878,12 +7033,8 @@ pub fn execute_open_geodata_query_with_progress(
                 .unwrap_or_else(|| {
                     default_out_dir.join(format!("datav_{adcode}{suffix}.geojson"))
                 });
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
             let serialized = serde_json::to_vec_pretty(&body).unwrap_or_default();
-            fs::write(&out_path, &serialized)
-                .map_err(|err| format!("DATAV_WRITE_FAILED: {err}"))?;
+            write_bytes_atomic_exclusive(&out_path, &serialized, "DATAV_WRITE")?;
             Ok(json!({
                 "ok": true,
                 "dataset": "datav_bound",
@@ -3963,9 +7114,15 @@ pub fn execute_open_geodata_query_with_progress(
             }
             let s_date = start_date.unwrap_or_else(|| "2024-01-01".to_string());
             let e_date = end_date.unwrap_or_else(|| s_date.clone());
+            if s_date > e_date {
+                return Err(format!(
+                    "INVALID_DATE_RANGE: 开始日期 {s_date} 不能晚于结束日期 {e_date}"
+                ));
+            }
 
             // 2. Resolve coordinates / grid sampling points from bbox or lat/lng
-            let (center_lat, center_lng, grid_points) = if let Some(bbox) = req.bbox {
+            let (center_lat, center_lng, grid_points) = if let Some(raw_bbox) = req.bbox {
+                let bbox = validate_wgs84_bbox(raw_bbox)?;
                 let clat = (bbox[1] + bbox[3]) * 0.5;
                 let clng = (bbox[0] + bbox[2]) * 0.5;
                 let pts = vec![
@@ -3979,6 +7136,16 @@ pub fn execute_open_geodata_query_with_progress(
             } else {
                 let clat = req.lat.unwrap_or(31.8206);
                 let clng = req.lng.unwrap_or(117.2272);
+                if !clat.is_finite()
+                    || !clng.is_finite()
+                    || !(-90.0..=90.0).contains(&clat)
+                    || !(-180.0..=180.0).contains(&clng)
+                {
+                    return Err(
+                        "INVALID_COORDINATES: 经纬度需为有限数值且满足 -90 <= lat <= 90 且 -180 <= lng <= 180"
+                            .to_owned(),
+                    );
+                }
                 let pts = vec![(clat, clng, "point")];
                 (clat, clng, pts)
             };
@@ -4039,8 +7206,12 @@ pub fn execute_open_geodata_query_with_progress(
             )
             .map_err(|err| format!("OPEN_METEO_ERA5_REQUEST_FAILED: {err}"))?;
             let http_status = resp.status();
-            let body: Value = resp
-                .json()
+            if !http_status.is_success() {
+                return Err(format!("OPEN_METEO_ERA5_HTTP_ERROR (HTTP {http_status})"));
+            }
+            let raw_bytes =
+                read_bounded_http_bytes(resp, 32 * 1024 * 1024, "OPEN_METEO_ERA5")?;
+            let body: Value = serde_json::from_slice(&raw_bytes)
                 .map_err(|err| format!("OPEN_METEO_ERA5_PARSE_FAILED (HTTP {http_status}): {err}"))?;
 
             if !http_status.is_success() || body.get("error") == Some(&Value::Bool(true)) {
@@ -4216,12 +7387,9 @@ pub fn execute_open_geodata_query_with_progress(
                 already_exists = true;
                 existing_len as usize
             } else {
-                let _ = fs::create_dir_all(&out_dir);
                 let serialized = serde_json::to_vec_pretty(&body).unwrap_or_default();
-                fs::write(&json_file, &serialized)
-                    .map_err(|err| format!("OPEN_METEO_WRITE_FAILED: {err}"))?;
-                fs::write(&csv_file, csv_buf.as_bytes())
-                    .map_err(|err| format!("ERA5_CSV_WRITE_FAILED: {err}"))?;
+                write_bytes_atomic_exclusive(&json_file, &serialized, "OPEN_METEO_JSON")?;
+                write_bytes_atomic_exclusive(&csv_file, csv_buf.as_bytes(), "ERA5_CSV")?;
                 serialized.len() + csv_buf.len()
             };
 
@@ -4248,7 +7416,27 @@ pub fn execute_open_geodata_query_with_progress(
         }
         "overpass_osm" => {
             let [west, south, east, north] = req.bbox.unwrap_or([117.20, 31.80, 117.26, 31.85]);
+            if !west.is_finite()
+                || !south.is_finite()
+                || !east.is_finite()
+                || !north.is_finite()
+                || !(-180.0..=180.0).contains(&west)
+                || !(-180.0..=180.0).contains(&east)
+                || !(-90.0..=90.0).contains(&south)
+                || !(-90.0..=90.0).contains(&north)
+                || west >= east
+                || south >= north
+            {
+                return Err("OVERPASS_INVALID_BBOX: 空间范围无效".to_owned());
+            }
             let tag = req.osm_tag.as_deref().unwrap_or("waterway").trim();
+            if tag.is_empty()
+                || !tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err("OVERPASS_INVALID_TAG: OSM 标签仅允许字母数字下划线或连字符".to_owned());
+            }
             let ql = format!(
                 "[out:json][timeout:25];(way[\"{tag}\"]({south},{west},{north},{east});relation[\"{tag}\"]({south},{west},{north},{east}););out body;>;out skel qt;"
             );
@@ -4263,10 +7451,18 @@ pub fn execute_open_geodata_query_with_progress(
             for ep in endpoints {
                 match client.post(ep).form(&[("data", ql.as_str())]).send() {
                     Ok(r) if r.status().is_success() => {
-                        if let Ok(val) = r.json::<Value>() {
-                            parsed_body = Some(val);
-                            used_ep = ep;
-                            break;
+                        match read_bounded_http_bytes(r, 64 * 1024 * 1024, "OVERPASS_OSM_READ") {
+                            Ok(raw_bytes) => {
+                                if let Ok(val) = serde_json::from_slice::<Value>(&raw_bytes) {
+                                    parsed_body = Some(val);
+                                    used_ep = ep;
+                                    break;
+                                }
+                                last_err = "OVERPASS_OSM_PARSE_FAILED".to_owned();
+                            }
+                            Err(err) => {
+                                last_err = err;
+                            }
                         }
                     }
                     Ok(r) => {
@@ -4289,12 +7485,8 @@ pub fn execute_open_geodata_query_with_progress(
                 .as_ref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| default_out_dir.join(format!("osm_{tag}.json")));
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
             let serialized = serde_json::to_vec_pretty(&body).unwrap_or_default();
-            fs::write(&out_path, &serialized)
-                .map_err(|err| format!("OVERPASS_WRITE_FAILED: {err}"))?;
+            write_bytes_atomic_exclusive(&out_path, &serialized, "OVERPASS_WRITE")?;
             Ok(json!({
                 "ok": true,
                 "dataset": "overpass_osm",
@@ -4414,10 +7606,12 @@ pub fn execute_open_geodata_query_with_progress(
                 "stderr": stderr,
             }))
         }
-        "xyz_satellite_tiles" | "satellite_tiles" => {
-            let bbox = req
-                .bbox
-                .ok_or_else(|| "MISSING_BBOX: xyz_satellite_tiles 需要 bbox=[west, south, east, north]".to_owned())?;
+        "xyz_satellite_tiles" | "satellite_tiles" | "xyz_tiles" => {
+            let bbox = validate_wgs84_bbox(
+                req.bbox
+                    .ok_or_else(|| "MISSING_BBOX: xyz_satellite_tiles 需要 bbox=[west, south, east, north]".to_owned())?,
+            )?;
+            let aoi_tag = format_aoi_scope_tag(bbox);
             let raw_spec = req
                 .keyword
                 .as_deref()
@@ -4539,32 +7733,16 @@ pub fn execute_open_geodata_query_with_progress(
                         && (custom_url_template.contains("autonavi.com")
                             || custom_url_template.contains("amap.com")))
             };
+            let norm_bbox = [
+                bbox[0].min(bbox[2]),
+                bbox[1].min(bbox[3]),
+                bbox[0].max(bbox[2]),
+                bbox[1].max(bbox[3]),
+            ];
             let query_bbox = if is_gcj02 {
-                if let Ok(transformed) = transform_lbs_coordinates(
-                    "wgs84",
-                    "gcj02",
-                    &[[bbox[0], bbox[1]], [bbox[2], bbox[3]]],
-                ) {
-                    let w = transformed["results"][0]["target_lng"].as_f64().unwrap_or(bbox[0]);
-                    let s = transformed["results"][0]["target_lat"].as_f64().unwrap_or(bbox[1]);
-                    let e = transformed["results"][1]["target_lng"].as_f64().unwrap_or(bbox[2]);
-                    let n = transformed["results"][1]["target_lat"].as_f64().unwrap_or(bbox[3]);
-                    [w.min(e), s.min(n), w.max(e), s.max(n)]
-                } else {
-                    [
-                        bbox[0].min(bbox[2]),
-                        bbox[1].min(bbox[3]),
-                        bbox[0].max(bbox[2]),
-                        bbox[1].max(bbox[3]),
-                    ]
-                }
+                box_wgs84_to_gcj02(norm_bbox)
             } else {
-                [
-                    bbox[0].min(bbox[2]),
-                    bbox[1].min(bbox[3]),
-                    bbox[0].max(bbox[2]),
-                    bbox[1].max(bbox[3]),
-                ]
+                norm_bbox
             };
 
             let lon_to_tile_x = |lon: f64, z: u32| -> u32 {
@@ -4636,44 +7814,155 @@ pub fn execute_open_geodata_query_with_progress(
                 format!("z{}-z{}", target_zooms[0], primary_zoom)
             };
 
-            let will_stitch_raster = stitch_mosaic && export_format != "mbtiles" && export_format != "vrt";
-            let requires_raster_stitch_or_vrt = (stitch_mosaic && export_format != "mbtiles") || export_format == "vrt";
-            let max_tiles_limit = xyz_max_tiles_limit(requires_raster_stitch_or_vrt);
+            let clip_to_aoi = req.clip_to_aoi.unwrap_or(false);
+            let raw_aoi_rings = if clip_to_aoi {
+                req.aoi_geojson
+                    .as_ref()
+                    .map(extract_geojson_polygon_rings)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tile_filter_rings = if is_gcj02 && !raw_aoi_rings.is_empty() {
+                transform_rings_wgs84_to_gcj02(&raw_aoi_rings)
+            } else {
+                raw_aoi_rings.clone()
+            };
+            let clip_bbox_mercator_opt = if clip_to_aoi {
+                Some(lonlat_rings_to_mercator_bbox(&raw_aoi_rings, norm_bbox))
+            } else {
+                None
+            };
+
+            let will_stitch_raster =
+                stitch_mosaic && !matches!(export_format.as_str(), "mbtiles" | "pmtiles" | "vrt");
+            let is_direct_stream_archive = matches!(export_format.as_str(), "mbtiles" | "pmtiles");
+            let supports_custom_output_crs = stitch_mosaic
+                && !matches!(export_format.as_str(), "mbtiles" | "pmtiles" | "zip" | "vrt");
+            let requested_output_crs_raw = req
+                .output_crs
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved_output_crs =
+                resolve_xyz_output_crs(requested_output_crs_raw, norm_bbox)?;
+            let effective_output_crs = if supports_custom_output_crs {
+                resolved_output_crs.clone()
+            } else {
+                "EPSG:3857".to_owned()
+            };
+            let overlay_source = normalize_xyz_overlay_source(req.overlay_source.as_deref())?;
+            let overlay_max_zoom = overlay_source
+                .as_deref()
+                .map(xyz_overlay_max_zoom)
+                .unwrap_or(0);
+            let overlay_datum_mismatch = overlay_source
+                .as_deref()
+                .is_some_and(|ov| xyz_overlay_is_gcj02(ov) != is_gcj02);
+            let gis_engine = discover_native_gis_engine();
+            if overlay_source.is_some() && !gis_engine.is_discovered() {
+                return Err(
+                    "XYZ_OVERLAY_GIS_UNAVAILABLE: 未检测到内置 GDAL 引擎，无法执行注记图层叠加合成。"
+                        .to_owned(),
+                );
+            }
+            if effective_output_crs != "EPSG:3857" && will_stitch_raster && !gis_engine.is_discovered()
+            {
+                return Err(format!(
+                    "XYZ_CRS_REPROJECT_GIS_UNAVAILABLE: 未检测到内置 GDAL 引擎，无法将拼接成果重投影至 {effective_output_crs}。"
+                ));
+            }
+            let (validated_custom_headers, custom_header_names) =
+                validate_custom_tile_headers(req.custom_headers.as_ref())?;
+            let is_custom_source =
+                matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms");
+            if !validated_custom_headers.is_empty() && !is_custom_source {
+                return Err(
+                    "XYZ_INVALID_CUSTOM_HEADER: 仅自定义图源支持配置自定义 HTTP 请求头。"
+                        .to_owned(),
+                );
+            }
+            let effective_custom_headers: Option<
+                &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+            > = if is_custom_source && !validated_custom_headers.is_empty() {
+                Some(validated_custom_headers.as_slice())
+            } else {
+                None
+            };
+            let max_tiles_limit = xyz_max_tiles_limit_for_format(&export_format, stitch_mosaic);
+            let use_polygon_quadtree = clip_to_aoi && !tile_filter_rings.is_empty();
             let mut zoom_grids: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(target_zooms.len());
+            let mut raw_rect_total_u64: u64 = 0;
             let mut total_planned_tiles_u64: u64 = 0;
             for &z in &target_zooms {
                 let zx_min = lon_to_tile_x(query_bbox[0], z);
                 let zx_max = lon_to_tile_x(query_bbox[2], z);
                 let zy_min = lat_to_tile_y(query_bbox[3], z);
                 let zy_max = lat_to_tile_y(query_bbox[1], z);
-                let nx = u64::from(zx_max.saturating_sub(zx_min)).saturating_add(1);
-                let ny = u64::from(zy_max.saturating_sub(zy_min)).saturating_add(1);
+                let rect_nx = u64::from(zx_max.saturating_sub(zx_min)).saturating_add(1);
+                let rect_ny = u64::from(zy_max.saturating_sub(zy_min)).saturating_add(1);
+                raw_rect_total_u64 = raw_rect_total_u64.saturating_add(rect_nx.saturating_mul(rect_ny));
+
+                let remaining_cap = (max_tiles_limit as u64)
+                    .saturating_add(1)
+                    .saturating_sub(total_planned_tiles_u64);
+                let (effective_cnt, effective_bounds) = if use_polygon_quadtree {
+                    count_polygon_tiles_at_zoom_capped(
+                        z,
+                        (zx_min, zx_max, zy_min, zy_max),
+                        &tile_filter_rings,
+                        remaining_cap.max(1),
+                    )
+                } else {
+                    (rect_nx.saturating_mul(rect_ny), Some((zx_min, zx_max, zy_min, zy_max)))
+                };
+
                 if will_stitch_raster && (export_format == "jpg" || export_format == "jpeg") {
-                    let px_w = nx.saturating_mul(256);
-                    let px_h = ny.saturating_mul(256);
-                    if px_w > XYZ_JPEG_MAX_DIMENSION || px_h > XYZ_JPEG_MAX_DIMENSION {
-                        return Err(format!(
-                            "XYZ_JPEG_DIMENSION_EXCEEDED: JPEG 拼接导出单边最大支持 {XYZ_JPEG_MAX_DIMENSION} 像素（约 255 块瓦片），当前 Z{z} 预计生成 {px_w}×{px_h} 像素。请缩小区域或改用 GeoTIFF / COG / PNG。"
-                        ));
+                    if let Some((bx0, bx1, by0, by1)) = effective_bounds {
+                        let px_w = u64::from(bx1.saturating_sub(bx0)).saturating_add(1).saturating_mul(256);
+                        let px_h = u64::from(by1.saturating_sub(by0)).saturating_add(1).saturating_mul(256);
+                        if px_w > XYZ_JPEG_MAX_DIMENSION || px_h > XYZ_JPEG_MAX_DIMENSION {
+                            return Err(format!(
+                                "XYZ_JPEG_DIMENSION_EXCEEDED: JPEG 拼接导出单边最大支持 {XYZ_JPEG_MAX_DIMENSION} 像素（约 255 块瓦片），当前 Z{z} 预计生成 {px_w}×{px_h} 像素。请缩小区域或改用 GeoTIFF / COG / PNG。"
+                            ));
+                        }
                     }
                 }
-                total_planned_tiles_u64 = total_planned_tiles_u64.saturating_add(nx.saturating_mul(ny));
+                total_planned_tiles_u64 = total_planned_tiles_u64.saturating_add(effective_cnt);
                 zoom_grids.push((z, zx_min, zx_max, zy_min, zy_max));
+            }
+            if use_polygon_quadtree && total_planned_tiles_u64 == 0 {
+                return Err(
+                    "XYZ_AOI_NO_INTERSECTING_TILES: 当前缩放层级下没有与研究区多边形相交的瓦片，请检查研究区范围或调整缩放层级。"
+                        .to_owned(),
+                );
             }
             if total_planned_tiles_u64 > max_tiles_limit as u64 {
                 return Err(format!(
-                    "XYZ_TILES_LIMIT_EXCEEDED: 当前范围与缩放层级预计需要 {total_planned_tiles_u64} 张瓦片，超出当前导出模式上限 {max_tiles_limit} 张。请缩小区域、降低缩放级别，或切换至 MBTiles / ZIP 瓦片归档模式。"
+                    "XYZ_TILES_LIMIT_EXCEEDED: 当前范围与缩放层级预计需要 {total_planned_tiles_u64} 张瓦片，超出当前导出模式上限 {max_tiles_limit} 张。请缩小区域、降低缩放级别，或切换至 PMTiles / MBTiles 流式单文件归档模式（上限 {XYZ_MAX_TILES_SINGLE_ARCHIVE} 张）。"
                 ));
             }
             let tiles_clamped = false;
             let mut tile_jobs: Vec<(u32, u32, u32)> = Vec::with_capacity(total_planned_tiles_u64 as usize);
-            for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
-                for x in zx_min..=zx_max {
-                    for y in zy_min..=zy_max {
-                        tile_jobs.push((z, x, y));
+            if use_polygon_quadtree {
+                for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
+                    enumerate_polygon_tiles_at_zoom(
+                        z,
+                        (zx_min, zx_max, zy_min, zy_max),
+                        &tile_filter_rings,
+                        &mut tile_jobs,
+                    );
+                }
+            } else {
+                for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
+                    for x in zx_min..=zx_max {
+                        for y in zy_min..=zy_max {
+                            tile_jobs.push((z, x, y));
+                        }
                     }
                 }
             }
+            let skipped_outside_aoi_tiles = raw_rect_total_u64.saturating_sub(tile_jobs.len() as u64);
             let (_, x_min, x_max, y_min, y_max) = zoom_grids
                 .iter()
                 .copied()
@@ -4691,8 +7980,6 @@ pub fn execute_open_geodata_query_with_progress(
                         .join("geodata_downloads")
                         .join(format!("satellite_tiles_{}_{}", source_key, zoom_tag))
                 });
-            fs::create_dir_all(&out_dir)
-                .map_err(|err| format!("CREATE_TILE_DIR_FAILED: {err}"))?;
 
             let ext = if source_key.contains("osm")
                 || source_key.contains("carto")
@@ -4709,37 +7996,278 @@ pub fn execute_open_geodata_query_with_progress(
                 "jpg"
             };
             let world_ext = if ext == "png" { "pgw" } else { "jgw" };
-            let write_sidecars = export_format != "mbtiles" && (stitch_mosaic || export_format != "zip");
+            let write_sidecars = !is_direct_stream_archive && (stitch_mosaic || export_format != "zip");
             let epsg3857_prj = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
 
-            let tianditu_token = resolve_tianditu_token(app_data_dir);
-            if source_key.starts_with("tianditu") && tianditu_token.trim().is_empty() {
+            let tianditu_pool = TiandituTokenPool::new(resolve_tianditu_tokens(app_data_dir));
+            let is_tianditu_base = matches!(
+                source_key.as_str(),
+                "tianditu_satellite"
+                    | "tianditusatellite"
+                    | "tianditu_img"
+                    | "tianditu_vector"
+                    | "tiandituvector"
+                    | "tianditu_vec"
+            );
+            let is_tianditu_overlay = matches!(
+                overlay_source.as_deref(),
+                Some("tianditu_cia" | "tianditu_cva")
+            );
+            let fallback_tianditu_token = tianditu_pool
+                .next_token()
+                .map(|(_, tok)| tok)
+                .unwrap_or_default();
+            if (is_tianditu_base || is_tianditu_overlay) && fallback_tianditu_token.trim().is_empty() {
                 return Err(
                     "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 网络与代理」中填写后重试。".to_owned(),
                 );
             }
-            let build_tile_url = |x: u32, y: u32, z: u32| -> String {
-                build_xyz_tile_url(&source_key, &custom_url_template, z, x, y, &tianditu_token)
+            let build_tile_url_with_token = |x: u32, y: u32, z: u32, tk: &str| -> String {
+                build_xyz_tile_url(&source_key, &custom_url_template, z, x, y, tk)
             };
 
+            let is_custom_source =
+                matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms");
+            let (_, _, loopback_tls_bypass) = resolve_network_proxy_settings(app_data_dir);
+            let allow_loopback_custom = cfg!(debug_assertions) && loopback_tls_bypass;
+            let using_proxy_custom = should_bypass_direct_dns_for_proxy(app_data_dir);
+            if is_custom_source {
+                let (sz, sx, sy) = tile_jobs
+                    .first()
+                    .copied()
+                    .unwrap_or((target_zooms.first().copied().unwrap_or(13), 0, 0));
+                let sample_url =
+                    build_tile_url_with_token(sx, sy, sz, &fallback_tianditu_token);
+                validate_public_https_url_and_resolved_ips(
+                    &sample_url,
+                    allow_loopback_custom,
+                    using_proxy_custom,
+                )?;
+            }
+
             let client = build_http_client(app_data_dir)?;
+            if fs::symlink_metadata(&out_dir)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Err("XYZ_SYMLINK_OUTPUT_DIR: 拒绝写入符号链接目录".to_owned());
+            }
+            fs::create_dir_all(&out_dir)
+                .map_err(|err| format!("CREATE_TILE_DIR_FAILED: {err}"))?;
             let total_planned_tiles = tile_jobs.len();
+            let keep_inline_tiles = total_planned_tiles <= XYZ_MANIFEST_INLINE_TILES_LIMIT;
+            let resume_enabled = req.resume.unwrap_or(true);
+            let max_qps = req.max_qps.filter(|&q| q > 0);
+            let rate_limiter = TileRateLimiter::new(max_qps);
+
+            let resume_fingerprint = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(source_key.as_bytes());
+                h.update(b"|");
+                h.update(redact_tile_url_secrets(&custom_url_template).as_bytes());
+                h.update(b"|");
+                h.update(export_format.as_bytes());
+                h.update(b"|");
+                h.update(ext.as_bytes());
+                h.update(b"|");
+                h.update(format!("{target_zooms:?}|{norm_bbox:?}|{clip_to_aoi}|{is_gcj02}|{}|{custom_header_names:?}", overlay_source.as_deref().unwrap_or("none")).as_bytes());
+                if clip_to_aoi {
+                    h.update(format!("|{raw_aoi_rings:?}").as_bytes());
+                }
+                let d: [u8; 32] = h.finalize().into();
+                let mut hex = String::with_capacity(64);
+                for b in d {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            };
+
+            let seen_zoom_bounds: std::sync::Mutex<std::collections::BTreeMap<u32, (u32, u32, u32, u32)>> =
+                std::sync::Mutex::new(std::collections::BTreeMap::new());
+            let record_seen_zoom_coord = |z: u32, x: u32, y: u32| {
+                if let Ok(mut map) = seen_zoom_bounds.lock() {
+                    map.entry(z)
+                        .and_modify(|b| {
+                            b.0 = b.0.min(x);
+                            b.1 = b.1.max(x);
+                            b.2 = b.2.min(y);
+                            b.3 = b.3.max(y);
+                        })
+                        .or_insert((x, x, y, y));
+                }
+            };
+
+            let mut resumed_tile_count: usize = 0;
+            let mut resumed_bytes: u64 = 0;
+            let mut inline_stream_tiles: Vec<Value> = if is_direct_stream_archive && keep_inline_tiles {
+                Vec::with_capacity(total_planned_tiles)
+            } else {
+                Vec::new()
+            };
+
+            let pmt_path =
+                out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.pmtiles"));
+            let mbt_path =
+                out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.mbtiles"));
+            let mbt_part_path = out_dir.join(format!(
+                "mosaic_{source_key}_{zoom_tag}_{aoi_tag}.mbtiles.part"
+            ));
+
+            let pmt_session_mtx: std::sync::Mutex<Option<crate::pmtiles_writer::PmTilesStreamingSession>> =
+                if export_format == "pmtiles" {
+                    let sess = crate::pmtiles_writer::PmTilesStreamingSession::open_or_resume(
+                        &pmt_path,
+                        &resume_fingerprint,
+                        resume_enabled,
+                    )?;
+                    if sess.resumed_count() > 0 {
+                        let mut pending_jobs = Vec::with_capacity(tile_jobs.len());
+                        for &(z, x, y) in &tile_jobs {
+                            if sess.is_completed(z as u8, x, y) {
+                                resumed_tile_count += 1;
+                                record_seen_zoom_coord(z, x, y);
+                                if keep_inline_tiles {
+                                    inline_stream_tiles.push(json!({
+                                        "z": z,
+                                        "x": x,
+                                        "y": y,
+                                        "resumed": true,
+                                        "file_path": Value::Null,
+                                    }));
+                                }
+                            } else {
+                                pending_jobs.push((z, x, y));
+                            }
+                        }
+                        resumed_bytes = sess.resumed_bytes();
+                        tile_jobs = pending_jobs;
+                    }
+                    std::sync::Mutex::new(Some(sess))
+                } else {
+                    std::sync::Mutex::new(None)
+                };
+
+            let mut mbt_conn_opt: Option<rusqlite::Connection> = None;
+            if export_format == "mbtiles" {
+                let mut resumed_mbt = false;
+                if resume_enabled && mbt_part_path.is_file() {
+                    if let Ok(conn) = rusqlite::Connection::open(&mbt_part_path) {
+                        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+                        let fp_match = conn
+                            .query_row(
+                                "SELECT value FROM _resume_meta WHERE key = 'fingerprint'",
+                                [],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .ok()
+                            .is_some_and(|fp| fp == resume_fingerprint);
+                        if fp_match {
+                            let mut existing_set: std::collections::HashSet<(u32, u32, u32)> =
+                                std::collections::HashSet::new();
+                            let mut existing_bytes_sum: u64 = 0;
+                            if let Ok(mut stmt) = conn.prepare(
+                                "SELECT zoom_level, tile_column, tile_row, length(tile_data) FROM tiles",
+                            ) {
+                                if let Ok(rows) = stmt.query_map([], |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, i64>(1)?,
+                                        row.get::<_, i64>(2)?,
+                                        row.get::<_, i64>(3)?,
+                                    ))
+                                }) {
+                                    for r in rows.flatten() {
+                                        if let (Ok(z), Ok(x), Ok(tms_y), Ok(blen)) = (
+                                            u32::try_from(r.0),
+                                            u32::try_from(r.1),
+                                            u32::try_from(r.2),
+                                            u64::try_from(r.3),
+                                        ) {
+                                            if z <= 26 {
+                                                let max_y_idx = (1u32 << z) - 1;
+                                                if tms_y <= max_y_idx {
+                                                    let xyz_y = max_y_idx - tms_y;
+                                                    existing_set.insert((z, x, xyz_y));
+                                                    existing_bytes_sum = existing_bytes_sum.saturating_add(blen);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !existing_set.is_empty() {
+                                let mut pending_jobs = Vec::with_capacity(tile_jobs.len());
+                                for &(z, x, y) in &tile_jobs {
+                                    if existing_set.contains(&(z, x, y)) {
+                                        resumed_tile_count += 1;
+                                        record_seen_zoom_coord(z, x, y);
+                                        if keep_inline_tiles {
+                                            inline_stream_tiles.push(json!({
+                                                "z": z,
+                                                "x": x,
+                                                "y": y,
+                                                "resumed": true,
+                                                "file_path": Value::Null,
+                                            }));
+                                        }
+                                    } else {
+                                        pending_jobs.push((z, x, y));
+                                    }
+                                }
+                                resumed_bytes = existing_bytes_sum;
+                                tile_jobs = pending_jobs;
+                                mbt_conn_opt = Some(conn);
+                                resumed_mbt = true;
+                            }
+                        }
+                    }
+                }
+                if !resumed_mbt {
+                    let _ = fs::remove_file(&mbt_part_path);
+                    let _ = fs::remove_file(append_path_suffix(&mbt_part_path, "-wal"));
+                    let _ = fs::remove_file(append_path_suffix(&mbt_part_path, "-shm"));
+                    let conn = rusqlite::Connection::open(&mbt_part_path)
+                        .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                    conn.execute_batch(
+                        "PRAGMA journal_mode = WAL;
+                         PRAGMA synchronous = NORMAL;
+                         CREATE TABLE IF NOT EXISTS metadata (name text, value text);
+                         CREATE UNIQUE INDEX IF NOT EXISTS name ON metadata (name);
+                         CREATE TABLE IF NOT EXISTS tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+                         CREATE UNIQUE INDEX IF NOT EXISTS tile_index ON tiles (zoom_level, tile_column, tile_row);
+                         CREATE TABLE IF NOT EXISTS _resume_meta (key text primary key, value text);",
+                    )
+                    .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO _resume_meta (key, value) VALUES ('fingerprint', ?1)",
+                        rusqlite::params![resume_fingerprint],
+                    )
+                    .map_err(|e| format!("MBTILES_META_INIT_FAILED: {e}"))?;
+                    mbt_conn_opt = Some(conn);
+                }
+            }
+
+            let pending_jobs_count = tile_jobs.len();
             let configured_tile_workers = insar_download::load_transfer_engine_prefs_in_dir(app_data_dir)
                 .map(|p| usize::from(p.tile_chunk_concurrency))
                 .unwrap_or(16)
                 .clamp(4, 64);
-            let worker_count = configured_tile_workers.min(total_planned_tiles.max(1));
+            let worker_count = configured_tile_workers.min(pending_jobs_count.max(1));
 
             on_progress(json!({
                 "phase": "planning",
                 "source": source_key,
                 "zooms": target_zooms,
                 "total_tiles": total_planned_tiles,
-                "completed_tiles": 0,
+                "completed_tiles": resumed_tile_count,
+                "resumed_tiles": resumed_tile_count,
                 "failed_tiles": 0,
-                "total_bytes": 0,
+                "total_bytes": resumed_bytes,
                 "workers": worker_count,
                 "tiles_clamped": tiles_clamped,
+                "direct_stream_archive": is_direct_stream_archive,
             }));
 
             struct DownloadedXyzTile {
@@ -4750,14 +8278,17 @@ pub fn execute_open_geodata_query_with_progress(
                 img_path: PathBuf,
                 src_rect: Option<[u32; 4]>,
                 bytes: u64,
-                manifest_entry: Value,
+                manifest_entry: Option<Value>,
             }
 
             let next_job = std::sync::atomic::AtomicUsize::new(0);
-            let completed_atomic = std::sync::atomic::AtomicUsize::new(0);
+            let completed_atomic = std::sync::atomic::AtomicUsize::new(resumed_tile_count);
             let failed_atomic = std::sync::atomic::AtomicUsize::new(0);
+            let overlay_composited_atomic = std::sync::atomic::AtomicUsize::new(0);
+            let overlay_skipped_atomic = std::sync::atomic::AtomicUsize::new(0);
             let consecutive_failures = std::sync::atomic::AtomicUsize::new(0);
-            let total_bytes_atomic = std::sync::atomic::AtomicU64::new(0);
+            let rate_limit_probes = std::sync::atomic::AtomicUsize::new(0);
+            let total_bytes_atomic = std::sync::atomic::AtomicU64::new(resumed_bytes);
             let progress_step = (total_planned_tiles / 50).max(1);
             type FallbackParentTileMap =
                 std::collections::HashMap<(u32, u32, u32), (String, Vec<u8>)>;
@@ -4765,6 +8296,8 @@ pub fn execute_open_geodata_query_with_progress(
                 std::sync::Mutex::new(std::collections::HashMap::new());
             let collected_tiles: std::sync::Mutex<Vec<DownloadedXyzTile>> =
                 std::sync::Mutex::new(Vec::new());
+            let inline_stream_mtx: std::sync::Mutex<Vec<Value>> =
+                std::sync::Mutex::new(inline_stream_tiles);
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
             let abort_reason: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -4776,119 +8309,616 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
             };
+            let record_write_error = |err: String| {
+                if let Ok(mut guard) = write_error.lock() {
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                }
+                abort_flag.store(true, std::sync::atomic::Ordering::Release);
+            };
             let early_failure_threshold = worker_count.clamp(6, 12);
 
-            std::thread::scope(|scope| {
-                for _ in 0..worker_count {
-                    scope.spawn(|| loop {
-                        if abort_flag.load(std::sync::atomic::Ordering::Acquire)
-                            || write_error.lock().map(|g| g.is_some()).unwrap_or(true)
+            let (mbt_tx_opt, mbt_writer_handle) = if let Some(conn) = mbt_conn_opt.take() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, u32, u32, Vec<u8>)>(
+                    (worker_count * 4).clamp(32, 256),
+                );
+                let handle = std::thread::spawn(move || -> (rusqlite::Connection, Option<String>) {
+                    let mut conn = conn;
+                    let mut batch: Vec<(u32, u32, u32, Vec<u8>)> = Vec::with_capacity(256);
+                    let mut err_out: Option<String> = None;
+                    let flush_batch = |c: &mut rusqlite::Connection,
+                                       items: &mut Vec<(u32, u32, u32, Vec<u8>)>|
+                     -> Result<(), String> {
+                        if items.is_empty() {
+                            return Ok(());
+                        }
+                        let tx_sql = c
+                            .transaction()
+                            .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
                         {
-                            break;
-                        }
-                        let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= total_planned_tiles {
-                            break;
-                        }
-                        let (z, x, y) = tile_jobs[idx];
-                        let mut final_url = build_tile_url(x, y, z);
-                        let mut final_bytes: Option<Vec<u8>> = None;
-                        let mut fallback_zoom_used: Option<u32> = None;
-
-                        match fetch_xyz_tile_bytes(&client, &final_url, &abort_flag) {
-                            XyzTileFetchOutcome::Ok(bytes) => {
-                                final_bytes = Some(bytes);
+                            let mut stmt = tx_sql
+                                .prepare_cached(
+                                    "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+                                )
+                                .map_err(|e| format!("MBTILES_PREPARE_FAILED: {e}"))?;
+                            for (tz, tx_col, ty_xyz, data) in items.drain(..) {
+                                let max_y_idx = (1u32 << tz) - 1;
+                                let tms_row = max_y_idx - ty_xyz;
+                                stmt.execute(rusqlite::params![
+                                    i64::from(tz),
+                                    i64::from(tx_col),
+                                    i64::from(tms_row),
+                                    data
+                                ])
+                                .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
                             }
-                            XyzTileFetchOutcome::RateLimited(code) => {
-                                record_abort(format!(
-                                    "XYZ_UPSTREAM_RATE_LIMITED: 上游瓦片服务返回 HTTP {code} 限流（{source_key}），已自动中止剩余并发请求。"
-                                ));
+                        }
+                        tx_sql
+                            .commit()
+                            .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
+                        Ok(())
+                    };
+                    while let Ok(item) = rx.recv() {
+                        batch.push(item);
+                        if batch.len() >= 256 {
+                            if let Err(e) = flush_batch(&mut conn, &mut batch) {
+                                err_out = Some(e);
                                 break;
                             }
-                            XyzTileFetchOutcome::Forbidden(code) => {
-                                record_abort(format!(
-                                    "XYZ_UPSTREAM_FORBIDDEN: 上游瓦片服务拒绝访问（HTTP {code}，{source_key}），已中止剩余并发请求。"
-                                ));
+                        }
+                    }
+                    if err_out.is_none() {
+                        if let Err(e) = flush_batch(&mut conn, &mut batch) {
+                            err_out = Some(e);
+                        }
+                    }
+                    (conn, err_out)
+                });
+                (Some(tx), Some(handle))
+            } else {
+                (None, None)
+            };
+
+            if pending_jobs_count > 0 {
+                std::thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        scope.spawn(|| loop {
+                            if abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                                || write_error.lock().map(|g| g.is_some()).unwrap_or(true)
+                            {
                                 break;
                             }
-                            XyzTileFetchOutcome::NotFoundOrEmpty
-                            | XyzTileFetchOutcome::TransientError => {}
-                        }
+                            let idx = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= pending_jobs_count {
+                                break;
+                            }
+                            let (z, x, y) = tile_jobs[idx];
+                            let mut final_url = build_tile_url_with_token(x, y, z, &fallback_tianditu_token);
+                            let mut final_bytes: Option<Vec<u8>> = None;
+                            let mut fallback_zoom_used: Option<u32> = None;
 
-                        // Super-zoom fallback: if provider returns 404/empty at high zoom,
-                        // automatically fall back to nearest parent tile (bounded shift <= 4) and crop+upsample the exact child sub-quadrant.
-                        if final_bytes.is_none()
-                            && !abort_flag.load(std::sync::atomic::Ordering::Acquire)
-                            && z > 18
-                        {
-                            let min_fb_z = z.saturating_sub(4).max(14);
-                            for fb_z in (min_fb_z..z).rev() {
-                                if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            let max_base_tries = if is_tianditu_base {
+                                tianditu_pool.len().saturating_mul(2).clamp(3, 16)
+                            } else {
+                                3
+                            };
+                            for _rl_try in 0..max_base_tries {
+                                if !rate_limiter.wait_turn(&abort_flag) {
                                     break;
                                 }
-                                let shift = z - fb_z;
-                                let fb_x = x >> shift;
-                                let fb_y = y >> shift;
-                                let cached = fallback_parent_cache
-                                    .lock()
-                                    .ok()
-                                    .and_then(|c| c.get(&(fb_z, fb_x, fb_y)).cloned());
-                                if let Some((cached_url, cached_bytes)) = cached {
-                                    final_url = cached_url;
-                                    final_bytes = Some(cached_bytes);
-                                    fallback_zoom_used = Some(fb_z);
-                                    break;
+                                let active_tk_idx = if is_tianditu_base {
+                                    let Some((k_idx, tk)) = tianditu_pool.next_token() else {
+                                        record_abort(format!(
+                                            "XYZ_UPSTREAM_FORBIDDEN: 天地图可用密钥配额已全部耗尽或受限（{source_key}），已中止剩余请求。"
+                                        ));
+                                        break;
+                                    };
+                                    final_url = build_tile_url_with_token(x, y, z, &tk);
+                                    Some(k_idx)
+                                } else {
+                                    None
+                                };
+                                if is_custom_source {
+                                    if let Err(err) = validate_public_https_url_and_resolved_ips(
+                                        &final_url,
+                                        allow_loopback_custom,
+                                        using_proxy_custom,
+                                    ) {
+                                        record_abort(err);
+                                        break;
+                                    }
                                 }
-                                let fb_url = build_tile_url(fb_x, fb_y, fb_z);
-                                match fetch_xyz_tile_bytes(&client, &fb_url, &abort_flag) {
-                                    XyzTileFetchOutcome::Ok(vec_b) => {
-                                        if let Ok(mut cache) = fallback_parent_cache.lock() {
-                                            cache.insert(
-                                                (fb_z, fb_x, fb_y),
-                                                (fb_url.clone(), vec_b.clone()),
-                                            );
-                                        }
-                                        final_url = fb_url;
-                                        final_bytes = Some(vec_b);
-                                        fallback_zoom_used = Some(fb_z);
+                                match fetch_xyz_tile_bytes_with_headers(
+                                    &client,
+                                    &final_url,
+                                    &abort_flag,
+                                    effective_custom_headers,
+                                ) {
+                                    XyzTileFetchOutcome::Ok(bytes) => {
+                                        final_bytes = Some(bytes);
                                         break;
                                     }
                                     XyzTileFetchOutcome::RateLimited(code) => {
+                                        if let Some(k_idx) = active_tk_idx {
+                                            tianditu_pool.mark_rate_limited(k_idx, Duration::from_secs(5));
+                                            if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                continue;
+                                            }
+                                        }
+                                        let has_progress =
+                                            completed_atomic.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                                        if has_progress {
+                                            let existing_probes =
+                                                rate_limit_probes.load(std::sync::atomic::Ordering::Acquire);
+                                            if existing_probes < 2 {
+                                                let cooldown = if existing_probes == 0 {
+                                                    Duration::from_millis(1500)
+                                                } else {
+                                                    Duration::from_millis(3000)
+                                                };
+                                                let opened_new_window = rate_limiter
+                                                    .try_begin_cooldown_and_throttle(
+                                                        cooldown,
+                                                        Duration::from_millis(100),
+                                                    );
+                                                if !opened_new_window {
+                                                    continue;
+                                                }
+                                                let probe = rate_limit_probes
+                                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                                if probe < 2 {
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         record_abort(format!(
                                             "XYZ_UPSTREAM_RATE_LIMITED: 上游瓦片服务返回 HTTP {code} 限流（{source_key}），已自动中止剩余并发请求。"
                                         ));
                                         break;
                                     }
                                     XyzTileFetchOutcome::Forbidden(code) => {
+                                        if let Some(k_idx) = active_tk_idx {
+                                            tianditu_pool.mark_exhausted(k_idx);
+                                            if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                continue;
+                                            }
+                                        }
                                         record_abort(format!(
                                             "XYZ_UPSTREAM_FORBIDDEN: 上游瓦片服务拒绝访问（HTTP {code}，{source_key}），已中止剩余并发请求。"
                                         ));
                                         break;
                                     }
                                     XyzTileFetchOutcome::NotFoundOrEmpty
-                                    | XyzTileFetchOutcome::TransientError => {}
+                                    | XyzTileFetchOutcome::TransientError => break,
                                 }
                             }
-                        }
 
-                        if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            break;
-                        }
+                            // Super-zoom fallback: if provider returns 404/empty at high zoom,
+                            // automatically fall back to nearest parent tile (bounded shift <= 4) and crop+upsample the exact child sub-quadrant.
+                            if final_bytes.is_none()
+                                && !abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                                && z > 18
+                            {
+                                let min_fb_z = z.saturating_sub(4).max(14);
+                                for fb_z in (min_fb_z..z).rev() {
+                                    if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let shift = z - fb_z;
+                                    let fb_x = x >> shift;
+                                    let fb_y = y >> shift;
+                                    let cached = fallback_parent_cache
+                                        .lock()
+                                        .ok()
+                                        .and_then(|c| c.get(&(fb_z, fb_x, fb_y)).cloned());
+                                    if let Some((cached_url, cached_bytes)) = cached {
+                                        final_url = cached_url;
+                                        final_bytes = Some(cached_bytes);
+                                        fallback_zoom_used = Some(fb_z);
+                                        break;
+                                    }
+                                    let fb_tries = if is_tianditu_base {
+                                        tianditu_pool.len().clamp(1, 8)
+                                    } else {
+                                        1
+                                    };
+                                    for _fb_try in 0..fb_tries {
+                                        if !rate_limiter.wait_turn(&abort_flag) {
+                                            break;
+                                        }
+                                        let active_tk_idx = if is_tianditu_base {
+                                            tianditu_pool.next_token()
+                                        } else {
+                                            None
+                                        };
+                                        if is_tianditu_base && active_tk_idx.is_none() {
+                                            break;
+                                        }
+                                        let fb_tk = active_tk_idx
+                                            .as_ref()
+                                            .map(|(_, t)| t.as_str())
+                                            .unwrap_or(&fallback_tianditu_token);
+                                        let fb_url = build_tile_url_with_token(fb_x, fb_y, fb_z, fb_tk);
+                                        if is_custom_source {
+                                            if let Err(err) =
+                                                validate_public_https_url_and_resolved_ips(
+                                                    &fb_url,
+                                                    allow_loopback_custom,
+                                                    using_proxy_custom,
+                                                )
+                                            {
+                                                record_abort(err);
+                                                break;
+                                            }
+                                        }
+                                        match fetch_xyz_tile_bytes_with_headers(
+                                            &client,
+                                            &fb_url,
+                                            &abort_flag,
+                                            effective_custom_headers,
+                                        ) {
+                                            XyzTileFetchOutcome::Ok(vec_b) => {
+                                                if let Ok(mut cache) = fallback_parent_cache.lock() {
+                                                    if cache.len() >= XYZ_FALLBACK_PARENT_CACHE_MAX {
+                                                        cache.clear();
+                                                    }
+                                                    cache.insert(
+                                                        (fb_z, fb_x, fb_y),
+                                                        (fb_url.clone(), vec_b.clone()),
+                                                    );
+                                                }
+                                                final_url = fb_url;
+                                                final_bytes = Some(vec_b);
+                                                fallback_zoom_used = Some(fb_z);
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::RateLimited(code) => {
+                                                if let Some((k_idx, _)) = active_tk_idx {
+                                                    tianditu_pool.mark_rate_limited(k_idx, Duration::from_secs(5));
+                                                    if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                        continue;
+                                                    }
+                                                }
+                                                record_abort(format!(
+                                                    "XYZ_UPSTREAM_RATE_LIMITED: 上游瓦片服务返回 HTTP {code} 限流（{source_key}），已自动中止剩余并发请求。"
+                                                ));
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::Forbidden(code) => {
+                                                if let Some((k_idx, _)) = active_tk_idx {
+                                                    tianditu_pool.mark_exhausted(k_idx);
+                                                    if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                        continue;
+                                                    }
+                                                }
+                                                record_abort(format!(
+                                                    "XYZ_UPSTREAM_FORBIDDEN: 上游瓦片服务拒绝访问（HTTP {code}，{source_key}），已中止剩余并发请求。"
+                                                ));
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::NotFoundOrEmpty
+                                            | XyzTileFetchOutcome::TransientError => break,
+                                        }
+                                    }
+                                    if final_bytes.is_some()
+                                        || abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
 
-                        let Some(bytes) = final_bytes else {
-                            let failed = failed_atomic
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            let streak = consecutive_failures
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            let done = completed_atomic.load(std::sync::atomic::Ordering::Relaxed);
-                            if done == 0 && streak >= early_failure_threshold {
-                                record_abort(format!(
-                                    "XYZ_UPSTREAM_UNREACHABLE: 连续 {streak} 次瓦片请求失败且无成功响应（{source_key}），已提前中止剩余请求。"
-                                ));
+                            if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
                                 break;
                             }
+
+                            let Some(mut bytes) = final_bytes else {
+                                let failed = failed_atomic
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                let streak = consecutive_failures
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                let done = completed_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                                if done == 0 && streak >= early_failure_threshold {
+                                    record_abort(format!(
+                                        "XYZ_UPSTREAM_UNREACHABLE: 连续 {streak} 次瓦片请求失败且无成功响应（{source_key}），已提前中止剩余请求。"
+                                    ));
+                                    break;
+                                }
+                                if (done + failed).is_multiple_of(progress_step)
+                                    || (done + failed) == total_planned_tiles
+                                {
+                                    on_progress(json!({
+                                        "phase": "downloading",
+                                        "source": source_key,
+                                        "zooms": target_zooms,
+                                        "zoom": z,
+                                        "x": x,
+                                        "y": y,
+                                        "completed_tiles": done,
+                                        "failed_tiles": failed,
+                                        "total_tiles": total_planned_tiles,
+                                        "total_bytes": total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed),
+                                    }));
+                                }
+                                continue;
+                            };
+                            consecutive_failures.store(0, std::sync::atomic::Ordering::Relaxed);
+
+                            let mut subtile_cropped = false;
+                            let mut sub_quadrant_info = None;
+                            let mut src_rect = None;
+                            if let Some(fb_z) = fallback_zoom_used {
+                                let shift = z - fb_z;
+                                let sub_div = 1u32 << shift;
+                                let sub_ix = x & (sub_div - 1);
+                                let sub_iy = y & (sub_div - 1);
+                                sub_quadrant_info = Some(json!({
+                                    "parent_zoom": fb_z,
+                                    "shift": shift,
+                                    "sub_ix": sub_ix,
+                                    "sub_iy": sub_iy,
+                                }));
+                                if gis_engine.is_discovered() {
+                                    use std::io::Write;
+                                    let uniq = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0);
+                                    let tmp_crop = std::env::temp_dir().join(format!(
+                                        "eostage_subtile_{}_{uniq}_{z}_{x}_{y}_{idx}.{ext}",
+                                        std::process::id()
+                                    ));
+                                    let created_ok = std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(&tmp_crop)
+                                        .and_then(|mut f| {
+                                            f.write_all(&bytes)?;
+                                            f.flush()
+                                        })
+                                        .is_ok();
+                                    if created_ok {
+                                        if matches!(
+                                            gis_engine.crop_and_upsample_subtile(
+                                                &tmp_crop, sub_ix, sub_iy, shift
+                                            ),
+                                            Ok(true)
+                                        ) {
+                                            if let Ok(cropped) = fs::read(&tmp_crop) {
+                                                if !cropped.is_empty() {
+                                                    bytes = cropped;
+                                                    subtile_cropped = true;
+                                                }
+                                            }
+                                        }
+                                        let _ = fs::remove_file(&tmp_crop);
+                                    }
+                                }
+                                if !subtile_cropped && !is_direct_stream_archive {
+                                    let sub_w = (256 / sub_div).max(1);
+                                    let sub_h = (256 / sub_div).max(1);
+                                    src_rect = Some([
+                                        (sub_ix * sub_w).min(255),
+                                        (sub_iy * sub_h).min(255),
+                                        sub_w,
+                                        sub_h,
+                                    ]);
+                                }
+                            }
+
+                            if let Some(ref ov_key) = overlay_source {
+                                if z <= overlay_max_zoom && !abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    let ov_tries = if is_tianditu_overlay {
+                                        tianditu_pool.len().clamp(1, 8)
+                                    } else {
+                                        1
+                                    };
+                                    let mut ov_done = false;
+                                    for _ov_try in 0..ov_tries {
+                                        if !rate_limiter.wait_turn(&abort_flag) {
+                                            break;
+                                        }
+                                        let ov_tk_idx = if is_tianditu_overlay {
+                                            tianditu_pool.next_token()
+                                        } else {
+                                            None
+                                        };
+                                        if is_tianditu_overlay && ov_tk_idx.is_none() {
+                                            break;
+                                        }
+                                        let ov_tk = ov_tk_idx
+                                            .as_ref()
+                                            .map(|(_, t)| t.as_str())
+                                            .unwrap_or(&fallback_tianditu_token);
+                                        let Some(ov_url) =
+                                            build_xyz_overlay_url(ov_key, z, x, y, ov_tk)
+                                        else {
+                                            break;
+                                        };
+                                        // NEVER forward custom source headers to third-party overlay hosts!
+                                        match fetch_xyz_tile_bytes_with_headers(
+                                            &client,
+                                            &ov_url,
+                                            &abort_flag,
+                                            None,
+                                        ) {
+                                            XyzTileFetchOutcome::Ok(ov_bytes) => {
+                                                match gis_engine.composite_xyz_tile_overlay_bytes(
+                                                    &bytes,
+                                                    &ov_bytes,
+                                                    ext == "png",
+                                                ) {
+                                                    Ok(blended) => {
+                                                        bytes = blended;
+                                                        overlay_composited_atomic.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                    Err(_) => {
+                                                        overlay_skipped_atomic.fetch_add(
+                                                            1,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                }
+                                                ov_done = true;
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::RateLimited(_) => {
+                                                if let Some((k_idx, _)) = ov_tk_idx {
+                                                    tianditu_pool.mark_rate_limited(k_idx, Duration::from_secs(5));
+                                                    if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                        continue;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::Forbidden(_) => {
+                                                if let Some((k_idx, _)) = ov_tk_idx {
+                                                    tianditu_pool.mark_exhausted(k_idx);
+                                                    if tianditu_pool.has_healthy_alternative(k_idx) {
+                                                        continue;
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            XyzTileFetchOutcome::NotFoundOrEmpty
+                                            | XyzTileFetchOutcome::TransientError => break,
+                                        }
+                                    }
+                                    if !ov_done {
+                                        overlay_skipped_atomic.fetch_add(
+                                            1,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if is_direct_stream_archive {
+                                // Direct-to-archive streaming: zero loose tile files written to out_dir!
+                                let actual_tile_bytes = bytes.len() as u64;
+                                if export_format == "pmtiles" {
+                                    let res = pmt_session_mtx
+                                        .lock()
+                                        .map_err(|_| "PMTILES_SESSION_POISONED".to_owned())
+                                        .and_then(|mut g| {
+                                            let sess = g
+                                                .as_mut()
+                                                .ok_or_else(|| "PMTILES_SESSION_CLOSED".to_owned())?;
+                                            sess.append_tile(z as u8, x, y, &bytes)
+                                        });
+                                    if let Err(err) = res {
+                                        record_write_error(err);
+                                        break;
+                                    }
+                                } else if let Some(ref tx) = mbt_tx_opt {
+                                    if tx.send((z, x, y, bytes)).is_err() {
+                                        record_write_error("MBTILES_WRITER_CLOSED".to_owned());
+                                        break;
+                                    }
+                                }
+
+                                record_seen_zoom_coord(z, x, y);
+                                let running_bytes = total_bytes_atomic
+                                    .fetch_add(actual_tile_bytes, std::sync::atomic::Ordering::Relaxed)
+                                    + actual_tile_bytes;
+                                let done = completed_atomic
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    + 1;
+                                let failed = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                                if (done + failed).is_multiple_of(progress_step)
+                                    || (done + failed) == total_planned_tiles
+                                {
+                                    on_progress(json!({
+                                        "phase": "downloading",
+                                        "source": source_key,
+                                        "zooms": target_zooms,
+                                        "zoom": z,
+                                        "x": x,
+                                        "y": y,
+                                        "completed_tiles": done,
+                                        "failed_tiles": failed,
+                                        "total_tiles": total_planned_tiles,
+                                        "total_bytes": running_bytes,
+                                    }));
+                                }
+                                if keep_inline_tiles {
+                                    if let Ok(mut guard) = inline_stream_mtx.lock() {
+                                        guard.push(json!({
+                                            "z": z,
+                                            "x": x,
+                                            "y": y,
+                                            "bytes": actual_tile_bytes,
+                                            "file_path": Value::Null,
+                                        }));
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let stem = format!("tile_z{z}_x{x}_y{y}");
+                            let img_path = out_dir.join(format!("{stem}.{ext}"));
+                            let world_path = out_dir.join(format!("{stem}.{world_ext}"));
+                            let prj_path = out_dir.join(format!("{stem}.prj"));
+                            if let Err(err) =
+                                write_bytes_atomic_exclusive(&img_path, &bytes, "XYZ_TILE")
+                            {
+                                record_write_error(format!("WRITE_TILE_FAILED: {err}"));
+                                break;
+                            }
+
+                            let actual_file_bytes =
+                                fs::metadata(&img_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
+                            let [min_x, min_y, max_x, max_y] = if is_gcj02 {
+                                let n_t = (1u64 << z) as f64;
+                                let t_w = (x as f64) / n_t * 360.0 - 180.0;
+                                let t_e = ((x + 1) as f64) / n_t * 360.0 - 180.0;
+                                let t_n = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64) / n_t))
+                                    .sinh()
+                                    .atan()
+                                    .to_degrees();
+                                let t_s = (std::f64::consts::PI
+                                    * (1.0 - 2.0 * ((y + 1) as f64) / n_t))
+                                    .sinh()
+                                    .atan()
+                                    .to_degrees();
+                                lonlat_box_to_mercator(box_gcj02_to_wgs84([t_w, t_s, t_e, t_n]))
+                            } else {
+                                tile_to_mercator_bounds(x, y, z)
+                            };
+                            if write_sidecars {
+                                let pixel_size_x = (max_x - min_x) / 256.0;
+                                let pixel_size_y = -((max_y - min_y) / 256.0);
+                                let upper_left_x = min_x + pixel_size_x * 0.5;
+                                let upper_left_y = max_y + pixel_size_y * 0.5;
+                                let world_content = format!(
+                                    "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
+                                );
+                                let _ = write_bytes_atomic_exclusive(
+                                    &world_path,
+                                    world_content.as_bytes(),
+                                    "XYZ_WORLD_SIDECAR",
+                                );
+                                let _ = write_bytes_atomic_exclusive(
+                                    &prj_path,
+                                    epsg3857_prj.as_bytes(),
+                                    "XYZ_PRJ_SIDECAR",
+                                );
+                            }
+
+                            record_seen_zoom_coord(z, x, y);
+                            let running_bytes = total_bytes_atomic
+                                .fetch_add(actual_file_bytes, std::sync::atomic::Ordering::Relaxed)
+                                + actual_file_bytes;
+                            let done = completed_atomic
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            let failed = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
                             if (done + failed).is_multiple_of(progress_step)
                                 || (done + failed) == total_planned_tiles
                             {
@@ -4902,145 +8932,320 @@ pub fn execute_open_geodata_query_with_progress(
                                     "completed_tiles": done,
                                     "failed_tiles": failed,
                                     "total_tiles": total_planned_tiles,
-                                    "total_bytes": total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed),
+                                    "total_bytes": running_bytes,
                                 }));
                             }
-                            continue;
-                        };
-                        consecutive_failures.store(0, std::sync::atomic::Ordering::Relaxed);
 
-                        let stem = format!("tile_z{z}_x{x}_y{y}");
-                        let img_path = out_dir.join(format!("{stem}.{ext}"));
-                        let world_path = out_dir.join(format!("{stem}.{world_ext}"));
-                        let prj_path = out_dir.join(format!("{stem}.prj"));
-                        if let Err(err) = fs::write(&img_path, &bytes) {
-                            if let Ok(mut guard) = write_error.lock() {
-                                if guard.is_none() {
-                                    *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
-                                }
-                            }
-                            break;
-                        }
-
-                        let mut subtile_cropped = false;
-                        let mut sub_quadrant_info = None;
-                        let mut src_rect = None;
-                        if let Some(fb_z) = fallback_zoom_used {
-                            let shift = z - fb_z;
-                            let sub_div = 1u32 << shift;
-                            let sub_ix = x & (sub_div - 1);
-                            let sub_iy = y & (sub_div - 1);
-                            sub_quadrant_info = Some(json!({
-                                "parent_zoom": fb_z,
-                                "shift": shift,
-                                "sub_ix": sub_ix,
-                                "sub_iy": sub_iy,
-                            }));
-                            let engine = discover_native_gis_engine();
-                            if engine.is_discovered()
-                                && matches!(
-                                    engine.crop_and_upsample_subtile(&img_path, sub_ix, sub_iy, shift),
-                                    Ok(true)
-                                )
-                            {
-                                subtile_cropped = true;
-                            }
-                            if !subtile_cropped {
-                                let sub_w = (256 / sub_div).max(1);
-                                let sub_h = (256 / sub_div).max(1);
-                                src_rect = Some([
-                                    (sub_ix * sub_w).min(255),
-                                    (sub_iy * sub_h).min(255),
-                                    sub_w,
-                                    sub_h,
-                                ]);
-                            }
-                        }
-
-                        let actual_file_bytes =
-                            fs::metadata(&img_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
-                        let [min_x, min_y, max_x, max_y] = tile_to_mercator_bounds(x, y, z);
-                        if write_sidecars {
-                            let pixel_size_x = (max_x - min_x) / 256.0;
-                            let pixel_size_y = -((max_y - min_y) / 256.0);
-                            let upper_left_x = min_x + pixel_size_x * 0.5;
-                            let upper_left_y = max_y + pixel_size_y * 0.5;
-                            let world_content = format!(
-                                "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
-                            );
-                            let _ = fs::write(&world_path, world_content);
-                            let _ = fs::write(&prj_path, epsg3857_prj);
-                        }
-
-                        let running_bytes = total_bytes_atomic
-                            .fetch_add(actual_file_bytes, std::sync::atomic::Ordering::Relaxed)
-                            + actual_file_bytes;
-                        let done = completed_atomic
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        let failed = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
-                        if (done + failed).is_multiple_of(progress_step)
-                            || (done + failed) == total_planned_tiles
-                        {
-                            on_progress(json!({
-                                "phase": "downloading",
-                                "source": source_key,
-                                "zooms": target_zooms,
-                                "zoom": z,
-                                "x": x,
-                                "y": y,
-                                "completed_tiles": done,
-                                "failed_tiles": failed,
-                                "total_tiles": total_planned_tiles,
-                                "total_bytes": running_bytes,
-                            }));
-                        }
-
-                        let redacted_url = redact_tile_url_secrets(&final_url);
-                        let entry = json!({
-                            "z": z,
-                            "x": x,
-                            "y": y,
-                            "url": redacted_url,
-                            "fallback_zoom": fallback_zoom_used,
-                            "subtile_quadrant": sub_quadrant_info,
-                            "subtile_cropped": subtile_cropped,
-                            "file_path": img_path.to_string_lossy(),
-                            "world_file": if write_sidecars {
-                                json!(world_path.to_string_lossy())
+                            let manifest_entry = if keep_inline_tiles {
+                                let redacted_url = redact_tile_url_secrets(&final_url);
+                                Some(json!({
+                                    "z": z,
+                                    "x": x,
+                                    "y": y,
+                                    "url": redacted_url,
+                                    "fallback_zoom": fallback_zoom_used,
+                                    "subtile_quadrant": sub_quadrant_info,
+                                    "subtile_cropped": subtile_cropped,
+                                    "file_path": img_path.to_string_lossy(),
+                                    "world_file": if write_sidecars {
+                                        json!(world_path.to_string_lossy())
+                                    } else {
+                                        Value::Null
+                                    },
+                                    "prj_file": if write_sidecars {
+                                        json!(prj_path.to_string_lossy())
+                                    } else {
+                                        Value::Null
+                                    },
+                                    "bytes": actual_file_bytes,
+                                    "mercator_bounds": [min_x, min_y, max_x, max_y],
+                                }))
                             } else {
-                                Value::Null
-                            },
-                            "prj_file": if write_sidecars {
-                                json!(prj_path.to_string_lossy())
-                            } else {
-                                Value::Null
-                            },
-                            "bytes": actual_file_bytes,
-                            "mercator_bounds": [min_x, min_y, max_x, max_y],
+                                None
+                            };
+                            if let Ok(mut guard) = collected_tiles.lock() {
+                                guard.push(DownloadedXyzTile {
+                                    idx,
+                                    z,
+                                    x,
+                                    y,
+                                    img_path,
+                                    src_rect,
+                                    bytes: actual_file_bytes,
+                                    manifest_entry,
+                                });
+                            }
                         });
-                        if let Ok(mut guard) = collected_tiles.lock() {
-                            guard.push(DownloadedXyzTile {
-                                idx,
-                                z,
-                                x,
-                                y,
-                                img_path,
-                                src_rect,
-                                bytes: actual_file_bytes,
-                                manifest_entry: entry,
-                            });
-                        }
-                    });
-                }
-            });
+                    }
+                });
+            }
 
-            if let Ok(mut err_guard) = write_error.lock() {
-                if let Some(err) = err_guard.take() {
-                    return Err(err);
+            // Close channel sender so MBTiles writer thread flushes and exits cleanly
+            drop(mbt_tx_opt);
+            let mut mbt_finished_conn: Option<rusqlite::Connection> = None;
+            if let Some(handle) = mbt_writer_handle {
+                let (conn, writer_err) = handle
+                    .join()
+                    .map_err(|_| "MBTILES_WRITER_THREAD_PANICKED".to_owned())?;
+                mbt_finished_conn = Some(conn);
+                if let Some(e) = writer_err {
+                    record_write_error(e);
                 }
             }
+
+            let write_err_opt = write_error.lock().ok().and_then(|mut g| g.take());
             let aborted_reason = abort_reason.lock().ok().and_then(|mut g| g.take());
+
+            if is_direct_stream_archive {
+                if let Some(err) = write_err_opt.or(aborted_reason.clone()) {
+                    if let Ok(mut guard) = pmt_session_mtx.lock() {
+                        if let Some(sess) = guard.as_mut() {
+                            let _ = sess.flush_checkpoint();
+                        }
+                    }
+                    if let Some(conn) = mbt_finished_conn {
+                        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        let _ = conn.close();
+                    }
+                    return Err(err);
+                }
+
+                let completed_total = completed_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                if completed_total == 0 {
+                    return Err(format!(
+                        "XYZ_TILES_ALL_FAILED: 计划下载 {total_planned_tiles} 张瓦片但全部失败（{source_key}）"
+                    ));
+                }
+                let total_bytes = total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                let failed_tiles_count = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                let overlay_composited_count =
+                    overlay_composited_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                let overlay_skipped_count =
+                    overlay_skipped_atomic.load(std::sync::atomic::Ordering::Relaxed);
+
+                on_progress(json!({
+                    "phase": "done",
+                    "source": source_key,
+                    "zooms": target_zooms,
+                    "completed_tiles": completed_total,
+                    "resumed_tiles": resumed_tile_count,
+                    "failed_tiles": failed_tiles_count,
+                    "total_tiles": total_planned_tiles,
+                    "total_bytes": total_bytes,
+                }));
+
+                let (min_seen_zoom, max_seen_zoom, computed_grid_wgs84_bbox) = {
+                    let map = seen_zoom_bounds.lock().ok();
+                    let min_z = map.as_ref().and_then(|m| m.keys().next().copied()).unwrap_or(primary_zoom);
+                    let max_z = map.as_ref().and_then(|m| m.keys().next_back().copied()).unwrap_or(primary_zoom);
+                    let bbox_opt = map.as_ref().and_then(|m| m.get(&max_z).copied()).map(|(ax0, ax1, ay0, ay1)| {
+                        let n_t = (1u64 << max_z) as f64;
+                        let tl = |tx: u32| (tx as f64) / n_t * 360.0 - 180.0;
+                        let tt = |ty: u32| {
+                            (std::f64::consts::PI * (1.0 - 2.0 * (ty as f64) / n_t))
+                                .sinh()
+                                .atan()
+                                .to_degrees()
+                        };
+                        let raw = [tl(ax0), tt(ay1 + 1), tl(ax1 + 1), tt(ay0)];
+                        if is_gcj02 {
+                            box_gcj02_to_wgs84(raw)
+                        } else {
+                            raw
+                        }
+                    });
+                    (min_z, max_z, bbox_opt)
+                };
+                let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or_else(|| {
+                    if is_gcj02 {
+                        box_gcj02_to_wgs84(query_bbox)
+                    } else {
+                        query_bbox
+                    }
+                });
+
+                let mut mbtiles_path_str: Option<String> = None;
+                let mut pmtiles_path_str: Option<String> = None;
+                let mut exported_mosaic_path_str: Option<String> = None;
+
+                if export_format == "pmtiles" {
+                    let sess = pmt_session_mtx
+                        .into_inner()
+                        .map_err(|_| "PMTILES_SESSION_POISONED".to_owned())?
+                        .ok_or_else(|| "PMTILES_SESSION_MISSING".to_owned())?;
+                    let pmt_name = format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase());
+                    let pmt_desc =
+                        format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}");
+                    let summary = sess.finalize(
+                        &crate::pmtiles_writer::PmTilesWriteMetadata {
+                            name: &pmt_name,
+                            description: &pmt_desc,
+                            bounds_wgs84: grid_wgs84,
+                            center_zoom: max_seen_zoom as u8,
+                            fallback_ext: ext,
+                        },
+                        crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES,
+                    )?;
+                    pmtiles_path_str = Some(summary.output_path.clone());
+                    exported_mosaic_path_str = Some(summary.output_path);
+                } else if export_format == "mbtiles" {
+                    let mut conn = mbt_finished_conn
+                        .ok_or_else(|| "MBTILES_CONN_MISSING".to_owned())?;
+                    conn.execute_batch("DROP TABLE IF EXISTS _resume_meta;")
+                        .map_err(|e| format!("MBTILES_DROP_RESUME_FAILED: {e}"))?;
+                    let bounds_str = format!(
+                        "{:.6},{:.6},{:.6},{:.6}",
+                        grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
+                    );
+                    let center_str = format!(
+                        "{:.6},{:.6},{}",
+                        (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
+                        (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
+                        max_seen_zoom
+                    );
+                    let mbt_format = if ext == "png" { "png" } else { "jpg" };
+                    let meta_rows = [
+                        ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
+                        ("type", "baselayer".to_owned()),
+                        ("version", "1.3".to_owned()),
+                        (
+                            "description",
+                            format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
+                        ),
+                        ("format", mbt_format.to_owned()),
+                        ("bounds", bounds_str),
+                        ("center", center_str),
+                        ("minzoom", min_seen_zoom.to_string()),
+                        ("maxzoom", max_seen_zoom.to_string()),
+                    ];
+                    {
+                        let tx_meta = conn
+                            .transaction()
+                            .map_err(|e| format!("MBTILES_META_TX_FAILED: {e}"))?;
+                        for (k, v) in &meta_rows {
+                            tx_meta
+                                .execute(
+                                    "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
+                                    rusqlite::params![k, v],
+                                )
+                                .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
+                        }
+                        tx_meta
+                            .commit()
+                            .map_err(|e| format!("MBTILES_META_COMMIT_FAILED: {e}"))?;
+                    }
+                    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                        .map_err(|e| format!("MBTILES_WAL_CHECKPOINT_FAILED: {e}"))?;
+                    conn.close()
+                        .map_err(|(_, e)| format!("MBTILES_CLOSE_FAILED: {e}"))?;
+                    let _ = fs::remove_file(append_path_suffix(&mbt_part_path, "-wal"));
+                    let _ = fs::remove_file(append_path_suffix(&mbt_part_path, "-shm"));
+                    atomic_replace_file(&mbt_part_path, &mbt_path, "MBTILES_RENAME").map_err(|e| {
+                        let _ = fs::remove_file(&mbt_part_path);
+                        e
+                    })?;
+                    let mbt_str = mbt_path.to_string_lossy().to_string();
+                    mbtiles_path_str = Some(mbt_str.clone());
+                    exported_mosaic_path_str = Some(mbt_str);
+                }
+
+                let inline_tiles = inline_stream_mtx.into_inner().unwrap_or_default();
+                let manifest_path = out_dir.join(format!(
+                    "tiles_manifest_{source_key}_{zoom_tag}_{aoi_tag}.json"
+                ));
+                let legacy_manifest_path = out_dir.join("tiles_manifest.json");
+                let mut manifest = json!({
+                    "ok": true,
+                    "dataset": "xyz_satellite_tiles",
+                    "source": source_key,
+                    "wayback_version_id": wayback::parse_wayback_version_id(&source_key),
+                    "tile_url_template": wayback::parse_wayback_version_id(&source_key).map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE)),
+                    "custom_url_template": if matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms") {
+                        Some(redact_tile_url_secrets(&custom_url_template))
+                    } else {
+                        None
+                    },
+                    "zoom": primary_zoom,
+                    "zooms": target_zooms,
+                    "source_max_zoom": source_max_zoom,
+                    "workers": worker_count,
+                    "max_tiles_limit": max_tiles_limit,
+                    "max_qps": max_qps,
+                    "crs": "EPSG:3857",
+                    "gcj02_offset_corrected": is_gcj02,
+                    "clipped_to_aoi": clip_to_aoi,
+                    "raw_rect_tile_count": raw_rect_total_u64,
+                    "skipped_outside_aoi_tiles": skipped_outside_aoi_tiles,
+                    "direct_stream_archive": true,
+                    "resumed_tile_count": resumed_tile_count,
+                    "export_format": export_format,
+                    "compression": compression,
+                    "pyramids_built": false,
+                    "requested_bbox_wgs84": bbox,
+                    "mosaic_bbox": grid_wgs84,
+                    "tiles_clamped": tiles_clamped,
+                    "tile_grid": {
+                        "x_min": x_min,
+                        "x_max": x_max,
+                        "y_min": y_min,
+                        "y_max": y_max,
+                    },
+                });
+                if let Some(obj) = manifest.as_object_mut() {
+                    obj.insert("planned_tile_count".into(), json!(total_planned_tiles));
+                    obj.insert("failed_tile_count".into(), json!(failed_tiles_count));
+                    obj.insert("aborted_reason".into(), Value::Null);
+                    obj.insert("tile_count".into(), json!(completed_total));
+                    obj.insert("tiles_total_count".into(), json!(completed_total));
+                    obj.insert("tiles_omitted".into(), json!(!keep_inline_tiles));
+                    obj.insert("total_bytes".into(), json!(total_bytes));
+                    obj.insert("downloaded_bytes".into(), json!(total_bytes));
+                    obj.insert("output_dir".into(), json!(out_dir.to_string_lossy()));
+                    obj.insert("downloaded_file".into(), json!(exported_mosaic_path_str));
+                    obj.insert("downloaded_path".into(), json!(exported_mosaic_path_str));
+                    obj.insert("mosaic_geotiff_path".into(), Value::Null);
+                    obj.insert("exported_mosaic_path".into(), json!(exported_mosaic_path_str));
+                    obj.insert("mosaic_vrt_path".into(), Value::Null);
+                    obj.insert("mbtiles_path".into(), json!(mbtiles_path_str));
+                    obj.insert("pmtiles_path".into(), json!(pmtiles_path_str));
+                    obj.insert("zip_archive_path".into(), Value::Null);
+                    obj.insert("manifest_path".into(), json!(manifest_path.to_string_lossy()));
+                    obj.insert(
+                        "target_item_id".into(),
+                        json!(format!(
+                            "xyz_{source_key}_{zoom_tag}_{export_format}_{}",
+                            format_aoi_scope_tag(bbox)
+                        )),
+                    );
+                    obj.insert("requested_output_crs".into(), json!(resolved_output_crs));
+                    obj.insert("source_tiles_crs".into(), json!("EPSG:3857"));
+                    obj.insert("overlay_source".into(), json!(overlay_source));
+                    obj.insert("overlay_composited_tiles".into(), json!(overlay_composited_count));
+                    obj.insert("overlay_skipped_tiles".into(), json!(overlay_skipped_count));
+                    obj.insert("overlay_datum_mismatch".into(), json!(overlay_datum_mismatch));
+                    obj.insert("custom_header_names".into(), json!(custom_header_names));
+                    if is_tianditu_base || is_tianditu_overlay {
+                        obj.insert("tianditu_token_pool_size".into(), json!(tianditu_pool.len()));
+                    }
+                    obj.insert("tiles".into(), json!(inline_tiles));
+                }
+                let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+                let _ = write_bytes_atomic_exclusive(
+                    &manifest_path,
+                    manifest_pretty.as_bytes(),
+                    "XYZ_MANIFEST_WRITE",
+                );
+                let _ = write_bytes_atomic_exclusive(
+                    &legacy_manifest_path,
+                    manifest_pretty.as_bytes(),
+                    "XYZ_MANIFEST_WRITE",
+                );
+                return Ok(manifest);
+            }
+
+            if let Some(err) = write_err_opt {
+                return Err(err);
+            }
 
             let mut tiles_sorted = collected_tiles
                 .into_inner()
@@ -5059,7 +9264,15 @@ pub fn execute_open_geodata_query_with_progress(
                 .map(|t| t.z)
                 .max()
                 .unwrap_or(primary_zoom);
-            let mut downloaded_tiles = Vec::with_capacity(tiles_sorted.len());
+            let completed_tile_count = tiles_sorted.len();
+            let first_downloaded_tile_path = tiles_sorted
+                .first()
+                .map(|t| t.img_path.to_string_lossy().to_string());
+            let mut downloaded_tiles = if keep_inline_tiles {
+                Vec::with_capacity(tiles_sorted.len())
+            } else {
+                Vec::new()
+            };
             let mut all_tile_files: Vec<(u32, u32, u32, PathBuf)> =
                 Vec::with_capacity(tiles_sorted.len());
             let mut tile_files_for_stitch: Vec<(u32, u32, PathBuf)> = Vec::new();
@@ -5076,7 +9289,9 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                     tile_files_for_stitch.push((item.x, item.y, item.img_path));
                 }
-                downloaded_tiles.push(item.manifest_entry);
+                if let Some(entry) = item.manifest_entry {
+                    downloaded_tiles.push(entry);
+                }
             }
 
             let failed_tiles_count = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
@@ -5084,7 +9299,7 @@ pub fn execute_open_geodata_query_with_progress(
                 "phase": "done",
                 "source": source_key,
                 "zooms": target_zooms,
-                "completed_tiles": downloaded_tiles.len(),
+                "completed_tiles": completed_tile_count,
                 "failed_tiles": failed_tiles_count,
                 "total_tiles": total_planned_tiles,
                 "total_bytes": total_bytes,
@@ -5093,7 +9308,8 @@ pub fn execute_open_geodata_query_with_progress(
             let mut mosaic_tif_path_str: Option<String> = None;
             let mut exported_mosaic_path_str: Option<String> = None;
             let mut mosaic_vrt_path_str: Option<String> = None;
-            let mut mbtiles_path_str: Option<String> = None;
+            let mbtiles_path_str: Option<String> = None;
+            let pmtiles_path_str: Option<String> = None;
             let mut zip_archive_path_str: Option<String> = None;
             let mut computed_grid_wgs84_bbox: Option<[f64; 4]> = None;
 
@@ -5111,31 +9327,44 @@ pub fn execute_open_geodata_query_with_progress(
                         .atan()
                         .to_degrees()
                 };
-                let grid_wgs84 = [
+                let grid_raw_lonlat = [
                     tile_lon(actual_x_min),
                     tile_lat(actual_y_max + 1),
                     tile_lon(actual_x_max + 1),
                     tile_lat(actual_y_min),
                 ];
+                let grid_wgs84 = if is_gcj02 {
+                    box_gcj02_to_wgs84(grid_raw_lonlat)
+                } else {
+                    grid_raw_lonlat
+                };
                 computed_grid_wgs84_bbox = Some(grid_wgs84);
 
-                let [ul_min_x, _ul_min_y, ul_max_x, ul_max_y] =
-                    tile_to_mercator_bounds(actual_x_min, actual_y_min, stitch_zoom);
-                let px_x = (ul_max_x - ul_min_x) / 256.0;
-                let px_y = -((ul_max_y - _ul_min_y) / 256.0);
-                let geotransform = [ul_min_x, px_x, 0.0, ul_max_y, 0.0, px_y];
                 let total_w = (actual_x_max - actual_x_min + 1) * 256;
                 let total_h = (actual_y_max - actual_y_min + 1) * 256;
+                let geotransform = if is_gcj02 {
+                    let [wgs_min_x, wgs_min_y, wgs_max_x, wgs_max_y] =
+                        lonlat_box_to_mercator(grid_wgs84);
+                    let px_x = (wgs_max_x - wgs_min_x) / f64::from(total_w);
+                    let px_y = -((wgs_max_y - wgs_min_y) / f64::from(total_h));
+                    [wgs_min_x, px_x, 0.0, wgs_max_y, 0.0, px_y]
+                } else {
+                    let [ul_min_x, _ul_min_y, ul_max_x, ul_max_y] =
+                        tile_to_mercator_bounds(actual_x_min, actual_y_min, stitch_zoom);
+                    let px_x = (ul_max_x - ul_min_x) / 256.0;
+                    let px_y = -((ul_max_y - _ul_min_y) / 256.0);
+                    [ul_min_x, px_x, 0.0, ul_max_y, 0.0, px_y]
+                };
 
                 // Emit standard GDAL VRT mosaic file unless raw/archive download > 50k tiles
                 let should_write_vrt = will_stitch_raster
                     || export_format == "vrt"
                     || (!stitch_mosaic
-                        && export_format != "mbtiles"
-                        && export_format != "zip"
+                        && !matches!(export_format.as_str(), "mbtiles" | "pmtiles" | "zip")
                         && tile_files_for_stitch.len() <= XYZ_MAX_TILES_MOSAIC);
                 if should_write_vrt {
-                    let vrt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.vrt"));
+                    let vrt_path =
+                        out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.vrt"));
                     let mut vrt_xml = format!(
                         "<VRTDataset rasterXSize=\"{total_w}\" rasterYSize=\"{total_h}\">\n  <SRS>{epsg3857_prj}</SRS>\n  <GeoTransform>{:.8}, {:.8}, 0.0, {:.8}, 0.0, {:.8}</GeoTransform>\n",
                         geotransform[0], geotransform[1], geotransform[3], geotransform[5]
@@ -5157,21 +9386,35 @@ pub fn execute_open_geodata_query_with_progress(
                         vrt_xml.push_str("  </VRTRasterBand>\n");
                     }
                     vrt_xml.push_str("</VRTDataset>\n");
-                    if fs::write(&vrt_path, vrt_xml).is_ok() {
+                    if write_bytes_atomic_exclusive(&vrt_path, vrt_xml.as_bytes(), "XYZ_VRT")
+                        .is_ok()
+                    {
                         mosaic_vrt_path_str = Some(vrt_path.to_string_lossy().to_string());
                     }
                 }
 
                 if will_stitch_raster {
-                    let tif_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.tif"));
+                    let tif_path =
+                        out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.tif"));
                     let stitch_fmt = match export_format.as_str() {
-                        "mbtiles" | "zip" | "vrt" => "gtiff",
+                        "mbtiles" | "pmtiles" | "zip" | "vrt" => "gtiff",
                         other => other,
                     };
-                    let engine = discover_native_gis_engine();
-                    if engine.is_discovered() {
-                        let stitch_res = engine
-                            .stitch_xyz_tiles_to_geotiff(
+                    if gis_engine.is_discovered() {
+                        let clip_rings_opt = if clip_to_aoi && !raw_aoi_rings.is_empty() {
+                            Some(raw_aoi_rings.as_slice())
+                        } else {
+                            None
+                        };
+                        let target_crs_opt = if supports_custom_output_crs
+                            && effective_output_crs != "EPSG:3857"
+                        {
+                            Some(effective_output_crs.as_str())
+                        } else {
+                            None
+                        };
+                        let stitch_res = gis_engine
+                            .stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
                                 &tile_files_for_stitch,
                                 actual_x_min,
                                 actual_x_max,
@@ -5183,6 +9426,9 @@ pub fn execute_open_geodata_query_with_progress(
                                 &compression,
                                 build_pyramids,
                                 stitch_fmt,
+                                clip_rings_opt,
+                                clip_bbox_mercator_opt,
+                                target_crs_opt,
                             )
                             .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
                         if stitch_res["ok"] == true && tif_path.is_file() {
@@ -5206,79 +9452,9 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            // Real MBTiles 1.3 SQLite export (`metadata` + `tiles` with TMS y-flip across all target zooms)
-            if export_format == "mbtiles" && !all_tile_files.is_empty() {
-                let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
-                let mbt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles"));
-                let _ = fs::remove_file(&mbt_path);
-                let mut conn = rusqlite::Connection::open(&mbt_path)
-                    .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
-                conn.execute_batch(
-                    "CREATE TABLE metadata (name text, value text);
-                     CREATE UNIQUE INDEX name ON metadata (name);
-                     CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
-                     CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
-                )
-                .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
-
-                let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
-                let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
-                let bounds_str = format!(
-                    "{:.6},{:.6},{:.6},{:.6}",
-                    grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
-                );
-                let center_str = format!(
-                    "{:.6},{:.6},{}",
-                    (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
-                    (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
-                    max_zoom
-                );
-                let mbt_format = if ext == "png" { "png" } else { "jpg" };
-                let meta_rows = [
-                    ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
-                    ("type", "baselayer".to_owned()),
-                    ("version", "1.3".to_owned()),
-                    (
-                        "description",
-                        format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
-                    ),
-                    ("format", mbt_format.to_owned()),
-                    ("bounds", bounds_str),
-                    ("center", center_str),
-                    ("minzoom", min_zoom.to_string()),
-                    ("maxzoom", max_zoom.to_string()),
-                ];
-                let tx = conn
-                    .transaction()
-                    .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
-                for (k, v) in &meta_rows {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
-                        rusqlite::params![k, v],
-                    )
-                    .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
-                }
-                for (tile_z, tile_x, tile_y, img_path) in &all_tile_files {
-                    let tile_bytes = fs::read(img_path)
-                        .map_err(|e| format!("MBTILES_READ_TILE_FAILED: {e}"))?;
-                    // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
-                    let max_y_idx = (1u32 << tile_z) - 1;
-                    let tms_row = max_y_idx - *tile_y;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
-                    )
-                    .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
-                }
-                tx.commit()
-                    .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
-                let mbt_str = mbt_path.to_string_lossy().to_string();
-                mbtiles_path_str = Some(mbt_str.clone());
-                exported_mosaic_path_str = Some(mbt_str);
-            }
-
             if export_format == "zip" && !all_tile_files.is_empty() {
-                let zip_path = out_dir.join(format!("tiles_{source_key}_{zoom_tag}.zip"));
+                let zip_path =
+                    out_dir.join(format!("tiles_{source_key}_{zoom_tag}_{aoi_tag}.zip"));
                 let zip_str = zip_path.to_string_lossy().to_string();
                 zip_archive_path_str = Some(zip_str.clone());
                 exported_mosaic_path_str = Some(zip_str);
@@ -5288,19 +9464,14 @@ pub fn execute_open_geodata_query_with_progress(
                 .clone()
                 .or_else(|| mosaic_tif_path_str.clone())
                 .or_else(|| mosaic_vrt_path_str.clone())
-                .or_else(|| {
-                    downloaded_tiles
-                        .first()
-                        .and_then(|t| t["file_path"].as_str().map(str::to_owned))
-                });
+                .or(first_downloaded_tile_path);
 
-            let manifest_path = out_dir.join("tiles_manifest.json");
+            let manifest_path =
+                out_dir.join(format!("tiles_manifest_{source_key}_{zoom_tag}_{aoi_tag}.json"));
             let mut manifest = json!({
-                "ok": !downloaded_tiles.is_empty(),
+                "ok": completed_tile_count > 0,
                 "dataset": "xyz_satellite_tiles",
                 "source": source_key,
-                "wayback_version_id": wayback::parse_wayback_version_id(&source_key),
-                "tile_url_template": wayback::parse_wayback_version_id(&source_key).map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE)),
                 "custom_url_template": if matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms") {
                     Some(redact_tile_url_secrets(&custom_url_template))
                 } else {
@@ -5311,8 +9482,14 @@ pub fn execute_open_geodata_query_with_progress(
                 "source_max_zoom": source_max_zoom,
                 "workers": worker_count,
                 "max_tiles_limit": max_tiles_limit,
-                "crs": "EPSG:3857",
+                "max_qps": max_qps,
+                "crs": effective_output_crs,
                 "gcj02_offset_corrected": is_gcj02,
+                "clipped_to_aoi": clip_to_aoi,
+                "raw_rect_tile_count": raw_rect_total_u64,
+                "skipped_outside_aoi_tiles": skipped_outside_aoi_tiles,
+                "direct_stream_archive": false,
+                "resumed_tile_count": 0,
                 "export_format": export_format,
                 "compression": compression,
                 "pyramids_built": build_pyramids,
@@ -5327,19 +9504,54 @@ pub fn execute_open_geodata_query_with_progress(
                 "planned_tile_count": total_planned_tiles,
                 "failed_tile_count": failed_tiles_count,
                 "aborted_reason": aborted_reason,
-                "tile_count": downloaded_tiles.len(),
+                "tile_count": completed_tile_count,
+                "tiles_total_count": completed_tile_count,
+                "tiles_omitted": !keep_inline_tiles,
                 "total_bytes": total_bytes,
+                "downloaded_bytes": total_bytes,
                 "output_dir": out_dir.to_string_lossy(),
                 "downloaded_file": primary_file_path,
                 "downloaded_path": primary_file_path,
-                "mosaic_geotiff_path": mosaic_tif_path_str,
-                "exported_mosaic_path": exported_mosaic_path_str,
-                "mosaic_vrt_path": mosaic_vrt_path_str,
-                "mbtiles_path": mbtiles_path_str,
-                "zip_archive_path": zip_archive_path_str,
-                "manifest_path": manifest_path.to_string_lossy(),
-                "tiles": downloaded_tiles,
             });
+            if let Some(obj) = manifest.as_object_mut() {
+                let wb_ver = wayback::parse_wayback_version_id(&source_key);
+                obj.insert("wayback_version_id".into(), json!(wb_ver));
+                obj.insert(
+                    "tile_url_template".into(),
+                    json!(wb_ver.map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE))),
+                );
+                obj.insert("mosaic_geotiff_path".into(), json!(mosaic_tif_path_str));
+                obj.insert("exported_mosaic_path".into(), json!(exported_mosaic_path_str));
+                obj.insert("mosaic_vrt_path".into(), json!(mosaic_vrt_path_str));
+                obj.insert("mbtiles_path".into(), json!(mbtiles_path_str));
+                obj.insert("pmtiles_path".into(), json!(pmtiles_path_str));
+                obj.insert("zip_archive_path".into(), json!(zip_archive_path_str));
+                obj.insert("manifest_path".into(), json!(manifest_path.to_string_lossy()));
+                obj.insert(
+                    "target_item_id".into(),
+                    json!(format!(
+                        "xyz_{source_key}_{zoom_tag}_{export_format}_{}",
+                        format_aoi_scope_tag(bbox)
+                    )),
+                );
+                obj.insert("requested_output_crs".into(), json!(resolved_output_crs));
+                obj.insert("source_tiles_crs".into(), json!("EPSG:3857"));
+                obj.insert("overlay_source".into(), json!(overlay_source));
+                obj.insert(
+                    "overlay_composited_tiles".into(),
+                    json!(overlay_composited_atomic.load(std::sync::atomic::Ordering::Relaxed)),
+                );
+                obj.insert(
+                    "overlay_skipped_tiles".into(),
+                    json!(overlay_skipped_atomic.load(std::sync::atomic::Ordering::Relaxed)),
+                );
+                obj.insert("overlay_datum_mismatch".into(), json!(overlay_datum_mismatch));
+                obj.insert("custom_header_names".into(), json!(custom_header_names));
+                if is_tianditu_base || is_tianditu_overlay {
+                    obj.insert("tianditu_token_pool_size".into(), json!(tianditu_pool.len()));
+                }
+                obj.insert("tiles".into(), json!(downloaded_tiles));
+            }
             if let Some(ref tif_s) = mosaic_tif_path_str {
                 attach_raster_preview_fields(&mut manifest, Path::new(tif_s));
             } else if let Some(ref vrt_s) = mosaic_vrt_path_str {
@@ -5351,88 +9563,110 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
             let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-            let _ = fs::write(&manifest_path, &manifest_pretty);
+            let _ = write_bytes_atomic_exclusive(
+                &manifest_path,
+                manifest_pretty.as_bytes(),
+                "XYZ_MANIFEST_WRITE",
+            );
+            let _ = write_bytes_atomic_exclusive(
+                &out_dir.join("tiles_manifest.json"),
+                manifest_pretty.as_bytes(),
+                "XYZ_MANIFEST_WRITE",
+            );
 
             // Real ZIP archive packaging (`{z}/{x}/{y}.{ext}` + sidecars + stitched `.tif`/`.vrt` + `tiles_manifest.json`)
             if let Some(ref zip_s) = zip_archive_path_str {
                 use std::io::Write;
                 let zip_path = Path::new(zip_s);
-                let _ = fs::remove_file(zip_path);
-                let zfile = fs::File::create(zip_path)
-                    .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
-                let mut zwriter = zip::ZipWriter::new(zfile);
-                let zopts = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated);
+                let (tmp_zip_path, zfile) = create_unique_temp_file_exclusive(zip_path, "XYZ_ZIP")?;
+                let zip_res: Result<(), String> = (|| {
+                    let mut zwriter = zip::ZipWriter::new(zfile);
+                    let zopts = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
 
-                for (tile_z, tile_x, tile_y, img_path) in &all_tile_files {
-                    let tile_bytes = fs::read(img_path)
-                        .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
-                    let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{ext}");
-                    zwriter
-                        .start_file(entry_name, zopts)
-                        .map_err(|e| format!("ZIP_ENTRY_FAILED: {e}"))?;
-                    zwriter
-                        .write_all(&tile_bytes)
-                        .map_err(|e| format!("ZIP_WRITE_FAILED: {e}"))?;
+                    for (tile_z, tile_x, tile_y, img_path) in &all_tile_files {
+                        let tile_bytes = fs::read(img_path)
+                            .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
+                        let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{ext}");
+                        zwriter
+                            .start_file(entry_name, zopts)
+                            .map_err(|e| format!("ZIP_ENTRY_FAILED: {e}"))?;
+                        zwriter
+                            .write_all(&tile_bytes)
+                            .map_err(|e| format!("ZIP_WRITE_FAILED: {e}"))?;
 
-                    if write_sidecars {
-                        let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
-                        for side_ext in [world_ext, "prj"] {
-                            let side_path = out_dir.join(format!("{stem}.{side_ext}"));
-                            if let Ok(side_bytes) = fs::read(&side_path) {
-                                let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
-                                zwriter
-                                    .start_file(side_entry, zopts)
-                                    .map_err(|e| format!("ZIP_SIDE_ENTRY_FAILED: {e}"))?;
-                                zwriter
-                                    .write_all(&side_bytes)
-                                    .map_err(|e| format!("ZIP_SIDE_WRITE_FAILED: {e}"))?;
+                        if write_sidecars {
+                            let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
+                            for side_ext in [world_ext, "prj"] {
+                                let side_path = out_dir.join(format!("{stem}.{side_ext}"));
+                                if let Ok(side_bytes) = fs::read(&side_path) {
+                                    let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
+                                    zwriter
+                                        .start_file(side_entry, zopts)
+                                        .map_err(|e| format!("ZIP_SIDE_ENTRY_FAILED: {e}"))?;
+                                    zwriter
+                                        .write_all(&side_bytes)
+                                        .map_err(|e| format!("ZIP_SIDE_WRITE_FAILED: {e}"))?;
+                                }
                             }
                         }
                     }
-                }
-                if let Some(ref tif_s) = mosaic_tif_path_str {
-                    let tif_p = Path::new(tif_s);
-                    if let (Some(fname), Ok(mut tif_file)) = (
-                        tif_p.file_name().and_then(|n| n.to_str()),
-                        fs::File::open(tif_p),
-                    ) {
-                        let tif_len = fs::metadata(tif_p).map(|m| m.len()).unwrap_or(0);
-                        let tif_zopts = if tif_len >= 0xFFFF_FFFF {
-                            zopts.large_file(true)
-                        } else {
-                            zopts
-                        };
-                        zwriter
-                            .start_file(fname, tif_zopts)
-                            .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
-                        std::io::copy(&mut tif_file, &mut zwriter)
-                            .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
+                    if let Some(ref tif_s) = mosaic_tif_path_str {
+                        let tif_p = Path::new(tif_s);
+                        if let (Some(fname), Ok(mut tif_file)) = (
+                            tif_p.file_name().and_then(|n| n.to_str()),
+                            fs::File::open(tif_p),
+                        ) {
+                            let tif_len = fs::metadata(tif_p).map(|m| m.len()).unwrap_or(0);
+                            let tif_zopts = if tif_len >= 0xFFFF_FFFF {
+                                zopts.large_file(true)
+                            } else {
+                                zopts
+                            };
+                            zwriter
+                                .start_file(fname, tif_zopts)
+                                .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
+                            std::io::copy(&mut tif_file, &mut zwriter)
+                                .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
+                        }
                     }
-                }
-                if let Some(ref vrt_s) = mosaic_vrt_path_str {
-                    let vrt_p = Path::new(vrt_s);
-                    if let (Some(fname), Ok(vrt_bytes)) = (
-                        vrt_p.file_name().and_then(|n| n.to_str()),
-                        fs::read(vrt_p),
-                    ) {
-                        zwriter
-                            .start_file(fname, zopts)
-                            .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
-                        zwriter
-                            .write_all(&vrt_bytes)
-                            .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
+                    if let Some(ref vrt_s) = mosaic_vrt_path_str {
+                        let vrt_p = Path::new(vrt_s);
+                        if let (Some(fname), Ok(vrt_bytes)) = (
+                            vrt_p.file_name().and_then(|n| n.to_str()),
+                            fs::read(vrt_p),
+                        ) {
+                            zwriter
+                                .start_file(fname, zopts)
+                                .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
+                            zwriter
+                                .write_all(&vrt_bytes)
+                                .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
+                        }
                     }
+                    zwriter
+                        .start_file("tiles_manifest.json", zopts)
+                        .map_err(|e| format!("ZIP_MANIFEST_ENTRY_FAILED: {e}"))?;
+                    zwriter
+                        .write_all(manifest_pretty.as_bytes())
+                        .map_err(|e| format!("ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
+                    let mut finished_file = zwriter
+                        .finish()
+                        .map_err(|e| format!("ZIP_FINISH_FAILED: {e}"))?;
+                    finished_file
+                        .flush()
+                        .map_err(|e| format!("ZIP_FLUSH_FAILED: {e}"))?;
+                    drop(finished_file);
+                    let mut check_file = fs::File::open(&tmp_zip_path)
+                        .map_err(|e| format!("ZIP_VERIFY_OPEN_FAILED: {e}"))?;
+                    validate_zip_structure_file(&mut check_file)?;
+                    drop(check_file);
+                    atomic_replace_file(&tmp_zip_path, zip_path, "XYZ_ZIP")
+                })();
+                if let Err(err) = zip_res {
+                    let _ = fs::remove_file(&tmp_zip_path);
+                    return Err(err);
                 }
-                zwriter
-                    .start_file("tiles_manifest.json", zopts)
-                    .map_err(|e| format!("ZIP_MANIFEST_ENTRY_FAILED: {e}"))?;
-                zwriter
-                    .write_all(manifest_pretty.as_bytes())
-                    .map_err(|e| format!("ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
-                zwriter
-                    .finish()
-                    .map_err(|e| format!("ZIP_FINISH_FAILED: {e}"))?;
             }
 
             const MAX_IPC_TILES: usize = 2_000;
@@ -5451,12 +9685,7 @@ pub fn execute_open_geodata_query_with_progress(
             let raw_bbox = req
                 .bbox
                 .ok_or_else(|| "MISSING_BBOX: MPC STAC 检索需要 bbox=[west, south, east, north]".to_owned())?;
-            let bbox = [
-                raw_bbox[0].min(raw_bbox[2]),
-                raw_bbox[1].min(raw_bbox[3]),
-                raw_bbox[0].max(raw_bbox[2]),
-                raw_bbox[1].max(raw_bbox[3]),
-            ];
+            let bbox = validate_wgs84_bbox(raw_bbox)?;
             let collection = match dataset.as_str() {
                 "esa_worldcover" => "esa-worldcover",
                 "jrc_gsw" => "jrc-gsw",
@@ -5581,15 +9810,17 @@ pub fn execute_open_geodata_query_with_progress(
             let mut last_stac_err = String::new();
             for attempt in 0..4 {
                 match client.post(stac_endpoint).json(&search_body).send() {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
-                        Ok(v) => {
-                            stac_resp_opt = Some(v);
-                            break;
+                    Ok(resp) if resp.status().is_success() => {
+                        match read_bounded_json_value(resp, 16 * 1024 * 1024, "MPC_STAC_SEARCH") {
+                            Ok(v) => {
+                                stac_resp_opt = Some(v);
+                                break;
+                            }
+                            Err(err) => {
+                                last_stac_err = format!("MPC_STAC_JSON_FAILED ({collection}): {err}");
+                            }
                         }
-                        Err(err) => {
-                            last_stac_err = format!("MPC_STAC_JSON_FAILED ({collection}): {err}");
-                        }
-                    },
+                    }
                     Ok(resp) => {
                         last_stac_err = format!("MPC_STAC_HTTP_ERROR ({collection}): HTTP {}", resp.status());
                         if !resp.status().is_server_error() && resp.status().as_u16() != 429 {
@@ -5611,7 +9842,7 @@ pub fn execute_open_geodata_query_with_progress(
                 http_get_with_retry(&client, &token_url, None, 3)
                     .ok()
                     .filter(|r| r.status().is_success())
-                    .and_then(|r| r.json::<Value>().ok())
+                    .and_then(|r| read_bounded_json_value(r, 1024 * 1024, "MPC_SAS_TOKEN").ok())
                     .and_then(|v| v["token"].as_str().map(str::to_owned))
                     .unwrap_or_default()
             } else {
@@ -5820,13 +10051,19 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     "bin"
                 };
+                let search_aoi_tag = format_aoi_scope_tag(bbox);
+                let expected_fname = if guess_ext == "tif" {
+                    format!("{id}_{chosen_key}_aoi_{search_aoi_tag}.tif")
+                } else {
+                    format!("{id}_{chosen_key}.{guess_ext}")
+                };
                 let existing_local = req
                     .output_path
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
-                    .map(|dir| dir.join(format!("{id}_{chosen_key}.{guess_ext}")))
+                    .map(|dir| dir.join(&expected_fname))
                     .and_then(|p| existing_valid_science_file_bytes(&p).map(|sz| (p, sz)));
                 items.push(json!({
                     "id": id,
@@ -5852,6 +10089,7 @@ pub fn execute_open_geodata_query_with_progress(
             let mut downloaded_file: Option<String> = None;
             let mut downloaded_bytes: u64 = 0;
             let mut already_exists = false;
+            let mut clipped = false;
             let mut target_item_id_out: Option<String> = None;
             let should_download = kw_download
                 || req.tool_name.as_deref() == Some("download")
@@ -5870,7 +10108,6 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join(collection));
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
 
                 let cx = (bbox[0] + bbox[2]) * 0.5;
                 let cy = (bbox[1] + bbox[3]) * 0.5;
@@ -5896,8 +10133,8 @@ pub fn execute_open_geodata_query_with_progress(
                         .unwrap_or(&items[0])
                 };
                 let item_id = target_item["id"].as_str().unwrap_or("scene");
-                target_item_id_out = Some(item_id.to_owned());
                 let asset_key = target_item["asset_key"].as_str().unwrap_or("data");
+                let aoi_tag = format_aoi_scope_tag(bbox);
                 let raw_target_href = target_item["href"].as_str().unwrap_or("");
                 let clean_raw_path = raw_target_href.split('?').next().unwrap_or("").to_ascii_lowercase();
                 let pre_ext = if clean_raw_path.ends_with(".tif") || clean_raw_path.ends_with(".tiff") {
@@ -5909,9 +10146,21 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     "bin"
                 };
-                let pre_out_file = out_dir.join(format!("{item_id}_{asset_key}.{pre_ext}"));
+                let (pre_scoped_id, pre_out_file) = if pre_ext == "tif" {
+                    (
+                        format!("{item_id}_{asset_key}_aoi_{aoi_tag}"),
+                        out_dir.join(format!("{item_id}_{asset_key}_aoi_{aoi_tag}.tif")),
+                    )
+                } else {
+                    (
+                        format!("{item_id}_{asset_key}"),
+                        out_dir.join(format!("{item_id}_{asset_key}.{pre_ext}")),
+                    )
+                };
+                target_item_id_out = Some(pre_scoped_id);
                 if let Some(existing_len) = existing_valid_science_file_bytes(&pre_out_file) {
                     already_exists = true;
+                    clipped = pre_ext == "tif";
                     downloaded_bytes = existing_len;
                     downloaded_file = Some(pre_out_file.to_string_lossy().to_string());
                 } else {
@@ -5925,7 +10174,9 @@ pub fn execute_open_geodata_query_with_progress(
                         3,
                     ) {
                         if sign_resp.status().is_success() {
-                            if let Ok(sign_json) = sign_resp.json::<Value>() {
+                            if let Ok(sign_json) =
+                                read_bounded_json_value(sign_resp, 1024 * 1024, "MPC_SAS_SIGN")
+                            {
                                 if let Some(s_href) = sign_json["href"].as_str() {
                                     if !s_href.is_empty() {
                                         signed_url_owned = s_href.to_owned();
@@ -5937,13 +10188,19 @@ pub fn execute_open_geodata_query_with_progress(
                     if !signed_url_owned.contains("sv=") && !signed_url_owned.contains("sig=") {
                         let token_url = format!("{mpc_base}/api/sas/v1/token/{collection}");
                         if let Ok(tok_resp) = http_get_with_retry(&client, &token_url, None, 3) {
-                            if let Ok(tok_json) = tok_resp.json::<Value>() {
-                                if let Some(tok) = tok_json["token"].as_str().filter(|s| !s.is_empty()) {
-                                    signed_url_owned = if raw_target_href.contains('?') {
-                                        format!("{raw_target_href}&{tok}")
-                                    } else {
-                                        format!("{raw_target_href}?{tok}")
-                                    };
+                            if tok_resp.status().is_success() {
+                                if let Ok(tok_json) =
+                                    read_bounded_json_value(tok_resp, 1024 * 1024, "MPC_SAS_TOKEN")
+                                {
+                                    if let Some(tok) =
+                                        tok_json["token"].as_str().filter(|s| !s.is_empty())
+                                    {
+                                        signed_url_owned = if raw_target_href.contains('?') {
+                                            format!("{raw_target_href}&{tok}")
+                                        } else {
+                                            format!("{raw_target_href}?{tok}")
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -5978,11 +10235,31 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     "bin"
                 };
-                let out_file = out_dir.join(format!("{item_id}_{asset_key}.{ext}"));
-
+                let (scoped_id, out_file) = if ext == "tif" {
+                    (
+                        format!("{item_id}_{asset_key}_aoi_{aoi_tag}"),
+                        out_dir.join(format!("{item_id}_{asset_key}_aoi_{aoi_tag}.tif")),
+                    )
+                } else {
+                    (
+                        format!("{item_id}_{asset_key}"),
+                        out_dir.join(format!("{item_id}_{asset_key}.{ext}")),
+                    )
+                };
+                target_item_id_out = Some(scoped_id);
+                if let Some(existing_len) = existing_valid_science_file_bytes(&out_file) {
+                    already_exists = true;
+                    clipped = ext == "tif";
+                    downloaded_bytes = existing_len;
+                    downloaded_file = Some(out_file.to_string_lossy().to_string());
+                } else {
+                let gdal_proxy = resolve_geodata_http_proxy_for_gdal(app_data_dir);
                 // For COG GeoTIFFs, clip the user's FULL requested AOI bbox (no 0.08° silent shrinking!)
                 let mut clipped_ok = false;
                 let mut clip_err_detail = String::new();
+                let allow_loopback =
+                    cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+                let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
                 if is_tif {
                     let engine = discover_native_gis_engine();
                     if engine.is_discovered() {
@@ -5992,6 +10269,9 @@ pub fn execute_open_geodata_query_with_progress(
                             operation: "clip".to_owned(),
                             crop_bbox: Some(bbox),
                             band_a: Some(1),
+                            http_proxy: gdal_proxy,
+                            http_user_agent: Some("EOStage-GeoDataTools/1.0".to_owned()),
+                            allow_loopback_test: allow_loopback,
                             ..Default::default()
                         };
                         for clip_attempt in 0..3 {
@@ -6000,16 +10280,18 @@ pub fn execute_open_geodata_query_with_progress(
                                 std::thread::sleep(Duration::from_millis(600 * clip_attempt as u64));
                             }
                             match engine.process_raster_window(&clip_req) {
-                                Ok(clip_res) if clip_res["ok"] == true && out_file.is_file() => {
+                                Ok(clip_res) if clip_res["ok"] == true && existing_valid_science_file_bytes(&out_file).is_some() => {
                                     downloaded_bytes = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
                                     if downloaded_bytes > 100 {
                                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                                         clipped_ok = true;
+                                        clipped = true;
                                         break;
                                     }
                                 }
                                 Ok(_) => {
-                                    clip_err_detail = "GDAL clip returned empty file".to_owned();
+                                    clip_err_detail = "GDAL clip returned invalid/empty file".to_owned();
+                                    let _ = fs::remove_file(&out_file);
                                 }
                                 Err(err) => {
                                     clip_err_detail = format!("{}: {err}", err.code().as_str());
@@ -6019,20 +10301,40 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                 }
                 if !clipped_ok {
-                    let dl_client = build_http_client_with_timeout(app_data_dir, 120)?;
-                    let resp = http_get_with_retry(&dl_client, signed_url, None, 3).map_err(|e| {
-                        format!(
-                            "MPC_STAC_DOWNLOAD_FAILED ({collection}/{item_id}): 网络请求失败 ({e}); clip={clip_err_detail}"
-                        )
-                    })?;
-                    let written = stream_http_to_file_verified(
-                        resp,
-                        &out_file,
-                        MAX_SCIENCE_DOWNLOAD_BYTES,
-                        &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
+                    validate_public_https_url_and_resolved_ips(
+                        signed_url,
+                        allow_loopback,
+                        using_proxy,
                     )?;
-                    downloaded_bytes = written;
-                    downloaded_file = Some(out_file.to_string_lossy().to_string());
+                    let full_out_file = if ext == "tif" {
+                        let full_scoped_id = format!("{item_id}_{asset_key}_full");
+                        target_item_id_out = Some(full_scoped_id.clone());
+                        out_dir.join(format!("{full_scoped_id}.tif"))
+                    } else {
+                        out_file.clone()
+                    };
+                    if let Some(existing_full) = existing_valid_science_file_bytes(&full_out_file) {
+                        already_exists = true;
+                        downloaded_bytes = existing_full;
+                        downloaded_file = Some(full_out_file.to_string_lossy().to_string());
+                    } else {
+                        let dl_client = build_download_http_client(app_data_dir)?;
+                        let resp = http_get_with_retry(&dl_client, signed_url, None, 3).map_err(|e| {
+                            format!(
+                                "MPC_STAC_DOWNLOAD_FAILED ({collection}/{item_id}): 网络请求失败 ({e}); clip={clip_err_detail}"
+                            )
+                        })?;
+                        let written = stream_http_to_temp_and_promote_verified(
+                            resp,
+                            &full_out_file,
+                            MAX_SCIENCE_DOWNLOAD_BYTES,
+                            &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
+                            true,
+                        )?;
+                        downloaded_bytes = written;
+                        downloaded_file = Some(full_out_file.to_string_lossy().to_string());
+                    }
+                }
                 }
                 }
             }
@@ -6044,6 +10346,7 @@ pub fn execute_open_geodata_query_with_progress(
                 "sub_product": asset_pref,
                 "count": items.len(),
                 "already_exists": already_exists,
+                "clipped": clipped,
                 "target_item_id": target_item_id_out,
                 "downloaded_file": downloaded_file,
                 "downloaded_path": downloaded_file,
@@ -6303,8 +10606,7 @@ pub fn execute_open_geodata_query_with_progress(
                     cmr_http.status()
                 ));
             }
-            let cmr_resp: Value = cmr_http
-                .json()
+            let cmr_resp: Value = read_bounded_json_value(cmr_http, 32 * 1024 * 1024, "CMR_SEARCH")
                 .map_err(|err| format!("CMR_JSON_FAILED ({short_name}): {err}"))?;
 
             let check_out_dir = req
@@ -6516,7 +10818,6 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join(short_name));
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
 
                 let target_item = if let Some(target_id) = req.osm_tag.as_deref().filter(|s| !s.is_empty()) {
                     items.iter().find(|it| it["id"].as_str() == Some(target_id)).unwrap_or(&items[0])
@@ -6555,50 +10856,28 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
                     let edl_client = build_edl_manual_redirect_client(app_data_dir)?;
-                    let resp = execute_edl_manual_get(&edl_client, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let tmp_path = fpath.with_extension(format!("{ext}.download.tmp"));
-                    let _ = fs::remove_file(&tmp_path);
-                    let written = stream_http_to_file_verified(
+                    let resp = execute_edl_manual_get(
+                        app_data_dir,
+                        &edl_client,
+                        &data_url,
+                        &auth,
+                        AUTH_ERR_MSG,
+                    )?;
+                    let written = stream_http_to_temp_and_promote_verified(
                         resp,
-                        &tmp_path,
+                        &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
-                    )?;
-
-                    // Strictly inspect downloaded magic bytes: reject HTML OAuth login pages & non-science payloads!
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&tmp_path)
-                            .map_err(|e| format!("READ_DOWNLOADED_GRANULE_FAILED: {e}"))?;
-                        let mut b = [0u8; 64];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        b[..n].to_vec()
-                    };
-                    let head_ascii = String::from_utf8_lossy(&head).trim_start().to_ascii_lowercase();
-                    if head_ascii.starts_with("<!doctype")
-                        || head_ascii.starts_with("<html")
-                        || head_ascii.contains("earthdata login")
-                    {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(AUTH_ERR_MSG.to_owned());
-                    }
-                    let valid_magic = head.starts_with(b"II*\0")
-                        || head.starts_with(b"MM\0*")
-                        || head.starts_with(b"II+\0")
-                        || head.starts_with(b"MM\0+")
-                        || head.starts_with(b"\x89HDF\r\n\x1a\n")
-                        || head.starts_with(b"CDF\x01")
-                        || head.starts_with(b"CDF\x02")
-                        || head.starts_with(b"CDF\x05");
-                    if !valid_magic {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!(
-                            "EARTHDATA_INVALID_SCIENCE_MAGIC: 下载的 {item_id} 非合法 GeoTIFF/HDF5/NetCDF 二进制文件"
-                        ));
-                    }
-                    fs::rename(&tmp_path, &fpath).map_err(|e| {
-                        let _ = fs::remove_file(&tmp_path);
-                        format!("RENAME_FAILED: {e}")
+                        true,
+                    )
+                    .map_err(|err| {
+                        if err.contains("UNEXPECTED_CONTENT_TYPE")
+                            || err.contains("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD")
+                        {
+                            AUTH_ERR_MSG.to_owned()
+                        } else {
+                            err
+                        }
                     })?;
 
                     downloaded_bytes = written;
@@ -6696,7 +10975,11 @@ pub fn execute_open_geodata_query_with_progress(
                 _ => None,
             };
 
-            let client = build_http_client(app_data_dir)?;
+            let client = if eo_dataset == insar_provider::open_eo_catalog::OpenEoDataset::DlrEnmap {
+                build_http_client_with_timeout(app_data_dir, 60)?
+            } else {
+                build_http_client(app_data_dir)?
+            };
             let mut items = insar_provider::open_eo_catalog::fetch_open_eo_catalog_items(
                 &client,
                 spec,
@@ -6749,7 +11032,6 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join(spec.code));
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
 
                 let target_item =
                     select_open_eo_target_item(&items, req.osm_tag.as_deref())?;
@@ -6770,36 +11052,39 @@ pub fn execute_open_geodata_query_with_progress(
                     downloaded_bytes = existing_bytes;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 } else {
+                    let allow_loopback =
+                        cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+                    let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+                    validate_public_https_url_and_resolved_ips(
+                        &data_url,
+                        allow_loopback,
+                        using_proxy,
+                    )?;
                     let auth_err = eo_dataset.earthdata_auth_error();
                     let auth = resolve_earthdata_auth_materials(auth_err)?;
                     let edl_client = build_edl_manual_redirect_client(app_data_dir)?;
-                    let resp = execute_edl_manual_get(&edl_client, &data_url, &auth, auth_err)?;
-                    let tmp_path = fpath.with_extension(format!("{ext}.download.tmp"));
-                    let _ = fs::remove_file(&tmp_path);
-                    let written = stream_http_to_file_verified(
+                    let resp = execute_edl_manual_get(
+                        app_data_dir,
+                        &edl_client,
+                        &data_url,
+                        &auth,
+                        auth_err,
+                    )?;
+                    let written = stream_http_to_temp_and_promote_verified(
                         resp,
-                        &tmp_path,
+                        &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("EARTHDATA_OPEN_EO_DOWNLOAD ({}/{item_id})", spec.code),
-                    )?;
-
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&tmp_path)
-                            .map_err(|e| format!("READ_DOWNLOADED_GRANULE_FAILED: {e}"))?;
-                        let mut b = [0u8; 64];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        b[..n].to_vec()
-                    };
-                    if let Err(magic_err) = insar_provider::open_eo_catalog::validate_science_binary_magic(
-                        &head, &item_id, auth_err,
-                    ) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(magic_err);
-                    }
-                    fs::rename(&tmp_path, &fpath).map_err(|e| {
-                        let _ = fs::remove_file(&tmp_path);
-                        format!("RENAME_FAILED: {e}")
+                        true,
+                    )
+                    .map_err(|err| {
+                        if err.contains("UNEXPECTED_CONTENT_TYPE")
+                            || err.contains("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD")
+                        {
+                            auth_err.to_owned()
+                        } else {
+                            err
+                        }
                     })?;
 
                     downloaded_bytes = written;
@@ -6837,9 +11122,10 @@ pub fn execute_open_geodata_query_with_progress(
             Ok(out_json)
         }
         "usgs_earthquake" => {
-            let bbox = req
-                .bbox
-                .ok_or_else(|| "MISSING_BBOX: usgs_earthquake 需要 bbox=[west, south, east, north]".to_owned())?;
+            let bbox = validate_wgs84_bbox(
+                req.bbox
+                    .ok_or_else(|| "MISSING_BBOX: usgs_earthquake 需要 bbox=[west, south, east, north]".to_owned())?,
+            )?;
             let mut kw_start_date: Option<String> = None;
             let mut kw_end_date: Option<String> = None;
             let mut kw_min_mag: Option<f64> = None;
@@ -6874,10 +11160,10 @@ pub fn execute_open_geodata_query_with_progress(
                 .unwrap_or("2026-12-31");
             let url = format!(
                 "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime={start}&endtime={end}&minmagnitude={min_mag}&minlongitude={}&minlatitude={}&maxlongitude={}&maxlatitude={}&limit=50",
-                bbox[0].min(bbox[2]),
-                bbox[1].min(bbox[3]),
-                bbox[0].max(bbox[2]),
-                bbox[1].max(bbox[3]),
+                bbox[0],
+                bbox[1],
+                bbox[2],
+                bbox[3],
             );
             let client = build_http_client(app_data_dir)?;
             let mut last_err = String::new();
@@ -6887,17 +11173,23 @@ pub fn execute_open_geodata_query_with_progress(
                     std::thread::sleep(Duration::from_millis(450 * attempt as u64));
                 }
                 match client.get(&url).send() {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
-                        Ok(parsed) => {
-                            body_opt = Some(parsed);
-                            break;
+                    Ok(resp) if resp.status().is_success() => {
+                        match read_bounded_json_value(resp, 16 * 1024 * 1024, "USGS_EQ_SEARCH") {
+                            Ok(parsed) => {
+                                body_opt = Some(parsed);
+                                break;
+                            }
+                            Err(err) => {
+                                last_err = format!("USGS_EQ_JSON_FAILED: {err}");
+                            }
                         }
-                        Err(err) => {
-                            last_err = format!("USGS_EQ_JSON_FAILED: {err}");
-                        }
-                    },
+                    }
                     Ok(resp) => {
-                        last_err = format!("USGS_EQ_HTTP_{}", resp.status().as_u16());
+                        last_err = format!(
+                            "USGS_EQ_HTTP_{}: 上游返回 HTTP 状态 {}",
+                            resp.status().as_u16(),
+                            resp.status()
+                        );
                     }
                     Err(err) => {
                         last_err = format!("USGS_EQ_QUERY_FAILED: {err}");
@@ -6968,7 +11260,17 @@ pub fn execute_open_geodata_query_with_progress(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("usgs_earthquakes"));
-            let out_file = out_dir.join("usgs_coseismic_events.geojson");
+            let w_tag = format!("{:.2}", bbox[0].min(bbox[2])).replace(['.', '-'], "_");
+            let s_tag = format!("{:.2}", bbox[1].min(bbox[3])).replace(['.', '-'], "_");
+            let e_tag = format!("{:.2}", bbox[0].max(bbox[2])).replace(['.', '-'], "_");
+            let n_tag = format!("{:.2}", bbox[1].max(bbox[3])).replace(['.', '-'], "_");
+            let start_tag = start.replace(['-', ':'], "");
+            let end_tag = end.replace(['-', ':'], "");
+            let mag_tag = format!("m{min_mag:.1}").replace('.', "_");
+            let scope_id = format!(
+                "usgs_eq_{start_tag}_{end_tag}_{mag_tag}_{w_tag}_{s_tag}_{e_tag}_{n_tag}"
+            );
+            let out_file = out_dir.join(format!("{scope_id}.geojson"));
             if eq_search_only {
                 return Ok(json!({
                     "ok": true,
@@ -6983,14 +11285,41 @@ pub fn execute_open_geodata_query_with_progress(
                     "items": items,
                 }));
             }
+            if items.is_empty() {
+                return Err(format!(
+                    "USGS_EQ_NO_EVENTS: 在 {start}..{end} / M>={min_mag:.1} 条件与当前空间范围内未检索到地震事件"
+                ));
+            }
             let mut already_exists = false;
             let downloaded_bytes = if let Some(existing_len) = existing_valid_science_file_bytes(&out_file) {
                 already_exists = true;
                 existing_len as usize
             } else {
-                let _ = fs::create_dir_all(&out_dir);
-                let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
-                let _ = fs::write(&out_file, pretty.as_bytes());
+                use std::io::Write;
+                let pretty = serde_json::to_string_pretty(&body)
+                    .map_err(|e| format!("USGS_EQ_SERIALIZE_FAILED: {e}"))?;
+                let (tmp_path, mut tmp_file) =
+                    create_unique_temp_file_exclusive(&out_file, "USGS_EQ_WRITE")?;
+                let write_res: Result<(), String> = (|| {
+                    tmp_file
+                        .write_all(pretty.as_bytes())
+                        .map_err(|e| format!("USGS_EQ_WRITE_FAILED: {e}"))?;
+                    tmp_file
+                        .flush()
+                        .map_err(|e| format!("USGS_EQ_FLUSH_FAILED: {e}"))?;
+                    validate_open_science_file_by_path(&mut tmp_file, &out_file)
+                        .map(|_| ())
+                        .map_err(|e| format!("USGS_EQ_VALIDATE_FAILED: {e}"))
+                })();
+                drop(tmp_file);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                atomic_replace_file(&tmp_path, &out_file, "USGS_EARTHQUAKE").map_err(|e| {
+                    let _ = fs::remove_file(&tmp_path);
+                    e
+                })?;
                 pretty.len()
             };
             let out_file_str = out_file.to_string_lossy().to_string();
@@ -7003,6 +11332,7 @@ pub fn execute_open_geodata_query_with_progress(
                 "end_date": end,
                 "count": items.len(),
                 "already_exists": already_exists,
+                "target_item_id": scope_id,
                 "downloaded_file": out_file_str,
                 "downloaded_path": out_file_str,
                 "downloaded_bytes": downloaded_bytes,
@@ -7010,9 +11340,10 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "ngl_gnss" | "comet_licsar" => {
-            let bbox = req
-                .bbox
-                .ok_or_else(|| format!("MISSING_BBOX: {dataset} 需要 bbox=[west, south, east, north]"))?;
+            let bbox = validate_wgs84_bbox(
+                req.bbox
+                    .ok_or_else(|| format!("MISSING_BBOX: {dataset} 需要 bbox=[west, south, east, north]"))?,
+            )?;
             let has_explicit_out_dir = req
                 .output_path
                 .as_deref()
@@ -7057,19 +11388,81 @@ pub fn execute_open_geodata_query_with_progress(
             let should_download = kw_download
                 || req.tool_name.as_deref() == Some("download")
                 || (!kw_search_only && has_explicit_out_dir);
-            if should_download {
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-            }
 
-            let client = build_http_client(app_data_dir)?;
             if dataset == "ngl_gnss" {
-                let list_url = "https://geodesy.unr.edu/NGLStationPages/DataHoldings.txt";
-                let text = http_get_with_retry(&client, list_url, None, 3)
-                    .map_err(|e| format!("NGL_GNSS_INDEX_FETCH_FAILED: {e}"))?
-                    .error_for_status()
-                    .map_err(|e| format!("NGL_GNSS_INDEX_HTTP_ERROR: {e}"))?
-                    .text()
-                    .map_err(|e| format!("NGL_GNSS_INDEX_READ_FAILED: {e}"))?;
+                let cache_path = app_data_dir
+                    .join("open_geodata")
+                    .join("ngl_data_holdings.cache.txt");
+                let is_valid_holdings_text = |raw: &str| -> bool {
+                    let lower_head = raw
+                        .get(..raw.len().min(256))
+                        .unwrap_or(raw)
+                        .trim_start()
+                        .to_ascii_lowercase();
+                    if lower_head.starts_with("<!doctype") || lower_head.starts_with("<html") {
+                        return false;
+                    }
+                    let mut valid_rows = 0usize;
+                    for line in raw.lines().skip(1).take(120) {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() >= 10
+                            && cols[1].parse::<f64>().is_ok()
+                            && cols[2].parse::<f64>().is_ok()
+                        {
+                            valid_rows += 1;
+                            if valid_rows >= 20 {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+                let cached_text = fs::symlink_metadata(&cache_path)
+                    .ok()
+                    .filter(|m| m.is_file() && !m.file_type().is_symlink())
+                    .filter(|m| {
+                        m.modified()
+                            .ok()
+                            .and_then(|t| t.elapsed().ok())
+                            .is_some_and(|age| age < Duration::from_secs(6 * 3600))
+                    })
+                    .and_then(|_| fs::read_to_string(&cache_path).ok())
+                    .filter(|raw| is_valid_holdings_text(raw));
+                let text = if let Some(cached) = cached_text {
+                    cached
+                } else {
+                    let ngl_client = build_http_client_with_timeout(app_data_dir, 90)?;
+                    let list_url = "https://geodesy.unr.edu/NGLStationPages/DataHoldings.txt";
+                    let resp = http_get_with_retry(&ngl_client, list_url, None, 3)
+                        .map_err(|e| format!("NGL_GNSS_INDEX_FETCH_FAILED: {e}"))?
+                        .error_for_status()
+                        .map_err(|e| format!("NGL_GNSS_INDEX_HTTP_ERROR: {e}"))?;
+                    let fetched_bytes =
+                        read_bounded_http_bytes(resp, 32 * 1024 * 1024, "NGL_GNSS_INDEX")?;
+                    let fetched = String::from_utf8(fetched_bytes)
+                        .map_err(|e| format!("NGL_GNSS_INDEX_READ_FAILED: {e}"))?;
+                    if !is_valid_holdings_text(&fetched) {
+                        return Err(
+                            "NGL_GNSS_INDEX_INVALID: 远端站点列表格式异常或返回 HTML 页面"
+                                .to_owned(),
+                        );
+                    }
+                    if let Ok((tmp_cache, mut tmp_file)) =
+                        create_unique_temp_file_exclusive(&cache_path, "NGL_CACHE_WRITE")
+                    {
+                        use std::io::Write;
+                        let write_ok = tmp_file.write_all(fetched.as_bytes()).is_ok()
+                            && tmp_file.flush().is_ok();
+                        drop(tmp_file);
+                        if !write_ok
+                            || atomic_replace_file(&tmp_cache, &cache_path, "NGL_CACHE_WRITE")
+                                .is_err()
+                        {
+                            let _ = fs::remove_file(&tmp_cache);
+                        }
+                    }
+                    fetched
+                };
                 let mut items = Vec::new();
                 let w = bbox[0].min(bbox[2]) - 1.5;
                 let e = bbox[0].max(bbox[2]) + 1.5;
@@ -7162,6 +11555,7 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_bytes = existing_len;
                         downloaded_file = Some(fpath.to_string_lossy().to_string());
                     } else {
+                        let dl_client = build_http_client_with_timeout(app_data_dir, 90)?;
                         let candidate_urls = [
                             format!("https://geodesy.unr.edu/gps_timeseries/IGS20/tenv3/IGS20/{sta}.tenv3"),
                             format!("http://geodesy.unr.edu/gps_timeseries/IGS20/tenv3/IGS20/{sta}.tenv3"),
@@ -7170,23 +11564,16 @@ pub fn execute_open_geodata_query_with_progress(
                         ];
                         let mut last_err = String::from("所有 .tenv3 镜像均不可达");
                         for url in &candidate_urls {
-                            match http_get_with_retry(&client, url, None, 2) {
+                            match http_get_with_retry(&dl_client, url, None, 2) {
                                 Ok(resp) if resp.status().is_success() => {
-                                    match stream_http_to_file_verified(
+                                    match stream_http_to_temp_and_promote_verified(
                                         resp,
                                         &fpath,
                                         MAX_SCIENCE_DOWNLOAD_BYTES,
                                         "NGL_TENV3_DOWNLOAD",
+                                        false,
                                     ) {
                                         Ok(written) => {
-                                            let head = fs::read(&fpath).unwrap_or_default();
-                                            let sample = String::from_utf8_lossy(&head[..head.len().min(256)])
-                                                .to_ascii_lowercase();
-                                            if sample.contains("<!doctype") || sample.contains("<html") {
-                                                let _ = fs::remove_file(&fpath);
-                                                last_err = format!("{url} 返回 HTML 错误页面");
-                                                continue;
-                                            }
                                             downloaded_bytes = written;
                                             downloaded_file = Some(fpath.to_string_lossy().to_string());
                                             break;
@@ -7218,6 +11605,7 @@ pub fn execute_open_geodata_query_with_progress(
                 }))
             } else {
                 // Real COMET LiCSAR discovery, browse quicklook preview, & GeoTIFF download on JASMIN
+                let client = build_http_client(app_data_dir)?;
                 let min_lon = bbox[0].min(bbox[2]);
                 let min_lat = bbox[1].min(bbox[3]);
                 let max_lon = bbox[0].max(bbox[2]);
@@ -7248,7 +11636,7 @@ pub fn execute_open_geodata_query_with_progress(
                     for _ in 0..3 {
                         match client.get(url).send() {
                             Ok(r) if r.status().is_success() => {
-                                if let Ok(t) = r.text() {
+                                if let Ok(t) = read_bounded_utf8_text(r, 16 * 1024 * 1024, "LICSAR_INDEX") {
                                     return Ok(t);
                                 }
                             }
@@ -7282,25 +11670,33 @@ pub fn execute_open_geodata_query_with_progress(
                 let cmr_url = format!(
                     "https://cmr.earthdata.nasa.gov/search/granules.umm_json?short_name=SENTINEL-1A_SLC&bounding_box={min_lon},{min_lat},{max_lon},{max_lat}&page_size=40"
                 );
-                if let Ok(cmr_resp) = http_get_with_retry(&client, &cmr_url, None, 3) {
-                    if cmr_resp.status().is_success() {
-                        if let Ok(cmr_json) = cmr_resp.json::<Value>() {
-                            if let Some(arr) = cmr_json["items"].as_array() {
-                                for it in arr {
-                                    if let Some(attrs) = it["umm"]["AdditionalAttributes"].as_array() {
-                                        for attr in attrs {
-                                            if attr["Name"].as_str() == Some("PATH_NUMBER") {
-                                                if let Some(v_str) = attr["Values"]
-                                                    .as_array()
-                                                    .and_then(|vs| vs.first())
-                                                    .and_then(|v| v.as_str())
-                                                {
-                                                    if let Ok(t) = v_str.trim().parse::<i32>() {
-                                                        if (1..=175).contains(&t) && !candidate_tracks.contains(&t) {
-                                                            candidate_tracks.push(t);
-                                                        }
-                                                    }
-                                                }
+                let cmr_resp = http_get_with_retry(&client, &cmr_url, None, 3)
+                    .map_err(|e| format!("LICSAR_TRACK_DISCOVERY_FAILED: ASF CMR 请求失败 ({e})"))?;
+                if !cmr_resp.status().is_success() {
+                    return Err(format!(
+                        "LICSAR_TRACK_DISCOVERY_FAILED: ASF CMR 返回 HTTP {}",
+                        cmr_resp.status()
+                    ));
+                }
+                let cmr_json = read_bounded_json_value(
+                    cmr_resp,
+                    16 * 1024 * 1024,
+                    "LICSAR_TRACK_DISCOVERY",
+                )
+                .map_err(|e| format!("LICSAR_TRACK_DISCOVERY_FAILED: ASF CMR 响应解析失败 ({e})"))?;
+                if let Some(arr) = cmr_json["items"].as_array() {
+                    for it in arr {
+                        if let Some(attrs) = it["umm"]["AdditionalAttributes"].as_array() {
+                            for attr in attrs {
+                                if attr["Name"].as_str() == Some("PATH_NUMBER") {
+                                    if let Some(v_str) = attr["Values"]
+                                        .as_array()
+                                        .and_then(|vs| vs.first())
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        if let Ok(t) = v_str.trim().parse::<i32>() {
+                                            if (1..=175).contains(&t) && !candidate_tracks.contains(&t) {
+                                                candidate_tracks.push(t);
                                             }
                                         }
                                     }
@@ -7310,8 +11706,24 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                 }
                 if candidate_tracks.is_empty() {
+                    if !should_download {
+                        return Ok(json!({
+                            "ok": true,
+                            "dataset": "comet_licsar",
+                            "track": Value::Null,
+                            "candidate_tracks": [],
+                            "live_query_endpoint": Value::Null,
+                            "count": 0,
+                            "already_exists": false,
+                            "target_item_id": Value::Null,
+                            "downloaded_file": Value::Null,
+                            "downloaded_path": Value::Null,
+                            "downloaded_bytes": 0,
+                            "items": [],
+                        }));
+                    }
                     return Err(
-                        "LICSAR_TRACK_DISCOVERY_FAILED: 无法从 ASF CMR 检索覆盖当前 AOI 的 Sentinel-1 真实相对轨道号 (PATH_NUMBER)"
+                        "LICSAR_TRACK_DISCOVERY_FAILED: 当前 AOI 未检索到 Sentinel-1 相对轨道 (PATH_NUMBER)"
                             .to_owned(),
                     );
                 }
@@ -7332,6 +11744,8 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
                 let mut primary_endpoint = String::new();
+                let mut saw_valid_jasmin_response = false;
+                let mut last_jasmin_err: Option<String> = None;
                 let max_scenes = if should_download && requested_item_tag.is_some() {
                     3
                 } else if should_download {
@@ -7347,8 +11761,17 @@ pub fn execute_open_geodata_query_with_progress(
                     if primary_endpoint.is_empty() {
                         primary_endpoint = public_track_url.clone();
                     }
-                    let Ok(track_html) = fetch_text_retry(&public_track_url) else {
-                        continue;
+                    let track_html = match fetch_text_retry(&public_track_url) {
+                        Ok(html) => {
+                            saw_valid_jasmin_response = true;
+                            html
+                        }
+                        Err(e) => {
+                            if last_jasmin_err.is_none() {
+                                last_jasmin_err = Some(e);
+                            }
+                            continue;
+                        }
                     };
                     let prefix = format!("{track:03}");
                     let mut frame_candidates: Vec<(f64, String)> = Vec::new();
@@ -7601,6 +12024,13 @@ pub fn execute_open_geodata_query_with_progress(
                         break;
                     }
                 }
+                if verified_scenes.is_empty() && !saw_valid_jasmin_response {
+                    return Err(format!(
+                        "LICSAR_JASMIN_QUERY_FAILED: {}",
+                        last_jasmin_err
+                            .unwrap_or_else(|| "JASMIN LiCSAR 公共归档目录访问失败".to_owned())
+                    ));
+                }
 
                 let mut items = Vec::new();
                 for vs in &verified_scenes {
@@ -7681,6 +12111,12 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_bytes = existing_len;
                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                     } else {
+                        if fs::symlink_metadata(&out_dir)
+                            .ok()
+                            .is_some_and(|m| m.file_type().is_symlink())
+                        {
+                            return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接目录".to_owned());
+                        }
                         let raw_dl_file = out_dir.join(format!(".tmp_LiCSAR_{}_{}", chosen_vs.frame_id, tif_filename));
 
                         // JASMIN LiCSAR GeoTIFFs are strip-encoded (not tiled COGs). Download in a single
@@ -7692,11 +12128,12 @@ pub fn execute_open_geodata_query_with_progress(
                         for attempt in 0..3 {
                             match dl_client.get(&chosen_vs.tif_url).send() {
                                 Ok(resp) if resp.status().is_success() => {
-                                    match stream_http_to_file_verified(
+                                    match stream_http_to_temp_and_promote_verified(
                                         resp,
                                         &raw_dl_file,
                                         MAX_SCIENCE_DOWNLOAD_BYTES,
                                         "LICSAR_GEOTIFF_DOWNLOAD",
+                                        true,
                                     ) {
                                         Ok(written) => {
                                             downloaded_bytes = written;
@@ -7745,14 +12182,15 @@ pub fn execute_open_geodata_query_with_progress(
                         if clipped_local {
                             let _ = fs::remove_file(&raw_dl_file);
                         } else {
-                            fs::rename(&raw_dl_file, &out_file)
-                                .map_err(|e| format!("LICSAR_RENAME_FAILED: {e}"))?;
+                            atomic_replace_file(&raw_dl_file, &out_file, "LICSAR").map_err(|e| {
+                                let _ = fs::remove_file(&raw_dl_file);
+                                e
+                            })?;
                         }
-                        let head = fs::read(&out_file).map_err(|e| format!("LICSAR_READ_VERIFY_FAILED: {e}"))?;
-                        if head.len() < 4 || !(head.starts_with(b"II*\0") || head.starts_with(b"MM\0*")) {
+                        if existing_valid_science_file_bytes(&out_file).is_none() {
                             let _ = fs::remove_file(&out_file);
                             return Err(
-                                "LICSAR_INVALID_TIFF_MAGIC: 下载的 LiCSAR 文件不是有效 GeoTIFF (缺少 49492a00 / 4d4d002a 幻数)"
+                                "LICSAR_INVALID_TIFF_MAGIC: 下载的 LiCSAR 文件未通过 GeoTIFF 结构校验"
                                     .to_owned(),
                             );
                         }
@@ -7973,8 +12411,6 @@ pub fn execute_open_geodata_query_with_progress(
                 }));
             }
 
-            fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-
             if let Some(existing_bytes) = existing_ionex_bytes {
                 let ionex_file_str = ionex_file.to_string_lossy().to_string();
                 let primary_url = mirror_urls.first().cloned().unwrap_or_default();
@@ -8027,21 +12463,23 @@ pub fn execute_open_geodata_query_with_progress(
             let mut raw_payload: Option<(String, Vec<u8>)> = None;
             let mut mirror_errors: Vec<String> = Vec::new();
 
+            const MAX_IONEX_COMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
             for url in &mirror_urls {
                 match client.get(url).timeout(Duration::from_secs(12)).send() {
-                    Ok(resp) if resp.status().is_success() => match resp.bytes() {
-                        Ok(b) if !b.is_empty() => {
-                            let head_txt = String::from_utf8_lossy(&b[..b.len().min(256)]).to_ascii_lowercase();
-                            if head_txt.contains("<!doctype") || head_txt.contains("<html") {
-                                mirror_errors.push(format!("{url} -> HTML error page"));
-                                continue;
+                    Ok(resp) if resp.status().is_success() => {
+                        match read_bounded_http_bytes(resp, MAX_IONEX_COMPRESSED_BYTES, url) {
+                            Ok(b) => {
+                                let head_txt = String::from_utf8_lossy(&b[..b.len().min(256)]).to_ascii_lowercase();
+                                if head_txt.contains("<!doctype") || head_txt.contains("<html") {
+                                    mirror_errors.push(format!("{url} -> HTML error page"));
+                                    continue;
+                                }
+                                raw_payload = Some((url.clone(), b));
+                                break;
                             }
-                            raw_payload = Some((url.clone(), b.to_vec()));
-                            break;
+                            Err(e) => mirror_errors.push(e),
                         }
-                        Ok(_) => mirror_errors.push(format!("{url} -> empty body")),
-                        Err(e) => mirror_errors.push(format!("{url} -> read error: {e}")),
-                    },
+                    }
                     Ok(resp) => mirror_errors.push(format!("{url} -> HTTP {}", resp.status())),
                     Err(e) => mirror_errors.push(format!("{url} -> {e}")),
                 }
@@ -8063,14 +12501,15 @@ pub fn execute_open_geodata_query_with_progress(
                             .send()
                         {
                             if resp.status().is_success() {
-                                if let Ok(bytes) = resp.bytes() {
+                                if let Ok(bytes) =
+                                    read_bounded_http_bytes(resp, MAX_IONEX_COMPRESSED_BYTES, cddis_url)
+                                {
                                     let head_txt = String::from_utf8_lossy(&bytes[..bytes.len().min(256)])
                                         .to_ascii_lowercase();
-                                    if !bytes.is_empty()
-                                        && !head_txt.contains("<!doctype")
+                                    if !head_txt.contains("<!doctype")
                                         && !head_txt.contains("<html")
                                     {
-                                        raw_payload = Some((cddis_url.clone(), bytes.to_vec()));
+                                        raw_payload = Some((cddis_url.clone(), bytes));
                                         break;
                                     }
                                 }
@@ -8087,19 +12526,12 @@ pub fn execute_open_geodata_query_with_progress(
                 )
             })?;
 
-            let mut compressed_archive_file: Option<String> = None;
-            let decompressed_bytes = if raw_bytes.starts_with(&[0x1f, 0x9d]) {
-                let comp_path = out_dir.join(format!("{filename}.Z"));
-                let _ = fs::write(&comp_path, &raw_bytes);
-                compressed_archive_file = Some(comp_path.to_string_lossy().to_string());
-                decompress_unix_lzw_z(&raw_bytes)?
+            let (archive_ext, decompressed_bytes) = if raw_bytes.starts_with(&[0x1f, 0x9d]) {
+                (Some("Z"), decompress_unix_lzw_z(&raw_bytes)?)
             } else if raw_bytes.starts_with(&[0x1f, 0x8b]) {
-                let comp_path = out_dir.join(format!("{filename}.gz"));
-                let _ = fs::write(&comp_path, &raw_bytes);
-                compressed_archive_file = Some(comp_path.to_string_lossy().to_string());
-                decompress_gzip_bytes(&raw_bytes)?
+                (Some("gz"), decompress_gzip_bytes(&raw_bytes)?)
             } else {
-                raw_bytes
+                (None, raw_bytes.clone())
             };
 
             let ionex_text = String::from_utf8(decompressed_bytes)
@@ -8110,16 +12542,21 @@ pub fn execute_open_geodata_query_with_progress(
                 ));
             }
 
-            fs::write(&ionex_file, ionex_text.as_bytes())
-                .map_err(|e| format!("WRITE_IONEX_FAILED: {e}"))?;
+            let compressed_archive_file = if let Some(ext) = archive_ext {
+                let comp_path = out_dir.join(format!("{filename}.{ext}"));
+                write_bytes_atomic_exclusive(&comp_path, &raw_bytes, "IONEX_ARCHIVE_WRITE")?;
+                Some(comp_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            write_bytes_atomic_exclusive(&ionex_file, ionex_text.as_bytes(), "WRITE_IONEX")?;
             let downloaded_bytes = ionex_text.len() as u64;
             let maps_count = parse_ionex_maps_count(&ionex_text);
 
             // Extract ONLY real DIFFERENTIAL CODE BIASES auxiliary block if present (never duplicate full IONEX!)
             let dcb_file_opt = if let Some(dcb_block) = extract_ionex_dcb_block(&ionex_text) {
                 let dcb_path = out_dir.join(format!("{agency_prefix}G{doy:03}0.DCBi"));
-                fs::write(&dcb_path, dcb_block.as_bytes())
-                    .map_err(|e| format!("WRITE_DCB_FAILED: {e}"))?;
+                write_bytes_atomic_exclusive(&dcb_path, dcb_block.as_bytes(), "WRITE_DCB")?;
                 Some(dcb_path.to_string_lossy().to_string())
             } else {
                 None
@@ -8204,8 +12641,7 @@ pub fn execute_open_geodata_query_with_progress(
             .map_err(|err| format!("NISAR_OE_CMR_QUERY_FAILED: {err}"))?
             .error_for_status()
             .map_err(|err| format!("NISAR_OE_CMR_HTTP_ERROR: {err}"))?;
-            let json_val: Value = resp
-                .json()
+            let json_val: Value = read_bounded_json_value(resp, 16 * 1024 * 1024, "NISAR_OE_CMR")
                 .map_err(|err| format!("NISAR_OE_CMR_JSON_FAILED: {err}"))?;
             let raw_entries = json_val["feed"]["entry"]
                 .as_array()
@@ -8242,7 +12678,6 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("NISAR_OE"));
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
                 let file_stem = item_id.trim_end_matches(".xml");
                 let fpath = out_dir.join(format!("{file_stem}.xml"));
 
@@ -8253,42 +12688,33 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
                     let edl_client = build_edl_manual_redirect_client(app_data_dir)?;
-                    let dl_resp =
-                        execute_edl_manual_get(&edl_client, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let written = stream_http_to_file_verified(
+                    let dl_resp = execute_edl_manual_get(
+                        app_data_dir,
+                        &edl_client,
+                        &data_url,
+                        &auth,
+                        AUTH_ERR_MSG,
+                    )?;
+                    let written = stream_http_to_temp_and_promote_verified(
                         dl_resp,
                         &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("NISAR_OE_DOWNLOAD ({item_id})"),
-                    )?;
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&fpath)
-                            .map_err(|e| format!("READ_ORBIT_XML_FAILED: {e}"))?;
-                        let mut b = [0u8; 128];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        String::from_utf8_lossy(&b[..n])
-                            .trim_start()
-                            .to_ascii_lowercase()
-                    };
-                    if head.starts_with("<!doctype")
-                        || head.starts_with("<html")
-                        || head.contains("earthdata login")
-                    {
-                        let _ = fs::remove_file(&fpath);
-                        return Err(AUTH_ERR_MSG.to_owned());
-                    }
-                    if !(head.starts_with("<?xml")
-                        || head.starts_with("<earth_explorer")
-                        || head.starts_with("<nisar")
-                        || head.starts_with("<orbit")
-                        || head.starts_with("<"))
-                    {
-                        let _ = fs::remove_file(&fpath);
-                        return Err(format!(
-                            "NISAR_OE_INVALID_XML: 下载的 {item_id} 非合法轨道 XML 文件"
-                        ));
-                    }
+                        false,
+                    )
+                    .map_err(|err| {
+                        if err.contains("UNEXPECTED_CONTENT_TYPE")
+                            || err.contains("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD")
+                        {
+                            AUTH_ERR_MSG.to_owned()
+                        } else if err.contains("INVALID_ORBIT_XML_PAYLOAD") {
+                            format!(
+                                "NISAR_OE_INVALID_XML: 下载的 {item_id} 非合法轨道 XML 文件"
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -8347,8 +12773,7 @@ pub fn execute_open_geodata_query_with_progress(
             .map_err(|err| format!("CDSE_POD_QUERY_FAILED: {err}"))?
             .error_for_status()
             .map_err(|err| format!("CDSE_POD_HTTP_ERROR: {err}"))?;
-            let json_val: Value = resp
-                .json()
+            let json_val: Value = read_bounded_json_value(resp, 16 * 1024 * 1024, "CDSE_POD_QUERY")
                 .map_err(|err| format!("CDSE_POD_JSON_PARSE_FAILED: {err}"))?;
             let entries = json_val["value"].as_array().cloned().unwrap_or_default();
             let items = parse_copernicus_pod_odata_entries(&entries);
@@ -8392,7 +12817,6 @@ pub fn execute_open_geodata_query_with_progress(
                             .join("geodata_downloads")
                             .join("CDSE_POD_ORBIT")
                     });
-                fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
                 let stem = item_id.trim_end_matches(".EOF").trim_end_matches(".zip");
                 let candidate_eof = out_dir.join(format!("{stem}.EOF"));
                 let candidate_zip = out_dir.join(format!("{stem}.zip"));
@@ -8420,9 +12844,9 @@ pub fn execute_open_geodata_query_with_progress(
                     if !token_resp.status().is_success() {
                         return Err(CDSE_AUTH_ERR.to_owned());
                     }
-                    let token_json: Value = token_resp
-                        .json()
-                        .map_err(|e| format!("CDSE_POD_TOKEN_PARSE_FAILED: {e}"))?;
+                    let token_json: Value =
+                        read_bounded_json_value(token_resp, 4 * 1024 * 1024, "CDSE_POD_TOKEN")
+                            .map_err(|e| format!("CDSE_POD_TOKEN_PARSE_FAILED: {e}"))?;
                     let access_token = token_json["access_token"]
                         .as_str()
                         .map(str::trim)
@@ -8437,37 +12861,68 @@ pub fn execute_open_geodata_query_with_progress(
                     if dl_resp.status().as_u16() == 401 || dl_resp.status().as_u16() == 403 {
                         return Err(CDSE_AUTH_ERR.to_owned());
                     }
-                    let tmp_path = out_dir.join(format!("{stem}.download.tmp"));
-                    let written = stream_http_to_file_verified(
+                    let ctx_tag = format!("CDSE_POD_DOWNLOAD ({item_id})");
+                    let (tmp_path, mut file, written) = stream_http_to_unique_temp_file(
                         dl_resp,
-                        &tmp_path,
+                        &candidate_eof,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
-                        &format!("CDSE_POD_DOWNLOAD ({item_id})"),
-                    )?;
-                    let head_bytes = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&tmp_path)
-                            .map_err(|e| format!("READ_CDSE_POD_FAILED: {e}"))?;
+                        &ctx_tag,
+                        false,
+                    )
+                    .map_err(|err| {
+                        if err.contains("UNEXPECTED_CONTENT_TYPE") {
+                            CDSE_AUTH_ERR.to_owned()
+                        } else {
+                            err
+                        }
+                    })?;
+                    let final_res: Result<PathBuf, String> = (|| {
+                        use std::io::{Read, Seek, SeekFrom};
                         let mut b = [0u8; 96];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        b[..n].to_vec()
+                        let n = file.read(&mut b).unwrap_or(0);
+                        let head_bytes = &b[..n];
+                        let head_lower = String::from_utf8_lossy(head_bytes)
+                            .trim_start()
+                            .to_ascii_lowercase();
+                        if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+                            return Err(CDSE_AUTH_ERR.to_owned());
+                        }
+                        let final_path = if head_bytes.starts_with(b"PK\x03\x04")
+                            || !raw_filename.ends_with(".EOF")
+                        {
+                            candidate_zip.clone()
+                        } else {
+                            candidate_eof.clone()
+                        };
+                        if fs::symlink_metadata(&final_path)
+                            .ok()
+                            .is_some_and(|m| m.file_type().is_symlink())
+                        {
+                            return Err("UNSAFE_OUTPUT_PATH: 拒绝覆盖符号链接目标文件".to_owned());
+                        }
+                        file.seek(SeekFrom::Start(0))
+                            .map_err(|e| format!("CDSE_POD_SEEK_FAILED: {e}"))?;
+                        validate_open_science_file_by_path(&mut file, &final_path).map_err(|err| {
+                            if err.contains("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD") {
+                                CDSE_AUTH_ERR.to_owned()
+                            } else {
+                                format!("{ctx_tag}: {err}")
+                            }
+                        })?;
+                        Ok(final_path)
+                    })();
+                    drop(file);
+                    let final_path = match final_res {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(err);
+                        }
                     };
-                    let head_lower = String::from_utf8_lossy(&head_bytes)
-                        .trim_start()
-                        .to_ascii_lowercase();
-                    if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+                    atomic_replace_file(&tmp_path, &final_path, "CDSE_POD_ORBIT").map_err(|e| {
                         let _ = fs::remove_file(&tmp_path);
-                        return Err(CDSE_AUTH_ERR.to_owned());
-                    }
-                    let final_path = if head_bytes.starts_with(b"PK\x03\x04")
-                        || !raw_filename.ends_with(".EOF")
-                    {
-                        out_dir.join(format!("{stem}.zip"))
-                    } else {
-                        out_dir.join(format!("{stem}.EOF"))
-                    };
-                    fs::rename(&tmp_path, &final_path)
-                        .map_err(|e| format!("RENAME_CDSE_POD_FAILED: {e}"))?;
+                        e
+                    })?;
                     downloaded_bytes = written;
                     downloaded_file = Some(final_path.to_string_lossy().to_string());
                 }
@@ -8560,8 +13015,7 @@ pub fn execute_open_geodata_query_with_progress(
             .map_err(|err| format!("CDSE_ODATA_QUERY_FAILED ({dataset}): {err}"))?
             .error_for_status()
             .map_err(|err| format!("CDSE_ODATA_HTTP_ERROR ({dataset}): {err}"))?;
-            let json_val: Value = resp
-                .json()
+            let json_val: Value = read_bounded_json_value(resp, 32 * 1024 * 1024, "CDSE_ODATA")
                 .map_err(|err| format!("CDSE_ODATA_JSON_PARSE_FAILED ({dataset}): {err}"))?;
             let entries = json_val["value"].as_array().cloned().unwrap_or_default();
 
@@ -9157,7 +13611,8 @@ pub fn execute_open_geodata_query_with_progress(
             let status = resp.status();
             if !status.is_success() {
                 let status_code = status.as_u16();
-                let body_snippet = resp.text().unwrap_or_default();
+                let body_snippet =
+                    read_bounded_utf8_text(resp, 1024 * 1024, "GEE_VERIFY_ERR").unwrap_or_default();
                 let detail = extract_gee_http_error_summary(&body_snippet);
                 return Err(format!(
                     "GEE_VERIFY_HTTP_{status_code}: Google Earth Engine 认证接口拒绝访问 (HTTP {status_code}: {detail})"
@@ -9566,7 +14021,6 @@ pub fn execute_open_geodata_query_with_progress(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("gee_exports"));
-            fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
 
             let out_file = out_dir.join(&scoped_tif_name);
             if let Some(existing_bytes) = existing_valid_science_file_bytes(&out_file) {
@@ -9644,7 +14098,15 @@ pub fn execute_open_geodata_query_with_progress(
                 build_gee_compute_pixels_payload(&image_expr, &grid_spec, explicit_bands.as_deref());
 
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
-            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<Vec<u8>, (u16, String)>, String> {
+            let allow_loopback =
+                cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+            let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+            validate_public_https_url_and_resolved_ips(
+                &compute_url,
+                allow_loopback,
+                using_proxy,
+            )?;
+            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<u64, (u16, String)>, String> {
                 let r = client
                     .post(&compute_url)
                     .bearer_auth(&bearer_token)
@@ -9652,13 +14114,19 @@ pub fn execute_open_geodata_query_with_progress(
                     .send()
                     .map_err(|e| format!("{err_tag}: 无法连接 GEE 像素导出接口 ({e})"))?;
                 if r.status().is_success() {
-                    let b = r
-                        .bytes()
-                        .map_err(|e| format!("GEE_COMPUTE_PIXELS_READ_FAILED: {e}"))?;
-                    Ok(Ok(b.to_vec()))
+                    let written = stream_http_to_temp_and_promote_verified(
+                        r,
+                        &out_file,
+                        MAX_SCIENCE_DOWNLOAD_BYTES,
+                        "GEE_INVALID_TIFF_HEADER",
+                        true,
+                    )?;
+                    Ok(Ok(written))
                 } else {
                     let code = r.status().as_u16();
-                    let txt = r.text().unwrap_or_default();
+                    let err_bytes = read_bounded_http_bytes(r, 256 * 1024, "GEE_ERROR_BODY")
+                        .unwrap_or_default();
+                    let txt = String::from_utf8_lossy(&err_bytes).into_owned();
                     Ok(Err((code, txt)))
                 }
             };
@@ -9741,8 +14209,8 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let bytes = match pixel_outcome {
-                Ok(b) => b,
+            let written_bytes = match pixel_outcome {
+                Ok(n) => n,
                 Err((code, err_txt)) => {
                     let detail = extract_gee_http_error_summary(&err_txt);
                     return Err(format!(
@@ -9750,17 +14218,13 @@ pub fn execute_open_geodata_query_with_progress(
                     ));
                 }
             };
-            if bytes.len() < 4 || !(bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")) {
-                let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
-                return Err(format!(
-                    "GEE_INVALID_TIFF_HEADER: computePixels 响应不含标准 GeoTIFF 幻数 (4949 2a00 / 4d4d 002a)，返回内容: {preview}"
-                ));
-            }
-
-            fs::write(&out_file, &bytes)
-                .map_err(|e| format!("GEE_WRITE_TIFF_FAILED: {e}"))?;
             let out_file_str = out_file.to_string_lossy().to_string();
-            let magic = if bytes.starts_with(b"II*\0") { "49492a00" } else { "4d4d002a" };
+            let mut head4 = [0u8; 4];
+            if let Ok(mut f) = fs::File::open(&out_file) {
+                use std::io::Read;
+                let _ = f.read_exact(&mut head4);
+            }
+            let magic = if &head4 == b"MM\0*" { "4d4d002a" } else { "49492a00" };
             let mut out_json = json!({
                 "ok": true,
                 "dataset": "gee_catalog",
@@ -9774,8 +14238,8 @@ pub fn execute_open_geodata_query_with_progress(
                 "target_item_id": scoped_item_id,
                 "downloaded_file": out_file_str,
                 "downloaded_path": out_file_str,
-                "downloaded_bytes": bytes.len(),
-                "size_bytes": bytes.len(),
+                "downloaded_bytes": written_bytes,
+                "size_bytes": written_bytes,
                 "magic_bytes": magic,
                 "mosaic_bbox": [min_lon, min_lat, max_lon, max_lat],
                 "items": [{
@@ -9920,13 +14384,13 @@ pub fn execute_open_geodata_query_with_progress(
                                 .send()
                                 .map_err(|e| format!("GEE_MAPS_NETWORK_ERROR: {e}"))?;
                             if r.status().is_success() {
-                                let v = r
-                                    .json::<Value>()
+                                let v = read_bounded_json_value(r, 16 * 1024 * 1024, "GEE_MAPS")
                                     .map_err(|e| format!("GEE_MAPS_PARSE_ERROR: {e}"))?;
                                 Ok(Ok(v))
                             } else {
                                 let code = r.status().as_u16();
-                                let txt = r.text().unwrap_or_default();
+                                let txt = read_bounded_utf8_text(r, 1024 * 1024, "GEE_MAPS_ERR")
+                                    .unwrap_or_default();
                                 Ok(Err((code, txt)))
                             }
                         };
@@ -10172,9 +14636,11 @@ pub fn execute_open_geodata_query_with_progress(
                             continue;
                         }
                         Ok(r) if r.status().is_success() => {
-                            let win_json = r
-                                .json::<Value>()
-                                .map_err(|e| format!("BHOONIDHI_SEARCH_JSON_PARSE_FAILED: {e}"))?;
+                            let win_json =
+                                read_bounded_json_value(r, 32 * 1024 * 1024, "BHOONIDHI_SEARCH")
+                                    .map_err(|e| {
+                                        format!("BHOONIDHI_SEARCH_JSON_PARSE_FAILED: {e}")
+                                    })?;
                             any_window_succeeded = true;
                             if let Some(feats) = win_json["features"].as_array() {
                                 for feat in feats {
@@ -10203,7 +14669,8 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                         Ok(r) => {
                             let st = r.status();
-                            let txt = r.text().unwrap_or_default();
+                            let txt = read_bounded_utf8_text(r, 1024 * 1024, "BHOONIDHI_ERR")
+                                .unwrap_or_default();
                             let lower_txt = txt.to_ascii_lowercase();
                             if st.as_u16() == 404
                                 && (lower_txt.contains("no results found")
@@ -10370,7 +14837,6 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("bhoonidhi_sband"));
-                let _ = fs::create_dir_all(&out_dir);
                 let safe_stem: String = item_id
                     .chars()
                     .map(|c| {
@@ -10423,26 +14889,13 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                     }
                     let resp = dl_resp.ok_or_else(|| format!("BHOONIDHI_DOWNLOAD_RATE_LIMITED ({item_id})"))?;
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_temp_and_promote_verified(
                         resp,
                         &fpath,
                         8 * 1024 * 1024 * 1024,
                         &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
+                        true,
                     )?;
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&fpath)
-                            .map_err(|e| format!("BHOONIDHI_READ_DOWNLOADED_FAILED: {e}"))?;
-                        let mut b = [0u8; 8];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        b[..n].to_vec()
-                    };
-                    if !head.starts_with(b"\x89HDF\r\n\x1a\n") {
-                        let _ = fs::remove_file(&fpath);
-                        return Err(format!(
-                            "BHOONIDHI_INVALID_HDF5_MAGIC: 下载的 {item_id} 非标准 NISAR HDF5 文件"
-                        ));
-                    }
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -10587,10 +15040,105 @@ pub fn execute_open_geodata_query_with_progress(
         | "esri_wayback_scan_start"
         | "esri_wayback_scan_status"
         | "esri_wayback_scan_cancel" => wayback::handle_wayback_dataset(app_data_dir, &dataset, req),
+        "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => {
+            usgs_declass::execute_usgs_declass_query(app_data_dir, req)
+        }
         other => Err(format!(
-            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps)"
+            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / usgs_declass)"
         )),
     }
+}
+
+fn whu_clcd_file_size_bytes(yr: i32) -> Option<u64> {
+    match yr {
+        1985 => Some(880_502_883),
+        1990 => Some(845_850_070),
+        1991 => Some(832_817_337),
+        1992 => Some(822_208_829),
+        1993 => Some(812_986_407),
+        1994 => Some(807_549_804),
+        1995 => Some(803_840_441),
+        1996 => Some(799_371_693),
+        1997 => Some(797_875_216),
+        1998 => Some(796_839_780),
+        1999 => Some(798_335_475),
+        2000 => Some(798_013_972),
+        2001 => Some(796_811_705),
+        2002 => Some(795_636_242),
+        2003 => Some(794_009_006),
+        2004 => Some(791_887_020),
+        2005 => Some(792_345_912),
+        2006 => Some(792_304_599),
+        2007 => Some(793_478_688),
+        2008 => Some(794_401_990),
+        2009 => Some(795_813_150),
+        2010 => Some(796_024_563),
+        2011 => Some(795_940_408),
+        2012 => Some(797_611_389),
+        2013 => Some(804_093_118),
+        2014 => Some(807_235_619),
+        2015 => Some(810_512_709),
+        2016 => Some(811_384_193),
+        2017 => Some(813_926_735),
+        2018 => Some(811_773_293),
+        2019 => Some(811_657_603),
+        2020 => Some(810_739_687),
+        2021 => Some(812_300_278),
+        2022 => Some(813_199_315),
+        2023 => Some(816_094_107),
+        2024 => Some(811_529_121),
+        2025 => Some(795_945_432),
+        _ => None,
+    }
+}
+
+fn gebco_2026_quadrant_size_bytes(lat_tag: &str, lon_tag: &str) -> u64 {
+    match (lat_tag, lon_tag) {
+        ("n0.0_s-90.0", "w-180.0_e-90.0") => 933_257_452,
+        ("n0.0_s-90.0", "w-90.0_e0.0") => 933_257_448,
+        ("n0.0_s-90.0", "w0.0_e90.0") => 933_257_466,
+        ("n0.0_s-90.0", "w90.0_e180.0") => 933_257_464,
+        ("n90.0_s0.0", "w-180.0_e-90.0") => 933_257_432,
+        ("n90.0_s0.0", "w-90.0_e0.0") => 933_257_428,
+        ("n90.0_s0.0", "w0.0_e90.0") => 933_257_446,
+        ("n90.0_s0.0", "w90.0_e180.0") => 933_257_444,
+        _ => 933_257_444,
+    }
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn format_aoi_scope_tag(bbox: [f64; 4]) -> String {
+    let norm = [
+        bbox[0].min(bbox[2]),
+        bbox[1].min(bbox[3]),
+        bbox[0].max(bbox[2]),
+        bbox[1].max(bbox[3]),
+    ];
+    let fmt = |v: f64| -> String {
+        let rounded = format!("{v:.4}");
+        rounded.replace('-', "m").replace('.', "_")
+    };
+    let mut raw = [0u8; 32];
+    for (idx, val) in norm.iter().enumerate() {
+        let canonical = if *val == 0.0 { 0.0f64 } else { *val };
+        raw[idx * 8..(idx + 1) * 8].copy_from_slice(&canonical.to_le_bytes());
+    }
+    format!(
+        "{}_{}_{}_{}_{}",
+        fmt(norm[0]),
+        fmt(norm[1]),
+        fmt(norm[2]),
+        fmt(norm[3]),
+        fnv1a_hex(&raw)
+    )
 }
 
 fn execute_open_earth_env_dataset_query(
@@ -10598,6 +15146,23 @@ fn execute_open_earth_env_dataset_query(
     dataset: &str,
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
+    if let Some(tool) = req
+        .tool_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !matches!(tool, "search" | "download" | "crop" | "full") {
+            return Err(format!(
+                "OPEN_GEODATA_UNSUPPORTED_TOOL: {dataset} 不支持操作类型 '{tool}'"
+            ));
+        }
+        if tool == "crop" && dataset != "whu_clcd" {
+            return Err(format!(
+                "OPEN_GEODATA_UNSUPPORTED_TOOL: {dataset} 暂不支持局部裁剪 (crop) 模式"
+            ));
+        }
+    }
     let (raw_start, raw_end, _sub_filter, kw_download) =
         parse_geodata_window_and_sub(req, 3650, 0, "ALL");
     let has_output_path = req
@@ -10615,11 +15180,8 @@ fn execute_open_earth_env_dataset_query(
         })
         .unwrap_or(false);
     let should_download = kw_download || (has_output_path && !is_explicit_search);
-    let bbox = req.bbox.unwrap_or([100.0, 20.0, 125.0, 45.0]);
-    let w = bbox[0].min(bbox[2]);
-    let s = bbox[1].min(bbox[3]);
-    let e = bbox[0].max(bbox[2]);
-    let n = bbox[1].max(bbox[3]);
+    let bbox = validate_wgs84_bbox(req.bbox.unwrap_or([100.0, 20.0, 125.0, 45.0]))?;
+    let [w, s, e, n] = bbox;
 
     let rect_geom = |bb: [f64; 4]| {
         json!({
@@ -10649,26 +15211,38 @@ fn execute_open_earth_env_dataset_query(
                         .and_then(|y| y.parse::<i32>().ok())
                         .unwrap_or(fallback)
                 };
-                let y0 = parse_year(&raw_start, 2015).clamp(1985, 2025);
-                let y1 = parse_year(&raw_end, 2025).clamp(1985, 2025);
-                let (yr_lo, yr_hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-                for yr in (yr_lo..=yr_hi).rev().take(12) {
-                    let fname = format!("CLCD_v01_{yr}_albert.tif");
-                    let dl_url =
-                        format!("https://zenodo.org/records/18180184/files/{fname}?download=1");
-                    items.push(json!({
-                        "id": format!("WHU_CLCD_v1.0.4_{yr}"),
-                        "title": format!("WHU China Land Cover Dataset (CLCD v1.0.4 · {yr} 年 · 30m)"),
-                        "filename": fname,
-                        "datetime": format!("{yr}-07-01T00:00:00Z"),
-                        "year": yr,
-                        "provider": provider_name,
-                        "resolution_m": 30,
-                        "bbox": china_bb,
-                        "geometry": rect_geom(china_bb),
-                        "href": dl_url,
-                        "download_url": dl_url,
-                    }));
+                let y0 = parse_year(&raw_start, 2015);
+                let y1 = parse_year(&raw_end, 2025);
+                let (raw_lo, raw_hi) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+                let yr_lo = raw_lo.max(1985);
+                let yr_hi = raw_hi.min(2025);
+                if yr_lo <= yr_hi {
+                    for yr in (yr_lo..=yr_hi).rev() {
+                        let Some(size_bytes) = whu_clcd_file_size_bytes(yr) else {
+                            continue;
+                        };
+                        let fname = format!("CLCD_v01_{yr}_albert.tif");
+                        let dl_url =
+                            format!("https://zenodo.org/records/18180184/files/{fname}?download=1");
+                        items.push(json!({
+                            "id": format!("WHU_CLCD_v1.0.4_{yr}"),
+                            "title": format!("WHU China Land Cover Dataset (CLCD v1.0.4 · {yr} 年 · 30m)"),
+                            "filename": fname,
+                            "datetime": format!("{yr}-07-01T00:00:00Z"),
+                            "year": yr,
+                            "provider": provider_name,
+                            "resolution_m": 30,
+                            "file_size_bytes": size_bytes,
+                            "file_size_remote": size_bytes,
+                            "bbox": china_bb,
+                            "geometry": rect_geom(china_bb),
+                            "href": dl_url,
+                            "download_url": dl_url,
+                        }));
+                        if items.len() >= 12 {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -10681,6 +15255,8 @@ fn execute_open_earth_env_dataset_query(
                 "filename": "EOT20_ocean_tides_nc.zip",
                 "datetime": "2021-06-01T00:00:00Z",
                 "provider": provider_name,
+                "file_size_bytes": 2_330_678_793_u64,
+                "file_size_remote": 2_330_678_793_u64,
                 "bbox": global_bb,
                 "geometry": rect_geom(global_bb),
                 "href": "https://www.seanoe.org/data/00683/79489/data/85762.zip",
@@ -10692,6 +15268,8 @@ fn execute_open_earth_env_dataset_query(
                 "filename": "EOT20_load_tides_nc.zip",
                 "datetime": "2021-06-01T00:00:00Z",
                 "provider": provider_name,
+                "file_size_bytes": 2_300_349_271_u64,
+                "file_size_remote": 2_300_349_271_u64,
                 "bbox": global_bb,
                 "geometry": rect_geom(global_bb),
                 "href": "https://www.seanoe.org/data/00683/79489/data/85763.zip",
@@ -10721,12 +15299,15 @@ fn execute_open_earth_env_dataset_query(
                     let dl_url = format!(
                         "https://dap.ceda.ac.uk/bodc/gebco/global/gebco_2026/sub_ice_topography_bathymetry/geotiff/{fname}"
                     );
+                    let size_bytes = gebco_2026_quadrant_size_bytes(lat_tag, lon_tag);
                     items.push(json!({
                         "id": format!("GEBCO_15S_{lat_tag}_{lon_tag}"),
                         "title": format!("GEBCO 2026 Global 15 arc-sec Grid Tile ({lat_tag}, {lon_tag})"),
                         "filename": fname,
                         "datetime": "2026-04-22T00:00:00Z",
                         "provider": provider_name,
+                        "file_size_bytes": size_bytes,
+                        "file_size_remote": size_bytes,
                         "bbox": tile_bb,
                         "geometry": rect_geom(tile_bb),
                         "href": dl_url,
@@ -10773,6 +15354,8 @@ fn execute_open_earth_env_dataset_query(
                         "filename": fname,
                         "datetime": "2022-12-01T00:00:00Z",
                         "provider": provider_name,
+                        "file_size_bytes": 35_044_259_u64,
+                        "file_size_remote": 35_044_259_u64,
                         "bbox": tile_bb,
                         "geometry": rect_geom(tile_bb),
                         "href": dl_url,
@@ -10801,9 +15384,16 @@ fn execute_open_earth_env_dataset_query(
             items
                 .iter()
                 .find(|it| it["id"].as_str() == Some(target_id))
-                .or_else(|| items.first())
+                .or_else(|| {
+                    // Explicit non-existent year/ID must not silently download a different item (Redline #1).
+                    if dataset == "whu_clcd" {
+                        None
+                    } else {
+                        items.first()
+                    }
+                })
                 .ok_or_else(|| {
-                    format!("OPEN_GEODATA_NO_ITEMS: 当前区域与时间窗下无可用 {dataset} 条目")
+                    format!("OPEN_GEODATA_NO_ITEMS: 当前区域与时间窗下无可用 {dataset} 条目 ({target_id})")
                 })?
         } else {
             items.first().ok_or_else(|| {
@@ -10826,69 +15416,160 @@ fn execute_open_earth_env_dataset_query(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+            .map(|raw| {
+                let p = PathBuf::from(raw);
+                if p.extension().is_some() && !p.is_dir() {
+                    p.parent()
+                        .filter(|par| !par.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or(p)
+                } else {
+                    p
+                }
+            })
             .unwrap_or_else(|| {
                 app_data_dir
                     .join("geodata_downloads")
                     .join(dataset.to_ascii_uppercase())
             });
-        fs::create_dir_all(&out_dir).map_err(|e| {
-            format!(
-                "CREATE_OUTPUT_DIR_FAILED ({}): {e}",
-                out_dir.to_string_lossy()
-            )
-        })?;
-        let dest = out_dir.join(&fname);
-        if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-            already_exists = true;
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
-            downloaded_file = Some(dest.to_string_lossy().to_string());
+        if fs::symlink_metadata(&out_dir)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接目录".to_owned());
+        }
+
+        let is_explicit_crop = req.tool_name.as_deref() == Some("crop");
+        let is_sub_china_aoi = dataset == "whu_clcd"
+            && req.tool_name.as_deref() != Some("full")
+            && (e - w) < 15.0
+            && (n - s) < 15.0;
+        let run_clcd_crop = dataset == "whu_clcd" && (is_explicit_crop || is_sub_china_aoi);
+        let clipped_bb = [w.max(73.5), s.max(18.0), e.min(135.1), n.min(53.6)];
+        if is_explicit_crop && (clipped_bb[0] >= clipped_bb[2] || clipped_bb[1] >= clipped_bb[3]) {
+            return Err("OPEN_GEODATA_NO_ITEMS: 裁剪范围未与中国边界相交".to_owned());
+        }
+        let engine = if run_clcd_crop {
+            Some(discover_native_gis_engine())
         } else {
-            let client = build_download_http_client(app_data_dir)?;
-            let resp = match http_get_with_retry(&client, &dl_url, None, 3)
-                .map_err(|e| format!("OPEN_GEODATA_DOWNLOAD_FAILED ({dl_url}): {e}"))?
-            {
-                r if r.status().as_u16() == 404
-                    && dataset == "noaa_etopo_2022"
-                    && dl_url.contains("15s_bed_elev_gtif/")
-                    && dl_url.ends_with("_bed.tif") =>
-                {
-                    let surface_url = dl_url
-                        .replace("15s_bed_elev_gtif/", "15s_surface_elev_gtif/")
-                        .replace("_bed.tif", "_surface.tif");
-                    http_get_with_retry(&client, &surface_url, None, 3)
-                        .map_err(|e| format!("OPEN_GEODATA_DOWNLOAD_FAILED ({surface_url}): {e}"))?
-                        .error_for_status()
-                        .map_err(|e| format!("OPEN_GEODATA_HTTP_ERROR ({surface_url}): {e}"))?
+            None
+        };
+        if is_explicit_crop && engine.as_ref().is_none_or(|eng| !eng.is_discovered()) {
+            return Err(
+                "GIS_ENGINE_UNAVAILABLE: 未检测到内置 GDAL 引擎，无法执行 /vsicurl/ 局部裁剪"
+                    .to_owned(),
+            );
+        }
+
+        let mut handled_clcd_clip = false;
+        if run_clcd_crop && clipped_bb[0] < clipped_bb[2] && clipped_bb[1] < clipped_bb[3] {
+            if let Some(eng) = engine.as_ref().filter(|eng| eng.is_discovered()) {
+                let aoi_tag = format_aoi_scope_tag(clipped_bb);
+                let stem = fname.strip_suffix(".tif").unwrap_or(&fname);
+                let clip_dest = out_dir.join(format!("{stem}_aoi_{aoi_tag}.tif"));
+                let scoped_item_id = format!("{item_id}_aoi_{aoi_tag}");
+                if let Some(existing_len) = existing_valid_science_file_bytes(&clip_dest) {
+                    already_exists = true;
+                    downloaded_bytes = existing_len;
+                    downloaded_file = Some(clip_dest.to_string_lossy().to_string());
+                    target_item_id_out = Some(scoped_item_id);
+                    handled_clcd_clip = true;
+                } else {
+                    if fs::symlink_metadata(&clip_dest)
+                        .ok()
+                        .is_some_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err("UNSAFE_OUTPUT_PATH: 拒绝覆盖符号链接目标文件".to_owned());
+                    }
+                    let warp_req = RasterProcessRequest {
+                        sources: vec![format!("/vsicurl/{dl_url}")],
+                        output_path: clip_dest.clone(),
+                        operation: "reproject".to_owned(),
+                        target_crs: Some("EPSG:4326".to_owned()),
+                        resampling: Some("near".to_owned()),
+                        crop_bbox: Some(clipped_bb),
+                        http_proxy: resolve_geodata_http_proxy_for_gdal(app_data_dir),
+                        http_user_agent: Some("EOStage-GeoDataTools/1.0".to_owned()),
+                        ..Default::default()
+                    };
+                    match eng.process_raster_window(&warp_req) {
+                        Ok(res) if res["ok"] == true => {
+                            if let Some(valid_len) = existing_valid_science_file_bytes(&clip_dest) {
+                                downloaded_bytes = valid_len;
+                                downloaded_file = Some(clip_dest.to_string_lossy().to_string());
+                                target_item_id_out = Some(scoped_item_id);
+                                handled_clcd_clip = true;
+                            } else {
+                                let _ = fs::remove_file(&clip_dest);
+                                if req.tool_name.as_deref() == Some("crop") {
+                                    return Err("OPEN_GEODATA_INVALID_TIFF: 裁剪后的 WHU CLCD GeoTIFF 未通过结构校验".to_owned());
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            let _ = fs::remove_file(&clip_dest);
+                            if req.tool_name.as_deref() == Some("crop") {
+                                return Err(
+                                    "OPEN_GEODATA_CROP_FAILED: /vsicurl/ 裁剪未能生成有效文件"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_file(&clip_dest);
+                            if req.tool_name.as_deref() == Some("crop") {
+                                return Err(format!("OPEN_GEODATA_CROP_FAILED: {err}"));
+                            }
+                        }
+                    }
                 }
-                r => r
-                    .error_for_status()
-                    .map_err(|e| format!("OPEN_GEODATA_HTTP_ERROR ({dl_url}): {e}"))?,
-            };
-            let tmp_path = out_dir.join(format!("{fname}.download.tmp"));
-            let written = stream_http_to_file_verified(
-                resp,
-                &tmp_path,
-                4 * 1024 * 1024 * 1024,
-                &format!("OPEN_GEODATA_DOWNLOAD ({item_id})"),
-            )?;
-            let head_buf = {
-                use std::io::Read;
-                let mut f = fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-                let mut b = [0u8; 96];
-                let n = f.read(&mut b).unwrap_or(0);
-                b[..n].to_vec()
-            };
-            let head_lower = String::from_utf8_lossy(&head_buf)
-                .trim_start()
-                .to_ascii_lowercase();
-            if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("OPEN_GEODATA_UNEXPECTED_HTML_PAYLOAD ({dl_url})"));
             }
-            fs::rename(&tmp_path, &dest).map_err(|e| format!("RENAME_FAILED: {e}"))?;
-            downloaded_bytes = written;
-            downloaded_file = Some(dest.to_string_lossy().to_string());
+        }
+
+        if !handled_clcd_clip {
+            let dest = out_dir.join(&fname);
+            if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
+                already_exists = true;
+                downloaded_bytes = existing_len;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
+            } else {
+                let allow_loopback =
+                    cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+                let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+                validate_public_https_url_and_resolved_ips(&dl_url, allow_loopback, using_proxy)?;
+                let client = build_download_http_client(app_data_dir)?;
+                let resp = match http_get_with_retry(&client, &dl_url, None, 3)
+                    .map_err(|e| format!("OPEN_GEODATA_DOWNLOAD_FAILED ({dl_url}): {e}"))?
+                {
+                    r if r.status().as_u16() == 404
+                        && dataset == "noaa_etopo_2022"
+                        && dl_url.contains("15s_bed_elev_gtif/")
+                        && dl_url.ends_with("_bed.tif") =>
+                    {
+                        let surface_url = dl_url
+                            .replace("15s_bed_elev_gtif/", "15s_surface_elev_gtif/")
+                            .replace("_bed.tif", "_surface.tif");
+                        http_get_with_retry(&client, &surface_url, None, 3)
+                            .map_err(|e| {
+                                format!("OPEN_GEODATA_DOWNLOAD_FAILED ({surface_url}): {e}")
+                            })?
+                            .error_for_status()
+                            .map_err(|e| format!("OPEN_GEODATA_HTTP_ERROR ({surface_url}): {e}"))?
+                    }
+                    r => r
+                        .error_for_status()
+                        .map_err(|e| format!("OPEN_GEODATA_HTTP_ERROR ({dl_url}): {e}"))?,
+                };
+                let written = stream_http_to_temp_and_promote_verified(
+                    resp,
+                    &dest,
+                    4 * 1024 * 1024 * 1024,
+                    &format!("OPEN_GEODATA_DOWNLOAD ({item_id})"),
+                    true,
+                )?;
+                downloaded_bytes = written;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
+            }
         }
     }
 
@@ -11277,6 +15958,7 @@ pub fn maybe_record_geodata_download_task_on_service(
         "downloaded_file",
         "downloaded_path",
         "mbtiles_path",
+        "pmtiles_path",
         "zip_archive_path",
         "exported_mosaic_path",
         "mosaic_geotiff_path",
@@ -11309,14 +15991,15 @@ pub fn maybe_record_geodata_download_task_on_service(
 
     if let Some(dl_path_str) = candidate_file_str {
         let saved_file_path = std::path::PathBuf::from(&dl_path_str);
-        if let Ok(meta) = std::fs::metadata(&saved_file_path) {
-            if meta.is_file() && meta.len() > 0 {
+        match std::fs::metadata(&saved_file_path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
                 let output_root = request
                     .output_path
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(std::path::PathBuf::from)
+                    .filter(|p| p != &saved_file_path && saved_file_path.starts_with(p))
                     .or_else(|| saved_file_path.parent().map(std::path::Path::to_path_buf))
                     .unwrap_or_else(|| saved_file_path.clone());
                 let dataset_str = result
@@ -11341,7 +16024,7 @@ pub fn maybe_record_geodata_download_task_on_service(
                     "ngl_gnss" => "UNR_NGL",
                     "ionospheric_ionex" | "igs_gim" => "IGS_IONEX",
                     "gee_catalog" | "gee_chunked_download" | "gee_download" => "GEE_CLOUD",
-                    "xyz_satellite_tiles" => "XYZ_TILES",
+                    "xyz_satellite_tiles" | "xyz_tiles" => "XYZ_TILES",
                     "whu_clcd" => "ZENODO_WHU_CLCD",
                     "tum_eot20" => "SEANOE_TUM_EOT20",
                     "gebco_2026" => "BODC_GEBCO",
@@ -11349,6 +16032,9 @@ pub fn maybe_record_geodata_download_task_on_service(
                     "aws_sentinel1_grd" | "sentinel1_grd_aws" => "AWS_SENTINEL1_GRD",
                     "noaa_aws_weather" | "noaa_gfs" | "noaa_goes" => "NOAA_AWS_WEATHER",
                     "overture_maps" | "overture" => "OVERTURE_MAPS_AWS",
+                    "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => {
+                        "USGS_M2M_DECLASS"
+                    }
                     _ => "OPEN_GEODATA",
                 }
                 .to_owned();
@@ -11402,7 +16088,7 @@ pub fn maybe_record_geodata_download_task_on_service(
                     .filter(|&b| b > 0)
                     .unwrap_or(meta.len());
                 let elapsed_millis = elapsed.as_millis().min(u64::MAX as u128) as u64;
-                if let Ok(recorded) = service.record_external_download_task(
+                match service.record_external_download_task(
                     &insar_application_service::RecordExternalDownloadTaskRequest {
                         dataset: dataset_str,
                         provider_label,
@@ -11416,12 +16102,29 @@ pub fn maybe_record_geodata_download_task_on_service(
                         elapsed_millis: elapsed_millis.max(1),
                     },
                 ) {
-                    result["task_id"] = serde_json::json!(recorded.task_id);
-                    result["task_revision"] = serde_json::json!(recorded.revision);
-                    result["output_root"] =
-                        serde_json::json!(recorded.output_root.to_string_lossy().to_string());
-                    result["task_already_recorded"] = serde_json::json!(recorded.already_recorded);
+                    Ok(recorded) => {
+                        result["task_id"] = serde_json::json!(recorded.task_id);
+                        result["task_revision"] = serde_json::json!(recorded.revision);
+                        result["output_root"] =
+                            serde_json::json!(recorded.output_root.to_string_lossy().to_string());
+                        result["task_already_recorded"] =
+                            serde_json::json!(recorded.already_recorded);
+                        result["task_recorded"] = serde_json::json!(true);
+                    }
+                    Err(err) => {
+                        result["task_recorded"] = serde_json::json!(false);
+                        result["task_record_error"] = serde_json::json!(err.to_string());
+                    }
                 }
+            }
+            Ok(_) => {
+                result["task_recorded"] = serde_json::json!(false);
+                result["task_record_error"] = serde_json::json!("TARGET_FILE_EMPTY_OR_NOT_FILE");
+            }
+            Err(err) => {
+                result["task_recorded"] = serde_json::json!(false);
+                result["task_record_error"] =
+                    serde_json::json!(format!("TARGET_FILE_METADATA_FAILED: {err}"));
             }
         }
     }
@@ -11547,7 +16250,7 @@ fn sanitize_aws_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn aws_resolve_download_dest(
+fn aws_plan_download_dest(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
     subdir: &str,
@@ -11568,8 +16271,19 @@ fn aws_resolve_download_dest(
                     "tif" | "tiff" | "grib2" | "grb2" | "nc" | "parquet" | "geojson" | "json"
                 )
             });
+            // Canonical asset identity binding (Redline #3): derive parent directory from
+            // explicit file paths, but always bind the canonical scene/asset/AOI filename so
+            // distinct assets (e.g. VV vs VH) can never collide or falsely reuse one path.
             if looks_like_file {
-                p
+                p.parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.join(&safe_fname))
+                    .unwrap_or_else(|| {
+                        app_data_dir
+                            .join("geodata_downloads")
+                            .join(subdir)
+                            .join(&safe_fname)
+                    })
             } else {
                 p.join(&safe_fname)
             }
@@ -11586,12 +16300,6 @@ fn aws_resolve_download_dest(
         {
             return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接目录".to_owned());
         }
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "CREATE_OUTPUT_DIR_FAILED ({}): {e}",
-                parent.to_string_lossy()
-            )
-        })?;
     }
     if fs::symlink_metadata(&dest)
         .ok()
@@ -11602,17 +16310,7 @@ fn aws_resolve_download_dest(
     Ok(dest)
 }
 
-fn read_prefix_bytes(path: &Path, len: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).map_err(|e| format!("READ_FILE_FAILED: {e}"))?;
-    let mut buf = vec![0u8; len];
-    let n = f
-        .read(&mut buf)
-        .map_err(|e| format!("READ_MAGIC_FAILED: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
-}
-
+#[cfg(test)]
 pub(crate) fn is_valid_tiff_magic(head: &[u8]) -> bool {
     head.starts_with(&[0x49, 0x49, 0x2A, 0x00])
         || head.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
@@ -11625,31 +16323,551 @@ pub(crate) fn is_valid_grib_magic(head: &[u8]) -> bool {
 }
 
 pub(crate) fn is_valid_netcdf_or_hdf5_magic(head: &[u8]) -> bool {
-    head.starts_with(b"CDF") || head.starts_with(&[0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a])
+    head.starts_with(b"CDF\x01")
+        || head.starts_with(b"CDF\x02")
+        || head.starts_with(b"CDF\x05")
+        || head.starts_with(&[0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a])
 }
 
-pub(crate) fn validate_parquet_file_magic(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_parquet_structure_file(file: &mut fs::File) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = fs::File::open(path).map_err(|e| format!("PARQUET_OPEN_FAILED: {e}"))?;
-    let file_len = f
+    let file_len = file
         .metadata()
         .map_err(|e| format!("PARQUET_STAT_FAILED: {e}"))?
         .len();
     if file_len < 12 {
-        return Err("INVALID_PARQUET_MAGIC: 文件过小，非有效 Apache Parquet".to_owned());
+        return Err("INVALID_PARQUET_HEADER".to_owned());
     }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("PARQUET_SEEK_FAILED: {e}"))?;
     let mut head = [0u8; 4];
-    f.read_exact(&mut head)
+    file.read_exact(&mut head)
         .map_err(|e| format!("PARQUET_HEAD_READ_FAILED: {e}"))?;
-    let mut tail = [0u8; 4];
-    f.seek(SeekFrom::End(-4))
-        .map_err(|e| format!("PARQUET_TAIL_SEEK_FAILED: {e}"))?;
-    f.read_exact(&mut tail)
-        .map_err(|e| format!("PARQUET_TAIL_READ_FAILED: {e}"))?;
-    if &head != b"PAR1" || &tail != b"PAR1" {
-        return Err("INVALID_PARQUET_MAGIC: 缺少 PAR1 头尾魔数，下载可能损坏".to_owned());
+    if &head != b"PAR1" {
+        return Err("INVALID_PARQUET_HEADER".to_owned());
     }
-    Ok(())
+    file.seek(SeekFrom::End(-8))
+        .map_err(|e| format!("PARQUET_TAIL_SEEK_FAILED: {e}"))?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail)
+        .map_err(|_| "TRUNCATED_PARQUET_FOOTER".to_owned())?;
+    if &tail[4..8] != b"PAR1" {
+        return Err("INVALID_PARQUET_FOOTER".to_owned());
+    }
+    let meta_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if meta_len < 8 || meta_len > (file_len - 12).min(64 * 1024 * 1024) {
+        return Err(format!(
+            "INVALID_PARQUET_METADATA_LENGTH: {meta_len} (file_len={file_len})"
+        ));
+    }
+    file.seek(SeekFrom::Start(file_len - 8 - meta_len))
+        .map_err(|e| format!("PARQUET_META_SEEK_FAILED: {e}"))?;
+    let mut meta = vec![0u8; meta_len as usize];
+    file.read_exact(&mut meta)
+        .map_err(|_| "TRUNCATED_PARQUET_METADATA".to_owned())?;
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = *buf
+                .get(*pos)
+                .ok_or_else(|| "TRUNCATED_PARQUET_VARINT".to_owned())?;
+            *pos += 1;
+            out |= u64::from(b & 0x7F) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err("INVALID_PARQUET_VARINT".to_owned())
+    }
+    fn zigzag_i64(u: u64) -> i64 {
+        ((u >> 1) as i64) ^ -((u & 1) as i64)
+    }
+    fn skip_compact_value(
+        buf: &[u8],
+        pos: &mut usize,
+        wtype: u8,
+        in_collection: bool,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 16 {
+            return Err("INVALID_PARQUET_THRIFT_DEPTH".to_owned());
+        }
+        match wtype {
+            1 | 2 => {
+                if in_collection {
+                    if *pos >= buf.len() {
+                        return Err("TRUNCATED_PARQUET_BOOL".to_owned());
+                    }
+                    *pos += 1;
+                }
+                Ok(())
+            }
+            3 => {
+                if *pos >= buf.len() {
+                    return Err("TRUNCATED_PARQUET_BYTE".to_owned());
+                }
+                *pos += 1;
+                Ok(())
+            }
+            4 | 5 | 6 => {
+                let _ = read_varint(buf, pos)?;
+                Ok(())
+            }
+            7 => {
+                if buf.len().saturating_sub(*pos) < 8 {
+                    return Err("TRUNCATED_PARQUET_DOUBLE".to_owned());
+                }
+                *pos += 8;
+                Ok(())
+            }
+            8 => {
+                let len = usize::try_from(read_varint(buf, pos)?)
+                    .map_err(|_| "INVALID_PARQUET_BINARY_LEN".to_owned())?;
+                if len > buf.len().saturating_sub(*pos) {
+                    return Err("TRUNCATED_PARQUET_BINARY".to_owned());
+                }
+                *pos += len;
+                Ok(())
+            }
+            9 | 10 => {
+                let lh = *buf
+                    .get(*pos)
+                    .ok_or_else(|| "TRUNCATED_PARQUET_LIST".to_owned())?;
+                *pos += 1;
+                let hdr_sz = (lh >> 4) & 0x0F;
+                let elem_ty = lh & 0x0F;
+                let cnt = if hdr_sz == 15 {
+                    usize::try_from(read_varint(buf, pos)?)
+                        .map_err(|_| "INVALID_PARQUET_LIST_LEN".to_owned())?
+                } else {
+                    usize::from(hdr_sz)
+                };
+                if cnt > 1_000_000 || cnt > buf.len().saturating_sub(*pos) {
+                    return Err("INVALID_PARQUET_LIST_LEN".to_owned());
+                }
+                for _ in 0..cnt {
+                    skip_compact_value(buf, pos, elem_ty, true, depth + 1)?;
+                }
+                Ok(())
+            }
+            11 => {
+                let cnt = usize::try_from(read_varint(buf, pos)?)
+                    .map_err(|_| "INVALID_PARQUET_MAP_LEN".to_owned())?;
+                if cnt == 0 {
+                    return Ok(());
+                }
+                let kv = *buf
+                    .get(*pos)
+                    .ok_or_else(|| "TRUNCATED_PARQUET_MAP".to_owned())?;
+                *pos += 1;
+                let key_ty = (kv >> 4) & 0x0F;
+                let val_ty = kv & 0x0F;
+                if cnt > 1_000_000 || cnt.saturating_mul(2) > buf.len().saturating_sub(*pos) {
+                    return Err("INVALID_PARQUET_MAP_LEN".to_owned());
+                }
+                for _ in 0..cnt {
+                    skip_compact_value(buf, pos, key_ty, true, depth + 1)?;
+                    skip_compact_value(buf, pos, val_ty, true, depth + 1)?;
+                }
+                Ok(())
+            }
+            12 => {
+                let mut prev_fid: i16 = 0;
+                loop {
+                    let hdr = *buf
+                        .get(*pos)
+                        .ok_or_else(|| "TRUNCATED_PARQUET_STRUCT".to_owned())?;
+                    *pos += 1;
+                    if hdr == 0 {
+                        return Ok(());
+                    }
+                    let delta = (hdr >> 4) & 0x0F;
+                    let ftype = hdr & 0x0F;
+                    let fid = if delta == 0 {
+                        i16::try_from(zigzag_i64(read_varint(buf, pos)?))
+                            .map_err(|_| "INVALID_PARQUET_FID".to_owned())?
+                    } else {
+                        prev_fid
+                            .checked_add(i16::from(delta))
+                            .ok_or_else(|| "INVALID_PARQUET_FID".to_owned())?
+                    };
+                    prev_fid = fid;
+                    skip_compact_value(buf, pos, ftype, false, depth + 1)?;
+                }
+            }
+            _ => Err(format!("INVALID_PARQUET_WIRE_TYPE: {wtype}")),
+        }
+    }
+
+    fn read_compact_string<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, String> {
+        let len = usize::try_from(read_varint(buf, pos)?)
+            .map_err(|_| "INVALID_PARQUET_STRING_LEN".to_owned())?;
+        let end = pos
+            .checked_add(len)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| "TRUNCATED_PARQUET_STRING".to_owned())?;
+        let slice = &buf[*pos..end];
+        *pos = end;
+        std::str::from_utf8(slice).map_err(|_| "INVALID_PARQUET_UTF8".to_owned())
+    }
+    fn next_struct_field(
+        buf: &[u8],
+        pos: &mut usize,
+        prev_fid: &mut i16,
+    ) -> Result<Option<(i16, u8)>, String> {
+        let hdr = *buf
+            .get(*pos)
+            .ok_or_else(|| "TRUNCATED_PARQUET_STRUCT".to_owned())?;
+        *pos += 1;
+        if hdr == 0 {
+            return Ok(None);
+        }
+        let delta = (hdr >> 4) & 0x0F;
+        let ftype = hdr & 0x0F;
+        let fid = if delta == 0 {
+            i16::try_from(zigzag_i64(read_varint(buf, pos)?))
+                .map_err(|_| "INVALID_PARQUET_FID".to_owned())?
+        } else {
+            prev_fid
+                .checked_add(i16::from(delta))
+                .ok_or_else(|| "INVALID_PARQUET_FID".to_owned())?
+        };
+        *prev_fid = fid;
+        Ok(Some((fid, ftype)))
+    }
+    fn parse_schema_element(buf: &[u8], pos: &mut usize) -> Result<(Option<i32>, usize), String> {
+        let mut prev_fid: i16 = 0;
+        let mut elem_type: Option<i32> = None;
+        let mut saw_name = false;
+        let mut num_children: Option<i32> = None;
+        while let Some((fid, ftype)) = next_struct_field(buf, pos, &mut prev_fid)? {
+            match fid {
+                1 if ftype == 5 => {
+                    let t = i32::try_from(zigzag_i64(read_varint(buf, pos)?))
+                        .map_err(|_| "INVALID_PARQUET_SCHEMA_TYPE_ID".to_owned())?;
+                    if !(0..=7).contains(&t) {
+                        return Err("INVALID_PARQUET_SCHEMA_TYPE_ID".to_owned());
+                    }
+                    elem_type = Some(t);
+                }
+                2 if ftype == 5 => {
+                    let tlen = zigzag_i64(read_varint(buf, pos)?);
+                    if tlen < 0 {
+                        return Err("INVALID_PARQUET_TYPE_LENGTH".to_owned());
+                    }
+                }
+                3 if ftype == 5 => {
+                    let rep = zigzag_i64(read_varint(buf, pos)?);
+                    if !(0..=2).contains(&rep) {
+                        return Err("INVALID_PARQUET_REPETITION_TYPE".to_owned());
+                    }
+                }
+                4 if ftype == 8 => {
+                    let name = read_compact_string(buf, pos)?;
+                    if name.is_empty() {
+                        return Err("INVALID_PARQUET_SCHEMA_EMPTY_NAME".to_owned());
+                    }
+                    saw_name = true;
+                }
+                5 if ftype == 5 => {
+                    let nc = i32::try_from(zigzag_i64(read_varint(buf, pos)?))
+                        .map_err(|_| "INVALID_PARQUET_SCHEMA_CHILDREN".to_owned())?;
+                    if nc < 0 {
+                        return Err("INVALID_PARQUET_SCHEMA_CHILDREN".to_owned());
+                    }
+                    num_children = Some(nc);
+                }
+                _ => {
+                    skip_compact_value(buf, pos, ftype, false, 2)?;
+                }
+            }
+        }
+        if !saw_name {
+            return Err("INVALID_PARQUET_SCHEMA_MISSING_NAME".to_owned());
+        }
+        let nc = usize::try_from(num_children.unwrap_or(0))
+            .map_err(|_| "INVALID_PARQUET_SCHEMA_CHILDREN".to_owned())?;
+        Ok((elem_type, nc))
+    }
+    fn parse_column_metadata(buf: &[u8], pos: &mut usize, data_end: i64) -> Result<(), String> {
+        let mut prev_fid: i16 = 0;
+        let mut saw_type = false;
+        let mut saw_num_values = false;
+        let mut compressed_sz: Option<i64> = None;
+        let mut data_page_off: Option<i64> = None;
+        while let Some((fid, ftype)) = next_struct_field(buf, pos, &mut prev_fid)? {
+            match fid {
+                1 if ftype == 5 => {
+                    let t = zigzag_i64(read_varint(buf, pos)?);
+                    if !(0..=7).contains(&t) {
+                        return Err("INVALID_PARQUET_COLMETA_TYPE".to_owned());
+                    }
+                    saw_type = true;
+                }
+                5 if ftype == 6 => {
+                    let nv = zigzag_i64(read_varint(buf, pos)?);
+                    if nv < 0 {
+                        return Err("INVALID_PARQUET_COLMETA_NUM_VALUES".to_owned());
+                    }
+                    saw_num_values = true;
+                }
+                7 if ftype == 6 => {
+                    let sz = zigzag_i64(read_varint(buf, pos)?);
+                    if sz < 0 {
+                        return Err("INVALID_PARQUET_COLMETA_SIZE".to_owned());
+                    }
+                    compressed_sz = Some(sz);
+                }
+                9 if ftype == 6 => {
+                    let off = zigzag_i64(read_varint(buf, pos)?);
+                    if off < 4 || off > data_end {
+                        return Err("INVALID_PARQUET_COLMETA_OFFSET".to_owned());
+                    }
+                    data_page_off = Some(off);
+                }
+                _ => {
+                    skip_compact_value(buf, pos, ftype, false, 3)?;
+                }
+            }
+        }
+        if !saw_type || !saw_num_values || compressed_sz.is_none() || data_page_off.is_none() {
+            return Err("INVALID_PARQUET_COLMETA_REQUIRED_FIELDS".to_owned());
+        }
+        if let (Some(off), Some(sz)) = (data_page_off, compressed_sz) {
+            let end = off
+                .checked_add(sz)
+                .ok_or_else(|| "INVALID_PARQUET_COLMETA_OVERFLOW".to_owned())?;
+            if end > data_end {
+                return Err("TRUNCATED_PARQUET_COLUMN_DATA".to_owned());
+            }
+        }
+        Ok(())
+    }
+    fn parse_column_chunk(buf: &[u8], pos: &mut usize, data_end: i64) -> Result<(), String> {
+        let mut prev_fid: i16 = 0;
+        let mut saw_file_offset = false;
+        while let Some((fid, ftype)) = next_struct_field(buf, pos, &mut prev_fid)? {
+            match fid {
+                2 if ftype == 6 => {
+                    let off = zigzag_i64(read_varint(buf, pos)?);
+                    if off < 0 || off > data_end {
+                        return Err("INVALID_PARQUET_COLCHUNK_OFFSET".to_owned());
+                    }
+                    saw_file_offset = true;
+                }
+                3 if ftype == 12 => {
+                    parse_column_metadata(buf, pos, data_end)?;
+                }
+                _ => {
+                    skip_compact_value(buf, pos, ftype, false, 2)?;
+                }
+            }
+        }
+        if !saw_file_offset {
+            return Err("INVALID_PARQUET_COLCHUNK_MISSING_OFFSET".to_owned());
+        }
+        Ok(())
+    }
+    fn parse_row_group(buf: &[u8], pos: &mut usize, data_end: i64) -> Result<i64, String> {
+        let mut prev_fid: i16 = 0;
+        let mut saw_columns = false;
+        let mut saw_total_bytes = false;
+        let mut num_rows: Option<i64> = None;
+        while let Some((fid, ftype)) = next_struct_field(buf, pos, &mut prev_fid)? {
+            match fid {
+                1 if ftype == 9 => {
+                    let lh = *buf
+                        .get(*pos)
+                        .ok_or_else(|| "TRUNCATED_PARQUET_COLUMNS".to_owned())?;
+                    *pos += 1;
+                    let hdr_sz = (lh >> 4) & 0x0F;
+                    if (lh & 0x0F) != 12 {
+                        return Err("INVALID_PARQUET_COLUMNS_TYPE".to_owned());
+                    }
+                    let col_cnt = if hdr_sz == 15 {
+                        usize::try_from(read_varint(buf, pos)?)
+                            .map_err(|_| "INVALID_PARQUET_COLUMNS_LEN".to_owned())?
+                    } else {
+                        usize::from(hdr_sz)
+                    };
+                    if col_cnt == 0
+                        || col_cnt > 1_000_000
+                        || col_cnt > buf.len().saturating_sub(*pos)
+                    {
+                        return Err("INVALID_PARQUET_COLUMNS_EMPTY_OR_CORRUPT".to_owned());
+                    }
+                    for _ in 0..col_cnt {
+                        parse_column_chunk(buf, pos, data_end)?;
+                    }
+                    saw_columns = true;
+                }
+                2 if ftype == 6 => {
+                    let bytes = zigzag_i64(read_varint(buf, pos)?);
+                    if bytes < 0 {
+                        return Err("INVALID_PARQUET_RG_BYTES".to_owned());
+                    }
+                    saw_total_bytes = true;
+                }
+                3 if ftype == 6 => {
+                    let nr = zigzag_i64(read_varint(buf, pos)?);
+                    if nr < 0 {
+                        return Err("INVALID_PARQUET_RG_ROWS".to_owned());
+                    }
+                    num_rows = Some(nr);
+                }
+                _ => {
+                    skip_compact_value(buf, pos, ftype, false, 2)?;
+                }
+            }
+        }
+        let Some(nr) = num_rows else {
+            return Err("INVALID_PARQUET_RG_MISSING_ROWS".to_owned());
+        };
+        if !saw_columns || !saw_total_bytes {
+            return Err("INVALID_PARQUET_RG_REQUIRED_FIELDS".to_owned());
+        }
+        Ok(nr)
+    }
+
+    let data_end = i64::try_from(file_len - 8 - meta_len)
+        .map_err(|_| "INVALID_PARQUET_FILE_SIZE".to_owned())?;
+    let mut pos = 0usize;
+    let mut prev_fid: i16 = 0;
+    let mut saw_version = false;
+    let mut saw_schema = false;
+    let mut file_num_rows: Option<i64> = None;
+    let mut saw_row_groups = false;
+    let mut row_groups_cnt = 0usize;
+    let mut total_rg_rows: i64 = 0;
+
+    loop {
+        let hdr = *meta
+            .get(pos)
+            .ok_or_else(|| "TRUNCATED_PARQUET_FILE_METADATA".to_owned())?;
+        pos += 1;
+        if hdr == 0 {
+            break;
+        }
+        let delta = (hdr >> 4) & 0x0F;
+        let ftype = hdr & 0x0F;
+        let fid = if delta == 0 {
+            i16::try_from(zigzag_i64(read_varint(&meta, &mut pos)?))
+                .map_err(|_| "INVALID_PARQUET_FID".to_owned())?
+        } else {
+            prev_fid
+                .checked_add(i16::from(delta))
+                .ok_or_else(|| "INVALID_PARQUET_FID".to_owned())?
+        };
+        prev_fid = fid;
+        match fid {
+            1 if ftype == 5 => {
+                let ver = zigzag_i64(read_varint(&meta, &mut pos)?);
+                if ver < 1 {
+                    return Err("INVALID_PARQUET_VERSION".to_owned());
+                }
+                saw_version = true;
+            }
+            2 if ftype == 9 => {
+                let lh = *meta
+                    .get(pos)
+                    .ok_or_else(|| "TRUNCATED_PARQUET_SCHEMA".to_owned())?;
+                pos += 1;
+                let hdr_sz = (lh >> 4) & 0x0F;
+                if (lh & 0x0F) != 12 {
+                    return Err("INVALID_PARQUET_SCHEMA_TYPE".to_owned());
+                }
+                let cnt = if hdr_sz == 15 {
+                    usize::try_from(read_varint(&meta, &mut pos)?)
+                        .map_err(|_| "INVALID_PARQUET_SCHEMA_LEN".to_owned())?
+                } else {
+                    usize::from(hdr_sz)
+                };
+                if cnt == 0 || cnt > 1_000_000 || cnt > meta.len().saturating_sub(pos) {
+                    return Err("INVALID_PARQUET_SCHEMA_EMPTY_OR_CORRUPT".to_owned());
+                }
+                let mut expected_slots = 1usize;
+                for idx in 0..cnt {
+                    if expected_slots == 0 {
+                        return Err("INVALID_PARQUET_SCHEMA_TREE".to_owned());
+                    }
+                    expected_slots -= 1;
+                    let (elem_type, nc) = parse_schema_element(&meta, &mut pos)?;
+                    if idx == 0 && cnt > 1 && nc == 0 {
+                        return Err("INVALID_PARQUET_SCHEMA_TREE".to_owned());
+                    }
+                    if idx > 0 && nc == 0 && elem_type.is_none() {
+                        return Err("INVALID_PARQUET_SCHEMA_LEAF_MISSING_TYPE".to_owned());
+                    }
+                    expected_slots = expected_slots
+                        .checked_add(nc)
+                        .ok_or_else(|| "INVALID_PARQUET_SCHEMA_TREE".to_owned())?;
+                }
+                if expected_slots != 0 {
+                    return Err("INVALID_PARQUET_SCHEMA_TREE".to_owned());
+                }
+                saw_schema = true;
+            }
+            3 if ftype == 6 => {
+                let nr = zigzag_i64(read_varint(&meta, &mut pos)?);
+                if nr < 0 {
+                    return Err("INVALID_PARQUET_NUM_ROWS".to_owned());
+                }
+                file_num_rows = Some(nr);
+            }
+            4 if ftype == 9 => {
+                let lh = *meta
+                    .get(pos)
+                    .ok_or_else(|| "TRUNCATED_PARQUET_ROW_GROUPS".to_owned())?;
+                pos += 1;
+                let hdr_sz = (lh >> 4) & 0x0F;
+                if (lh & 0x0F) != 12 {
+                    return Err("INVALID_PARQUET_ROW_GROUPS_TYPE".to_owned());
+                }
+                let cnt = if hdr_sz == 15 {
+                    usize::try_from(read_varint(&meta, &mut pos)?)
+                        .map_err(|_| "INVALID_PARQUET_ROW_GROUPS_LEN".to_owned())?
+                } else {
+                    usize::from(hdr_sz)
+                };
+                if cnt > 1_000_000 || cnt > meta.len().saturating_sub(pos) {
+                    return Err("INVALID_PARQUET_ROW_GROUPS_LEN".to_owned());
+                }
+                for _ in 0..cnt {
+                    let rg_rows = parse_row_group(&meta, &mut pos, data_end)?;
+                    total_rg_rows = total_rg_rows
+                        .checked_add(rg_rows)
+                        .ok_or_else(|| "INVALID_PARQUET_ROW_COUNT_OVERFLOW".to_owned())?;
+                }
+                row_groups_cnt = cnt;
+                saw_row_groups = true;
+            }
+            _ => {
+                skip_compact_value(&meta, &mut pos, ftype, false, 1)?;
+            }
+        }
+    }
+    let Some(expected_rows) = file_num_rows else {
+        return Err("INVALID_PARQUET_THRIFT_METADATA".to_owned());
+    };
+    if pos != meta.len()
+        || !saw_version
+        || !saw_schema
+        || !saw_row_groups
+        || total_rg_rows != expected_rows
+        || (expected_rows > 0 && row_groups_cnt == 0)
+    {
+        return Err("INVALID_PARQUET_THRIFT_METADATA".to_owned());
+    }
+    Ok(file_len)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_parquet_file_magic(path: &Path) -> Result<(), String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("PARQUET_OPEN_FAILED: {e}"))?;
+    validate_parquet_structure_file(&mut f).map(|_| ())
 }
 
 pub(crate) fn rewrite_sentinel_s1_s3_to_https(href: &str) -> String {
@@ -11729,12 +16947,16 @@ fn execute_aws_sentinel1_grd_query(
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
     let raw_bb = req.bbox.unwrap_or([117.10, 31.70, 117.45, 31.95]);
+    let [west, south, east, north] = validate_wgs84_bbox(raw_bb)?;
     let bbox = [
-        raw_bb[0].min(raw_bb[2]).clamp(-180.0, 180.0),
-        raw_bb[1].min(raw_bb[3]).clamp(-85.0, 85.0),
-        raw_bb[0].max(raw_bb[2]).clamp(-180.0, 180.0),
-        raw_bb[1].max(raw_bb[3]).clamp(-85.0, 85.0),
+        west,
+        south.clamp(-85.0, 85.0),
+        east,
+        north.clamp(-85.0, 85.0),
     ];
+    if bbox[1] >= bbox[3] {
+        return Err("INVALID_BBOX: Sentinel-1 纬度需有效分布在 [-85, 85] 之间".to_owned());
+    }
     let start_iso = normalize_stac_rfc3339(req.start_date.as_deref(), false, 180);
     let end_iso = normalize_stac_rfc3339(req.end_date.as_deref(), true, 0);
     let limit = req
@@ -11774,8 +16996,7 @@ fn execute_aws_sentinel1_grd_query(
         .map_err(|e| format!("AWS_S1_GRD_SEARCH_FAILED: {e}"))?
         .error_for_status()
         .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR: {e}"))?;
-    let payload: Value = resp
-        .json()
+    let payload: Value = read_bounded_json_value(resp, 32 * 1024 * 1024, "AWS_S1_GRD_SEARCH")
         .map_err(|e| format!("AWS_S1_GRD_JSON_FAILED: {e}"))?;
     let matched_count = payload
         .get("numberMatched")
@@ -11877,12 +17098,18 @@ fn execute_aws_sentinel1_grd_query(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_item = target_id
-            .and_then(|tid| items.iter().find(|it| it["id"].as_str() == Some(tid)))
-            .or_else(|| items.first())
-            .ok_or_else(|| {
+        let target_item = if let Some(tid) = target_id {
+            items
+                .iter()
+                .find(|it| it["id"].as_str() == Some(tid))
+                .ok_or_else(|| {
+                    format!("AWS_S1_GRD_TARGET_NOT_FOUND: 未在当前检索窗口匹配到指定场景 ({tid})")
+                })?
+        } else {
+            items.first().ok_or_else(|| {
                 "AWS_S1_GRD_NO_ITEMS: 当前时空范围下未检索到可用 Sentinel-1 GRD COG 条目".to_owned()
-            })?;
+            })?
+        };
         let item_id = target_item["id"]
             .as_str()
             .unwrap_or("sentinel1_grd")
@@ -11896,18 +17123,26 @@ fn execute_aws_sentinel1_grd_query(
             .filter(|s| s.starts_with("https://"))
             .ok_or_else(|| format!("AWS_S1_GRD_INVALID_URL ({item_id})"))?
             .to_owned();
-        target_item_id_out = Some(item_id.clone());
+        let pol_label = target_item["polarization"].as_str().unwrap_or("VV");
+        let is_crop = req.tool_name.as_deref() == Some("crop");
+        let (effective_fname, scoped_item_id) = if is_crop {
+            let aoi_tag = format_aoi_scope_tag(bbox);
+            let stem = fname.strip_suffix(".tif").unwrap_or(&fname);
+            (
+                format!("{stem}_aoi_{aoi_tag}.tif"),
+                format!("{item_id}_{pol_label}_aoi_{aoi_tag}"),
+            )
+        } else {
+            (fname, format!("{item_id}_{pol_label}"))
+        };
+        target_item_id_out = Some(scoped_item_id);
 
-        let dest = aws_resolve_download_dest(app_data_dir, req, "AWS_SENTINEL1_GRD", &fname)?;
-        if dest.is_file()
-            && read_prefix_bytes(&dest, 8)
-                .map(|b| is_valid_tiff_magic(&b))
-                .unwrap_or(false)
-        {
-            already_exists = true;
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
-            downloaded_file = Some(dest.to_string_lossy().to_string());
-        } else if req.tool_name.as_deref() == Some("crop") {
+        let allow_loopback =
+            cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+        let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+        validate_public_https_url_and_resolved_ips(&dl_url, allow_loopback, using_proxy)?;
+
+        if is_crop {
             let engine = discover_native_gis_engine();
             if !engine.is_discovered() {
                 return Err(
@@ -11915,46 +17150,60 @@ fn execute_aws_sentinel1_grd_query(
                         .to_owned(),
                 );
             }
-            let crop_req = RasterProcessRequest {
-                sources: vec![format!("/vsicurl/{dl_url}")],
-                output_path: dest.clone(),
-                operation: "clip".to_owned(),
-                crop_bbox: Some(bbox),
-                ..Default::default()
-            };
-            engine
-                .process_raster_window(&crop_req)
-                .map_err(|e| format!("AWS_S1_GRD_CROP_FAILED: {e}"))?;
-            let magic = read_prefix_bytes(&dest, 8)?;
-            if !is_valid_tiff_magic(&magic) {
-                let _ = fs::remove_file(&dest);
-                return Err("AWS_S1_GRD_INVALID_TIFF: 裁剪输出非有效 GeoTIFF".to_owned());
+            let dest =
+                aws_plan_download_dest(app_data_dir, req, "AWS_SENTINEL1_GRD", &effective_fname)?;
+            if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
+                already_exists = true;
+                downloaded_bytes = existing_len;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
+            } else {
+                let crop_req = RasterProcessRequest {
+                    sources: vec![format!("/vsicurl/{dl_url}")],
+                    output_path: dest.clone(),
+                    operation: "reproject".to_owned(),
+                    target_crs: Some("EPSG:4326".to_owned()),
+                    resampling: Some("bilinear".to_owned()),
+                    crop_bbox: Some(bbox),
+                    http_proxy: resolve_geodata_http_proxy_for_gdal(app_data_dir),
+                    http_user_agent: Some("EOStage-GeoDataTools/1.0".to_owned()),
+                    allow_loopback_test: allow_loopback,
+                    ..Default::default()
+                };
+                engine
+                    .process_raster_window(&crop_req)
+                    .map_err(|e| format!("AWS_S1_GRD_CROP_FAILED: {e}"))?;
+                let Some(valid_len) = existing_valid_science_file_bytes(&dest) else {
+                    let _ = fs::remove_file(&dest);
+                    return Err(
+                        "AWS_S1_GRD_INVALID_TIFF: 裁剪输出未通过 GeoTIFF 结构校验".to_owned()
+                    );
+                };
+                downloaded_bytes = valid_len;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
             }
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
-            downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
-            let dl_client = build_http_client_with_timeout(app_data_dir, 300)?;
-            let resp = http_get_with_retry(&dl_client, &dl_url, None, 3)
-                .map_err(|e| format!("AWS_S1_GRD_DOWNLOAD_FAILED ({dl_url}): {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR ({dl_url}): {e}"))?;
-            let tmp_path = dest.with_extension("tif.download.tmp");
-            let written = stream_http_to_file_verified(
-                resp,
-                &tmp_path,
-                2 * 1024 * 1024 * 1024,
-                &format!("AWS_S1_GRD ({item_id})"),
-            )?;
-            let head = read_prefix_bytes(&tmp_path, 16)?;
-            if !is_valid_tiff_magic(&head) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "AWS_S1_GRD_INVALID_TIFF: {item_id} 响应头非有效 GeoTIFF/BigTIFF 魔数"
-                ));
+            let dest =
+                aws_plan_download_dest(app_data_dir, req, "AWS_SENTINEL1_GRD", &effective_fname)?;
+            if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
+                already_exists = true;
+                downloaded_bytes = existing_len;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
+            } else {
+                let dl_client = build_http_client_with_timeout(app_data_dir, 300)?;
+                let resp = http_get_with_retry(&dl_client, &dl_url, None, 3)
+                    .map_err(|e| format!("AWS_S1_GRD_DOWNLOAD_FAILED ({dl_url}): {e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR ({dl_url}): {e}"))?;
+                let written = stream_http_to_temp_and_promote_verified(
+                    resp,
+                    &dest,
+                    2 * 1024 * 1024 * 1024,
+                    &format!("AWS_S1_GRD ({item_id})"),
+                    true,
+                )?;
+                downloaded_bytes = written;
+                downloaded_file = Some(dest.to_string_lossy().to_string());
             }
-            fs::rename(&tmp_path, &dest).map_err(|e| format!("RENAME_FAILED: {e}"))?;
-            downloaded_bytes = written;
-            downloaded_file = Some(dest.to_string_lossy().to_string());
         }
     }
 
@@ -12093,6 +17342,73 @@ fn merge_gfs_byte_ranges(records: &[GfsIdxRecord]) -> Vec<(u64, Option<u64>)> {
     ranges
 }
 
+pub(crate) fn verify_gfs_range_response(
+    status: reqwest::StatusCode,
+    content_range: Option<&str>,
+    expected_start: u64,
+    expected_end_opt: Option<u64>,
+) -> Result<u64, String> {
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!(
+            "NOAA_GFS_RANGE_UNSUPPORTED: 期望 HTTP 206 Partial Content，实际返回 HTTP {status}"
+        ));
+    }
+    let cr = content_range
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "NOAA_GFS_MISSING_CONTENT_RANGE: HTTP 206 缺少 Content-Range 头".to_owned()
+        })?;
+    let spec = cr
+        .strip_prefix("bytes ")
+        .or_else(|| cr.strip_prefix("BYTES "))
+        .or_else(|| {
+            if cr.len() >= 6 && cr[..6].eq_ignore_ascii_case("bytes ") {
+                Some(&cr[6..])
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("NOAA_GFS_INVALID_CONTENT_RANGE: {cr}"))?;
+    let (range_part, total_part) = spec
+        .split_once('/')
+        .ok_or_else(|| format!("NOAA_GFS_INVALID_CONTENT_RANGE: {cr}"))?;
+    let (start_s, end_s) = range_part
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| format!("NOAA_GFS_INVALID_CONTENT_RANGE: {cr}"))?;
+    let r_start: u64 = start_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("NOAA_GFS_INVALID_CONTENT_RANGE: {cr}"))?;
+    let r_end: u64 = end_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("NOAA_GFS_INVALID_CONTENT_RANGE: {cr}"))?;
+    if r_start != expected_start || r_end < r_start {
+        return Err(format!(
+            "NOAA_GFS_CONTENT_RANGE_MISMATCH: 请求起始={expected_start}，实际={r_start}-{r_end}"
+        ));
+    }
+    if let Some(expected_end) = expected_end_opt {
+        if r_end != expected_end {
+            return Err(format!(
+                "NOAA_GFS_CONTENT_RANGE_MISMATCH: 请求结束={expected_end}，实际={r_end}"
+            ));
+        }
+    } else if let Ok(total_len) = total_part.trim().parse::<u64>() {
+        if r_end.saturating_add(1) != total_len {
+            return Err(format!(
+                "NOAA_GFS_CONTENT_RANGE_MISMATCH: 开放范围未覆盖至总长度 {total_len}（实际结束 {r_end}）"
+            ));
+        }
+    }
+    r_end
+        .checked_sub(r_start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| "NOAA_GFS_RANGE_LEN_OVERFLOW".to_owned())
+}
+
 fn execute_noaa_aws_weather_query(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
@@ -12122,6 +17438,8 @@ fn execute_noaa_aws_weather_query(
         let client = build_http_client_with_timeout(app_data_dir, 30)?;
         let now_utc = chrono::Utc::now();
         let mut found_objs: Vec<(String, u64, String)> = Vec::new();
+        let mut saw_valid_s3_response = false;
+        let mut last_probe_err: Option<String> = None;
         for hours_back in 0..12_i64 {
             let t = now_utc - chrono::Duration::hours(hours_back);
             let prefix = format!(
@@ -12131,7 +17449,7 @@ fn execute_noaa_aws_weather_query(
                 t.hour()
             );
             let list_url = format!("https://{bucket}.s3.amazonaws.com/");
-            let Ok(resp) = client
+            let resp = match client
                 .get(&list_url)
                 .query(&[
                     ("list-type", "2"),
@@ -12139,15 +17457,35 @@ fn execute_noaa_aws_weather_query(
                     ("max-keys", "24"),
                 ])
                 .send()
-            else {
-                continue;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    last_probe_err = Some(format!("NOAA_GOES_LIST_FAILED: {e}"));
+                    continue;
+                }
             };
-            if !resp.status().is_success() {
+            if resp.status().as_u16() == 404 {
+                saw_valid_s3_response = true;
                 continue;
             }
-            let Ok(xml) = resp.text() else {
+            if !resp.status().is_success() {
+                last_probe_err = Some(format!(
+                    "NOAA_GOES_HTTP_{}: 上游返回 HTTP 状态 {}",
+                    resp.status().as_u16(),
+                    resp.status()
+                ));
+                continue;
+            }
+            let Ok(raw_xml) = read_bounded_http_bytes(resp, 32 * 1024 * 1024, "NOAA_GOES_XML")
+            else {
+                last_probe_err = Some("NOAA_GOES_XML_READ_FAILED".to_owned());
                 continue;
             };
+            let Ok(xml) = String::from_utf8(raw_xml) else {
+                last_probe_err = Some("NOAA_GOES_XML_UTF8_FAILED".to_owned());
+                continue;
+            };
+            saw_valid_s3_response = true;
             let mut objs: Vec<(String, u64)> = parse_s3_list_objects_xml(&xml)
                 .into_iter()
                 .filter(|(k, _)| k.ends_with(".nc"))
@@ -12162,6 +17500,26 @@ fn execute_noaa_aws_weather_query(
             }
         }
         if found_objs.is_empty() {
+            if !saw_valid_s3_response {
+                return Err(last_probe_err.unwrap_or_else(|| {
+                    "NOAA_GOES_LIST_FAILED: 无法连接 NOAA GOES S3 存储桶".to_owned()
+                }));
+            }
+            if !should_download {
+                return Ok(json!({
+                    "ok": true,
+                    "dataset": "noaa_aws_weather",
+                    "mode": "goes",
+                    "provider": "NOAA AWS Open Data (GOES ABI)",
+                    "count": 0,
+                    "already_exists": false,
+                    "target_item_id": Value::Null,
+                    "downloaded_file": Value::Null,
+                    "downloaded_path": Value::Null,
+                    "downloaded_bytes": 0,
+                    "items": [],
+                }));
+            }
             return Err(format!(
                 "NOAA_GOES_NO_RECENT_SCANS: 最近 12 小时在 {bucket}/{product} 未检索到 .nc 扫描文件"
             ));
@@ -12210,23 +17568,29 @@ fn execute_noaa_aws_weather_query(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let target_item = target_id
-                .and_then(|tid| items.iter().find(|it| it["id"].as_str() == Some(tid)))
-                .or_else(|| items.first())
-                .ok_or_else(|| "NOAA_GOES_NO_ITEMS".to_owned())?;
+            let target_item = if let Some(tid) = target_id {
+                items
+                    .iter()
+                    .find(|it| it["id"].as_str() == Some(tid))
+                    .ok_or_else(|| {
+                        format!(
+                            "NOAA_GOES_TARGET_NOT_FOUND: 未在当前检索窗口匹配到指定条目 ({tid})"
+                        )
+                    })?
+            } else {
+                items
+                    .first()
+                    .ok_or_else(|| "NOAA_GOES_NO_ITEMS".to_owned())?
+            };
             let item_id = target_item["id"].as_str().unwrap_or("goes").to_owned();
             let fname = target_item["filename"].as_str().unwrap_or("goes.nc");
             let dl_url = target_item["download_url"].as_str().unwrap_or("");
             target_item_id_out = Some(item_id.clone());
 
-            let dest = aws_resolve_download_dest(app_data_dir, req, "NOAA_AWS_WEATHER", fname)?;
-            if dest.is_file()
-                && read_prefix_bytes(&dest, 8)
-                    .map(|b| is_valid_netcdf_or_hdf5_magic(&b))
-                    .unwrap_or(false)
-            {
+            let dest = aws_plan_download_dest(app_data_dir, req, "NOAA_AWS_WEATHER", fname)?;
+            if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
                 already_exists = true;
-                downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+                downloaded_bytes = existing_len;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             } else {
                 let dl_client = build_http_client_with_timeout(app_data_dir, 180)?;
@@ -12234,21 +17598,13 @@ fn execute_noaa_aws_weather_query(
                     .map_err(|e| format!("NOAA_GOES_DOWNLOAD_FAILED: {e}"))?
                     .error_for_status()
                     .map_err(|e| format!("NOAA_GOES_HTTP_ERROR: {e}"))?;
-                let tmp_path = dest.with_extension("nc.download.tmp");
-                let written = stream_http_to_file_verified(
+                let written = stream_http_to_temp_and_promote_verified(
                     resp,
-                    &tmp_path,
+                    &dest,
                     512 * 1024 * 1024,
                     &format!("NOAA_GOES ({item_id})"),
+                    true,
                 )?;
-                let head = read_prefix_bytes(&tmp_path, 16)?;
-                if !is_valid_netcdf_or_hdf5_magic(&head) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "NOAA_GOES_INVALID_NETCDF: {item_id} 响应非有效 NetCDF/HDF5 魔数"
-                    ));
-                }
-                fs::rename(&tmp_path, &dest).map_err(|e| format!("RENAME_FAILED: {e}"))?;
                 downloaded_bytes = written;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             }
@@ -12289,6 +17645,8 @@ fn execute_noaa_aws_weather_query(
 
     let client = build_http_client_with_timeout(app_data_dir, 20)?;
     let mut resolved_cycle: Option<(chrono::DateTime<chrono::Utc>, String, String, String)> = None;
+    let mut saw_valid_gfs_response = false;
+    let mut last_gfs_err: Option<String> = None;
     for step in 0..8_i64 {
         let cand_dt = base_dt - chrono::Duration::hours(step * 6);
         let ymd = cand_dt.format("%Y%m%d").to_string();
@@ -12296,24 +17654,65 @@ fn execute_noaa_aws_weather_query(
         let idx_url = format!(
             "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{ymd}/{cc}/atmos/gfs.t{cc}z.pgrb2.0p25.f000.idx"
         );
-        let Ok(resp) = client.get(&idx_url).send() else {
-            continue;
+        let resp = match client.get(&idx_url).send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_gfs_err = Some(format!("NOAA_GFS_INDEX_FAILED: {e}"));
+                continue;
+            }
         };
-        if !resp.status().is_success() {
+        if resp.status().as_u16() == 404 {
+            saw_valid_gfs_response = true;
             continue;
         }
-        let Ok(idx_text) = resp.text() else {
+        if !resp.status().is_success() {
+            last_gfs_err = Some(format!(
+                "NOAA_GFS_INDEX_HTTP_{}: 上游返回 HTTP 状态 {}",
+                resp.status().as_u16(),
+                resp.status()
+            ));
+            continue;
+        }
+        let Ok(raw_idx) = read_bounded_http_bytes(resp, 32 * 1024 * 1024, "NOAA_GFS_INDEX") else {
+            last_gfs_err = Some("NOAA_GFS_INDEX_READ_FAILED".to_owned());
             continue;
         };
+        let Ok(idx_text) = String::from_utf8(raw_idx) else {
+            last_gfs_err = Some("NOAA_GFS_INDEX_UTF8_FAILED".to_owned());
+            continue;
+        };
+        saw_valid_gfs_response = true;
         if idx_text.contains(':') && !idx_text.trim().is_empty() {
             resolved_cycle = Some((cand_dt, ymd, cc, idx_text));
             break;
         }
     }
-    let (cycle_dt, ymd, cc, f000_idx_text) = resolved_cycle.ok_or_else(|| {
-        "NOAA_GFS_CYCLE_NOT_FOUND: 最近 48 小时未检索到可用的 NOAA GFS 0.25° 预报周期 (.idx)"
-            .to_owned()
-    })?;
+    let Some((cycle_dt, ymd, cc, f000_idx_text)) = resolved_cycle else {
+        if !saw_valid_gfs_response {
+            return Err(last_gfs_err.unwrap_or_else(|| {
+                "NOAA_GFS_INDEX_FAILED: 无法连接 NOAA GFS S3 存储桶".to_owned()
+            }));
+        }
+        if !should_download {
+            return Ok(json!({
+                "ok": true,
+                "dataset": "noaa_aws_weather",
+                "mode": "gfs",
+                "provider": "NOAA AWS Open Data (GFS 0.25°)",
+                "count": 0,
+                "already_exists": false,
+                "target_item_id": Value::Null,
+                "downloaded_file": Value::Null,
+                "downloaded_path": Value::Null,
+                "downloaded_bytes": 0,
+                "items": [],
+            }));
+        }
+        return Err(
+            "NOAA_GFS_CYCLE_NOT_FOUND: 最近 48 小时未检索到可用的 NOAA GFS 0.25° 预报周期 (.idx)"
+                .to_owned(),
+        );
+    };
 
     let custom_filters = noaa_gfs_custom_filters(req.keyword.as_deref());
     let default_filters = [
@@ -12329,6 +17728,9 @@ fn execute_noaa_aws_weather_query(
         custom_filters.iter().map(String::as_str).collect()
     };
 
+    let mut sorted_vars: Vec<&str> = filter_refs.clone();
+    sorted_vars.sort_unstable();
+    let var_tag = fnv1a_hex(sorted_vars.join("|").as_bytes());
     let f000_matched = parse_gfs_idx_ranges(&f000_idx_text, &filter_refs);
     let est_subset_bytes: u64 = f000_matched
         .iter()
@@ -12351,7 +17753,7 @@ fn execute_noaa_aws_weather_query(
             let fname = if full_dl {
                 format!("{item_id}_full.grib2")
             } else {
-                format!("{item_id}_subset.grib2")
+                format!("{item_id}_sub_{var_tag}.grib2")
             };
             json!({
                 "id": item_id,
@@ -12385,25 +17787,38 @@ fn execute_noaa_aws_weather_query(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_item = target_id
-            .and_then(|tid| items.iter().find(|it| it["id"].as_str() == Some(tid)))
-            .or_else(|| items.first())
-            .ok_or_else(|| "NOAA_GFS_NO_ITEMS".to_owned())?;
+        let target_item = if let Some(tid) = target_id {
+            items
+                .iter()
+                .find(|it| it["id"].as_str() == Some(tid))
+                .ok_or_else(|| {
+                    format!("NOAA_GFS_TARGET_NOT_FOUND: 未在当前检索周期匹配到指定预报时次 ({tid})")
+                })?
+        } else {
+            items
+                .first()
+                .ok_or_else(|| "NOAA_GFS_NO_ITEMS".to_owned())?
+        };
         let item_id = target_item["id"].as_str().unwrap_or("gfs").to_owned();
         let fhr = target_item["forecast_hour"].as_str().unwrap_or("f000");
         let fname = target_item["filename"].as_str().unwrap_or("gfs.grib2");
         let grib_url = target_item["download_url"].as_str().unwrap_or("");
         let idx_url = target_item["idx_url"].as_str().unwrap_or("");
-        target_item_id_out = Some(item_id.clone());
+        let scoped_item_id = if req.tool_name.as_deref() == Some("full") {
+            format!("{item_id}_full")
+        } else {
+            format!("{item_id}_sub_{var_tag}")
+        };
+        target_item_id_out = Some(scoped_item_id);
 
-        let dest = aws_resolve_download_dest(app_data_dir, req, "NOAA_AWS_WEATHER", fname)?;
-        if dest.is_file()
-            && read_prefix_bytes(&dest, 8)
-                .map(|b| is_valid_grib_magic(&b))
-                .unwrap_or(false)
-        {
+        let dest = aws_plan_download_dest(app_data_dir, req, "NOAA_AWS_WEATHER", fname)?;
+        let allow_loopback =
+            cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+        let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+        validate_public_https_url_and_resolved_ips(grib_url, allow_loopback, using_proxy)?;
+        if let Some(existing_len) = existing_valid_science_file_bytes(&dest) {
             already_exists = true;
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+            downloaded_bytes = existing_len;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else if req.tool_name.as_deref() == Some("full") {
             let dl_client = build_http_client_with_timeout(app_data_dir, 240)?;
@@ -12411,19 +17826,13 @@ fn execute_noaa_aws_weather_query(
                 .map_err(|e| format!("NOAA_GFS_DOWNLOAD_FAILED: {e}"))?
                 .error_for_status()
                 .map_err(|e| format!("NOAA_GFS_HTTP_ERROR: {e}"))?;
-            let tmp_path = dest.with_extension("grib2.download.tmp");
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_temp_and_promote_verified(
                 resp,
-                &tmp_path,
+                &dest,
                 1024 * 1024 * 1024,
                 &format!("NOAA_GFS ({item_id})"),
+                true,
             )?;
-            let head = read_prefix_bytes(&tmp_path, 8)?;
-            if !is_valid_grib_magic(&head) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("NOAA_GFS_INVALID_GRIB2: {item_id} 缺少 GRIB 魔数"));
-            }
-            fs::rename(&tmp_path, &dest).map_err(|e| format!("RENAME_FAILED: {e}"))?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
@@ -12431,12 +17840,13 @@ fn execute_noaa_aws_weather_query(
             let step_idx_text = if fhr == "f000" {
                 f000_idx_text
             } else {
-                http_get_with_retry(&dl_client, idx_url, None, 3)
+                let idx_resp = http_get_with_retry(&dl_client, idx_url, None, 3)
                     .map_err(|e| format!("NOAA_GFS_IDX_FAILED: {e}"))?
                     .error_for_status()
-                    .map_err(|e| format!("NOAA_GFS_IDX_HTTP_ERROR: {e}"))?
-                    .text()
-                    .map_err(|e| format!("NOAA_GFS_IDX_TEXT_FAILED: {e}"))?
+                    .map_err(|e| format!("NOAA_GFS_IDX_HTTP_ERROR: {e}"))?;
+                let raw_idx =
+                    read_bounded_http_bytes(idx_resp, 32 * 1024 * 1024, "NOAA_GFS_IDX_TEXT")?;
+                String::from_utf8(raw_idx).map_err(|e| format!("NOAA_GFS_IDX_UTF8_FAILED: {e}"))?
             };
             let matched = parse_gfs_idx_ranges(&step_idx_text, &filter_refs);
             if matched.is_empty() {
@@ -12447,62 +17857,85 @@ fn execute_noaa_aws_weather_query(
             }
             downloaded_var_count = matched.len();
             let merged = merge_gfs_byte_ranges(&matched);
-            let tmp_path = dest.with_extension("grib2.download.tmp");
-            if let Some(parent) = tmp_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-            }
-            use std::io::Write;
-            let mut out_f =
-                fs::File::create(&tmp_path).map_err(|e| format!("CREATE_TMP_FAILED: {e}"))?;
+            let (tmp_path, mut out_f) =
+                create_unique_temp_file_exclusive(&dest, &format!("NOAA_GFS ({item_id})"))?;
             let max_bytes: u64 = 512 * 1024 * 1024;
-            let mut total_written: u64 = 0;
-            for (start, end_opt) in merged {
-                let range_hdr = match end_opt {
-                    Some(end_b) => format!("bytes={start}-{end_b}"),
-                    None => format!("bytes={start}-"),
-                };
-                let mut resp = dl_client
-                    .get(grib_url)
-                    .header(reqwest::header::RANGE, &range_hdr)
-                    .send()
-                    .map_err(|e| {
-                        let _ = fs::remove_file(&tmp_path);
-                        format!("NOAA_GFS_RANGE_FAILED ({range_hdr}): {e}")
-                    })?;
-                if !(resp.status().is_success() || resp.status().as_u16() == 206) {
-                    let st = resp.status();
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "NOAA_GFS_RANGE_HTTP_ERROR ({range_hdr}): HTTP {st}"
-                    ));
+            let subset_res: Result<u64, String> = (|| {
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut total_written: u64 = 0;
+                let mut buf = [0u8; 65536];
+                for (start, end_opt) in merged {
+                    let range_hdr = match end_opt {
+                        Some(end_b) => format!("bytes={start}-{end_b}"),
+                        None => format!("bytes={start}-"),
+                    };
+                    let mut resp = dl_client
+                        .get(grib_url)
+                        .header(reqwest::header::RANGE, &range_hdr)
+                        .send()
+                        .map_err(|e| format!("NOAA_GFS_RANGE_FAILED ({range_hdr}): {e}"))?;
+                    let expected_slice_len = verify_gfs_range_response(
+                        resp.status(),
+                        resp.headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok()),
+                        start,
+                        end_opt,
+                    )?;
+                    validate_science_http_headers(&resp, &format!("NOAA_GFS ({item_id})"), true)?;
+                    let mut slice_written: u64 = 0;
+                    loop {
+                        let n = resp
+                            .read(&mut buf)
+                            .map_err(|e| format!("NOAA_GFS_RANGE_READ_FAILED: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        slice_written += n as u64;
+                        if slice_written > expected_slice_len {
+                            return Err(
+                                "NOAA_GFS_RANGE_LENGTH_EXCEEDED: 分片响应字节数超出 Content-Range 声明"
+                                    .to_owned(),
+                            );
+                        }
+                        total_written += n as u64;
+                        if total_written > max_bytes {
+                            return Err(
+                                "NOAA_GFS_SUBSET_TOO_LARGE: 裁剪子集超过 512 MiB 上限".to_owned()
+                            );
+                        }
+                        out_f
+                            .write_all(&buf[..n])
+                            .map_err(|e| format!("NOAA_GFS_WRITE_FAILED: {e}"))?;
+                    }
+                    if slice_written != expected_slice_len {
+                        return Err(format!(
+                            "NOAA_GFS_RANGE_TRUNCATED: 分片实际接收 {slice_written}/{expected_slice_len} bytes"
+                        ));
+                    }
                 }
-                let mut chunk = Vec::new();
-                std::io::copy(&mut resp, &mut chunk).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    format!("NOAA_GFS_RANGE_READ_FAILED: {e}")
-                })?;
-                total_written += chunk.len() as u64;
-                if total_written > max_bytes {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err("NOAA_GFS_SUBSET_TOO_LARGE: 裁剪子集超过 512 MiB 上限".to_owned());
-                }
-                out_f.write_all(&chunk).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_path);
-                    format!("NOAA_GFS_WRITE_FAILED: {e}")
-                })?;
-            }
-            out_f
-                .flush()
-                .map_err(|e| format!("NOAA_GFS_FLUSH_FAILED: {e}"))?;
+                out_f
+                    .flush()
+                    .map_err(|e| format!("NOAA_GFS_FLUSH_FAILED: {e}"))?;
+                out_f
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("NOAA_GFS_SEEK_FAILED: {e}"))?;
+                validate_open_science_file_by_path(&mut out_f, &dest)
+                    .map_err(|e| format!("NOAA_GFS_INVALID_GRIB2 ({item_id}): {e}"))?;
+                Ok(total_written)
+            })();
             drop(out_f);
-            let head = read_prefix_bytes(&tmp_path, 8)?;
-            if !is_valid_grib_magic(&head) {
+            let total_written = match subset_res {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
+            atomic_replace_file(&tmp_path, &dest, "NOAA_GFS").map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "NOAA_GFS_INVALID_GRIB2: {item_id} Range 子集缺少 GRIB 魔数"
-                ));
-            }
-            fs::rename(&tmp_path, &dest).map_err(|e| format!("RENAME_FAILED: {e}"))?;
+                e
+            })?;
             downloaded_bytes = total_written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         }
@@ -12616,46 +18049,140 @@ fn resolve_overture_theme_and_type(req: &OpenGeodataQueryRequest) -> (&'static s
     }
 }
 
+fn is_valid_overture_release_tag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((date_part, rev_part)) = trimmed.split_once('.') else {
+        return false;
+    };
+    let d_bytes = date_part.as_bytes();
+    date_part.len() == 10
+        && d_bytes[4] == b'-'
+        && d_bytes[7] == b'-'
+        && d_bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && d_bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && d_bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && !rev_part.is_empty()
+        && rev_part.len() <= 4
+        && rev_part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_pinned_overture_release(
+    target_id: Option<&str>,
+    code_opt: Option<&str>,
+) -> Option<String> {
+    if let Some(tid) = target_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = tid.strip_prefix("overture_") {
+            if let Some((rel, _)) = rest.split_once('_') {
+                if is_valid_overture_release_tag(rel) {
+                    return Some(rel.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(code) = code_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_valid_overture_release_tag(code) {
+            return Some(code.to_owned());
+        }
+    }
+    None
+}
+
 fn execute_overture_maps_query(
     app_data_dir: &Path,
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
-    let raw_bb = req.bbox.unwrap_or([117.10, 31.70, 117.45, 31.95]);
+    let raw_bb = validate_wgs84_bbox(req.bbox.unwrap_or([117.10, 31.70, 117.45, 31.95]))?;
     let bbox = [
-        raw_bb[0].min(raw_bb[2]).clamp(-180.0, 180.0),
-        raw_bb[1].min(raw_bb[3]).clamp(-85.0, 85.0),
-        raw_bb[0].max(raw_bb[2]).clamp(-180.0, 180.0),
-        raw_bb[1].max(raw_bb[3]).clamp(-85.0, 85.0),
+        raw_bb[0],
+        raw_bb[1].clamp(-85.0, 85.0),
+        raw_bb[2],
+        raw_bb[3].clamp(-85.0, 85.0),
     ];
+    if bbox[1] >= bbox[3] {
+        return Err(
+            "INVALID_BBOX: 空间范围纬度在 Web 墨卡托 [-85, 85] 内需满足 south < north".to_owned(),
+        );
+    }
     let (theme, typ) = resolve_overture_theme_and_type(req);
-    let client = build_http_client_with_timeout(app_data_dir, 45)?;
 
-    let root_catalog: Value = client
-        .get("https://stac.overturemaps.org/catalog.json")
-        .send()
-        .map_err(|e| format!("OVERTURE_CATALOG_FAILED: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("OVERTURE_CATALOG_HTTP_ERROR: {e}"))?
-        .json()
-        .map_err(|e| format!("OVERTURE_CATALOG_JSON_FAILED: {e}"))?;
-    let latest_release = root_catalog
-        .get("latest")
-        .and_then(|v| v.as_str())
+    let target_id_hint = req
+        .osm_tag
+        .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "OVERTURE_NO_LATEST_RELEASE: catalog.json 缺少 latest 版本字段".to_owned())?
-        .to_owned();
+        .filter(|s| !s.is_empty());
+    let explicit_code = req.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(code) = explicit_code {
+        if !is_valid_overture_release_tag(code) {
+            return Err(format!(
+                "OVERTURE_INVALID_RELEASE: Overture 版本号格式无效 ({code})"
+            ));
+        }
+    }
+    let target_release = if let Some(tid) = target_id_hint {
+        if tid.starts_with("overture_") {
+            let Some(rel) = extract_pinned_overture_release(Some(tid), None) else {
+                return Err(format!(
+                    "OVERTURE_INVALID_TARGET: Overture 分片标识格式无效 ({tid})"
+                ));
+            };
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let (Some(code), Some(t_rel)) = (explicit_code, target_release.as_deref()) {
+        if code != t_rel {
+            return Err(format!(
+                "OVERTURE_RELEASE_MISMATCH: 指定版本 ({code}) 与分片标识 ({}) 不一致",
+                target_id_hint.unwrap_or_default()
+            ));
+        }
+    }
+
+    let client = build_http_client_with_timeout(app_data_dir, 45)?;
+    let latest_release =
+        if let Some(pinned) = extract_pinned_overture_release(target_id_hint, explicit_code) {
+            pinned
+        } else {
+            let root_resp = client
+                .get("https://stac.overturemaps.org/catalog.json")
+                .send()
+                .map_err(|e| format!("OVERTURE_CATALOG_FAILED: {e}"))?
+                .error_for_status()
+                .map_err(|e| format!("OVERTURE_CATALOG_HTTP_ERROR: {e}"))?;
+            let root_catalog: Value =
+                read_bounded_json_value(root_resp, 16 * 1024 * 1024, "OVERTURE_CATALOG")
+                    .map_err(|e| format!("OVERTURE_CATALOG_JSON_FAILED: {e}"))?;
+            let fetched_rel = root_catalog
+                .get("latest")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "OVERTURE_NO_LATEST_RELEASE: catalog.json 缺少 latest 版本字段".to_owned()
+                })?
+                .to_owned();
+            if !is_valid_overture_release_tag(&fetched_rel) {
+                return Err(
+                    "OVERTURE_INVALID_RELEASE_TAG: 远端 catalog.json latest 格式无效".to_owned(),
+                );
+            }
+            fetched_rel
+        };
 
     let col_url =
         format!("https://stac.overturemaps.org/{latest_release}/{theme}/{typ}/collection.json");
-    let collection: Value = client
+    let col_resp = client
         .get(&col_url)
         .send()
         .map_err(|e| format!("OVERTURE_COLLECTION_FAILED ({col_url}): {e}"))?
         .error_for_status()
-        .map_err(|e| format!("OVERTURE_COLLECTION_HTTP_ERROR ({col_url}): {e}"))?
-        .json()
-        .map_err(|e| format!("OVERTURE_COLLECTION_JSON_FAILED: {e}"))?;
+        .map_err(|e| format!("OVERTURE_COLLECTION_HTTP_ERROR ({col_url}): {e}"))?;
+    let collection: Value =
+        read_bounded_json_value(col_resp, 32 * 1024 * 1024, "OVERTURE_COLLECTION")
+            .map_err(|e| format!("OVERTURE_COLLECTION_JSON_FAILED: {e}"))?;
 
     let item_links: Vec<String> = collection
         .get("links")
@@ -12693,7 +18220,8 @@ fn execute_overture_maps_query(
         let Ok(ok_resp) = resp.error_for_status() else {
             continue;
         };
-        let Ok(stac_item) = ok_resp.json::<Value>() else {
+        let Ok(stac_item) = read_bounded_json_value(ok_resp, 16 * 1024 * 1024, "OVERTURE_ITEM")
+        else {
             continue;
         };
         let Some(aws_asset) = stac_item.get("assets").and_then(|a| a.get("aws")) else {
@@ -12750,13 +18278,19 @@ fn execute_overture_maps_query(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_item = target_id
-            .and_then(|tid| items.iter().find(|it| it["id"].as_str() == Some(tid)))
-            .or_else(|| items.first())
-            .ok_or_else(|| {
+        let target_item = if let Some(tid) = target_id {
+            items
+                .iter()
+                .find(|it| it["id"].as_str() == Some(tid))
+                .ok_or_else(|| {
+                    format!("OVERTURE_TARGET_NOT_FOUND: 未在指定版本与区域匹配到分片 ({tid})")
+                })?
+        } else {
+            items.first().ok_or_else(|| {
                 "OVERTURE_NO_INTERSECTING_PARTITIONS: 当前区域未命中 Overture GeoParquet 分片"
                     .to_owned()
-            })?;
+            })?
+        };
         let item_id = target_item["id"].as_str().unwrap_or("overture").to_owned();
         let fname = target_item["filename"]
             .as_str()
@@ -12767,51 +18301,55 @@ fn execute_overture_maps_query(
             .ok_or_else(|| format!("OVERTURE_INVALID_URL ({item_id})"))?;
         target_item_id_out = Some(item_id.clone());
 
-        let raw_dest = aws_resolve_download_dest(app_data_dir, req, "OVERTURE_MAPS", fname)?;
+        let raw_dest = aws_plan_download_dest(app_data_dir, req, "OVERTURE_MAPS", fname)?;
         let (dest_parquet, geojson_dest) = if req.tool_name.as_deref() == Some("export_geojson") {
             overture_export_paths(&raw_dest)
         } else {
             let ext = raw_dest.with_extension("geojson");
             (raw_dest, ext)
         };
-        let have_valid_parquet =
-            dest_parquet.is_file() && validate_parquet_file_magic(&dest_parquet).is_ok();
-        if !have_valid_parquet {
+        let export_duckdb_exe = if req.tool_name.as_deref() == Some("export_geojson") {
+            let rt_root = crate::application::discover_runtime_root();
+            Some(
+                crate::application::resolve_component_binary(
+                    &rt_root.join("runtime/duckdb-cli"),
+                    &["duckdb"],
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "DUCKDB_NOT_INSTALLED: 未找到 {}，无法从 Parquet 导出区域 GeoJSON",
+                        rt_root.join("runtime/duckdb-cli/duckdb").display()
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        if let Some(existing_bytes) = existing_valid_science_file_bytes(&dest_parquet) {
+            already_exists = true;
+            downloaded_bytes = existing_bytes;
+        } else {
+            let allow_loopback =
+                cfg!(debug_assertions) && resolve_network_proxy_settings(app_data_dir).2;
+            let using_proxy = should_bypass_direct_dns_for_proxy(app_data_dir);
+            validate_public_https_url_and_resolved_ips(aws_href, allow_loopback, using_proxy)?;
             let dl_client = build_http_client_with_timeout(app_data_dir, 300)?;
             let resp = http_get_with_retry(&dl_client, aws_href, None, 3)
                 .map_err(|e| format!("OVERTURE_DOWNLOAD_FAILED: {e}"))?
                 .error_for_status()
                 .map_err(|e| format!("OVERTURE_HTTP_ERROR: {e}"))?;
-            let tmp_path = dest_parquet.with_extension("parquet.download.tmp");
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_temp_and_promote_verified(
                 resp,
-                &tmp_path,
+                &dest_parquet,
                 2 * 1024 * 1024 * 1024,
                 &format!("OVERTURE ({item_id})"),
+                true,
             )?;
-            if let Err(err) = validate_parquet_file_magic(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-            fs::rename(&tmp_path, &dest_parquet).map_err(|e| format!("RENAME_FAILED: {e}"))?;
             downloaded_bytes = written;
-        } else {
-            already_exists = true;
-            downloaded_bytes = dest_parquet.metadata().map(|m| m.len()).unwrap_or(0);
         }
 
-        if req.tool_name.as_deref() == Some("export_geojson") {
+        if let Some(exe) = export_duckdb_exe {
             let rt_root = crate::application::discover_runtime_root();
-            let exe = crate::application::resolve_component_binary(
-                &rt_root.join("runtime/duckdb-cli"),
-                &["duckdb"],
-            )
-            .ok_or_else(|| {
-                format!(
-                    "DUCKDB_NOT_INSTALLED: 未找到 {}，无法从 Parquet 导出区域 GeoJSON",
-                    rt_root.join("runtime/duckdb-cli/duckdb").display()
-                )
-            })?;
             let spatial_ext = rt_root.join("runtime/duckdb-cli/ext/spatial.duckdb_extension");
             let parquet_esc = dest_parquet.to_string_lossy().replace('\'', "''");
             let geo_esc = geojson_dest.to_string_lossy().replace('\'', "''");
@@ -12958,10 +18496,48 @@ mod aws_open_data_tests {
             std::env::temp_dir().join(format!("eostage-aws-magic-{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let good_pq = tmp_dir.join("good.parquet");
+        let forged_pq = tmp_dir.join("forged.parquet");
+        let empty_schema_pq = tmp_dir.join("empty_schema.parquet");
         let bad_pq = tmp_dir.join("bad.parquet");
-        fs::write(&good_pq, b"PAR1payloadPAR1").unwrap();
+        // Valid GDAL-readable minimal Thrift Compact FileMetaData (29 bytes):
+        // field 1 (version=1: 0x15, 0x02)
+        // field 2 (schema LIST<STRUCT>[2]: 0x19, 0x2c)
+        //   SchemaElement[0] { name="schema" (0x48, 0x06, "schema"), num_children=1 (0x15? no prev=4 -> delta=+1 -> 0x15, 0x02), STOP(0x00) }
+        //   SchemaElement[1] { type=INT64(2) (0x15, 0x04), rep=OPTIONAL(1) (0x25, 0x02), name="id" (0x18, 0x02, "id"), STOP(0x00) }
+        // field 3 (num_rows=0: 0x16, 0x00)
+        // field 4 (row_groups LIST<STRUCT>[0]: 0x19, 0x0c)
+        // STOP (0x00)
+        let minimal_thrift_meta: [u8; 29] = [
+            0x15, 0x02, 0x19, 0x2c, 0x48, 0x06, b's', b'c', b'h', b'e', b'm', b'a', 0x15, 0x02,
+            0x00, 0x15, 0x04, 0x25, 0x02, 0x18, 0x02, b'i', b'd', 0x00, 0x16, 0x00, 0x19, 0x0c,
+            0x00,
+        ];
+        let mut valid_pq_bytes = Vec::new();
+        valid_pq_bytes.extend_from_slice(b"PAR1");
+        valid_pq_bytes.extend_from_slice(&minimal_thrift_meta);
+        valid_pq_bytes.extend_from_slice(&(minimal_thrift_meta.len() as u32).to_le_bytes());
+        valid_pq_bytes.extend_from_slice(b"PAR1");
+        fs::write(&good_pq, &valid_pq_bytes).unwrap();
+        // Empty SchemaElement{} that GDAL rejects MUST now also be rejected:
+        let empty_schema_meta: [u8; 10] =
+            [0x15, 0x02, 0x19, 0x1c, 0x00, 0x16, 0x00, 0x19, 0x0c, 0x00];
+        let mut empty_schema_bytes = Vec::new();
+        empty_schema_bytes.extend_from_slice(b"PAR1");
+        empty_schema_bytes.extend_from_slice(&empty_schema_meta);
+        empty_schema_bytes.extend_from_slice(&(empty_schema_meta.len() as u32).to_le_bytes());
+        empty_schema_bytes.extend_from_slice(b"PAR1");
+        fs::write(&empty_schema_pq, &empty_schema_bytes).unwrap();
+        // Forged file that previously passed magic+length: PAR1 + 0xff + LE32(1) + PAR1
+        let mut forged_bytes = Vec::new();
+        forged_bytes.extend_from_slice(b"PAR1");
+        forged_bytes.push(0xff);
+        forged_bytes.extend_from_slice(&(1u32).to_le_bytes());
+        forged_bytes.extend_from_slice(b"PAR1");
+        fs::write(&forged_pq, &forged_bytes).unwrap();
         fs::write(&bad_pq, b"PAR1payloadXXXX").unwrap();
         assert!(validate_parquet_file_magic(&good_pq).is_ok());
+        assert!(validate_parquet_file_magic(&empty_schema_pq).is_err());
+        assert!(validate_parquet_file_magic(&forged_pq).is_err());
         assert!(validate_parquet_file_magic(&bad_pq).is_err());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -13087,7 +18663,20 @@ files = [\n\
                     .expect("create loopback sample GeoTIFF");
                 fs::read(&sample_tif_path).expect("read loopback sample GeoTIFF")
             } else {
-                let mut fallback = b"II*\0\x08\0\0\0".to_vec();
+                // Build a minimal structurally valid classic TIFF (IFD0 with ImageWidth,
+                // ImageLength, StripOffsets, StripByteCounts) so offline tests without
+                // native GDAL still pass strict IFD structural validation.
+                let mut fallback = Vec::with_capacity(512);
+                fallback.extend_from_slice(b"II*\0");
+                fallback.extend_from_slice(&8u32.to_le_bytes());
+                fallback.extend_from_slice(&4u16.to_le_bytes());
+                for (tag, val) in [(256u16, 2u32), (257, 2), (273, 100), (279, 16)] {
+                    fallback.extend_from_slice(&tag.to_le_bytes());
+                    fallback.extend_from_slice(&4u16.to_le_bytes());
+                    fallback.extend_from_slice(&1u32.to_le_bytes());
+                    fallback.extend_from_slice(&val.to_le_bytes());
+                }
+                fallback.extend_from_slice(&0u32.to_le_bytes());
                 fallback.resize(512, 0x42);
                 fallback
             };
@@ -13392,6 +18981,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("loopback xyz_satellite_tiles download");
@@ -13423,6 +19018,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("loopback gee_catalog ESA WorldCover 10m download");
@@ -13520,6 +19121,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .expect("whitebox_run version");
@@ -13556,6 +19163,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .expect("duckdb_sql spatial point");
@@ -13615,6 +19228,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("xyz_satellite_tiles download");
@@ -13669,6 +19288,12 @@ files = [\n\
                 gee_params: None,
             aoi_geojson: None,
             zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("custom xyz_satellite_tiles z20 download");
@@ -13705,6 +19330,12 @@ files = [\n\
                 gee_params: None,
             aoi_geojson: None,
             zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_save");
@@ -13734,6 +19365,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_status");
@@ -13765,6 +19402,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_catalog ESA WorldCover 10m download");
@@ -13818,6 +19461,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res_direct = execute_open_geodata_query(app_dir, &req_direct).expect("gee direct save");
         assert_eq!(res_direct["ok"], true);
@@ -13846,6 +19495,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let status = execute_open_geodata_query(app_dir, &req_status).expect("gee status check");
         assert_eq!(status["ok"], true);
@@ -13874,6 +19529,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res_json = execute_open_geodata_query(app_dir, &req_json).expect("gee json save");
         assert_eq!(res_json["ok"], true);
@@ -13905,6 +19566,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res_update = execute_open_geodata_query(app_dir, &req_blank_secret)
             .expect("gee blank secret update");
@@ -13953,6 +19620,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let clear_res = execute_open_geodata_query(app_dir, &req_clear).expect("gee account clear");
         assert_eq!(clear_res["ok"], true);
@@ -14007,6 +19680,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res = execute_open_geodata_query(app_dir, &req).expect("custom tile query");
         assert_eq!(res["ok"], true);
@@ -14075,6 +19754,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res = execute_open_geodata_query(app_dir, &req).expect("legacy tile query");
         assert_eq!(res["ok"], true);
@@ -14133,6 +19818,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("search opera_disp_s1");
@@ -14164,6 +19855,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("search aria_s1_gunw");
@@ -14196,6 +19893,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -14238,6 +19941,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("nisar catalog query succeeds offline");
@@ -14277,6 +19986,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("SME2 validated-only returns honest empty offline");
@@ -14319,6 +20034,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
 
         let val_res = execute_open_geodata_query(
@@ -14401,6 +20122,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("query open_meteo_era5 with bbox");
@@ -14455,6 +20182,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("generate ionospheric_ionex");
@@ -14585,6 +20318,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("GEE catalog ECMWF/ERA5_LAND/HOURLY delegation");
@@ -14639,6 +20378,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("GEE catalog COPERNICUS/S2_SR_HARMONIZED delegation");
@@ -14674,6 +20419,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("GEE catalog COPERNICUS/S2_SR_HARMONIZED with B04 band in keyword");
@@ -14711,6 +20462,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("GEE catalog COPERNICUS/DEM/GLO30 delegation");
@@ -14765,13 +20522,38 @@ files = [\n\
                             assert!(req_str.contains("Bearer mock_gee_sa_oauth2_token_xyz"));
                             assert!(req_str.contains("\"crsCode\":\"EPSG:4326\""));
                             assert!(req_str.contains("\"affineTransform\""));
-                            let fake_tiff: &[u8] = b"II*\0\x08\0\0\0MOCK_GEOTIFF_BYTES";
+                            let mut fake_tiff = vec![0u8; 66];
+                            fake_tiff[0..4].copy_from_slice(&[0x49, 0x49, 0x2A, 0x00]);
+                            fake_tiff[4..8].copy_from_slice(&8u32.to_le_bytes());
+                            fake_tiff[8..10].copy_from_slice(&4u16.to_le_bytes());
+                            // Tag 256 (ImageWidth): LONG[1] = 2
+                            fake_tiff[10..12].copy_from_slice(&256u16.to_le_bytes());
+                            fake_tiff[12..14].copy_from_slice(&4u16.to_le_bytes());
+                            fake_tiff[14..18].copy_from_slice(&1u32.to_le_bytes());
+                            fake_tiff[18..22].copy_from_slice(&2u32.to_le_bytes());
+                            // Tag 257 (ImageLength): LONG[1] = 2
+                            fake_tiff[22..24].copy_from_slice(&257u16.to_le_bytes());
+                            fake_tiff[24..26].copy_from_slice(&4u16.to_le_bytes());
+                            fake_tiff[26..30].copy_from_slice(&1u32.to_le_bytes());
+                            fake_tiff[30..34].copy_from_slice(&2u32.to_le_bytes());
+                            // Tag 273 (StripOffsets): LONG[1] = 62
+                            fake_tiff[34..36].copy_from_slice(&273u16.to_le_bytes());
+                            fake_tiff[36..38].copy_from_slice(&4u16.to_le_bytes());
+                            fake_tiff[38..42].copy_from_slice(&1u32.to_le_bytes());
+                            fake_tiff[42..46].copy_from_slice(&62u32.to_le_bytes());
+                            // Tag 279 (StripByteCounts): LONG[1] = 4
+                            fake_tiff[46..48].copy_from_slice(&279u16.to_le_bytes());
+                            fake_tiff[48..50].copy_from_slice(&4u16.to_le_bytes());
+                            fake_tiff[50..54].copy_from_slice(&1u32.to_le_bytes());
+                            fake_tiff[54..58].copy_from_slice(&4u32.to_le_bytes());
+                            fake_tiff[58..62].copy_from_slice(&0u32.to_le_bytes());
+                            fake_tiff[62..66].copy_from_slice(&[1, 2, 3, 4]);
                             let header = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: image/tiff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 fake_tiff.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(fake_tiff);
+                            let _ = stream.write_all(&fake_tiff);
                         }
                     }
                 }
@@ -14823,6 +20605,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .expect("Custom GEE asset export via Route 2 official REST API");
@@ -14883,6 +20671,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_map_tiles default query");
@@ -14920,6 +20714,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -14949,6 +20749,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_map_tiles custom vis");
@@ -15023,6 +20829,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -15071,6 +20883,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("esa_worldcover v100");
@@ -15097,6 +20915,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("esa_worldcover v200");
@@ -15133,6 +20957,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("modis_ndvi EVI");
@@ -15166,6 +20996,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("usgs_earthquake pipe-delimited query");
@@ -15324,6 +21160,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("Z20 super-zoom fallback query");
@@ -15396,6 +21238,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("open_meteo_era5 daily_summary");
@@ -15429,6 +21277,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("ionospheric_ionex pipe-delimited JPL");
@@ -15467,6 +21321,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("comet_licsar live query");
@@ -15542,6 +21402,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_status check");
@@ -15551,8 +21417,8 @@ files = [\n\
         // 2. Save GEE service account credentials (secret MUST go only to OS Keyring, never plaintext disk!)
         let sa_json = json!({
             "type": "service_account",
-            "project_id": "ee-sceneport-test",
-            "client_email": "test-sa@ee-sceneport-test.iam.gserviceaccount.com",
+            "project_id": "ee-eostage-test",
+            "client_email": "test-sa@ee-eostage-test.iam.gserviceaccount.com",
             "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3\n-----END PRIVATE KEY-----\n"
         }).to_string();
 
@@ -15560,7 +21426,7 @@ files = [\n\
             &dir,
             &OpenGeodataQueryRequest {
                 dataset: "gee_account_save".to_owned(),
-                code: Some("ee-sceneport-test".to_owned()),
+                code: Some("ee-eostage-test".to_owned()),
                 keyword: Some("service_account".to_owned()),
                 bbox: None,
                 lat: None,
@@ -15579,15 +21445,21 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_save");
         assert_eq!(save_res["ok"], true);
         assert_eq!(save_res["configured"], true);
-        assert_eq!(save_res["project_id"], "ee-sceneport-test");
+        assert_eq!(save_res["project_id"], "ee-eostage-test");
         assert_eq!(
             save_res["client_email"],
-            "test-sa@ee-sceneport-test.iam.gserviceaccount.com"
+            "test-sa@ee-eostage-test.iam.gserviceaccount.com"
         );
 
         let disk_cred_raw = fs::read_to_string(dir.join("gee_credentials.json"))
@@ -15621,15 +21493,21 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_status after save");
         assert_eq!(status_res2["ok"], true);
         assert_eq!(status_res2["configured"], true);
-        assert_eq!(status_res2["project_id"], "ee-sceneport-test");
+        assert_eq!(status_res2["project_id"], "ee-eostage-test");
         assert_eq!(
             status_res2["client_email"],
-            "test-sa@ee-sceneport-test.iam.gserviceaccount.com"
+            "test-sa@ee-eostage-test.iam.gserviceaccount.com"
         );
 
         // 4. Test GEE tile template generation for Route 1 canonical dataset (real Planetary Computer TileJSON)
@@ -15656,6 +21534,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_map_tiles");
@@ -15698,6 +21582,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_catalog canonical delegate");
@@ -15731,6 +21621,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_clear");
@@ -15841,6 +21737,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -15877,6 +21779,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("sentinel_2_l1c future search");
@@ -15938,6 +21846,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("GOOGLE/DYNAMICWORLD/V1 Route 1 query");
@@ -15980,6 +21894,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -16176,6 +22096,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .unwrap_err();
@@ -16208,6 +22134,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("save valid token to keyring");
@@ -16236,6 +22168,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("gee_account_verify must pass on authenticated 200");
@@ -16265,6 +22203,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("Route 2 ImageCollection.mosaic fallback");
@@ -16378,6 +22322,12 @@ files = [\n\
                 gee_params: None,
             aoi_geojson: None,
             zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("Z20 COG + WEBP mosaic with localhost:port URL");
@@ -16451,6 +22401,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("MBTiles 1.3 export");
@@ -16512,6 +22468,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("ZIP archive export");
@@ -16595,6 +22557,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("seed owner gee account");
@@ -16640,6 +22608,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .expect("isolated gee_account_status");
@@ -16671,6 +22645,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .unwrap_err();
@@ -16699,6 +22679,12 @@ files = [\n\
                     gee_params: None,
                     aoi_geojson: None,
                     zooms: None,
+                    clip_to_aoi: None,
+                    max_qps: None,
+                    resume: None,
+                    output_crs: None,
+                    overlay_source: None,
+                    custom_headers: None,
                 },
             )
             .unwrap_err();
@@ -16729,6 +22715,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("restored gee_account_status");
@@ -16758,6 +22750,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("restored gee_account_reveal");
@@ -17079,6 +23077,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("Route 2 search_only must succeed without writing GeoTIFF");
@@ -17121,6 +23125,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         )
         .expect("Route 2 download with mixed-dtype bandIds homogenization must succeed");
@@ -17658,6 +23668,158 @@ files = [\n\
     }
 
     #[test]
+    fn test_xyz_tiles_direct_stream_resume_and_rate_limit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "test_xyz_stream_resume_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"mode":"direct","test_loopback":true}"#,
+        )
+        .unwrap();
+
+        let png_tile: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let fail_after = Arc::new(AtomicUsize::new(3));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let fail_bg = Arc::clone(&fail_after);
+        let hits_bg = Arc::clone(&hits);
+        let tile_bg = png_tile.clone();
+
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let tile = tile_bg.clone();
+                        let h = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                        let limit = fail_bg.load(Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            if h > limit {
+                                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden";
+                                let _ = stream.write_all(resp.as_bytes());
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    tile.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&tile);
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        for fmt in ["pmtiles", "mbtiles"] {
+            hits.store(0, Ordering::SeqCst);
+            fail_after.store(3, Ordering::SeqCst);
+            let out_dir = dir.join(format!("resume_{fmt}"));
+            let req = OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!(
+                    "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+                )),
+                keyword: Some(format!("custom:17:nomosaic:{fmt}:DEFLATE:nopyramids:wgs84")),
+                bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+                output_path: Some(out_dir.to_string_lossy().to_string()),
+                max_qps: Some(120),
+                resume: Some(true),
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
+                ..Default::default()
+            };
+
+            // First attempt aborts mid-run on 403 after saving >= 1 tiles in checkpoint
+            let err = execute_open_geodata_query(&dir, &req)
+                .expect_err("mid-run 403 must abort without finalizing partial archive");
+            assert!(err.contains("XYZ_UPSTREAM_FORBIDDEN"), "got: {err}");
+            let has_finalized_archive = out_dir.is_dir()
+                && fs::read_dir(&out_dir)
+                    .map(|rd| {
+                        rd.flatten()
+                            .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some(fmt))
+                    })
+                    .unwrap_or(false);
+            assert!(
+                !has_finalized_archive,
+                "incomplete archive must not be finalized"
+            );
+
+            // Second attempt lifts fault and resumes cleanly
+            fail_after.store(usize::MAX, Ordering::SeqCst);
+            let hits_before_resume = hits.load(Ordering::SeqCst);
+            let res = execute_open_geodata_query(&dir, &req).expect("resume run must succeed");
+            assert_eq!(res["ok"], true);
+            assert_eq!(res["direct_stream_archive"], true);
+            assert!(
+                res["resumed_tile_count"].as_u64().unwrap() >= 1,
+                "expected resumed_tile_count >= 1 for {fmt}, got {:?}",
+                res["resumed_tile_count"]
+            );
+            let total_tiles = res["tile_count"].as_u64().unwrap() as usize;
+            let resumed = res["resumed_tile_count"].as_u64().unwrap() as usize;
+            let resume_hits = hits.load(Ordering::SeqCst) - hits_before_resume;
+            assert_eq!(
+                resume_hits,
+                total_tiles - resumed,
+                "resume run must only fetch remaining tiles for {fmt}"
+            );
+            let dl_file = PathBuf::from(
+                res["downloaded_file"]
+                    .as_str()
+                    .expect("resumed archive downloaded_file"),
+            );
+            assert!(
+                dl_file.is_file(),
+                "expected archive at {}",
+                dl_file.display()
+            );
+            assert_eq!(dl_file.extension().and_then(|s| s.to_str()), Some(fmt));
+            assert!(dl_file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("mosaic_custom_z17_"));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_xyz_tiles_multi_zoom_over_64_concurrent_with_progress_and_mbtiles() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -17753,7 +23915,17 @@ files = [\n\
         assert_eq!(res["tiles_clamped"], false);
         assert_eq!(res["zoom"], 18);
         assert_eq!(res["zooms"], json!([17, 18]));
-        assert_eq!(res["max_tiles_limit"], 200_000);
+        assert_eq!(res["max_tiles_limit"], 2_000_000);
+        assert_eq!(res["direct_stream_archive"], true);
+        let loose_pngs = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+            .count();
+        assert_eq!(
+            loose_pngs, 0,
+            "direct-stream mbtiles must not leave loose png tile files"
+        );
         let tile_count = res["tile_count"].as_u64().unwrap();
         assert!(
             tile_count > 64,
@@ -17782,6 +23954,327 @@ files = [\n\
         assert!(recorded_events.iter().any(|e| e["phase"] == "downloading"));
         assert!(recorded_events.iter().any(|e| e["phase"] == "done"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_xyz_tiles_pmtiles_multi_zoom_and_aoi_polygon_clip_with_gcj02_helpers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. GCJ-02 polygon & box alignment check (Hefei WGS84 <-> GCJ-02 shift and inverse)
+        let wgs_ring = vec![vec![[117.27, 31.85], [117.29, 31.85], [117.28, 31.87]]];
+        let gcj_ring = transform_rings_wgs84_to_gcj02(&wgs_ring);
+        assert!((gcj_ring[0][0][0] - 117.27).abs() > 0.001);
+        assert!((gcj_ring[0][0][1] - 31.85).abs() > 0.0005);
+        let wgs_box = [117.2700, 31.8500, 117.2850, 31.8650];
+        let gcj_box = box_wgs84_to_gcj02(wgs_box);
+        assert!((gcj_box[0] - wgs_box[0]).abs() > 0.003);
+        let inv_box = box_gcj02_to_wgs84(gcj_box);
+        for i in 0..4 {
+            assert!(
+                (inv_box[i] - wgs_box[i]).abs() < 1e-4,
+                "box roundtrip mismatch at idx {i}: {:?} vs {:?}",
+                inv_box,
+                wgs_box
+            );
+        }
+
+        // 2. Diamond polygon inside [117.20..117.40, 31.80..32.00]:
+        // corner box [117.20..117.23, 31.80..31.83] does not intersect diamond, center does.
+        let diamond = vec![vec![
+            [117.30, 31.80],
+            [117.40, 31.90],
+            [117.30, 32.00],
+            [117.20, 31.90],
+        ]];
+        assert!(!tile_intersects_polygon_rings(
+            [117.20, 31.80, 117.23, 31.83],
+            &diamond
+        ));
+        assert!(tile_intersects_polygon_rings(
+            [117.28, 31.88, 117.32, 31.92],
+            &diamond
+        ));
+        assert!(tile_intersects_polygon_rings(
+            [117.24, 31.84, 117.26, 31.86],
+            &diamond
+        ));
+
+        // 3. Loopback multi-zoom PMTiles archive + AOI polygon tile filtering
+        let dir = std::env::temp_dir().join(format!(
+            "test_xyz_pmtiles_clip_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"mode":"direct","test_loopback":true}"#,
+        )
+        .unwrap();
+
+        let png_tile: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let tile_bg = png_tile.clone();
+
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let tile = tile_bg.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                tile.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&tile);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let diamond_geojson = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [117.2775, 31.8500],
+                [117.2850, 31.8575],
+                [117.2775, 31.8650],
+                [117.2700, 31.8575],
+                [117.2775, 31.8500]
+            ]]
+        });
+
+        let pmt_out_dir = dir.join("multi_zoom_pmtiles");
+        let pmt_req = OpenGeodataQueryRequest {
+            dataset: "xyz_satellite_tiles".to_owned(),
+            code: Some(format!(
+                "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+            )),
+            keyword: Some("custom:17:nomosaic:pmtiles:DEFLATE:nopyramids:wgs84".to_owned()),
+            bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+            aoi_geojson: Some(diamond_geojson.clone()),
+            output_path: Some(pmt_out_dir.to_string_lossy().to_string()),
+            zooms: Some(vec![17, 18]),
+            clip_to_aoi: Some(true),
+            ..Default::default()
+        };
+
+        let mut res =
+            execute_open_geodata_query(&dir, &pmt_req).expect("pmtiles multi-zoom download");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["max_tiles_limit"], 2_000_000);
+        assert_eq!(res["direct_stream_archive"], true);
+        let loose_pmt_pngs = fs::read_dir(&pmt_out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+            .count();
+        assert_eq!(
+            loose_pmt_pngs, 0,
+            "direct-stream pmtiles must not leave loose png tile files"
+        );
+        assert_eq!(res["clipped_to_aoi"], true);
+        assert!(
+            res["skipped_outside_aoi_tiles"].as_u64().unwrap() > 0,
+            "expected corner tiles outside diamond AOI to be skipped"
+        );
+        let pmt_path = PathBuf::from(res["pmtiles_path"].as_str().expect("pmtiles_path emitted"));
+        assert!(pmt_path.is_file());
+        assert_eq!(
+            res["exported_mosaic_path"].as_str(),
+            Some(pmt_path.to_string_lossy().as_ref())
+        );
+
+        let hdr = crate::pmtiles_writer::read_pmtiles_header(&pmt_path).unwrap();
+        assert_eq!(hdr.min_zoom, 17);
+        assert_eq!(hdr.max_zoom, 18);
+        assert_eq!(hdr.tile_type, crate::pmtiles_writer::TILE_TYPE_PNG);
+
+        for t in res["tiles"].as_array().unwrap() {
+            let z = t["z"].as_u64().unwrap() as u8;
+            let x = t["x"].as_u64().unwrap() as u32;
+            let y = t["y"].as_u64().unwrap() as u32;
+            assert_eq!(
+                crate::pmtiles_writer::read_pmtiles_tile(&pmt_path, z, x, y).unwrap(),
+                Some(png_tile.clone())
+            );
+        }
+
+        // Verify download task recording recognizes pmtiles_path cleanly
+        let svc = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                dir.join("store.sqlite"),
+            ),
+        );
+        svc.startup().expect("business_store startup");
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &pmt_req,
+            &mut res,
+            Duration::from_millis(50),
+        );
+        assert!(res["task_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(res["task_already_recorded"], false);
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &pmt_req,
+            &mut res,
+            Duration::from_millis(50),
+        );
+        assert_eq!(res["task_already_recorded"], true);
+
+        // Verify disjoint AOI polygon fails explicitly with XYZ_AOI_NO_INTERSECTING_TILES
+        let disjoint_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!(
+                    "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+                )),
+                keyword: Some("custom:17:nomosaic:pmtiles:DEFLATE:nopyramids:wgs84".to_owned()),
+                bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+                aoi_geojson: Some(json!({
+                    "type": "Polygon",
+                    "coordinates": [[[100.0, 20.0], [100.1, 20.0], [100.1, 20.1], [100.0, 20.1], [100.0, 20.0]]]
+                })),
+                output_path: Some(dir.join("disjoint_pmtiles").to_string_lossy().to_string()),
+                clip_to_aoi: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            disjoint_err.contains("XYZ_AOI_NO_INTERSECTING_TILES"),
+            "unexpected disjoint error: {disjoint_err}"
+        );
+
+        // Verify GCJ-02 source shifts query_bbox to GCJ-02 for tile fetches while inverse-aligning
+        // PMTiles metadata bounds and mosaic GeoTransform back to WGS-84
+        let gcj_pmt_dir = dir.join("gcj02_pmtiles");
+        let gcj_pmt_res = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!(
+                    "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+                )),
+                keyword: Some("custom:18:nomosaic:pmtiles:DEFLATE:nopyramids:gcj02".to_owned()),
+                bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+                aoi_geojson: Some(diamond_geojson.clone()),
+                output_path: Some(gcj_pmt_dir.to_string_lossy().to_string()),
+                clip_to_aoi: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("gcj02 pmtiles clipped download");
+        assert_eq!(gcj_pmt_res["gcj02_offset_corrected"], true);
+        let expected_gcj_x_min =
+            (((gcj_box[0] + 180.0) / 360.0) * f64::from(1u32 << 18)).floor() as u64;
+        assert_eq!(
+            gcj_pmt_res["tile_grid"]["x_min"].as_u64(),
+            Some(expected_gcj_x_min),
+            "tile planning must shift to GCJ-02 x_min rather than raw WGS-84"
+        );
+        let gcj_pmt_hdr = crate::pmtiles_writer::read_pmtiles_header(&PathBuf::from(
+            gcj_pmt_res["pmtiles_path"].as_str().unwrap(),
+        ))
+        .unwrap();
+        let hdr_min_lon = f64::from(gcj_pmt_hdr.min_lon_e7) / 10_000_000.0;
+        let hdr_max_lon = f64::from(gcj_pmt_hdr.max_lon_e7) / 10_000_000.0;
+        assert!(
+            hdr_min_lon <= 117.272 && hdr_max_lon >= 117.282,
+            "PMTiles header bounds must be inverse-corrected to WGS-84: [{hdr_min_lon}, {hdr_max_lon}]"
+        );
+
+        // Verify clipped GeoTIFF stitch (both WGS-84 and GCJ-02 datum-corrected) when native GIS runtime is present
+        if discover_native_gis_engine().is_discovered() {
+            let tif_out_dir = dir.join("clipped_gtiff_z17");
+            let tif_res = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(format!(
+                        "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+                    )),
+                    keyword: Some("custom:17:mosaic:gtiff:DEFLATE:pyramids:wgs84".to_owned()),
+                    bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+                    aoi_geojson: Some(diamond_geojson.clone()),
+                    output_path: Some(tif_out_dir.to_string_lossy().to_string()),
+                    clip_to_aoi: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("clipped GeoTIFF loopback download");
+            assert_eq!(tif_res["ok"], true);
+            assert_eq!(tif_res["clipped_to_aoi"], true);
+            let tif_p = PathBuf::from(tif_res["mosaic_geotiff_path"].as_str().unwrap());
+            assert!(tif_p.is_file());
+
+            let gcj_tif_dir = dir.join("clipped_gcj02_gtiff_z18");
+            let gcj_tif_res = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(format!(
+                        "http://127.0.0.1:{port}/tiles/{{z}}/{{x}}/{{y}}.png"
+                    )),
+                    keyword: Some("custom:18:mosaic:gtiff:DEFLATE:nopyramids:gcj02".to_owned()),
+                    bbox: Some([117.2700, 31.8500, 117.2850, 31.8650]),
+                    aoi_geojson: Some(diamond_geojson),
+                    output_path: Some(gcj_tif_dir.to_string_lossy().to_string()),
+                    clip_to_aoi: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("gcj02 clipped GeoTIFF loopback download");
+            assert_eq!(gcj_tif_res["ok"], true);
+            assert_eq!(gcj_tif_res["gcj02_offset_corrected"], true);
+            let gcj_tif_p = PathBuf::from(gcj_tif_res["mosaic_geotiff_path"].as_str().unwrap());
+            assert!(gcj_tif_p.is_file());
+            let vrt_xml =
+                fs::read_to_string(gcj_tif_res["mosaic_vrt_path"].as_str().unwrap()).unwrap();
+            let gt_start = vrt_xml.find("<GeoTransform>").unwrap() + "<GeoTransform>".len();
+            let gt_end = vrt_xml[gt_start..].find("</GeoTransform>").unwrap() + gt_start;
+            let gt_vals: Vec<f64> = vrt_xml[gt_start..gt_end]
+                .split(',')
+                .map(|s| s.trim().parse::<f64>().unwrap())
+                .collect();
+            let ul_wgs_lon = (gt_vals[0] / 6_378_137.0).to_degrees();
+            assert!(
+                ul_wgs_lon <= 117.272,
+                "expected WGS-84 inverse-shifted GeoTransform upper-left lon <= 117.272, got {ul_wgs_lon}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = svc.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -18062,6 +24555,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
 
         let clcd = execute_open_geodata_query(
@@ -18200,6 +24699,11 @@ files = [\n\
         let dir = std::env::temp_dir().join(format!("eostage-xyz-429-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"mode":"direct","test_loopback":true}"#,
+        )
+        .unwrap();
         insar_download::save_transfer_engine_prefs_in_dir(
             &dir,
             insar_download::TransferEnginePrefs {
@@ -18233,6 +24737,12 @@ files = [\n\
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         );
 
@@ -18387,9 +24897,9 @@ files = [\n\
         assert!(err_50k.contains("50000"), "got: {err_50k}");
         assert!(!over50k_out.exists());
 
-        // 4. Archive MBTiles > 200,000 tiles fails explicitly with 200000 cap (not 50000)
-        let over200k_out = dir.join("over200k_mbtiles_should_not_exist");
-        let err_200k = execute_open_geodata_query(
+        // 4. Archive MBTiles > 2,000,000 tiles fails explicitly with 2000000 cap (not 50000)
+        let over2m_out = dir.join("over2m_mbtiles_should_not_exist");
+        let err_2m = execute_open_geodata_query(
             &dir,
             &OpenGeodataQueryRequest {
                 dataset: "xyz_satellite_tiles".to_owned(),
@@ -18397,17 +24907,62 @@ files = [\n\
                     "arcgis_satellite:18:nomosaic:mbtiles:DEFLATE:nopyramids:wgs84".to_owned(),
                 ),
                 bbox: Some([115.0, 30.0, 118.0, 33.0]),
-                output_path: Some(over200k_out.to_string_lossy().to_string()),
+                output_path: Some(over2m_out.to_string_lossy().to_string()),
                 ..Default::default()
             },
         )
-        .expect_err(">200k mbtiles tiles must fail explicitly");
+        .expect_err(">2M mbtiles tiles must fail explicitly");
+        assert!(err_2m.contains("XYZ_TILES_LIMIT_EXCEEDED"), "got: {err_2m}");
+        assert!(err_2m.contains("2000000"), "got: {err_2m}");
+        assert!(!over2m_out.exists());
+
+        // 4b. Loose ZIP (nomosaic) > 200,000 tiles fails explicitly with 200000 cap
+        let over200k_zip_out = dir.join("over200k_zip_should_not_exist");
+        let err_200k_zip = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(
+                    "arcgis_satellite:18:nomosaic:zip:DEFLATE:nopyramids:wgs84".to_owned(),
+                ),
+                bbox: Some([116.0, 31.0, 117.0, 32.0]),
+                output_path: Some(over200k_zip_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err(">200k loose zip tiles must fail explicitly");
         assert!(
-            err_200k.contains("XYZ_TILES_LIMIT_EXCEEDED"),
-            "got: {err_200k}"
+            err_200k_zip.contains("XYZ_TILES_LIMIT_EXCEEDED"),
+            "got: {err_200k_zip}"
         );
-        assert!(err_200k.contains("200000"), "got: {err_200k}");
-        assert!(!over200k_out.exists());
+        assert!(err_200k_zip.contains("200000"), "got: {err_200k_zip}");
+        assert!(!over200k_zip_out.exists());
+
+        // 4c. Quadtree polygon-first counting: narrow diagonal corridor whose raw bbox at Z18 exceeds 50k
+        // (116.0..117.0 x 31.0..32.0 = ~555k rect tiles), while thin diagonal strip stays well under 50k
+        let narrow_diag_rings = vec![vec![
+            [116.00, 31.00],
+            [116.01, 31.00],
+            [117.00, 31.99],
+            [117.00, 32.00],
+            [116.99, 32.00],
+            [116.00, 31.01],
+        ]];
+        let z18_n = (1u64 << 18) as f64;
+        let zx0 = (((116.0 + 180.0) / 360.0) * z18_n).floor() as u32;
+        let zx1 = (((117.0 + 180.0) / 360.0) * z18_n).floor() as u32;
+        let lat_to_y18 = |lat: f64| {
+            let lr = lat.to_radians();
+            ((1.0 - (lr.tan() + 1.0 / lr.cos()).ln() / std::f64::consts::PI) / 2.0 * z18_n).floor()
+                as u32
+        };
+        let zy0 = lat_to_y18(32.0);
+        let zy1 = lat_to_y18(31.0);
+        let rect_total = u64::from(zx1 - zx0 + 1) * u64::from(zy1 - zy0 + 1);
+        let (diag_cnt, _) =
+            count_polygon_tiles_at_zoom(18, (zx0, zx1, zy0, zy1), &narrow_diag_rings);
+        assert!(rect_total > 500_000, "rect_total={rect_total}");
+        assert!(diag_cnt > 1_000 && diag_cnt < 25_000, "diag_cnt={diag_cnt}");
 
         // 5. Wide thin strip under 50k tiles but > 65,535 px width in stitched JPEG fails explicitly
         let jpg_out = dir.join("jpg_dim_should_not_exist");
@@ -18618,6 +25173,12 @@ files = [\n\
             gee_params: Some(params),
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
 
         let rec = execute_open_geodata_query(
@@ -18700,6 +25261,12 @@ files = [\n\
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         assert!(
             !aws_should_download(&search_req_with_dir),
@@ -18736,6 +25303,14 @@ files = [\n\
             "https://sentinel-s1-l1c.s3.amazonaws.com/GRD/quick-look.png"
         )
         .is_ok());
+        assert!(validate_allowlisted_geodata_preview_url(
+            "https://ims.cr.usgs.gov/browse/declassii/1216-5/00305/DZB1216-500305L001001-00148.jpg"
+        )
+        .is_ok());
+        assert!(validate_allowlisted_geodata_preview_url(
+            "https://earthexplorer.usgs.gov/browse/corona/DS1025.jpg"
+        )
+        .is_ok());
 
         for bad in [
             "",
@@ -18745,12 +25320,24 @@ files = [\n\
             "https://sentinel-cogs.s3.us-west-2.amazonaws.com/other.png",
             "https://127.0.0.1/secret.png",
             "https://evil.example.invalid/quick-look.png",
+            "https://ims.cr.usgs.gov.evil.org/browse/x.jpg",
         ] {
             assert!(
                 validate_allowlisted_geodata_preview_url(bad).is_err(),
                 "must reject {bad}"
             );
         }
+
+        // Direct-mode IP SSRF guard checks private, loopback, link-local, CGNAT, and IPv4-mapped IPv6
+        assert!(is_disallowed_preview_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_preview_ip("10.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_preview_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_disallowed_preview_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_disallowed_preview_ip("::1".parse().unwrap()));
+        assert!(is_disallowed_preview_ip(
+            "::ffff:127.0.0.1".parse().unwrap()
+        ));
+        assert!(!is_disallowed_preview_ip("8.8.8.8".parse().unwrap()));
 
         let mut cache = GeodataPreviewCache::default();
         for i in 0..70 {
@@ -18766,5 +25353,1951 @@ files = [\n\
         );
         cache.insert("oversized".to_owned(), large_payload);
         assert!(cache.get("oversized").is_none());
+    }
+
+    #[test]
+    fn adversarial_preview_proxy_rejects_truncation_bad_headers_oversize_and_evil_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let tmp_dir = std::env::temp_dir().join(format!("sp_preview_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Build minimal valid PNG: signature + 13-byte IHDR + empty IDAT + IEND
+        let mut valid_png = Vec::new();
+        valid_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        valid_png.extend_from_slice(&13u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IHDR");
+        valid_png.extend_from_slice(&1u32.to_be_bytes());
+        valid_png.extend_from_slice(&1u32.to_be_bytes());
+        valid_png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        valid_png.extend_from_slice(&[0u8; 4]);
+        valid_png.extend_from_slice(&0u32.to_be_bytes());
+        valid_png.extend_from_slice(b"IEND");
+        valid_png.extend_from_slice(&[0u8; 4]);
+
+        let valid_png_srv = valid_png.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut writer = stream;
+                match path {
+                    "/valid.png" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                            valid_png_srv.len()
+                        );
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let _ = writer.write_all(&valid_png_srv);
+                    }
+                    "/redir_ok" => {
+                        let hdr = "HTTP/1.1 302 Found\r\nLocation: /valid.png\r\nContent-Length: 0\r\n\r\n";
+                        let _ = writer.write_all(hdr.as_bytes());
+                    }
+                    "/redir_evil" => {
+                        let hdr = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.invalid/x.png\r\nContent-Length: 0\r\n\r\n";
+                        let _ = writer.write_all(hdr.as_bytes());
+                    }
+                    "/trunc.png" => {
+                        // Valid PNG magic + IHDR, missing IEND
+                        let trunc = &valid_png_srv[..valid_png_srv.len() - 8];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                            trunc.len()
+                        );
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let _ = writer.write_all(trunc);
+                    }
+                    "/trunc.jpg" => {
+                        // Valid JPEG magic + APP0 + SOS header, missing EOI FF D9
+                        let trunc_jpg = [
+                            0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00,
+                            0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xda, 0x00,
+                            0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0xaa, 0xbb,
+                        ];
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                            trunc_jpg.len()
+                        );
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let _ = writer.write_all(&trunc_jpg);
+                    }
+                    "/bad_ct.svg" => {
+                        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\n\r\n",
+                            svg.len()
+                        );
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let _ = writer.write_all(svg);
+                    }
+                    "/bad_enc.png" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                            valid_png_srv.len()
+                        );
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let _ = writer.write_all(&valid_png_srv);
+                    }
+                    "/oversize_stream.jpg" => {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nConnection: close\r\n\r\n";
+                        let _ = writer.write_all(hdr.as_bytes());
+                        let mut sent = 0usize;
+                        let block = vec![0xab_u8; 64 * 1024];
+                        let _ = writer.write_all(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+                        while sent < MAX_ALLOWLISTED_PREVIEW_BYTES + 128 * 1024 {
+                            if writer.write_all(&block).is_err() {
+                                break;
+                            }
+                            sent += block.len();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let ok_res = fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/redir_ok"),
+            true,
+        )
+        .expect("bounded same-allowlist redirect to valid PNG must succeed");
+        assert!(ok_res.starts_with("data:image/png;base64,"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/trunc.png"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_INVALID_OR_TRUNCATED_IMAGE"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/trunc.jpg"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_INVALID_OR_TRUNCATED_IMAGE"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/bad_ct.svg"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_UNSUPPORTED_CONTENT_TYPE"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/bad_enc.png"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_UNSUPPORTED_CONTENT_ENCODING"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/redir_evil"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_URL_HOST_NOT_ALLOWLISTED"));
+
+        assert!(fetch_allowlisted_preview_data_url_with_policy(
+            &tmp_dir,
+            &format!("{base}/oversize_stream.jpg"),
+            true
+        )
+        .unwrap_err()
+        .contains("PREVIEW_PAYLOAD_TOO_LARGE"));
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn unit_xyz_output_crs_resolution_and_overlay_urls_and_fail_closed() {
+        let _ov_test_lock = TEST_OVERLAY_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // CRS normalization & AUTO_UTM (Hefei 117.27E, 31.86N -> zone 50N = EPSG:32650; Sydney -> 32756)
+        assert_eq!(
+            resolve_xyz_output_crs(None, [117.2, 31.8, 117.3, 31.9]).unwrap(),
+            "EPSG:3857"
+        );
+        assert_eq!(
+            resolve_xyz_output_crs(Some("epsg:4326"), [117.2, 31.8, 117.3, 31.9]).unwrap(),
+            "EPSG:4326"
+        );
+        assert_eq!(
+            resolve_xyz_output_crs(Some("CGCS2000"), [117.2, 31.8, 117.3, 31.9]).unwrap(),
+            "EPSG:4490"
+        );
+        assert_eq!(
+            resolve_xyz_output_crs(Some("AUTO_UTM"), [117.2, 31.8, 117.3, 31.9]).unwrap(),
+            "EPSG:32650"
+        );
+        assert_eq!(
+            resolve_xyz_output_crs(Some("AUTO_UTM"), [151.1, -33.9, 151.3, -33.8]).unwrap(),
+            "EPSG:32756"
+        );
+        assert_eq!(
+            resolve_xyz_output_crs(Some("EPSG:32649"), [110.0, 30.0, 110.1, 30.1]).unwrap(),
+            "EPSG:32649"
+        );
+        assert!(
+            resolve_xyz_output_crs(Some("AUTO_UTM"), [0.0, 85.0, 1.0, 86.0])
+                .unwrap_err()
+                .contains("XYZ_UNSUPPORTED_OUTPUT_CRS")
+        );
+        assert!(
+            resolve_xyz_output_crs(Some("EPSG:999999"), [117.2, 31.8, 117.3, 31.9])
+                .unwrap_err()
+                .contains("XYZ_UNSUPPORTED_OUTPUT_CRS")
+        );
+
+        // Overlay validation & URL routing
+        assert_eq!(normalize_xyz_overlay_source(None).unwrap(), None);
+        assert_eq!(normalize_xyz_overlay_source(Some("none")).unwrap(), None);
+        assert_eq!(
+            normalize_xyz_overlay_source(Some("GAODE_LABELS")).unwrap(),
+            Some("gaode_labels".to_owned())
+        );
+        assert!(normalize_xyz_overlay_source(Some("bad_overlay"))
+            .unwrap_err()
+            .contains("XYZ_UNSUPPORTED_OVERLAY_SOURCE"));
+        assert!(xyz_overlay_is_gcj02("gaode_labels"));
+        assert!(!xyz_overlay_is_gcj02("tianditu_cia"));
+
+        let gaode_ov_url = build_xyz_overlay_url("gaode_labels", 12, 100, 200, "").unwrap();
+        assert!(
+            gaode_ov_url.contains("webst0"),
+            "must use transparent webst0 host: {gaode_ov_url}"
+        );
+        assert!(gaode_ov_url.contains("style=8"));
+
+        let tdt_cia_url = build_xyz_overlay_url("tianditu_cia", 12, 100, 200, "tk+1").unwrap();
+        assert!(tdt_cia_url.contains("cia_w/wmts") && tdt_cia_url.contains("LAYER=cia"));
+        let tdt_cva_url = build_xyz_overlay_url("tianditu_cva", 12, 100, 200, "tk+1").unwrap();
+        assert!(tdt_cva_url.contains("cva_w/wmts") && tdt_cva_url.contains("LAYER=cva"));
+        let esri_ov_url = build_xyz_overlay_url("esri_labels", 12, 100, 200, "").unwrap();
+        assert!(esri_ov_url.ends_with("/World_Boundaries_and_Places/MapServer/tile/12/200/100"));
+        let carto_ov_url = build_xyz_overlay_url("carto_labels", 12, 100, 200, "").unwrap();
+        assert!(carto_ov_url.contains("basemaps.cartocdn.com/light_only_labels/12/100/200.png"));
+
+        // Invalid output_crs / overlay_source fails closed on execute_open_geodata_query
+        let tmp = std::env::temp_dir().join(format!("xyz_bad_crs_ovl_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let err_crs = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some("osm:10:mosaic:gtiff".to_owned()),
+                bbox: Some([117.25, 31.85, 117.26, 31.86]),
+                output_crs: Some("EPSG:99999".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect_err("invalid output_crs must fail closed");
+        assert!(err_crs.contains("XYZ_UNSUPPORTED_OUTPUT_CRS"));
+
+        let err_ovl = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some("osm:10:mosaic:gtiff".to_owned()),
+                bbox: Some([117.25, 31.85, 117.26, 31.86]),
+                overlay_source: Some("unknown_layer".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect_err("invalid overlay_source must fail closed");
+        assert!(err_ovl.contains("XYZ_UNSUPPORTED_OVERLAY_SOURCE"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unit_xyz_loopback_overlay_composite_and_output_crs_warp_and_zip_guard() {
+        let _ov_test_lock = TEST_OVERLAY_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::io::{Read, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let gis = discover_native_gis_engine();
+        if !gis.is_discovered() {
+            return;
+        }
+        // Construct a minimal valid 1x1-scaled PNG via insar-gis? Even better: generate tiny valid 256x256 PNG tiles!
+        fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+            use flate2::{write::ZlibEncoder, Compression, Crc};
+            use std::io::Write;
+            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            for _ in 0..256 {
+                raw_rows.push(0);
+                for _ in 0..256 {
+                    raw_rows.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw_rows).unwrap();
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let push_chunk = |dest: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+                dest.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                dest.extend_from_slice(tag);
+                dest.extend_from_slice(body);
+                let mut crc = Crc::new();
+                crc.update(tag);
+                crc.update(body);
+                dest.extend_from_slice(&crc.sum().to_be_bytes());
+            };
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&256u32.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&256u32.to_be_bytes());
+            ihdr[8] = 8;
+            ihdr[9] = 6;
+            push_chunk(&mut out, b"IHDR", &ihdr);
+            push_chunk(&mut out, b"IDAT", &idat);
+            push_chunk(&mut out, b"IEND", &[]);
+            out
+        }
+
+        let base_png = make_solid_png(20, 40, 220, 255);
+        let ov_png = make_solid_png(240, 200, 10, 128);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = stream_res {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let body: &[u8] = if req_txt.contains("/ovl/") {
+                        if req_txt.contains("/404/") {
+                            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes());
+                            continue;
+                        }
+                        &ov_png
+                    } else {
+                        &base_png
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("xyz_crs_ovl_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"proxy_enabled":false,"proxy_url":"","test_loopback":true}"#,
+        )
+        .unwrap();
+
+        struct TestOverlayOverrideGuard;
+        impl Drop for TestOverlayOverrideGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let _ov_override_guard = TestOverlayOverrideGuard;
+        {
+            let mut g = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock().unwrap();
+            *g = Some(format!("http://{addr}/ovl/{{z}}/{{x}}/{{y}}.png"));
+        }
+
+        // 1. Stitched GeoTIFF with overlay + EPSG:4326 reprojection
+        let out_4326_dir = root.join("stitched_4326_ovl");
+        let res_4326 = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/base/{{z}}/{{x}}/{{y}}.png:13:mosaic:gtiff:DEFLATE:nopyramids:wgs84"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(out_4326_dir.to_string_lossy().to_string()),
+                output_crs: Some("EPSG:4326".to_owned()),
+                overlay_source: if discover_native_gis_engine().is_discovered() {
+                    Some("esri_labels".to_owned())
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+        )
+        .expect("stitched 4326 with overlay");
+        assert_eq!(res_4326["ok"], true);
+        assert_eq!(res_4326["crs"], "EPSG:4326");
+        assert_eq!(res_4326["requested_output_crs"], "EPSG:4326");
+        assert_eq!(res_4326["source_tiles_crs"], "EPSG:3857");
+        assert_eq!(res_4326["overlay_source"], "esri_labels");
+        assert!(res_4326["overlay_composited_tiles"].as_u64().unwrap() >= 1);
+        let tif_4326 = PathBuf::from(res_4326["mosaic_geotiff_path"].as_str().unwrap());
+        let inspected = gis
+            .inspect_raster_source(&tif_4326.to_string_lossy())
+            .unwrap();
+        assert!(inspected["metadata"]["crs"]
+            .as_str()
+            .unwrap_or("")
+            .contains("WGS 84"));
+
+        // 2. Streaming PMTiles with overlay_source + requested EPSG:4326 stays EPSG:3857
+        let out_pmt_dir = root.join("pmtiles_ovl");
+        let res_pmt = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/base/{{z}}/{{x}}/{{y}}.png:13:nomosaic:pmtiles:DEFLATE:nopyramids:wgs84"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(out_pmt_dir.to_string_lossy().to_string()),
+                output_crs: Some("EPSG:4326".to_owned()),
+                overlay_source: if discover_native_gis_engine().is_discovered() {
+                    Some("esri_labels".to_owned())
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+        )
+        .expect("pmtiles with overlay");
+        assert_eq!(res_pmt["ok"], true);
+        assert_eq!(res_pmt["crs"], "EPSG:3857", "PMTiles must keep EPSG:3857");
+        assert!(res_pmt["overlay_composited_tiles"].as_u64().unwrap() >= 1);
+        assert!(PathBuf::from(res_pmt["pmtiles_path"].as_str().unwrap()).is_file());
+
+        // 3. ZIP format even with mosaic mode stays EPSG:3857
+        let out_zip_dir = root.join("zip_crs_guard");
+        let res_zip = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/base/{{z}}/{{x}}/{{y}}.png:13:mosaic:zip:DEFLATE:nopyramids:wgs84"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(out_zip_dir.to_string_lossy().to_string()),
+                output_crs: Some("EPSG:4326".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("zip keeps EPSG:3857");
+        assert_eq!(res_zip["crs"], "EPSG:3857");
+
+        // 4. Overlay 404 skips cleanly without failing base tile downloads
+        {
+            let mut g = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock().unwrap();
+            *g = Some(format!("http://{addr}/ovl/404/{{z}}/{{x}}/{{y}}.png"));
+        }
+        let out_404_dir = root.join("overlay_404_skip");
+        let res_404 = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/base/{{z}}/{{x}}/{{y}}.png:13:nomosaic:gtiff:DEFLATE:nopyramids:wgs84"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(out_404_dir.to_string_lossy().to_string()),
+                overlay_source: if discover_native_gis_engine().is_discovered() {
+                    Some("esri_labels".to_owned())
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
+        )
+        .expect("404 overlay must not fail base tile");
+        assert_eq!(res_404["ok"], true);
+        assert_eq!(res_404["failed_tile_count"], 0);
+        assert_eq!(res_404["overlay_composited_tiles"], 0);
+        assert!(res_404["overlay_skipped_tiles"].as_u64().unwrap() >= 1);
+
+        drop(_ov_override_guard);
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit_tianditu_multi_key_pool_rotation_and_custom_headers_validation_and_redaction() {
+        let _ov_test_lock = TEST_OVERLAY_OVERRIDE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use std::io::{Read, Write};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        // 1. Multi-key parser & network-settings resolution
+        assert_eq!(
+            parse_tianditu_tokens(" tk1 , tk2 ; tk1 \n tk3\r\n  "),
+            vec!["tk1".to_owned(), "tk2".to_owned(), "tk3".to_owned()]
+        );
+        let dir = std::env::temp_dir().join(format!("tdt_pool_hdrs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"proxy_enabled":false,"proxy_url":"","tianditu_tokens":["tk_arr_1"],"tianditu_token":"tk_a, tk_b\ntk_arr_1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_tianditu_tokens(&dir),
+            vec!["tk_arr_1".to_owned(), "tk_a".to_owned(), "tk_b".to_owned()]
+        );
+        assert_eq!(resolve_tianditu_token(&dir), "tk_arr_1");
+
+        // 2. Pool round-robin, cooldown, exhaustion, and all-exhausted termination
+        let pool = TiandituTokenPool::new(vec!["k0".to_owned(), "k1".to_owned()]);
+        let (i0, _) = pool.next_token().unwrap();
+        let (i1, _) = pool.next_token().unwrap();
+        assert_ne!(i0, i1);
+        pool.mark_exhausted(i0);
+        assert!(pool.has_healthy_alternative(i0));
+        let (only_left, k_left) = pool.next_token().unwrap();
+        assert_eq!(only_left, i1);
+        assert_eq!(k_left, "k1");
+        pool.mark_rate_limited(i1, Duration::from_secs(60));
+        assert!(!pool.has_healthy_alternative(i1));
+        assert!(pool.next_token().is_none());
+
+        // 3. Custom header validation guardrails
+        let mut bad_hop = std::collections::BTreeMap::new();
+        bad_hop.insert("Host".to_owned(), "evil.com".to_owned());
+        assert!(validate_custom_tile_headers(Some(&bad_hop))
+            .unwrap_err()
+            .contains("XYZ_INVALID_CUSTOM_HEADER"));
+
+        let mut bad_crlf = std::collections::BTreeMap::new();
+        bad_crlf.insert("X-Test".to_owned(), "ok\r\nEvil: 1".to_owned());
+        assert!(validate_custom_tile_headers(Some(&bad_crlf))
+            .unwrap_err()
+            .contains("XYZ_INVALID_CUSTOM_HEADER"));
+
+        let mut too_many = std::collections::BTreeMap::new();
+        for n in 0..13 {
+            too_many.insert(format!("X-H-{n}"), "1".to_owned());
+        }
+        assert!(validate_custom_tile_headers(Some(&too_many))
+            .unwrap_err()
+            .contains("XYZ_INVALID_CUSTOM_HEADER"));
+
+        // Non-custom source with custom_headers fails closed before creating output_dir
+        let mut ok_hdrs = std::collections::BTreeMap::new();
+        ok_hdrs.insert(
+            "Authorization".to_owned(),
+            "Bearer secret-xyz-999".to_owned(),
+        );
+        ok_hdrs.insert(
+            "Referer".to_owned(),
+            "https://tiles.example.org/".to_owned(),
+        );
+        let non_custom_out = dir.join("should_not_exist");
+        let err_non_custom = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some("osm:13:nomosaic:gtiff".to_owned()),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(non_custom_out.to_string_lossy().to_string()),
+                custom_headers: Some(ok_hdrs.clone()),
+                ..Default::default()
+            },
+        )
+        .expect_err("built-in source must reject custom_headers");
+        assert!(err_non_custom.contains("XYZ_INVALID_CUSTOM_HEADER"));
+        assert!(!non_custom_out.exists());
+
+        // 4. Loopback test verifying custom_headers sent to custom base tiles, NEVER forwarded to overlay, and zero secret leak in manifest
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82".to_vec();
+        let captured_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_bg = Arc::clone(&captured_requests);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = stream_res {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let raw_req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    cap_bg.lock().unwrap().push(raw_req.clone());
+                    let is_base = raw_req.contains("/base/");
+                    let authorized = raw_req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer secret-xyz-999");
+                    if is_base && !authorized {
+                        let hdr = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes());
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&png_bytes);
+                    }
+                }
+            }
+        });
+
+        struct OvResetGuard;
+        impl Drop for OvResetGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let _ov_reset = OvResetGuard;
+        {
+            let mut g = TEST_OVERLAY_URL_TEMPLATE_OVERRIDE.lock().unwrap();
+            *g = Some(format!("http://{addr}/ovl/{{z}}/{{x}}/{{y}}.png"));
+        }
+
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"mode":"direct","test_loopback":true}"#,
+        )
+        .unwrap();
+        let custom_out = dir.join("custom_with_headers");
+        let custom_res = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/base/{{z}}/{{x}}/{{y}}.png:13:nomosaic:gtiff:DEFLATE:nopyramids:wgs84"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(custom_out.to_string_lossy().to_string()),
+                overlay_source: if discover_native_gis_engine().is_discovered() {
+                    Some("esri_labels".to_owned())
+                } else {
+                    None
+                },
+                custom_headers: Some(ok_hdrs),
+                ..Default::default()
+            },
+        )
+        .expect("custom xyz_tiles with headers");
+        assert_eq!(custom_res["ok"], true);
+        let header_names: Vec<String> =
+            serde_json::from_value(custom_res["custom_header_names"].clone()).unwrap();
+        assert_eq!(
+            header_names,
+            vec!["Authorization".to_owned(), "Referer".to_owned()]
+        );
+        let manifest_txt = fs::read_to_string(custom_out.join("tiles_manifest.json")).unwrap();
+        assert!(
+            !manifest_txt.contains("secret-xyz-999"),
+            "manifest must NEVER store header secret value"
+        );
+        assert!(manifest_txt.contains("Authorization"));
+
+        let reqs = captured_requests.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| r.contains("/base/")
+            && r.to_ascii_lowercase()
+                .contains("authorization: bearer secret-xyz-999")));
+        assert!(
+            reqs.iter()
+                .filter(|r| r.contains("/ovl/"))
+                .all(|r| !r.to_ascii_lowercase().contains("secret-xyz-999")),
+            "overlay host MUST NOT receive custom headers!"
+        );
+
+        drop(_ov_reset);
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_structural_validators_reject_truncated_tiff_and_zip_and_accept_valid_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_p3_struct_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Truncated TIFF: valid classic II*\0 magic, IFD points past EOF -> rejected
+        let bad_tif = dir.join("trunc.tif");
+        let mut tbytes = vec![0x49, 0x49, 0x2A, 0x00, 8, 0, 0, 0];
+        tbytes.extend_from_slice(&[0u8; 8]); // 16 bytes, claims IFD with huge/zero count or truncated
+        fs::write(&bad_tif, &tbytes).unwrap();
+        assert!(existing_valid_science_file_bytes(&bad_tif).is_none());
+
+        // 2. Fake TIFF with valid magic & valid IFD whose strip byte range overflows EOF -> rejected
+        let oob_tif = dir.join("oob_strip.tif");
+        let mut ob = Vec::new();
+        ob.extend_from_slice(b"II*\0");
+        ob.extend_from_slice(&8u32.to_le_bytes()); // IFD at offset 8
+        ob.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+                                                   // Tag 273 StripOffsets (LONG, count=1, value=100)
+        ob.extend_from_slice(&273u16.to_le_bytes());
+        ob.extend_from_slice(&4u16.to_le_bytes());
+        ob.extend_from_slice(&1u32.to_le_bytes());
+        ob.extend_from_slice(&100u32.to_le_bytes());
+        // Tag 279 StripByteCounts (LONG, count=1, value=500 -> end 600 > len 120)
+        ob.extend_from_slice(&279u16.to_le_bytes());
+        ob.extend_from_slice(&4u16.to_le_bytes());
+        ob.extend_from_slice(&1u32.to_le_bytes());
+        ob.extend_from_slice(&500u32.to_le_bytes());
+        ob.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        ob.resize(120, 0);
+        fs::write(&oob_tif, &ob).unwrap();
+        assert!(existing_valid_science_file_bytes(&oob_tif).is_none());
+
+        // 2b. TIFF with valid strips but missing ImageWidth(256)/ImageLength(257) -> rejected
+        let no_dims_tif = dir.join("no_dims_strip.tif");
+        ob[30..34].copy_from_slice(&20u32.to_le_bytes()); // Tag 279 value = 20 (offset 100 + 20 = 120 <= 120)
+        fs::write(&no_dims_tif, &ob).unwrap();
+        assert!(existing_valid_science_file_bytes(&no_dims_tif).is_none());
+
+        // Valid minimal TIFF with ImageWidth(256)=2, ImageLength(257)=2, Strip [100..120) -> accepted
+        let ok_tif = dir.join("ok_strip.tif");
+        let mut ok_bytes = Vec::new();
+        ok_bytes.extend_from_slice(b"II*\0");
+        ok_bytes.extend_from_slice(&8u32.to_le_bytes());
+        ok_bytes.extend_from_slice(&4u16.to_le_bytes());
+        for (tag, val) in [(256u16, 2u32), (257, 2), (273, 100), (279, 20)] {
+            ok_bytes.extend_from_slice(&tag.to_le_bytes());
+            ok_bytes.extend_from_slice(&4u16.to_le_bytes());
+            ok_bytes.extend_from_slice(&1u32.to_le_bytes());
+            ok_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        ok_bytes.extend_from_slice(&0u32.to_le_bytes());
+        ok_bytes.resize(120, 0);
+        fs::write(&ok_tif, &ok_bytes).unwrap();
+        assert_eq!(existing_valid_science_file_bytes(&ok_tif), Some(120));
+
+        // 3. Truncated ZIP vs valid ZIP
+        let bad_zip = dir.join("trunc.zip");
+        fs::write(
+            &bad_zip,
+            b"PK\x03\x04truncated_payload_without_eocd_marker_12345",
+        )
+        .unwrap();
+        assert!(existing_valid_science_file_bytes(&bad_zip).is_none());
+
+        let good_zip = dir.join("ok.zip");
+        {
+            use std::io::Write;
+            let f = fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("a.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"hello").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(existing_valid_science_file_bytes(&good_zip).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_outer_entry_redline1_zero_dir_and_whu_clcd_years_and_sizes() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_p3_outer_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let non_existing_out = dir.join("should_not_exist_dir");
+
+        // Redline #1: unsupported tool_name rejects before creating directory
+        let bad_tool_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "whu_clcd".to_owned(),
+                bbox: Some([116.8, 31.4, 117.7, 32.2]),
+                start_date: Some("2020-01-01".to_owned()),
+                end_date: Some("2025-12-31".to_owned()),
+                tool_name: Some("unsupported_action".to_owned()),
+                output_path: Some(non_existing_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(bad_tool_err.contains("OPEN_GEODATA_UNSUPPORTED_TOOL"));
+        assert!(
+            !non_existing_out.exists(),
+            "Redline #1: rejection must leave 0 dirs"
+        );
+
+        // Redline #1: bogus CLCD year 1987 in download mode rejects with 0 dirs created
+        let bogus_year_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "whu_clcd".to_owned(),
+                bbox: Some([116.8, 31.4, 117.7, 32.2]),
+                start_date: Some("1986-01-01".to_owned()),
+                end_date: Some("1989-12-31".to_owned()),
+                keyword: Some("download".to_owned()),
+                output_path: Some(non_existing_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(bogus_year_err.contains("OPEN_GEODATA_NO_ITEMS"));
+        assert!(
+            !non_existing_out.exists(),
+            "Redline #1: no items must leave 0 dirs"
+        );
+
+        // WHU CLCD 1985..1992 emits ONLY 1992, 1991, 1990, 1985 (zero 1986..=1989) with byte sizes
+        let clcd = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "whu_clcd".to_owned(),
+                bbox: Some([116.8, 31.4, 117.7, 32.2]),
+                start_date: Some("1985-01-01".to_owned()),
+                end_date: Some("1992-12-31".to_owned()),
+                keyword: Some("search".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("whu_clcd 1985..1992 search");
+        let years: Vec<i64> = clcd["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["year"].as_i64().unwrap())
+            .collect();
+        assert_eq!(years, vec![1992, 1991, 1990, 1985]);
+        assert_eq!(clcd["items"][0]["file_size_bytes"], json!(822_208_829));
+        assert_eq!(clcd["items"][0]["file_size_remote"], json!(822_208_829));
+
+        // Direct proxy_enabled:false returns None for GDAL proxy
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"proxy_enabled": false}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_geodata_http_proxy_for_gdal(&dir), None);
+        fs::write(
+            dir.join("network-settings.json"),
+            r#"{"proxy_enabled": true, "proxy_url": "http://127.0.0.1:7897"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_geodata_http_proxy_for_gdal(&dir).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_review_remediation_negative_tests() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_p3_neg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Outer entrypoint with unsupported dataset leaves ZERO open_geodata dir
+        let err_unknown = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "nonexistent_dataset_xyz".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err_unknown.contains("UNSUPPORTED_OPEN_GEODATA_DATASET"),
+            "got: {err_unknown}"
+        );
+        assert!(
+            !dir.join("open_geodata").exists(),
+            "Redline #1: outer entrypoint must not create app_data_dir/open_geodata eagerly"
+        );
+
+        // 2. TIFF with valid IFD width/height tags (256/257) but NO strip/tile chunk tags must be rejected
+        let tiff_no_chunks = dir.join("header_only_no_chunks.tif");
+        {
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(b"II*\0");
+            tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+            tiff.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+                                                         // Tag 256 (ImageWidth = 16)
+            tiff.extend_from_slice(&256u16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&16u32.to_le_bytes());
+            // Tag 257 (ImageLength = 16)
+            tiff.extend_from_slice(&257u16.to_le_bytes());
+            tiff.extend_from_slice(&4u16.to_le_bytes());
+            tiff.extend_from_slice(&1u32.to_le_bytes());
+            tiff.extend_from_slice(&16u32.to_le_bytes());
+            tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            tiff.resize(128, 0);
+            fs::write(&tiff_no_chunks, &tiff).unwrap();
+        }
+        let mut f_tif = fs::File::open(&tiff_no_chunks).unwrap();
+        let tif_err = validate_open_science_file_by_path(&mut f_tif, &tiff_no_chunks).unwrap_err();
+        assert!(
+            tif_err.contains("TIFF") || tif_err.contains("CHUNK"),
+            "header-only TIFF without strip/tile chunk tables must be rejected, got: {tif_err}"
+        );
+
+        // 3. Multi-message GRIB2 with valid msg1 + truncated msg2 must be rejected
+        let grib_multi_trunc = dir.join("multi_trunc.grib2");
+        {
+            let mut grib = Vec::new();
+            // Message 1: valid 24-byte GRIB2 ending in "7777"
+            grib.extend_from_slice(b"GRIB\x00\x00\x00\x02");
+            grib.extend_from_slice(&24u64.to_be_bytes());
+            grib.extend_from_slice(&[0u8; 4]);
+            grib.extend_from_slice(b"7777");
+            // Message 2: claims 64 bytes but truncated after 24
+            grib.extend_from_slice(b"GRIB\x00\x00\x00\x02");
+            grib.extend_from_slice(&64u64.to_be_bytes());
+            grib.extend_from_slice(&[0u8; 8]);
+            fs::write(&grib_multi_trunc, &grib).unwrap();
+        }
+        let mut f_grib = fs::File::open(&grib_multi_trunc).unwrap();
+        let grib_err =
+            validate_open_science_file_by_path(&mut f_grib, &grib_multi_trunc).unwrap_err();
+        assert!(
+            grib_err.contains("TRUNCATED_GRIB2"),
+            "truncated second GRIB2 message must fail, got: {grib_err}"
+        );
+
+        // 4. aws_sentinel1_grd & usgs_earthquake reject invalid bbox before any network call
+        let s1_bad_bb = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                bbox: Some([118.0, 31.5, 117.0, 32.0]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(s1_bad_bb.contains("INVALID_BBOX"), "got: {s1_bad_bb}");
+
+        let eq_bad_bb = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "usgs_earthquake".to_owned(),
+                bbox: Some([f64::NAN, 31.5, 117.5, 32.0]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(eq_bad_bb.contains("INVALID_BBOX"), "got: {eq_bad_bb}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_hardened_validators_and_scoping_negative_tests() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_p3_harden_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. format_aoi_scope_tag distinguishes sub-rounding IEEE-754 differences
+        let tag_a = format_aoi_scope_tag([117.10001, 31.80001, 117.20001, 31.90001]);
+        let tag_b = format_aoi_scope_tag([117.10002, 31.80002, 117.20002, 31.90002]);
+        assert_ne!(
+            tag_a, tag_b,
+            "sub-4-decimal AOI coordinates must produce distinct scope tags"
+        );
+
+        // 2a. TIFF with zero-length StripByteCounts (cnt=0) must be rejected
+        let zero_chunk_tif = dir.join("zero_chunk.tif");
+        {
+            let mut ob = Vec::new();
+            ob.extend_from_slice(b"II*\0");
+            ob.extend_from_slice(&8u32.to_le_bytes());
+            ob.extend_from_slice(&2u16.to_le_bytes());
+            ob.extend_from_slice(&273u16.to_le_bytes());
+            ob.extend_from_slice(&4u16.to_le_bytes());
+            ob.extend_from_slice(&1u32.to_le_bytes());
+            ob.extend_from_slice(&100u32.to_le_bytes());
+            ob.extend_from_slice(&279u16.to_le_bytes());
+            ob.extend_from_slice(&4u16.to_le_bytes());
+            ob.extend_from_slice(&1u32.to_le_bytes());
+            ob.extend_from_slice(&0u32.to_le_bytes());
+            ob.extend_from_slice(&0u32.to_le_bytes());
+            ob.resize(128, 0);
+            fs::write(&zero_chunk_tif, &ob).unwrap();
+        }
+        let mut f_zc = fs::File::open(&zero_chunk_tif).unwrap();
+        assert!(validate_open_science_file_by_path(&mut f_zc, &zero_chunk_tif).is_err());
+
+        // 2b. TIFF with unknown field type (99) on StripOffsets must be rejected
+        let bad_ty_tif = dir.join("bad_ty.tif");
+        {
+            let mut ob = Vec::new();
+            ob.extend_from_slice(b"II*\0");
+            ob.extend_from_slice(&8u32.to_le_bytes());
+            ob.extend_from_slice(&2u16.to_le_bytes());
+            ob.extend_from_slice(&273u16.to_le_bytes());
+            ob.extend_from_slice(&99u16.to_le_bytes());
+            ob.extend_from_slice(&1u32.to_le_bytes());
+            ob.extend_from_slice(&100u32.to_le_bytes());
+            ob.extend_from_slice(&279u16.to_le_bytes());
+            ob.extend_from_slice(&99u16.to_le_bytes());
+            ob.extend_from_slice(&1u32.to_le_bytes());
+            ob.extend_from_slice(&20u32.to_le_bytes());
+            ob.extend_from_slice(&0u32.to_le_bytes());
+            ob.resize(128, 0);
+            fs::write(&bad_ty_tif, &ob).unwrap();
+        }
+        let mut f_bt = fs::File::open(&bad_ty_tif).unwrap();
+        let bt_err = validate_open_science_file_by_path(&mut f_bt, &bad_ty_tif).unwrap_err();
+        assert!(bt_err.contains("INVALID_TIFF_FIELD_TYPE"), "got: {bt_err}");
+
+        // 3. Fake 64-byte NetCDF CDF and truncated HDF5 EOF address must fail
+        let fake_nc = dir.join("fake_nc.nc");
+        let mut nc_bytes = vec![0xAAu8; 64];
+        nc_bytes[..4].copy_from_slice(b"CDF\x01");
+        fs::write(&fake_nc, &nc_bytes).unwrap();
+        let mut f_nc = fs::File::open(&fake_nc).unwrap();
+        assert!(validate_open_science_file_by_path(&mut f_nc, &fake_nc).is_err());
+
+        let trunc_h5 = dir.join("trunc_eof.h5");
+        let mut h5_bytes = vec![0u8; 128];
+        h5_bytes[..8].copy_from_slice(b"\x89HDF\r\n\x1a\n");
+        h5_bytes[8] = 0; // version 0
+        h5_bytes[13] = 8; // size_of_offsets
+        h5_bytes[14] = 8; // size_of_lengths
+        h5_bytes[40..48].copy_from_slice(&4096u64.to_le_bytes()); // eof_addr = 4096 > 128
+        fs::write(&trunc_h5, &h5_bytes).unwrap();
+        let mut f_h5 = fs::File::open(&trunc_h5).unwrap();
+        let h5_err = validate_open_science_file_by_path(&mut f_h5, &trunc_h5).unwrap_err();
+        assert!(h5_err.contains("TRUNCATED_HDF5_DATA"), "got: {h5_err}");
+
+        // 4. ZIP with CD magic PK\x01\x02 but missing local PK\x03\x04 must fail
+        let bad_local_zip = dir.join("bad_local.zip");
+        {
+            let mut zb = Vec::new();
+            zb.extend_from_slice(b"PK\x03\x04");
+            zb.resize(30, 0);
+            zb.extend_from_slice(&[0u8; 30]); // offset 30..60 has invalid local header bytes (all zero)
+            let cd_off = zb.len() as u32;
+            let mut cd = [0u8; 46];
+            cd[0..4].copy_from_slice(b"PK\x01\x02");
+            cd[42..46].copy_from_slice(&30u32.to_le_bytes()); // local_header_offset = 30 -> zeros instead of PK\x03\x04
+            zb.extend_from_slice(&cd);
+            let cd_len = cd.len() as u32;
+            // Restore bytes 0..4 to PK\x03\x04 so outer header check passes while entry 0 LFH fails
+            zb[0..4].copy_from_slice(b"PK\x03\x04");
+            let mut eocd = [0u8; 22];
+            eocd[0..4].copy_from_slice(b"PK\x05\x06");
+            eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+            eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+            eocd[12..16].copy_from_slice(&cd_len.to_le_bytes());
+            eocd[16..20].copy_from_slice(&cd_off.to_le_bytes());
+            zb.extend_from_slice(&eocd);
+            fs::write(&bad_local_zip, &zb).unwrap();
+        }
+        let mut f_zip = fs::File::open(&bad_local_zip).unwrap();
+        let zip_err = validate_open_science_file_by_path(&mut f_zip, &bad_local_zip).unwrap_err();
+        assert!(
+            zip_err.contains("INVALID_ZIP_LOCAL_HEADER_MAGIC"),
+            "got: {zip_err}"
+        );
+
+        // 5. Truncated .tar and .tar.gz must fail; valid .tar and .tar.gz must succeed
+        let bad_tar = dir.join("bad.tar");
+        fs::write(&bad_tar, vec![0xAAu8; 1024]).unwrap();
+        let mut f_btar = fs::File::open(&bad_tar).unwrap();
+        assert!(validate_open_science_file_by_path(&mut f_btar, &bad_tar).is_err());
+
+        let good_tar = dir.join("good.tar");
+        {
+            let mut tar_buf = Vec::new();
+            let mut hdr = [0u8; 512];
+            hdr[..5].copy_from_slice(b"a.txt");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(b"00000000005\0");
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let chk_fmt = format!("{csum:06o}\0 ");
+            hdr[148..156].copy_from_slice(chk_fmt.as_bytes());
+            tar_buf.extend_from_slice(&hdr);
+            let mut data_blk = [0u8; 512];
+            data_blk[..5].copy_from_slice(b"hello");
+            tar_buf.extend_from_slice(&data_blk);
+            tar_buf.extend_from_slice(&[0u8; 1024]);
+            fs::write(&good_tar, &tar_buf).unwrap();
+
+            let good_tgz = dir.join("good.tar.gz");
+            {
+                let f = fs::File::create(&good_tgz).unwrap();
+                let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+                enc.write_all(&tar_buf).unwrap();
+                enc.finish().unwrap();
+            }
+            let mut f_gtgz = fs::File::open(&good_tgz).unwrap();
+            assert!(validate_open_science_file_by_path(&mut f_gtgz, &good_tgz).is_ok());
+
+            // Truncated .tar.gz (chop off trailer) must fail
+            let mut truncated_tgz = fs::read(&good_tgz).unwrap();
+            truncated_tgz.truncate(truncated_tgz.len() / 2);
+            let bad_tgz = dir.join("bad.tar.gz");
+            fs::write(&bad_tgz, &truncated_tgz).unwrap();
+            let mut f_btgz = fs::File::open(&bad_tgz).unwrap();
+            assert!(validate_open_science_file_by_path(&mut f_btgz, &bad_tgz).is_err());
+        }
+        let mut f_gtar = fs::File::open(&good_tar).unwrap();
+        assert!(validate_open_science_file_by_path(&mut f_gtar, &good_tar).is_ok());
+
+        // 6. xyz_satellite_tiles with inverted bbox rejects before creating out_dir
+        let xyz_out = dir.join("xyz_should_not_exist");
+        let xyz_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                bbox: Some([118.0, 31.5, 117.0, 32.0]),
+                output_path: Some(xyz_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(xyz_err.contains("INVALID_BBOX"), "got: {xyz_err}");
+        assert!(!xyz_out.exists());
+
+        // 7. GFS HTTP 206 / Content-Range strict check
+        assert!(verify_gfs_range_response(
+            reqwest::StatusCode::OK,
+            Some("bytes 0-99/100"),
+            0,
+            Some(99),
+        )
+        .is_err());
+        assert!(
+            verify_gfs_range_response(reqwest::StatusCode::PARTIAL_CONTENT, None, 0, Some(99),)
+                .is_err()
+        );
+        assert!(verify_gfs_range_response(
+            reqwest::StatusCode::PARTIAL_CONTENT,
+            Some("bytes 0-50/1000"),
+            0,
+            Some(99),
+        )
+        .is_err());
+        assert_eq!(
+            verify_gfs_range_response(
+                reqwest::StatusCode::PARTIAL_CONTENT,
+                Some("bytes 100-199/1000"),
+                100,
+                Some(199),
+            )
+            .unwrap(),
+            100
+        );
+
+        // 8. Cyclic TIFF IFD self-loop must fail with INVALID_TIFF_IFD_CYCLE
+        let cyclic_tiff = dir.join("cyclic.tif");
+        {
+            let mut b = vec![0u8; 40];
+            b[0..4].copy_from_slice(&[0x49, 0x49, 0x2A, 0x00]);
+            b[4..8].copy_from_slice(&8u32.to_le_bytes());
+            b[8..10].copy_from_slice(&2u16.to_le_bytes());
+            b[10..12].copy_from_slice(&273u16.to_le_bytes());
+            b[12..14].copy_from_slice(&4u16.to_le_bytes());
+            b[14..18].copy_from_slice(&1u32.to_le_bytes());
+            b[18..22].copy_from_slice(&36u32.to_le_bytes());
+            b[22..24].copy_from_slice(&279u16.to_le_bytes());
+            b[24..26].copy_from_slice(&4u16.to_le_bytes());
+            b[26..30].copy_from_slice(&1u32.to_le_bytes());
+            b[30..34].copy_from_slice(&4u32.to_le_bytes());
+            b[34..38].copy_from_slice(&8u32.to_le_bytes()); // next_ifd points back to offset 8!
+            fs::write(&cyclic_tiff, &b).unwrap();
+            let mut f = fs::File::open(&cyclic_tiff).unwrap();
+            let err = validate_tiff_structure_file(&mut f).unwrap_err();
+            assert!(err.contains("INVALID_TIFF_IFD_CYCLE"), "got: {err}");
+        }
+
+        // 9. ZIP claiming compressed_size past cd_offset must fail with INVALID_ZIP_MEMBER_DATA_BOUNDS
+        let oob_zip = dir.join("oob_member.zip");
+        {
+            let mut zb = Vec::new();
+            zb.extend_from_slice(b"PK\x03\x04");
+            zb.resize(30, 0);
+            let cd_off = zb.len() as u32;
+            let mut cd = [0u8; 46];
+            cd[0..4].copy_from_slice(b"PK\x01\x02");
+            cd[20..24].copy_from_slice(&500u32.to_le_bytes()); // comp_sz = 500 > cd_off
+            cd[42..46].copy_from_slice(&0u32.to_le_bytes());
+            zb.extend_from_slice(&cd);
+            let cd_len = cd.len() as u32;
+            let mut eocd = [0u8; 22];
+            eocd[0..4].copy_from_slice(b"PK\x05\x06");
+            eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+            eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+            eocd[12..16].copy_from_slice(&cd_len.to_le_bytes());
+            eocd[16..20].copy_from_slice(&cd_off.to_le_bytes());
+            zb.extend_from_slice(&eocd);
+            fs::write(&oob_zip, &zb).unwrap();
+            let mut f = fs::File::open(&oob_zip).unwrap();
+            let err = validate_zip_structure_file(&mut f).unwrap_err();
+            assert!(err.contains("INVALID_ZIP_MEMBER_DATA_BOUNDS"), "got: {err}");
+        }
+
+        // 10. NetCDF bogus version (CDF\x7f) & variable offset OOB fail; valid CDF\x01 passes
+        let bogus_nc = dir.join("bogus.nc");
+        {
+            let mut ncb = vec![0u8; 64];
+            ncb[0..4].copy_from_slice(b"CDF\x7f");
+            fs::write(&bogus_nc, &ncb).unwrap();
+            let mut f = fs::File::open(&bogus_nc).unwrap();
+            assert!(validate_open_science_file_by_path(&mut f, &bogus_nc).is_err());
+        }
+        let oob_nc = dir.join("oob_var.nc");
+        {
+            let mut ncb = Vec::new();
+            ncb.extend_from_slice(b"CDF\x01");
+            ncb.extend_from_slice(&0u32.to_be_bytes()); // numrecs = 0
+            ncb.extend_from_slice(&0u32.to_be_bytes()); // dim_list = ABSENT
+            ncb.extend_from_slice(&0u32.to_be_bytes());
+            ncb.extend_from_slice(&0u32.to_be_bytes()); // gatt_list = ABSENT
+            ncb.extend_from_slice(&0u32.to_be_bytes());
+            ncb.extend_from_slice(&0x0000_000Bu32.to_be_bytes()); // var_list = NC_VARIABLE
+            ncb.extend_from_slice(&1u32.to_be_bytes()); // 1 var
+            ncb.extend_from_slice(&1u32.to_be_bytes()); // name len = 1
+            ncb.extend_from_slice(b"v\0\0\0");
+            ncb.extend_from_slice(&0u32.to_be_bytes()); // ndims = 0 (non-record)
+            ncb.extend_from_slice(&0u32.to_be_bytes()); // vatt_list = ABSENT
+            ncb.extend_from_slice(&0u32.to_be_bytes());
+            ncb.extend_from_slice(&5u32.to_be_bytes()); // NC_FLOAT
+            ncb.extend_from_slice(&4096u32.to_be_bytes()); // vsize = 4096 > file_len!
+            ncb.extend_from_slice(&64u32.to_be_bytes()); // begin = 64
+            ncb.resize(68, 0);
+            fs::write(&oob_nc, &ncb).unwrap();
+            let mut f = fs::File::open(&oob_nc).unwrap();
+            let err = validate_open_science_file_by_path(&mut f, &oob_nc).unwrap_err();
+            assert!(err.contains("TRUNCATED_NETCDF_VAR_DATA"), "got: {err}");
+        }
+
+        // 11. TGZ with >64 MiB after TAR zero block must reject via TGZ_TRAILING_DATA_LIMIT_EXCEEDED
+        let huge_tail_tgz = dir.join("huge_tail.tar.gz");
+        {
+            use std::io::Write;
+            let mut tar_buf = Vec::new();
+            let mut hdr = [0u8; 512];
+            hdr[..5].copy_from_slice(b"a.txt");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(b"00000000000\0");
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|b| u32::from(*b)).sum();
+            hdr[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            tar_buf.extend_from_slice(&hdr);
+            tar_buf.extend_from_slice(&[0u8; 1024]);
+            let mut gz_enc = flate2::write::GzEncoder::new(
+                fs::File::create(&huge_tail_tgz).unwrap(),
+                flate2::Compression::fast(),
+            );
+            gz_enc.write_all(&tar_buf).unwrap();
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..65 {
+                gz_enc.write_all(&chunk).unwrap();
+            }
+            gz_enc.finish().unwrap();
+            let mut f = fs::File::open(&huge_tail_tgz).unwrap();
+            let err = validate_open_science_file_by_path(&mut f, &huge_tail_tgz).unwrap_err();
+            assert!(
+                err.contains("TGZ_TRAILING_DATA_LIMIT_EXCEEDED"),
+                "got: {err}"
+            );
+        }
+
+        // 12. Outer entrypoint rejects relative / ParentDir output_path before creating dirs
+        let rel_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "whu_clcd".to_owned(),
+                bbox: Some([117.0, 31.5, 117.5, 32.0]),
+                output_path: Some("relative/should_not_exist".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(rel_err.contains("INVALID_OUTPUT_PATH"), "got: {rel_err}");
+        assert!(!Path::new("relative/should_not_exist").exists());
+
+        // 13. aws_plan_download_dest enforces canonical asset filenames even when given same.tif
+        let same_tif = dir.join("same.tif");
+        let req_same = OpenGeodataQueryRequest {
+            dataset: "aws_sentinel1_grd".to_owned(),
+            output_path: Some(same_tif.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let p_vv =
+            aws_plan_download_dest(&dir, &req_same, "AWS_SENTINEL1_GRD", "SCENE_VV.tif").unwrap();
+        let p_vh =
+            aws_plan_download_dest(&dir, &req_same, "AWS_SENTINEL1_GRD", "SCENE_VH.tif").unwrap();
+        assert_ne!(p_vv, p_vh);
+        assert!(p_vv.ends_with("SCENE_VV.tif"));
+        assert!(p_vh.ends_with("SCENE_VH.tif"));
+
+        // 14. SSRF guard blocks private/loopback/metadata/non-HTTPS URLs
+        for evil in [
+            "http://example.com/a.tif",
+            "https://127.0.0.1/a.tif",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/a.tif",
+            "https://[::1]/a.tif",
+            "https://localhost/a.tif",
+        ] {
+            assert!(
+                validate_public_https_url_and_resolved_ips(evil, false, false).is_err(),
+                "SSRF must reject {evil}"
+            );
+        }
+
+        // 15. open_meteo_era5 rejects inverted dates & bad bbox before HTTP
+        let era_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "open_meteo_era5".to_owned(),
+                bbox: Some([117.0, 31.5, 117.5, 32.0]),
+                start_date: Some("2025-05-01".to_owned()),
+                end_date: Some("2025-04-01".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(era_err.contains("INVALID_DATE_RANGE"), "got: {era_err}");
+
+        // 16. execute_edl_manual_get enforces SSRF on initial URL and redirect Location hops
+        let edl_app_dir = dir.join("edl_ssrf");
+        fs::create_dir_all(&edl_app_dir).unwrap();
+        fs::write(
+            edl_app_dir.join("network-settings.json"),
+            r#"{"test_loopback":true}"#,
+        )
+        .unwrap();
+        let edl_client = build_edl_manual_redirect_client(&edl_app_dir).unwrap();
+        let dummy_auth = EarthdataAuthMaterials {
+            bearer: None,
+            basic: None,
+        };
+        let init_ssrf = execute_edl_manual_get(
+            &edl_app_dir,
+            &edl_client,
+            "http://169.254.169.254/latest/meta-data/",
+            &dummy_auth,
+            "AUTH_ERR",
+        )
+        .unwrap_err();
+        assert!(init_ssrf.contains("SSRF_BLOCKED"), "got: {init_ssrf}");
+
+        let edl_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let edl_addr = edl_listener.local_addr().unwrap();
+        let edl_srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = edl_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let redir_ssrf = execute_edl_manual_get(
+            &edl_app_dir,
+            &edl_client,
+            &format!("http://127.0.0.1:{}/redirect", edl_addr.port()),
+            &dummy_auth,
+            "AUTH_ERR",
+        )
+        .unwrap_err();
+        let _ = edl_srv.join();
+        assert!(redir_ssrf.contains("SSRF_BLOCKED"), "got: {redir_ssrf}");
+
+        // 17. maybe_record_geodata_download_task_on_service persists task_recorded=true with parent dir
+        //     even when request.output_path is a file path rewritten by canonical asset binding.
+        let rec_dir = dir.join("rec_parent");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let actual_file = rec_dir.join("SCENE_VV.tif");
+        fs::write(&actual_file, vec![1u8; 64]).unwrap();
+        let svc = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                dir.join("rec_store.sqlite"),
+            ),
+        );
+        svc.startup().expect("business_store startup");
+        let rec_req = OpenGeodataQueryRequest {
+            dataset: "aws_sentinel1_grd".to_owned(),
+            output_path: Some(rec_dir.join("custom.tif").to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let mut rec_res = json!({
+            "ok": true,
+            "dataset": "aws_sentinel1_grd",
+            "target_item_id": "SCENE_VV",
+            "downloaded_file": actual_file.to_string_lossy().to_string(),
+            "downloaded_bytes": 64
+        });
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &rec_req,
+            &mut rec_res,
+            Duration::from_millis(25),
+        );
+        assert_eq!(rec_res["task_recorded"], true, "got: {rec_res}");
+        let tid = rec_res["task_id"].as_str().expect("task_id");
+        let overview = svc.task_overview().expect("overview");
+        let matched = overview
+            .history_page
+            .items
+            .iter()
+            .find(|t| t.task_id == tid)
+            .expect("recorded task in overview history");
+        assert_eq!(matched.output_root, rec_dir);
+        let task_dir = svc
+            .resolve_task_output_directory(
+                &insar_application_service::StoreTaskOutputDirectoryRequest {
+                    task_id: tid.to_owned(),
+                    expected_revision: matched.revision,
+                },
+            )
+            .expect("resolve stored task output dir");
+        assert_eq!(task_dir.output_root, rec_dir);
+
+        // 18. Public GIS raster IPC/Agent wrappers reject remote /vsicurl/ and /vsi* URLs before GDAL curl runs
+        for evil_src in [
+            "https://example.com/cog.tif",
+            "http://169.254.169.254/latest/meta-data/",
+            "/vsicurl/https://example.com/cog.tif",
+            "/vsis3/bucket/key.tif",
+        ] {
+            let insp_err = execute_gis_raster_inspect(&GisRasterInspectRequest {
+                source: evil_src.to_owned(),
+            })
+            .unwrap_err();
+            assert!(insp_err.contains("SSRF_BLOCKED"), "{evil_src}: {insp_err}");
+            let probe_err = execute_gis_raster_pixel_probe(&insar_gis::RasterPixelProbeRequest {
+                source: evil_src.to_owned(),
+                lon: 117.2,
+                lat: 31.8,
+            })
+            .unwrap_err();
+            assert!(
+                probe_err.contains("SSRF_BLOCKED"),
+                "{evil_src}: {probe_err}"
+            );
+            let proc_err = execute_gis_raster_process(&RasterProcessRequest {
+                sources: vec![evil_src.to_owned()],
+                output_path: dir.join("should_not_create").join("out.tif"),
+                operation: "clip".to_owned(),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert!(proc_err.contains("SSRF_BLOCKED"), "{evil_src}: {proc_err}");
+        }
+        assert!(!dir.join("should_not_create").exists());
+
+        // 19. Non-science geodata endpoints reject invalid code/tag before network/disk writes
+        let bad_mca = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "mca_xzqh".to_owned(),
+                code: Some("../escape".to_owned()),
+                output_path: Some(
+                    dir.join("mca_bad")
+                        .join("out.json")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(bad_mca.contains("MCA_XZQH_INVALID_CODE"), "got: {bad_mca}");
+        assert!(!dir.join("mca_bad").exists());
+
+        let bad_osm = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "overpass_osm".to_owned(),
+                osm_tag: Some("waterway\"];out;//".to_owned()),
+                output_path: Some(
+                    dir.join("osm_bad")
+                        .join("out.json")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(bad_osm.contains("OVERPASS_INVALID_TAG"), "got: {bad_osm}");
+        assert!(!dir.join("osm_bad").exists());
+
+        // 20. Parquet footer metadata length 0 / overflow must reject cleanly
+        let bad_parquet = dir.join("bad_len.parquet");
+        let mut pq = Vec::new();
+        pq.extend_from_slice(b"PAR1");
+        pq.extend_from_slice(&[0u8; 4]);
+        pq.extend_from_slice(&0u32.to_le_bytes());
+        pq.extend_from_slice(b"PAR1");
+        fs::write(&bad_parquet, &pq).unwrap();
+        let mut pq_f = fs::File::open(&bad_parquet).unwrap();
+        let pq_err = validate_open_science_file_by_path(&mut pq_f, &bad_parquet).unwrap_err();
+        assert!(
+            pq_err.contains("INVALID_PARQUET_METADATA_LENGTH"),
+            "got: {pq_err}"
+        );
+
+        // 21. read_bounded_json_value rejects oversized JSON responses before full buffering
+        let ov_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ov_addr = ov_listener.local_addr().unwrap();
+        let ov_srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = ov_listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let body = format!("{{\"data\":\"{}\"}}", "x".repeat(512));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(hdr.as_bytes());
+            }
+        });
+        let ov_client = reqwest::blocking::Client::new();
+        let ov_resp = ov_client
+            .get(format!("http://127.0.0.1:{}/big.json", ov_addr.port()))
+            .send()
+            .unwrap();
+        let ov_err = read_bounded_json_value(ov_resp, 128, "TEST_BOUNDED_JSON").unwrap_err();
+        let _ = ov_srv.join();
+        assert!(ov_err.contains("PAYLOAD_TOO_LARGE"), "got: {ov_err}");
+
+        // 22. Outer entrypoint rejects NaN & inverted bboxes across all bbox-accepting datasets
+        //     before creating dirs, cache files, or running auth/HTTP calls
+        for ds in [
+            "whu_clcd",
+            "overture_maps",
+            "ngl_gnss",
+            "comet_licsar",
+            "bhoonidhi_sband_products",
+            "sentinel_2_l1c",
+            "gee_catalog",
+            "asf_cmr_science",
+            "ionospheric_ionex",
+            "esri_wayback_probe_zoom",
+            "esri_wayback_scan_start",
+        ] {
+            for (tag, bad_bb) in [
+                ("nan", [f64::NAN, 31.0, 118.0, 32.0]),
+                ("inv", [118.0, 31.5, 117.0, 32.0]),
+            ] {
+                let bad_dir = dir.join(format!("{ds}_{tag}_no_dir"));
+                let err = execute_open_geodata_query(
+                    &dir,
+                    &OpenGeodataQueryRequest {
+                        dataset: ds.to_owned(),
+                        bbox: Some(bad_bb),
+                        output_path: Some(bad_dir.join("out.tif").to_string_lossy().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(err.contains("INVALID_BBOX"), "{ds}/{tag}: {err}");
+                assert!(!bad_dir.exists(), "{ds}/{tag} must not create dir");
+                assert!(
+                    !dir.join("open_geodata")
+                        .join("ngl_data_holdings.cache.txt")
+                        .exists(),
+                    "{ds}/{tag} must not create NGL cache"
+                );
+            }
+        }
+
+        // 23. open_meteo_era5 point mode rejects NaN / out-of-range lat/lng before HTTP
+        for (bad_lat, bad_lng) in [(f64::NAN, 117.2), (95.0, 117.2), (31.8, -181.0)] {
+            let era_pt_err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "open_meteo_era5".to_owned(),
+                    lat: Some(bad_lat),
+                    lng: Some(bad_lng),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                era_pt_err.contains("INVALID_COORDINATES"),
+                "lat={bad_lat}, lng={bad_lng}: {era_pt_err}"
+            );
+        }
+
+        // 24. xyz_satellite_tiles custom URL templates reject SSRF targets before creating dirs
+        for evil_tpl in [
+            "http://169.254.169.254/latest/meta-data/{z}/{x}/{y}",
+            "https://10.0.0.1/{z}/{x}/{y}.png",
+            "http://127.0.0.1:9999/{z}/{x}/{y}.png",
+        ] {
+            let ssrf_dir = dir.join("xyz_ssrf_no_dir");
+            let ssrf_err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    keyword: Some("custom:13".to_owned()),
+                    code: Some(evil_tpl.to_owned()),
+                    bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                    output_path: Some(ssrf_dir.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                ssrf_err.contains("SSRF_BLOCKED"),
+                "{evil_tpl} -> {ssrf_err}"
+            );
+            assert!(
+                !ssrf_dir.exists(),
+                "custom SSRF must reject before creating {evil_tpl}"
+            );
+        }
+
+        // 25. HDF4 structural validation accepts real MODIS HDF4 & rejects truncated/cyclic/bad .hdf
+        let good_hdf4 = dir.join("modis_good.hdf");
+        {
+            let mut hb = Vec::new();
+            hb.extend_from_slice(&[0x0E, 0x03, 0x13, 0x01]);
+            hb.extend_from_slice(&1u16.to_be_bytes()); // ndd = 1
+            hb.extend_from_slice(&0u32.to_be_bytes()); // next_dd = 0
+            hb.extend_from_slice(&100u16.to_be_bytes()); // tag
+            hb.extend_from_slice(&1u16.to_be_bytes()); // ref
+            hb.extend_from_slice(&22u32.to_be_bytes()); // offset = 22
+            hb.extend_from_slice(&4u32.to_be_bytes()); // length = 4
+            hb.extend_from_slice(&[1, 2, 3, 4]);
+            fs::write(&good_hdf4, &hb).unwrap();
+            let mut f = fs::File::open(&good_hdf4).unwrap();
+            assert_eq!(
+                validate_open_science_file_by_path(&mut f, &good_hdf4).unwrap(),
+                26
+            );
+
+            let trunc_hdf4 = dir.join("modis_trunc.hdf");
+            let mut tb = hb.clone();
+            tb[18..22].copy_from_slice(&100u32.to_be_bytes()); // length 100 > file_len 26
+            fs::write(&trunc_hdf4, &tb).unwrap();
+            let mut ft = fs::File::open(&trunc_hdf4).unwrap();
+            let terr = validate_open_science_file_by_path(&mut ft, &trunc_hdf4).unwrap_err();
+            assert!(terr.contains("TRUNCATED_HDF4_DATA"), "got: {terr}");
+
+            let cyc_hdf4 = dir.join("modis_cyc.hdf");
+            let mut cb = hb.clone();
+            cb[6..10].copy_from_slice(&4u32.to_be_bytes()); // next_dd = 4 -> cycle!
+            fs::write(&cyc_hdf4, &cb).unwrap();
+            let mut fc = fs::File::open(&cyc_hdf4).unwrap();
+            let cerr = validate_open_science_file_by_path(&mut fc, &cyc_hdf4).unwrap_err();
+            assert!(cerr.contains("INVALID_HDF4_DD_CYCLE"), "got: {cerr}");
+
+            let bad_hdf = dir.join("modis_bad.hdf");
+            fs::write(&bad_hdf, vec![0x42u8; 80]).unwrap();
+            let mut fb = fs::File::open(&bad_hdf).unwrap();
+            assert!(validate_open_science_file_by_path(&mut fb, &bad_hdf).is_err());
+        }
+
+        // 26. Proxy DNS placeholder exemption (`0.0.0.0` / `::` / `198.18.0.0/15`) never bypasses literal SSRF targets
+        for literal_ssrf in [
+            "https://0.0.0.0/a.tif",
+            "https://[::]/a.tif",
+            "https://0/a.tif",
+            "https://[::ffff:0.0.0.0]/a.tif",
+            "https://127.0.0.1/a.tif",
+            "https://10.0.0.1/a.tif",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://localhost/a.tif",
+            "https://internal.local/a.tif",
+        ] {
+            let err = validate_public_https_url_and_resolved_ips(literal_ssrf, false, true)
+                .expect_err("literal SSRF URL must reject even when using_proxy=true");
+            assert!(err.contains("SSRF_BLOCKED"), "{literal_ssrf} -> {err}");
+        }
+        assert!(is_proxy_dns_placeholder_ip(
+            "0.0.0.0".parse().unwrap(),
+            true
+        ));
+        assert!(is_proxy_dns_placeholder_ip("::".parse().unwrap(), true));
+        assert!(is_proxy_dns_placeholder_ip(
+            "198.18.0.1".parse().unwrap(),
+            true
+        ));
+        assert!(!is_proxy_dns_placeholder_ip(
+            "0.0.0.0".parse().unwrap(),
+            false
+        ));
+        assert!(!is_proxy_dns_placeholder_ip("::".parse().unwrap(), false));
+        assert!(!is_proxy_dns_placeholder_ip(
+            "198.18.0.1".parse().unwrap(),
+            false
+        ));
+        for forbidden in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"] {
+            assert!(
+                !is_proxy_dns_placeholder_ip(forbidden.parse().unwrap(), true),
+                "{forbidden} must never be treated as proxy placeholder"
+            );
+        }
+
+        // 27. Re-binding DNS resolver, VRT SSRF guard, and pinned Overture release extraction
+        assert!(SsrfGuardedDnsResolver::resolve_checked("localhost", false).is_err());
+        assert!(SsrfGuardedDnsResolver::resolve_checked("127.0.0.1", false).is_err());
+        let imds_err = SsrfGuardedDnsResolver::resolve_checked("169.254.169.254", true)
+            .expect_err("link-local IMDS must reject even when loopback test flag is enabled");
+        assert!(imds_err.contains("SSRF_BLOCKED"), "got: {imds_err}");
+
+        let vrt_ext_err = reject_remote_or_vsi_raster_source("/tmp/evil.vrt")
+            .expect_err(".vrt extension must reject");
+        assert!(vrt_ext_err.contains("SSRF_BLOCKED"), "got: {vrt_ext_err}");
+
+        let disguised_vrt = dir.join("disguised_vrt.tif");
+        fs::write(
+            &disguised_vrt,
+            b"<VRTDataset rasterXSize=\"1\" rasterYSize=\"1\"><VRTRasterBand><SimpleSource><SourceFilename>/vsicurl/http://169.254.169.254/latest/meta-data/</SourceFilename></SimpleSource></VRTRasterBand></VRTDataset>",
+        )
+        .unwrap();
+        let vrt_inspect_err = execute_gis_raster_inspect(&GisRasterInspectRequest {
+            source: disguised_vrt.to_string_lossy().to_string(),
+        })
+        .expect_err("renamed VRT file must reject at outermost GIS inspect entrypoint");
+        assert!(
+            vrt_inspect_err.contains("SSRF_BLOCKED"),
+            "got: {vrt_inspect_err}"
+        );
+
+        assert_eq!(
+            extract_pinned_overture_release(
+                Some("overture_2025-10-22.0_buildings_building_part1"),
+                None
+            )
+            .as_deref(),
+            Some("2025-10-22.0")
+        );
+        assert_eq!(
+            extract_pinned_overture_release(Some("overture_2025-10-22.0/../../_a_b"), None),
+            None
+        );
+
+        let ov_bad_dir = dir.join("overture_bad_release_no_dir");
+        for (bad_code, bad_osm_tag, expected_code) in [
+            (Some("invalid-release"), None, "OVERTURE_INVALID_RELEASE"),
+            (
+                Some("2025-10-22.0/../../evil"),
+                None,
+                "OVERTURE_INVALID_RELEASE",
+            ),
+            (
+                None,
+                Some("overture_2025-10-22.0/../../_a_b"),
+                "OVERTURE_INVALID_TARGET",
+            ),
+            (
+                Some("2025-09-01.0"),
+                Some("overture_2025-10-22.0_buildings_building_1"),
+                "OVERTURE_RELEASE_MISMATCH",
+            ),
+        ] {
+            let err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "overture_maps".to_owned(),
+                    code: bad_code.map(str::to_owned),
+                    osm_tag: bad_osm_tag.map(str::to_owned),
+                    tool_name: Some("download".to_owned()),
+                    bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                    output_path: Some(ov_bad_dir.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("invalid or mismatched Overture release must fail closed");
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code}, got: {err}"
+            );
+            assert!(
+                !ov_bad_dir.exists(),
+                "rejected Overture request must leave zero output dirs"
+            );
+        }
+
+        // 28. Security hardening negatives: NO_PROXY=* wildcard / proxy-host allowlist,
+        // IFD0 missing dimensions with valid IFD1, and Parquet out-of-bounds ColumnChunk.file_offset
+        assert_eq!(
+            SsrfGuardedDnsResolver::resolve_checked_with_proxies(
+                "127.0.0.1",
+                false,
+                &["127.0.0.1".to_owned()],
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let non_proxy_err = SsrfGuardedDnsResolver::resolve_checked_with_proxies(
+            "169.254.169.254",
+            true,
+            &["127.0.0.1".to_owned()],
+        )
+        .expect_err("non-proxy SSRF target must still reject when proxy allowlist is active");
+        assert!(
+            non_proxy_err.contains("SSRF_BLOCKED"),
+            "got: {non_proxy_err}"
+        );
+
+        let ifd0_missing_tif = dir.join("ifd0_missing_dims_ifd1_valid.tif");
+        {
+            // IFD0 at offset 8 (no ImageWidth/ImageLength, 1 dummy strip tag, next_ifd -> 42)
+            // IFD1 at offset 42 (ImageWidth=2, ImageLength=2, StripOffset=100, StripByteCount=16, next_ifd -> 0)
+            let mut b = Vec::new();
+            b.extend_from_slice(b"II*\0");
+            b.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+            b.extend_from_slice(&2u16.to_le_bytes()); // IFD0 count = 2 (next IFD at 8+2+24 = 34 -> next = 38)
+                                                      // Tag 273 StripOffsets = 100
+            b.extend_from_slice(&273u16.to_le_bytes());
+            b.extend_from_slice(&4u16.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&100u32.to_le_bytes());
+            // Tag 279 StripByteCounts = 16
+            b.extend_from_slice(&279u16.to_le_bytes());
+            b.extend_from_slice(&4u16.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&16u32.to_le_bytes());
+            b.extend_from_slice(&38u32.to_le_bytes()); // next_ifd = 38
+            assert_eq!(b.len(), 38);
+            b.extend_from_slice(&4u16.to_le_bytes()); // IFD1 count = 4
+            for (tag, val) in [
+                (256u16, 2u32),
+                (257u16, 2u32),
+                (273u16, 100u32),
+                (279u16, 16u32),
+            ] {
+                b.extend_from_slice(&tag.to_le_bytes());
+                b.extend_from_slice(&4u16.to_le_bytes());
+                b.extend_from_slice(&1u32.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes()); // next_ifd = 0
+            b.resize(128, 0);
+            fs::write(&ifd0_missing_tif, &b).unwrap();
+        }
+        let mut ifd_f = fs::File::open(&ifd0_missing_tif).unwrap();
+        let ifd_err = validate_tiff_structure_file(&mut ifd_f)
+            .expect_err("TIFF whose IFD0 lacks dimensions must be rejected even if IFD1 is valid");
+        assert!(
+            ifd_err.contains("INVALID_TIFF_MISSING_DIMENSIONS"),
+            "got: {ifd_err}"
+        );
+
+        let oob_col_pq = dir.join("oob_column_offset.parquet");
+        {
+            // FileMetaData: version=1, valid 2-elem schema, num_rows=1,
+            // row_groups=[RowGroup{columns=[ColumnChunk{file_offset=99999}], total_byte_size=8, num_rows=1}]
+            let mut m = Vec::new();
+            m.extend_from_slice(&[
+                0x15, 0x02, 0x19, 0x2c, 0x48, 0x06, b's', b'c', b'h', b'e', b'm', b'a', 0x15, 0x02,
+                0x00, 0x15, 0x04, 0x25, 0x02, 0x18, 0x02, b'i', b'd', 0x00, 0x16, 0x02, 0x19, 0x1c,
+            ]);
+            // RowGroup: field 1 columns=[ColumnChunk], field 2 total_byte_size=8, field 3 num_rows=1, STOP
+            // ColumnChunk: field 2 file_offset (delta=+2 -> 0x26), zigzag(99999) = 199998 = 0xFE, 0x9A, 0x0C, STOP
+            m.extend_from_slice(&[
+                0x19, 0x1c, 0x26, 0xFE, 0x9A, 0x0C, 0x00, 0x16, 0x10, 0x16, 0x02, 0x00, 0x00,
+            ]);
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"PAR1");
+            bytes.extend_from_slice(&m);
+            bytes.extend_from_slice(&(m.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(b"PAR1");
+            fs::write(&oob_col_pq, &bytes).unwrap();
+        }
+        let oob_pq_err = validate_parquet_file_magic(&oob_col_pq)
+            .expect_err("Parquet with out-of-bounds ColumnChunk.file_offset must be rejected");
+        assert!(
+            oob_pq_err.contains("INVALID_PARQUET_COLCHUNK_OFFSET"),
+            "got: {oob_pq_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -773,7 +773,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             },
             ToolDescription {
                 name: "open_geodata_query".into(),
-                description: "免账号直连开放地学数据源检索与下载工具，仅支持以下白名单公开数据源：AWS Open Data（aws_sentinel1_grd 哨兵1号 GRD COG、noaa_aws_weather NOAA GFS 0.25°/GOES 气象、overture_maps Overture 全球矢量 GeoParquet）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022".into(),
+                description: "免账号直连开放地学数据源检索与下载工具，支持白名单公开数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -781,7 +781,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "dataset": {
                             "type": "string",
-                            "description": "白名单数据源标识：aws_sentinel1_grd / noaa_aws_weather / overture_maps / open_dem_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022"
+                            "description": "白名单数据源标识：aws_sentinel1_grd | noaa_aws_weather | overture_maps | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | xyz_satellite_tiles"
                         },
                         "bbox": {
                             "type": "array",
@@ -790,12 +790,28 @@ impl UnifiedApplication for DesktopGeeAgentService {
                             "maxItems": 4,
                             "description": "可选：[west, south, east, north] WGS84 空间范围"
                         },
+                        "aoi_geojson": {
+                            "type": "object",
+                            "description": "可选：研究区 GeoJSON Polygon 或 MultiPolygon，配合 clip_to_aoi 按多边形精确裁剪瓦片"
+                        },
                         "start_date": { "type": "string", "description": "可选：起始日期 YYYY-MM-DD" },
                         "end_date": { "type": "string", "description": "可选：截止日期 YYYY-MM-DD" },
-                        "keyword": { "type": "string", "description": "可选：检索筛选关键词（如极化 VV/VH、GFS 变量 TMP/UGRD、Overture 主题 places/buildings）" },
-                        "dem_product": { "type": "string", "description": "可选：子产品或模式（如 gfs / goes19 / buildings / places / cop30）" },
+                        "keyword": { "type": "string", "description": "可选：检索筛选关键词，或用于 xyz_satellite_tiles 指定内置图源与导出规约（如 arcgis_satellite:15:mosaic:gtiff 或 wayback_3692:15:nomosaic:pmtiles）与 esri_wayback_scan_start 扫描模式（fast | fine）" },
+                        "code": { "type": "string", "description": "可选：Wayback 历史版本 ID（esri_wayback_probe_zoom）或扫描任务 scan_id（esri_wayback_scan_status 与 esri_wayback_scan_cancel）" },
+                        "dem_product": { "type": "string", "description": "可选：子产品或模式（如 gfs | goes19 | buildings | places | cop30）" },
                         "osm_tag": { "type": "string", "description": "可选：下载指定条目 item_id" },
-                        "tool_name": { "type": "string", "description": "可选：动作类型（默认检索；download / crop / full / export_geojson 时触发落盘下载）" },
+                        "year": { "type": "integer", "description": "可选：缩放层级整数（用于 esri_wayback_scan_start 或 xyz_satellite_tiles）" },
+                        "zooms": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "description": "可选：瓦片多缩放层级数组（例如 [13, 14, 15]）"
+                        },
+                        "clip_to_aoi": { "type": "boolean", "description": "可选：是否按 aoi_geojson 多边形轮廓精确裁剪瓦片" },
+                        "max_qps": { "type": "integer", "description": "可选：瓦片下载每秒最大请求数限制" },
+                        "resume": { "type": "boolean", "description": "可选：PMTiles 或 MBTiles 单文件直写断点续传开关" },
+                        "output_crs": { "type": "string", "description": "可选：大图拼接输出坐标系（EPSG:3857 | EPSG:4326 | EPSG:4490 | AUTO_UTM）" },
+                        "overlay_source": { "type": "string", "description": "可选：叠加注记图层（none | tianditu_cia | tianditu_cva | gaode_labels | esri_labels | carto_labels）" },
+                        "tool_name": { "type": "string", "description": "可选：动作类型（默认检索；download | crop | full | export_geojson 时触发落盘下载）" },
                         "output_path": { "type": "string", "description": "可选：建议输出文件名（宿主机将受控落盘于工作区开放数据目录内）" }
                     }
                 }),
@@ -803,8 +819,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         ]);
         if let Some(dir) = app_data_dir.as_deref() {
             let rt_plugins = crate::application::discover_runtime_plugins_dir();
-            let connectors =
-                crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
+            let connectors = crate::application::load_effective_mcp_connectors_at(dir, &rt_plugins);
             if !connectors.is_empty() {
                 let mut mcp_tools = crate::mcp_client::cached_active_extension_tools(&connectors);
                 for td in &mut mcp_tools {
@@ -2446,23 +2461,34 @@ impl DesktopGeeAgentService {
                     .get("output_filename")
                     .and_then(Value::as_str)
                     .unwrap_or("output");
-                let configured_root = self.inner.application_default_output_root().ok().flatten();
                 let default_ext = if domain == "vector" {
                     "geojson"
-                } else if input
-                    .get("output_format")
-                    .and_then(Value::as_str)
-                    .is_some_and(|f| f.eq_ignore_ascii_case("ENVI"))
-                {
-                    "dat"
+                } else if domain == "raster" {
+                    if input
+                        .get("output_format")
+                        .and_then(Value::as_str)
+                        .is_some_and(|f| f.eq_ignore_ascii_case("ENVI"))
+                    {
+                        "dat"
+                    } else {
+                        "tif"
+                    }
                 } else {
-                    "tif"
+                    return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "gis_local_process",
+                        "domain": domain,
+                        "operation": operation,
+                        "error": format!("不支持的 domain '{domain}'，仅支持 raster 或 vector"),
+                    })));
                 };
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
                 let safe_out = match allocate_safe_gis_agent_output_path(
                     configured_root.as_deref(),
                     &app_data_dir,
                     requested_name,
                     default_ext,
+                    false,
                 ) {
                     Ok(p) => p,
                     Err(err) => {
@@ -2490,9 +2516,23 @@ impl DesktopGeeAgentService {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let crop_bbox = input
-                        .get("crop_bbox")
-                        .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok());
+                    let crop_bbox = match input.get("crop_bbox") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match serde_json::from_value::<[f64; 4]>(v.clone()) {
+                            Ok(bbox) => Some(bbox),
+                            Err(_) => {
+                                return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                                    &json!({
+                                        "ok": false,
+                                        "tool_id": "gis_local_process",
+                                        "domain": domain,
+                                        "operation": operation,
+                                        "error": "INVALID_CROP_BBOX: crop_bbox 必须为包含 4 个有限数值的数组",
+                                    }),
+                                ));
+                            }
+                        },
+                    };
                     let req = insar_gis::RasterProcessRequest {
                         sources,
                         output_path: safe_out,
@@ -2522,6 +2562,7 @@ impl DesktopGeeAgentService {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         preserve_dtype: input.get("preserve_dtype").and_then(Value::as_bool),
+                        ..Default::default()
                     };
                     crate::geodata_tools::execute_gis_raster_process(&req)
                 } else if domain == "vector" {
@@ -2576,6 +2617,16 @@ impl DesktopGeeAgentService {
                     .unwrap_or("")
                     .trim()
                     .to_owned();
+                if let Err(err) =
+                    crate::external_gis_bridge::validate_execution_toolchain_id(&toolchain)
+                        .and_then(|_| crate::external_gis_bridge::validate_action_name(&action))
+                {
+                    return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "gis_external_execute",
+                        "error": err,
+                    })));
+                }
                 let algorithm = input
                     .get("algorithm")
                     .and_then(Value::as_str)
@@ -2665,6 +2716,7 @@ impl DesktopGeeAgentService {
                         &app_data_dir,
                         raw_name,
                         ext,
+                        false,
                     ) {
                         Ok(p) => Some(p.to_string_lossy().into_owned()),
                         Err(err) => {
@@ -2756,6 +2808,13 @@ impl DesktopGeeAgentService {
                 | "tum_eot20"
                 | "gebco_2026"
                 | "noaa_etopo_2022"
+                | "esri_wayback_versions"
+                | "esri_wayback_probe_zoom"
+                | "esri_wayback_scan_start"
+                | "esri_wayback_scan_status"
+                | "esri_wayback_scan_cancel"
+                | "xyz_satellite_tiles"
+                | "xyz_tiles"
         );
         if !allowlisted {
             return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -2764,6 +2823,28 @@ impl DesktopGeeAgentService {
                 "dataset": req.dataset,
                 "error": format!("UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET: `{}` 不在开放地学 Agent 白名单中", req.dataset),
             }));
+        }
+        if dataset_norm == "xyz_tiles" {
+            req.dataset = "xyz_satellite_tiles".to_owned();
+        }
+        let is_wayback_meta = matches!(
+            dataset_norm.as_str(),
+            "esri_wayback_versions"
+                | "esri_wayback_probe_zoom"
+                | "esri_wayback_scan_start"
+                | "esri_wayback_scan_status"
+                | "esri_wayback_scan_cancel"
+        );
+        let is_xyz_tiles = matches!(dataset_norm.as_str(), "xyz_satellite_tiles" | "xyz_tiles");
+        if is_xyz_tiles {
+            if let Err(err) = validate_agent_xyz_tile_request(&mut req) {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "open_geodata_query",
+                    "dataset": req.dataset,
+                    "error": err,
+                }));
+            }
         }
         if let Some(gp_obj) = req.gee_params.as_mut().and_then(Value::as_object_mut) {
             gp_obj.remove("output_path");
@@ -2774,23 +2855,28 @@ impl DesktopGeeAgentService {
             kw.split(['|', ',', ';'])
                 .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
         });
-        let wants_download = req
-            .output_path
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-            || req.tool_name.as_deref().map(str::trim).is_some_and(|t| {
-                !t.is_empty()
-                    && !t.eq_ignore_ascii_case("search")
-                    && !t.eq_ignore_ascii_case("preview")
-            })
-            || keyword_has_download
-            || req
-                .gee_params
-                .as_ref()
-                .and_then(|v| v.get("download"))
-                .and_then(|v| v.as_bool())
-                == Some(true);
+        let wants_download = if is_wayback_meta {
+            false
+        } else if is_xyz_tiles {
+            true
+        } else {
+            req.output_path
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || req.tool_name.as_deref().map(str::trim).is_some_and(|t| {
+                    !t.is_empty()
+                        && !t.eq_ignore_ascii_case("search")
+                        && !t.eq_ignore_ascii_case("preview")
+                })
+                || keyword_has_download
+                || req
+                    .gee_params
+                    .as_ref()
+                    .and_then(|v| v.get("download"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+        };
         if wants_download {
             match confine_open_geodata_agent_output_path(
                 app_data_dir,
@@ -2811,16 +2897,19 @@ impl DesktopGeeAgentService {
             }
         } else {
             req.output_path = None;
-            req.tool_name = Some("search".to_owned());
-            if matches!(
-                dataset_norm.as_str(),
-                "whu_clcd" | "tum_eot20" | "gebco_2026" | "noaa_etopo_2022"
-            ) {
-                let next_kw = match req.keyword.as_deref().map(str::trim) {
-                    Some(k) if !k.is_empty() => format!("{k}|search"),
-                    _ => "search".to_owned(),
-                };
-                req.keyword = Some(next_kw);
+            req.custom_headers = None;
+            if !is_wayback_meta {
+                req.tool_name = Some("search".to_owned());
+                if matches!(
+                    dataset_norm.as_str(),
+                    "whu_clcd" | "tum_eot20" | "gebco_2026" | "noaa_etopo_2022"
+                ) {
+                    let next_kw = match req.keyword.as_deref().map(str::trim) {
+                        Some(k) if !k.is_empty() => format!("{k}|search"),
+                        _ => "search".to_owned(),
+                    };
+                    req.keyword = Some(next_kw);
+                }
             }
         }
         let started = std::time::Instant::now();
@@ -2844,6 +2933,85 @@ impl DesktopGeeAgentService {
             })),
         }
     }
+}
+
+fn validate_agent_xyz_tile_request(
+    req: &mut crate::geodata_tools::OpenGeodataQueryRequest,
+) -> Result<(), String> {
+    if req
+        .custom_headers
+        .as_ref()
+        .is_some_and(|headers| !headers.is_empty())
+    {
+        return Err("XYZ_AGENT_SSRF_BLOCKED: Agent 模式禁止传递自定义 HTTP 请求头。".to_owned());
+    }
+    for field in [
+        req.keyword.as_deref(),
+        req.dem_product.as_deref(),
+        req.code.as_deref(),
+        req.sql.as_deref(),
+        req.osm_tag.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lower = field.to_ascii_lowercase();
+        if lower.contains("http://") || lower.contains("https://") {
+            return Err(
+                "XYZ_AGENT_SSRF_BLOCKED: Agent 模式禁止自定义瓦片 URL，仅允许使用内置公开底图或已查询的 Wayback 期次 ID。"
+                    .to_owned(),
+            );
+        }
+    }
+    req.code = None;
+    req.sql = None;
+    req.osm_tag = None;
+    req.custom_headers = None;
+
+    let raw_spec = req
+        .keyword
+        .as_deref()
+        .or(req.dem_product.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("arcgis_satellite:13");
+    let first_token = raw_spec
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("arcgis_satellite");
+    let source_key = first_token
+        .split('|')
+        .next()
+        .unwrap_or(first_token)
+        .trim()
+        .to_ascii_lowercase();
+    let allowed_builtin = matches!(
+        source_key.as_str(),
+        "arcgis_satellite"
+            | "arcgis_topo"
+            | "arcgis_street"
+            | "google_satellite"
+            | "google_hybrid"
+            | "google_map"
+            | "gaode_satellite"
+            | "gaode_map"
+            | "tianditu_satellite"
+            | "tianditu_vector"
+            | "osm"
+            | "opentopomap"
+            | "carto_light"
+            | "carto_dark"
+    );
+    let allowed_wayback =
+        crate::geodata_tools::wayback::parse_wayback_version_id(&source_key).is_some();
+    if !allowed_builtin && !allowed_wayback {
+        return Err(format!(
+            "XYZ_AGENT_SOURCE_NOT_ALLOWED: `{source_key}` 不在 Agent 允许的内置公开底图或 Wayback 期次 ID（wayback_数字）清单中。"
+        ));
+    }
+    Ok(())
 }
 
 fn confine_open_geodata_agent_output_path(
@@ -2887,7 +3055,15 @@ fn confine_open_geodata_agent_output_path(
     {
         return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接数据集输出目录".to_owned());
     }
-    std::fs::create_dir_all(&ds_dir).map_err(|err| format!("CREATE_OUTPUT_DIR_FAILED: {err}"))?;
+
+    if matches!(
+        dataset.trim().to_ascii_lowercase().as_str(),
+        "xyz_satellite_tiles" | "xyz_tiles"
+    ) {
+        let dir_name = format!("tiles_{}", next_gee_agent_download_token());
+        let unique_dir = ds_dir.join(dir_name);
+        return Ok(unique_dir);
+    }
 
     if let Some(raw) = requested_output_path
         .map(str::trim)
@@ -2928,6 +3104,7 @@ fn allocate_safe_gis_agent_output_path(
     app_data_dir: &Path,
     requested_filename: &str,
     default_ext: &str,
+    ensure_dir: bool,
 ) -> Result<PathBuf, String> {
     if std::fs::symlink_metadata(app_data_dir)
         .ok()
@@ -2957,8 +3134,10 @@ fn allocate_safe_gis_agent_output_path(
     {
         return Err("UNSAFE_GIS_OUTPUT_PATH: 拒绝写入符号链接 gis_outputs 目录".to_owned());
     }
-    std::fs::create_dir_all(&base_dir)
-        .map_err(|err| format!("创建受控 GIS 输出目录失败: {err}"))?;
+    if ensure_dir {
+        std::fs::create_dir_all(&base_dir)
+            .map_err(|err| format!("创建受控 GIS 输出目录失败: {err}"))?;
+    }
 
     let raw_name = Path::new(requested_filename)
         .file_name()
@@ -6441,6 +6620,8 @@ data: [DONE]
         assert!(og.description.contains("aws_sentinel1_grd"));
         assert!(og.description.contains("noaa_aws_weather"));
         assert!(og.description.contains("overture_maps"));
+        assert!(og.description.contains("esri_wayback_versions"));
+        assert!(og.description.contains("xyz_satellite_tiles"));
 
         let confined = confine_open_geodata_agent_output_path(
             &root,
@@ -6451,12 +6632,89 @@ data: [DONE]
         assert!(confined.starts_with(root.join("geodata_downloads")));
         assert!(confined.ends_with("escape.tif"));
 
+        let confined_xyz = confine_open_geodata_agent_output_path(
+            &root,
+            "xyz_satellite_tiles",
+            Some("/tmp/evil/../escape.tif"),
+        )
+        .expect("confined xyz dir");
+        assert!(
+            confined_xyz.starts_with(root.join("geodata_downloads").join("XYZ_SATELLITE_TILES"))
+        );
+        assert!(!confined_xyz.to_string_lossy().ends_with(".tif"));
+        assert!(!confined_xyz.exists());
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Unsupported crop via outer extension entrypoint must fail with zero directory creation on disk
+        let tum_crop_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "tum_eot20",
+                    "tool_name": "crop",
+                    "bbox": [117.0, 31.5, 117.5, 32.0],
+                    "output_path": "custom.tif"
+                }),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(
+            tum_crop_res["ok"], false,
+            "tum_eot20 crop must reject: {tum_crop_res}"
+        );
+        assert!(
+            !root.join("geodata_downloads").exists(),
+            "rejected outer extension tool call must leave zero directories on disk"
+        );
+
+        let bad_gis_res = svc
+            .application_call_extension_tool(
+                "gis_local_process",
+                &json!({
+                    "domain": "unsupported_domain",
+                    "operation": "clip",
+                    "output_filename": "bad.tif"
+                }),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(bad_gis_res["ok"], false);
+        assert!(
+            !root.join("gis_outputs").exists(),
+            "rejected gis_local_process must leave zero gis_outputs dir on disk"
+        );
+
+        let bad_bbox_gis = svc
+            .application_call_extension_tool(
+                "gis_local_process",
+                &json!({
+                    "domain": "raster",
+                    "operation": "clip",
+                    "sources": [root.join("in.tif").to_string_lossy()],
+                    "crop_bbox": "not_an_array",
+                    "output_filename": "bad_bbox.tif"
+                }),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(bad_bbox_gis["ok"], false);
+        assert!(
+            bad_bbox_gis["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("INVALID_CROP_BBOX")),
+            "got: {bad_bbox_gis}"
+        );
+        assert!(
+            !root.join("gis_outputs").exists(),
+            "malformed crop_bbox on gis_local_process must leave zero gis_outputs dir on disk"
+        );
+
         for denied_ds in [
             "unknown_aws_dummy",
             "gee_account_save",
             "whitebox",
             "duckdb",
-            "xyz_satellite_tiles",
+            "open_meteo_era5",
             "nisar_hdf5_subset",
         ] {
             let res = svc
@@ -6475,6 +6733,51 @@ data: [DONE]
             );
             assert_eq!(insar_agent::run::safe_value(&res).expect("safe_value"), res);
         }
+
+        // SSRF & source allowlist checks for xyz_satellite_tiles / xyz_tiles
+        let mut custom_hdrs = serde_json::Map::new();
+        custom_hdrs.insert("Authorization".to_owned(), json!("Bearer leaked"));
+        for bad_xyz in [
+            json!({"dataset": "xyz_satellite_tiles", "keyword": "custom:http://127.0.0.1/t.png:13", "bbox": [117.2, 31.8, 117.3, 31.9]}),
+            json!({"dataset": "xyz_tiles", "keyword": "arcgis_satellite:13", "osm_tag": "http://127.0.0.1:8080/{z}/{x}/{y}.png", "bbox": [117.2, 31.8, 117.3, 31.9]}),
+            json!({"dataset": "xyz_satellite_tiles", "keyword": "arcgis_satellite:13", "custom_headers": custom_hdrs, "bbox": [117.2, 31.8, 117.3, 31.9]}),
+            json!({"dataset": "xyz_satellite_tiles", "keyword": "esri_wayback:13", "bbox": [117.2, 31.8, 117.3, 31.9]}),
+            json!({"dataset": "xyz_satellite_tiles", "keyword": "unknown_provider:13", "bbox": [117.2, 31.8, 117.3, 31.9]}),
+        ] {
+            let res = svc
+                .application_call_extension_tool("open_geodata_query", &bad_xyz)
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(res["ok"], false, "expected error for {bad_xyz}");
+            let err_s = res["error"].as_str().unwrap_or("");
+            assert!(
+                err_s.contains("XYZ_AGENT_SSRF_BLOCKED")
+                    || err_s.contains("XYZ_AGENT_SOURCE_NOT_ALLOWED"),
+                "unexpected error for {bad_xyz}: {res}"
+            );
+            assert_eq!(insar_agent::run::safe_value(&res).expect("safe_value"), res);
+        }
+
+        // Wayback scan status routes through allowlist cleanly (missing scan_id fails cleanly & passes safe_value)
+        let wb_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &json!({"dataset": "esri_wayback_scan_status", "output_path": "/tmp/should_be_cleared"}),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(wb_res["ok"], false);
+        assert!(
+            !wb_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET"),
+            "wayback must pass allowlist: {wb_res}"
+        );
+        assert_eq!(
+            insar_agent::run::safe_value(&wb_res).expect("safe_value"),
+            wb_res
+        );
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -7293,5 +7596,66 @@ data: [DONE]
         assert!(k1.starts_with("eostage-"));
         assert_eq!(k1.len(), "eostage-".len() + 24);
         assert!(insar_agent::run::safe_value(&json!(k1)).is_ok());
+    }
+
+    #[test]
+    fn gis_external_execute_rejects_invalid_toolchain_without_creating_gis_outputs_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_ext_gis_neg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+        for (case_name, payload) in [
+            (
+                "invalid_toolchain",
+                json!({
+                    "toolchain": "bogus_tool",
+                    "action": "run_algorithm",
+                    "output_filename": "should_not_create"
+                }),
+            ),
+            (
+                "conda_deliver_project",
+                json!({
+                    "toolchain": "conda",
+                    "action": "deliver_project",
+                    "output_filename": "out.qgs"
+                }),
+            ),
+            (
+                "qgis_bad_algorithm",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "algorithm": "bad;cmd",
+                    "output_filename": "out.geojson"
+                }),
+            ),
+        ] {
+            let res = svc
+                .application_call_extension_tool("gis_external_execute", &payload)
+                .expect("handled")
+                .expect("ok json");
+            assert_eq!(res["ok"], false, "{case_name}: {res}");
+            assert!(
+                !root.join("gis_outputs").exists(),
+                "gis_outputs dir must not be created on {case_name}"
+            );
+        }
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

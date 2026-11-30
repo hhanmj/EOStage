@@ -56,6 +56,7 @@ export interface CatalogItemMetadata {
   companionDownloads?: string[];
   usageNotes?: string[];
   geeAssetId?: string;
+  externalPortalUrl?: string;
 }
 
 export interface CatalogItem extends CatalogItemMetadata {
@@ -77,6 +78,8 @@ export const RETIRED_OR_LOCAL_RESOURCE_IDS: ReadonlySet<string> = new Set([
   "science.radarsat-1.sar.v1",
   "science.envisat.reserved.v1",
   "science.envisat.asar.v1",
+  // DLR EnMAP 原始归档受 DLR EOC CAS 网页单点登录保护且中国区任务定制覆盖稀疏，v1 界面隐藏
+  "science.dlr.enmap.l2a.v1",
 ]);
 
 /**
@@ -161,6 +164,7 @@ const CANONICAL_SHORT_NAMES: Record<string, string> = {
   "science.aws.sentinel-1-grd.v1": "Sentinel-1 GRD (AWS Open Data)",
   "science.noaa.aws-weather.v1": "NOAA GFS / GOES 气象卫星 (AWS Open Data)",
   "science.overture.maps.v1": "Overture Maps 全球开源矢量 (AWS Open Data)",
+  "science.usgs.declass.v1": "USGS 解密历史卫星档案（锁眼 CORONA / KH-7 / KH-9）",
 };
 
 /**

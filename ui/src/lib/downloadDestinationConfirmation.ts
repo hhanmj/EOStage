@@ -71,6 +71,10 @@ export type DownloadAcquisitionDraft = Readonly<{
   layout: DownloadLayout;
   taskPolicy: string;
   concurrency: number;
+  frozenResourceId?: string | null;
+  frozenAoiBbox?: Bbox | null;
+  frozenAoiGeometry?: Record<string, unknown> | null;
+  frozenSelectedScenes?: readonly SceneRow[];
 }>;
 
 export type ConfirmedDownloadTaskDraft = Readonly<{
@@ -106,6 +110,10 @@ export type DownloadAcquisitionDraftInput = {
   layout: DownloadLayout;
   taskPolicy: string;
   concurrency: number;
+  frozenResourceId?: string | null;
+  frozenAoiBbox?: Bbox | null;
+  frozenAoiGeometry?: Record<string, unknown> | null;
+  frozenSelectedScenes?: readonly SceneRow[];
 };
 
 type ActiveConfirmationState = Readonly<{
@@ -288,6 +296,10 @@ export function createDownloadAcquisitionDraft(
     layout: input.layout,
     taskPolicy: requiredText(input.taskPolicy, "task policy"),
     concurrency: input.concurrency,
+    ...(input.frozenResourceId !== undefined ? { frozenResourceId: input.frozenResourceId } : {}),
+    ...(input.frozenAoiBbox !== undefined ? { frozenAoiBbox: input.frozenAoiBbox } : {}),
+    ...(input.frozenAoiGeometry !== undefined ? { frozenAoiGeometry: input.frozenAoiGeometry } : {}),
+    ...(input.frozenSelectedScenes ? { frozenSelectedScenes: input.frozenSelectedScenes } : {}),
   });
 }
 

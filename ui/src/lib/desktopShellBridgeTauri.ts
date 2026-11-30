@@ -49,6 +49,7 @@ import { parseOpticalPreparation, type OpticalPreparationResult } from "./optica
 import { validSentinel2BandKeys, validSentinel2L1cBandKeys } from "./sentinel2BandSelection.ts";
 import type {
   DesktopAppInfo,
+  LocalPmTilesInfo,
   DesktopAdminBoundaryOptionsRequest,
   DesktopAdminBoundaryResolveRequest,
   DesktopAdminBoundarySearchRequest,
@@ -3966,6 +3967,17 @@ export function createTauriDesktopShellBridge(
           ok: false,
           error: typeof raw?.error === "string" ? raw.error : "PREVIEW_FETCH_FAILED",
         };
+      },
+      inspectLocalPmTiles: async (path: string): Promise<LocalPmTilesInfo> => {
+        return tauriInvoke("inspect_local_pmtiles", { path });
+      },
+      readLocalPmTilesTile: async (
+        archiveId: string,
+        z: number,
+        x: number,
+        y: number,
+      ): Promise<{ data_base64: string; content_type: string } | null> => {
+        return tauriInvoke("read_local_pmtiles_tile", { archiveId, z, x, y });
       },
       desktopOnboardingStateGet: async (): Promise<{ completed: boolean; returning_user?: boolean }> => {
         return (await dependencies.invoke("desktop_onboarding_state_get")) as {

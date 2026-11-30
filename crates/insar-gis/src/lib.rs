@@ -387,6 +387,100 @@ impl NativeGisEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_with_clip(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+        clip_bbox_mercator: Option<[f64; 4]>,
+    ) -> Result<Value, NativeGisError> {
+        self.stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            clip_rings_lonlat,
+            clip_bbox_mercator,
+            None,
+        )
+    }
+
+    /// Stitches XYZ tiles with optional AOI polygon clipping and optional GDAL CRS reprojection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+        clip_bbox_mercator: Option<[f64; 4]>,
+        target_crs: Option<&str>,
+    ) -> Result<Value, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            runtime,
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            clip_rings_lonlat,
+            clip_bbox_mercator,
+            target_crs,
+        )
+    }
+
+    /// Composites a semi-transparent annotation overlay tile onto a 256x256 base tile in memory.
+    pub fn composite_xyz_tile_overlay_bytes(
+        &self,
+        base_bytes: &[u8],
+        overlay_bytes: &[u8],
+        output_is_png: bool,
+    ) -> Result<Vec<u8>, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::composite_xyz_tile_overlay_bytes(
+            runtime,
+            base_bytes,
+            overlay_bytes,
+            output_is_png,
+        )
+    }
+
     pub fn crop_and_upsample_subtile(
         &self,
         tile_path: &Path,
@@ -679,6 +773,89 @@ impl LazyNativeGisEngine {
             build_pyramids,
             export_format,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_with_clip(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+        clip_bbox_mercator: Option<[f64; 4]>,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?.stitch_xyz_tiles_to_geotiff_with_clip(
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            clip_rings_lonlat,
+            clip_bbox_mercator,
+        )
+    }
+
+    /// Stitches XYZ tiles with optional AOI polygon clipping and optional GDAL CRS reprojection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+        clip_bbox_mercator: Option<[f64; 4]>,
+        target_crs: Option<&str>,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?
+            .stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+                tiles,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                geotransform,
+                projection_wkt,
+                output_path,
+                compression,
+                build_pyramids,
+                export_format,
+                clip_rings_lonlat,
+                clip_bbox_mercator,
+                target_crs,
+            )
+    }
+
+    /// Composites a semi-transparent annotation overlay tile onto a 256x256 base tile in memory.
+    pub fn composite_xyz_tile_overlay_bytes(
+        &self,
+        base_bytes: &[u8],
+        overlay_bytes: &[u8],
+        output_is_png: bool,
+    ) -> Result<Vec<u8>, NativeGisError> {
+        self.engine()?
+            .composite_xyz_tile_overlay_bytes(base_bytes, overlay_bytes, output_is_png)
     }
 
     pub fn crop_and_upsample_subtile(

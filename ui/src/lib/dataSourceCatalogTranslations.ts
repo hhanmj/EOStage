@@ -892,7 +892,7 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       timeRange: "2007 to Present (Annual)",
       accountText: "MPC Free",
       description: "JAXA 25m global annual terrain-corrected L-band HH/HV mosaics with local incidence mask via account-free Planetary Computer.",
-      filters: ["Spatial Extent", "Annual Window", "Polarization Layer (HH / HV / mask)"],
+      filters: ["Spatial Extent", "Polarization Layer (HH / HV / mask)"],
     },
     ja: {
       name: "ALOS PALSAR 全球 25m 年別モザイク",
@@ -901,7 +901,7 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       timeRange: "2007年〜現在 (年別)",
       accountText: "MPC アカウント不要",
       description: "JAXA 提供の 25m L バンド年別地形・放射補正モザイク (HH / HV / マスク)。アカウント不要で取得できます。",
-      filters: ["空間範囲", "年次範囲", "偏波レイヤー (HH / HV / mask)"],
+      filters: ["空間範囲", "偏波レイヤー (HH / HV / mask)"],
     },
   },
   "science.modis.ndvi.v1": {
@@ -1508,6 +1508,50 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       accountText: "アカウント不要",
       description: "Overture Maps の全球標準ベクターデータ。AOI に該当する GeoParquet パーティションの取得と GeoJSON 変換に対応します。",
       filters: ["テーマ (buildings / places / transportation / divisions)", "空間範囲"],
+    },
+  },
+  "science.usgs.declass.v1": {
+    en: {
+      name: "USGS Declassified Satellite Imagery (CORONA / KH-7 / KH-9)",
+      subtitle: "Sub-meter to Meter Declassified Film Scans · 1960–1984 · USGS EROS / M2M",
+      band: "Panchromatic Declassified Film Scans (Declass 1 / 2 / 3)",
+      era: "1960–1984",
+      provider: "USGS EROS / M2M",
+      satellites: "CORONA KH-1–KH-6 · KH-7 · KH-9 Hexagon",
+      timeRange: "1960-08 to 1984-10",
+      accountText: "USGS M2M Account (Free)",
+      description:
+        "USGS declassified reconnaissance satellite film archives spanning 1960–1984 (CORONA Declass 1, KH-7/KH-9 Declass 2, and KH-9 Hexagon Declass 3). Free frames download directly via USGS M2M; Paid frames link to EarthExplorer for scan orders.",
+      filters: [
+        "Declassified Collection (Declass 1 / 2 / 3)",
+        "Free Only",
+        "Spatial Extent & Historical Range (1960–1984)",
+      ],
+      usageNotes: [
+        "Scenes badged Free download directly at full scanned resolution; Paid frames require a paid digitization order on USGS EarthExplorer.",
+        "Raw historical film scans generally lack modern precision georeferencing grids; apply GCP georeferencing before pixel-level alignment with modern layers.",
+      ],
+    },
+    ja: {
+      name: "USGS 機密解除衛星アーカイブ（CORONA / KH-7 / KH-9）",
+      subtitle: "メートル級白黒フィルムスキャン · 1960–1984 · USGS EROS / M2M",
+      band: "パンクロマティック機密解除フィルム画像 (Declass 1 / 2 / 3)",
+      era: "1960–1984",
+      provider: "USGS EROS / M2M",
+      satellites: "CORONA KH-1–KH-6 · KH-7 · KH-9 Hexagon",
+      timeRange: "1960年8月〜1984年10月",
+      accountText: "USGS M2M アカウント (Free は無料)",
+      description:
+        "USGS が公開する 1960–1984 年の機密解除偵察衛星フィルムアーカイブ（CORONA / KH-7 / KH-9）。Free は M2M 経由で直接無料取得でき、Paid は EarthExplorer でのスキャン注文案内を表示します。",
+      filters: [
+        "アーカイブ区分 (Declass 1 / 2 / 3)",
+        "Free のみ表示",
+        "空間範囲・対象期間 (1960–1984)",
+      ],
+      usageNotes: [
+        "Free バッジのシーンはそのまま高解像度アーカイブを取得できます。Paid は USGS EarthExplorer でのスキャン注文が必要です。",
+        "初期のフィルムスキャン原画像は精密な幾何補正座標を持たない場合が多いため、現代データと厳密に重ねる際は地上基準点 (GCP) による位置合わせを行ってください。",
+      ],
     },
   },
 };

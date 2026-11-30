@@ -1,4 +1,20 @@
+import type { Bbox, Json, SceneRow } from "./bridge.ts";
 import type { XyzTileEstimate } from "./xyzTileEstimator.ts";
+
+function bboxToGeoJsonPolygon(b: Bbox): Json {
+  return {
+    type: "Polygon",
+    coordinates: [
+      [
+        [b.west, b.south],
+        [b.east, b.south],
+        [b.east, b.north],
+        [b.west, b.north],
+        [b.west, b.south],
+      ],
+    ],
+  };
+}
 
 export const WAYBACK_TILE_ORIGIN = "https://wayback-a.maptiles.arcgis.com";
 
@@ -130,6 +146,136 @@ export function joinOutputSubdir(baseDir: string, subdir: string): string {
   if (!cleanSub) return trimmedBase;
   const sep = trimmedBase.includes("\\") ? "\\" : "/";
   return `${trimmedBase}${sep}${cleanSub}`;
+}
+
+export interface WaybackSyncedResultsPayload {
+  versions: readonly WaybackVersion[];
+  scanResult: WaybackScanResult | null;
+  activeVersionId: string;
+  onlyChangedReleases: boolean;
+}
+
+export function buildWaybackSceneRows(input: {
+  versions: readonly WaybackVersion[];
+  scanResult: WaybackScanResult | null;
+  workingAoi: Bbox | null;
+  workingGeometry: Json | null;
+  estimatedPerPeriodBytes?: number | null;
+}): SceneRow[] {
+  const { versions, scanResult, workingAoi, workingGeometry, estimatedPerPeriodBytes = null } = input;
+  const fallbackGeom = workingGeometry ?? (workingAoi ? bboxToGeoJsonPolygon(workingAoi) : null);
+  const estBytes =
+    typeof estimatedPerPeriodBytes === "number" &&
+    Number.isFinite(estimatedPerPeriodBytes) &&
+    estimatedPerPeriodBytes > 0
+      ? Math.round(estimatedPerPeriodBytes)
+      : null;
+
+  const summaryByRelease = new Map<string, WaybackReleaseSummary>();
+  if (scanResult && Array.isArray(scanResult.release_summaries)) {
+    for (const rel of scanResult.release_summaries) {
+      summaryByRelease.set(rel.release_num, rel);
+    }
+  }
+  const captureByRelease = new Map<string, WaybackCaptureEntry>();
+  if (scanResult && Array.isArray(scanResult.captures)) {
+    for (const cap of scanResult.captures) {
+      if (!captureByRelease.has(cap.release_num)) {
+        captureByRelease.set(cap.release_num, cap);
+      }
+    }
+  }
+
+  const rows: SceneRow[] = [];
+  const seen = new Set<string>();
+
+  const pushRelease = (
+    releaseNum: string,
+    releaseDate: string,
+    label: string,
+    summary?: WaybackReleaseSummary,
+    capture?: WaybackCaptureEntry,
+  ) => {
+    const cleanId = String(releaseNum ?? "").trim();
+    if (!isValidWaybackVersionId(cleanId) || seen.has(cleanId)) return;
+    seen.add(cleanId);
+
+    const captureDates = summary?.capture_dates ?? (capture?.capture_date ? [capture.capture_date] : []);
+    const primaryCaptureDate = captureDates[0] || capture?.capture_date || "";
+    const effectiveDate = releaseDate || primaryCaptureDate || "";
+    const sourceInfo = summary?.primary_source || capture?.source_info || "Esri World Imagery";
+    const resolutionM = summary?.min_resolution_m ?? capture?.resolution_m ?? null;
+    const coverageRatio = summary?.coverage_ratio ?? capture?.coverage_ratio ?? null;
+    const hasLocalChange = Boolean(summary?.has_local_change || capture);
+    const displayLabel = label || (effectiveDate ? `Wayback ${effectiveDate}` : `Wayback #${cleanId}`);
+    const fileName =
+      primaryCaptureDate && primaryCaptureDate !== effectiveDate
+        ? `Wayback ${effectiveDate || cleanId} (${primaryCaptureDate}) · #${cleanId}`
+        : `Wayback ${effectiveDate || displayLabel} · #${cleanId}`;
+    const rowId = `wayback::${cleanId}`;
+
+    rows.push({
+      product_key: rowId,
+      product_id: rowId,
+      scene_id: rowId,
+      provider: "Esri Wayback",
+      dataset: "auxiliary.xyz-tiles.v1",
+      file_name: fileName,
+      platform: sourceInfo,
+      product_type:
+        resolutionM !== null && Number.isFinite(resolutionM)
+          ? `${resolutionM.toFixed(2)}m`
+          : "Wayback",
+      beam_mode: "",
+      polarization: "",
+      acquisition_datetime: effectiveDate,
+      absolute_orbit: null,
+      relative_orbit: null,
+      path: null,
+      frame: null,
+      orbit_direction: "",
+      file_size_remote: estBytes,
+      footprint_bbox: workingAoi ?? null,
+      footprint_geojson: fallbackGeom,
+      has_url: true,
+      download_url: "",
+      assets: [],
+      native_metadata: {
+        wayback_release_num: cleanId,
+        wayback_release_date: effectiveDate,
+        wayback_label: displayLabel,
+        has_local_change: hasLocalChange,
+        capture_dates: captureDates,
+        source_info: sourceInfo,
+        resolution_m: resolutionM,
+        coverage_ratio: coverageRatio,
+        tile_url_template: waybackTileUrlTemplate(cleanId),
+        downloadable: true,
+      },
+    });
+  };
+
+  for (const ver of versions) {
+    pushRelease(
+      ver.release_num,
+      ver.release_date,
+      ver.label,
+      summaryByRelease.get(ver.release_num),
+      captureByRelease.get(ver.release_num),
+    );
+  }
+  if (scanResult?.release_summaries) {
+    for (const rel of scanResult.release_summaries) {
+      pushRelease(
+        rel.release_num,
+        rel.release_date,
+        rel.label,
+        rel,
+        captureByRelease.get(rel.release_num),
+      );
+    }
+  }
+  return rows;
 }
 
 export function scaleWaybackEstimateForPeriods(

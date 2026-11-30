@@ -456,6 +456,7 @@ test("buildSceneFullCopyText keeps Source and Platform strictly English even whe
     { dataset: "science.nasa.emit.l2a.v1", expectedSource: "NASA EMIT L2A" },
     { dataset: "event.usgs.earthquake.v1", expectedSource: "USGS Earthquake" },
     { dataset: "science.comet.licsar.v1", expectedSource: "COMET-LiCSAR" },
+    { dataset: "science.usgs.declass.v1", expectedSource: "USGS Declass KeyHole" },
   ];
 
   try {

@@ -284,6 +284,54 @@ impl<P: ToolPort> Executor<P> {
             self.last_result = Some((id.to_owned(), "__cached__".to_owned()));
         }
     }
+
+    pub fn record_extension_execution(
+        &mut self,
+        tool_id: &str,
+        event_id: &str,
+        result: &Value,
+        trace: &mut RunWriter,
+        now: &str,
+    ) -> Result<Value, ExecutionError> {
+        trace.append(
+            "execution",
+            &json!({"tool_id": tool_id, "task_id": Value::Null, "event_id": event_id, "created": Value::Null}),
+        )?;
+        self.record(tool_id, result, trace, now, "extension_tool")
+    }
+}
+
+/// Authorizes an approved extension side-effect GIS step (`gis_local_process`
+/// or `gis_external_execute`) against the persisted `AgentApprovalRow` and
+/// frozen `plan_json` before execution.
+pub fn authorize_extension_step(
+    store: &mut TaskStore,
+    plan_id: &str,
+    current_revision: i64,
+    now: &str,
+    tool_id: &str,
+    input: &Value,
+) -> Result<(), ExecutionError> {
+    if !crate::permission::is_plannable_extension_side_effect_tool(tool_id) {
+        return Err(ExecutionError::ToolDenied);
+    }
+    let approved = plan::require_approved(store, plan_id, current_revision, now)?;
+    let intent: Value =
+        serde_json::from_str(&approved.plan_json).map_err(|_| ExecutionError::ToolDenied)?;
+    let steps = intent
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or(ExecutionError::ToolDenied)?;
+    if !steps.iter().any(|step| {
+        step.get("tool_id").and_then(Value::as_str) == Some(tool_id)
+            && step.get("input") == Some(input)
+            && step.get("event_id").and_then(Value::as_str).is_some()
+            && step.get("event_id").and_then(Value::as_str)
+                == input.get("event_id").and_then(Value::as_str)
+    }) {
+        return Err(ExecutionError::ToolDenied);
+    }
+    Ok(())
 }
 
 /// Store-only half of an approved step: the plan must be approved (desktop

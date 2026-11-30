@@ -19,6 +19,7 @@ import {
   Globe,
   KeyRound,
   AlertCircle,
+  ExternalLink,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
@@ -27,6 +28,7 @@ import { useI18n } from "@/i18n";
 import {
   getCredentialStatus,
   isTauriDesktopHost,
+  openExternalUrl,
   queryOpenGeodata,
   type Bbox,
   type CredentialStatus,
@@ -492,9 +494,15 @@ export function DataSourceCatalogModal({
         );
       }
       case "search_only": {
+        const hasConfigurableAccount =
+          isGee || Boolean(item.requiredAccountIds && item.requiredAccountIds.length > 0);
         const label = isGee
           ? t("panels.catalogModal.statusGeeSearchOnly")
-          : t("panels.catalogModal.statusCredentialsSearchOnly");
+          : hasConfigurableAccount
+            ? t("panels.catalogModal.statusCredentialsSearchOnly")
+            : item.externalPortalUrl
+              ? t("panels.catalogModal.statusPortalSearchOnly")
+              : t("panels.catalogModal.statusSearchOnlyNoCreds");
         return (
           <span className="text-xs text-sp-warning-text flex items-center gap-1 font-medium shrink-0">
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-sp-warning-text" />
@@ -1197,8 +1205,13 @@ export function DataSourceCatalogModal({
                     )}
                   </div>
 
-                  {/* B9: 凭据状态引导卡片（仅检索或待配置凭据时展示直达配置入口） */}
-                  {currentItem.status === "search_only" && (
+                  {/* B9: 凭据/外链引导卡片（区分：软件内可配账号 vs 外部官网单点登录门户） */}
+                  {currentItem.status === "search_only" && (() => {
+                    const isGeeSource = currentItem.resourceId.startsWith("science.gee.");
+                    const configuredAccountIds = currentItem.requiredAccountIds ?? [];
+                    const hasInAppAccount = isGeeSource || configuredAccountIds.length > 0;
+                    const portalUrl = currentItem.externalPortalUrl?.trim() || "";
+                    return (
                     <div
                       data-testid="catalog-credential-guidance-card"
                       className="rounded-sp-md border border-sp-line bg-sp-warning-bg p-3 flex flex-col gap-2 text-xs text-sp-warning-text"
@@ -1206,32 +1219,59 @@ export function DataSourceCatalogModal({
                       <div className="flex items-start gap-1.5">
                         <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
                         <span className="leading-relaxed">
-                          {currentItem.resourceId.startsWith("science.gee.")
+                          {isGeeSource
                             ? t("panels.catalogModal.geeNeedsCredentialsHint")
-                            : t("panels.catalogModal.sourceSearchOnlyCredentialsHint")}
+                            : hasInAppAccount
+                              ? t("panels.catalogModal.sourceSearchOnlyCredentialsHint")
+                              : portalUrl
+                                ? t("panels.catalogModal.sourcePortalSearchOnlyHint")
+                                : t("panels.catalogModal.sourceSearchOnlyNoCredsHint")}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        data-testid="catalog-open-account-settings-btn"
-                        onClick={() =>
-                          handleJumpToAccountSettings(
-                            currentItem.resourceId.startsWith("science.gee.")
-                              ? "gee"
-                              : currentItem.requiredAccountIds?.[0] || "earthdata"
-                          )
-                        }
-                        className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
-                      >
-                        <KeyRound className="h-3 w-3" />
-                        <span>
-                          {currentItem.resourceId.startsWith("science.gee.")
-                            ? t("panels.catalogModal.gotoGeeCredentialsBtn")
-                            : t("panels.catalogModal.gotoServiceCredentialsBtn")}
-                        </span>
-                      </button>
+                      {hasInAppAccount ? (
+                        <button
+                          type="button"
+                          data-testid="catalog-open-account-settings-btn"
+                          onClick={() =>
+                            handleJumpToAccountSettings(
+                              isGeeSource ? "gee" : configuredAccountIds[0]
+                            )
+                          }
+                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          <span>
+                            {isGeeSource
+                              ? t("panels.catalogModal.gotoGeeCredentialsBtn")
+                              : t("panels.catalogModal.gotoServiceCredentialsBtn")}
+                          </span>
+                        </button>
+                      ) : portalUrl ? (
+                        <button
+                          type="button"
+                          data-testid="catalog-open-external-portal-btn"
+                          onClick={() => {
+                            void openExternalUrl(portalUrl).catch(() => {});
+                          }}
+                          className="eo-tactile-secondary inline-flex h-7 items-center justify-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-semibold text-sp-text hover:bg-sp-hover cursor-pointer"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          <span>
+                            {t("panels.catalogModal.openExternalPortalBtn", {
+                              host: (() => {
+                                try {
+                                  return new URL(portalUrl).hostname;
+                                } catch {
+                                  return portalUrl;
+                                }
+                              })(),
+                            })}
+                          </span>
+                        </button>
+                      ) : null}
                     </div>
-                  )}
+                    );
+                  })()}
 
                   {currentItem.status === "account_required" && (
                     <div

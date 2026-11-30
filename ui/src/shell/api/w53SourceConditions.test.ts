@@ -114,10 +114,20 @@ test("W5-3a-F2: Optical Sources, Schema Conditions & Result Row Suite", async (t
     // 空列表安全返回
     assert.deepEqual(sourceOptions([]), []);
 
-    // ASF 已下线的 ERS / RADARSAT-1 / JERS-1 不在界面列出（Owner 2026-10-31）
-    const removed = ["science.ers-1-2.sar.v1", "science.radarsat-1.sar.v1", "science.jers-1.sar.v1"].map(
-      (resource_id) => ({ ...sampleDescriptors[0], resource_id, availability: "unavailable" as const })
-    );
+    // ASF 已下线的 ERS / RADARSAT-1 / JERS-1 与 v1 隐藏的 DLR EnMAP 不在界面列出
+    const removed = [
+      "science.ers-1-2.sar.v1",
+      "science.radarsat-1.sar.v1",
+      "science.jers-1.sar.v1",
+      "science.dlr.enmap.l2a.v1",
+    ].map((resource_id) => ({
+      ...sampleDescriptors[0],
+      resource_id,
+      family: resource_id === "science.dlr.enmap.l2a.v1" ? ("optical" as const) : ("sar" as const),
+      filter_schema_id:
+        resource_id === "science.dlr.enmap.l2a.v1" ? "search.optical.sentinel-2.l2a.v1" : null,
+      availability: "unavailable" as const,
+    }));
     const withRemoved = sourceOptions([...sampleDescriptors, ...removed]);
     const listed = withRemoved.flatMap((g) => g.options.map((o) => o.value));
     for (const r of removed) assert.ok(!listed.includes(r.resource_id), `${r.resource_id} 不应出现在下拉框`);

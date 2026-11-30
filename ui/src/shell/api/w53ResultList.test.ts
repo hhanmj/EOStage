@@ -94,6 +94,11 @@ test("W5-3b (a) 场景排序与状态机 nextSort", async (t) => {
 
     const desc = sortScenes([s1, s2, s3], "relativeOrbit", "desc");
     assert.deepStrictEqual(desc.map((s) => s.scene_id), ["S1", "S3", "S2"]);
+
+    // 当 relative_orbit 为 null 但 path 有值时（真实 ASF 投影行），同样支持 Path 排序
+    const p1 = makeScene("P1", { relative_orbit: null, path: 142 });
+    const p2 = makeScene("P2", { relative_orbit: null, path: 40 });
+    assert.deepStrictEqual(sortScenes([p1, p2], "relativeOrbit", "asc").map((s) => s.scene_id), ["P2", "P1"]);
   });
 
   await t.test("sortScenes 按照 size 排序，缺失/无效值垫底", () => {
@@ -108,7 +113,7 @@ test("W5-3b (a) 场景排序与状态机 nextSort", async (t) => {
     assert.deepStrictEqual(asc.map((s) => s.scene_id), ["S1", "S3", "S2"]);
   });
 
-  await t.test("nextSort: 相同键翻转方向，新键按规范初始（date/size desc，relativeOrbit/frame asc）", () => {
+  await t.test("nextSort: 相同键翻转方向，新键按规范初始（date/size/magnitude desc，relativeOrbit/frame asc）", () => {
     assert.deepStrictEqual(DEFAULT_SORT_STATE, { key: "date", dir: "desc" });
 
     // 相同键翻转
@@ -150,6 +155,21 @@ test("W5-3b (b) 勾选可选性与三态全选", async (t) => {
 
     const ids = selectableIds([s1, s2, s3], rowStates);
     assert.deepStrictEqual(ids, ["S1", "S3"]);
+
+    const orderOnly = {
+      ...makeScene("ORDER_ONLY"),
+      native_metadata: { downloadable: false },
+    };
+    const freeDeclass = {
+      ...makeScene("FREE_DECLASS"),
+      native_metadata: { downloadable: true },
+    };
+    assert.strictEqual(isRowSelectable(undefined, orderOnly), false);
+    assert.strictEqual(isRowSelectable(undefined, freeDeclass), true);
+    assert.deepStrictEqual(
+      selectableIds([s1, orderOnly, freeDeclass], new Map()),
+      ["S1", "FREE_DECLASS"],
+    );
   });
 
   await t.test("toggleAll 与 headerCheckState: 三态全选联动", () => {

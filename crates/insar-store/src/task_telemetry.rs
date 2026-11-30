@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::history::canonical_archive_timestamp;
@@ -74,89 +74,98 @@ impl TaskStore {
         update: &StoreTaskTransferTelemetryUpdate,
         network_bytes_received: Option<u64>,
     ) -> Result<StoreTaskTransferTelemetry, StoreError> {
-        if update.task_id.is_empty()
-            || update.task_id.chars().count() > 128
-            || update.task_id.trim() != update.task_id
-            || update.task_id.chars().any(char::is_control)
-        {
-            return Err(StoreError::invalid("task telemetry task ID is invalid"));
-        }
-        let (canonical_updated_at, _) = canonical_archive_timestamp(&update.updated_at)
-            .filter(|(canonical, _)| canonical == &update.updated_at)
-            .ok_or_else(|| StoreError::invalid("task telemetry timestamp is not canonical"))?;
-        let expected_revision = sqlite_integer(update.expected_revision, "task revision")?;
-        let transfer_active_millis = sqlite_integer(
-            update.transfer_active_millis,
-            "task transfer active milliseconds",
-        )?;
-        let network_bytes_received = network_bytes_received
-            .map(|bytes| sqlite_integer(bytes, "network bytes received"))
-            .transpose()?;
-
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        reject_closed_task(&transaction, &update.task_id)?;
-        // Transfer telemetry is checkpointed against the same download-engine
-        // snapshot that owns the sampled bytes. Task lifecycle revisions move
-        // independently on pause/resume and are not the checkpoint authority.
-        let revision: i64 = transaction
-            .query_row(
-                "SELECT revision FROM download_engine_state WHERE task_id = ?1",
-                [&update.task_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        if revision != expected_revision {
-            return Err(StoreError::RevisionConflict);
-        }
-        let previous: Option<i64> = transaction
-            .query_row(
-                "SELECT transfer_active_millis FROM task_transfer_telemetry WHERE task_id = ?1",
-                [&update.task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if previous.is_some_and(|value| transfer_active_millis < value) {
-            return Err(StoreError::invalid(
-                "task transfer active milliseconds cannot move backwards",
-            ));
-        }
-        let previous_network: Option<i64> = transaction
-            .query_row(
-                "SELECT network_bytes_received FROM task_transfer_telemetry WHERE task_id = ?1",
-                [&update.task_id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        if previous_network
-            .zip(network_bytes_received)
-            .is_some_and(|(prior, next)| next < prior)
-        {
-            return Err(StoreError::invalid(
-                "network byte counter cannot move backwards",
-            ));
-        }
-        transaction.execute(
-            "INSERT INTO task_transfer_telemetry(task_id, transfer_active_millis, updated_at, network_bytes_received)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(task_id) DO UPDATE SET
-                transfer_active_millis = excluded.transfer_active_millis,
-                network_bytes_received = COALESCE(excluded.network_bytes_received, task_transfer_telemetry.network_bytes_received),
-                updated_at = excluded.updated_at",
-            params![update.task_id, transfer_active_millis, canonical_updated_at, network_bytes_received],
-        )?;
+        let telemetry =
+            save_task_transfer_telemetry_on_conn(&transaction, update, network_bytes_received)?;
         transaction.commit()?;
-        Ok(StoreTaskTransferTelemetry {
-            task_id: update.task_id.clone(),
-            revision: update.expected_revision,
-            transfer_active_millis: update.transfer_active_millis,
-            updated_at: update.updated_at.clone(),
-        })
+        Ok(telemetry)
     }
+}
 
+pub(crate) fn save_task_transfer_telemetry_on_conn(
+    connection: &Connection,
+    update: &StoreTaskTransferTelemetryUpdate,
+    network_bytes_received: Option<u64>,
+) -> Result<StoreTaskTransferTelemetry, StoreError> {
+    if update.task_id.is_empty()
+        || update.task_id.chars().count() > 128
+        || update.task_id.trim() != update.task_id
+        || update.task_id.chars().any(char::is_control)
+    {
+        return Err(StoreError::invalid("task telemetry task ID is invalid"));
+    }
+    let (canonical_updated_at, _) = canonical_archive_timestamp(&update.updated_at)
+        .filter(|(canonical, _)| canonical == &update.updated_at)
+        .ok_or_else(|| StoreError::invalid("task telemetry timestamp is not canonical"))?;
+    let expected_revision = sqlite_integer(update.expected_revision, "task revision")?;
+    let transfer_active_millis = sqlite_integer(
+        update.transfer_active_millis,
+        "task transfer active milliseconds",
+    )?;
+    let network_bytes_received = network_bytes_received
+        .map(|bytes| sqlite_integer(bytes, "network bytes received"))
+        .transpose()?;
+
+    reject_closed_task(connection, &update.task_id)?;
+    let revision: i64 = connection
+        .query_row(
+            "SELECT revision FROM download_engine_state WHERE task_id = ?1",
+            [&update.task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if revision != expected_revision {
+        return Err(StoreError::RevisionConflict);
+    }
+    let previous: Option<i64> = connection
+        .query_row(
+            "SELECT transfer_active_millis FROM task_transfer_telemetry WHERE task_id = ?1",
+            [&update.task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if previous.is_some_and(|value| transfer_active_millis < value) {
+        return Err(StoreError::invalid(
+            "task transfer active milliseconds cannot move backwards",
+        ));
+    }
+    let previous_network: Option<i64> = connection
+        .query_row(
+            "SELECT network_bytes_received FROM task_transfer_telemetry WHERE task_id = ?1",
+            [&update.task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if previous_network
+        .zip(network_bytes_received)
+        .is_some_and(|(prior, next)| next < prior)
+    {
+        return Err(StoreError::invalid(
+            "network byte counter cannot move backwards",
+        ));
+    }
+    connection.execute(
+        "INSERT INTO task_transfer_telemetry(task_id, transfer_active_millis, updated_at, network_bytes_received)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(task_id) DO UPDATE SET
+            transfer_active_millis = excluded.transfer_active_millis,
+            network_bytes_received = COALESCE(excluded.network_bytes_received, task_transfer_telemetry.network_bytes_received),
+            updated_at = excluded.updated_at",
+        params![update.task_id, transfer_active_millis, canonical_updated_at, network_bytes_received],
+    )?;
+    Ok(StoreTaskTransferTelemetry {
+        task_id: update.task_id.clone(),
+        revision: update.expected_revision,
+        transfer_active_millis: update.transfer_active_millis,
+        updated_at: update.updated_at.clone(),
+    })
+}
+
+impl TaskStore {
     pub fn resolve_task_output_directory(
         &self,
         request: &StoreTaskOutputDirectoryRequest,

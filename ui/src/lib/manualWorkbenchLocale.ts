@@ -173,6 +173,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customUrlLabel: string;
       customUrlPlaceholder: string;
       placeholderHelp: string;
+      ovitalImportToggle: string;
+      ovitalImportClose: string;
+      ovitalImportPlaceholder: string;
+      ovitalImportApply: string;
+      ovitalImportSuccess: string;
+      customHeadersLabel: string;
+      customHeadersPlaceholder: string;
+      customHeadersHint: string;
       crsLabel: string;
       crsAuto: string;
       crsWgs84: string;
@@ -206,10 +214,35 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatAria: string;
       stitchToggleTitle: string;
       stitchToggleDesc: string;
+      polygonClipSavings: string;
+      clipToAoiTitle: string;
+      clipToAoiDesc: string;
+      rateLimitLabel: string;
+      rateLimitAria: string;
+      rateLimitUnlimited: string;
+      rateLimitBalanced: string;
+      rateLimitPolite: string;
+      resumeTitle: string;
+      resumeDesc: string;
       compressionTitle: string;
       compressionLabel: string;
       compressionAria: string;
       buildOverviewsLabel: string;
+      outputCrsLabel: string;
+      outputCrsAria: string;
+      outputCrs3857: string;
+      outputCrs4326: string;
+      outputCrs4490: string;
+      outputCrsAutoUtm: string;
+      overlaySourceLabel: string;
+      overlaySourceAria: string;
+      overlayNone: string;
+      overlayTiandituCia: string;
+      overlayTiandituCva: string;
+      overlayGaodeLabels: string;
+      overlayEsriLabels: string;
+      overlayCartoLabels: string;
+      overlayDatumMismatchHint: string;
       downloadPeriodsBtn: string;
       downloadMosaicBtn: string;
     };
@@ -395,6 +428,16 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: string;
       ovAddresses: string;
       ovBase: string;
+      declassLabel: string;
+      declassAria: string;
+      declassAll: string;
+      declassCorona2: string;
+      declassIi: string;
+      declassIii: string;
+      declassDownloadableOnly: string;
+      declassOrderNote: string;
+      declassDateWarning: string;
+      declassResetDates: string;
     };
   }
 > = {
@@ -569,6 +612,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customUrlLabel: "自定义 XYZ / TMS 瓦片 URL 模板",
       customUrlPlaceholder: "如 https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
       placeholderHelp: "支持占位符：",
+      ovitalImportToggle: "导入奥维 / JSON 模板",
+      ovitalImportClose: "收起模板导入",
+      ovitalImportPlaceholder: "粘贴奥维自定义图源 JSON 或含 {$x}/{$y}/{$z} 的模板链接，自动转换占位符、坐标系与请求头",
+      ovitalImportApply: "解析并填入",
+      ovitalImportSuccess: "已自动识别并填入模板链接与配置",
+      customHeadersLabel: "自定义 HTTP 请求头（可选 · 每行一条 Key: Value）",
+      customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
+      customHeadersHint: "仅发送至自定义图源，绝不转发至第三方注记图层，密钥值不写入本地清单。",
       crsLabel: "图源坐标系与偏移纠偏",
       crsAuto: "自动识别 (含 autonavi/amap 自动按 GCJ-02 纠偏)",
       crsWgs84: "WGS84 / CGCS2000 国际标准坐标 (无偏移)",
@@ -592,9 +643,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "预计输出文件大小",
       estMemoryLabel: "预计峰值内存",
       streamingMemValue: "约 {mem} · 流式写入",
-      bigTiffNote: "引擎按条带流式写入并启用 BigTIFF；单幅栅格拼接与 VRT 因需解码全幅像素并控制句柄/IPC 负载，单次上限为 50,000 张；MBTiles 或取消栅格拼接的纯瓦片包上限为 200,000 张{cog}",
+      bigTiffNote: "引擎按条带流式写入并启用 BigTIFF；单幅栅格拼接与 VRT 上限 50,000 张；取消拼接的散片或 ZIP 归档上限 200,000 张；PMTiles / MBTiles 单文件流式直写上限 2,000,000 张（支持断点续传）{cog}",
       cogStagingSuffix: "（COG 暂存优先使用 SSD 临时工作目录，避免占满系统盘）",
-      limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低缩放层级，或切换至 MBTiles / 取消栅格拼接。",
+      limitExceededErr: "超出当前导出模式上限：单期共需 {total} 张瓦片，最大允许 {cap} 张，已禁止创建任务。请缩小研究区、降低缩放层级、勾选按 AOI 多边形裁剪，或切换至 PMTiles / MBTiles 单文件模式（上限 2,000,000 张）。",
       jpegLimitErr: "超出 JPEG 格式单边 65,535 px 极限（当前为 {w} × {h} px），已禁止创建任务。请缩小研究区或改选 GeoTIFF / COG / MBTiles。",
       zoomSupportNote: "当前图源支持 Z1–Z{maxZoom}；高于上限的层级已自动禁用。若高倍率局部区域无原生切片，支持范围内的父级高清瓦片会自动回退裁剪补全。",
       exportFormatTitle: "导出栅格格式：{label}",
@@ -602,10 +653,35 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatAria: "导出栅格格式",
       stitchToggleTitle: "自动无缝拼接为单张带坐标栅格大图",
       stitchToggleDesc: "勾选则调用内置 GDAL 引擎生成带 EPSG:3857 坐标配准的整幅大图（单次上限 50,000 张）；取消勾选则仅下载原始瓦片或纯 ZIP 归档（上限 200,000 张）。",
+      polygonClipSavings: "已按多边形裁剪省去 {saved} 张（-{pct}%）",
+      clipToAoiTitle: "按 AOI 精确多边形轮廓裁剪",
+      clipToAoiDesc: "拼接大图时裁去边界外多余像素并设 Alpha 透明通道（JPEG 除外）；打包格式时自动跳过边界外多余瓦片并实时重算上限。",
+      rateLimitLabel: "下载速率控制与防封禁策略",
+      rateLimitAria: "下载速率控制",
+      rateLimitUnlimited: "极速模式（不限速，遇 429 自动退避）",
+      rateLimitBalanced: "均衡限速（最高 30 张/秒 · 推荐大区域）",
+      rateLimitPolite: "礼貌低速（最高 10 张/秒 · 防封禁）",
+      resumeTitle: "单文件流式直写与断点续传",
+      resumeDesc: "瓦片边下边写入归档文件、不残留散片；中断后再次启动可自动续下剩余瓦片。",
       compressionTitle: "压缩算法：{label}",
       compressionLabel: "压缩算法",
       compressionAria: "压缩算法",
       buildOverviewsLabel: "构建内嵌多级金字塔 (2x / 4x / 8x / 16x Overviews，加速 GIS 缩放)",
+      outputCrsLabel: "导出坐标参考系 (重投影)",
+      outputCrsAria: "导出坐标参考系",
+      outputCrs3857: "EPSG:3857 · Web 墨卡托 (原始网格免重采样)",
+      outputCrs4326: "EPSG:4326 · WGS 84 经纬度坐标",
+      outputCrs4490: "EPSG:4490 · CGCS2000 国家大地坐标",
+      outputCrsAutoUtm: "自动 UTM 分带 (按研究区中心自动匹配)",
+      overlaySourceLabel: "叠加注记图层 (底图+地名路网合成)",
+      overlaySourceAria: "叠加注记图层",
+      overlayNone: "不叠加 (仅导出纯净底图)",
+      overlayTiandituCia: "天地图卫星中文注记 (影像标注 · Z1–Z18)",
+      overlayTiandituCva: "天地图矢量中文注记 (电子路网地名 · Z1–Z18)",
+      overlayGaodeLabels: "高德透明地名路网注记 (GCJ-02 · Z1–Z18)",
+      overlayEsriLabels: "Esri 全球英文行政境界注记 (Z1–Z20)",
+      overlayCartoLabels: "Carto 英文浅色极简地名注记 (Z1–Z20)",
+      overlayDatumMismatchHint: "提示：高德注记为 GCJ-02 坐标系，与 WGS84 底图直接叠加在中国境内约有数百米偏移。",
       downloadPeriodsBtn: "批量下载 {count} 期历史影像与拼接大图",
       downloadMosaicBtn: "下载配准瓦片与拼接大图",
     },
@@ -791,6 +867,16 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · 行政边界划分",
       ovAddresses: "addresses · 开源门址数据",
       ovBase: "base · 地表水系与土地基础要素",
+      declassLabel: "锁眼解密历史批次",
+      declassAria: "USGS 锁眼解密档案批次",
+      declassAll: "全部批次 (Declass 1 + 2 + 3 · 1960–1984)",
+      declassCorona2: "Declass 1 · CORONA / ARGON (1960–1972)",
+      declassIi: "Declass 2 · KH-7 / KH-9 Mapping (1963–1980)",
+      declassIii: "Declass 3 · KH-9 Hexagon (1971–1984)",
+      declassDownloadableOnly: "仅看 Free",
+      declassOrderNote: "Free 可直接下载；Paid 需前往 EarthExplorer 付费申请扫描。原始扫描件下载后需自行配准。",
+      declassDateWarning: "当前检索时间窗未覆盖锁眼卫星服役年份（1960–1984 年），建议一键切回历史窗口后再检索。",
+      declassResetDates: "切换为 1960–1984",
     },
   },
   en: {
@@ -964,6 +1050,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customUrlLabel: "Custom XYZ / TMS Tile URL Template",
       customUrlPlaceholder: "e.g. https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
       placeholderHelp: "Supported placeholders:",
+      ovitalImportToggle: "Import Ovital / JSON Template",
+      ovitalImportClose: "Close Import",
+      ovitalImportPlaceholder: "Paste Ovital JSON or {$x}/{$y}/{$z} template URL to auto-normalize placeholders, CRS, and headers",
+      ovitalImportApply: "Parse & Apply",
+      ovitalImportSuccess: "Template parsed and applied",
+      customHeadersLabel: "Custom HTTP Headers (Optional · Key: Value per line)",
+      customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
+      customHeadersHint: "Sent only to your custom tile source; never forwarded to overlays or stored as values in manifests.",
       crsLabel: "Tile CRS & Offset Alignment",
       crsAuto: "Auto-detect (applies GCJ-02 correction for AMap)",
       crsWgs84: "WGS84 / CGCS2000 (Standard, no offset)",
@@ -987,9 +1081,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "Est. Output Size",
       estMemoryLabel: "Est. Peak Memory",
       streamingMemValue: "~{mem} · Streaming",
-      bigTiffNote: "Streams via BigTIFF bands; stitched mosaic/VRT cap is 50,000 tiles per run; MBTiles or un-stitched ZIP cap is 200,000 tiles{cog}",
+      bigTiffNote: "Streams via BigTIFF bands; mosaic/VRT cap is 50,000 tiles; loose tiles/ZIP cap is 200,000; streaming PMTiles/MBTiles cap is 2,000,000 tiles with resume{cog}",
       cogStagingSuffix: " (COG staging prefers fast SSD workspace)",
-      limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, or switch to MBTiles/tiles only.",
+      limitExceededErr: "Requires {total} tiles, exceeding limit of {cap}. Narrow AOI, lower zoom, enable polygon clipping, or switch to PMTiles/MBTiles (cap 2,000,000).",
       jpegLimitErr: "Exceeds JPEG 65,535 px limit ({w} × {h} px). Narrow AOI or choose GeoTIFF/COG/MBTiles.",
       zoomSupportNote: "Supports Z1–Z{maxZoom}; zooms above cap fall back or remain disabled.",
       exportFormatTitle: "Output Format: {label}",
@@ -997,10 +1091,35 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatAria: "Output Format",
       stitchToggleTitle: "Auto-stitch into georeferenced raster mosaic",
       stitchToggleDesc: "Builds EPSG:3857 georeferenced mosaic via GDAL (cap 50,000 tiles); uncheck for raw tiles or ZIP (cap 200,000).",
+      polygonClipSavings: "Polygon clip saved {saved} tiles (-{pct}%)",
+      clipToAoiTitle: "Clip strictly to AOI polygon",
+      clipToAoiDesc: "Crops out-of-bounds pixels with Alpha transparency (except JPEG); archive formats skip exterior tiles and recalculate limits.",
+      rateLimitLabel: "Download rate limit & anti-throttle",
+      rateLimitAria: "Download Rate Limit",
+      rateLimitUnlimited: "Unlimited (auto-backoff on HTTP 429)",
+      rateLimitBalanced: "Balanced (max 30 tiles/s · large AOI)",
+      rateLimitPolite: "Gentle (max 10 tiles/s · strict hosts)",
+      resumeTitle: "Streaming single-file write & resume",
+      resumeDesc: "Streams tiles directly into the archive without loose files; re-running resumes remaining tiles.",
       compressionTitle: "Compression: {label}",
       compressionLabel: "Compression",
       compressionAria: "Compression",
       buildOverviewsLabel: "Build internal Overviews (2x / 4x / 8x / 16x)",
+      outputCrsLabel: "Output Coordinate Reference System",
+      outputCrsAria: "Output CRS",
+      outputCrs3857: "EPSG:3857 · Web Mercator (Native Grid)",
+      outputCrs4326: "EPSG:4326 · WGS 84 Geographic",
+      outputCrs4490: "EPSG:4490 · CGCS2000 Geographic",
+      outputCrsAutoUtm: "Auto UTM Zone (Matched to AOI Center)",
+      overlaySourceLabel: "Annotation Overlay Layer",
+      overlaySourceAria: "Annotation Overlay Layer",
+      overlayNone: "None (Base Imagery Only)",
+      overlayTiandituCia: "Tianditu Imagery Labels (ZH · Z1–Z18)",
+      overlayTiandituCva: "Tianditu Vector Labels (ZH · Z1–Z18)",
+      overlayGaodeLabels: "Gaode Transparent Labels (GCJ-02 · Z1–Z18)",
+      overlayEsriLabels: "Esri World Boundaries & Places (Z1–Z20)",
+      overlayCartoLabels: "Carto Light Place Labels (Z1–Z20)",
+      overlayDatumMismatchHint: "Note: Gaode labels use GCJ-02 coordinates and shift several hundred meters relative to WGS84 imagery inside China.",
       downloadPeriodsBtn: "Download {count} Historical Periods",
       downloadMosaicBtn: "Download Tiles & Mosaic",
     },
@@ -1186,6 +1305,16 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · Administrative Boundaries",
       ovAddresses: "addresses · Open Address Points",
       ovBase: "base · Land & Hydrography Base Layers",
+      declassLabel: "Declassified Collection",
+      declassAria: "USGS Declassified Collection",
+      declassAll: "All Collections (Declass 1 + 2 + 3 · 1960–1984)",
+      declassCorona2: "Declass 1 · CORONA / ARGON (1960–1972)",
+      declassIi: "Declass 2 · KH-7 / KH-9 Mapping (1963–1980)",
+      declassIii: "Declass 3 · KH-9 Hexagon (1971–1984)",
+      declassDownloadableOnly: "Free only",
+      declassOrderNote: "Free downloads directly; Paid requires a scan order on EarthExplorer. Raw scans need GCP georeferencing after download.",
+      declassDateWarning: "Current time window falls outside 1960–1984 mission coverage; reset to the historical window before searching.",
+      declassResetDates: "Set 1960–1984",
     },
   },
   ja: {
@@ -1359,6 +1488,14 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       customUrlLabel: "カスタム XYZ / TMS タイル URL テンプレート",
       customUrlPlaceholder: "例: https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
       placeholderHelp: "利用可能な変数：",
+      ovitalImportToggle: "Ovital / JSON テンプレート読込",
+      ovitalImportClose: "閉じる",
+      ovitalImportPlaceholder: "Ovital JSON または {$x}/{$y}/{$z} 形式の URL を貼り付けると自動で変数・座標系・ヘッダを変換します",
+      ovitalImportApply: "解析して適用",
+      ovitalImportSuccess: "テンプレートを解析して適用しました",
+      customHeadersLabel: "カスタム HTTP ヘッダ (任意 · 1行につき Key: Value)",
+      customHeadersPlaceholder: "Referer: https://example.com/\nAuthorization: Bearer your_token",
+      customHeadersHint: "カスタムソースにのみ送信され、注記オーバーレイやローカル記録には秘密値を保存しません。",
       crsLabel: "座標系・オフセット補正",
       crsAuto: "自動判別 (autonavi/amap は GCJ-02 自動補正)",
       crsWgs84: "WGS84 / CGCS2000 標準座標 (補正なし)",
@@ -1382,9 +1519,9 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       estFileSizeLabel: "推定出力サイズ",
       estMemoryLabel: "推定ピークメモリ",
       streamingMemValue: "約 {mem} · ストリーム書込",
-      bigTiffNote: "BigTIFF ストリーム出力対応。単一結合・VRT 上限は 50,000 枚、MBTiles や未結合 ZIP は 200,000 枚{cog}",
+      bigTiffNote: "BigTIFF ストリーム出力対応。単一結合・VRT 上限 50,000 枚、個別/ZIP 上限 200,000 枚、PMTiles/MBTiles 単一ファイル直書上限 2,000,000 枚（レジューム対応）{cog}",
       cogStagingSuffix: "（COG 変換の一時領域には高速 SSD を優先使用）",
-      limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか MBTiles に切り替えてください。",
+      limitExceededErr: "現在の出力モードの上限を超えています（必要 {total} 枚 / 上限 {cap} 枚）。範囲やズームを下げるか、ポリゴン切抜または PMTiles/MBTiles（上限 2,000,000 枚）に切り替えてください。",
       jpegLimitErr: "JPEG の 1 辺 65,535 px 上限を超えています（{w} × {h} px）。GeoTIFF / COG / MBTiles をお選びください。",
       zoomSupportNote: "最大 Z{maxZoom} まで対応。高倍率タイルが欠損する領域は上位レベルから自動補間されます。",
       exportFormatTitle: "出力形式：{label}",
@@ -1392,10 +1529,35 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       exportFormatAria: "出力形式",
       stitchToggleTitle: "位置座標付き単一ラスタ画像へ自動結合",
       stitchToggleDesc: "内蔵 GDAL で EPSG:3857 幾何補正済み画像を生成（上限 50,000 枚）。オフ時は元タイルまたは ZIP 保存（上限 200,000 枚）。",
+      polygonClipSavings: "ポリゴン切抜で {saved} 枚削減（-{pct}%）",
+      clipToAoiTitle: "AOI ポリゴン輪郭で精密切抜",
+      clipToAoiDesc: "結合画像では範囲外ピクセルを Alpha 透過切抜（JPEG 除く）、アーカイブ時は範囲外タイルを除外し上限を再計算します。",
+      rateLimitLabel: "ダウンロード速度制限・規制対策",
+      rateLimitAria: "ダウンロード速度制限",
+      rateLimitUnlimited: "最速（無制限・429 自動バックオフ）",
+      rateLimitBalanced: "バランス制限（最大 30 枚/秒・広域推奨）",
+      rateLimitPolite: "低速（最大 10 枚/秒・規制回避）",
+      resumeTitle: "単一ファイル直書・レジューム",
+      resumeDesc: "個別ファイルを残さず直接書込み、中断後の再実行で未取得タイルのみ再開します。",
       compressionTitle: "圧縮方式：{label}",
       compressionLabel: "圧縮方式",
       compressionAria: "圧縮方式",
       buildOverviewsLabel: "内部ピラミッド構築 (2x / 4x / 8x / 16x Overviews)",
+      outputCrsLabel: "出力座標参照系 (再投影)",
+      outputCrsAria: "出力座標参照系",
+      outputCrs3857: "EPSG:3857 · Web メルカトル (元のグリッド)",
+      outputCrs4326: "EPSG:4326 · WGS 84 経緯度",
+      outputCrs4490: "EPSG:4490 · CGCS2000 経緯度",
+      outputCrsAutoUtm: "自動 UTM ゾーン (AOI 中心から自動選択)",
+      overlaySourceLabel: "注記オーバーレイ重ね合わせ",
+      overlaySourceAria: "注記オーバーレイ",
+      overlayNone: "なし (ベース画像のみ)",
+      overlayTiandituCia: "天地図 衛星注記 (中国語 · Z1–Z18)",
+      overlayTiandituCva: "天地図 ベクタ注記 (中国語 · Z1–Z18)",
+      overlayGaodeLabels: "Gaode 透過道路・地名注記 (GCJ-02 · Z1–Z18)",
+      overlayEsriLabels: "Esri 世界境界・地名注記 (Z1–Z20)",
+      overlayCartoLabels: "Carto ライト地名注記 (Z1–Z20)",
+      overlayDatumMismatchHint: "注意：Gaode 注記は GCJ-02 座標のため、中国本土の WGS84 ベース画像と数百mのズレが生じます。",
       downloadPeriodsBtn: "{count} 時期の履歴画像を一括ダウンロード",
       downloadMosaicBtn: "タイル取得＆結合画像出力",
     },
@@ -1581,6 +1743,16 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       ovDivisions: "divisions · 行政区画境界",
       ovAddresses: "addresses · オープン住所データ",
       ovBase: "base · 水系・基盤土地地物",
+      declassLabel: "機密解除コレクション",
+      declassAria: "USGS 機密解除コレクション",
+      declassAll: "全コレクション (Declass 1 + 2 + 3 · 1960–1984)",
+      declassCorona2: "Declass 1 · CORONA / ARGON (1960–1972)",
+      declassIi: "Declass 2 · KH-7 / KH-9 Mapping (1963–1980)",
+      declassIii: "Declass 3 · KH-9 Hexagon (1971–1984)",
+      declassDownloadableOnly: "Free のみ",
+      declassOrderNote: "Free は直接ダウンロード可、Paid は EarthExplorer で有料スキャン注文が必要です。取得後は GCP 位置合わせが必要です。",
+      declassDateWarning: "現在の期間は対象ミッション期間（1960–1984年）と重なりません。履歴期間に切り替えて検索してください。",
+      declassResetDates: "1960–1984 に設定",
     },
   },
 };
@@ -1589,6 +1761,7 @@ export const XYZ_EXPORT_FORMAT_LOCALE: Record<Locale, Record<string, string>> = 
   "zh-CN": {
     gtiff: "GeoTIFF 标准大图 (.tif)",
     cog: "COG 云优化 GeoTIFF (.tif)",
+    pmtiles: "PMTiles 云原生单文件瓦片包 (.pmtiles)",
     mbtiles: "MBTiles 离线瓦片库 (.mbtiles)",
     zip: "ZIP 标准瓦片包 (.zip)",
     png: "PNG 整幅大图 + .pgw/.prj",
@@ -1599,6 +1772,7 @@ export const XYZ_EXPORT_FORMAT_LOCALE: Record<Locale, Record<string, string>> = 
   en: {
     gtiff: "GeoTIFF Mosaic (.tif)",
     cog: "Cloud-Optimized GeoTIFF (.tif)",
+    pmtiles: "PMTiles Single Archive (.pmtiles)",
     mbtiles: "MBTiles Offline Tile DB (.mbtiles)",
     zip: "ZIP Raw Tile Archive (.zip)",
     png: "PNG Full Mosaic + .pgw/.prj",
@@ -1609,6 +1783,7 @@ export const XYZ_EXPORT_FORMAT_LOCALE: Record<Locale, Record<string, string>> = 
   ja: {
     gtiff: "GeoTIFF 標準大判 (.tif)",
     cog: "COG クラウド最適化 GeoTIFF (.tif)",
+    pmtiles: "PMTiles 単一ファイルパッケージ (.pmtiles)",
     mbtiles: "MBTiles オフラインタイル (.mbtiles)",
     zip: "ZIP タイルパッケージ (.zip)",
     png: "PNG 一括画像 + .pgw/.prj",

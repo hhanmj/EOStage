@@ -1111,7 +1111,6 @@
     "accountText": "MPC 免账号",
     "filters": [
       "空间范围",
-      "年度时间窗",
       "极化图层 (HH / HV / mask)"
     ]
   },
@@ -1728,6 +1727,7 @@
     "timeRange": "2022-04 至今",
     "accountRequirement": "free",
     "requiredAccountIds": [],
+    "externalPortalUrl": "https://eoweb.dlr.de",
     "accountText": "免账号检索（下载需 DLR EOWEB 门户 SSO）",
     "filters": [
       "空间范围",
@@ -1840,6 +1840,38 @@
     "filters": [
       "主题类别 (buildings / places / transportation / divisions)",
       "空间范围"
+    ]
+  },
+  "science.usgs.declass.v1": {
+    "name": "USGS 解密历史卫星档案（锁眼 CORONA / KH-7 / KH-9）",
+    "subtitle": "米至亚米级解密黑白胶片 · 1960–1984 · USGS EROS / M2M",
+    "band": "全色解密历史胶片扫描 (Declass 1/2/3 · CORONA / KH-7 / KH-9)",
+    "bandTag": "optical",
+    "era": "1960–1984",
+    "provider": "USGS EROS / M2M",
+    "group": "historical",
+    "category": "primary-optical",
+    "subcategories": [
+      "primary-all",
+      "primary-optical"
+    ],
+    "defaultStatus": "available",
+    "description": "美国地质调查局 (USGS) 解密历史侦察卫星档案，覆盖 1960–1984 年 CORONA (KH-1–KH-6)、KH-7 与 KH-9 Hexagon 任务。已由 USGS 完成数字化的景可免费直接下载高分黑白胶片扫描件，未扫描胶片可按景号前往 EarthExplorer 官网预约扫描。",
+    "satellites": "CORONA KH-1–KH-6 · KH-7 · KH-9 Hexagon",
+    "timeRange": "1960-08 至 1984-10",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "usgs_m2m"
+    ],
+    "accountText": "USGS 账号（Free 免费下载）",
+    "filters": [
+      "解密档案批次 (Declass 1 / 2 / 3)",
+      "仅看 Free",
+      "空间范围与历史年份 (1960–1984)"
+    ],
+    "usageNotes": [
+      "列表中标为 Free 的景可直接免费拉取高分黑白扫描归档；标为 Paid 的景尚未扫描，需前往 USGS EarthExplorer 下按景付费扫描订单。",
+      "早期胶片扫描原始图像通常不包含现代高精度自动坐标网格，下载后若需与现代底图或 DEM 精确叠加对比，建议使用控制点进行地理配准。"
     ]
   }
 }

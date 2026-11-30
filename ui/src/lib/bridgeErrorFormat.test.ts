@@ -519,3 +519,143 @@ test("Issue #55: V3_OPEN_GEODATA_QUERY_FAILED and Bhoonidhi 406 preserve diagnos
   assert.match(bhoonidhi406, /406/);
   assert.match(bhoonidhi406, /366/);
 });
+
+test("Open geodata transport, timeout, path scrubbing, and typed prefixes format cleanly", () => {
+  const nglRefused = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context:
+      `NGL_GNSS_INDEX_FETCH_FAILED: error sending request for url (https://geodesy.unr.edu/NGLStationPages/DataHoldings.txt): tcp connect error: Connection refused (/${"Volumes"}/ExternalDrive/secret/path)`,
+  });
+  assert.doesNotMatch(nglRefused, /V3_OPEN_GEODATA_QUERY_FAILED/);
+  assert.doesNotMatch(nglRefused, new RegExp(`/${"Volumes"}/`));
+  assert.doesNotMatch(nglRefused, /https?:\/\//i);
+  assert.match(nglRefused, /网络与代理/);
+
+  const enmapTimeout = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "DLR_ENMAP_STAC_SEARCH_FAILED: reqwest::Error { kind: Request, timed out }",
+  });
+  assert.match(enmapTimeout, /DLR_ENMAP_STAC_SEARCH_FAILED/);
+  assert.match(enmapTimeout, /超时/);
+  assert.match(enmapTimeout, /eoweb\.dlr\.de/);
+
+  const mpcErr = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "MPC_STAC_DOWNLOAD_FAILED (sentinel-5p/item1): HTTP 503 Service Unavailable",
+  });
+  assert.match(mpcErr, /MPC_STAC_DOWNLOAD_FAILED/);
+  assert.doesNotMatch(mpcErr, /未能取得有效的后台响应/);
+
+  const timeoutWithSendReq = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "DLR_ENMAP_STAC_SEARCH_FAILED: error sending request: operation timed out",
+  });
+  assert.match(timeoutWithSendReq, /超时/);
+  assert.doesNotMatch(timeoutWithSendReq, /网络与代理/);
+
+  const jsonSecretErr = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context:
+      'EARTHDATA_SCIENCE_DOWNLOAD: {"client_secret":"SYNTHETIC_SECRET_123"} at /mnt/data/secret.tif or \\\\srv\\share\\a.tif',
+  });
+  assert.doesNotMatch(jsonSecretErr, /SYNTHETIC_SECRET_123/);
+  assert.doesNotMatch(jsonSecretErr, /\/mnt\//);
+  assert.doesNotMatch(jsonSecretErr, /\\\\srv/);
+
+  const brandLeakErr = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: `OPEN_GEODATA_QUERY_FAILED: ${"CLAWS"}${"GO_"}internal legacy failure`,
+  });
+  assert.doesNotMatch(brandLeakErr, new RegExp(`${"CLAWS"}${"GO_"}`));
+
+  const authBasicAndQuotedSecretErr = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context:
+      'OPEN_GEODATA_QUERY_FAILED: authorization=Basic U1lOVEhFVElDOlNFQ1JFVA== password="two words secret" from /custom/secret/path/file.tif and "C:\\my secret\\data.tif" and "/custom/my spaced dir/file.tif"',
+  });
+  assert.doesNotMatch(authBasicAndQuotedSecretErr, /U1lOVEhFVElDOlNFQ1JFVA==/);
+  assert.doesNotMatch(authBasicAndQuotedSecretErr, /words/);
+  assert.doesNotMatch(authBasicAndQuotedSecretErr, /custom\/secret/);
+  assert.doesNotMatch(authBasicAndQuotedSecretErr, /my secret/);
+  assert.doesNotMatch(authBasicAndQuotedSecretErr, /my spaced dir/);
+
+  for (const leaky of [
+    {
+      code: "V3_GIS_RASTER_PROCESS_FAILED",
+      error: "无法读取 '/Users/alice/my secret dir/secret.tif' (Bearer eyJhbGciOiJIUzI1NiJ9.secret)",
+    },
+    {
+      code: "V3_GIS_RASTER_PROCESS_FAILED",
+      error: '处理失败 "/custom/secret/dir/file.tif" {"client_secret":"SYNTHETIC_SECRET_123"}',
+    },
+    {
+      code: "V3_GIS_RASTER_PROCESS_FAILED",
+      error: "授权失败 ya29.a0AfH6SMFakeToken client_secret=TOP_SECRET_VAL",
+    },
+    {
+      code: "V3_OPEN_GEODATA_QUERY_FAILED",
+      context: "读取 /Users/alice/secret.tif 失败",
+      error: "读取 /Users/alice/secret.tif 失败",
+    },
+    {
+      code: "V3_OPEN_GEODATA_QUERY_FAILED",
+      context: '读取 "/data/private/a.tif" 失败 {"api_key":"SECRET_XYZ"}',
+      error: '读取 "/data/private/a.tif" 失败 {"api_key":"SECRET_XYZ"}',
+    },
+    {
+      code: "V3_OPEN_GEODATA_QUERY_FAILED",
+      context: "读取 /data/文档/机密.tif 失败",
+      error: "读取 /data/文档/机密.tif 失败",
+    },
+    {
+      code: "V3_APPLICATION_INVALID_REQUEST",
+      context: "api_key=XYZ123",
+      error: "请求失败",
+    },
+  ]) {
+    const out = formatBridgeError(leaky);
+    assert.doesNotMatch(out, /\/Users\/alice/);
+    assert.doesNotMatch(out, /\/custom\/secret/);
+    assert.doesNotMatch(out, /\/data\/private/);
+    assert.doesNotMatch(out, /\/data\/文档/);
+    assert.doesNotMatch(out, /eyJhbGciOi/);
+    assert.doesNotMatch(out, /ya29\./);
+    assert.doesNotMatch(out, /TOP_SECRET_VAL/);
+    assert.doesNotMatch(out, /SYNTHETIC_SECRET_123/);
+    assert.doesNotMatch(out, /SECRET_XYZ/);
+    assert.doesNotMatch(out, /XYZ123/);
+  }
+
+  const ssrfMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "SSRF_BLOCKED: 目标域名解析命中私网、环回或保留 IP from https://evil.internal/secret /Users/alice/bad.tif",
+  });
+  assert.match(ssrfMsg, /SSRF_BLOCKED:/);
+  assert.match(ssrfMsg, /私网|环回/);
+  assert.doesNotMatch(ssrfMsg, /evil\.internal/);
+  assert.doesNotMatch(ssrfMsg, /\/Users\/alice/);
+  assert.doesNotMatch(ssrfMsg, /检索服务响应异常/);
+
+  const redirectMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "HTTP_REDIRECT_LIMIT_EXCEEDED: 重定向次数过多",
+  });
+  assert.match(redirectMsg, /HTTP_REDIRECT_LIMIT_EXCEEDED:/);
+  assert.match(redirectMsg, /重定向/);
+
+  const awsStreamMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "AWS_S1_GRD (S1D_IW_GRDH_20261129): 网络流读取中断 (connection reset)",
+  });
+  assert.match(awsStreamMsg, /AWS_S1_GRD \(S1D_IW_GRDH_20261129\):/);
+  assert.match(awsStreamMsg, /网络流读取中断/);
+  assert.doesNotMatch(awsStreamMsg, /检索服务响应异常/);
+
+  const noaaStreamMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "NOAA_GFS (gfs_0p25): 网络流读取中断 (timed out)",
+  });
+  assert.match(noaaStreamMsg, /NOAA_GFS \(gfs_0p25\):/);
+  assert.match(noaaStreamMsg, /网络流读取中断/);
+  assert.doesNotMatch(noaaStreamMsg, /检索服务响应异常/);
+});

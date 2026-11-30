@@ -968,3 +968,506 @@ test("stale restored search batch (>24h) shows refresh banner and disables refre
   assert.ok(view.queryByTestId("stale-batch-banner") === null);
   view.unmount();
 });
+
+test("adaptive results toolbar hides Path/Frame/Same-Frame on KeyHole & supports Digital/Film quick filter", () => {
+  const view = render(
+    <Harness
+      scientificMode="optical"
+      activeResourceId="science.usgs.declass.v1"
+      availableSources={[
+        {
+          resource_id: "science.usgs.declass.v1",
+          display_name_zh: "USGS 解密历史卫星档案",
+          family: "optical",
+        } as ManualWorkbenchProps["availableSources"][number],
+      ]}
+      frozenSearchRequest={null}
+      scenes={[
+        {
+          scene_id: "DZB_FREE_1",
+          file_name: "DZB1211-500060L003001",
+          platform: "USGS Declass-2",
+          product_type: "Digitized Film",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "1975-12-21T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          file_size_remote: 1024 * 1024 * 80,
+          has_url: true,
+          native_metadata: { downloadable: true },
+        },
+        {
+          scene_id: "DS_PAID_1",
+          file_name: "DS1102-1042DF012",
+          platform: "CORONA KH-4A",
+          product_type: "Film Archive",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "1967-11-18T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          file_size_remote: null,
+          has_url: false,
+          native_metadata: { downloadable: false },
+        },
+      ]}
+      resultTotalCount={2}
+    />
+  );
+
+  assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null, "KeyHole must hide 同幅归组");
+  assert.ok(view.queryByRole("button", { name: "Path" }) === null, "KeyHole must hide Path");
+  assert.ok(view.queryByRole("button", { name: "Frame" }) === null, "KeyHole must hide Frame");
+  assert.ok(view.queryByRole("button", { name: "云量" }) === null, "KeyHole without cloud must hide 云量");
+  assert.ok(view.getByRole("button", { name: "日期升序" }));
+  assert.ok(view.getByRole("button", { name: "大小" }));
+  const initialRowIds = Array.from(view.container.querySelectorAll("[data-scene-id]")).map((el) =>
+    el.getAttribute("data-scene-id")
+  );
+  assert.deepEqual(initialRowIds, ["DS_PAID_1", "DZB_FREE_1"], "KeyHole defaults to chronological ascending order");
+
+  const quickBar = view.getByTestId("result-quick-filter-bar");
+  const freePill = within(quickBar).getByTestId("result-quick-filter-declass:free");
+  const paidPill = within(quickBar).getByTestId("result-quick-filter-declass:paid");
+  assert.ok(freePill);
+  assert.ok(paidPill);
+
+  fireEvent.click(freePill);
+  assert.ok(view.container.querySelector('[data-scene-id="DZB_FREE_1"]') !== null);
+  assert.ok(view.container.querySelector('[data-scene-id="DS_PAID_1"]') === null);
+
+  fireEvent.click(within(quickBar).getByTestId("result-quick-filter-all"));
+  assert.ok(view.container.querySelector('[data-scene-id="DS_PAID_1"]') !== null);
+  view.unmount();
+});
+
+test("adaptive results toolbar exposes magnitude sort & M>=5.0 filter for USGS Earthquake", () => {
+  const view = render(
+    <Harness
+      scientificMode="sar"
+      activeResourceId="event.usgs.earthquake.v1"
+      availableSources={[
+        {
+          resource_id: "event.usgs.earthquake.v1",
+          display_name_zh: "USGS 地震目录",
+          family: "sar",
+        } as ManualWorkbenchProps["availableSources"][number],
+      ]}
+      frozenSearchRequest={null}
+      scenes={[
+        {
+          scene_id: "USGS_eq_small_M4.4",
+          file_name: "USGS_eq_small_M4.4",
+          platform: "USGS Earthquake",
+          product_type: "M4.4 · Hefei",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "2024-03-01T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          has_url: true,
+          native_metadata: { magnitude: 4.4 },
+        },
+        {
+          scene_id: "USGS_eq_large_M5.8",
+          file_name: "USGS_eq_large_M5.8",
+          platform: "USGS Earthquake",
+          product_type: "M5.8 · Anhui",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "2024-02-01T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          has_url: true,
+          native_metadata: { magnitude: 5.8 },
+        },
+      ]}
+      resultTotalCount={2}
+    />
+  );
+
+  assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null, "Earthquake must hide 同幅归组");
+  assert.ok(view.queryByRole("button", { name: "Path" }) === null, "Earthquake must hide Path");
+  assert.ok(view.queryByRole("button", { name: "Frame" }) === null, "Earthquake must hide Frame");
+  assert.ok(view.queryByRole("button", { name: "大小" }) === null, "Unsized earthquake rows hide 大小");
+
+  const magBtn = view.getByRole("button", { name: "震级" });
+  fireEvent.click(magBtn);
+  const rowsAfterMagSort = Array.from(view.container.querySelectorAll("[data-scene-id]")).map((el) =>
+    el.getAttribute("data-scene-id")
+  );
+  assert.deepEqual(rowsAfterMagSort, ["USGS_eq_large_M5.8", "USGS_eq_small_M4.4"]);
+
+  const mag5Pill = view.getByTestId("result-quick-filter-mag:gte5");
+  fireEvent.click(mag5Pill);
+  assert.ok(view.container.querySelector('[data-scene-id="USGS_eq_large_M5.8"]') !== null);
+  assert.ok(view.container.querySelector('[data-scene-id="USGS_eq_small_M4.4"]') === null);
+  view.unmount();
+});
+
+test("adaptive results toolbar keeps Same-Frame, Path/Frame and Ascending/Descending filter for Sentinel-1 SAR", () => {
+  const view = render(
+    <Harness
+      scientificMode="sar"
+      activeResourceId="science.sentinel-1.standard.v1"
+      scenes={[
+        {
+          scene_id: "s1-asc",
+          file_name: "S1A_ASC.SAFE",
+          platform: "Sentinel-1A",
+          product_type: "SLC",
+          beam_mode: "IW",
+          polarization: "VV+VH",
+          acquisition_datetime: "2024-04-08T10:01:32Z",
+          absolute_orbit: null,
+          relative_orbit: 69,
+          path: 69,
+          frame: 450,
+          orbit_direction: "ascending",
+          file_size_remote: 1024,
+          has_url: true,
+        },
+        {
+          scene_id: "s1-desc",
+          file_name: "S1A_DESC.SAFE",
+          platform: "Sentinel-1A",
+          product_type: "SLC",
+          beam_mode: "IW",
+          polarization: "VV+VH",
+          acquisition_datetime: "2024-04-12T22:01:32Z",
+          absolute_orbit: null,
+          relative_orbit: 142,
+          path: 142,
+          frame: 120,
+          orbit_direction: "descending",
+          file_size_remote: 2048,
+          has_url: true,
+        },
+      ]}
+      resultTotalCount={2}
+    />
+  );
+
+  assert.ok(view.getByTestId("toggle-sar-stack-grouping"));
+  assert.ok(view.getByRole("button", { name: "Path" }));
+  assert.ok(view.getByRole("button", { name: "Frame" }));
+  const ascPill = view.getByTestId("result-quick-filter-orbit:asc");
+  const descPill = view.getByTestId("result-quick-filter-orbit:desc");
+  assert.ok(ascPill);
+  assert.ok(descPill);
+
+  fireEvent.click(descPill);
+  assert.ok(view.container.querySelector('[data-scene-id="s1-desc"]') !== null);
+  assert.ok(view.container.querySelector('[data-scene-id="s1-asc"]') === null);
+  view.unmount();
+});
+
+test("quick filter scopes header checkAll, hides select-all-matching, clamps page 2+, syncs timeline, and resets on source switch", () => {
+  const sarScenes: ManualWorkbenchProps["scenes"] = Array.from({ length: 260 }, (_, idx) => ({
+    scene_id: `s1-${String(idx).padStart(3, "0")}`,
+    file_name: `S1A_${idx}.SAFE`,
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV+VH",
+    acquisition_datetime: new Date(Date.UTC(2024, 0, 1) + idx * 3600_000).toISOString(),
+    absolute_orbit: null,
+    relative_orbit: idx + 1,
+    path: idx + 1,
+    frame: 450,
+    orbit_direction: idx < 5 ? "descending" : "ascending",
+    file_size_remote: 1024 + idx,
+    has_url: true,
+  }));
+
+  function StatefulSelectionHarness() {
+    const [resourceId, setResourceId] = useState("science.sentinel-1.standard.v1");
+    const [scenes, setScenes] = useState<ManualWorkbenchProps["scenes"]>(sarScenes);
+    const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+    const [allMatchingSelected, setAllMatchingSelected] = useState(false);
+    const [loadMoreCalls, setLoadMoreCalls] = useState(0);
+
+    const togglePageIds = (ids: string[]) => {
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        const allChecked = ids.length > 0 && ids.every((id) => next.has(id));
+        for (const id of ids) {
+          if (allChecked) next.delete(id);
+          else next.add(id);
+        }
+        return next;
+      });
+    };
+
+    const toggleAll = () => {
+      setCheckedIds((prev) => {
+        const allIds = scenes.map((s) => s.scene_id);
+        const allChecked = allIds.every((id) => prev.has(id));
+        return allChecked ? new Set() : new Set(allIds);
+      });
+    };
+
+    return (
+      <div>
+        <button
+          type="button"
+          data-testid="switch-to-keyhole-btn"
+          onClick={() => {
+            setResourceId("science.usgs.declass.v1");
+            setCheckedIds(new Set());
+            setScenes([
+              {
+                scene_id: "DS_OLD",
+                file_name: "DS1102",
+                platform: "CORONA",
+                product_type: "Digitized Film",
+                beam_mode: "",
+                polarization: "",
+                acquisition_datetime: "1967-05-01T00:00:00Z",
+                absolute_orbit: null,
+                relative_orbit: null,
+                path: null,
+                frame: null,
+                orbit_direction: "",
+                has_url: true,
+              },
+              {
+                scene_id: "DZB_NEW",
+                file_name: "DZB1211",
+                platform: "KH-9",
+                product_type: "Digitized Film",
+                beam_mode: "",
+                polarization: "",
+                acquisition_datetime: "1976-08-01T00:00:00Z",
+                absolute_orbit: null,
+                relative_orbit: null,
+                path: null,
+                frame: null,
+                orbit_direction: "",
+                has_url: true,
+              },
+            ]);
+          }}
+        >
+          switch-keyhole
+        </button>
+        <span data-testid="checked-count-probe">{checkedIds.size}</span>
+        <span data-testid="load-more-probe">{loadMoreCalls}</span>
+        <Harness
+          activeResourceId={resourceId}
+          availableSources={[
+            { resource_id: "science.sentinel-1.standard.v1", display_name_zh: "Sentinel-1", family: "sar" } as ManualWorkbenchProps["availableSources"][number],
+            { resource_id: "science.usgs.declass.v1", display_name_zh: "USGS KeyHole", family: "optical" } as ManualWorkbenchProps["availableSources"][number],
+          ]}
+          scenes={scenes}
+          resultTotalCount={scenes.length}
+          checkedSceneIds={checkedIds}
+          allMatchingSelected={allMatchingSelected}
+          onToggleCheckScene={(id) => togglePageIds([id])}
+          onToggleSelectCurrentPage={togglePageIds}
+          onToggleCheckAll={toggleAll}
+          onToggleSelectAllMatching={() => setAllMatchingSelected((v) => !v)}
+          onLoadMore={() => setLoadMoreCalls((c) => c + 1)}
+        />
+      </div>
+    );
+  }
+
+  const view = render(<StatefulSelectionHarness />);
+  // 1. Navigate to Page 2 and select Path sort (`asc`)
+  assert.ok(view.getByText("第 1 / 2 页"));
+  fireEvent.click(view.getByRole("button", { name: "下一页" }));
+  assert.ok(view.getByText("第 2 / 2 页"));
+  fireEvent.click(view.getByRole("button", { name: "Path" }));
+  assert.ok(view.getByRole("button", { name: "Path升序" }));
+  assert.ok(view.getByTestId("select-all-matching"));
+
+  // 2. Activate orbit:desc quick filter (5 items -> shrinks Page 2 to 1 page cleanly)
+  fireEvent.click(view.getByTestId("result-quick-filter-orbit:desc"));
+  assert.ok(view.queryByTestId("select-all-matching") === null, "filtered subset must hide unfiltered 全选全部");
+  assert.ok(view.queryByText(/第 \d+ \/ \d+ 页/) === null, "5 filtered rows clamp to 1 page");
+  assert.equal(view.getByTestId("load-more-probe").textContent, "0", "filtered page must not trigger spurious onLoadMore");
+
+  // Non-Wayback sources (SAR / KeyHole) must never display the bottom Wayback timeline bar
+  assert.ok(view.queryByTestId("map-timeline-bar") === null);
+
+  // 3. Header 全选已加载 selects ONLY the 5 filtered scenes and marks header checkbox checked
+  const selectAllLoadedBtn = view.getByRole("button", { name: "全选已加载" });
+  fireEvent.click(selectAllLoadedBtn);
+  assert.equal(view.getByTestId("checked-count-probe").textContent, "5", "header selectAll must toggle only the 5 visible filtered rows");
+  assert.equal(selectAllLoadedBtn.getAttribute("aria-checked"), "true");
+
+  // 4. Switch from SAR (with active filter + pruned Path asc sort) -> KeyHole
+  fireEvent.click(view.getByTestId("switch-to-keyhole-btn"));
+  assert.ok(view.queryByTestId("map-timeline-bar") === null);
+  assert.ok(view.queryByTestId("result-quick-filter-orbit:desc") === null);
+  assert.ok(view.queryByRole("button", { name: /Path/ }) === null);
+  // Pruned Path(asc) normalizes cleanly to KeyHole domain default 日期升序 without dead first-click
+  const dateAscBtn = view.getByRole("button", { name: "日期升序" });
+  assert.ok(dateAscBtn);
+  fireEvent.click(dateAscBtn);
+  assert.ok(view.getByRole("button", { name: "日期降序" }), "first click on normalized Date must flip immediately without dead click");
+  view.unmount();
+});
+
+test("quick filter filters map footprints in lockstep and static JRC GSW hides time filter + auto-pins single preview without double overlay", async () => {
+  const gswPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQYV2P4z8BQDwAEgAF/pooBPQAAAABJRU5ErkJggg==";
+  const view = render(
+    <Harness
+      scientificMode="optical"
+      activeResourceId="science.usgs.declass.v1"
+      availableSources={[
+        {
+          resource_id: "science.usgs.declass.v1",
+          display_name_zh: "USGS 解密历史卫星档案",
+          family: "optical",
+        } as ManualWorkbenchProps["availableSources"][number],
+        {
+          resource_id: "science.jrc.gsw.v1",
+          display_name_zh: "JRC 全球地表水体动态分布 (GSW)",
+          family: "optical",
+        } as ManualWorkbenchProps["availableSources"][number],
+      ]}
+      frozenSearchRequest={null}
+      scenes={[
+        {
+          scene_id: "DZB_FREE_MAP",
+          file_name: "DZB1211-500060L003001",
+          platform: "USGS Declass-2",
+          product_type: "Digitized Film",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "1975-12-21T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          has_url: true,
+          footprint_bbox: { west: 117.1, south: 31.1, east: 117.6, north: 31.6, crs: "EPSG:4326" },
+          footprint_geojson: {
+            type: "Polygon",
+            coordinates: [[[117.1, 31.1], [117.6, 31.1], [117.6, 31.6], [117.1, 31.6], [117.1, 31.1]]],
+          },
+          native_metadata: { downloadable: true },
+        },
+        {
+          scene_id: "DS_PAID_MAP",
+          file_name: "DS1102-1042DF012",
+          platform: "CORONA KH-4A",
+          product_type: "Film Archive",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "1967-11-18T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          has_url: false,
+          footprint_bbox: { west: 116.5, south: 30.8, east: 117.0, north: 31.3, crs: "EPSG:4326" },
+          footprint_geojson: {
+            type: "Polygon",
+            coordinates: [[[116.5, 30.8], [117.0, 30.8], [117.0, 31.3], [116.5, 31.3], [116.5, 30.8]]],
+          },
+          native_metadata: { downloadable: false },
+        },
+      ]}
+      resultTotalCount={2}
+    />
+  );
+
+  // All 2 footprints appear in map initially (outside/inside declutter)
+  await waitFor(() => {
+    const initialFootprints = view.container.querySelectorAll("path.scene-footprint");
+    assert.equal(initialFootprints.length, 2, "expected 2 initial footprints on map");
+  });
+
+  // Activate Free filter -> map footprints must filter down to 1 matching scene
+  fireEvent.click(within(view.getByTestId("result-quick-filter-declass:free")).getByText(/Free/));
+  await waitFor(() => {
+    const filteredFootprints = view.container.querySelectorAll("path.scene-footprint");
+    assert.equal(filteredFootprints.length, 1, "expected only 1 footprint on map after Free filter");
+  });
+  view.unmount();
+
+  // Static dataset JRC GSW: hides time filter + auto-pins single previewable scene cleanly
+  const jrcView = render(
+    <Harness
+      scientificMode="sar"
+      activeResourceId="science.jrc.gsw.v1"
+      availableSources={[
+        {
+          resource_id: "science.jrc.gsw.v1",
+          display_name_zh: "JRC 全球地表水体动态分布 (GSW)",
+          family: "sar",
+        } as ManualWorkbenchProps["availableSources"][number],
+      ]}
+      frozenSearchRequest={null}
+      startDate="2026-08-30"
+      endDate="2026-11-30"
+      scenes={[
+        {
+          scene_id: "110E_40Nv1_3_2020",
+          file_name: "110E_40Nv1_3_2020",
+          platform: "JRC GSW",
+          product_type: "occurrence",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "2020-07-01T00:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: null,
+          path: null,
+          frame: null,
+          orbit_direction: "",
+          has_url: true,
+          footprint_bbox: { west: 110, south: 30, east: 120, north: 40, crs: "EPSG:4326" },
+          footprint_geojson: {
+            type: "Polygon",
+            coordinates: [[[110, 30], [120, 30], [120, 40], [110, 40], [110, 30]]],
+          },
+          native_metadata: { preview_data_url: gswPng },
+        },
+      ]}
+      resultTotalCount={1}
+      geodataRasterOverlay={{
+        id: "110E_40Nv1_3_2020",
+        label: "JRC 全球地表水体动态分布 (GSW)",
+        previewDataUrl: gswPng,
+        bbox: { west: 110, south: 30, east: 120, north: 40, crs: "EPSG:4326" },
+      }}
+    />
+  );
+
+  // JRC GSW must NOT show generic date-range filter group or "93 天"
+  assert.strictEqual(jrcView.container.querySelector('[data-condition-group="time"]'), null);
+  assert.strictEqual(jrcView.container.textContent?.includes("93 天"), false);
+
+  // Auto-pinned single scene starts with active highlighted 预览 button & deduplicates geodataRasterOverlay
+  await waitFor(() => {
+    const previewBtn = jrcView.getByTestId("row-preview-toggle");
+    assert.equal(previewBtn.getAttribute("aria-pressed"), "true");
+    assert.ok(jrcView.queryByTestId("btn-toggle-geodata-raster-overlay") === null, "duplicate geodataRasterOverlay chip must be suppressed");
+  });
+
+  // Clicking row 预览 toggles OFF cleanly with zero stuck/second overlay
+  fireEvent.click(jrcView.getByTestId("row-preview-toggle"));
+  await waitFor(() => {
+    assert.equal(jrcView.getByTestId("row-preview-toggle").getAttribute("aria-pressed"), "false");
+    assert.ok(jrcView.queryByTestId("btn-toggle-map-preview") === null);
+  });
+  jrcView.unmount();
+});

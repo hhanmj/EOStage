@@ -4,8 +4,8 @@ use insar_core::{
     catalog_search_cache_key, AssetExecutionAuthority, CatalogSearchQuery,
     FrozenOrbitAssociationV1, FrozenSearchBatch, FrozenSearchStats, FrozenTaskSnapshot,
     NisarSubsetPlanV2, RegionAoiState, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
-    StoreSearchBatchRequest, StoreUpdateWorkbenchRequest, TaskLifecycleStatus,
-    TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
+    StoreSearchBatchRequest, StoreUpdateTaskRequest, StoreUpdateWorkbenchRequest,
+    TaskLifecycleStatus, TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -18,6 +18,7 @@ use crate::{
         CompactTaskSnapshotV2 as PersistedTaskSnapshotV2, StoredTaskSnapshot,
         COMPACT_TASK_PERSISTENCE_VERSION,
     },
+    task_telemetry::StoreTaskTransferTelemetryUpdate,
     StoreDemSourceIdentity, StoreError, TaskStore,
 };
 
@@ -1074,6 +1075,55 @@ impl TaskStore {
         }
         transaction.commit()?;
         Ok(stored)
+    }
+
+    /// Atomically freeze the search batch, create the external download task,
+    /// activate it, save its completed result + transfer telemetry, and mark it
+    /// completed in a single IMMEDIATE SQLite transaction. Any failure leaves
+    /// zero partial batch or task rows behind.
+    pub fn record_completed_external_download_task_atomic(
+        &mut self,
+        batch_request: &StoreSearchBatchRequest,
+        task_request: &StoreCreateTaskRequest,
+        activate_request: &StoreUpdateTaskRequest,
+        download_result: &insar_core::DownloadItemResult,
+        telemetry_elapsed_millis: u64,
+        occurred_at: &str,
+        complete_request: &StoreUpdateTaskRequest,
+    ) -> Result<insar_core::TaskRuntimeSnapshot, StoreError> {
+        if batch_request.batch.batch_id != task_request.batch_id
+            || batch_request.workbench.batch_id != task_request.batch_id
+        {
+            return Err(StoreError::invalid(
+                "derived batch, workbench, and task must share one batch ID",
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        save_search_batch_in_transaction(&transaction, batch_request)?;
+        let stored = create_task_in_transaction(&transaction, task_request, None, None)?;
+        let mut act = activate_request.clone();
+        act.expected_revision = stored.runtime.revision;
+        let activated = crate::runtime::update_scheduler_runtime_on_conn(&transaction, &act, None)?;
+        let dl_rev =
+            crate::download::save_scheduler_download_result_on_conn(&transaction, download_result)?;
+        crate::task_telemetry::save_task_transfer_telemetry_on_conn(
+            &transaction,
+            &StoreTaskTransferTelemetryUpdate {
+                task_id: task_request.task_id.clone(),
+                expected_revision: dl_rev,
+                transfer_active_millis: telemetry_elapsed_millis,
+                updated_at: occurred_at.to_owned(),
+            },
+            Some(download_result.bytes_written),
+        )?;
+        let mut comp = complete_request.clone();
+        comp.expected_revision = activated.revision;
+        let completed =
+            crate::runtime::update_scheduler_runtime_on_conn(&transaction, &comp, None)?;
+        transaction.commit()?;
+        Ok(completed)
     }
 
     /// Freeze a user-mediated GACOS request without ever publishing schedulable
@@ -4032,5 +4082,132 @@ mod streaming_batch_blob_tests {
             blob.buffer.ends_with("\"candidates\":["),
             "the blob must open the candidates array"
         );
+    }
+
+    #[test]
+    fn record_completed_external_download_task_atomic_rolls_back_all_tables_on_step_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "insar_store_ext_atomic_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).expect("open store");
+
+        let now = "2026-11-30T10:00:00Z".to_owned();
+        let batch_id = "ext-batch-rollback".to_owned();
+        let task_id = "ext-task-rollback".to_owned();
+        let item_id = "item-1".to_owned();
+        let out_root = dir.join("out");
+        let saved_file = out_root.join("scene.tif");
+        let batch_req = StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.clone(),
+                provider_id: "open_geodata.whu_clcd".to_owned(),
+                created_at: now.clone(),
+                aoi_name: "AOI".to_owned(),
+                aoi_geojson: None,
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![insar_core::SnapshotItem {
+                    item_id: item_id.clone(),
+                    provider_id: "open_geodata.whu_clcd".to_owned(),
+                    display_name: "scene.tif".to_owned(),
+                    acquisition_datetime: Some(now.clone()),
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                }],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: vec![item_id.clone()],
+                page_index: 0,
+                page_size: 1,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        let create_req = StoreCreateTaskRequest {
+            task_id: task_id.clone(),
+            batch_id,
+            selected_item_ids: vec![item_id.clone()],
+            checked_item_ids: vec![item_id.clone()],
+            page_index: 0,
+            page_size: 1,
+            output_root: out_root,
+            layout: insar_core::DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: now.clone(),
+        };
+        let activate_req = StoreUpdateTaskRequest {
+            task_id: task_id.clone(),
+            expected_revision: 0,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::ActivateItems,
+                item_ids: vec![item_id.clone()],
+            },
+            event_id: format!("geodata:{task_id}:activate"),
+            occurred_at: now.clone(),
+        };
+        let dl_result = insar_core::DownloadItemResult {
+            task_id: task_id.clone(),
+            item_id: item_id.clone(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: saved_file,
+            bytes_written: 128,
+            attempt_count: 1,
+            failure: None,
+            finished_at: now.clone(),
+        };
+        // Step 6 (MarkCompleted) fails validation with empty occurred_at AFTER steps 1-5 ran!
+        let bad_complete_req = StoreUpdateTaskRequest {
+            task_id: task_id.clone(),
+            expected_revision: 0,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::MarkCompleted,
+                item_ids: vec![item_id],
+            },
+            event_id: format!("geodata:{task_id}:complete"),
+            occurred_at: String::new(),
+        };
+        let err = store
+            .record_completed_external_download_task_atomic(
+                &batch_req,
+                &create_req,
+                &activate_req,
+                &dl_result,
+                50,
+                &now,
+                &bad_complete_req,
+            )
+            .expect_err("step 6 failure must reject atomic transaction");
+        assert!(matches!(err, StoreError::InvalidSnapshot { .. }));
+        let batch_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM search_batches", [], |r| r.get(0))
+            .unwrap();
+        let task_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM task_snapshots", [], |r| r.get(0))
+            .unwrap();
+        let runtime_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM task_runtime", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(batch_count, 0, "search_batches must roll back completely");
+        assert_eq!(task_count, 0, "task_snapshots must roll back completely");
+        assert_eq!(runtime_count, 0, "task_runtime must roll back completely");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -455,7 +455,7 @@ fn validate_toolchain_id(raw: &str) -> Result<String, String> {
     }
 }
 
-fn validate_execution_toolchain_id(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_execution_toolchain_id(raw: &str) -> Result<String, String> {
     let normalized = raw.trim().to_ascii_lowercase();
     if ALLOWED_EXECUTION_TOOLCHAINS.contains(&normalized.as_str()) {
         Ok(normalized)
@@ -468,7 +468,7 @@ fn validate_execution_toolchain_id(raw: &str) -> Result<String, String> {
     }
 }
 
-fn validate_action_name(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_action_name(raw: &str) -> Result<String, String> {
     let normalized = raw.trim().to_ascii_lowercase();
     if ALLOWED_ACTIONS.contains(&normalized.as_str()) {
         Ok(normalized)
@@ -2540,6 +2540,28 @@ fn select_conda_environment<'a>(
         .unwrap_or(&report.conda_environments[0]))
 }
 
+fn validate_external_gis_output_path_parent(
+    raw_output_path: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(out) = raw_output_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if out.chars().any(char::is_control)
+            || Path::new(out)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err("外部 GIS 输出路径包含控制字符或非法父目录遍历".to_string());
+        }
+        let parent = Path::new(out).parent().map(Path::to_path_buf);
+        if let Some(ref p) = parent {
+            if !p.as_os_str().is_empty() && p.exists() && !p.is_dir() {
+                return Err(format!("外部 GIS 输出父路径不是有效目录: {}", p.display()));
+            }
+        }
+        return Ok(parent.filter(|p| !p.as_os_str().is_empty()));
+    }
+    Ok(None)
+}
+
 fn execute_conda_action(
     app_data_dir: &Path,
     action: &str,
@@ -2599,6 +2621,8 @@ fn execute_conda_action(
         }
     }
 
+    let validated_output_parent =
+        validate_external_gis_output_path_parent(request.output_path.as_deref())?;
     let scratch = create_isolated_scratch_dir(app_data_dir, "conda")?;
     let timeout_secs = request
         .timeout_seconds
@@ -2623,6 +2647,10 @@ fn execute_conda_action(
         .arg("-c")
         .arg(CONDA_ISOLATED_RUNNER)
         .arg(&job_path);
+
+    if let Some(parent) = validated_output_parent {
+        fs::create_dir_all(&parent).map_err(|err| format!("创建外部 GIS 输出目录失败: {err}"))?;
+    }
 
     let outcome = budget
         .execute_command(&mut cmd, &scratch.0)
@@ -2722,20 +2750,9 @@ pub fn execute_external_gis_action(
             dehydration: Some(dehydration),
         });
     }
-    let scratch = create_isolated_scratch_dir(app_data_dir, &toolchain)?;
-    let timeout_secs = request
-        .timeout_seconds
-        .unwrap_or(DEFAULT_EXECUTE_TIMEOUT_SECS)
-        .clamp(1, 3600);
-    let budget = SubprocessScratchBudget {
-        max_scratch_bytes: 512 * 1024 * 1024,
-        max_scratch_files: 1024,
-        timeout: Duration::from_secs(timeout_secs),
-        poll_interval: Duration::from_millis(25),
-    };
-
     let mut cmd = Command::new(exe);
     apply_sanitized_subprocess_env(&mut cmd, Some(exe));
+    let mut prepared_arcpy_job: Option<String> = None;
 
     if toolchain == "arcgis_pro" {
         let mut job = Map::new();
@@ -2789,15 +2806,10 @@ pub fn execute_external_gis_action(
             job.insert("algorithm".to_string(), Value::String(alg));
             job.insert("params".to_string(), Value::Object(params_obj));
         }
-        let job_path = scratch.0.join("arcpy_job.json");
-        let serialized = serde_json::to_string_pretty(&Value::Object(job))
-            .map_err(|err| format!("序列化 ArcGIS Pro 任务失败: {err}"))?;
-        fs::write(&job_path, serialized.as_bytes())
-            .map_err(|err| format!("写入 arcpy_job.json 失败: {err}"))?;
-        cmd.arg("-I")
-            .arg("-c")
-            .arg(ARCPY_ISOLATED_RUNNER)
-            .arg(&job_path);
+        prepared_arcpy_job = Some(
+            serde_json::to_string_pretty(&Value::Object(job))
+                .map_err(|err| format!("序列化 ArcGIS Pro 任务失败: {err}"))?,
+        );
     } else if toolchain == "rustgis" {
         match action.as_str() {
             "list_algorithms" => {
@@ -2805,6 +2817,7 @@ pub fn execute_external_gis_action(
             }
             "run_algorithm" => {
                 let alg = validate_algorithm_symbol(&toolchain, request.algorithm.as_deref())?;
+                let _ = validate_param_entries(&request.params, false)?;
                 build_rustgis_run_command(&mut cmd, &alg, request)?;
             }
             _ => unreachable!(),
@@ -2877,6 +2890,34 @@ pub fn execute_external_gis_action(
             }
             _ => unreachable!(),
         }
+    }
+
+    let validated_output_parent =
+        validate_external_gis_output_path_parent(request.output_path.as_deref())?;
+
+    let scratch = create_isolated_scratch_dir(app_data_dir, &toolchain)?;
+    let timeout_secs = request
+        .timeout_seconds
+        .unwrap_or(DEFAULT_EXECUTE_TIMEOUT_SECS)
+        .clamp(1, 3600);
+    let budget = SubprocessScratchBudget {
+        max_scratch_bytes: 512 * 1024 * 1024,
+        max_scratch_files: 1024,
+        timeout: Duration::from_secs(timeout_secs),
+        poll_interval: Duration::from_millis(25),
+    };
+    if let Some(serialized) = prepared_arcpy_job {
+        let job_path = scratch.0.join("arcpy_job.json");
+        fs::write(&job_path, serialized.as_bytes())
+            .map_err(|err| format!("写入 arcpy_job.json 失败: {err}"))?;
+        cmd.arg("-I")
+            .arg("-c")
+            .arg(ARCPY_ISOLATED_RUNNER)
+            .arg(&job_path);
+    }
+
+    if let Some(parent) = validated_output_parent {
+        fs::create_dir_all(&parent).map_err(|err| format!("创建外部 GIS 输出目录失败: {err}"))?;
     }
 
     let outcome = budget
@@ -3609,25 +3650,14 @@ fn arcpy_default_output_param_name(alg: &str) -> &'static str {
     let lower = trimmed.to_ascii_lowercase();
     let leaf = lower.rsplit('.').next().unwrap_or(lower.as_str());
     match leaf {
-        "createtable"
-        | "tabletotable"
-        | "createfeatureclass"
-        | "featureclasstofeatureclass" => "out_path+out_name",
+        "createtable" | "tabletotable" | "createfeatureclass" | "featureclasstofeatureclass" => {
+            "out_path+out_name"
+        }
         "mosaictonewraster" => "output_location+raster_dataset_name_with_extension",
-        "copyraster"
-        | "projectraster"
-        | "resample"
-        | "compositebands"
-        | "polygontoraster"
-        | "featuretoraster"
-        | "pointtoraster" => "out_rasterdataset",
-        "extractbymask"
-        | "slope"
-        | "aspect"
-        | "hillshade"
-        | "focalstatistics"
-        | "zonalstatistics"
-        | "reclassify" => "out_raster",
+        "copyraster" | "projectraster" | "resample" | "compositebands" | "polygontoraster"
+        | "featuretoraster" | "pointtoraster" => "out_rasterdataset",
+        "extractbymask" | "slope" | "aspect" | "hillshade" | "focalstatistics"
+        | "zonalstatistics" | "reclassify" => "out_raster",
         "clip" if lower.starts_with("management.") || lower.starts_with("arcpy.management.") => {
             "out_raster"
         }
@@ -4739,5 +4769,109 @@ exit 2
             super::arcpy_default_output_param_name("management.MosaicToNewRaster"),
             "output_location+raster_dataset_name_with_extension"
         );
+    }
+
+    #[test]
+    fn external_gis_execute_rejects_invalid_algorithm_before_creating_scratch_dir() {
+        let app_data =
+            std::env::temp_dir().join(format!("eostage-extgis-no-scratch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&app_data);
+        std::fs::create_dir_all(&app_data).unwrap();
+        let fake_cli = app_data.join(if cfg!(windows) {
+            "fake_qgis_process.cmd"
+        } else {
+            "fake_qgis_process"
+        });
+        std::fs::write(&fake_cli, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut prefs = ExternalGisPrefs::default();
+        prefs
+            .custom_paths
+            .insert("qgis".to_string(), fake_cli.to_string_lossy().to_string());
+        save_external_gis_prefs(&app_data, &prefs).unwrap();
+
+        let err = execute_external_gis_action(
+            &app_data,
+            &app_data,
+            &ExternalGisExecuteRequest {
+                toolchain: "qgis".to_string(),
+                action: "run_algorithm".to_string(),
+                algorithm: Some("evil;rm -rf /".to_string()),
+                conda_env: None,
+                input_paths: Vec::new(),
+                output_path: None,
+                params: Default::default(),
+                open_gui: false,
+                timeout_seconds: Some(10),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("算法标识符包含不允许的字符"),
+            "expected algorithm rejection, got: {err}"
+        );
+        assert!(
+            !app_data.join("scratch").exists(),
+            "rejected algorithm must leave zero scratch dirs on disk"
+        );
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn external_gis_execute_rejects_nul_output_path_before_creating_scratch_dir() {
+        let app_data = std::env::temp_dir().join(format!(
+            "eostage-extgis-no-scratch-outpath-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&app_data);
+        std::fs::create_dir_all(&app_data).unwrap();
+        let fake_cli = app_data.join(if cfg!(windows) {
+            "fake_qgis_process.cmd"
+        } else {
+            "fake_qgis_process"
+        });
+        std::fs::write(&fake_cli, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut prefs = ExternalGisPrefs::default();
+        prefs
+            .custom_paths
+            .insert("qgis".to_string(), fake_cli.to_string_lossy().to_string());
+        save_external_gis_prefs(&app_data, &prefs).unwrap();
+
+        let err = execute_external_gis_action(
+            &app_data,
+            &app_data,
+            &ExternalGisExecuteRequest {
+                toolchain: "qgis".to_string(),
+                action: "run_algorithm".to_string(),
+                algorithm: Some("native:buffer".to_string()),
+                conda_env: None,
+                input_paths: Vec::new(),
+                output_path: Some("/tmp/bad\0dir/out.tif".to_string()),
+                params: Default::default(),
+                open_gui: false,
+                timeout_seconds: Some(10),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("控制字符") || err.contains("父目录"),
+            "expected output_path rejection, got: {err}"
+        );
+        assert!(
+            !app_data.join("scratch").exists(),
+            "rejected output_path must leave zero scratch dirs on disk"
+        );
+        let _ = std::fs::remove_dir_all(&app_data);
     }
 }

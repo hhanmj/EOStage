@@ -514,6 +514,8 @@ const READABLE_DATASET_NAMES: Readonly<Record<string, string>> = {
   "nasa_emit": "NASA EMIT L2A",
   "science.dlr.enmap.l2a.v1": "DLR EnMAP L2A",
   "dlr_enmap": "DLR EnMAP L2A",
+  "science.usgs.declass.v1": "USGS Declass KeyHole",
+  "usgs_declass": "USGS Declass KeyHole",
   "atmospheric.sentinel-5p.l2.v1": "Sentinel-5P TROPOMI",
   "sentinel_5p": "Sentinel-5P TROPOMI",
   "science.esa.worldcover.v1": "ESA WorldCover 10m",
@@ -885,8 +887,10 @@ export function classifySceneCategory(
       "science.sentinel-3.standard.v1",
       "science.nasa.emit.l2a.v1",
       "science.dlr.enmap.l2a.v1",
+      "science.usgs.declass.v1",
       "nasa_emit",
       "dlr_enmap",
+      "usgs_declass",
     ].includes(ds)
   ) {
     return "optical";

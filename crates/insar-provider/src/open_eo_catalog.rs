@@ -304,11 +304,46 @@ pub fn normalize_wgs84_bbox(raw: [f64; 4]) -> Result<[f64; 4], String> {
     if !raw.iter().all(|v| v.is_finite()) {
         return Err("INVALID_BBOX: bbox 坐标必须为有限数值 [west, south, east, north]".to_owned());
     }
-    let west = raw[0].min(raw[2]).clamp(-180.0, 180.0);
-    let east = raw[0].max(raw[2]).clamp(-180.0, 180.0);
-    let south = raw[1].min(raw[3]).clamp(-90.0, 90.0);
-    let north = raw[1].max(raw[3]).clamp(-90.0, 90.0);
+    let [west, south, east, north] = raw;
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+    {
+        return Err("INVALID_BBOX: bbox 经纬度超出合法 WGS84 范围 [-180..180, -90..90]".to_owned());
+    }
+    if west >= east || south >= north {
+        return Err(
+            "INVALID_BBOX: bbox 最小边界必须严格小于最大边界 [west < east, south < north]"
+                .to_owned(),
+        );
+    }
     Ok([west, south, east, north])
+}
+
+fn read_bounded_json_response(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    err_prefix: &str,
+) -> Result<Value, String> {
+    use std::io::Read;
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(format!(
+                "{err_prefix}: RESPONSE_TOO_LARGE ({cl} > {max_bytes})"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("{err_prefix}: {err}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{err_prefix}: RESPONSE_TOO_LARGE (> {max_bytes} bytes)"
+        ));
+    }
+    serde_json::from_slice(&buf).map_err(|err| format!("{err_prefix}: {err}"))
 }
 
 fn normalize_iso_start(raw: &str) -> String {
@@ -367,6 +402,63 @@ pub fn build_cmr_granules_search_url(
     Ok(url.into())
 }
 
+pub const DLR_ENMAP_LAUNCH_DATE: &str = "2022-04-01";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DlrEnmapTemporal {
+    PreLaunchEmpty,
+    Interval(String),
+}
+
+fn date_prefix_ymd(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return std::str::from_utf8(&bytes[..10]).ok();
+    }
+    None
+}
+
+/// Normalizes a temporal filter against EnMAP's post-launch archive start (`2022-04-01`).
+/// Returns `DlrEnmapTemporal::PreLaunchEmpty` when `end` precedes `2022-04-01` or `start > end`
+/// so callers return an empty result set cleanly instead of sending an invalid STAC query.
+pub fn normalize_dlr_enmap_temporal(temporal: Option<(&str, &str)>) -> DlrEnmapTemporal {
+    let Some((raw_start, raw_end)) = temporal else {
+        return DlrEnmapTemporal::Interval("2022-04-01T00:00:00Z/..".to_owned());
+    };
+    let start = raw_start.trim();
+    let end = raw_end.trim();
+    if start.is_empty() || end.is_empty() {
+        return DlrEnmapTemporal::Interval("2022-04-01T00:00:00Z/..".to_owned());
+    }
+    let start_ymd_opt = date_prefix_ymd(start);
+    let end_ymd_opt = date_prefix_ymd(end);
+    if let (Some(start_ymd), Some(end_ymd)) = (start_ymd_opt, end_ymd_opt) {
+        if start_ymd > end_ymd {
+            return DlrEnmapTemporal::PreLaunchEmpty;
+        }
+    }
+    if let Some(end_ymd) = end_ymd_opt {
+        if end_ymd < DLR_ENMAP_LAUNCH_DATE {
+            return DlrEnmapTemporal::PreLaunchEmpty;
+        }
+    }
+    let effective_start = match start_ymd_opt {
+        Some(start_ymd) if start_ymd < DLR_ENMAP_LAUNCH_DATE => {
+            format!("{DLR_ENMAP_LAUNCH_DATE}T00:00:00Z")
+        }
+        _ => normalize_iso_start(start),
+    };
+    let effective_end = normalize_iso_end(end);
+    DlrEnmapTemporal::Interval(format!("{effective_start}/{effective_end}"))
+}
+
 /// Builds a STAC search POST body for German DLR EOC `ENMAP_HSI_L2A`.
 pub fn build_dlr_enmap_stac_search_payload(
     bbox: [f64; 4],
@@ -375,11 +467,9 @@ pub fn build_dlr_enmap_stac_search_payload(
 ) -> Result<Value, String> {
     let normalized_bbox = normalize_wgs84_bbox(bbox)?;
     let clamped_limit = limit.clamp(1, 100);
-    let datetime_interval = match temporal {
-        Some((start, end)) if !start.trim().is_empty() && !end.trim().is_empty() => {
-            format!("{}/{}", normalize_iso_start(start), normalize_iso_end(end))
-        }
-        _ => "2022-04-01T00:00:00Z/..".to_owned(),
+    let datetime_interval = match normalize_dlr_enmap_temporal(temporal) {
+        DlrEnmapTemporal::PreLaunchEmpty => "2022-04-01T00:00:00Z/2022-04-01T00:00:00Z".to_owned(),
+        DlrEnmapTemporal::Interval(interval) => interval,
     };
     Ok(json!({
         "collections": ["ENMAP_HSI_L2A"],
@@ -985,9 +1075,11 @@ pub fn fetch_open_eo_catalog_items_with_endpoints(
                                 spec.code
                             ));
                         }
-                        ok_payload = Some(resp.json().map_err(|err| {
-                            format!("CMR_JSON_PARSE_FAILED ({}): {err}", spec.code)
-                        })?);
+                        ok_payload = Some(read_bounded_json_response(
+                            resp,
+                            16 * 1024 * 1024,
+                            &format!("CMR_JSON_PARSE_FAILED ({})", spec.code),
+                        )?);
                         break;
                     }
                     Err(err) => {
@@ -1005,6 +1097,13 @@ pub fn fetch_open_eo_catalog_items_with_endpoints(
             Ok(parse_cmr_granules_response(spec, &payload, normalized_bbox))
         }
         OpenEoDataset::DlrEnmap => {
+            if matches!(
+                normalize_dlr_enmap_temporal(temporal),
+                DlrEnmapTemporal::PreLaunchEmpty
+            ) {
+                let _ = normalize_wgs84_bbox(normalized_bbox)?;
+                return Ok(Vec::new());
+            }
             let body = build_dlr_enmap_stac_search_payload(normalized_bbox, temporal, limit)?;
             let mut last_err: Option<String> = None;
             let mut ok_payload: Option<Value> = None;
@@ -1030,10 +1129,11 @@ pub fn fetch_open_eo_catalog_items_with_endpoints(
                         if !status.is_success() {
                             return Err(format!("DLR_ENMAP_STAC_HTTP_ERROR: HTTP {status}"));
                         }
-                        ok_payload = Some(
-                            resp.json()
-                                .map_err(|err| format!("DLR_ENMAP_STAC_JSON_FAILED: {err}"))?,
-                        );
+                        ok_payload = Some(read_bounded_json_response(
+                            resp,
+                            16 * 1024 * 1024,
+                            "DLR_ENMAP_STAC_JSON_FAILED",
+                        )?);
                         break;
                     }
                     Err(err) => {
@@ -1056,6 +1156,9 @@ pub fn fetch_open_eo_catalog_items_with_endpoints(
 mod tests {
     use super::*;
     use crate::network_proxy::loopback::serve_once;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
     use std::time::Duration;
 
     #[test]
@@ -1281,6 +1384,52 @@ mod tests {
     }
 
     #[test]
+    fn dlr_enmap_temporal_clamps_pre_launch_start_and_short_circuits_pre_launch_window() {
+        assert_eq!(
+            normalize_dlr_enmap_temporal(Some(("2018-01-01", "2020-12-31"))),
+            DlrEnmapTemporal::PreLaunchEmpty
+        );
+        assert_eq!(
+            normalize_dlr_enmap_temporal(Some(("2020-01-01", "2025-12-31"))),
+            DlrEnmapTemporal::Interval("2022-04-01T00:00:00Z/2025-12-31T23:59:59Z".to_owned())
+        );
+        assert_eq!(
+            normalize_dlr_enmap_temporal(Some(("2024-01-01", "2024-06-30"))),
+            DlrEnmapTemporal::Interval("2024-01-01T00:00:00Z/2024-06-30T23:59:59Z".to_owned())
+        );
+        assert_eq!(
+            normalize_dlr_enmap_temporal(None),
+            DlrEnmapTemporal::Interval("2022-04-01T00:00:00Z/..".to_owned())
+        );
+
+        let client = reqwest::blocking::Client::new();
+        let spec = resolve_open_eo_subproduct(OpenEoDataset::DlrEnmap, None);
+        // Should return Ok([]) immediately without hitting the unreachable mock URL.
+        let prelaunch = fetch_open_eo_catalog_items_with_endpoints(
+            &client,
+            spec,
+            [116.8, 31.4, 117.7, 32.2],
+            Some(("2018-01-01", "2021-12-31")),
+            25,
+            "http://127.0.0.1:9/unreachable",
+            "http://127.0.0.1:9/unreachable",
+        )
+        .expect("pre-launch window should return empty list without HTTP 400");
+        assert!(prelaunch.is_empty());
+
+        // Multi-byte UTF-8 around byte 10 must never panic; inverted post-launch window must short-circuit.
+        assert_eq!(date_prefix_ymd("123456789中"), None);
+        assert_eq!(
+            normalize_dlr_enmap_temporal(Some(("123456789中", "2024-06-30"))),
+            DlrEnmapTemporal::Interval("123456789中T00:00:00Z/2024-06-30T23:59:59Z".to_owned())
+        );
+        assert_eq!(
+            normalize_dlr_enmap_temporal(Some(("2025-05-01", "2024-01-01"))),
+            DlrEnmapTemporal::PreLaunchEmpty
+        );
+    }
+
+    #[test]
     #[ignore = "live public NASA CMR + DLR EnMAP STAC smoke test; run with --ignored"]
     fn live_public_catalogs_return_nonempty_scientific_items_across_all_four_datasets() {
         let builder = crate::network_proxy::blocking_builder_with_proxy(
@@ -1362,5 +1511,41 @@ mod tests {
         );
         assert_eq!(enmap_items[0]["search_only"], json!(true));
         assert_eq!(enmap_items[0]["href"], json!(""));
+    }
+
+    #[test]
+    fn normalize_wgs84_bbox_rejects_inverted_out_of_range_and_bounded_json_rejects_oversize() {
+        for bad in [
+            [118.0, 31.0, 117.0, 32.0],
+            [117.0, 32.0, 118.0, 31.0],
+            [200.0, 30.0, 210.0, 40.0],
+            [117.0, -95.0, 118.0, 32.0],
+            [f64::NAN, 31.0, 118.0, 32.0],
+            [117.0, 31.0, 117.0, 32.0],
+        ] {
+            let err = normalize_wgs84_bbox(bad).unwrap_err();
+            assert!(err.starts_with("INVALID_BBOX:"), "bad={bad:?}, err={err}");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let body = format!("{{\"data\":\"{}\"}}", "x".repeat(256));
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+        let resp = client.get(format!("http://{addr}/big")).send().unwrap();
+        let err = read_bounded_json_response(resp, 128, "TEST_CAP").unwrap_err();
+        assert!(err.contains("RESPONSE_TOO_LARGE"), "err={err}");
+        let _ = srv.join();
     }
 }

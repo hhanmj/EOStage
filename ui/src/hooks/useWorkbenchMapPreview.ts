@@ -58,15 +58,15 @@ export function proxyablePreviewImageUrlFor(
   scene: SceneRow | null | undefined,
 ): string | null {
   if (!scene) return null;
-  const directThumb = thumbnailUrlFor(scene);
-  if (directThumb && isProxyablePreviewUrl(directThumb)) {
-    return directThumb.trim();
-  }
   const meta = scene.native_metadata as Record<string, unknown> | undefined;
-  for (const cand of [meta?.preview_url, meta?.thumbnail_url, meta?.browse_url]) {
+  for (const cand of [meta?.browse_url, meta?.preview_url, meta?.thumbnail_url]) {
     if (typeof cand === "string" && isProxyablePreviewUrl(cand)) {
       return cand.trim();
     }
+  }
+  const directThumb = thumbnailUrlFor(scene);
+  if (directThumb && isProxyablePreviewUrl(directThumb)) {
+    return directThumb.trim();
   }
   return null;
 }
@@ -179,6 +179,12 @@ export interface UseWorkbenchMapPreviewParams {
   defaultPreviewEnabled?: boolean;
   /** When true (e.g. ManualWorkbench), clicking a row only highlights its footprint; previews require explicit `预览` toggle. */
   explicitToggleMode?: boolean;
+  /** Opt-in: automatically pin the first previewable scene once per result set when 1..4 rows return. */
+  autoPinFewScenes?: boolean;
+  /** Unfiltered source scenes used to evaluate auto-pin eligibility & result-set signature. */
+  autoPinSourceScenes?: readonly SceneRow[];
+  /** Gate for auto-pinning (e.g. search/streaming idle, quickFilter === "all", totalCount <= 4). */
+  autoPinReady?: boolean;
   /** Injectable resolver override for tests; defaults to `loadOpticalQuicklook`. */
   resolveOpticalQuicklook?: (request: OpticalQuicklookRequest) => Promise<string>;
 }
@@ -191,6 +197,9 @@ export function useWorkbenchMapPreview({
   onSelectScene,
   defaultPreviewEnabled = true,
   explicitToggleMode = false,
+  autoPinFewScenes = false,
+  autoPinSourceScenes,
+  autoPinReady = true,
   resolveOpticalQuicklook = loadOpticalQuicklook,
 }: UseWorkbenchMapPreviewParams) {
   const { t } = useI18n();
@@ -203,6 +212,7 @@ export function useWorkbenchMapPreview({
   const inflightPinnedResolveRef = useRef<Set<string>>(new Set());
   const inflightS2TileResolveRef = useRef<Set<string>>(new Set());
   const fallbackAttemptedRef = useRef<Set<string>>(new Set());
+  const lastAutoPinnedSigRef = useRef<string>("");
   const pinnedPreviewIdsRef = useRef<Set<string>>(pinnedPreviewIds);
   pinnedPreviewIdsRef.current = pinnedPreviewIds;
   const isMountedRef = useRef<boolean>(true);
@@ -243,6 +253,32 @@ export function useWorkbenchMapPreview({
       return changed ? next : prev;
     });
   }, [findSceneById]);
+
+  // Opt-in auto-pin: for small discrete result sets (1..4 scenes, e.g. JRC GSW / ESA WorldCover),
+  // automatically activate the single primary preview via the same pinned-preview path so the row's
+  // `预览` button highlights accurately and toggling it off never leaves a duplicate layer.
+  useEffect(() => {
+    const source = autoPinSourceScenes ?? scenes;
+    if (source.length === 0) {
+      lastAutoPinnedSigRef.current = "";
+      return;
+    }
+    if (!autoPinFewScenes || !autoPinReady) return;
+    const sig = `${batchId ?? ""}::${source.map((s) => s.scene_id).join("|")}`;
+    if (sig === lastAutoPinnedSigRef.current) return;
+    lastAutoPinnedSigRef.current = sig;
+    if (source.length > 4) return;
+    const candidate = source.find(
+      (s) =>
+        !s.scene_id.startsWith("wayback::") &&
+        !s.scene_id.startsWith("gee-composite::") &&
+        !s.scene_id.startsWith("gee-scene::") &&
+        canSceneShowMapPreview(s, batchId),
+    );
+    if (!candidate) return;
+    setPinnedPreviewIds(new Set([candidate.scene_id]));
+    setMapPreviewEnabled(true);
+  }, [autoPinFewScenes, autoPinReady, autoPinSourceScenes, batchId, scenes]);
 
   const togglePinPreviewScene = useCallback(
     (scene: SceneRow) => {

@@ -259,35 +259,9 @@ fn cascade_layers_from(primary: u32) -> Vec<u32> {
 
 /// Writes JSON atomically and overwrites an existing destination cleanly on Windows and Unix.
 fn atomic_write_json<T: Serialize>(dest: &Path, payload: &T) -> Result<(), String> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("WAYBACK_CACHE_MKDIR_FAILED: {e}"))?;
-    }
     let bytes = serde_json::to_vec_pretty(payload)
         .map_err(|e| format!("WAYBACK_CACHE_SERIALIZE_FAILED: {e}"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
-        std::process::id(),
-        nanos
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(|e| format!("WAYBACK_CACHE_WRITE_FAILED: {e}"))?;
-    if let Err(first_err) = fs::rename(&tmp_path, dest) {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-        }
-        if let Err(second_err) = fs::rename(&tmp_path, dest) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "WAYBACK_CACHE_RENAME_FAILED: {first_err}; retry={second_err}"
-            ));
-        }
-    }
-    Ok(())
+    crate::geodata_tools::write_bytes_atomic_exclusive(dest, &bytes, "WAYBACK_CACHE_WRITE")
 }
 
 fn extract_yyyy_mm_dd(text: &str) -> String {
@@ -392,8 +366,14 @@ pub(crate) fn get_wayback_versions(
         .get(WAYBACK_CONFIG_URL)
         .header(reqwest::header::USER_AGENT, EOSTAGE_TILE_USER_AGENT)
         .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json::<Value>());
+        .map_err(|e| format!("WAYBACK_CONFIG_REQ_FAILED: {e}"))
+        .and_then(|r| {
+            r.error_for_status()
+                .map_err(|e| format!("WAYBACK_CONFIG_HTTP_ERROR: {e}"))
+        })
+        .and_then(|r| {
+            crate::geodata_tools::read_bounded_json_value(r, 16 * 1024 * 1024, "WAYBACK_CONFIG")
+        });
 
     match fetched {
         Ok(json_val) => {
@@ -448,13 +428,8 @@ fn lon_lat_to_tile(lon: f64, lat: f64, z: u32) -> (u32, u32) {
     )
 }
 
-fn normalize_bbox(raw: [f64; 4]) -> [f64; 4] {
-    [
-        raw[0].min(raw[2]),
-        raw[1].min(raw[3]),
-        raw[0].max(raw[2]),
-        raw[1].max(raw[3]),
-    ]
+fn normalize_bbox(raw: [f64; 4]) -> Result<[f64; 4], String> {
+    crate::geodata_tools::validate_wgs84_bbox(raw)
 }
 
 fn lon_to_mercator_x(lon: f64) -> f64 {
@@ -630,7 +605,7 @@ pub(crate) fn probe_wayback_max_zoom(
     bbox_raw: [f64; 4],
     version_id: Option<&str>,
 ) -> Result<Value, String> {
-    let bbox = normalize_bbox(bbox_raw);
+    let bbox = normalize_bbox(bbox_raw)?;
     let center_lon = (bbox[0] + bbox[2]) * 0.5;
     let center_lat = (bbox[1] + bbox[3]) * 0.5;
 
@@ -671,8 +646,12 @@ pub(crate) fn probe_wayback_max_zoom(
             Ok(resp) => {
                 let code = resp.status().as_u16();
                 if code == 200 || code == 206 {
-                    match resp.bytes() {
-                        Ok(bytes) if !bytes.is_empty() && is_valid_tile_image_bytes(&bytes) => {
+                    match crate::geodata_tools::read_bounded_http_bytes(
+                        resp,
+                        16 * 1024 * 1024,
+                        "WAYBACK_PROBE_TILE",
+                    ) {
+                        Ok(bytes) if is_valid_tile_image_bytes(&bytes) => {
                             return Ok(json!({
                                 "ok": true,
                                 "dataset": "esri_wayback_probe_zoom",
@@ -686,9 +665,12 @@ pub(crate) fn probe_wayback_max_zoom(
                         Ok(_) => {
                             saw_not_found = true;
                         }
+                        Err(e) if e.contains("empty body") => {
+                            saw_not_found = true;
+                        }
                         Err(e) => {
                             network_errors += 1;
-                            last_error_msg = e.to_string();
+                            last_error_msg = e;
                         }
                     }
                 } else if code == 404 || code == 204 || code == 400 {
@@ -764,6 +746,7 @@ fn query_metadata_layer_once(
     layer_id: u32,
     bbox: [f64; 4],
     return_geometry: bool,
+    using_proxy: bool,
 ) -> MetadataQueryOutcome {
     let mut query_url = validated_base.clone();
     {
@@ -772,6 +755,16 @@ fn query_metadata_layer_once(
         path.push_str(&layer_id.to_string());
         path.push_str("/query");
         query_url.set_path(&path);
+    }
+    if let Err(err) = validate_metadata_layer_url(query_url.as_str()) {
+        return MetadataQueryOutcome::TransientError(err);
+    }
+    if let Err(err) = crate::geodata_tools::validate_public_https_url_and_resolved_ips(
+        query_url.as_str(),
+        cfg!(test),
+        using_proxy,
+    ) {
+        return MetadataQueryOutcome::TransientError(err);
     }
     let env_json = json!({
         "xmin": bbox[0],
@@ -821,7 +814,11 @@ fn query_metadata_layer_once(
                 if !resp.status().is_success() {
                     return MetadataQueryOutcome::TransientError(format!("HTTP {code}"));
                 }
-                match resp.json::<Value>() {
+                match crate::geodata_tools::read_bounded_json_value(
+                    resp,
+                    16 * 1024 * 1024,
+                    "WAYBACK_METADATA",
+                ) {
                     Ok(body) => {
                         if let Some(err_obj) = body.get("error") {
                             let err_code = err_obj["code"].as_i64().unwrap_or(0);
@@ -998,6 +995,7 @@ fn run_wayback_scan_worker(
         }
     };
 
+    let using_proxy = crate::geodata_tools::should_bypass_direct_dns_for_proxy(&app_data_dir);
     // Determine effective metadata layer with L3 -> L4 -> L5 auto-cascade on the newest release.
     let primary_layer = select_layer_for_zoom(zoom);
     let mut effective_layer = primary_layer;
@@ -1008,7 +1006,14 @@ fn run_wayback_scan_worker(
                 if cancel_flag.load(Ordering::Acquire) {
                     break;
                 }
-                match query_metadata_layer_once(&client, &valid_url, candidate, bbox, false) {
+                match query_metadata_layer_once(
+                    &client,
+                    &valid_url,
+                    candidate,
+                    bbox,
+                    false,
+                    using_proxy,
+                ) {
                     MetadataQueryOutcome::Features(feats) if !feats.is_empty() => {
                         effective_layer = candidate;
                         used_fallback_layer = candidate != primary_layer;
@@ -1072,6 +1077,7 @@ fn run_wayback_scan_worker(
                             effective_layer,
                             bbox,
                             return_geom,
+                            using_proxy,
                         ) {
                             MetadataQueryOutcome::Features(f) => (f, false),
                             MetadataQueryOutcome::DeadService5xx(_) => {
@@ -1296,7 +1302,7 @@ pub(crate) fn handle_wayback_dataset(
         "esri_wayback_scan_start" => {
             let bbox = normalize_bbox(req.bbox.ok_or_else(|| {
                 "MISSING_BBOX: esri_wayback_scan_start 需要当前研究区 bbox".to_owned()
-            })?);
+            })?)?;
             let zoom = req
                 .gee_params
                 .as_ref()
@@ -1668,8 +1674,25 @@ mod tests {
         let _ = fs::create_dir_all(&tmp_dir);
         let client = build_http_client_with_timeout(&tmp_dir, 10).unwrap();
         let url = validate_metadata_layer_url(&format!("http://{addr}/MapServer")).unwrap();
-        let out = query_metadata_layer_once(&client, &url, 4, [117.1, 31.8, 117.2, 31.9], false);
+        let out =
+            query_metadata_layer_once(&client, &url, 4, [117.1, 31.8, 117.2, 31.9], false, false);
         srv.join().unwrap();
+
+        // Initial-hop SSRF/allowlist check must reject unallowlisted/metadata URL before sending
+        let evil_url = Url::parse("https://169.254.169.254/latest").unwrap();
+        let evil_out = query_metadata_layer_once(
+            &client,
+            &evil_url,
+            4,
+            [117.1, 31.8, 117.2, 31.9],
+            false,
+            false,
+        );
+        assert!(matches!(
+            evil_out,
+            MetadataQueryOutcome::TransientError(ref msg) if msg.contains("WAYBACK_INVALID_METADATA_URL")
+        ));
+
         let _ = fs::remove_dir_all(&tmp_dir);
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -1715,6 +1738,12 @@ mod tests {
                 sql: None,
                 gee_params: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             };
             let err = crate::geodata_tools::execute_open_geodata_query_with_progress(
                 &tmp_dir,
@@ -1726,6 +1755,18 @@ mod tests {
                 err.contains("INVALID_WAYBACK_VERSION_ID"),
                 "expected INVALID_WAYBACK_VERSION_ID for {bad_spec}, got: {err}"
             );
+        }
+        for bad_bb in [[f64::NAN, 31.0, 118.0, 32.0], [118.0, 31.0, 117.0, 32.0]] {
+            for ds in ["esri_wayback_probe_zoom", "esri_wayback_scan_start"] {
+                let req = crate::geodata_tools::OpenGeodataQueryRequest {
+                    dataset: ds.to_owned(),
+                    bbox: Some(bad_bb),
+                    ..Default::default()
+                };
+                let err = handle_wayback_dataset(&tmp_dir, ds, &req)
+                    .expect_err("NaN/inverted bbox must fail closed before cache or HTTP");
+                assert!(err.contains("INVALID_BBOX"), "{ds}: {err}");
+            }
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     }

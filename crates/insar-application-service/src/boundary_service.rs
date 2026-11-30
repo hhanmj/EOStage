@@ -110,7 +110,12 @@ impl BoundaryService {
 
     pub(crate) fn use_network_settings(&self, route: ProxyPolicy, tianditu_token: &str) {
         self.use_network_route(route);
-        let next_token = tianditu_token.trim().to_owned();
+        let next_token = tianditu_token
+            .split([',', ';', '\n', '\r'])
+            .map(str::trim)
+            .find(|tok| !tok.is_empty())
+            .unwrap_or("")
+            .to_owned();
         let mut token = self
             .tianditu_token
             .lock()
@@ -1895,5 +1900,14 @@ mod route_tests {
         let fixture = injected.global_provider();
         injected.use_network_route(ProxyPolicy::System);
         assert!(Arc::ptr_eq(&fixture, &injected.global_provider()));
+    }
+
+    #[test]
+    fn network_settings_extracts_first_token_from_multi_key_tianditu_input() {
+        let service = BoundaryService::production();
+        service.use_network_settings(ProxyPolicy::Direct, " ; \n tk_alpha , tk_beta \n tk_gamma ");
+        assert_eq!(service.current_tianditu_token(), "tk_alpha");
+        service.use_network_settings(ProxyPolicy::Direct, "   ");
+        assert_eq!(service.current_tianditu_token(), "");
     }
 }

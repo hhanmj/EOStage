@@ -19,6 +19,7 @@ pub mod log_dehydrator;
 mod macos_cdp_bridge;
 pub mod mcp_client;
 mod oauth_login;
+pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 
@@ -2364,6 +2365,8 @@ fn run_desktop_with_application_service(
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,
             commands::geodata_fetch_preview_data_url,
+            commands::inspect_local_pmtiles,
+            commands::read_local_pmtiles_tile,
             commands::application_experiment_project_get,
             commands::application_experiment_project_add_task,
             commands::application_experiment_project_remove_item,

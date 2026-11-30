@@ -18,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   Scissors,
+  ExternalLink,
 } from "lucide-react";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import {
@@ -193,9 +194,30 @@ export function CatalogResultRow({
 
   const summaryRows = infoOpen ? buildSceneSummaryRows(scene) : [];
   const showCreatingSpinner = useDelayedFlag(isCreating);
-  const selectable = isRowSelectable(rowState);
+  const rawMetaObj =
+    scene.native_metadata &&
+    typeof scene.native_metadata === "object" &&
+    !Array.isArray(scene.native_metadata)
+      ? (scene.native_metadata as Record<string, unknown>)
+      : null;
+  const isDeclassOrderRequired = rawMetaObj?.downloadable === false;
+  const isDeclassDigitizedFree =
+    scene.dataset === "science.usgs.declass.v1" && rawMetaObj?.downloadable === true;
+  const isWaybackRow =
+    scene.scene_id.startsWith("wayback::") ||
+    typeof rawMetaObj?.wayback_release_num === "string";
+  const isWaybackChanged = isWaybackRow && rawMetaObj?.has_local_change === true;
+  const declassOrderUrl =
+    typeof rawMetaObj?.order_url === "string" &&
+    /^https:\/\/earthexplorer\.usgs\.gov\//i.test(rawMetaObj.order_url.trim())
+      ? rawMetaObj.order_url.trim()
+      : "https://earthexplorer.usgs.gov/";
+  const selectable = isRowSelectable(rowState, scene);
   const rawActions = deriveVisibleRowActions(rowState);
-  const actions = hideDownload ? rawActions.filter((a) => a !== "download") : rawActions;
+  const actions =
+    hideDownload || isDeclassOrderRequired
+      ? rawActions.filter((a) => a !== "download")
+      : rawActions;
   const taskStatus = rowState?.task_status;
   const metaDisplay = buildSceneRowMetaDisplay(scene, family);
   const badges = buildResultRowBadges(scene, metaDisplay.category);
@@ -255,8 +277,24 @@ export function CatalogResultRow({
             type="button"
             disabled={!selectable}
             aria-disabled={!selectable}
-            aria-label={!selectable ? t("mapWorkbench.row.alreadyInTask") : isChecked ? t("mapWorkbench.row.uncheck") : t("mapWorkbench.row.check")}
-            title={!selectable ? t("mapWorkbench.row.alreadyInTask") : isChecked ? t("mapWorkbench.row.uncheck") : t("mapWorkbench.row.check")}
+            aria-label={
+              isDeclassOrderRequired
+                ? t("mapWorkbench.row.scanOrderRequired")
+                : !selectable
+                  ? t("mapWorkbench.row.alreadyInTask")
+                  : isChecked
+                    ? t("mapWorkbench.row.uncheck")
+                    : t("mapWorkbench.row.check")
+            }
+            title={
+              isDeclassOrderRequired
+                ? t("mapWorkbench.row.scanOrderRequired")
+                : !selectable
+                  ? t("mapWorkbench.row.alreadyInTask")
+                  : isChecked
+                    ? t("mapWorkbench.row.uncheck")
+                    : t("mapWorkbench.row.check")
+            }
             onClick={(e) => {
               e.stopPropagation();
               if (selectable) {
@@ -352,17 +390,26 @@ export function CatalogResultRow({
               {/* 行内动作按钮 */}
               {onPreviewScene &&
                 (scene.scene_id.startsWith("gee-composite::") ||
-                  scene.scene_id.startsWith("gee-scene::")) && (
+                  scene.scene_id.startsWith("gee-scene::") ||
+                  isWaybackRow) && (
                   <button
                     type="button"
-                    data-testid="row-gee-preview"
+                    data-testid={isWaybackRow ? "row-wayback-preview" : "row-gee-preview"}
                     aria-pressed={isPreviewPinned}
                     onClick={(e) => {
                       e.stopPropagation();
                       onPreviewScene(scene);
                     }}
-                    aria-label={t("mapWorkbench.results.previewGeeLayerAria")}
-                    title={t("mapWorkbench.results.previewGeeLayerAria")}
+                    aria-label={
+                      isWaybackRow
+                        ? t("mapWorkbench.wayback.previewReleaseTitle")
+                        : t("mapWorkbench.results.previewGeeLayerAria")
+                    }
+                    title={
+                      isWaybackRow
+                        ? t("mapWorkbench.wayback.previewReleaseTitle")
+                        : t("mapWorkbench.results.previewGeeLayerAria")
+                    }
                     className={cn(
                       "sp-row-action-btn h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                       isPreviewPinned
@@ -374,6 +421,15 @@ export function CatalogResultRow({
                     <span>{t("mapWorkbench.results.previewAction")}</span>
                   </button>
                 )}
+
+              {isWaybackChanged && !taskStatus && (
+                <span
+                  data-testid="row-wayback-changed-badge"
+                  className="inline-flex items-center rounded-sp-sm bg-sp-accent/12 px-1.5 py-0.5 text-xs font-medium text-sp-accent whitespace-nowrap"
+                >
+                  {t("mapWorkbench.row.waybackChangedBadge")}
+                </span>
+              )}
 
               {onTogglePinPreview &&
                 (isPreviewPinned || canSceneShowMapPreview(scene, batchId)) && (
@@ -467,6 +523,37 @@ export function CatalogResultRow({
                   <Scissors className="w-3.5 h-3.5" />
                   <span>{t("panels.opticalAoiClip.actionRow")}</span>
                 </button>
+              )}
+
+              {isDeclassDigitizedFree && !taskStatus && (
+                <span
+                  data-testid="row-digitized-free-badge"
+                  className="inline-flex items-center rounded-sp-sm bg-sp-success-bg px-1.5 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
+                >
+                  {t("mapWorkbench.row.digitizedFreeBadge")}
+                </span>
+              )}
+
+              {isDeclassOrderRequired && !taskStatus && (
+                <div className="inline-flex items-center gap-1.5">
+                  <span
+                    data-testid="row-scan-order-badge"
+                    className="inline-flex items-center rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-medium text-sp-warning-text whitespace-nowrap"
+                  >
+                    {t("mapWorkbench.row.scanOrderRequired")}
+                  </span>
+                  <a
+                    href={declassOrderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="row-scan-order-link"
+                    onClick={(e) => e.stopPropagation()}
+                    className="h-7 px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover transition-colors whitespace-nowrap"
+                  >
+                    <span>{t("mapWorkbench.row.openEarthExplorerOrder")}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
               )}
 
               {actions.includes("download") && (

@@ -5365,16 +5365,19 @@ pub async fn application_custom_connector_probe_tools(
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let rt_plugins = crate::application::discover_runtime_plugins_dir();
-        let connector =
-            crate::application::resolve_connector_for_probe_at(&app_data, &rt_plugins, &connector_id)
-                .map_err(|err| {
-                    let code = if err.starts_with("PLUGIN_DISABLED:") {
-                        "PLUGIN_DISABLED"
-                    } else {
-                        "V3_CONNECTOR_NOT_FOUND"
-                    };
-                    ShellError::application_service_with_context(code, err)
-                })?;
+        let connector = crate::application::resolve_connector_for_probe_at(
+            &app_data,
+            &rt_plugins,
+            &connector_id,
+        )
+        .map_err(|err| {
+            let code = if err.starts_with("PLUGIN_DISABLED:") {
+                "PLUGIN_DISABLED"
+            } else {
+                "V3_CONNECTOR_NOT_FOUND"
+            };
+            ShellError::application_service_with_context(code, err)
+        })?;
         crate::mcp_client::invalidate_connector_cache(Some(&connector.id));
         Ok(crate::mcp_client::probe_connector_tools(&connector))
     })
@@ -5562,9 +5565,12 @@ pub async fn application_gis_raster_pixel_probe(
 #[tauri::command]
 pub async fn application_gis_raster_process(
     window: tauri::WebviewWindow,
-    request: insar_gis::RasterProcessRequest,
+    mut request: insar_gis::RasterProcessRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    request.http_proxy = None;
+    request.http_user_agent = None;
+    request.allow_loopback_test = false;
     tauri::async_runtime::spawn_blocking(move || {
         crate::geodata_tools::execute_gis_raster_process(&request).map_err(|err| {
             ShellError::application_service_with_context("V3_GIS_RASTER_PROCESS_FAILED", err)
@@ -5770,6 +5776,40 @@ pub async fn geodata_fetch_preview_data_url(
             Ok(data_url) => Ok(serde_json::json!({ "ok": true, "data_url": data_url })),
             Err(err) => Ok(serde_json::json!({ "ok": false, "error": err })),
         }
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn inspect_local_pmtiles(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<crate::pmtiles_writer::LocalPmTilesInfo, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pmtiles_writer::inspect_and_register_local_pmtiles(std::path::Path::new(&path))
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_LOCAL_PMTILES_FAILED", err)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn read_local_pmtiles_tile(
+    window: tauri::WebviewWindow,
+    archive_id: String,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<crate::pmtiles_writer::LocalPmTilesTileResponse>, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pmtiles_writer::read_registered_local_pmtiles_tile(&archive_id, z, x, y).map_err(
+            |err| ShellError::application_service_with_context("V3_LOCAL_PMTILES_TILE_FAILED", err),
+        )
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -9853,6 +9893,37 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(geodata_fetch_preview_data_url(
                 window.clone(),
                 arg_url,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "inspect_local_pmtiles" => {
+            let arg_path: String = extract_cdp_arg(args, "path", "path")?;
+            match tauri::async_runtime::block_on(inspect_local_pmtiles(window.clone(), arg_path)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "read_local_pmtiles_tile" => {
+            let arg_archive_id: String = extract_cdp_arg(args, "archive_id", "archiveId")?;
+            let arg_z: u8 = extract_cdp_arg(args, "z", "z")?;
+            let arg_x: u32 = extract_cdp_arg(args, "x", "x")?;
+            let arg_y: u32 = extract_cdp_arg(args, "y", "y")?;
+            match tauri::async_runtime::block_on(read_local_pmtiles_tile(
+                window.clone(),
+                arg_archive_id,
+                arg_z,
+                arg_x,
+                arg_y,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

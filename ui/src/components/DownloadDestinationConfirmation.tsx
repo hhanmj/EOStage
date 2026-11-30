@@ -147,6 +147,29 @@ function acquisitionSummary(
         if (typeof parameters.export_format === "string" && parameters.export_format.trim()) {
           details.push(`导出格式：${parameters.export_format}`);
         }
+        if (parameters.clip_to_aoi === true) {
+          details.push("裁剪范围：按研究区多边形精确裁剪");
+        }
+        if (typeof parameters.max_qps === "number" && parameters.max_qps > 0) {
+          details.push(`请求限速：最高 ${parameters.max_qps} 张/秒`);
+        }
+        if (parameters.resume === true) {
+          details.push("断点续传：单文件直写 · 支持中断续下");
+        }
+        if (typeof parameters.output_crs === "string" && parameters.output_crs.trim()) {
+          details.push(`导出坐标系：${parameters.output_crs}`);
+        }
+        if (typeof parameters.overlay_source === "string" && parameters.overlay_source.trim()) {
+          details.push(`叠加注记图层：${parameters.overlay_source}`);
+        }
+        if (
+          Array.isArray(parameters.custom_header_names) &&
+          parameters.custom_header_names.length > 0
+        ) {
+          details.push(
+            `自定义请求头：${parameters.custom_header_names.length} 项 (${parameters.custom_header_names.join(", ")})`,
+          );
+        }
         return { label: parameters.dataset_label, details };
       }
       if (parameters.dedicated_action === "dem_download") {
@@ -238,6 +261,11 @@ export function DownloadDestinationConfirmation({
   onOpenAccountSettings,
 }: DownloadDestinationConfirmationProps) {
   const { t } = useI18n();
+  const effActiveResourceId = draft.frozenResourceId ?? activeResourceId;
+  const effAoiBbox = draft.frozenAoiBbox !== undefined ? draft.frozenAoiBbox : aoiBbox;
+  const effAoiGeometry =
+    draft.frozenAoiGeometry !== undefined ? draft.frozenAoiGeometry : aoiGeometry;
+  const effSelectedScenes = draft.frozenSelectedScenes ?? selectedScenes;
   const [state, dispatch] = useReducer(
     downloadDestinationConfirmationReducer,
     draft,
@@ -251,12 +279,12 @@ export function DownloadDestinationConfirmation({
 
   // Unified delivery sheet controls (Item 3)
   const datasetFamily = useMemo(
-    () => inferUnifiedDatasetFamily(draft, activeResourceId),
-    [draft, activeResourceId],
+    () => inferUnifiedDatasetFamily(draft, effActiveResourceId),
+    [draft, effActiveResourceId],
   );
   const showSentinel1Companions = useMemo(
-    () => isSentinel1CompanionEligible(draft, activeResourceId),
-    [draft, activeResourceId],
+    () => isSentinel1CompanionEligible(draft, effActiveResourceId),
+    [draft, effActiveResourceId],
   );
   const initialFreq = draft.acquisition.frozenParameters?.frequency === "B" ? "B" : "A";
   const initialPols = Array.isArray(draft.acquisition.frozenParameters?.polarizations)
@@ -267,7 +295,7 @@ export function DownloadDestinationConfirmation({
     initialPols.length > 0 ? initialPols : ["HH"],
   );
   const [unifiedDeliveryChoice, setUnifiedDeliveryChoice] = useState<"aoi_subset" | "full_archive">(
-    draft.acquisition.kind === "nisar_subset" || Boolean(aoiBbox || aoiGeometry)
+    draft.acquisition.kind === "nisar_subset" || Boolean(effAoiBbox || effAoiGeometry)
       ? "aoi_subset"
       : "full_archive",
   );
@@ -281,17 +309,17 @@ export function DownloadDestinationConfirmation({
   }>({ checked: false, eligibleCount: null, availablePolarizations: [] });
 
   useEffect(() => {
-    if (datasetFamily !== "nisar" || unifiedDeliveryChoice !== "aoi_subset" || !aoiGeometry) {
+    if (datasetFamily !== "nisar" || unifiedDeliveryChoice !== "aoi_subset" || !effAoiGeometry) {
       return;
     }
     let cancelled = false;
-    const itemIds = (selectedScenes?.map((s) => s.scene_id) ?? draft.selectedProductIds).filter(Boolean);
+    const itemIds = (effSelectedScenes?.map((s) => s.scene_id) ?? draft.selectedProductIds).filter(Boolean);
     if (itemIds.length === 0 || !draft.sourceBatchId) return;
     void preflightNisarSubsetBatchV2({
       source_batch_id: draft.sourceBatchId,
       source_item_ids: [...itemIds],
       expected_workbench_revision: draft.sourceBatchRevision,
-      subset_draft_geometry: aoiGeometry,
+      subset_draft_geometry: effAoiGeometry,
     })
       .then((res) => {
         if (cancelled || !res.ok) return;
@@ -308,7 +336,7 @@ export function DownloadDestinationConfirmation({
     return () => {
       cancelled = true;
     };
-  }, [datasetFamily, unifiedDeliveryChoice, aoiGeometry, selectedScenes, draft.selectedProductIds, draft.sourceBatchId, draft.sourceBatchRevision, nisarFrequency]);
+  }, [datasetFamily, unifiedDeliveryChoice, effAoiGeometry, effSelectedScenes, draft.selectedProductIds, draft.sourceBatchId, draft.sourceBatchRevision, nisarFrequency]);
 
   const [localDuplicatePolicy, setLocalDuplicatePolicy] = useState<"skip" | "overwrite">(duplicatePolicy ?? "skip");
   const resolvedDuplicatePolicy = duplicatePolicy ?? localDuplicatePolicy;
@@ -320,19 +348,19 @@ export function DownloadDestinationConfirmation({
   const nisarSavings = useMemo(
     () =>
       estimateNisarSubsetBatch({
-        scenes: selectedScenes,
+        scenes: effSelectedScenes,
         sceneCount: draft.selectedProductCount,
-        aoiBbox,
-        aoiGeometry,
+        aoiBbox: effAoiBbox,
+        aoiGeometry: effAoiGeometry,
         polarizations: nisarPolarizations,
         availablePolarizations: liveNisarPreflightStatus.availablePolarizations,
         isFallbackEstimate: !liveNisarPreflightStatus.checked,
       }),
     [
-      selectedScenes,
+      effSelectedScenes,
       draft.selectedProductCount,
-      aoiBbox,
-      aoiGeometry,
+      effAoiBbox,
+      effAoiGeometry,
       nisarPolarizations,
       liveNisarPreflightStatus.availablePolarizations,
       liveNisarPreflightStatus.checked,
@@ -345,7 +373,7 @@ export function DownloadDestinationConfirmation({
 
   if (state.status === "idle") return null;
   const busy = state.status === "choosing_directory" || state.status === "submitting";
-  const summary = acquisitionSummary(state.draft, t, activeResourceId);
+  const summary = acquisitionSummary(state.draft, t, effActiveResourceId);
   const landsatParameters = state.draft.acquisition.kind === "landsat"
     ? state.draft.acquisition.frozenParameters
     : null;
@@ -646,7 +674,7 @@ export function DownloadDestinationConfirmation({
           </p>
         )}
 
-        {selectedScenes && selectedScenes.length > 0 && (
+        {effSelectedScenes && effSelectedScenes.length > 0 && (
           <div className="mt-4 rounded-sp-md border border-sp-line bg-sp-surface-muted/40">
             <button
               type="button"
@@ -656,13 +684,13 @@ export function DownloadDestinationConfirmation({
             >
               <span className="inline-flex items-center gap-1.5">
                 {manifestOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                已选景清单（{selectedScenes.length} 景）
+                已选景清单（{effSelectedScenes.length} 景）
               </span>
               <span className="text-sp-text-muted">{manifestOpen ? "收起" : "展开明细"}</span>
             </button>
             {manifestOpen && (
               <div className="max-h-40 divide-y divide-sp-line overflow-y-auto border-t border-sp-line px-3 py-1.5 text-xs">
-                {selectedScenes.map((scene) => {
+                {effSelectedScenes.map((scene) => {
                   const displayName = formatHumanSceneLabel(scene);
                   return (
                     <div key={scene.scene_id} className="flex items-center justify-between gap-2 py-1">

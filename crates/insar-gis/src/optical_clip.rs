@@ -9,7 +9,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::runtime::{NativeGisRuntime, ProjContextGuard};
-use super::stream_ops::{configure_gdal_runtime_for_source, normalize_gdal_source_string};
+use super::stream_ops::{
+    configure_gdal_runtime_for_source, normalize_gdal_source_string, GdalHttpConfigGuard,
+};
 use super::{NativeGisError, NativeGisErrorCode};
 
 const GDAL_OF_RASTER: c_uint = 0x02;
@@ -746,7 +748,7 @@ fn point_in_rings(x: f64, y: f64, rings: &[Vec<[f64; 2]>]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct ProjectedPolygonEdge {
+pub(crate) struct ProjectedPolygonEdge {
     x0: f64,
     y0: f64,
     x1: f64,
@@ -758,7 +760,7 @@ struct ProjectedPolygonEdge {
 /// Pre-projects WGS84 AOI polygon edges into the output CRS once so strip
 /// masking runs as an O(active_edges + width) scanline fill per row instead of
 /// repeating per-pixel PROJ calls against all boundary vertices.
-fn build_projected_polygon_edges(
+pub(crate) fn build_projected_polygon_edges(
     runtime: &NativeGisRuntime,
     ctx: &ProjContextGuard,
     target_wkt: &str,
@@ -805,7 +807,7 @@ fn build_projected_polygon_edges(
 }
 
 /// Fills an even-odd polygon mask across a horizontal north-up raster strip.
-fn rasterize_projected_polygon_strip(
+pub(crate) fn rasterize_projected_polygon_strip(
     edges: &[ProjectedPolygonEdge],
     out_gt: &[f64; 6],
     y0: usize,
@@ -1420,6 +1422,7 @@ fn open_gdal_dataset(
     validate_raw_optical_cog_source(raw_locator)?;
     let (normalized, is_remote) = normalize_gdal_source_string(raw_locator)?;
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, is_remote)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
@@ -2093,6 +2096,7 @@ fn create_output_geotiff(
         })?;
     }
     unsafe {
+        let _http_guard = GdalHttpConfigGuard::new(runtime);
         configure_gdal_runtime_for_source(runtime, false)?;
         let driver_name = CString::new("GTiff").expect("GTiff");
         let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
