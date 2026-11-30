@@ -3950,11 +3950,15 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute z-[550] flex flex-col items-start gap-2",
             topOverlayOffsetClass,
-            declutter ? "left-14 max-w-[min(32rem,calc(100%-4.25rem))]" : "left-3 max-w-[min(32rem,calc(100%-2rem))]",
+            declutter
+              ? "left-14 w-[min(360px,calc(100%-4.25rem))]"
+              : chrome === "panel"
+                ? "left-3 w-[min(360px,calc(100%-4.25rem))]"
+                : "left-16 w-[min(360px,calc(100%-4.75rem))]",
           )}
         >
           {chrome === "panel" && footprintCount > 0 && !declutter && (
-            <div className="pointer-events-auto rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-[12px] text-sp-text-muted shadow-overlay select-none">
+            <div className="pointer-events-auto max-w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-[12px] text-sp-text-muted shadow-overlay select-none">
               {t("panels.map.footprintHoverHint")}
             </div>
           )}
@@ -3963,7 +3967,7 @@ function WorkbenchMapComponent({
               ref={stackPopoverRef}
               role="dialog"
               aria-label={t("panels.map.sameTrackList")}
-              className="pointer-events-auto rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-[min(360px,100%)] min-w-0"
+              className="pointer-events-auto rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
             >
               <div className="flex items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
                 <span className="text-[13px] font-semibold text-sp-text">
@@ -4391,10 +4395,10 @@ function WorkbenchMapComponent({
           className={cn(
             "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-2rem)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
-              ? "right-3 top-14 w-[290px] origin-top-right"
+              ? "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] origin-top-right"
               : declutter
                 ? "left-14 top-2 w-[min(290px,calc(100%-4.25rem))] origin-top-left"
-                : "left-16 top-4 w-[min(290px,calc(100%-4.5rem))] origin-top-left",
+                : "left-16 top-4 w-[min(290px,calc(100%-4.75rem))] origin-top-left",
           )}
           style={{ zIndex: 790 }}
           onPointerDown={(event) => event.stopPropagation()}

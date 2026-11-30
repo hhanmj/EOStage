@@ -122,6 +122,14 @@ pub fn validate_catalog_search_query(
     usgs_live_acceptance_candidate: bool,
 ) -> insar_core::ProviderResult<()> {
     let clamped = insar_core::clamp_catalogue_search_query(query);
+    clamped.validate().map_err(|reason| {
+        insar_core::ContractError::new(
+            "CATALOGUE_QUERY_INVALID",
+            "目录检索条件无效",
+            serde_json::Map::from_iter([("reason".to_owned(), serde_json::Value::String(reason))]),
+        )
+        .expect("fixed catalogue validation context is safe")
+    })?;
     match (
         clamped.provider_id.as_str(),
         clamped.logical_dataset.as_str(),

@@ -6125,3 +6125,121 @@ fn warm_stac_superset_still_rejects_invalid_datetime_string_or_non_utc_offset() 
     assert_eq!(active_batch.batch_id, "hls-wide-batch");
     service.shutdown().unwrap();
 }
+
+#[test]
+fn sar_search_and_freeze_reuse_preserves_persisted_truncated_flag() {
+    let database = TempStore::new("sar-reuse-truncated");
+    let query: insar_core::SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01T00:00:00Z",
+        "end": "2026-02-01T00:00:00Z",
+        "aoi_geojson": aoi(),
+        "max_results": 250
+    }))
+    .unwrap();
+    let cache_key = insar_core::sar_search_cache_key(&query).unwrap();
+    let candidates = (0..250)
+        .map(|idx| SnapshotItem {
+            item_id: format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-R-{idx:03}"),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: format!("S1A-R-{idx:03}"),
+            acquisition_datetime: Some("2026-01-15T00:00:00Z".to_owned()),
+            footprint_geojson: Some(aoi()),
+            metadata: json!({"platform": "Sentinel-1A"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            payload: json!({
+                "file_name": format!("S1A-R-{idx:03}.zip"),
+                "download_url": format!("https://datapool.asf.alaska.edu/S1A-R-{idx:03}.zip")
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: None,
+        })
+        .collect::<Vec<_>>();
+    let seeded = insar_core::FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "seeded-sar-250-trunc".to_owned(),
+        provider_id: "asf.catalog".to_owned(),
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        aoi_name: "Test AOI".to_owned(),
+        aoi_geojson: Some(aoi()),
+        query: serde_json::to_value(&query)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: Some(insar_core::FrozenSearchStats {
+            matched_count: None,
+            fetched_record_count: Some(250),
+            mapped_record_count: Some(250),
+            provider_returned_count: 250,
+            frozen_candidate_count: 250,
+            truncated: true,
+            source: "ASF_BATCH".to_owned(),
+            source_attempts: vec![],
+        }),
+        candidates,
+    };
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        store
+            .save_search_batch_with_sar_cache(
+                &StoreSearchBatchRequest {
+                    batch: seeded,
+                    workbench: SearchWorkbenchState {
+                        batch_id: "seeded-sar-250-trunc".to_owned(),
+                        checked_item_ids: Vec::new(),
+                        page_index: 0,
+                        page_size: 25,
+                        revision: 0,
+                    },
+                    activate_workbench: false,
+                },
+                &cache_key,
+                now_epoch,
+                false,
+            )
+            .unwrap();
+    }
+
+    let asf_calls = Arc::new(AtomicU64::new(0));
+    let service = ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&database.0),
+        Arc::new(LegacyAsfFixture {
+            source: "ASF_BATCH".to_owned(),
+            calls: Some(Arc::clone(&asf_calls)),
+        }),
+        Arc::new(StaticCatalog {
+            response: valid_response(),
+        }),
+        Arc::new(FixtureWorker),
+    );
+    let req: ApplicationSarSearchAndFreezeRequest = serde_json::from_value(json!({
+        "request_id": "sar-reuse-trunc-req",
+        "search": { "query": query },
+        "batch_id": "sar-reuse-trunc-batch",
+        "created_at": "2026-02-01T00:05:00Z",
+        "aoi_name": "Test AOI",
+        "aoi_geojson": aoi(),
+        "page_size": 25
+    }))
+    .unwrap();
+    service.sar_search_and_freeze(&req).unwrap();
+    assert_eq!(asf_calls.load(Ordering::Relaxed), 0);
+    let frozen = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(frozen.candidates.len(), 250);
+    assert!(
+        frozen.search_stats.unwrap().truncated,
+        "normal sar_search_and_freeze Reuse must preserve persisted truncated=true"
+    );
+    service.shutdown().unwrap();
+}

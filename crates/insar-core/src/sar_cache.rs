@@ -135,7 +135,12 @@ fn normalized_burst(value: Option<&SarBurstSelection>) -> Option<SarBurstCacheId
 }
 
 fn has_aoi(query: &SarSearchQuery) -> bool {
-    query.aoi_geojson.is_some() || query.aoi_wkt.is_some() || query.bbox.is_some()
+    query.aoi_geojson.is_some()
+        || query
+            .aoi_wkt
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || query.bbox.is_some()
 }
 
 pub fn catalog_search_cache_key(query: &CatalogSearchQuery) -> ProviderResult<String> {

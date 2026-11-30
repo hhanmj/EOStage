@@ -1140,8 +1140,20 @@ fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate
             .unwrap();
     }
 
-    // Also insert a non-UTF8 `CAST(x'ff78' AS TEXT)` complete=1 sibling row (and healthy SAR superset)
-    // to prove Phase 1 SQLite scans skip non-UTF8 sibling keys/batch IDs without aborting.
+    // Also test legacy no-AOI complete=1 (max_results=250, matched_count=None) & mismatched matched_count,
+    // inserting all valid rows before injecting the raw corrupt UTF-8 sibling row.
+    let mut legacy_no_aoi_250 = sar_no_aoi_q.clone();
+    legacy_no_aoi_250.start = Some("2025-07-01".to_owned());
+    legacy_no_aoi_250.end = Some("2025-08-01".to_owned());
+    legacy_no_aoi_250.max_results = Some(250);
+    let legacy_no_aoi_key = sar_search_cache_key(&legacy_no_aoi_250).unwrap();
+
+    let mut legacy_mismatch_aoi = sar_aoi_q.clone();
+    legacy_mismatch_aoi.start = Some("2025-09-01".to_owned());
+    legacy_mismatch_aoi.end = Some("2025-10-01".to_owned());
+    legacy_mismatch_aoi.max_results = Some(250);
+    let legacy_mismatch_key = sar_search_cache_key(&legacy_mismatch_aoi).unwrap();
+
     let sar_wide_ok_q: SarSearchQuery = serde_json::from_value(json!({
         "provider": "ASF",
         "dataset": "SENTINEL-1",
@@ -1151,6 +1163,7 @@ fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate
     }))
     .unwrap();
     let sar_wide_ok_key = sar_search_cache_key(&sar_wide_ok_q).unwrap();
+
     {
         let mut store = TaskStore::open(database.path()).unwrap();
         let mut req_sar_ok = request("sar-wide-ok", &sar_wide_ok_q);
@@ -1168,7 +1181,47 @@ fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate
         store
             .save_search_batch_with_sar_cache(&req_sar_ok, &sar_wide_ok_key, now_epoch, true)
             .unwrap();
+
+        let mut req_noaoi_legacy = request("sar-legacy-noaoi-complete1-250", &legacy_no_aoi_250);
+        req_noaoi_legacy.batch.candidates = make_sar_items(250, "LEGNOAOI");
+        req_noaoi_legacy.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: None,
+            fetched_record_count: Some(250),
+            mapped_record_count: Some(250),
+            provider_returned_count: 250,
+            frozen_candidate_count: 250,
+            truncated: false,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(
+                &req_noaoi_legacy,
+                &legacy_no_aoi_key,
+                now_epoch,
+                true,
+            )
+            .unwrap();
+
+        let mut req_mismatch = request("sar-legacy-mismatch-complete1-250", &legacy_mismatch_aoi);
+        req_mismatch.batch.candidates = make_sar_items(250, "LEGMIS");
+        req_mismatch.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: Some(1_000),
+            fetched_record_count: Some(250),
+            mapped_record_count: Some(250),
+            provider_returned_count: 250,
+            frozen_candidate_count: 250,
+            truncated: false,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(&req_mismatch, &legacy_mismatch_key, now_epoch, true)
+            .unwrap();
     }
+
+    // Inject non-UTF8 `CAST(x'ff61...' AS TEXT)` complete=1 sibling row to prove Phase 1 SQLite
+    // scans skip non-UTF8 sibling keys/batch IDs without aborting.
     let connection = Connection::open(database.path()).unwrap();
     let bad_utf8_64 = format!("CAST(x'ff{}' AS TEXT)", "61".repeat(63));
     connection
@@ -1214,4 +1267,31 @@ fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate
         .unwrap()
         .expect("catalogue Phase 1 scan must survive non-UTF8 sibling row");
     assert!(cat_after_bad_utf8.reused_from_superset);
+
+    let mut ask_500 = legacy_no_aoi_250.clone();
+    ask_500.max_results = Some(500);
+    assert!(matches!(
+        store.load_sar_cache_decision(&ask_500, 1_010, 60).unwrap(),
+        StoreSarCacheDecision::Incremental {
+            missing_results: 250,
+            ..
+        }
+    ));
+    let mut ask_all = legacy_no_aoi_250.clone();
+    ask_all.max_results = None;
+    assert!(matches!(
+        store.load_sar_cache_decision(&ask_all, 1_010, 60).unwrap(),
+        StoreSarCacheDecision::Miss
+    ));
+    assert!(matches!(
+        store
+            .load_sar_cache_decision_with_candidate_limit(
+                &legacy_mismatch_aoi,
+                1_010,
+                60,
+                Some(2_000)
+            )
+            .unwrap(),
+        StoreSarCacheDecision::Miss
+    ));
 }

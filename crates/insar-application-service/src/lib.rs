@@ -10102,14 +10102,14 @@ impl ApplicationService {
                 let mut search_stats = cached.search_stats;
                 if let Some(stats) = &mut search_stats {
                     stats.frozen_candidate_count = candidate_count;
-                    // A cached batch that was itself possibly incomplete stays
-                    // so, but only a ceiling target can make it so (3(a)).
-                    stats.truncated = stopped_at_safety_ceiling(request.search.query.max_results)
-                        && (stats.truncated
-                            || stats
+                    // Preserve any already-recorded truncation warning, while still
+                    // flagging when slicing stops at the safety ceiling.
+                    stats.truncated = stats.truncated
+                        || (stopped_at_safety_ceiling(request.search.query.max_results)
+                            && (stats
                                 .matched_count
                                 .is_some_and(|matched| matched > candidate_count)
-                            || stats.provider_returned_count > candidate_count);
+                                || stats.provider_returned_count > candidate_count));
                 }
                 return self.save_reused_sar_cache_batch(
                     &request,
@@ -10481,10 +10481,11 @@ impl ApplicationService {
                 if let Some(stats) = &mut search_stats {
                     stats.frozen_candidate_count = candidate_count;
                     stats.truncated = stats.truncated
-                        || stats
-                            .matched_count
-                            .is_some_and(|matched| matched > candidate_count)
-                        || stats.provider_returned_count > candidate_count;
+                        || (stopped_at_safety_ceiling(effective_continuation_limit)
+                            && (stats
+                                .matched_count
+                                .is_some_and(|matched| matched > candidate_count)
+                                || stats.provider_returned_count > candidate_count));
                 }
                 let snapshot = self.save_reused_sar_cache_batch(
                     &request,
@@ -18257,7 +18258,11 @@ fn nisar_product_matches_query(
         "look_direction",
     ] {
         if let Some(expected) = query.filters.get(key).and_then(Value::as_str) {
-            if properties.get(key).and_then(Value::as_str) != Some(expected) {
+            if !properties
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected.trim()))
+            {
                 return false;
             }
         }
@@ -18284,19 +18289,24 @@ fn nisar_product_matches_query(
         }
     }
     if let Some(window) = query.filters.get("datetime").and_then(Value::as_object) {
-        let start = window
-            .get("start")
-            .and_then(Value::as_str)
-            .and_then(parse_normalized_utc);
-        let end = window
-            .get("end")
-            .and_then(Value::as_str)
-            .and_then(parse_normalized_utc);
-        if !start
-            .zip(end)
-            .is_some_and(|(start, end)| start <= acquisition_start && acquisition_start < end)
-        {
+        if window.is_empty() {
             return false;
+        }
+        if let Some(raw_start) = window.get("start") {
+            let Some(start) = raw_start.as_str().and_then(parse_normalized_utc) else {
+                return false;
+            };
+            if acquisition_start < start {
+                return false;
+            }
+        }
+        if let Some(raw_end) = window.get("end") {
+            let Some(end) = raw_end.as_str().and_then(parse_normalized_utc) else {
+                return false;
+            };
+            if acquisition_start >= end {
+                return false;
+            }
         }
     }
     true

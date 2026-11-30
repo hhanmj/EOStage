@@ -1255,5 +1255,26 @@ fn lowercase_nisar_subset_filters_reuse_superset_without_false_empty() {
         .unwrap();
     assert_eq!(active_batch.batch_id, lower_req.batch_id);
     assert_eq!(active_batch.candidates.len(), 1);
+
+    // Cold/bypass path with lowercase filters + one-sided datetime must behave identically!
+    let mut bypass_lower_req = lower_req.clone();
+    bypass_lower_req.request_id = "nisar-lower-bypass".to_owned();
+    bypass_lower_req.batch_id = "nisar-lower-bypass-batch".to_owned();
+    bypass_lower_req.search.filters.insert(
+        "datetime".to_owned(),
+        json!({"start": "2026-06-18T00:00:00Z"}),
+    );
+    service
+        .catalog_search_and_freeze_with_progress_and_options(&bypass_lower_req, true, |_| {})
+        .expect("bypass_cache lowercase + one-sided datetime NISAR query succeeds");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let bypass_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    assert_eq!(bypass_batch.batch_id, bypass_lower_req.batch_id);
+    assert_eq!(bypass_batch.candidates.len(), 1);
     service.shutdown().unwrap();
 }

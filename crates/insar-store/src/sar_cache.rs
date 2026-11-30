@@ -354,15 +354,29 @@ impl TaskStore {
             let batch: FrozenSearchBatch =
                 serde_json::from_str(&snapshot_json).map_err(StoreError::Corrupt)?;
             batch.validate().map_err(StoreError::invalid)?;
+            let frozen_query: SarSearchQuery =
+                serde_json::from_value(Value::Object(batch.query.clone()))
+                    .map_err(StoreError::Corrupt)?;
             let available = u64::try_from(batch.candidates.len()).unwrap_or(u64::MAX);
-            let capped_unknown_total = batch.search_stats.as_ref().is_some_and(|stats| {
-                stats.truncated
-                    || (stats.matched_count.is_none()
-                        && query.max_results.is_some_and(|limit| {
-                            available >= limit || stats.provider_returned_count >= limit
-                        }))
-            });
-            let effective_complete = complete == 1 && !capped_unknown_total;
+            let stats_incomplete = match batch.search_stats.as_ref() {
+                None => {
+                    frozen_query
+                        .max_results
+                        .is_some_and(|limit| available >= limit)
+                        || available >= insar_core::SEARCH_SAFETY_CAP
+                }
+                Some(stats) => {
+                    stats.truncated
+                        || stats
+                            .matched_count
+                            .is_some_and(|matched| matched != available)
+                        || (stats.matched_count.is_none()
+                            && (frozen_query.max_results.is_some_and(|limit| {
+                                available >= limit || stats.provider_returned_count >= limit
+                            }) || available >= insar_core::SEARCH_SAFETY_CAP))
+                }
+            };
+            let effective_complete = complete == 1 && !stats_incomplete;
             match decide_sar_search_cache(query, &batch, effective_complete)
                 .map_err(|error| StoreError::invalid(error.user_message))?
             {
