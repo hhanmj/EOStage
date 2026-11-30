@@ -5156,10 +5156,10 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     }
     assert!(catalogue.entered.load(Ordering::Acquire));
 
-    // Ordinary routes default to Direct since W1 (2026-10-24); request the
-    // other mode so the switch is not a no-op and the busy gate is exercised.
+    // Ordinary routes default to System since Wave 8; request Direct so the
+    // switch is not a no-op and the busy gate is exercised.
     let error = service
-        .set_cdse_network_policy(CdseNetworkMode::System)
+        .set_cdse_network_policy(CdseNetworkMode::Direct)
         .expect_err("network policy must not replace a dispatcher with a live catalogue lease");
     assert_eq!(error.code(), "CDSE_NETWORK_POLICY_BUSY");
     assert!(service.cancel_request("network-policy-catalogue").unwrap());
@@ -5170,9 +5170,9 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     assert_eq!(error.code(), "CATALOGUE_REQUEST_CANCELLED");
 
     let status = service
-        .set_cdse_network_policy(CdseNetworkMode::System)
+        .set_cdse_network_policy(CdseNetworkMode::Direct)
         .expect("policy may change after the catalogue lease ends");
-    assert_eq!(status.network_mode, CdseNetworkMode::System);
+    assert_eq!(status.network_mode, CdseNetworkMode::Direct);
     service.shutdown().unwrap();
 }
 
@@ -5675,4 +5675,315 @@ fn merge_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
     for (key, value) in patch {
         target.insert(key.clone(), value.clone());
     }
+}
+
+#[test]
+fn sar_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache() {
+    struct SpyAsf {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl LiveAsfSearch for SpyAsf {
+        fn search(
+            &self,
+            _request: &AsfRemoteSearchRequest,
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            Err(ContractError::new("FIXTURE_ONLY", "fixture only", Map::new()).unwrap())
+        }
+
+        fn search_sar(
+            &self,
+            _request: &SarRemoteSearchRequest,
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<SarRemoteSearchResponse> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::from_value(json!({
+                "products": [
+                    {
+                        "product_key": "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-OK",
+                        "provider_product_key": "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-OK",
+                        "provider_product_id": "S1A-OK",
+                        "provider": "asf.catalog",
+                        "dataset": "SENTINEL-1",
+                        "product_family": "SLC",
+                        "processing_level": "SLC",
+                        "platform": "Sentinel-1A",
+                        "beam_mode": "IW",
+                        "polarization": "VV+VH",
+                        "flight_direction": "ASCENDING",
+                        "acquisition_start": "2026-01-10T00:00:00Z",
+                        "file_name": "S1A-OK.zip",
+                        "file_size_remote": 4,
+                        "download_url": "http://127.0.0.1:18080/S1A-OK.zip",
+                        "product_id": "S1A-OK"
+                    },
+                    {
+                        "product_key": "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1B-DESC",
+                        "provider_product_key": "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1B-DESC",
+                        "provider_product_id": "S1B-DESC",
+                        "provider": "asf.catalog",
+                        "dataset": "SENTINEL-1",
+                        "product_family": "SLC",
+                        "processing_level": "SLC",
+                        "platform": "Sentinel-1B",
+                        "beam_mode": "IW",
+                        "polarization": "VV+VH",
+                        "flight_direction": "DESCENDING",
+                        "acquisition_start": "2026-01-20T00:00:00Z",
+                        "file_name": "S1B-DESC.zip",
+                        "file_size_remote": 4,
+                        "download_url": "http://127.0.0.1:18080/S1B-DESC.zip",
+                        "product_id": "S1B-DESC"
+                    }
+                ],
+                "errors": [],
+                "stats": {
+                    "requested_limit": 250,
+                    "query_limit": 250,
+                    "total_count": 2,
+                    "candidate_count": 2,
+                    "returned_count": 2,
+                    "source": "ASF_BATCH",
+                    "matched_count": 2,
+                    "fetched_record_count": 2,
+                    "mapped_record_count": 2,
+                    "truncated": false
+                }
+            }))
+            .unwrap())
+        }
+    }
+
+    let database = TempStore::new("sar-superset-e2e");
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&database.0),
+        Arc::new(SpyAsf {
+            calls: Arc::clone(&calls),
+        }),
+        Arc::new(StaticCatalog {
+            response: valid_response(),
+        }),
+        Arc::new(FixtureWorker),
+    );
+    let poly = aoi();
+    let wide = ApplicationSarSearchAndFreezeRequest {
+        request_id: "sar-wide".to_owned(),
+        search: serde_json::from_value(json!({
+            "query": {
+                "provider": "ASF",
+                "dataset": "SENTINEL-1",
+                "start": "2026-01-01",
+                "end": "2026-01-31",
+                "aoi_geojson": poly,
+                "max_results": 250
+            }
+        }))
+        .unwrap(),
+        batch_id: "sar-wide-batch".to_owned(),
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        aoi_name: "AOI".to_owned(),
+        aoi_geojson: Some(aoi()),
+        page_size: 24,
+    };
+    let snap_wide = service.sar_search_and_freeze(&wide).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(snap_wide.core.workbench.unwrap().candidate_count, 2);
+
+    // Sibling narrow query 1: ASCENDING, 0 remote calls, provider_request_count == Some(0).
+    let mut narrow_asc = wide.clone();
+    narrow_asc.request_id = "sar-narrow-asc".to_owned();
+    narrow_asc.batch_id = "sar-narrow-asc-batch".to_owned();
+    narrow_asc.search.query.flight_direction = Some("ASCENDING".to_owned());
+    narrow_asc.search.query.max_results = Some(50);
+    let zero_remote_seen = Arc::new(AtomicBool::new(false));
+    service
+        .sar_search_and_freeze_with_progress(&narrow_asc, |update| {
+            if update.provider_request_count == Some(0) {
+                zero_remote_seen.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "must not call remote ASF");
+    assert!(zero_remote_seen.load(Ordering::Acquire));
+    let asc_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    let asc_stats = asc_batch.search_stats.as_ref().unwrap();
+    assert_eq!(asc_stats.matched_count, Some(1));
+    assert_eq!(asc_stats.frozen_candidate_count, 1);
+    assert_eq!(
+        asc_batch.candidates[0].item_id,
+        "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-OK"
+    );
+
+    // Sibling narrow query 2: DESCENDING, original superset pointer STILL works!
+    let mut narrow_desc = wide.clone();
+    narrow_desc.request_id = "sar-narrow-desc".to_owned();
+    narrow_desc.batch_id = "sar-narrow-desc-batch".to_owned();
+    narrow_desc.search.query.flight_direction = Some("DESCENDING".to_owned());
+    narrow_desc.search.query.max_results = Some(50);
+    service.sar_search_and_freeze(&narrow_desc).unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "superset pointer preserved"
+    );
+    let desc_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    let desc_stats = desc_batch.search_stats.as_ref().unwrap();
+    assert_eq!(desc_stats.matched_count, Some(1));
+    assert_eq!(desc_stats.frozen_candidate_count, 1);
+    assert_eq!(
+        desc_batch.candidates[0].item_id,
+        "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1B-DESC"
+    );
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn catalog_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache() {
+    struct SpyCatalog {
+        response: CatalogSearchResponse,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl LiveCatalogSearch for SpyCatalog {
+        fn search_catalog(
+            &self,
+            _query: &CatalogSearchQuery,
+            _cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<CatalogSearchResponse> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.response.clone())
+        }
+    }
+
+    let mut prod_a = exact_archive_product("00000000-0000-4000-8000-000000000101");
+    prod_a.display_name = "S2A_MSIL2A_20260101T100000.SAFE".to_owned();
+    prod_a.acquisition_datetime = Some("2026-01-01T10:00:00Z".to_owned());
+    prod_a.properties = json!({"product_type": "S2MSI2A", "online": true, "cloud_cover": 8.0})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut prod_b = exact_archive_product("00000000-0000-4000-8000-000000000102");
+    prod_b.display_name = "S2B_MSIL2A_20260101T150000.SAFE".to_owned();
+    prod_b.acquisition_datetime = Some("2026-01-01T15:00:00Z".to_owned());
+    prod_b.properties = json!({"product_type": "S2MSI2A", "online": true, "cloud_cover": 62.0})
+        .as_object()
+        .unwrap()
+        .clone();
+
+    let mut wide_resp = complete_response(vec![prod_a, prod_b]);
+    wide_resp.stats =
+        serde_json::from_value(catalog_search_stats(25, 2, 2, 2, 0, 0, 2, 2, 2, false)).unwrap();
+
+    let database = TempStore::new("catalog-superset-e2e");
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = fixture_service(
+        &database,
+        Arc::new(SpyCatalog {
+            response: wide_resp,
+            calls: Arc::clone(&calls),
+        }),
+    );
+
+    let mut wide_req = request("cat-wide", "cat-wide-batch");
+    wide_req.search.result_limit = Some(25);
+    wide_req
+        .search
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(80.0));
+    let snap_wide = service
+        .catalog_search_and_freeze(&wide_req)
+        .expect("initial complete superset search");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(snap_wide.core.workbench.unwrap().candidate_count, 2);
+
+    // Sibling narrow query 1: cloud_cover_lte <= 20 + spacecraft S2A -> 0 remote calls.
+    let mut narrow_1 = request("cat-narrow-1", "cat-narrow-1-batch");
+    narrow_1.search.result_limit = Some(25);
+    narrow_1
+        .search
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(20.0));
+    narrow_1
+        .search
+        .filters
+        .insert("spacecraft".to_owned(), json!(["sentinel_2a"]));
+    let zero_remote = Arc::new(AtomicBool::new(false));
+    service
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_1, false, |update| {
+            if update.provider_request_count == Some(0) {
+                zero_remote.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "superset cache hit must skip provider"
+    );
+    assert!(zero_remote.load(Ordering::Acquire));
+    let batch_1 = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    let stats_1 = batch_1.search_stats.as_ref().unwrap();
+    assert_eq!(stats_1.matched_count, Some(1));
+    assert_eq!(stats_1.frozen_candidate_count, 1);
+    assert!(stats_1.source_attempts.is_empty());
+
+    // Sibling narrow query 2: spacecraft S2B -> STILL hits original superset pointer!
+    let mut narrow_2 = request("cat-narrow-2", "cat-narrow-2-batch");
+    narrow_2.search.result_limit = Some(25);
+    narrow_2
+        .search
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(80.0));
+    narrow_2
+        .search
+        .filters
+        .insert("spacecraft".to_owned(), json!(["sentinel_2b"]));
+    service
+        .catalog_search_and_freeze_with_progress_and_options(&narrow_2, false, |_| {})
+        .unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "sibling narrow query must also hit superset"
+    );
+    let batch_2 = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    let stats_2 = batch_2.search_stats.as_ref().unwrap();
+    assert_eq!(stats_2.matched_count, Some(1));
+    assert_eq!(stats_2.frozen_candidate_count, 1);
+
+    // Explicit bypass_cache = true bypasses superset cache and invokes provider.
+    let mut bypass_req = narrow_1.clone();
+    bypass_req.request_id = "cat-bypass".to_owned();
+    bypass_req.batch_id = "cat-bypass-batch".to_owned();
+    service
+        .catalog_search_and_freeze_with_progress_and_options(&bypass_req, true, |_| {})
+        .unwrap();
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        2,
+        "bypass_cache must reach provider"
+    );
+    service.shutdown().unwrap();
 }

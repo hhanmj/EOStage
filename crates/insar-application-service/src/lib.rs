@@ -122,10 +122,10 @@ pub use optical_delivery::{
 
 pub use insar_store::{
     canonical_utc_identity_timestamp, SourceMutationStatus, StoreBatchPage, StoreBatchPageRequest,
-    StoreBatchProgress, StoreDemConversionSource, StoreDemConversionSourceRequest,
-    StoreDemSourceIdentity, StoreSarCacheDecision, StoreTaskEventPage, StoreTaskEventPageRequest,
-    StoreTaskHistoryPage, StoreTaskHistoryPageRequest, StoreTaskOutputDirectory,
-    StoreTaskOutputDirectoryRequest,
+    StoreBatchProgress, StoreCatalogCacheHit, StoreDemConversionSource,
+    StoreDemConversionSourceRequest, StoreDemSourceIdentity, StoreSarCacheDecision,
+    StoreTaskEventPage, StoreTaskEventPageRequest, StoreTaskHistoryPage,
+    StoreTaskHistoryPageRequest, StoreTaskOutputDirectory, StoreTaskOutputDirectoryRequest,
 };
 pub use nisar_subset::{
     build_nisar_subset_live_frequency_a_hh_descriptor,
@@ -10111,38 +10111,37 @@ impl ApplicationService {
                                 .is_some_and(|matched| matched > candidate_count)
                             || stats.provider_returned_count > candidate_count);
                 }
-                let batch = FrozenSearchBatch {
-                    schema_version: 1,
-                    batch_id: request.batch_id.clone(),
-                    provider_id: cached.provider_id,
-                    created_at: request.created_at.clone(),
-                    aoi_name: request.aoi_name.clone(),
-                    aoi_geojson: request.aoi_geojson.clone(),
+                return self.save_reused_sar_cache_batch(
+                    &request,
+                    cached.provider_id,
                     query,
                     search_stats,
                     candidates,
-                };
-                let workbench = SearchWorkbenchState {
-                    batch_id: batch.batch_id.clone(),
-                    checked_item_ids: Vec::new(),
-                    page_index: 0,
-                    page_size: request.page_size,
-                    revision: 0,
-                };
-                progress(SarSearchProgressUpdate::live(
-                    &request.request_id,
-                    SarSearchProgressStage::Freezing,
-                    "正在将缓存结果冻结到工作台",
+                    request.page_size,
+                    progress,
+                );
+            }
+            StoreSarCacheDecision::SubsetReuse {
+                batch: cached,
+                matched_count,
+            } => {
+                let candidate_count = u64::try_from(cached.candidates.len()).unwrap_or(u64::MAX);
+                let search_stats = Some(recompute_subset_search_stats(
+                    cached.search_stats.as_ref(),
+                    matched_count,
+                    candidate_count,
+                    request.search.query.max_results,
+                    "ASF",
                 ));
-                return self.mutate_business_store(|store| {
-                    store
-                        .save_search_batch(&StoreSearchBatchRequest {
-                            batch,
-                            workbench,
-                            activate_workbench: true,
-                        })
-                        .map_err(ApplicationServiceError::from)
-                });
+                return self.save_reused_sar_cache_batch(
+                    &request,
+                    cached.provider_id,
+                    query,
+                    search_stats,
+                    cached.candidates,
+                    request.page_size,
+                    progress,
+                );
             }
             StoreSarCacheDecision::Incremental {
                 source_batch,
@@ -10355,6 +10354,55 @@ impl ApplicationService {
         })
     }
 
+    fn save_reused_sar_cache_batch<F>(
+        &self,
+        request: &ApplicationSarSearchAndFreezeRequest,
+        provider_id: String,
+        query: Map<String, Value>,
+        search_stats: Option<FrozenSearchStats>,
+        candidates: Vec<SnapshotItem>,
+        page_size: u64,
+        progress: &F,
+    ) -> Result<CoreServiceSnapshot, ApplicationServiceError>
+    where
+        F: Fn(SarSearchProgressUpdate),
+    {
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: request.batch_id.clone(),
+            provider_id,
+            created_at: request.created_at.clone(),
+            aoi_name: request.aoi_name.clone(),
+            aoi_geojson: request.aoi_geojson.clone(),
+            query,
+            search_stats,
+            candidates,
+        };
+        let workbench = SearchWorkbenchState {
+            batch_id: batch.batch_id.clone(),
+            checked_item_ids: Vec::new(),
+            page_index: 0,
+            page_size,
+            revision: 0,
+        };
+        let mut cache_progress = SarSearchProgressUpdate::live(
+            &request.request_id,
+            SarSearchProgressStage::Freezing,
+            "正在将缓存结果冻结到工作台",
+        );
+        cache_progress.provider_request_count = Some(0);
+        progress(cache_progress);
+        self.mutate_business_store(|store| {
+            store
+                .save_search_batch(&StoreSearchBatchRequest {
+                    batch,
+                    workbench,
+                    activate_workbench: true,
+                })
+                .map_err(ApplicationServiceError::from)
+        })
+    }
+
     pub(crate) fn sar_search_first_page_or_stage_for_continuation_with_options<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,
@@ -10432,38 +10480,38 @@ impl ApplicationService {
                                 .is_some_and(|matched| matched > candidate_count)
                             || stats.provider_returned_count > candidate_count);
                 }
-                let batch = FrozenSearchBatch {
-                    schema_version: 1,
-                    batch_id: request.batch_id.clone(),
-                    provider_id: cached.provider_id,
-                    created_at: request.created_at.clone(),
-                    aoi_name: request.aoi_name.clone(),
-                    aoi_geojson: request.aoi_geojson.clone(),
+                let snapshot = self.save_reused_sar_cache_batch(
+                    &request,
+                    cached.provider_id,
                     query,
                     search_stats,
                     candidates,
-                };
-                let workbench = SearchWorkbenchState {
-                    batch_id: batch.batch_id.clone(),
-                    checked_item_ids: Vec::new(),
-                    page_index: 0,
-                    page_size: request.page_size,
-                    revision: 0,
-                };
-                progress(SarSearchProgressUpdate::live(
-                    &request.request_id,
-                    SarSearchProgressStage::Freezing,
-                    "正在将缓存结果冻结到工作台",
+                    request.page_size,
+                    progress,
+                )?;
+                return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
+            }
+            StoreSarCacheDecision::SubsetReuse {
+                batch: cached,
+                matched_count,
+            } => {
+                let candidate_count = u64::try_from(cached.candidates.len()).unwrap_or(u64::MAX);
+                let search_stats = Some(recompute_subset_search_stats(
+                    cached.search_stats.as_ref(),
+                    matched_count,
+                    candidate_count,
+                    request.search.query.max_results,
+                    "ASF",
                 ));
-                let snapshot = self.mutate_business_store(|store| {
-                    store
-                        .save_search_batch(&StoreSearchBatchRequest {
-                            batch,
-                            workbench,
-                            activate_workbench: true,
-                        })
-                        .map_err(ApplicationServiceError::from)
-                })?;
+                let snapshot = self.save_reused_sar_cache_batch(
+                    &request,
+                    cached.provider_id,
+                    query,
+                    search_stats,
+                    cached.candidates,
+                    request.page_size,
+                    progress,
+                )?;
                 return Ok(unified_search::SarFirstPageOutcome::Sealed(snapshot));
             }
             StoreSarCacheDecision::Incremental {
@@ -11019,7 +11067,7 @@ impl ApplicationService {
         // (and writes fresh results back to SQLite on completion).
         let max_cache_age_seconds =
             catalog_search_cache_max_age_seconds(&request.search.provider_id);
-        let cached = if fixture.is_some() || bypass_cache {
+        let cached: Option<StoreCatalogCacheHit> = if fixture.is_some() || bypass_cache {
             None
         } else {
             self.with_business_runtime(|runtime| {
@@ -11028,13 +11076,24 @@ impl ApplicationService {
                     .lock()
                     .map_err(|_| ApplicationServiceError::StatePoisoned)?;
                 store
-                    .load_catalog_cache_batch(&request.search, cache_now, max_cache_age_seconds)
+                    .load_catalog_cache_hit(&request.search, cache_now, max_cache_age_seconds)
                     .map_err(ApplicationServiceError::from)
             })?
         };
-        if let Some(cached) = cached {
+        if let Some(hit) = cached {
+            let cached = hit.batch;
             let candidate_count = u64::try_from(cached.candidates.len()).unwrap_or(u64::MAX);
-            let search_stats = reused_catalogue_search_stats(cached.search_stats);
+            let search_stats = if hit.reused_from_superset {
+                Some(recompute_subset_search_stats(
+                    cached.search_stats.as_ref(),
+                    hit.matched_count.unwrap_or(candidate_count),
+                    candidate_count,
+                    request.search.result_limit,
+                    "TYPED_CATALOG",
+                ))
+            } else {
+                reused_catalogue_search_stats(cached.search_stats)
+            };
             let batch = FrozenSearchBatch {
                 schema_version: 1,
                 batch_id: request.batch_id.clone(),
@@ -14329,6 +14388,27 @@ fn reused_catalogue_search_stats(
         stats.source_attempts.clear();
     }
     stats
+}
+
+fn recompute_subset_search_stats(
+    cached_stats: Option<&FrozenSearchStats>,
+    matched_count: u64,
+    kept_count: u64,
+    requested_limit: Option<u64>,
+    default_source: &str,
+) -> FrozenSearchStats {
+    FrozenSearchStats {
+        matched_count: Some(matched_count),
+        fetched_record_count: Some(kept_count),
+        mapped_record_count: Some(kept_count),
+        provider_returned_count: kept_count,
+        frozen_candidate_count: kept_count,
+        truncated: matched_count > kept_count && stopped_at_safety_ceiling(requested_limit),
+        source_attempts: Vec::new(),
+        source: cached_stats
+            .map(|stats| stats.source.clone())
+            .unwrap_or_else(|| default_source.to_owned()),
+    }
 }
 
 #[cfg(test)]

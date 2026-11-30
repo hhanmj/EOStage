@@ -6,7 +6,7 @@ use insar_core::{
     catalog_search_cache_key, sar_search_cache_key, CatalogSearchQuery, FrozenSearchBatch,
     FrozenSearchStats, SarSearchQuery, SearchWorkbenchState, SnapshotItem, StoreSearchBatchRequest,
 };
-use insar_store::{StoreSarCacheDecision, TaskStore};
+use insar_store::{StoreCatalogCacheHit, StoreSarCacheDecision, TaskStore};
 use rusqlite::{params, Connection};
 use serde_json::{json, Map};
 
@@ -507,4 +507,290 @@ fn restricted_mission_cache_rows_are_keyed_by_the_authenticated_route() {
         }
         other => panic!("the authenticated route's own cache row must be reused, got {other:?}"),
     }
+}
+
+#[test]
+fn complete_superset_cache_serves_multiple_narrow_queries_and_skips_corrupt_siblings() {
+    let database = TempDatabase::new("superset-store");
+    let wide_sar: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01",
+        "end": "2026-01-31",
+        "max_results": 250,
+    }))
+    .unwrap();
+    let sar_key = sar_search_cache_key(&wide_sar).unwrap();
+
+    let mut sar_a = item("S1A-1", "2026-01-10T00:00:00Z");
+    sar_a
+        .metadata
+        .insert("platform".to_owned(), json!("Sentinel-1A"));
+    sar_a
+        .metadata
+        .insert("flight_direction".to_owned(), json!("ASCENDING"));
+    let mut sar_b = item("S1B-2", "2026-01-20T00:00:00Z");
+    sar_b
+        .metadata
+        .insert("platform".to_owned(), json!("Sentinel-1B"));
+    sar_b
+        .metadata
+        .insert("flight_direction".to_owned(), json!("DESCENDING"));
+
+    let mut sar_req = request("sar-superset-batch", &wide_sar);
+    sar_req.batch.candidates = vec![sar_b, sar_a];
+    sar_req.batch.search_stats = Some(FrozenSearchStats {
+        matched_count: Some(2),
+        fetched_record_count: Some(2),
+        mapped_record_count: Some(2),
+        provider_returned_count: 2,
+        frozen_candidate_count: 2,
+        truncated: false,
+        source_attempts: vec![],
+        source: "ASF".to_owned(),
+    });
+
+    // Catalogue superset (Sentinel-2 MPC vs CDSE separation + capped complete=1 rejection).
+    let s2_wide_cdse: CatalogSearchQuery = serde_json::from_value(json!({
+        "logical_dataset": "optical.sentinel-2.l2a",
+        "provider_id": "copernicus.dataspace.odata",
+        "native_collection_id": "SENTINEL-2",
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]]
+        },
+        "cursor": null,
+        "result_limit": 100,
+        "filters": {
+            "datetime": {"start": "2026-05-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"},
+            "cloud_cover_lte": 80.0
+        }
+    }))
+    .unwrap();
+    let s2_cdse_key = catalog_search_cache_key(&s2_wide_cdse).unwrap();
+    let mut s2_a = item("S2A-OK", "2026-05-10T00:00:00Z");
+    s2_a.provider_id = "copernicus.dataspace.odata".to_owned();
+    s2_a.display_name = "S2A_MSIL2A_20260510".to_owned();
+    s2_a.metadata.insert(
+        "properties".to_owned(),
+        json!({"product_type": "S2MSI2A", "cloud_cover": 15.0}),
+    );
+    let mut s2_b = item("S2B-CLOUDY", "2026-05-12T00:00:00Z");
+    s2_b.provider_id = "copernicus.dataspace.odata".to_owned();
+    s2_b.display_name = "S2B_MSIL2A_20260512".to_owned();
+    s2_b.metadata.insert(
+        "properties".to_owned(),
+        json!({"product_type": "S2MSI2A", "cloud_cover": 55.0}),
+    );
+    let mut cat_req = catalog_request("s2-superset-batch", &s2_wide_cdse);
+    cat_req.batch.candidates = vec![s2_a, s2_b];
+    cat_req.batch.search_stats = Some(FrozenSearchStats {
+        matched_count: Some(2),
+        fetched_record_count: Some(2),
+        mapped_record_count: Some(2),
+        provider_returned_count: 2,
+        frozen_candidate_count: 2,
+        truncated: false,
+        source_attempts: vec![],
+        source: "TYPED_CATALOG".to_owned(),
+    });
+
+    // Also store a capped complete=1 MPC query that MUST NOT satisfy a narrower MPC subset.
+    let s2_capped_mpc: CatalogSearchQuery = serde_json::from_value(json!({
+        "logical_dataset": "optical.sentinel-2.l2a",
+        "provider_id": "microsoft.planetary-computer",
+        "native_collection_id": "sentinel-2-l2a",
+        "aoi_geojson": s2_wide_cdse.aoi_geojson,
+        "cursor": null,
+        "result_limit": 2,
+        "filters": {
+            "datetime": {"start": "2026-05-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"},
+            "cloud_cover_lte": 80.0
+        }
+    }))
+    .unwrap();
+    let s2_mpc_key = catalog_search_cache_key(&s2_capped_mpc).unwrap();
+    let mut mpc_req = catalog_request("s2-capped-mpc", &s2_capped_mpc);
+    let mut mpc_1 = item("MPC-1", "2026-05-10T00:00:00Z");
+    mpc_1.provider_id = "microsoft.planetary-computer".to_owned();
+    let mut mpc_2 = item("MPC-2", "2026-05-11T00:00:00Z");
+    mpc_2.provider_id = "microsoft.planetary-computer".to_owned();
+    mpc_req.batch.candidates = vec![mpc_1, mpc_2];
+    mpc_req.batch.search_stats = Some(FrozenSearchStats {
+        matched_count: None,
+        fetched_record_count: Some(2),
+        mapped_record_count: Some(2),
+        provider_returned_count: 2,
+        frozen_candidate_count: 2,
+        truncated: false,
+        source_attempts: vec![],
+        source: "TYPED_CATALOG".to_owned(),
+    });
+
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        store
+            .save_search_batch_with_sar_cache(&sar_req, &sar_key, 1_000, true)
+            .unwrap();
+        store.save_search_batch(&cat_req).unwrap();
+        store.save_search_batch(&mpc_req).unwrap();
+    }
+
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'s2-superset-batch',1000,1)",
+            [&s2_cdse_key],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'s2-capped-mpc',1000,1)",
+            [&s2_mpc_key],
+        )
+        .unwrap();
+    // Insert an unrelated newest row with malformed JSON snapshot to prove Phase 1 skips it cleanly.
+    connection
+        .execute(
+            "INSERT INTO search_batches(batch_id,provider_id,created_at,snapshot_json) VALUES('corrupt-sibling','asf.catalog','2026-08-18T00:00:00Z','{not-json')",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'corrupt-sibling',1005,1)",
+            [&"f".repeat(64)],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = TaskStore::open(database.path()).unwrap();
+
+    // Narrow SAR query 1 -> SubsetReuse (ASCENDING), corrupt sibling skipped cleanly.
+    let narrow_sar_1: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "flight_direction": "ASCENDING",
+        "start": "2026-01-05",
+        "end": "2026-01-15",
+        "max_results": 50,
+    }))
+    .unwrap();
+    match store
+        .load_sar_cache_decision(&narrow_sar_1, 1_010, 60)
+        .unwrap()
+    {
+        StoreSarCacheDecision::SubsetReuse {
+            batch,
+            matched_count,
+        } => {
+            assert_eq!(matched_count, 1);
+            assert_eq!(batch.candidates.len(), 1);
+            assert_eq!(batch.candidates[0].item_id, "S1A-1");
+        }
+        other => panic!("expected SAR subset reuse, got {other:?}"),
+    }
+
+    // Sibling narrow SAR query 2 -> still hits the original superset pointer!
+    let narrow_sar_2: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "flight_direction": "DESCENDING",
+        "start": "2026-01-15",
+        "end": "2026-01-25",
+        "max_results": 50,
+    }))
+    .unwrap();
+    match store
+        .load_sar_cache_decision(&narrow_sar_2, 1_010, 60)
+        .unwrap()
+    {
+        StoreSarCacheDecision::SubsetReuse {
+            batch,
+            matched_count,
+        } => {
+            assert_eq!(matched_count, 1);
+            assert_eq!(batch.candidates[0].item_id, "S1B-2");
+        }
+        other => panic!("expected second SAR subset reuse, got {other:?}"),
+    }
+
+    // Narrow CDSE query -> superset hit; MPC query -> must NOT reuse CDSE or capped MPC!
+    let mut s2_narrow_cdse = s2_wide_cdse.clone();
+    s2_narrow_cdse
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(25.0));
+    let hit: StoreCatalogCacheHit = store
+        .load_catalog_cache_hit(&s2_narrow_cdse, 1_010, 60)
+        .unwrap()
+        .expect("narrow CDSE query hits complete superset");
+    assert!(hit.reused_from_superset);
+    assert_eq!(hit.matched_count, Some(1));
+    assert_eq!(hit.batch.candidates.len(), 1);
+    assert_eq!(hit.batch.candidates[0].item_id, "S2A-OK");
+
+    let mut s2_narrow_mpc = s2_capped_mpc.clone();
+    s2_narrow_mpc
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(25.0));
+    assert!(store
+        .load_catalog_cache_hit(&s2_narrow_mpc, 1_010, 60)
+        .unwrap()
+        .is_none());
+
+    // Expired superset misses cleanly.
+    assert!(store
+        .load_catalog_cache_hit(&s2_narrow_cdse, 1_061, 60)
+        .unwrap()
+        .is_none());
+
+    // Pre-CMR route-1 JERS-1 complete=1 row must NEVER satisfy a current route-2 superset lookup.
+    drop(store);
+    let legacy_jers_wide: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "JERS-1",
+        "start": "1993-01-01",
+        "end": "1998-12-31",
+        "max_results": 250,
+    }))
+    .unwrap();
+    let mut legacy_jers_req = request("legacy-jers-route1-batch", &legacy_jers_wide);
+    legacy_jers_req.batch.candidates = vec![item("LEGACY-JERS", "1995-05-01T00:00:00Z")];
+    legacy_jers_req.batch.search_stats = Some(FrozenSearchStats {
+        matched_count: Some(1),
+        fetched_record_count: Some(1),
+        mapped_record_count: Some(1),
+        provider_returned_count: 1,
+        frozen_candidate_count: 1,
+        truncated: false,
+        source_attempts: vec![],
+        source: "ASF".to_owned(),
+    });
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        store.save_search_batch(&legacy_jers_req).unwrap();
+    }
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'legacy-jers-route1-batch',1006,1)",
+            [&"e".repeat(64)],
+        )
+        .unwrap();
+    drop(connection);
+    let store = TaskStore::open(database.path()).unwrap();
+    let jers_narrow: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "JERS-1",
+        "start": "1995-01-01",
+        "end": "1996-01-01",
+        "max_results": 50,
+    }))
+    .unwrap();
+    assert!(matches!(
+        store
+            .load_sar_cache_decision(&jers_narrow, 1_010, 60)
+            .unwrap(),
+        StoreSarCacheDecision::Miss
+    ));
 }

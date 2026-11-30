@@ -576,10 +576,10 @@ fn source_view_keeps_successful_batch_and_persists_failure_across_restart() {
     ));
     let mut retry = request();
     retry.request_id = "unified-hls-2".to_owned();
-    // A different frozen condition, so the catalogue cache cannot answer it.
+    // A wider condition outside the cached `80.0` superset, so the catalogue cache cannot answer it.
     retry
         .filters
-        .insert("cloud_cover_lte".to_owned(), json!(70.0));
+        .insert("cloud_cover_lte".to_owned(), json!(90.0));
     failing.search_start(retry).unwrap();
     assert_eq!(
         wait_terminal(&failing, "unified-hls-2").stage,

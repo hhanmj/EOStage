@@ -1,4 +1,6 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use std::collections::BTreeSet;
+
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -6,7 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     canonical_geojson_hash, canonicalized_authoritative_polygonal_geojson, normalize_bbox,
     normalize_date, normalize_filter, CatalogSearchQuery, ContractError, FrozenSearchBatch,
-    ProviderResult, SarBurstSelection, SarFilterRange, SarSearchQuery,
+    FrozenSearchStats, ProviderResult, SarBurstSelection, SarFilterRange, SarSearchQuery,
+    SEARCH_SAFETY_CAP,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +333,1543 @@ pub fn decide_sar_search_cache(
     })
 }
 
+fn stats_prove_complete_superset(
+    stats: Option<&FrozenSearchStats>,
+    limit: Option<u64>,
+    candidates_len: usize,
+) -> bool {
+    let Some(stats) = stats else {
+        return false;
+    };
+    if stats.truncated {
+        return false;
+    }
+    if matches!(
+        (stats.fetched_record_count, stats.mapped_record_count),
+        (Some(fetched), Some(mapped)) if mapped < fetched
+    ) {
+        return false;
+    }
+    let available = u64::try_from(candidates_len).unwrap_or(u64::MAX);
+    if stats
+        .matched_count
+        .is_some_and(|matched| matched != available)
+    {
+        return false;
+    }
+    let exhausted_by_matched = stats.matched_count == Some(available);
+    match limit {
+        Some(limit) => {
+            exhausted_by_matched
+                || (available < limit
+                    && stats.provider_returned_count < limit
+                    && available < SEARCH_SAFETY_CAP)
+        }
+        None => {
+            exhausted_by_matched
+                || (available < SEARCH_SAFETY_CAP
+                    && stats.provider_returned_count < SEARCH_SAFETY_CAP)
+        }
+    }
+}
+
+/// Returns `true` only when a cached SAR search batch is mathematically proven
+/// complete (not truncated at `max_results` or `SEARCH_SAFETY_CAP`), on the
+/// current route generation, and free of mapping loss.
+pub fn is_complete_sar_superset(
+    cached_query: &SarSearchQuery,
+    cached_key: &str,
+    stats: Option<&FrozenSearchStats>,
+    candidates_len: usize,
+    complete_flag: bool,
+) -> bool {
+    if !complete_flag || cached_query.validate().is_err() {
+        return false;
+    }
+    let Ok(expected_key) = sar_search_cache_key(cached_query) else {
+        return false;
+    };
+    if expected_key != cached_key {
+        return false;
+    }
+    stats_prove_complete_superset(stats, cached_query.max_results, candidates_len)
+}
+
+/// Returns `true` only when a cached typed-catalogue search batch is on the
+/// current cache-key version, non-paginated (`cursor: None`), and proven
+/// complete against `result_limit` and `SEARCH_SAFETY_CAP` (ignoring the
+/// unconditionally-written `complete = 1` flag alone).
+pub fn is_complete_catalog_superset(
+    cached_query: &CatalogSearchQuery,
+    cached_key: &str,
+    stats: Option<&FrozenSearchStats>,
+    candidates_len: usize,
+    complete_flag: bool,
+) -> bool {
+    if !complete_flag || cached_query.cursor.is_some() || cached_query.validate().is_err() {
+        return false;
+    }
+    let Ok(expected_key) = catalog_search_cache_key(cached_query) else {
+        return false;
+    };
+    if expected_key != cached_key {
+        return false;
+    }
+    stats_prove_complete_superset(stats, cached_query.result_limit, candidates_len)
+}
+
+fn canonical_aoi_hash_opt(geojson: Option<&Map<String, Value>>) -> Result<String, ()> {
+    match geojson {
+        Some(geometry) => canonicalized_authoritative_polygonal_geojson(geometry)
+            .map(|canonical| canonical_geojson_hash(&Value::Object(canonical.geojson)))
+            .filter(|hash| !hash.is_empty())
+            .ok_or(()),
+        None => Ok(String::new()),
+    }
+}
+
+fn sar_aois_match_exactly(cached: &SarSearchQuery, requested: &SarSearchQuery) -> bool {
+    let Ok(cached_hash) = canonical_aoi_hash_opt(cached.aoi_geojson.as_ref()) else {
+        return false;
+    };
+    let Ok(requested_hash) = canonical_aoi_hash_opt(requested.aoi_geojson.as_ref()) else {
+        return false;
+    };
+    if cached_hash != requested_hash {
+        return false;
+    }
+    if cached.aoi_wkt.as_deref().map(str::trim).unwrap_or_default()
+        != requested
+            .aoi_wkt
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+    {
+        return false;
+    }
+    let cached_bbox = cached
+        .bbox
+        .as_ref()
+        .map(|bbox| normalize_bbox(bbox.west, bbox.east, bbox.south, bbox.north, &bbox.crs));
+    let requested_bbox = requested
+        .bbox
+        .as_ref()
+        .map(|bbox| normalize_bbox(bbox.west, bbox.east, bbox.south, bbox.north, &bbox.crs));
+    cached_bbox == requested_bbox
+}
+
+fn parse_sar_bound(raw: Option<&str>, is_end: bool) -> Result<Option<DateTime<Utc>>, ()> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = normalize_date(raw);
+    if normalized.len() == 10 {
+        let date = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d").map_err(|_| ())?;
+        let naive = if is_end {
+            date.and_hms_nano_opt(23, 59, 59, 999_999_999).ok_or(())?
+        } else {
+            date.and_hms_opt(0, 0, 0).ok_or(())?
+        };
+        return Ok(Some(naive.and_utc()));
+    }
+    DateTime::parse_from_rfc3339(&normalized)
+        .map(|dt| Some(dt.with_timezone(&Utc)))
+        .map_err(|_| ())
+}
+
+fn parse_sar_window(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), ()> {
+    let start = parse_sar_bound(start, false)?;
+    let end = parse_sar_bound(end, true)?;
+    if let (Some(s), Some(e)) = (start, end) {
+        if s > e {
+            return Err(());
+        }
+    }
+    Ok((start, end))
+}
+
+fn sar_windows_cover(
+    cached: (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+    requested: (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
+) -> bool {
+    let start_ok = match (cached.0, requested.0) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(cs), Some(rs)) => cs <= rs,
+    };
+    let end_ok = match (cached.1, requested.1) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(ce), Some(re)) => ce >= re,
+    };
+    start_ok && end_ok
+}
+
+fn normalize_sar_token_set(values: &[String]) -> BTreeSet<String> {
+    values
+        .iter()
+        .flat_map(|item| item.split([',', ';']))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+fn normalize_sar_beam_set(dataset: &str, values: &[String]) -> BTreeSet<String> {
+    let tokens = normalize_sar_token_set(values);
+    if !dataset.trim().eq_ignore_ascii_case("SENTINEL-1") {
+        return tokens;
+    }
+    let mut expanded = BTreeSet::new();
+    for beam in tokens {
+        if beam == "SM" {
+            for submode in ["S1", "S2", "S3", "S4", "S5", "S6"] {
+                expanded.insert(submode.to_owned());
+            }
+        } else {
+            expanded.insert(beam);
+        }
+    }
+    expanded
+}
+
+fn normalize_sar_polarization_token(value: &str) -> String {
+    let normalized = value.trim().to_ascii_uppercase().replace(['-', '+'], "_");
+    match normalized.as_str() {
+        "DV" | "VV_VH" => "VV+VH".to_owned(),
+        "DH" | "HH_HV" => "HH+HV".to_owned(),
+        _ => normalized,
+    }
+}
+
+fn normalize_sar_polarization_set(values: &[String]) -> BTreeSet<String> {
+    values
+        .iter()
+        .flat_map(|item| item.split([',', ';']))
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(normalize_sar_polarization_token)
+        .collect()
+}
+
+fn token_set_superset_contains(cached: &BTreeSet<String>, requested: &BTreeSet<String>) -> bool {
+    cached.is_empty() || (!requested.is_empty() && requested.is_subset(cached))
+}
+
+fn normalize_sar_look_direction(raw: Option<&str>) -> Result<Option<&'static str>, ()> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_uppercase().as_str() {
+        "L" | "LEFT" => Ok(Some("LEFT")),
+        "R" | "RIGHT" => Ok(Some("RIGHT")),
+        _ => Err(()),
+    }
+}
+
+fn normalize_sar_flight_direction(raw: Option<&str>) -> Result<Option<&'static str>, ()> {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_uppercase().as_str() {
+        "ASCENDING" => Ok(Some("ASCENDING")),
+        "DESCENDING" => Ok(Some("DESCENDING")),
+        _ => Err(()),
+    }
+}
+
+fn resolve_sar_numeric_range(
+    single_a: Option<i64>,
+    single_b_str: Option<&str>,
+    single_c_num: Option<i64>,
+    range: Option<&SarFilterRange>,
+) -> Result<Option<(i64, i64)>, ()> {
+    let parsed_b = match single_b_str
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => Some(value.parse::<i64>().map_err(|_| ())?),
+        None => None,
+    };
+    if let (Some(a), Some(c)) = (single_a, single_c_num) {
+        if a != c {
+            return Err(());
+        }
+    }
+    let single_ac = single_a.or(single_c_num);
+    if let (Some(ac), Some(b)) = (single_ac, parsed_b) {
+        if ac != b {
+            return Err(());
+        }
+    }
+    let combined_single = single_ac.or(parsed_b);
+    let parsed_range = if let Some(range) = range {
+        let start = range
+            .start
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(())?
+            .parse::<i64>()
+            .map_err(|_| ())?;
+        let end = range
+            .end
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(())?
+            .parse::<i64>()
+            .map_err(|_| ())?;
+        if start > end {
+            return Err(());
+        }
+        Some((start, end))
+    } else {
+        None
+    };
+    match (combined_single, parsed_range) {
+        (Some(_), Some(_)) => Err(()),
+        (Some(val), None) => Ok(Some((val, val))),
+        (None, Some(bounds)) => Ok(Some(bounds)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn numeric_range_superset_contains(
+    cached: Option<(i64, i64)>,
+    requested: Option<(i64, i64)>,
+) -> bool {
+    match (cached, requested) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some((c_min, c_max)), Some((r_min, r_max))) => c_min <= r_min && c_max >= r_max,
+    }
+}
+
+fn limit_superset_contains(cached_limit: Option<u64>, requested_limit: Option<u64>) -> bool {
+    match (cached_limit, requested_limit) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(cached), Some(requested)) => cached >= requested,
+    }
+}
+
+/// Fail-closed check whether `cached` SAR search criteria are an exact match or
+/// strict logical superset of `requested` (with identical canonical AOI, route,
+/// provider, and dataset).
+pub fn sar_query_superset_contains(cached: &SarSearchQuery, requested: &SarSearchQuery) -> bool {
+    if cached.validate().is_err() || requested.validate().is_err() {
+        return false;
+    }
+    if !limit_superset_contains(cached.max_results, requested.max_results) {
+        return false;
+    }
+    if normalize_filter(&cached.provider) != normalize_filter(&requested.provider)
+        || normalize_filter(&cached.dataset) != normalize_filter(&requested.dataset)
+        || legacy_cmr_route_generation(&cached.dataset)
+            != legacy_cmr_route_generation(&requested.dataset)
+    {
+        return false;
+    }
+    if !sar_aois_match_exactly(cached, requested) {
+        return false;
+    }
+    if normalize_filter(cached.instrument.as_deref().unwrap_or_default())
+        != normalize_filter(requested.instrument.as_deref().unwrap_or_default())
+        || normalized_set(&cached.product_families) != normalized_set(&requested.product_families)
+        || normalized_burst(cached.burst.as_ref()).is_some()
+            != normalized_burst(requested.burst.as_ref()).is_some()
+    {
+        return false;
+    }
+    if let (Some(cb), Some(rb)) = (
+        normalized_burst(cached.burst.as_ref()),
+        normalized_burst(requested.burst.as_ref()),
+    ) {
+        if cb.burst_id != rb.burst_id
+            || cb.full_burst_id != rb.full_burst_id
+            || cb.relative_burst_id != rb.relative_burst_id
+            || cb.absolute_burst_id != rb.absolute_burst_id
+            || cb.subswath != rb.subswath
+            || cb.burst_index != rb.burst_index
+        {
+            return false;
+        }
+    }
+
+    let Ok(cached_window) = parse_sar_window(cached.start.as_deref(), cached.end.as_deref()) else {
+        return false;
+    };
+    let Ok(req_window) = parse_sar_window(requested.start.as_deref(), requested.end.as_deref())
+    else {
+        return false;
+    };
+    if !sar_windows_cover(cached_window, req_window) {
+        return false;
+    }
+
+    let cached_platforms = normalize_sar_token_set(&cached.platforms);
+    let req_platforms = normalize_sar_token_set(&requested.platforms);
+    if !token_set_superset_contains(&cached_platforms, &req_platforms) {
+        return false;
+    }
+
+    // SAR-REG-004 guard: broad legacy `"GRD"` must never collapse with or expand
+    // into/from sub-qualifiers like `GRD_HD`, `GRD_HS`, `GRD_MD`, `GRD_MS`, `GRD_FD`.
+    let cached_levels = normalize_sar_token_set(&cached.processing_levels);
+    let req_levels = normalize_sar_token_set(&requested.processing_levels);
+    if (cached_levels.contains("GRD") || req_levels.contains("GRD")) && cached_levels != req_levels
+    {
+        return false;
+    }
+    if !token_set_superset_contains(&cached_levels, &req_levels) {
+        return false;
+    }
+
+    let cached_beams = normalize_sar_beam_set(&cached.dataset, &cached.beam_modes);
+    let req_beams = normalize_sar_beam_set(&requested.dataset, &requested.beam_modes);
+    if !token_set_superset_contains(&cached_beams, &req_beams) {
+        return false;
+    }
+
+    let cached_pols = normalize_sar_polarization_set(&cached.polarizations);
+    let req_pols = normalize_sar_polarization_set(&requested.polarizations);
+    if !token_set_superset_contains(&cached_pols, &req_pols) {
+        return false;
+    }
+
+    let Ok(cached_flight) = normalize_sar_flight_direction(cached.flight_direction.as_deref())
+    else {
+        return false;
+    };
+    let Ok(req_flight) = normalize_sar_flight_direction(requested.flight_direction.as_deref())
+    else {
+        return false;
+    };
+    if cached_flight.is_some() && cached_flight != req_flight {
+        return false;
+    }
+
+    let Ok(cached_look) = normalize_sar_look_direction(cached.look_direction.as_deref()) else {
+        return false;
+    };
+    let Ok(req_look) = normalize_sar_look_direction(requested.look_direction.as_deref()) else {
+        return false;
+    };
+    if cached_look.is_some() && cached_look != req_look {
+        return false;
+    }
+
+    let Ok(cached_track) = resolve_sar_numeric_range(
+        cached.relative_orbit,
+        None,
+        cached.path,
+        cached.track_range.as_ref(),
+    ) else {
+        return false;
+    };
+    let Ok(req_track) = resolve_sar_numeric_range(
+        requested.relative_orbit,
+        None,
+        requested.path,
+        requested.track_range.as_ref(),
+    ) else {
+        return false;
+    };
+    if !numeric_range_superset_contains(cached_track, req_track) {
+        return false;
+    }
+
+    let Ok(cached_frame) = resolve_sar_numeric_range(
+        cached.frame,
+        cached.asf_frame.as_deref(),
+        None,
+        cached.frame_range.as_ref(),
+    ) else {
+        return false;
+    };
+    let Ok(req_frame) = resolve_sar_numeric_range(
+        requested.frame,
+        requested.asf_frame.as_deref(),
+        None,
+        requested.frame_range.as_ref(),
+    ) else {
+        return false;
+    };
+    numeric_range_superset_contains(cached_frame, req_frame)
+}
+
+/// Filters a validated cached SAR superset batch locally for `requested`.
+/// Returns `Ok(None)` if `cached` is invalid or does not fail-closed contain `requested`.
+/// Otherwise returns `Ok(Some((filtered_batch, total_matched_before_limit)))`.
+pub fn filter_sar_batch_for_subset(
+    cached: &FrozenSearchBatch,
+    requested: &SarSearchQuery,
+) -> ProviderResult<Option<(FrozenSearchBatch, u64)>> {
+    cached
+        .validate()
+        .map_err(|reason| cache_error("SAR_CACHE_BATCH_INVALID", "SAR 缓存批次无效", reason))?;
+    let cached_query: SarSearchQuery = serde_json::from_value(Value::Object(cached.query.clone()))
+        .map_err(|_| cache_error("SAR_CACHE_BATCH_INVALID", "SAR 缓存批次查询无效", "query"))?;
+    if !sar_query_superset_contains(&cached_query, requested) {
+        return Ok(None);
+    }
+
+    let Ok(req_window) = parse_sar_window(requested.start.as_deref(), requested.end.as_deref())
+    else {
+        return Ok(None);
+    };
+    let req_platforms = normalize_sar_token_set(&requested.platforms);
+    let req_levels = normalize_sar_token_set(&requested.processing_levels);
+    let req_beams = normalize_sar_beam_set(&requested.dataset, &requested.beam_modes);
+    let req_pols = normalize_sar_polarization_set(&requested.polarizations);
+    let Ok(req_flight) = normalize_sar_flight_direction(requested.flight_direction.as_deref())
+    else {
+        return Ok(None);
+    };
+    let Ok(req_look) = normalize_sar_look_direction(requested.look_direction.as_deref()) else {
+        return Ok(None);
+    };
+    let Ok(req_track) = resolve_sar_numeric_range(
+        requested.relative_orbit,
+        None,
+        requested.path,
+        requested.track_range.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(req_frame) = resolve_sar_numeric_range(
+        requested.frame,
+        requested.asf_frame.as_deref(),
+        None,
+        requested.frame_range.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+
+    let mut filtered = Vec::with_capacity(cached.candidates.len());
+    for candidate in &cached.candidates {
+        if req_window.0.is_some() || req_window.1.is_some() {
+            let Some(acq_start) = candidate
+                .acquisition_datetime
+                .as_deref()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            let acq_end = candidate
+                .metadata
+                .get("acquisition_stop")
+                .and_then(Value::as_str)
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc).max(acq_start))
+                .unwrap_or(acq_start);
+            if req_window.0.is_some_and(|start| acq_end < start)
+                || req_window.1.is_some_and(|end| acq_start > end)
+            {
+                continue;
+            }
+        }
+        if !req_platforms.is_empty() {
+            let Some(platform) = candidate
+                .metadata
+                .get("platform")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_uppercase)
+            else {
+                continue;
+            };
+            if !req_platforms.contains(&platform) {
+                continue;
+            }
+        }
+        if !req_levels.is_empty() {
+            let Some(level) = candidate
+                .metadata
+                .get("processing_level")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_uppercase)
+            else {
+                continue;
+            };
+            if !req_levels.contains(&level) {
+                continue;
+            }
+        }
+        if !req_beams.is_empty() {
+            let Some(beam) = candidate
+                .metadata
+                .get("beam_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_uppercase)
+            else {
+                continue;
+            };
+            if !req_beams.contains(&beam) {
+                continue;
+            }
+        }
+        if !req_pols.is_empty() {
+            let Some(pol) = candidate
+                .metadata
+                .get("polarization")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(normalize_sar_polarization_token)
+            else {
+                continue;
+            };
+            if !req_pols.contains(&pol) {
+                continue;
+            }
+        }
+        if let Some(expected_flight) = req_flight {
+            let Ok(Some(actual_flight)) = normalize_sar_flight_direction(
+                candidate
+                    .metadata
+                    .get("flight_direction")
+                    .and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if actual_flight != expected_flight {
+                continue;
+            }
+        }
+        if let Some(expected_look) = req_look {
+            let Ok(Some(actual_look)) = normalize_sar_look_direction(
+                candidate
+                    .metadata
+                    .get("look_direction")
+                    .and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if actual_look != expected_look {
+                continue;
+            }
+        }
+        if let Some((min_track, max_track)) = req_track {
+            let track_val = candidate
+                .metadata
+                .get("relative_orbit")
+                .and_then(Value::as_i64)
+                .or_else(|| candidate.metadata.get("path").and_then(Value::as_i64));
+            let Some(track_val) = track_val else {
+                continue;
+            };
+            if track_val < min_track || track_val > max_track {
+                continue;
+            }
+        }
+        if let Some((min_frame, max_frame)) = req_frame {
+            let frame_val = candidate
+                .metadata
+                .get("frame")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    candidate
+                        .metadata
+                        .get("asf_frame")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                });
+            let Some(frame_val) = frame_val else {
+                continue;
+            };
+            if frame_val < min_frame || frame_val > max_frame {
+                continue;
+            }
+        }
+        filtered.push(candidate.clone());
+    }
+
+    let matched_count = u64::try_from(filtered.len()).unwrap_or(u64::MAX);
+    if let Some(limit) = requested.max_results {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        filtered.truncate(limit);
+    }
+
+    let mut out = cached.clone();
+    out.candidates = filtered;
+    Ok(Some((out, matched_count)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogDatasetFamily {
+    Sentinel2,
+    Sentinel3,
+    LandsatC2L2,
+    Hls,
+    Nisar,
+    Alos2,
+    DatetimeOnly,
+}
+
+fn catalog_dataset_family(logical_dataset: &str) -> CatalogDatasetFamily {
+    let trimmed = logical_dataset.trim();
+    if trimmed == "optical.sentinel-2.l2a" || trimmed == "optical.sentinel-2.l1c" {
+        CatalogDatasetFamily::Sentinel2
+    } else if trimmed == "optical.sentinel-3.standard" || trimmed.starts_with("optical.sentinel-3.")
+    {
+        CatalogDatasetFamily::Sentinel3
+    } else if trimmed == "optical.landsat.c2.l2" {
+        CatalogDatasetFamily::LandsatC2L2
+    } else if trimmed == "optical.hls.l30.v2" || trimmed == "optical.hls.s30.v2" {
+        CatalogDatasetFamily::Hls
+    } else if trimmed == "sar.nisar.l.rslc.provisional.v1" {
+        CatalogDatasetFamily::Nisar
+    } else if trimmed == "sar.alos-2.palsar-2.scansar.l1.1.v1" {
+        CatalogDatasetFamily::Alos2
+    } else {
+        CatalogDatasetFamily::DatetimeOnly
+    }
+}
+
+fn parse_catalog_datetime_window(value: &Value) -> Result<(DateTime<Utc>, DateTime<Utc>), ()> {
+    let (start_raw, end_raw) = match value {
+        Value::Object(map) => {
+            if map.len() != 2 {
+                return Err(());
+            }
+            let start = map.get("start").and_then(Value::as_str).ok_or(())?;
+            let end = map.get("end").and_then(Value::as_str).ok_or(())?;
+            (start, end)
+        }
+        Value::String(range) => {
+            let mut parts = range.split('/');
+            let start = parts.next().ok_or(())?;
+            let end = parts.next().ok_or(())?;
+            if parts.next().is_some() {
+                return Err(());
+            }
+            (start, end)
+        }
+        _ => return Err(()),
+    };
+    let start = DateTime::parse_from_rfc3339(start_raw.trim())
+        .map_err(|_| ())?
+        .with_timezone(&Utc);
+    let end = DateTime::parse_from_rfc3339(end_raw.trim())
+        .map_err(|_| ())?
+        .with_timezone(&Utc);
+    if start > end {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
+fn parse_cloud_cover_lte(value: &Value) -> Result<f64, ()> {
+    let threshold = value.as_f64().ok_or(())?;
+    if !threshold.is_finite() || !(0.0..=100.0).contains(&threshold) {
+        return Err(());
+    }
+    Ok(threshold)
+}
+
+fn parse_unique_string_list(value: &Value) -> Result<BTreeSet<String>, ()> {
+    let arr = value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or(())?;
+    let mut out = BTreeSet::new();
+    for item in arr {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?
+            .to_ascii_lowercase();
+        if !out.insert(s) {
+            return Err(());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_product_type_set(value: &Value) -> Result<BTreeSet<String>, ()> {
+    match value {
+        Value::String(single) => {
+            let trimmed = single.trim();
+            if trimmed.is_empty() {
+                return Err(());
+            }
+            Ok(BTreeSet::from([trimmed.to_ascii_uppercase()]))
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(());
+            }
+            let mut out = BTreeSet::new();
+            for item in items {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?
+                    .to_ascii_uppercase();
+                if !out.insert(s) {
+                    return Err(());
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(()),
+    }
+}
+
+fn parse_alos2_polarizations(value: &Value) -> Result<Vec<String>, ()> {
+    let items = value.as_array().filter(|arr| !arr.is_empty()).ok_or(())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?
+            .to_ascii_uppercase();
+        if out.contains(&s) {
+            return Err(());
+        }
+        out.push(s);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn nisar_effective_track(filters: &Map<String, Value>) -> Result<Option<u64>, ()> {
+    let track = match filters.get("track") {
+        Some(value) => Some(value.as_u64().ok_or(())?),
+        None => None,
+    };
+    let rel = match filters.get("relative_orbit") {
+        Some(value) => Some(value.as_u64().ok_or(())?),
+        None => None,
+    };
+    if let (Some(t), Some(r)) = (track, rel) {
+        if t != r {
+            return Err(());
+        }
+    }
+    Ok(track.or(rel))
+}
+
+fn sentinel2_spacecraft_prefix(token: &str) -> Option<&'static str> {
+    match token {
+        "sentinel_2a" => Some("S2A_"),
+        "sentinel_2b" => Some("S2B_"),
+        "sentinel_2c" => Some("S2C_"),
+        _ => None,
+    }
+}
+
+fn sentinel3_spacecraft_prefix(token: &str) -> Option<&'static str> {
+    match token {
+        "sentinel_3a" => Some("S3A_"),
+        "sentinel_3b" => Some("S3B_"),
+        _ => None,
+    }
+}
+
+fn candidate_properties(candidate: &crate::SnapshotItem) -> Option<&Map<String, Value>> {
+    candidate
+        .metadata
+        .get("properties")
+        .and_then(Value::as_object)
+}
+
+/// Fail-closed check whether `cached` typed-catalogue query is an exact match or
+/// strict logical superset of `requested` (identical source, AOI, non-paginated).
+pub fn catalog_query_superset_contains(
+    cached: &CatalogSearchQuery,
+    requested: &CatalogSearchQuery,
+) -> bool {
+    if cached.validate().is_err() || requested.validate().is_err() {
+        return false;
+    }
+    if cached.cursor.is_some() || requested.cursor.is_some() {
+        return false;
+    }
+    if !limit_superset_contains(cached.result_limit, requested.result_limit) {
+        return false;
+    }
+    if normalize_filter(&cached.logical_dataset) != normalize_filter(&requested.logical_dataset)
+        || normalize_filter(&cached.provider_id) != normalize_filter(&requested.provider_id)
+        || normalize_filter(&cached.native_collection_id)
+            != normalize_filter(&requested.native_collection_id)
+    {
+        return false;
+    }
+    let Ok(cached_hash) = canonical_aoi_hash_opt(cached.aoi_geojson.as_ref()) else {
+        return false;
+    };
+    let Ok(req_hash) = canonical_aoi_hash_opt(requested.aoi_geojson.as_ref()) else {
+        return false;
+    };
+    if cached_hash != req_hash {
+        return false;
+    }
+
+    let family = catalog_dataset_family(&requested.logical_dataset);
+
+    // 1. `datetime` whitelist applies to all typed-catalogue families.
+    match (
+        cached.filters.get("datetime"),
+        requested.filters.get("datetime"),
+    ) {
+        (None, None) => {}
+        (None, Some(rv)) => {
+            if parse_catalog_datetime_window(rv).is_err() {
+                return false;
+            }
+        }
+        (Some(_), None) => return false,
+        (Some(cv), Some(rv)) => {
+            let Ok((cs, ce)) = parse_catalog_datetime_window(cv) else {
+                return false;
+            };
+            let Ok((rs, re)) = parse_catalog_datetime_window(rv) else {
+                return false;
+            };
+            if cs > rs || ce < re {
+                return false;
+            }
+        }
+    }
+
+    let mut handled_keys = BTreeSet::from(["datetime"]);
+
+    // 2. Family-specific whitelisted filters.
+    match family {
+        CatalogDatasetFamily::Sentinel2
+        | CatalogDatasetFamily::Sentinel3
+        | CatalogDatasetFamily::LandsatC2L2
+        | CatalogDatasetFamily::Hls => {
+            // `cloud_cover_lte` — cached = 100.0 MUST NOT cover absent (Sentinel-3 SRAL null).
+            handled_keys.insert("cloud_cover_lte");
+            match (
+                cached.filters.get("cloud_cover_lte"),
+                requested.filters.get("cloud_cover_lte"),
+            ) {
+                (None, None) => {}
+                (None, Some(rv)) => {
+                    if parse_cloud_cover_lte(rv).is_err() {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+                (Some(cv), Some(rv)) => {
+                    let Ok(c_max) = parse_cloud_cover_lte(cv) else {
+                        return false;
+                    };
+                    let Ok(r_max) = parse_cloud_cover_lte(rv) else {
+                        return false;
+                    };
+                    if r_max > c_max {
+                        return false;
+                    }
+                }
+            }
+
+            // `spacecraft`
+            handled_keys.insert("spacecraft");
+            match (
+                cached.filters.get("spacecraft"),
+                requested.filters.get("spacecraft"),
+            ) {
+                (None, None) => {}
+                (None, Some(rv)) => {
+                    let Ok(req_set) = parse_unique_string_list(rv) else {
+                        return false;
+                    };
+                    if family == CatalogDatasetFamily::Sentinel2
+                        && req_set
+                            .iter()
+                            .any(|token| sentinel2_spacecraft_prefix(token).is_none())
+                    {
+                        return false;
+                    }
+                    if family == CatalogDatasetFamily::Sentinel3
+                        && req_set
+                            .iter()
+                            .any(|token| sentinel3_spacecraft_prefix(token).is_none())
+                    {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+                (Some(cv), Some(rv)) => {
+                    let Ok(c_set) = parse_unique_string_list(cv) else {
+                        return false;
+                    };
+                    let Ok(r_set) = parse_unique_string_list(rv) else {
+                        return false;
+                    };
+                    if !r_set.is_subset(&c_set) {
+                        return false;
+                    }
+                    if family == CatalogDatasetFamily::Sentinel2
+                        && (c_set
+                            .iter()
+                            .any(|token| sentinel2_spacecraft_prefix(token).is_none())
+                            || r_set
+                                .iter()
+                                .any(|token| sentinel2_spacecraft_prefix(token).is_none()))
+                    {
+                        return false;
+                    }
+                    if family == CatalogDatasetFamily::Sentinel3
+                        && (c_set
+                            .iter()
+                            .any(|token| sentinel3_spacecraft_prefix(token).is_none())
+                            || r_set
+                                .iter()
+                                .any(|token| sentinel3_spacecraft_prefix(token).is_none()))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if family == CatalogDatasetFamily::LandsatC2L2 {
+                handled_keys.insert("processing_levels");
+                match (
+                    cached.filters.get("processing_levels"),
+                    requested.filters.get("processing_levels"),
+                ) {
+                    (None, None) => {}
+                    (None, Some(rv)) => {
+                        if parse_unique_string_list(rv).is_err() {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    (Some(cv), Some(rv)) => {
+                        let Ok(c_set) = parse_unique_string_list(cv) else {
+                            return false;
+                        };
+                        let Ok(r_set) = parse_unique_string_list(rv) else {
+                            return false;
+                        };
+                        if !r_set.is_subset(&c_set) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            if matches!(
+                family,
+                CatalogDatasetFamily::Sentinel2 | CatalogDatasetFamily::Sentinel3
+            ) {
+                handled_keys.insert("product_type");
+                match (
+                    cached.filters.get("product_type"),
+                    requested.filters.get("product_type"),
+                ) {
+                    (None, None) => {}
+                    (None, Some(rv)) => {
+                        if parse_product_type_set(rv).is_err() {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    (Some(cv), Some(rv)) => {
+                        let Ok(c_set) = parse_product_type_set(cv) else {
+                            return false;
+                        };
+                        let Ok(r_set) = parse_product_type_set(rv) else {
+                            return false;
+                        };
+                        if !r_set.is_subset(&c_set) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        CatalogDatasetFamily::Nisar => {
+            for key in [
+                "production_configuration",
+                "frame_coverage",
+                "frequency_a_polarization",
+                "frequency_b_polarization",
+                "range_bandwidth",
+                "flight_direction",
+                "look_direction",
+            ] {
+                handled_keys.insert(key);
+                match (cached.filters.get(key), requested.filters.get(key)) {
+                    (None, None) => {}
+                    (None, Some(rv)) => {
+                        if rv.as_str().is_none() {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    (Some(cv), Some(rv)) => {
+                        let (Some(cs), Some(rs)) = (cv.as_str(), rv.as_str()) else {
+                            return false;
+                        };
+                        if cs != rs {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            handled_keys.insert("joint_observation");
+            match (
+                cached.filters.get("joint_observation"),
+                requested.filters.get("joint_observation"),
+            ) {
+                (None, None) => {}
+                (None, Some(rv)) => {
+                    if rv.as_bool().is_none() {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+                (Some(cv), Some(rv)) => {
+                    let (Some(cb), Some(rb)) = (cv.as_bool(), rv.as_bool()) else {
+                        return false;
+                    };
+                    if cb != rb {
+                        return false;
+                    }
+                }
+            }
+
+            handled_keys.insert("frame");
+            match (cached.filters.get("frame"), requested.filters.get("frame")) {
+                (None, None) => {}
+                (None, Some(rv)) => {
+                    if rv.as_u64().is_none() {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+                (Some(cv), Some(rv)) => {
+                    let (Some(cf), Some(rf)) = (cv.as_u64(), rv.as_u64()) else {
+                        return false;
+                    };
+                    if cf != rf {
+                        return false;
+                    }
+                }
+            }
+
+            handled_keys.insert("track");
+            handled_keys.insert("relative_orbit");
+            let Ok(c_track) = nisar_effective_track(&cached.filters) else {
+                return false;
+            };
+            let Ok(r_track) = nisar_effective_track(&requested.filters) else {
+                return false;
+            };
+            if c_track.is_some() && c_track != r_track {
+                return false;
+            }
+        }
+        CatalogDatasetFamily::Alos2 => {
+            for key in ["beam_mode", "flight_direction", "look_direction"] {
+                handled_keys.insert(key);
+                match (cached.filters.get(key), requested.filters.get(key)) {
+                    (None, None) => {}
+                    (None, Some(rv)) => {
+                        if rv.as_str().is_none() {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    (Some(cv), Some(rv)) => {
+                        let (Some(cs), Some(rs)) = (cv.as_str(), rv.as_str()) else {
+                            return false;
+                        };
+                        if !cs.eq_ignore_ascii_case(rs) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            for key in ["path", "frame"] {
+                handled_keys.insert(key);
+                match (cached.filters.get(key), requested.filters.get(key)) {
+                    (None, None) => {}
+                    (None, Some(rv)) => {
+                        if rv.as_u64().is_none() {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                    (Some(cv), Some(rv)) => {
+                        let (Some(cn), Some(rn)) = (cv.as_u64(), rv.as_u64()) else {
+                            return false;
+                        };
+                        if cn != rn {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            handled_keys.insert("polarizations");
+            match (
+                cached.filters.get("polarizations"),
+                requested.filters.get("polarizations"),
+            ) {
+                (None, None) => {}
+                (None, Some(rv)) => {
+                    if parse_alos2_polarizations(rv).is_err() {
+                        return false;
+                    }
+                }
+                (Some(_), None) => return false,
+                (Some(cv), Some(rv)) => {
+                    let Ok(c_pols) = parse_alos2_polarizations(cv) else {
+                        return false;
+                    };
+                    let Ok(r_pols) = parse_alos2_polarizations(rv) else {
+                        return false;
+                    };
+                    if c_pols != r_pols {
+                        return false;
+                    }
+                }
+            }
+        }
+        CatalogDatasetFamily::DatetimeOnly => {}
+    }
+
+    // 3. Any un-whitelisted filter key MUST match identically on both sides.
+    for key in cached.filters.keys().chain(requested.filters.keys()) {
+        if handled_keys.contains(key.as_str()) {
+            continue;
+        }
+        if cached.filters.get(key) != requested.filters.get(key) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Filters a validated cached typed-catalogue superset batch locally for `requested`.
+/// Returns `Ok(None)` if `cached` is invalid or does not fail-closed contain `requested`.
+/// Otherwise returns `Ok(Some((filtered_batch, total_matched_before_limit)))`.
+pub fn filter_catalog_batch_for_subset(
+    cached: &FrozenSearchBatch,
+    requested: &CatalogSearchQuery,
+) -> ProviderResult<Option<(FrozenSearchBatch, u64)>> {
+    cached
+        .validate()
+        .map_err(|reason| cache_error("CATALOG_CACHE_BATCH_INVALID", "目录缓存批次无效", reason))?;
+    let cached_query: CatalogSearchQuery =
+        serde_json::from_value(Value::Object(cached.query.clone())).map_err(|_| {
+            cache_error(
+                "CATALOG_CACHE_BATCH_INVALID",
+                "目录缓存批次查询无效",
+                "query",
+            )
+        })?;
+    if !catalog_query_superset_contains(&cached_query, requested) {
+        return Ok(None);
+    }
+
+    let family = catalog_dataset_family(&requested.logical_dataset);
+    let datetime_window = match requested.filters.get("datetime") {
+        Some(val) => {
+            let Ok(window) = parse_catalog_datetime_window(val) else {
+                return Ok(None);
+            };
+            Some(window)
+        }
+        None => None,
+    };
+
+    let cloud_limit = match requested.filters.get("cloud_cover_lte") {
+        Some(val) => {
+            let Ok(limit) = parse_cloud_cover_lte(val) else {
+                return Ok(None);
+            };
+            Some(limit)
+        }
+        None => None,
+    };
+    let spacecraft_set = match requested.filters.get("spacecraft") {
+        Some(val) => {
+            let Ok(set) = parse_unique_string_list(val) else {
+                return Ok(None);
+            };
+            Some(set)
+        }
+        None => None,
+    };
+    let processing_levels_set = match requested.filters.get("processing_levels") {
+        Some(val) => {
+            let Ok(set) = parse_unique_string_list(val) else {
+                return Ok(None);
+            };
+            Some(set)
+        }
+        None => None,
+    };
+    let product_type_set = match requested.filters.get("product_type") {
+        Some(val) => {
+            let Ok(set) = parse_product_type_set(val) else {
+                return Ok(None);
+            };
+            Some(set)
+        }
+        None => None,
+    };
+    let nisar_track = if family == CatalogDatasetFamily::Nisar {
+        let Ok(track) = nisar_effective_track(&requested.filters) else {
+            return Ok(None);
+        };
+        track
+    } else {
+        None
+    };
+    let alos2_pols = if family == CatalogDatasetFamily::Alos2 {
+        match requested.filters.get("polarizations") {
+            Some(val) => {
+                let Ok(pols) = parse_alos2_polarizations(val) else {
+                    return Ok(None);
+                };
+                Some(pols)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut filtered = Vec::with_capacity(cached.candidates.len());
+    for candidate in &cached.candidates {
+        if let Some((start, end)) = datetime_window {
+            let Some(acq) = candidate
+                .acquisition_datetime
+                .as_deref()
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.with_timezone(&Utc))
+            else {
+                continue;
+            };
+            if acq < start || acq >= end {
+                continue;
+            }
+        }
+
+        match family {
+            CatalogDatasetFamily::Sentinel2
+            | CatalogDatasetFamily::Sentinel3
+            | CatalogDatasetFamily::LandsatC2L2
+            | CatalogDatasetFamily::Hls => {
+                let Some(props) = candidate_properties(candidate) else {
+                    continue;
+                };
+                if let Some(max_cloud) = cloud_limit {
+                    let Some(actual_cloud) = props
+                        .get("cloud_cover")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                    else {
+                        continue;
+                    };
+                    if actual_cloud > max_cloud {
+                        continue;
+                    }
+                }
+                if let Some(expected_spacecraft) = &spacecraft_set {
+                    let matched = match family {
+                        CatalogDatasetFamily::LandsatC2L2 => props
+                            .get("spacecraft")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .is_some_and(|s| expected_spacecraft.contains(&s)),
+                        CatalogDatasetFamily::Hls => props
+                            .get("platform")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .is_some_and(|s| expected_spacecraft.contains(&s)),
+                        CatalogDatasetFamily::Sentinel2 => {
+                            expected_spacecraft.iter().any(|token| {
+                                sentinel2_spacecraft_prefix(token).is_some_and(|prefix| {
+                                    candidate.display_name.starts_with(prefix)
+                                })
+                            })
+                        }
+                        CatalogDatasetFamily::Sentinel3 => {
+                            expected_spacecraft.iter().any(|token| {
+                                sentinel3_spacecraft_prefix(token).is_some_and(|prefix| {
+                                    candidate.display_name.starts_with(prefix)
+                                })
+                            })
+                        }
+                        _ => false,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
+                if family == CatalogDatasetFamily::LandsatC2L2 {
+                    if let Some(expected_levels) = &processing_levels_set {
+                        let matched = props
+                            .get("processing_level")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .is_some_and(|s| expected_levels.contains(&s));
+                        if !matched {
+                            continue;
+                        }
+                    }
+                }
+                if matches!(
+                    family,
+                    CatalogDatasetFamily::Sentinel2 | CatalogDatasetFamily::Sentinel3
+                ) {
+                    if let Some(expected_types) = &product_type_set {
+                        let matched = props
+                            .get("product_type")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_uppercase())
+                            .is_some_and(|s| expected_types.contains(&s));
+                        if !matched {
+                            continue;
+                        }
+                    }
+                }
+            }
+            CatalogDatasetFamily::Nisar => {
+                let Some(props) = candidate_properties(candidate) else {
+                    continue;
+                };
+                let mut ok = true;
+                for key in [
+                    "production_configuration",
+                    "frame_coverage",
+                    "frequency_a_polarization",
+                    "frequency_b_polarization",
+                    "range_bandwidth",
+                    "flight_direction",
+                    "look_direction",
+                ] {
+                    if let Some(expected) = requested.filters.get(key).and_then(Value::as_str) {
+                        if props.get(key).and_then(Value::as_str) != Some(expected) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                if let Some(expected) = requested
+                    .filters
+                    .get("joint_observation")
+                    .and_then(Value::as_bool)
+                {
+                    if props.get("joint_observation").and_then(Value::as_bool) != Some(expected) {
+                        continue;
+                    }
+                }
+                if let Some(expected) = requested.filters.get("frame").and_then(Value::as_u64) {
+                    if props.get("frame").and_then(Value::as_u64) != Some(expected) {
+                        continue;
+                    }
+                }
+                if let Some(expected) = nisar_track {
+                    let prop_match = if requested.filters.contains_key("track") {
+                        props
+                            .get("track")
+                            .and_then(Value::as_u64)
+                            .or_else(|| props.get("relative_orbit").and_then(Value::as_u64))
+                            == Some(expected)
+                    } else {
+                        props
+                            .get("relative_orbit")
+                            .and_then(Value::as_u64)
+                            .or_else(|| props.get("track").and_then(Value::as_u64))
+                            == Some(expected)
+                    };
+                    if !prop_match {
+                        continue;
+                    }
+                }
+            }
+            CatalogDatasetFamily::Alos2 => {
+                let Some(props) = candidate_properties(candidate) else {
+                    continue;
+                };
+                let mut ok = true;
+                for key in ["beam_mode", "flight_direction", "look_direction"] {
+                    if let Some(expected) = requested.filters.get(key).and_then(Value::as_str) {
+                        if !props
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                for key in ["path", "frame"] {
+                    if let Some(expected) = requested.filters.get(key).and_then(Value::as_u64) {
+                        if props.get(key).and_then(Value::as_u64) != Some(expected) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                if let Some(expected_pols) = &alos2_pols {
+                    let Some(actual_pols) = props
+                        .get("polarizations")
+                        .and_then(|val| parse_alos2_polarizations(val).ok())
+                    else {
+                        continue;
+                    };
+                    if &actual_pols != expected_pols {
+                        continue;
+                    }
+                }
+            }
+            CatalogDatasetFamily::DatetimeOnly => {}
+        }
+
+        filtered.push(candidate.clone());
+    }
+
+    let matched_count = u64::try_from(filtered.len()).unwrap_or(u64::MAX);
+    if let Some(limit) = requested.result_limit {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        filtered.truncate(limit);
+    }
+
+    let mut out = cached.clone();
+    out.candidates = filtered;
+    Ok(Some((out, matched_count)))
+}
+
 #[cfg(test)]
 mod route_generation_tests {
     use super::*;
@@ -406,5 +1946,689 @@ mod route_generation_tests {
                 "{dataset}: a pre-fix route-1 cache row must not match"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod superset_cache_tests {
+    use super::*;
+    use crate::SnapshotItem;
+    use serde_json::json;
+
+    fn sample_polygon() -> Map<String, Value> {
+        json!({
+            "type": "Polygon",
+            "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn other_polygon() -> Map<String, Value> {
+        json!({
+            "type": "Polygon",
+            "coordinates": [[[112.0, 32.0], [113.0, 32.0], [113.0, 33.0], [112.0, 33.0], [112.0, 32.0]]]
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn sar_stats(matched_count: Option<u64>, returned: u64, truncated: bool) -> FrozenSearchStats {
+        FrozenSearchStats {
+            matched_count,
+            fetched_record_count: Some(returned),
+            mapped_record_count: Some(returned),
+            provider_returned_count: returned,
+            frozen_candidate_count: returned,
+            truncated,
+            source: "ASF".to_owned(),
+            source_attempts: vec![],
+        }
+    }
+
+    fn sar_item(
+        id: &str,
+        acquired: &str,
+        platform: Option<&str>,
+        level: Option<&str>,
+        beam: Option<&str>,
+        pol: Option<&str>,
+        flight: Option<&str>,
+        track: Option<i64>,
+        frame: Option<i64>,
+    ) -> SnapshotItem {
+        let mut metadata = Map::new();
+        if let Some(v) = platform {
+            metadata.insert("platform".to_owned(), json!(v));
+        }
+        if let Some(v) = level {
+            metadata.insert("processing_level".to_owned(), json!(v));
+        }
+        if let Some(v) = beam {
+            metadata.insert("beam_mode".to_owned(), json!(v));
+        }
+        if let Some(v) = pol {
+            metadata.insert("polarization".to_owned(), json!(v));
+        }
+        if let Some(v) = flight {
+            metadata.insert("flight_direction".to_owned(), json!(v));
+        }
+        if let Some(v) = track {
+            metadata.insert("relative_orbit".to_owned(), json!(v));
+        }
+        if let Some(v) = frame {
+            metadata.insert("frame".to_owned(), json!(v));
+        }
+        SnapshotItem {
+            item_id: id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: id.to_owned(),
+            acquisition_datetime: Some(acquired.to_owned()),
+            footprint_geojson: None,
+            metadata,
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    fn catalog_item(id: &str, display_name: &str, acquired: &str, props: Value) -> SnapshotItem {
+        let mut metadata = Map::new();
+        metadata.insert("properties".to_owned(), props);
+        SnapshotItem {
+            item_id: id.to_owned(),
+            provider_id: "copernicus.dataspace.odata".to_owned(),
+            display_name: display_name.to_owned(),
+            acquisition_datetime: Some(acquired.to_owned()),
+            footprint_geojson: None,
+            metadata,
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    #[test]
+    fn completeness_rejects_capped_truncated_lossy_missing_stats_and_old_route() {
+        let sar_q: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "start": "2026-01-01",
+            "end": "2026-02-01",
+            "max_results": 50,
+            "aoi_geojson": sample_polygon(),
+        }))
+        .unwrap();
+        let sar_key = sar_search_cache_key(&sar_q).unwrap();
+
+        // Eligible: 10 < 50 with matching stats.
+        assert!(is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&sar_stats(Some(10), 10, false)),
+            10,
+            true,
+        ));
+        // Eligible even at limit when matched_count proves exhaustion.
+        assert!(is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&sar_stats(Some(50), 50, false)),
+            50,
+            true,
+        ));
+        // Rejected: capped at max_results without matched_count exhaustion proof.
+        assert!(!is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&sar_stats(None, 50, false)),
+            50,
+            true,
+        ));
+        // Rejected: complete flag false.
+        assert!(!is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&sar_stats(Some(10), 10, false)),
+            10,
+            false,
+        ));
+        // Rejected: stats missing.
+        assert!(!is_complete_sar_superset(&sar_q, &sar_key, None, 10, true));
+        // Rejected: truncated flag true.
+        assert!(!is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&sar_stats(Some(10), 10, true)),
+            10,
+            true,
+        ));
+        // Rejected: mapping loss.
+        let mut lossy = sar_stats(None, 5, false);
+        lossy.fetched_record_count = Some(6);
+        lossy.mapped_record_count = Some(5);
+        assert!(!is_complete_sar_superset(
+            &sar_q,
+            &sar_key,
+            Some(&lossy),
+            5,
+            true
+        ));
+        // Rejected: pre-CMR route-1 key for SENTINEL-1.
+        let route1_key = cache_key_with_route(&sar_q, 1);
+        assert!(!is_complete_sar_superset(
+            &sar_q,
+            &route1_key,
+            Some(&sar_stats(Some(10), 10, false)),
+            10,
+            true,
+        ));
+
+        // Catalogue completeness check rejects capped complete=1, cursor, and safety cap.
+        let cat_q: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 50,
+            "filters": {
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        let cat_key = catalog_search_cache_key(&cat_q).unwrap();
+        assert!(!is_complete_catalog_superset(
+            &cat_q,
+            &cat_key,
+            Some(&sar_stats(None, 50, false)),
+            50,
+            true,
+        ));
+        assert!(is_complete_catalog_superset(
+            &cat_q,
+            &cat_key,
+            Some(&sar_stats(None, 12, false)),
+            12,
+            true,
+        ));
+        let mut cursor_q = cat_q.clone();
+        cursor_q.cursor = Some("page=2".to_owned());
+        let cursor_key = catalog_search_cache_key(&cursor_q).unwrap();
+        assert!(!is_complete_catalog_superset(
+            &cursor_q,
+            &cursor_key,
+            Some(&sar_stats(Some(5), 5, false)),
+            5,
+            true,
+        ));
+
+        let all_q: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": null,
+            "filters": {}
+        }))
+        .unwrap();
+        let all_key = catalog_search_cache_key(&all_q).unwrap();
+        assert!(!is_complete_catalog_superset(
+            &all_q,
+            &all_key,
+            Some(&sar_stats(None, SEARCH_SAFETY_CAP, false)),
+            SEARCH_SAFETY_CAP as usize,
+            true,
+        ));
+    }
+
+    #[test]
+    fn sar_superset_filters_narrows_and_enforces_sar_reg_004_and_006() {
+        let wide: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "beam_modes": ["IW", "SM"],
+            "polarizations": ["VV+VH"],
+            "start": "2026-01-01",
+            "end": "2026-01-31",
+            "max_results": 250,
+            "aoi_geojson": sample_polygon(),
+        }))
+        .unwrap();
+
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "sar-wide".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "Test".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(4), 4, false)),
+            candidates: vec![
+                sar_item(
+                    "S1A-MATCH-IW",
+                    "2026-01-10T10:00:00Z",
+                    Some("Sentinel-1A"),
+                    Some("SLC"),
+                    Some("IW"),
+                    Some("DV"),
+                    Some("ASCENDING"),
+                    Some(40),
+                    Some(97),
+                ),
+                sar_item(
+                    "S1B-MATCH-S3",
+                    "2026-01-12T10:00:00Z",
+                    Some("Sentinel-1B"),
+                    Some("SLC"),
+                    Some("S3"),
+                    Some("VV-VH"),
+                    Some("ASCENDING"),
+                    Some(41),
+                    Some(98),
+                ),
+                // SAR-REG-006: missing flight_direction must be excluded when flight_direction is requested.
+                sar_item(
+                    "S1B-MISSING-DIR",
+                    "2026-01-14T10:00:00Z",
+                    Some("Sentinel-1B"),
+                    Some("SLC"),
+                    Some("IW"),
+                    Some("VV+VH"),
+                    None,
+                    Some(40),
+                    Some(97),
+                ),
+                // Out of narrow date range.
+                sar_item(
+                    "S1A-OUT-OF-DATE",
+                    "2026-01-25T10:00:00Z",
+                    Some("Sentinel-1A"),
+                    Some("SLC"),
+                    Some("IW"),
+                    Some("VV+VH"),
+                    Some("ASCENDING"),
+                    Some(40),
+                    Some(97),
+                ),
+            ],
+        };
+
+        // SM expands to S1..S6, polarization VV_VH normalizes to VV+VH, track_range/frame_range match.
+        let narrow_sm: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "platforms": ["Sentinel-1B"],
+            "processing_levels": ["SLC"],
+            "beam_modes": ["S3"],
+            "polarizations": ["VV_VH"],
+            "flight_direction": "ASCENDING",
+            "track_range": {"start": "40", "end": "42"},
+            "frame_range": {"start": "95", "end": "100"},
+            "start": "2026-01-05",
+            "end": "2026-01-20",
+            "max_results": 10,
+            "aoi_geojson": sample_polygon(),
+        }))
+        .unwrap();
+        let (filtered, matched) = filter_sar_batch_for_subset(&batch, &narrow_sm)
+            .unwrap()
+            .expect("narrow SM subset reuses wide SENTINEL-1 superset");
+        assert_eq!(matched, 1);
+        assert_eq!(filtered.candidates.len(), 1);
+        assert_eq!(filtered.candidates[0].item_id, "S1B-MATCH-S3");
+
+        // Excluding missing flight_direction (SAR-REG-006) while matching ASCENDING.
+        let narrow_dir: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "beam_modes": ["IW"],
+            "polarizations": ["VV+VH"],
+            "flight_direction": "ASCENDING",
+            "start": "2026-01-01",
+            "end": "2026-01-20",
+            "max_results": 1,
+            "aoi_geojson": sample_polygon(),
+        }))
+        .unwrap();
+        let (filtered, matched) = filter_sar_batch_for_subset(&batch, &narrow_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(filtered.candidates[0].item_id, "S1A-MATCH-IW");
+
+        // Negative: different AOI must miss.
+        let mut wrong_aoi = narrow_sm.clone();
+        wrong_aoi.aoi_geojson = Some(other_polygon());
+        assert!(!sar_query_superset_contains(&wide, &wrong_aoi));
+
+        // Negative: SAR-REG-004 broad "GRD" must NOT reuse or be reused by "GRD_HD".
+        let mut wide_grd = wide.clone();
+        wide_grd.processing_levels = vec!["GRD".to_owned()];
+        let mut narrow_grd_hd = wide.clone();
+        narrow_grd_hd.processing_levels = vec!["GRD_HD".to_owned()];
+        assert!(!sar_query_superset_contains(&wide_grd, &narrow_grd_hd));
+        assert!(!sar_query_superset_contains(&narrow_grd_hd, &wide_grd));
+
+        // Negative: conflicting relative_orbit vs path fails closed.
+        let mut bad_track = narrow_sm.clone();
+        bad_track.track_range = None;
+        bad_track.relative_orbit = Some(40);
+        bad_track.path = Some(41);
+        assert!(!sar_query_superset_contains(&wide, &bad_track));
+    }
+
+    #[test]
+    fn catalogue_superset_filters_optical_nisar_alos2_and_rejects_unsafe_cases() {
+        // 1. Sentinel-2 L2A: datetime + cloud_cover_lte + spacecraft (via display_name prefix).
+        let s2_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "datetime": {"start": "2026-05-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"},
+                "cloud_cover_lte": 80.0,
+                "product_type": "S2MSI2A"
+            }
+        }))
+        .unwrap();
+        let s2_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "s2-wide".to_owned(),
+            provider_id: "copernicus.dataspace.odata".to_owned(),
+            created_at: "2026-06-02T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&s2_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(3), 3, false)),
+            candidates: vec![
+                catalog_item(
+                    "s2a-ok",
+                    "S2A_MSIL2A_20260510T020000_N0510",
+                    "2026-05-10T02:00:00Z",
+                    json!({"product_type": "S2MSI2A", "cloud_cover": 12.5}),
+                ),
+                catalog_item(
+                    "s2b-ok",
+                    "S2B_MSIL2A_20260512T020000_N0510",
+                    "2026-05-12T02:00:00Z",
+                    json!({"product_type": "S2MSI2A", "cloud_cover": 15.0}),
+                ),
+                catalog_item(
+                    "s2a-cloudy",
+                    "S2A_MSIL2A_20260515T020000_N0510",
+                    "2026-05-15T02:00:00Z",
+                    json!({"product_type": "S2MSI2A", "cloud_cover": 45.0}),
+                ),
+            ],
+        };
+        let s2_narrow: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "datetime": {"start": "2026-05-05T00:00:00Z", "end": "2026-05-20T00:00:00Z"},
+                "cloud_cover_lte": 25.0,
+                "spacecraft": ["sentinel_2a"],
+                "product_type": "S2MSI2A"
+            }
+        }))
+        .unwrap();
+        let (filtered, matched) = filter_catalog_batch_for_subset(&s2_batch, &s2_narrow)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(filtered.candidates[0].item_id, "s2a-ok");
+
+        // Negative: widening cloud_cover_lte or removing it must fail closed.
+        let mut s2_unbounded_cloud = s2_narrow.clone();
+        s2_unbounded_cloud.filters.remove("cloud_cover_lte");
+        assert!(!catalog_query_superset_contains(
+            &s2_wide,
+            &s2_unbounded_cloud
+        ));
+
+        // 2. Sentinel-3 null cloud_cover exclusion & cloud_cover=100 vs absent check.
+        let mut s3_no_cloud: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-3.standard",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-3",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "datetime": {"start": "2026-05-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"},
+                "product_type": "SR_2_LAN___"
+            }
+        }))
+        .unwrap();
+        let s3_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "s3-wide".to_owned(),
+            provider_id: "copernicus.dataspace.odata".to_owned(),
+            created_at: "2026-06-02T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&s3_no_cloud)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![catalog_item(
+                "s3a-sral",
+                "S3A_SR_2_LAN____20260510T020000",
+                "2026-05-10T02:00:00Z",
+                json!({"product_type": "SR_2_LAN___", "cloud_cover": null}),
+            )],
+        };
+        let mut s3_with_cloud = s3_no_cloud.clone();
+        s3_with_cloud
+            .filters
+            .insert("cloud_cover_lte".to_owned(), json!(100.0));
+        let (filtered, matched) = filter_catalog_batch_for_subset(&s3_batch, &s3_with_cloud)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matched, 0,
+            "null cloud_cover must be excluded when cloud_cover_lte is set"
+        );
+        assert!(filtered.candidates.is_empty());
+
+        // Cached cloud_cover_lte=100 MUST NOT satisfy absent cloud_cover_lte.
+        s3_no_cloud.filters.remove("cloud_cover_lte");
+        assert!(!catalog_query_superset_contains(
+            &s3_with_cloud,
+            &s3_no_cloud
+        ));
+
+        // 3. ALOS-2 exact polarization set equality & NISAR track/relative_orbit alias.
+        let alos_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "sar.alos-2.palsar-2.scansar.l1.1.v1",
+            "provider_id": "asf.nasa.earthdata",
+            "native_collection_id": "ALOS2-L1.1",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "polarizations": ["HH", "HV"]
+            }
+        }))
+        .unwrap();
+        let mut alos_hh_only = alos_wide.clone();
+        alos_hh_only
+            .filters
+            .insert("polarizations".to_owned(), json!(["HH"]));
+        assert!(!catalog_query_superset_contains(&alos_wide, &alos_hh_only));
+
+        // Unknown filter mismatch fails closed.
+        let mut nisar_l: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+            "provider_id": "asf.nasa.earthdata",
+            "native_collection_id": "C2853145197-ASF",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "band": "L",
+                "track": 42
+            }
+        }))
+        .unwrap();
+        let mut nisar_rel_orbit = nisar_l.clone();
+        nisar_rel_orbit.filters.remove("track");
+        nisar_rel_orbit
+            .filters
+            .insert("relative_orbit".to_owned(), json!(42));
+        assert!(catalog_query_superset_contains(&nisar_l, &nisar_rel_orbit));
+        nisar_l.filters.insert("band".to_owned(), json!("S"));
+        assert!(!catalog_query_superset_contains(&nisar_l, &nisar_rel_orbit));
+
+        // 4. HLS platform spacecraft + Landsat processing_levels filtering.
+        let hls_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.hls.l30.v2",
+            "provider_id": "microsoft.planetary-computer",
+            "native_collection_id": "hls2-l30",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "datetime": {"start": "2026-05-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"},
+                "spacecraft": ["landsat_8", "landsat_9"]
+            }
+        }))
+        .unwrap();
+        let mut hls_l8 = catalog_item(
+            "hls-l8",
+            "HLS.L30.T49RGP.2026130T020000.v2.0",
+            "2026-05-10T02:00:00Z",
+            json!({"platform": "landsat_8", "cloud_cover": 5.0}),
+        );
+        hls_l8.provider_id = "microsoft.planetary-computer".to_owned();
+        let mut hls_l9 = catalog_item(
+            "hls-l9",
+            "HLS.L30.T49RGP.2026135T020000.v2.0",
+            "2026-05-15T02:00:00Z",
+            json!({"platform": "landsat_9", "cloud_cover": 8.0}),
+        );
+        hls_l9.provider_id = "microsoft.planetary-computer".to_owned();
+        let hls_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "hls-wide".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: "2026-06-02T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&hls_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(2), 2, false)),
+            candidates: vec![hls_l8, hls_l9],
+        };
+        let mut hls_l9 = hls_wide.clone();
+        hls_l9
+            .filters
+            .insert("spacecraft".to_owned(), json!(["landsat_9"]));
+        let (hls_filtered, hls_matched) = filter_catalog_batch_for_subset(&hls_batch, &hls_l9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hls_matched, 1);
+        assert_eq!(hls_filtered.candidates[0].item_id, "hls-l9");
+
+        let landsat_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.landsat.c2.l2",
+            "provider_id": "usgs.eros.m2m",
+            "native_collection_id": "landsat_ot_c2_l2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 250,
+            "filters": {
+                "processing_levels": ["l2sp", "l2sr"],
+                "spacecraft": ["landsat_8", "landsat_9"]
+            }
+        }))
+        .unwrap();
+        let mut ls_sp = catalog_item(
+            "ls-l2sp",
+            "LC09_L2SP",
+            "2026-05-10T02:00:00Z",
+            json!({"spacecraft": "landsat_9", "processing_level": "l2sp", "cloud_cover": 5.0}),
+        );
+        ls_sp.provider_id = "usgs.eros.m2m".to_owned();
+        let mut ls_sr = catalog_item(
+            "ls-l2sr",
+            "LC08_L2SR",
+            "2026-05-12T02:00:00Z",
+            json!({"spacecraft": "landsat_8", "processing_level": "l2sr", "cloud_cover": 5.0}),
+        );
+        ls_sr.provider_id = "usgs.eros.m2m".to_owned();
+        let landsat_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "landsat-wide".to_owned(),
+            provider_id: "usgs.eros.m2m".to_owned(),
+            created_at: "2026-06-02T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&landsat_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(2), 2, false)),
+            candidates: vec![ls_sp, ls_sr],
+        };
+        let mut landsat_sp_only = landsat_wide.clone();
+        landsat_sp_only
+            .filters
+            .insert("processing_levels".to_owned(), json!(["l2sp"]));
+        let (ls_filtered, ls_matched) =
+            filter_catalog_batch_for_subset(&landsat_batch, &landsat_sp_only)
+                .unwrap()
+                .unwrap();
+        assert_eq!(ls_matched, 1);
+        assert_eq!(ls_filtered.candidates[0].item_id, "ls-l2sp");
+
+        // 5. Limit monotonicity: bounded cached result_limit never satisfies wider or ALL (`None`),
+        // while ALL (`None`) satisfies bounded and narrower requests.
+        let mut s2_limit_50 = s2_wide.clone();
+        s2_limit_50.result_limit = Some(50);
+        let mut s2_limit_100 = s2_wide.clone();
+        s2_limit_100.result_limit = Some(100);
+        let mut s2_limit_all = s2_wide.clone();
+        s2_limit_all.result_limit = None;
+        assert!(!catalog_query_superset_contains(
+            &s2_limit_50,
+            &s2_limit_100
+        ));
+        assert!(!catalog_query_superset_contains(
+            &s2_limit_50,
+            &s2_limit_all
+        ));
+        assert!(catalog_query_superset_contains(&s2_limit_all, &s2_limit_50));
+        assert!(catalog_query_superset_contains(
+            &s2_limit_all,
+            &s2_limit_all
+        ));
+        assert!(catalog_query_superset_contains(&s2_limit_100, &s2_limit_50));
     }
 }
