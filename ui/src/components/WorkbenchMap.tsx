@@ -1373,7 +1373,7 @@ function MapToolbar({
       data-testid="map-toolbar"
       className={
         declutter
-          ? "pointer-events-auto absolute left-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay p-1"
+          ? "pointer-events-auto absolute left-2 top-2 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay p-1"
           : "pointer-events-auto absolute left-4 top-4 z-[760] flex flex-col gap-3"
       }
       onMouseLeave={hideFluidTooltip}
@@ -3946,7 +3946,13 @@ function WorkbenchMapComponent({
       <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />
 
       {(chrome === "panel" || Boolean(activeStackScenes)) && (
-        <div className={cn("pointer-events-none absolute z-[550] flex flex-col items-start gap-2 max-w-[min(32rem,calc(100%-2rem))]", topOverlayOffsetClass, declutter ? "left-12" : "left-3")}>
+        <div
+          className={cn(
+            "pointer-events-none absolute z-[550] flex flex-col items-start gap-2",
+            topOverlayOffsetClass,
+            declutter ? "left-14 max-w-[min(32rem,calc(100%-4.25rem))]" : "left-3 max-w-[min(32rem,calc(100%-2rem))]",
+          )}
+        >
           {chrome === "panel" && footprintCount > 0 && !declutter && (
             <div className="pointer-events-auto rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-[12px] text-sp-text-muted shadow-overlay select-none">
               {t("panels.map.footprintHoverHint")}
@@ -4384,7 +4390,11 @@ function WorkbenchMapComponent({
           ref={layerPanelRef}
           className={cn(
             "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-2rem)] w-[290px] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
-            chrome === "panel" && !declutter ? "right-3 top-14 origin-top-right" : "left-16 top-4 origin-top-left"
+            chrome === "panel" && !declutter
+              ? "right-3 top-14 origin-top-right"
+              : declutter
+                ? "left-14 top-2 origin-top-left"
+                : "left-16 top-4 origin-top-left",
           )}
           style={{ zIndex: 790 }}
           onPointerDown={(event) => event.stopPropagation()}
