@@ -320,6 +320,7 @@ import {
   saveDemTaskSettings,
   getNetworkSettings,
   saveNetworkSettings,
+  enqueueNetworkSettingsMutation,
   getCacheSummary,
   getRuntimeComponents,
   openApplicationTaskOutput,
@@ -9544,15 +9545,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   useEffect(() => {
     let cancelled = false;
+    let receivedLiveUpdate = false;
     void getNetworkSettings()
       .then((net) => {
-        if (cancelled) return;
+        if (cancelled || receivedLiveUpdate) return;
         if (net && "ok" in net && net.ok && typeof net.tianditu_token === "string") {
           setTiandituToken(net.tianditu_token.trim());
         }
       })
       .catch(() => {});
     const handleTokenUpdated = (event: Event) => {
+      receivedLiveUpdate = true;
       const detail = (event as CustomEvent<{ token?: string }>).detail;
       if (detail && typeof detail.token === "string") {
         setTiandituToken(detail.token.trim());
@@ -9670,23 +9673,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const picked = await pickDirectory("选择缓存目录");
       if (!picked || !picked.ok || !picked.path?.trim()) return;
       const nextCacheDir = picked.path.trim();
-      const fresh = await getNetworkSettings();
-      if (!fresh || !("ok" in fresh) || !fresh.ok) {
-        return;
-      }
-      const base = fresh;
-      const saved = await saveNetworkSettings({
-        proxy_enabled: base.proxy_enabled,
-        proxy_url: base.proxy_url,
-        cache_enabled: base.cache_enabled,
-        cache_dir: nextCacheDir,
-        cache_limit_mb: base.cache_limit_mb,
-        tianditu_token: base.tianditu_token,
-        asf_ssl_verify: base.asf_ssl_verify,
+      await enqueueNetworkSettingsMutation(async () => {
+        const fresh = await getNetworkSettings();
+        if (!fresh || !("ok" in fresh) || !fresh.ok) {
+          return;
+        }
+        const base = fresh;
+        const saved = await saveNetworkSettings({
+          proxy_enabled: base.proxy_enabled,
+          proxy_url: base.proxy_url,
+          cache_enabled: base.cache_enabled,
+          cache_dir: nextCacheDir,
+          cache_limit_mb: base.cache_limit_mb,
+          tianditu_token: base.tianditu_token,
+          asf_ssl_verify: base.asf_ssl_verify,
+        });
+        if (saved && "ok" in saved && saved.ok) {
+          setWelcomeCacheDir((saved.cache_dir || nextCacheDir).trim());
+        }
       });
-      if (saved && "ok" in saved && saved.ok) {
-        setWelcomeCacheDir((saved.cache_dir || nextCacheDir).trim());
-      }
     } catch {
       // ignore picker cancellation
     }
@@ -9694,31 +9699,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleResetWelcomeCacheDir = useCallback(async () => {
     try {
-      const fresh = await getNetworkSettings();
-      if (!fresh || !("ok" in fresh) || !fresh.ok) {
-        return;
-      }
-      const base = fresh;
-      const saved = await saveNetworkSettings({
-        proxy_enabled: base.proxy_enabled,
-        proxy_url: base.proxy_url,
-        cache_enabled: base.cache_enabled,
-        cache_dir: "",
-        cache_limit_mb: base.cache_limit_mb,
-        tianditu_token: base.tianditu_token,
-        asf_ssl_verify: base.asf_ssl_verify,
-      });
-      if (saved && "ok" in saved && saved.ok) {
-        setWelcomeCacheDir("");
-        try {
-          const refreshedSummary = await getCacheSummary();
-          if (refreshedSummary && typeof refreshedSummary.cache_dir === "string") {
-            setWelcomeDefaultCacheDir(refreshedSummary.cache_dir.trim());
-          }
-        } catch {
-          // ignore
+      await enqueueNetworkSettingsMutation(async () => {
+        const fresh = await getNetworkSettings();
+        if (!fresh || !("ok" in fresh) || !fresh.ok) {
+          return;
         }
-      }
+        const base = fresh;
+        const saved = await saveNetworkSettings({
+          proxy_enabled: base.proxy_enabled,
+          proxy_url: base.proxy_url,
+          cache_enabled: base.cache_enabled,
+          cache_dir: "",
+          cache_limit_mb: base.cache_limit_mb,
+          tianditu_token: base.tianditu_token,
+          asf_ssl_verify: base.asf_ssl_verify,
+        });
+        if (saved && "ok" in saved && saved.ok) {
+          setWelcomeCacheDir("");
+          try {
+            const refreshedSummary = await getCacheSummary();
+            if (refreshedSummary && typeof refreshedSummary.cache_dir === "string") {
+              setWelcomeDefaultCacheDir(refreshedSummary.cache_dir.trim());
+            }
+          } catch {
+            // ignore
+          }
+        }
+      });
     } catch {
       // ignore
     }

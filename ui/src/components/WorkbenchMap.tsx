@@ -1307,6 +1307,16 @@ function ParentZoomTilePrewarmer({
 
     let timerId: number | null = null;
     let disposed = false;
+    const PREWARM_MAX_CONCURRENT = 8;
+    const activeImages = new Set<HTMLImageElement>();
+    const cancelActiveImages = () => {
+      for (const img of activeImages) {
+        img.onload = null;
+        img.onerror = null;
+        img.src = "";
+      }
+      activeImages.clear();
+    };
 
     const schedulePrewarm = () => {
       if (timerId !== null) {
@@ -1331,17 +1341,19 @@ function ParentZoomTilePrewarmer({
           return;
         }
 
+        cancelActiveImages();
+        const waveCap = Math.min(PREWARM_MAX_TILES_PER_WAVE, PREWARM_MAX_CONCURRENT);
         const urls: string[] = [];
         for (const dz of [1, 2]) {
-          if (urls.length >= PREWARM_MAX_TILES_PER_WAVE) break;
+          if (urls.length >= waveCap) break;
           const targetZoom = Math.min(maxNativeZoom, currentZoom - dz);
           if (targetZoom < 1 || targetZoom >= currentZoom) continue;
           const xMin = lonToTileX(west, targetZoom);
           const xMax = lonToTileX(east, targetZoom);
           const yMin = latToTileY(north, targetZoom);
           const yMax = latToTileY(south, targetZoom);
-          for (let x = xMin; x <= xMax && urls.length < PREWARM_MAX_TILES_PER_WAVE; x++) {
-            for (let y = yMin; y <= yMax && urls.length < PREWARM_MAX_TILES_PER_WAVE; y++) {
+          for (let x = xMin; x <= xMax && urls.length < waveCap; x++) {
+            for (let y = yMin; y <= yMax && urls.length < waveCap; y++) {
               let resolved = urlTemplate
                 .replaceAll("{z}", String(targetZoom))
                 .replaceAll("{x}", String(x))
@@ -1367,7 +1379,9 @@ function ParentZoomTilePrewarmer({
           const img = new Image();
           img.referrerPolicy = "no-referrer";
           img.decoding = "async";
+          activeImages.add(img);
           const clear = () => {
+            activeImages.delete(img);
             img.onload = null;
             img.onerror = null;
           };
@@ -1387,6 +1401,7 @@ function ParentZoomTilePrewarmer({
       if (timerId !== null) {
         window.clearTimeout(timerId);
       }
+      cancelActiveImages();
       map.off("moveend", schedulePrewarm);
       map.off("zoomend", schedulePrewarm);
     };
@@ -3549,10 +3564,13 @@ function WorkbenchMapComponent({
     horizontalDockBottomPx + 8 > baselineHorizontalTopPx
       ? horizontalDockBottomPx + 8
       : null;
-  const wrappedDockTopPx =
-    rawWrappedDockTopPx !== null && containerHeight > 0
-      ? Math.min(rawWrappedDockTopPx, Math.max(baselineHorizontalTopPx, containerHeight - 64))
-      : rawWrappedDockTopPx;
+  const suppressHorizontalDockForPopover = Boolean(
+    rawWrappedDockTopPx !== null &&
+      containerHeight > 0 &&
+      rawWrappedDockTopPx > containerHeight - 64 &&
+      (layersOpen || Boolean(activeStackScenes)),
+  );
+  const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
 
   return (
     <div
@@ -4512,6 +4530,7 @@ function WorkbenchMapComponent({
               compactVerticalDockForShortNarrow
                 ? "max-w-[7.25rem] overflow-hidden"
                 : "max-w-[calc(100%-4.25rem)]",
+              suppressHorizontalDockForPopover && "hidden",
               verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
               topOverlayOffsetClass,
             )}

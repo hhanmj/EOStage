@@ -517,6 +517,79 @@ test("NetworkProxySettingsTab rapid proxy mode toggle/revert (system -> direct -
   assert.equal(systemRadio.checked, true);
 });
 
+test("NetworkProxySettingsTab serializes writes across unmount/remount so an unmounted save-A never overwrites mount-B", async () => {
+  const fixture = createAccountSettingsFixture();
+  let backendState = {
+    ok: true as const,
+    proxy_enabled: true,
+    proxy_url: "",
+    cache_enabled: true,
+    cache_dir: "/tmp/cross-mount-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: true,
+    tianditu_token: "",
+  };
+  let releaseFirstSave: (() => void) | null = null;
+  const savedTokens: string[] = [];
+  let inFlightSaves = 0;
+  let maxConcurrentSaves = 0;
+
+  fixture.bridge.application.getNetworkSettings = async () => ({ ...backendState });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    inFlightSaves += 1;
+    maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
+    const rec = settings as unknown as Record<string, unknown>;
+    const tok = String(rec.tianditu_token ?? "");
+    savedTokens.push(tok);
+    if (savedTokens.length === 1) {
+      await new Promise<void>((resolve) => {
+        releaseFirstSave = resolve;
+      });
+    }
+    backendState = {
+      ok: true,
+      proxy_enabled: Boolean(rec.proxy_enabled),
+      proxy_url: String(rec.proxy_url ?? ""),
+      cache_enabled: Boolean(rec.cache_enabled),
+      cache_dir: String(rec.cache_dir ?? ""),
+      cache_limit_mb: Number(rec.cache_limit_mb ?? 2048),
+      asf_ssl_verify: Boolean(rec.asf_ssl_verify),
+      tianditu_token: tok,
+    };
+    inFlightSaves -= 1;
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  // Mount #1: save token-A and hold it in flight
+  const view1 = render(<NetworkProxySettingsTab />);
+  const input1 = (await view1.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
+  fireEvent.change(input1, { target: { value: "token-A" } });
+  fireEvent.click(view1.getByTestId("network-tianditu-save-btn"));
+  await waitFor(() => {
+    assert.deepEqual(savedTokens, ["token-A"]);
+  });
+
+  // Switch category / unmount Mount #1 while token-A save is still held, then mount #2 and save token-B
+  view1.unmount();
+  const view2 = render(<NetworkProxySettingsTab />);
+  const input2 = (await view2.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
+  fireEvent.change(input2, { target: { value: "token-B" } });
+  fireEvent.click(view2.getByTestId("network-tianditu-save-btn"));
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(savedTokens, ["token-A"], "token-B must queue behind in-flight token-A across mounts");
+  assert.equal(maxConcurrentSaves, 1);
+
+  releaseFirstSave?.();
+
+  await waitFor(() => {
+    assert.deepEqual(savedTokens, ["token-A", "token-B"]);
+  });
+  assert.equal(maxConcurrentSaves, 1);
+  assert.equal(backendState.tianditu_token, "token-B");
+});
+
 test("GEE card auto-fills Project ID from pasted Service Account JSON when #gee-project-id is blank", async () => {
   const fixture = createAccountSettingsFixture();
   const savedRequests: Record<string, unknown>[] = [];

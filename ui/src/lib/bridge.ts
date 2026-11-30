@@ -3685,6 +3685,18 @@ export async function getNetworkSettings(): Promise<NetworkSettings | ApiError> 
   return mockNetworkSettings;
 }
 
+let networkSettingsMutationQueue: Promise<unknown> = Promise.resolve();
+
+/** Serialize read-modify-write mutations to network-settings.json across all callers & mounts. */
+export function enqueueNetworkSettingsMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = networkSettingsMutationQueue.then(task, task);
+  networkSettingsMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 export async function saveNetworkSettings(
   settings: NetworkSettingsInput,
 ): Promise<NetworkSettings | ApiError> {

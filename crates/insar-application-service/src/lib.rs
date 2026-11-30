@@ -43,6 +43,10 @@ pub use optical_derived::{
 mod retry_fallback;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+
+static NETWORK_SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static NETWORK_SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 mod ui_smoke_support;
 mod unified_search;
 mod unified_sources;
@@ -5164,6 +5168,9 @@ impl ApplicationService {
     pub fn get_network_settings(
         &self,
     ) -> Result<ApplicationNetworkSettings, ApplicationServiceError> {
+        let _guard = NETWORK_SETTINGS_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.network_settings_path()?;
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -5192,6 +5199,9 @@ impl ApplicationService {
     ) -> Result<ApplicationNetworkSettings, ApplicationServiceError> {
         let settings = settings.clone();
         validate_network_settings(&settings)?;
+        let io_guard = NETWORK_SETTINGS_IO_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = self.network_settings_path()?;
         let parent = path
             .parent()
@@ -5200,7 +5210,11 @@ impl ApplicationService {
             .map_err(|_| invalid_request("network settings directory could not be prepared"))?;
         let bytes = serde_json::to_vec_pretty(&settings)
             .map_err(|_| invalid_request("network settings could not be serialized"))?;
-        let temporary = parent.join(format!(".network-settings-{}.tmp", std::process::id()));
+        let seq = NETWORK_SETTINGS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = parent.join(format!(
+            ".network-settings-{}-{seq}.tmp",
+            std::process::id()
+        ));
         std::fs::write(&temporary, bytes)
             .map_err(|_| invalid_request("network settings could not be written"))?;
         if let Err(rename_error) = std::fs::rename(&temporary, &path) {
@@ -5212,6 +5226,7 @@ impl ApplicationService {
                 ))
             })?;
         }
+        drop(io_guard);
         self.request_network_policy_apply();
         Ok(settings)
     }

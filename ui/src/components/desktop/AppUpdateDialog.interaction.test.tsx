@@ -433,4 +433,78 @@ test("DesktopTitlebar update pill reflects background auto-update busy and failu
   const v3DownloadBtn = dlgV3.getByTestId("update-dialog-download-btn") as HTMLButtonElement;
   assert.equal(v3DownloadBtn.disabled, true);
   assert.ok(!v3DownloadBtn.textContent?.includes("正在下载校验"));
+  dlgV3.unmount();
+});
+
+test("AppUpdateDialog standalone mode isolates completion status by version after background hiding", async () => {
+  let resolveDownload!: (val: {
+    downloaded_path: string;
+    sha256: string;
+    size_bytes: number;
+    launched: boolean;
+    install_strategy: string;
+    message_zh: string;
+  }) => void;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () =>
+        new Promise((resolve) => {
+          resolveDownload = resolve;
+        }),
+    },
+  });
+
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.0" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  await waitFor(() => assert.equal((view.getByTestId("update-dialog-later-btn") as HTMLButtonElement).textContent, "Hide to background"));
+
+  // Reopen for v0.3.0 while standalone v0.2.0 download is still in flight
+  view.rerender(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={false}
+        update={sampleUpdate({ latest_version: "v0.2.0" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  view.rerender(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.3.0" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  assert.equal((view.getByTestId("update-dialog-later-btn") as HTMLButtonElement).textContent, "Later");
+  await act(async () => {
+    resolveDownload({
+      downloaded_path: "/tmp/updates/0.2.0.dmg",
+      sha256: "a".repeat(64),
+      size_bytes: 52_000_000,
+      launched: true,
+      install_strategy: "macos_installer",
+      message_zh: "ok",
+    });
+  });
+
+  assert.equal(view.queryByTestId("update-dialog-status") === null, true);
 });

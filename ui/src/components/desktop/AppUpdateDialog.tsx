@@ -32,8 +32,9 @@ export interface AppUpdateDialogProps {
   onSkipVersion: (version: string) => void;
 }
 
-// Fallback single-flight guard when AppUpdateDialog is rendered standalone without controlled props.
-let standaloneDownloadInFlight = false;
+// Fallback version-scoped single-flight state when AppUpdateDialog is rendered standalone without controlled props.
+let standaloneDownloadingVersion: string | null = null;
+const standaloneStatusByVersion: Record<string, AppUpdateDialogStatusMessage> = {};
 
 export function AppUpdateDialog({
   open,
@@ -50,9 +51,12 @@ export function AppUpdateDialog({
   // Redline #4: Freeze an immutable snapshot when the dialog opens so background refreshes cannot mutate download targets mid-flow.
   const [frozenUpdate, setFrozenUpdate] = useState<AppUpdateCheckResultView | null>(null);
   const [autoInstall, setAutoInstall] = useState<boolean>(() => readAutoUpdateEnabled());
-  const [localDownloading, setLocalDownloading] = useState<boolean>(() => standaloneDownloadInFlight);
-  const [localStatusMessage, setLocalStatusMessage] =
-    useState<AppUpdateDialogStatusMessage | null>(null);
+  const [localDownloadingVer, setLocalDownloadingVer] = useState<string | null>(
+    () => standaloneDownloadingVersion,
+  );
+  const [localStatusByVersion, setLocalStatusByVersion] = useState<
+    Record<string, AppUpdateDialogStatusMessage>
+  >(() => ({ ...standaloneStatusByVersion }));
   const downloadGenRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -60,6 +64,7 @@ export function AppUpdateDialog({
   const activeVersionKey = normalizeVersionTag(activeSnapshot?.latest_version);
   const isControlledDownload = typeof onStartDownload === "function";
   const hasScopedDownloadingVersion = controlledDownloadingVersion !== undefined;
+  const activeStandaloneDownloadingVer = localDownloadingVer ?? standaloneDownloadingVersion;
   const effectiveDownloading = isControlledDownload
     ? hasScopedDownloadingVersion
       ? Boolean(
@@ -68,10 +73,10 @@ export function AppUpdateDialog({
             normalizeVersionTag(controlledDownloadingVersion) === activeVersionKey
         )
       : Boolean(controlledDownloading)
-    : localDownloading || standaloneDownloadInFlight;
+    : Boolean(activeStandaloneDownloadingVer && activeVersionKey && activeStandaloneDownloadingVer === activeVersionKey);
   const anyControlledDownloadInFlight = isControlledDownload
     ? Boolean(controlledDownloading || controlledDownloadingVersion)
-    : effectiveDownloading;
+    : Boolean(activeStandaloneDownloadingVer);
   const scopedVersionStatus =
     controlledStatusByVersion && activeVersionKey
       ? controlledStatusByVersion[activeVersionKey] ?? null
@@ -84,9 +89,12 @@ export function AppUpdateDialog({
       normalizeVersionTag(controlledStatusMessage.version) === activeVersionKey)
       ? controlledStatusMessage
       : null);
+  const scopedStandaloneStatus = activeVersionKey
+    ? (localStatusByVersion[activeVersionKey] ?? standaloneStatusByVersion[activeVersionKey] ?? null)
+    : null;
   const effectiveStatusMessage = isControlledDownload
     ? matchingControlledStatus
-    : localStatusMessage;
+    : scopedStandaloneStatus;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -107,19 +115,18 @@ export function AppUpdateDialog({
       setFrozenUpdate(update ? { ...update } : null);
       setAutoInstall(readAutoUpdateEnabled());
       if (!isControlledDownload) {
-        setLocalDownloading(standaloneDownloadInFlight);
-        setLocalStatusMessage(null);
+        setLocalDownloadingVer(standaloneDownloadingVersion);
+        setLocalStatusByVersion({ ...standaloneStatusByVersion });
       }
-      if (!standaloneDownloadInFlight) {
+      if (!standaloneDownloadingVersion) {
         downloadGenRef.current += 1;
       }
     } else {
-      if (!standaloneDownloadInFlight) {
+      if (!standaloneDownloadingVersion) {
         downloadGenRef.current += 1;
       }
       if (!isControlledDownload) {
-        setLocalDownloading(standaloneDownloadInFlight);
-        setLocalStatusMessage(null);
+        setLocalDownloadingVer(standaloneDownloadingVersion);
       }
     }
   }, [open, isControlledDownload]);
@@ -165,17 +172,22 @@ export function AppUpdateDialog({
       return;
     }
     if (canInstallInApp(activeSnapshot)) {
-      if (standaloneDownloadInFlight) {
-        setLocalStatusMessage({
+      const targetVersionKey = normalizeVersionTag(activeSnapshot.latest_version) || "__unknown__";
+      if (standaloneDownloadingVersion) {
+        const busyMsg: AppUpdateDialogStatusMessage = {
           kind: "error",
+          version: targetVersionKey,
           text: t("shell.appUpdate.alreadyInProgress"),
-        });
+        };
+        standaloneStatusByVersion[targetVersionKey] = busyMsg;
+        setLocalStatusByVersion({ ...standaloneStatusByVersion });
         return;
       }
       const gen = ++downloadGenRef.current;
-      standaloneDownloadInFlight = true;
-      setLocalDownloading(true);
-      setLocalStatusMessage(null);
+      standaloneDownloadingVersion = targetVersionKey;
+      delete standaloneStatusByVersion[targetVersionKey];
+      setLocalDownloadingVer(targetVersionKey);
+      setLocalStatusByVersion({ ...standaloneStatusByVersion });
       try {
         const res = await downloadAndApplyAppUpdate({
           version: activeSnapshot.latest_version!,
@@ -184,29 +196,33 @@ export function AppUpdateDialog({
           launch_after_download: true,
         });
         if (!mountedRef.current || downloadGenRef.current !== gen) return;
-        if (!res) {
-          setLocalStatusMessage({
-            kind: "error",
-            text: t("shell.appUpdate.downloadFailed"),
-          });
-          return;
-        }
-        setLocalStatusMessage({
-          kind: "success",
-          text: res.launched
-            ? t("shell.appUpdate.launchedSuccess")
-            : t("shell.appUpdate.downloadedFallback"),
-        });
+        const nextMsg: AppUpdateDialogStatusMessage = !res
+          ? {
+              kind: "error",
+              version: targetVersionKey,
+              text: t("shell.appUpdate.downloadFailed"),
+            }
+          : {
+              kind: "success",
+              version: targetVersionKey,
+              text: res.launched
+                ? t("shell.appUpdate.launchedSuccess")
+                : t("shell.appUpdate.downloadedFallback"),
+            };
+        standaloneStatusByVersion[targetVersionKey] = nextMsg;
+        setLocalStatusByVersion({ ...standaloneStatusByVersion });
       } catch {
         if (!mountedRef.current || downloadGenRef.current !== gen) return;
-        setLocalStatusMessage({
+        standaloneStatusByVersion[targetVersionKey] = {
           kind: "error",
+          version: targetVersionKey,
           text: t("shell.appUpdate.downloadFailed"),
-        });
+        };
+        setLocalStatusByVersion({ ...standaloneStatusByVersion });
       } finally {
-        standaloneDownloadInFlight = false;
+        standaloneDownloadingVersion = null;
         if (mountedRef.current) {
-          setLocalDownloading(false);
+          setLocalDownloadingVer(null);
         }
       }
       return;
