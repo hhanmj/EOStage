@@ -21,6 +21,7 @@ import { NetworkProxySettingsTab } from "@/shell/components/settings/NetworkProx
 import { ModelChannelsSettingsTab } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import { PerformanceUsageSettingsTab } from "@/shell/components/settings/PerformanceUsageSettingsTab";
 import { WorkStepsSettingsTab } from "@/shell/components/settings/WorkStepsSettingsTab";
+import { UpdateSettingsSection } from "@/shell/components/settings/UpdateSettingsSection";
 import { DiagnosticsSettingsSection } from "@/shell/components/settings/DiagnosticsSettingsSection";
 import {
   getBusySendPrefs,
@@ -556,7 +557,10 @@ export function SettingsModal({
               {/* Section 4：回复进行中发送新消息默认方式（排队等待 / 立即引导） */}
               <BusySendSettingsSection />
 
-              {/* Section 5：异常诊断与日志上报（默认关闭，仅脱敏记录） */}
+              {/* Section 5：软件自动下载与安装更新 */}
+              <UpdateSettingsSection />
+
+              {/* Section 6：异常诊断与日志上报（默认关闭，仅脱敏记录） */}
               <DiagnosticsSettingsSection />
             </div>
           )}

@@ -5,6 +5,7 @@ import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { act, waitFor } from "@testing-library/react";
 import { AboutEOStageModal } from "./AboutEOStageModal";
+import { SettingsModal } from "@/components/SettingsModal";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -100,14 +101,8 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   await waitFor(() => assert.equal(updateChecks, 1));
   assert.match(view.getByTestId("about-update-status").textContent || "", /v0\.2\.0/);
 
-  // Auto-update opt-in checkbox defaults unchecked and persists cleanly
-  const autoBox = view.getByTestId("about-auto-update-checkbox") as HTMLInputElement;
-  assert.equal(autoBox.checked, false);
-  fireEvent.click(autoBox);
-  assert.equal(autoBox.checked, true);
-  assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "1");
-  fireEvent.click(autoBox);
-  assert.equal(autoBox.checked, false);
+  // Auto-update opt-in checkbox was relocated out of AboutEOStageModal into General Settings
+  assert.equal(view.queryByTestId("about-auto-update-checkbox") === null, true);
 
   // Shortcuts toggle
   assert.equal(view.queryByTestId("about-shortcuts-list"), null);
@@ -250,4 +245,29 @@ test("AboutEOStageModal ignores explicit { stale: true } coordinated check resul
 
   // { stale: true } restores idle state cleanly (neither stuck checking nor showing updateUnsupported)
   assert.equal(view.queryByTestId("about-update-status"), null);
+});
+
+test("SettingsModal General Settings hosts the auto-download & install updates switch and persists cleanly", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+  window.localStorage.removeItem("eostage.update.autoDownloadInstall.v1");
+
+  const view = render(
+    <I18nProvider>
+      <SettingsModal open={true} onClose={() => {}} initialCategory="appearance" />
+    </I18nProvider>,
+  );
+
+  const section = await view.findByTestId("update-settings-section");
+  assert.ok(section);
+  const autoSwitch = view.getByTestId("settings-auto-update-switch");
+  assert.equal(autoSwitch.getAttribute("aria-checked"), "false");
+
+  fireEvent.click(autoSwitch);
+  assert.equal(autoSwitch.getAttribute("aria-checked"), "true");
+  assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "1");
+
+  fireEvent.click(autoSwitch);
+  assert.equal(autoSwitch.getAttribute("aria-checked"), "false");
+  assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "0");
 });

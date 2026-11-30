@@ -20,9 +20,6 @@ import {
   type AppUpdateCheckResultView,
   type CoordinatedUpdateCheckOutcome,
   isCoordinatedUpdateOutcome,
-  readAutoUpdateEnabled,
-  subscribeAutoUpdatePreferenceChanged,
-  writeAutoUpdateEnabled,
 } from "@/shell/api/appUpdateUi";
 
 export interface AboutEOStageModalProps {
@@ -76,7 +73,6 @@ export function AboutEOStageModal({
   const [docView, setDocView] = useState<LegalDocView>("about");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: "idle" });
-  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => readAutoUpdateEnabled());
   const [isDark, setIsDark] = useState(false);
   const modalMountedRef = useRef(true);
   const checkGenRef = useRef(0);
@@ -87,12 +83,6 @@ export function AboutEOStageModal({
       modalMountedRef.current = false;
       checkGenRef.current += 1;
     };
-  }, []);
-
-  useEffect(() => {
-    return subscribeAutoUpdatePreferenceChanged(() => {
-      setAutoUpdateEnabled(readAutoUpdateEnabled());
-    });
   }, []);
 
   useEffect(() => {
@@ -117,7 +107,6 @@ export function AboutEOStageModal({
     if (!open) return;
     setDocView("about");
     setUpdateState({ status: "idle" });
-    setAutoUpdateEnabled(readAutoUpdateEnabled());
     let cancelled = false;
     void getAppInfo()
       .then((info) => {
@@ -310,21 +299,6 @@ export function AboutEOStageModal({
                   <span>{t("shell.about.checkUpdate")}</span>
                 </button>
               </div>
-
-              <label className="flex items-center gap-2.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3.5 py-2 text-xs text-sp-text-secondary select-none cursor-pointer">
-                <input
-                  type="checkbox"
-                  data-testid="about-auto-update-checkbox"
-                  checked={autoUpdateEnabled}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setAutoUpdateEnabled(next);
-                    writeAutoUpdateEnabled(next);
-                  }}
-                  className="h-3.5 w-3.5 rounded border-sp-line accent-sp-accent cursor-pointer"
-                />
-                <span>{t("shell.appUpdate.autoInstallLabel")}</span>
-              </label>
 
               {updateState.status !== "idle" && updateState.message && (
                 <div

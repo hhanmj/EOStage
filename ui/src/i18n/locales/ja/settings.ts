@@ -144,6 +144,11 @@ export const settings: Messages["settings"] = {
     toolsEmpty: "ツール呼び出し記録はありません",
     toolCallsSummary: "{calls} 回 · 成功 {success} ({pct}%)",
   },
+  updates: {
+    title: "ソフトウェアアップデート",
+    autoDownloadTitle: "アップデートを自動的にダウンロードしてインストール",
+    autoDownloadDescription: "新しいバージョンを検出するとバックグラウンドでダウンロードし、インストーラーを起動します（既定ではオフ）。",
+  },
   diagnostics: {
     title: "異常診断とログ送信",
     description: "クラッシュや接続エラーの特定に役立ちます。すべての記録はローカルで匿名化保存され、有効化するまでネットワークへ送信されません",

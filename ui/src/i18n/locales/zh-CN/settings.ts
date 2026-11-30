@@ -155,6 +155,11 @@ export const settings = {
     toolsEmpty: "暂无工具调用记录",
     toolCallsSummary: "{calls} 次 · 成功 {success} ({pct}%)",
   },
+  updates: {
+    title: "软件更新",
+    autoDownloadTitle: "自动下载并安装更新",
+    autoDownloadDescription: "发现新版本时自动在后台下载并启动安装程序，默认关闭，开启前不会自动下载。",
+  },
   diagnostics: {
     title: "异常诊断与日志上报",
     description: "帮助定位软件崩溃或连接错误；所有记录先在本机脱敏保存，开启前不会向网络发送任何信息",

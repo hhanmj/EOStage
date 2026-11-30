@@ -144,6 +144,11 @@ export const settings: Messages["settings"] = {
     toolsEmpty: "No tool call records yet",
     toolCallsSummary: "{calls} calls · {success} succeeded ({pct}%)",
   },
+  updates: {
+    title: "Software Updates",
+    autoDownloadTitle: "Download and install updates automatically",
+    autoDownloadDescription: "Automatically download new releases in the background and launch the installer. Disabled by default.",
+  },
   diagnostics: {
     title: "Diagnostics & crash reporting",
     description: "Helps diagnose crashes or connection failures; all records are sanitized locally first and nothing is sent before you opt in",

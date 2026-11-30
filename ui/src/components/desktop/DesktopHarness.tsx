@@ -30,6 +30,10 @@ import { getTasks } from "@/shell/api";
 import { DesktopDownloadDrawer, StatusBadge } from "./DesktopDownloadDrawer";
 import { DesktopAgentWorkbench } from "./DesktopAgentWorkbench";
 import { AgentHistoryPage } from "./AgentHistoryPage";
+import { DesktopTitlebar } from "./DesktopTitlebar";
+import { AppUpdateDialog, type AppUpdateDialogStatusMessage } from "./AppUpdateDialog";
+import { AboutEOStageModal } from "./AboutEOStageModal";
+import type { AppUpdateCheckResultView } from "@/shell/api/appUpdateUi";
 import { InplaceLoginCard } from "@/shell/components/InplaceLoginCard";
 import { SettingsModal, type SettingsCategory } from "@/components/SettingsModal";
 import { TopCenterToastHost } from "@/components/ui/TopCenterToast";
@@ -62,12 +66,20 @@ export function DesktopHarness({
     if (t) return t === "dark";
     return false;
   });
-  const [scene, setScene] = useState<string>("all");
+  const [scene, setScene] = useState<string>(() => {
+    if (typeof window === "undefined") return "all";
+    const raw = window.location.hash.replace(/^#harness\??/, "");
+    return new URLSearchParams(raw).get("scene") || "all";
+  });
   const [taskCount, setTaskCount] = useState<number>(8);
   const [resultCount, setResultCount] = useState<number>(8);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [showInplaceLogin, setShowInplaceLogin] = useState(false);
   const [harnessSettingsCategory, setHarnessSettingsCategory] = useState<SettingsCategory | null>(null);
+  const [updateFlowMode, setUpdateFlowMode] = useState<"ready" | "downloading" | "installed" | "error">("ready");
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [aboutModalOpen, setAboutModalOpen] = useState(false);
+  const [skippedDemoVersion, setSkippedDemoVersion] = useState<string | null>(null);
   const [agentSubscene, setAgentSubscene] = useState<
     | "plan-pending"
     | "confirm-pending"
@@ -215,6 +227,194 @@ export function DesktopHarness({
     }));
   }, [resultCount, scene]);
 
+  const sampleAvailableUpdate = useMemo<AppUpdateCheckResultView>(
+    () => ({
+      current_version: "0.1.0-beta.1",
+      latest_version: "0.2.0-beta.1",
+      has_update: skippedDemoVersion !== "0.2.0-beta.1",
+      release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
+      published_at: "2026-12-05T10:00:00Z",
+      installer_asset_name: "EOStage_0.2.0-beta.1_universal.dmg",
+      installer_download_url:
+        "https://github.com/hhanmj/EOStage/releases/download/v0.2.0-beta.1/EOStage_0.2.0-beta.1_universal.dmg",
+      installer_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      installer_size_bytes: 58_400_000,
+      install_strategy: "macos_dmg_mount",
+      checked_at: "2026-11-30T06:20:00Z",
+      status: "update_available",
+      message_zh: "发现新版本 v0.2.0-beta.1",
+      release_notes: [
+        "### 新功能",
+        "- 地图支持 Google/ArcGIS 最高 21 级超清放大及缩小时父级瓦片流畅预热",
+        "- 新增天地图地形与注记、EOX 哨兵二号无云年度影像与 NASA Blue Marble 底图",
+        "- 设置中心「通用设置」新增「自动下载并安装更新」开关与全局状态同步",
+        "",
+        "### 问题修复",
+        "- 修复快速切换网络代理或保存天地图 Key 时互相覆盖的问题",
+        "- 优化关于弹窗与检索条件栏布局，去除冗余信息并支持完整文本悬浮提示",
+      ].join("\n"),
+    }),
+    [skippedDemoVersion],
+  );
+
+  const sampleUpdateStatusMessage = useMemo<AppUpdateDialogStatusMessage | null>(() => {
+    if (updateFlowMode === "installed") {
+      return {
+        kind: "success",
+        version: "0.2.0-beta.1",
+        text: "安装包校验通过并已启动安装向导，完成覆盖或重启安装后即可体验新版本。",
+      };
+    }
+    if (updateFlowMode === "error") {
+      return {
+        kind: "error",
+        version: "0.2.0-beta.1",
+        text: "安装包下载超时或校验未通过，可重试下载或前往发布页手动安装。",
+      };
+    }
+    return null;
+  }, [updateFlowMode]);
+
+  if (scene === "update-flow") {
+    return (
+      <div
+        className={cn(
+          "sp-modern min-h-screen w-full bg-sp-canvas text-sp-text flex flex-col select-none",
+          isDark && "dark",
+        )}
+      >
+        <DesktopTitlebar
+          activeRoute="workbench"
+          contextSubtitle="更新样式与交互预览（v0.1.0-beta.1 -> v0.2.0-beta.1）"
+          availableUpdate={sampleAvailableUpdate}
+          updateInstallBusy={updateFlowMode === "downloading"}
+          updateInstallStatus={sampleUpdateStatusMessage}
+          onOpenUpdateDialog={() => setUpdateDialogOpen(true)}
+        />
+
+        <main className="mx-auto w-full max-w-4xl flex-1 px-6 py-8 space-y-6">
+          <div className="rounded-card border border-sp-line bg-sp-card p-6 shadow-card space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="text-lg font-bold text-sp-text m-0">
+                  EOStage 桌面端软件更新流程与界面样式预览
+                </h1>
+                <p className="mt-1 text-xs text-sp-text-secondary">
+                  将鼠标悬浮在顶部绿色「更新」徽章上查看更新日志；点击徽章打开更新安装弹窗，或点击下方按钮体验各个状态。
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="update-flow-theme-btn"
+                onClick={toggleDark}
+                className="eo-settings-btn-secondary inline-flex items-center gap-1.5"
+              >
+                {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+                <span>{isDark ? "切换浅色主题" : "切换深色主题"}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 pt-2">
+              <button
+                type="button"
+                data-testid="update-flow-state-ready-btn"
+                onClick={() => {
+                  setSkippedDemoVersion(null);
+                  setUpdateFlowMode("ready");
+                  setUpdateDialogOpen(true);
+                }}
+                className="eo-settings-btn-primary justify-center"
+              >
+                预览弹窗：发现新版本
+              </button>
+              <button
+                type="button"
+                data-testid="update-flow-state-downloading-btn"
+                onClick={() => {
+                  setSkippedDemoVersion(null);
+                  setUpdateFlowMode("downloading");
+                  setUpdateDialogOpen(true);
+                }}
+                className="eo-settings-btn-secondary justify-center"
+              >
+                预览状态：下载并校验中
+              </button>
+              <button
+                type="button"
+                data-testid="update-flow-state-installed-btn"
+                onClick={() => {
+                  setSkippedDemoVersion(null);
+                  setUpdateFlowMode("installed");
+                  setUpdateDialogOpen(true);
+                }}
+                className="eo-settings-btn-secondary justify-center"
+              >
+                预览状态：已拉起安装程序
+              </button>
+              <button
+                type="button"
+                data-testid="update-flow-state-error-btn"
+                onClick={() => {
+                  setSkippedDemoVersion(null);
+                  setUpdateFlowMode("error");
+                  setUpdateDialogOpen(true);
+                }}
+                className="eo-settings-btn-secondary justify-center"
+              >
+                预览状态：下载/校验失败（红标）
+              </button>
+              <button
+                type="button"
+                data-testid="update-flow-open-settings-btn"
+                onClick={() => setHarnessSettingsCategory("appearance")}
+                className="eo-settings-btn-secondary justify-center"
+              >
+                打开「通用设置」（自动更新开关）
+              </button>
+              <button
+                type="button"
+                data-testid="update-flow-open-about-btn"
+                onClick={() => setAboutModalOpen(true)}
+                className="eo-settings-btn-secondary justify-center"
+              >
+                打开「关于 EOStage」（精简布局）
+              </button>
+            </div>
+          </div>
+        </main>
+
+        <AppUpdateDialog
+          open={updateDialogOpen}
+          update={sampleAvailableUpdate}
+          downloading={updateFlowMode === "downloading"}
+          downloadingVersion={updateFlowMode === "downloading" ? "0.2.0-beta.1" : null}
+          statusMessage={sampleUpdateStatusMessage}
+          onStartDownload={async () => {
+            setUpdateFlowMode("downloading");
+          }}
+          onClose={() => setUpdateDialogOpen(false)}
+          onSkipVersion={(ver) => {
+            setSkippedDemoVersion(ver);
+            setUpdateDialogOpen(false);
+          }}
+        />
+
+        <AboutEOStageModal
+          open={aboutModalOpen}
+          onClose={() => setAboutModalOpen(false)}
+          onCheckAppUpdate={async () => sampleAvailableUpdate}
+        />
+
+        <SettingsModal
+          open={harnessSettingsCategory !== null}
+          onClose={() => setHarnessSettingsCategory(null)}
+          initialCategory={harnessSettingsCategory || "appearance"}
+        />
+        <TopCenterToastHost />
+      </div>
+    );
+  }
+
   return (
     <div
       className={cn(
@@ -249,6 +449,7 @@ export function DesktopHarness({
               { id: "slice4", label: t("shell.harness.scenes.slice4") },
               { id: "slice5", label: t("shell.harness.scenes.slice5") },
               { id: "w52-history", label: t("shell.harness.scenes.history") },
+              { id: "update-flow", label: "更新流程" },
             ].map((item) => (
               <button
                 key={item.id}

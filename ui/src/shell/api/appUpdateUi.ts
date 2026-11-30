@@ -129,7 +129,9 @@ export function readAutoUpdateEnabled(storage?: SimpleStorage | null): boolean {
 
 export function notifyAutoUpdatePreferenceChanged(): void {
   if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(AUTO_UPDATE_PREF_EVENT));
+    const EventCtor =
+      typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+    window.dispatchEvent(new EventCtor(AUTO_UPDATE_PREF_EVENT));
   }
 }
 
