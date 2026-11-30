@@ -1189,11 +1189,30 @@ fn apply_geodata_client_proxy(
 }
 
 fn apply_geodata_client_proxy_for_url(
-    mut builder: reqwest::blocking::ClientBuilder,
+    builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     target_url: Option<&reqwest::Url>,
     honor_loopback: bool,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String> {
+    apply_geodata_client_proxy_for_url_with(
+        builder,
+        app_data_dir,
+        target_url,
+        honor_loopback,
+        has_ambient_proxy_env,
+    )
+}
+
+fn apply_geodata_client_proxy_for_url_with<F>(
+    mut builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    target_url: Option<&reqwest::Url>,
+    honor_loopback: bool,
+    ambient_env_fn: F,
+) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
+where
+    F: FnOnce() -> bool,
+{
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
     let mut force_direct = loopback_tls_bypass;
@@ -1245,57 +1264,50 @@ fn apply_geodata_client_proxy_for_url(
         builder = builder.tls_built_in_root_certs(false);
     }
 
-    // Always disable implicit reqwest env/OS proxy fallback and attach an explicit per-URL proxy
-    // so `using_proxy` accurately reflects whether THIS URL routes via a proxy or directly.
-    builder = builder.no_proxy();
     let mut using_proxy = false;
-    if !force_direct {
-        if let Some(proxy_url) = manual_proxy_url {
-            let proxy = reqwest::Proxy::all(&proxy_url)
-                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-            builder = builder.proxy(proxy);
-            using_proxy = true;
-        } else if let Some(url) = target_url {
-            let scheme = url.scheme();
-            let host = url.host_str().unwrap_or("");
-            let port = url.port_or_known_default().unwrap_or(443);
-            match resolve_geodata_env_proxy_with_lookup(scheme, host, port, |k| {
-                std::env::var(k).ok()
-            }) {
-                GeodataEnvProxy::Use(proxy_url) => {
-                    if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-                        builder = builder.proxy(proxy);
-                        using_proxy = true;
-                    }
-                }
-                GeodataEnvProxy::Bypass => {}
-                GeodataEnvProxy::Unset => {
-                    if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port)
-                    {
-                        if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-                            builder = builder.proxy(proxy);
-                            using_proxy = true;
-                        }
-                    }
-                }
-            }
-        } else if !has_ambient_proxy_env() {
-            if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
-                if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-                    let proxy =
-                        proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+    if force_direct {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = manual_proxy_url {
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+        builder = builder.no_proxy().proxy(proxy);
+        using_proxy = true;
+    } else if let Some(url) = target_url {
+        builder = builder.no_proxy();
+        let scheme = url.scheme();
+        let host = url.host_str().unwrap_or("");
+        let port = url.port_or_known_default().unwrap_or(443);
+        match resolve_geodata_env_proxy_with_lookup(scheme, host, port, |k| std::env::var(k).ok()) {
+            GeodataEnvProxy::Use(proxy_url) => {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
                     builder = builder.proxy(proxy);
                     using_proxy = true;
                 }
             }
-        } else {
-            // Unscoped client with ambient env vars (e.g. Stac callers without fixed target host)
-            builder = reqwest::blocking::Client::builder();
-            if loopback_tls_bypass {
-                builder = builder.tls_built_in_root_certs(false);
+            GeodataEnvProxy::Bypass => {}
+            GeodataEnvProxy::Unset => {
+                if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
+                    if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
+                        builder = builder.proxy(proxy);
+                        using_proxy = true;
+                    }
+                }
             }
-            using_proxy = true;
         }
+    } else if ambient_env_fn() {
+        // Keep caller's Policy::none(), timeouts, user-agent, and reqwest ambient env/NO_PROXY routing intact.
+        using_proxy = true;
+    } else {
+        #[cfg(target_os = "macos")]
+        if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
+            if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+                using_proxy = true;
+            }
+        }
+        // On Windows/Linux without ambient proxy env, preserve caller builder + reqwest's built-in `system-proxy`.
     }
 
     Ok((builder, loopback_tls_bypass, using_proxy))
@@ -25782,6 +25794,47 @@ files = [\n\
             preview_proxy_err.contains("INVALID_PROXY_URL"),
             "got: {preview_proxy_err}"
         );
+
+        // 6. Unscoped client with ambient proxy preserves caller Policy::none(), timeout, and user-agent
+        fs::remove_file(root.join("network-settings.json")).unwrap();
+        let redir_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let (ua_tx, ua_rx) = std::sync::mpsc::channel();
+        let redir_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redir_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = ua_tx.send(req_txt);
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let ambient_builder = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(75))
+            .user_agent("EOStage-GeoDataTools/1.0");
+        let (ambient_builder, _, ambient_using_proxy) =
+            apply_geodata_client_proxy_for_url_with(ambient_builder, &root, None, false, || true)
+                .unwrap();
+        assert!(ambient_using_proxy);
+        let ambient_client = ambient_builder.build().unwrap();
+        let resp = ambient_client
+            .get(format!("http://{}/probe", redir_addr))
+            .send()
+            .expect("302 response returned directly without following redirect");
+        assert_eq!(resp.status().as_u16(), 302);
+        let raw_req = ua_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("user-agent: eostage-geodatatools/1.0"),
+            "missing custom user-agent: {raw_req}"
+        );
+        let _ = redir_srv.join();
 
         let _ = fs::remove_dir_all(&root);
     }

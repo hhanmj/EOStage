@@ -1239,13 +1239,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
         if (!res) {
           const failMsg = translate("shell.appUpdate.downloadFailed");
-          if (statusMatchesDisplayed) {
-            setUpdateInstallStatus({
-              version: targetVersion,
-              kind: "error",
-              text: failMsg,
-            });
-          }
+          setUpdateInstallStatus({
+            version: targetVersion,
+            kind: "error",
+            text: failMsg,
+          });
           if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
             emitTopToast({ tone: "danger", text: failMsg });
           }
@@ -1258,13 +1256,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const okMsg = res.launched
           ? translate("shell.appUpdate.launchedSuccess")
           : translate("shell.appUpdate.downloadedFallback");
-        if (statusMatchesDisplayed) {
-          setUpdateInstallStatus({
-            version: targetVersion,
-            kind: "success",
-            text: okMsg,
-          });
-        }
+        setUpdateInstallStatus({
+          version: targetVersion,
+          kind: "success",
+          text: okMsg,
+        });
         if (!updateDialogOpenRef.current && statusMatchesDisplayed) {
           emitTopToast({ tone: "success", text: okMsg });
         }
@@ -1273,13 +1269,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const displayedVer = latestUpdateVersionRef.current;
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
         const failMsg = translate("shell.appUpdate.downloadFailed");
-        if (statusMatchesDisplayed) {
-          setUpdateInstallStatus({
-            version: targetVersion,
-            kind: "error",
-            text: failMsg,
-          });
-        }
+        setUpdateInstallStatus({
+          version: targetVersion,
+          kind: "error",
+          text: failMsg,
+        });
         if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
           emitTopToast({ tone: "danger", text: failMsg });
         }
@@ -1311,6 +1305,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       setUpdateInstallStatus((prev) => {
         if (!prev) return null;
+        if (updateDialogOpenRef.current) return prev;
         if (!res.has_update || !res.latest_version) return null;
         return normalizeVersionTag(prev.version) ===
           normalizeVersionTag(res.latest_version)

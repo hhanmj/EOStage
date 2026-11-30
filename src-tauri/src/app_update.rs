@@ -483,8 +483,28 @@ where
     for key in keys {
         if let Some(val) = lookup(key) {
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return EnvProxyDecision::Use(trimmed.to_owned());
+            if trimmed.is_empty()
+                || trimmed
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            {
+                continue;
+            }
+            let normalized = if trimmed.contains("://") {
+                trimmed.to_owned()
+            } else {
+                format!("http://{trimmed}")
+            };
+            if let Ok(parsed) = reqwest::Url::parse(&normalized) {
+                let sch = parsed.scheme().to_ascii_lowercase();
+                if matches!(sch.as_str(), "http" | "https")
+                    && parsed
+                        .host_str()
+                        .map(str::trim)
+                        .is_some_and(|h| !h.is_empty())
+                {
+                    return EnvProxyDecision::Use(normalized);
+                }
             }
         }
     }
@@ -1610,16 +1630,79 @@ fn is_recognized_pe_overlay(overlay_head: &[u8], full_overlay_len: u64) -> bool 
         }
     }
 
-    // 4. ZIP self-extractor overlay
-    if overlay_head.len() >= 30 && &overlay_head[0..4] == b"PK\x03\x04" {
-        return true;
+    false
+}
+
+fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u64) -> bool {
+    if full_overlay_len < 30 + 46 + 22 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(overlay_start)).is_err() {
+        return false;
+    }
+    let mut lfh = [0u8; 30];
+    if f.read_exact(&mut lfh).is_err() || &lfh[0..4] != b"PK\x03\x04" {
+        return false;
+    }
+    let fname_len = u16::from_le_bytes([lfh[26], lfh[27]]) as u64;
+    let extra_len = u16::from_le_bytes([lfh[28], lfh[29]]) as u64;
+    if fname_len == 0
+        || 30u64
+            .checked_add(fname_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .is_none_or(|hdr_end| hdr_end > full_overlay_len - 22 - 46)
+    {
+        return false;
     }
 
-    // 5. Inno Setup overlay marker
-    if head.windows(10).any(|w| w == b"Inno Setup") {
-        return true;
+    let tail_len = full_overlay_len.min(65_535 + 22);
+    let tail_start = overlay_start + full_overlay_len - tail_len;
+    if f.seek(SeekFrom::Start(tail_start)).is_err() {
+        return false;
     }
-
+    let mut tail = vec![0u8; tail_len as usize];
+    if f.read_exact(&mut tail).is_err() || tail.len() < 22 {
+        return false;
+    }
+    for pos in (0..=(tail.len() - 22)).rev() {
+        if &tail[pos..pos + 4] != b"PK\x05\x06" {
+            continue;
+        }
+        let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+        if pos + 22 + comment_len != tail.len() {
+            continue;
+        }
+        let total_entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
+        let cd_size = u32::from_le_bytes([
+            tail[pos + 12],
+            tail[pos + 13],
+            tail[pos + 14],
+            tail[pos + 15],
+        ]) as u64;
+        let cd_offset = u32::from_le_bytes([
+            tail[pos + 16],
+            tail[pos + 17],
+            tail[pos + 18],
+            tail[pos + 19],
+        ]) as u64;
+        let eocd_rel_off = (tail_start - overlay_start) + pos as u64;
+        if total_entries == 0
+            || cd_size < 46
+            || cd_offset
+                .checked_add(cd_size)
+                .is_none_or(|cd_end| cd_end > eocd_rel_off)
+        {
+            return false;
+        }
+        if f.seek(SeekFrom::Start(overlay_start + cd_offset)).is_err() {
+            return false;
+        }
+        let mut cd_sig = [0u8; 4];
+        if f.read_exact(&mut cd_sig).is_err() {
+            return false;
+        }
+        return &cd_sig == b"PK\x01\x02";
+    }
     false
 }
 
@@ -1887,7 +1970,10 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     let mut overlay_head = vec![0u8; overlay_head_len];
     f.read_exact(&mut overlay_head)
         .map_err(|_| "INSTALLER_INVALID_EXE: 读取安装包附加区失败".to_owned())?;
-    if !is_recognized_pe_overlay(&overlay_head, full_overlay_len) {
+    if !is_recognized_pe_overlay(&overlay_head, full_overlay_len)
+        && !(overlay_head.starts_with(b"PK\x03\x04")
+            && is_valid_zip_pe_overlay(f, max_raw_end, full_overlay_len))
+    {
         return Err("INSTALLER_INVALID_EXE: .exe 附加区非有效安装程序载荷结构".to_owned());
     }
 
@@ -2170,7 +2256,8 @@ fn validate_msi_cfb_structure(f: &mut File, file_len: u64) -> Result<(), String>
                 return Err("INSTALLER_INVALID_MSI: _StringPool 扩展字符串长度为 0".to_owned());
             }
             off += 8;
-            pool_entries += 2;
+            // Extended MSI strings occupy two 4-byte physical slots but consume ONE logical string ID.
+            pool_entries += 1;
             ext_len
         } else {
             off += 4;
@@ -5069,5 +5156,165 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             parse_windows_registry_proxy_output(win_socks_only, "https", "github.com", 443),
             None
         );
+
+        // 8. Unsupported SOCKS env proxy is skipped so valid fallback HTTP_PROXY remains reachable
+        let fallback_http =
+            resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |k| match k {
+                "ALL_PROXY" => Some("socks5h://127.0.0.1:1080".to_owned()),
+                "HTTP_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
+                _ => None,
+            });
+        assert_eq!(
+            fallback_http,
+            EnvProxyDecision::Use("http://127.0.0.1:7890".to_owned())
+        );
+
+        // 9. MSI extended strings consume 1 logical string ID (not 2) in _StringPool
+        {
+            let make_ext_msi = |table_ref_id: u16| -> Vec<u8> {
+                let cursor = std::io::Cursor::new(Vec::new());
+                let mut comp = cfb::CompoundFile::create(cursor).unwrap();
+                comp.create_stream("/\u{0005}SummaryInformation")
+                    .unwrap()
+                    .write_all(&build_valid_msi_summary_stream())
+                    .unwrap();
+                // 4B header + 8B extended string (id 1, len=8) + 4B normal string (id 2, len=4)
+                let mut pool = vec![0u8; 16];
+                pool[4..6].copy_from_slice(&0u16.to_le_bytes()); // lo = 0 -> extended
+                pool[6..8].copy_from_slice(&1u16.to_le_bytes()); // refs = 1
+                pool[8..12].copy_from_slice(&8u32.to_le_bytes()); // ext_len = 8
+                pool[12..14].copy_from_slice(&4u16.to_le_bytes()); // id 2 len = 4
+                pool[14..16].copy_from_slice(&1u16.to_le_bytes()); // refs = 1
+                let str_data = b"PropertyName".to_vec(); // 8 + 4 = 12 bytes
+                let tables = table_ref_id.to_le_bytes().to_vec();
+                let mut cols = [0u8; 8];
+                cols[0..2].copy_from_slice(&1u16.to_le_bytes());
+                cols[2..4].copy_from_slice(&0x8001u16.to_le_bytes());
+                cols[4..6].copy_from_slice(&2u16.to_le_bytes());
+                cols[6..8].copy_from_slice(&0x8F00u16.to_le_bytes());
+                for (name, bytes) in [
+                    ("_StringPool", pool),
+                    ("_StringData", str_data),
+                    ("_Tables", tables),
+                    ("_Columns", cols.to_vec()),
+                ] {
+                    comp.create_stream(format!("/{}", encode_msi_stream_name(name)))
+                        .unwrap()
+                        .write_all(&bytes)
+                        .unwrap();
+                }
+                comp.flush().unwrap();
+                let mut raw = comp.into_inner().into_inner();
+                let sshift = u16::from_le_bytes([raw[30], raw[31]]);
+                let ssize = 1usize << sshift;
+                let fdir = u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]) as usize;
+                let doff = (1 + fdir) * ssize;
+                let clsid: [u8; 16] = [
+                    0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x46,
+                ];
+                raw[doff + 80..doff + 96].copy_from_slice(&clsid);
+                raw
+            };
+            let bad_ext_raw = make_ext_msi(3); // Only 2 logical string IDs exist!
+            let bad_ext_path = tmp.path().join("ext_bad_id3.msi");
+            fs::write(&bad_ext_path, &bad_ext_raw).unwrap();
+            let mut f = File::open(&bad_ext_path).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                bad_ext_raw.len() as u64,
+                "bad.msi"
+            )
+            .is_err());
+
+            let good_ext_raw = make_ext_msi(1);
+            let good_ext_path = tmp.path().join("ext_good_id1.msi");
+            fs::write(&good_ext_path, &good_ext_raw).unwrap();
+            let mut f = File::open(&good_ext_path).unwrap();
+            validate_installer_binary_structure(&mut f, good_ext_raw.len() as u64, "good.msi")
+                .expect("extended MSI string with logical IDs 1..=2 must pass");
+        }
+
+        // 10. PE overlays must not pass on marker bytes alone (bare PK\\x03\\x04 and Inno Setup string rejected; real ZIP EOCD+CD accepted)
+        {
+            let pe_hdr_len = headers_size + sec_size;
+            let mut bare_pk = vec![0u8; pe_hdr_len + 64];
+            bare_pk[..pe_hdr_len].copy_from_slice(&base_pe[..pe_hdr_len]);
+            bare_pk[pe_hdr_len..pe_hdr_len + 4].copy_from_slice(b"PK\x03\x04");
+            let p_bare_pk = tmp.path().join("bare_pk.exe");
+            fs::write(&p_bare_pk, &bare_pk).unwrap();
+            let mut f = File::open(&p_bare_pk).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, bare_pk.len() as u64, "bad.exe")
+                    .is_err()
+            );
+
+            let mut bare_inno = vec![0u8; pe_hdr_len + 64];
+            bare_inno[..pe_hdr_len].copy_from_slice(&base_pe[..pe_hdr_len]);
+            bare_inno[pe_hdr_len..pe_hdr_len + 10].copy_from_slice(b"Inno Setup");
+            let p_bare_inno = tmp.path().join("bare_inno.exe");
+            fs::write(&p_bare_inno, &bare_inno).unwrap();
+            let mut f = File::open(&p_bare_inno).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, bare_inno.len() as u64, "bad.exe")
+                    .is_err()
+            );
+
+            // Real minimal ZIP overlay (LFH "a.bin" + CD header + EOCD)
+            let fname = b"a.bin";
+            let payload = b"hi";
+            let mut zip_ov = Vec::new();
+            // LFH (30 + 5)
+            zip_ov.extend_from_slice(b"PK\x03\x04");
+            zip_ov.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            zip_ov.extend_from_slice(&0u16.to_le_bytes()); // flags
+            zip_ov.extend_from_slice(&0u16.to_le_bytes()); // method
+            zip_ov.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            zip_ov.extend_from_slice(&0u32.to_le_bytes()); // crc
+            zip_ov.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // comp
+            zip_ov.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // uncomp
+            zip_ov.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(fname);
+            zip_ov.extend_from_slice(payload);
+            let cd_off = zip_ov.len() as u32;
+            // CD entry (46 + 5)
+            zip_ov.extend_from_slice(b"PK\x01\x02");
+            zip_ov.extend_from_slice(&20u16.to_le_bytes());
+            zip_ov.extend_from_slice(&20u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u32.to_le_bytes());
+            zip_ov.extend_from_slice(&0u32.to_le_bytes());
+            zip_ov.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip_ov.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip_ov.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u32.to_le_bytes());
+            zip_ov.extend_from_slice(&0u32.to_le_bytes());
+            zip_ov.extend_from_slice(fname);
+            let cd_size = (zip_ov.len() as u32) - cd_off;
+            // EOCD (22)
+            zip_ov.extend_from_slice(b"PK\x05\x06");
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+            zip_ov.extend_from_slice(&1u16.to_le_bytes());
+            zip_ov.extend_from_slice(&1u16.to_le_bytes());
+            zip_ov.extend_from_slice(&cd_size.to_le_bytes());
+            zip_ov.extend_from_slice(&cd_off.to_le_bytes());
+            zip_ov.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut pe_zip = Vec::with_capacity(pe_hdr_len + zip_ov.len());
+            pe_zip.extend_from_slice(&base_pe[..pe_hdr_len]);
+            pe_zip.extend_from_slice(&zip_ov);
+            let p_good_zip = tmp.path().join("good_zip.exe");
+            fs::write(&p_good_zip, &pe_zip).unwrap();
+            let mut f = File::open(&p_good_zip).unwrap();
+            validate_installer_binary_structure(&mut f, pe_zip.len() as u64, "good_zip.exe")
+                .expect("PE with valid ZIP EOCD+CD overlay must pass");
+        }
     }
 }
