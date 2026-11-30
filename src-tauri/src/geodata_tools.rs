@@ -988,6 +988,17 @@ fn parse_macos_scutil_proxy_for_host(
     host: &str,
     port: u16,
 ) -> Option<String> {
+    parse_macos_scutil_proxy_for_host_inner(raw, scheme, host, port, true)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_scutil_proxy_for_host_inner(
+    raw: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    apply_exceptions: bool,
+) -> Option<String> {
     let mut http_enable = false;
     let mut http_host = String::new();
     let mut http_port = String::new();
@@ -1031,7 +1042,10 @@ fn parse_macos_scutil_proxy_for_host(
             _ => {}
         }
     }
-    if !exceptions.is_empty() && matches_geodata_no_proxy(&exceptions.join(","), host, port) {
+    if apply_exceptions
+        && !exceptions.is_empty()
+        && matches_geodata_no_proxy(&exceptions.join(","), host, port)
+    {
         return None;
     }
     if scheme.eq_ignore_ascii_case("https") {
@@ -1138,6 +1152,17 @@ fn parse_windows_registry_proxy_for_url(
     host: &str,
     port: u16,
 ) -> Option<String> {
+    parse_windows_registry_proxy_for_url_inner(raw, scheme, host, port, true)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_registry_proxy_for_url_inner(
+    raw: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    apply_override: bool,
+) -> Option<String> {
     let mut enabled = false;
     let mut server = String::new();
     let mut override_raw = String::new();
@@ -1162,7 +1187,8 @@ fn parse_windows_registry_proxy_for_url(
     if !enabled || server.is_empty() {
         return None;
     }
-    if !override_raw.trim().is_empty()
+    if apply_override
+        && !override_raw.trim().is_empty()
         && matches_windows_proxy_override(&override_raw, scheme, host, port)
     {
         return None;
@@ -1239,8 +1265,8 @@ fn resolve_os_system_proxy_for_url(scheme: &str, host: &str, port: u16) -> Optio
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn build_windows_registry_custom_proxy(reg_txt: String) -> Option<reqwest::Proxy> {
-    if parse_windows_registry_proxy_for_url(&reg_txt, "https", "example.com", 443).is_none()
-        && parse_windows_registry_proxy_for_url(&reg_txt, "http", "example.com", 80).is_none()
+    if parse_windows_registry_proxy_for_url_inner(&reg_txt, "https", "", 443, false).is_none()
+        && parse_windows_registry_proxy_for_url_inner(&reg_txt, "http", "", 80, false).is_none()
     {
         return None;
     }
@@ -1262,8 +1288,8 @@ fn build_windows_registry_custom_proxy(reg_txt: String) -> Option<reqwest::Proxy
 
 #[cfg(target_os = "macos")]
 fn build_macos_scutil_custom_proxy(scutil_txt: String) -> Option<reqwest::Proxy> {
-    if parse_macos_scutil_proxy_for_host(&scutil_txt, "https", "example.com", 443).is_none()
-        && parse_macos_scutil_proxy_for_host(&scutil_txt, "http", "example.com", 80).is_none()
+    if parse_macos_scutil_proxy_for_host_inner(&scutil_txt, "https", "", 443, false).is_none()
+        && parse_macos_scutil_proxy_for_host_inner(&scutil_txt, "http", "", 80, false).is_none()
     {
         return None;
     }
@@ -26055,6 +26081,50 @@ files = [\n\
             "missing custom user-agent: {proxied_raw}"
         );
         let _ = win_proxy_srv.join();
+
+        // 8. Bypass rules matching *.com / <local> never suppress custom proxy availability for .gov/.org targets
+        let com_bypass_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let com_bypass_addr = com_bypass_listener.local_addr().unwrap();
+        let (com_tx, com_rx) = std::sync::mpsc::channel();
+        let com_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = com_bypass_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let _ = com_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let com_bypass_reg = format!(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http={com_bypass_addr};https=127.0.0.1:1\n    ProxyOverride    REG_SZ    *.com;<local>\n"
+        );
+        let gov_custom = build_windows_registry_custom_proxy(com_bypass_reg)
+            .expect("ProxyOverride=*.com must not disable custom proxy for .gov targets");
+        let gov_client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .proxy(gov_custom)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let gov_resp = gov_client
+            .get("http://earthquake.usgs.gov/ping")
+            .send()
+            .expect("non-.com target routes through proxy despite *.com override");
+        assert_eq!(gov_resp.status().as_u16(), 200);
+        let gov_raw = com_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(gov_raw.contains("earthquake.usgs.gov/ping"));
+        let _ = com_srv.join();
+
+        #[cfg(target_os = "macos")]
+        {
+            let mac_com_bypass = "ExceptionsList : {\n 0 : *.com\n}\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\n";
+            assert!(
+                build_macos_scutil_custom_proxy(mac_com_bypass.to_owned()).is_some(),
+                "ExceptionsList=*.com must not drop scutil custom proxy for non-.com hosts"
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

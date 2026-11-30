@@ -1665,10 +1665,37 @@ fn is_recognized_pe_overlay(overlay_head: &[u8], full_overlay_len: u64) -> bool 
     if overlay_head.len() < 16 || full_overlay_len < overlay_head.len() as u64 {
         return false;
     }
+
+    // Container formats with magic at offset 0 must not fall through to an embedded NSIS scan.
+    if overlay_head.starts_with(b"MSCF") {
+        if overlay_head.len() < 36 {
+            return false;
+        }
+        let cb_cabinet = u32::from_le_bytes([
+            overlay_head[8],
+            overlay_head[9],
+            overlay_head[10],
+            overlay_head[11],
+        ]) as u64;
+        return cb_cabinet >= 36 && cb_cabinet <= full_overlay_len;
+    }
+    if overlay_head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        if overlay_head.len() < 32 {
+            return false;
+        }
+        let next_hdr_off = u64::from_le_bytes(overlay_head[12..20].try_into().unwrap_or([0; 8]));
+        let next_hdr_sz = u64::from_le_bytes(overlay_head[20..28].try_into().unwrap_or([0; 8]));
+        return next_hdr_sz > 0
+            && 32u64
+                .checked_add(next_hdr_off)
+                .and_then(|v| v.checked_add(next_hdr_sz))
+                .is_some_and(|end| end <= full_overlay_len);
+    }
+
     let scan_len = overlay_head.len().min(64 * 1024);
     let head = &overlay_head[..scan_len];
 
-    // 1. NSIS FirstHeader: flags(4) + DEADBEEF(4) + "NullsoftInst"(12) + header_size(4) + archive_size(4)
+    // NSIS FirstHeader: flags(4) + DEADBEEF(4) + "NullsoftInst"(12) + header_size(4) + archive_size(4)
     if head.len() >= 28 {
         for pos in 0..=(head.len() - 28) {
             if &head[pos + 4..pos + 20] == b"\xEF\xBE\xAD\xDENullsoftInst" {
@@ -1689,33 +1716,6 @@ fn is_recognized_pe_overlay(overlay_head: &[u8], full_overlay_len: u64) -> bool 
                     return true;
                 }
             }
-        }
-    }
-
-    // 2. Microsoft Cabinet ("MSCF") SFX overlay
-    if overlay_head.len() >= 36 && &overlay_head[0..4] == b"MSCF" {
-        let cb_cabinet = u32::from_le_bytes([
-            overlay_head[8],
-            overlay_head[9],
-            overlay_head[10],
-            overlay_head[11],
-        ]) as u64;
-        if cb_cabinet >= 36 && cb_cabinet <= full_overlay_len {
-            return true;
-        }
-    }
-
-    // 3. 7-Zip SFX ("7z\xBC\xAF\x27\x1C") header
-    if overlay_head.len() >= 32 && overlay_head[0..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
-        let next_hdr_off = u64::from_le_bytes(overlay_head[12..20].try_into().unwrap_or([0; 8]));
-        let next_hdr_sz = u64::from_le_bytes(overlay_head[20..28].try_into().unwrap_or([0; 8]));
-        if next_hdr_sz > 0
-            && 32u64
-                .checked_add(next_hdr_off)
-                .and_then(|v| v.checked_add(next_hdr_sz))
-                .is_some_and(|end| end <= full_overlay_len)
-        {
-            return true;
         }
     }
 
@@ -2184,10 +2184,11 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     let mut overlay_head = vec![0u8; overlay_head_len];
     f.read_exact(&mut overlay_head)
         .map_err(|_| "INSTALLER_INVALID_EXE: 读取安装包附加区失败".to_owned())?;
-    if !is_recognized_pe_overlay(&overlay_head, full_overlay_len)
-        && !(overlay_head.starts_with(b"PK\x03\x04")
-            && is_valid_zip_pe_overlay(f, max_raw_end, full_overlay_len))
-    {
+    if overlay_head.starts_with(b"PK\x03\x04") {
+        if !is_valid_zip_pe_overlay(f, max_raw_end, full_overlay_len) {
+            return Err("INSTALLER_INVALID_EXE: .exe ZIP 附加区结构校验失败".to_owned());
+        }
+    } else if !is_recognized_pe_overlay(&overlay_head, full_overlay_len) {
         return Err("INSTALLER_INVALID_EXE: .exe 附加区非有效安装程序载荷结构".to_owned());
     }
 
@@ -5618,6 +5619,62 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 validate_installer_binary_structure(&mut f, bit3_zip.len() as u64, "bit3.exe")
                     .is_err()
             );
+
+            // Malformed ZIP containing embedded NSIS header inside stored payload with CD disk_start=1 must be rejected strictly
+            let nsis_payload = build_nsis_overlay(64);
+            let mut smuggled_zip = Vec::new();
+            smuggled_zip.extend_from_slice(b"PK\x03\x04");
+            smuggled_zip.extend_from_slice(&20u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(&(nsis_payload.len() as u32).to_le_bytes());
+            smuggled_zip.extend_from_slice(&(nsis_payload.len() as u32).to_le_bytes());
+            smuggled_zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(fname);
+            smuggled_zip.extend_from_slice(&nsis_payload);
+            let smuggled_cd_off = smuggled_zip.len() as u32;
+            smuggled_zip.extend_from_slice(b"PK\x01\x02");
+            smuggled_zip.extend_from_slice(&20u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&20u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(&(nsis_payload.len() as u32).to_le_bytes());
+            smuggled_zip.extend_from_slice(&(nsis_payload.len() as u32).to_le_bytes());
+            smuggled_zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&1u16.to_le_bytes()); // disk_start = 1 (invalid!)
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u32.to_le_bytes());
+            smuggled_zip.extend_from_slice(fname);
+            let smuggled_cd_size = (smuggled_zip.len() as u32) - smuggled_cd_off;
+            smuggled_zip.extend_from_slice(b"PK\x05\x06");
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&1u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&1u16.to_le_bytes());
+            smuggled_zip.extend_from_slice(&smuggled_cd_size.to_le_bytes());
+            smuggled_zip.extend_from_slice(&smuggled_cd_off.to_le_bytes());
+            smuggled_zip.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut pe_smuggled = Vec::with_capacity(pe_hdr_len + smuggled_zip.len());
+            pe_smuggled.extend_from_slice(&base_pe[..pe_hdr_len]);
+            pe_smuggled.extend_from_slice(&smuggled_zip);
+            let p_smuggled = tmp.path().join("smuggled_zip.exe");
+            fs::write(&p_smuggled, &pe_smuggled).unwrap();
+            let mut f = File::open(&p_smuggled).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                pe_smuggled.len() as u64,
+                "smuggled.exe"
+            )
+            .is_err());
         }
     }
 }
