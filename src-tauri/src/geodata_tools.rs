@@ -1681,24 +1681,299 @@ pub(crate) fn is_tianditu_host(raw_url: &str) -> bool {
     host == "tianditu.gov.cn" || host.ends_with(".tianditu.gov.cn")
 }
 
+fn validate_png_tile_structure(bytes: &[u8]) -> bool {
+    use flate2::read::ZlibDecoder;
+    use flate2::Crc;
+    use std::io::Read;
+
+    if bytes.len() < 45 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    if bytes[8..12] != 13u32.to_be_bytes() || &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let ihdr = &bytes[16..29];
+    let mut ihdr_crc = Crc::new();
+    ihdr_crc.update(b"IHDR");
+    ihdr_crc.update(ihdr);
+    if ihdr_crc.sum() != u32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]) {
+        return false;
+    }
+
+    let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
+    let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+    let bit_depth = ihdr[8];
+    let color_type = ihdr[9];
+    let compression = ihdr[10];
+    let filter = ihdr[11];
+    let interlace = ihdr[12];
+    if width == 0
+        || height == 0
+        || width > 16_384
+        || height > 16_384
+        || compression != 0
+        || filter != 0
+        || interlace > 1
+    {
+        return false;
+    }
+    let channels: u64 = match (color_type, bit_depth) {
+        (0, 1 | 2 | 4 | 8 | 16) => 1,
+        (2, 8 | 16) => 3,
+        (3, 1 | 2 | 4 | 8) => 1,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
+        _ => return false,
+    };
+
+    let mut offset = 8usize;
+    let mut saw_plte = false;
+    let mut saw_iend = false;
+    let mut idat = Vec::new();
+    while let Some(len_end) = offset.checked_add(8) {
+        if len_end > bytes.len() {
+            return false;
+        }
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let ctype = &bytes[offset + 4..offset + 8];
+        let Some(data_end) = len_end.checked_add(chunk_len) else {
+            return false;
+        };
+        let Some(next_off) = data_end.checked_add(4) else {
+            return false;
+        };
+        if next_off > bytes.len() {
+            return false;
+        }
+        let payload = &bytes[len_end..data_end];
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let mut crc = Crc::new();
+        crc.update(ctype);
+        crc.update(payload);
+        if crc.sum() != expected_crc {
+            return false;
+        }
+        if ctype == b"PLTE" {
+            if chunk_len < 3 || chunk_len > 768 || chunk_len % 3 != 0 {
+                return false;
+            }
+            saw_plte = true;
+        } else if ctype == b"IDAT" {
+            idat.extend_from_slice(payload);
+            if idat.len() > 16 * 1024 * 1024 {
+                return false;
+            }
+        } else if ctype == b"IEND" {
+            if chunk_len != 0 {
+                return false;
+            }
+            saw_iend = true;
+            break;
+        }
+        offset = next_off;
+    }
+
+    if !saw_iend || idat.is_empty() || (color_type == 3 && !saw_plte) {
+        return false;
+    }
+
+    const MAX_PNG_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+    let row_bits = u64::from(width)
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(u64::from(bit_depth)));
+    let expected_non_interlaced = row_bits.and_then(|bits| {
+        let row_bytes = 1u64.checked_add(bits.div_ceil(8))?;
+        u64::from(height).checked_mul(row_bytes)
+    });
+    let Some(expected_len) = expected_non_interlaced else {
+        return false;
+    };
+    if interlace == 0 && expected_len > MAX_PNG_DECOMPRESSED {
+        return false;
+    }
+    let read_cap = if interlace == 0 {
+        expected_len.saturating_add(1)
+    } else {
+        MAX_PNG_DECOMPRESSED.saturating_add(1)
+    };
+    let mut decoder = ZlibDecoder::new(std::io::Cursor::new(idat)).take(read_cap);
+    let mut decoded = Vec::new();
+    if decoder.read_to_end(&mut decoded).is_err() {
+        return false;
+    }
+    let decoded_len = decoded.len() as u64;
+    if interlace == 0 {
+        decoded_len == expected_len
+    } else {
+        decoded_len > 0 && decoded_len <= MAX_PNG_DECOMPRESSED
+    }
+}
+
+fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
+        return false;
+    }
+    let mut i = 2usize;
+    let mut saw_sof = false;
+    while let Some(marker_pos) = i.checked_add(1) {
+        if marker_pos >= bytes.len() {
+            return false;
+        }
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[marker_pos];
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if marker == 0xD9 {
+            return false;
+        }
+        if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        let Some(len_end) = i.checked_add(4) else {
+            return false;
+        };
+        if len_end > bytes.len() {
+            return false;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if seg_len < 2 {
+            return false;
+        }
+        let Some(next_i) = i.checked_add(2).and_then(|v| v.checked_add(seg_len)) else {
+            return false;
+        };
+        if next_i > bytes.len() {
+            return false;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        );
+        if is_sof {
+            if seg_len < 8 {
+                return false;
+            }
+            let height = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+            let width = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+            let comps = bytes[i + 9];
+            if width == 0 || height == 0 || !matches!(comps, 1 | 3 | 4) {
+                return false;
+            }
+            saw_sof = true;
+        } else if marker == 0xDA {
+            return saw_sof && bytes[next_i..].windows(2).any(|w| w == [0xFF, 0xD9]);
+        }
+        i = next_i;
+    }
+    false
+}
+
+fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let Some(riff_end) = 8usize.checked_add(riff_size) else {
+        return false;
+    };
+    if riff_size < 12 || riff_end > bytes.len() {
+        return false;
+    }
+    let tag = &bytes[12..16];
+    let chunk_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let Some(chunk_end) = 20usize.checked_add(chunk_len) else {
+        return false;
+    };
+    if chunk_end > riff_end {
+        return false;
+    }
+    if tag == b"VP8 " {
+        chunk_len >= 10 && bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A]
+    } else if tag == b"VP8L" {
+        chunk_len >= 5 && bytes.len() >= 25 && bytes[20] == 0x2F
+    } else if tag == b"VP8X" {
+        chunk_len >= 10 && bytes.len() >= 30
+    } else {
+        false
+    }
+}
+
 pub(crate) fn is_valid_tile_image_bytes(bytes: &[u8]) -> bool {
-    if bytes.len() >= 8 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return true;
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return validate_png_tile_structure(bytes);
     }
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        return true;
+        return validate_jpeg_tile_structure(bytes);
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return true;
+        return validate_webp_tile_structure(bytes);
     }
-    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
-        return true;
+    if bytes.len() >= 14 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let trimmed = bytes
+            .iter()
+            .rposition(|&b| b != 0)
+            .map(|idx| &bytes[..=idx])
+            .unwrap_or(&[]);
+        return w > 0 && h > 0 && trimmed.last().copied() == Some(0x3B);
     }
-    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
-        return true;
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let file_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        let px_off = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+        return file_size <= bytes.len()
+            && px_off >= 14 + dib_size
+            && px_off < bytes.len()
+            && dib_size >= 12;
     }
-    if bytes.len() >= 4 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
-        return true;
+    if bytes.len() >= 16 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
+        let le = &bytes[0..4] == b"II*\0";
+        let ifd_off = if le {
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+        } else {
+            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
+        };
+        if ifd_off < 8 || ifd_off.checked_add(2).is_none_or(|end| end > bytes.len()) {
+            return false;
+        }
+        let entries = if le {
+            u16::from_le_bytes([bytes[ifd_off], bytes[ifd_off + 1]]) as usize
+        } else {
+            u16::from_be_bytes([bytes[ifd_off], bytes[ifd_off + 1]]) as usize
+        };
+        return entries > 0
+            && ifd_off
+                .checked_add(2)
+                .and_then(|v| v.checked_add(entries * 12 + 4))
+                .is_some_and(|end| end <= bytes.len());
     }
     false
 }
@@ -24806,11 +25081,47 @@ files = [\n\
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        assert!(is_valid_tile_image_bytes(&[
+        let valid_png = encode_test_png_stored(2, 2, 6, None, None, &[255u8; 16]);
+        assert!(is_valid_tile_image_bytes(&valid_png));
+
+        let mut corrupt_idat_png = valid_png.clone();
+        let idat_pos = corrupt_idat_png
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .unwrap()
+            + 5;
+        corrupt_idat_png[idat_pos] ^= 0xFF;
+        assert!(
+            !is_valid_tile_image_bytes(&corrupt_idat_png),
+            "PNG with valid IHDR but corrupted IDAT must be rejected"
+        );
+
+        let valid_minimal_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, // SOF0
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+            0x00, // scan byte
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(is_valid_tile_image_bytes(&valid_minimal_jpeg));
+
+        let mut valid_webp = Vec::new();
+        valid_webp.extend_from_slice(b"RIFF");
+        valid_webp.extend_from_slice(&20u32.to_le_bytes());
+        valid_webp.extend_from_slice(b"WEBP");
+        valid_webp.extend_from_slice(b"VP8L");
+        valid_webp.extend_from_slice(&8u32.to_le_bytes());
+        valid_webp.push(0x2F);
+        valid_webp.extend_from_slice(&[0u8; 7]);
+        assert!(is_valid_tile_image_bytes(&valid_webp));
+
+        // Magic-only / truncated stubs MUST be rejected
+        assert!(!is_valid_tile_image_bytes(&[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00
         ]));
-        assert!(is_valid_tile_image_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
-        assert!(is_valid_tile_image_bytes(b"RIFF\x00\x00\x00\x00WEBP"));
+        assert!(!is_valid_tile_image_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(!is_valid_tile_image_bytes(b"RIFF\x00\x00\x00\x00WEBP"));
         assert!(!is_valid_tile_image_bytes(
             r#"{"msg":"非法key","code":403}"#.as_bytes()
         ));

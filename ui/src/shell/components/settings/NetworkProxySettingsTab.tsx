@@ -100,6 +100,8 @@ export function NetworkProxySettingsTab() {
   }, []);
 
   const tiandituDraftDirtyRef = useRef(false);
+  const tiandituDraftRevisionRef = useRef(0);
+  const pendingTiandituSavesRef = useRef(0);
   const proxyModeDirtyRef = useRef(false);
   const manualProxyDirtyRef = useRef(false);
 
@@ -291,11 +293,14 @@ export function NetworkProxySettingsTab() {
         return;
       }
 
+      const submitRevision = tiandituDraftRevisionRef.current;
+      pendingTiandituSavesRef.current += 1;
+      if (mountedRef.current) {
+        setSavingTiandituToken(true);
+        setTiandituTokenFeedback(null);
+      }
+
       await enqueueNetworkSettingsMutation(async () => {
-        if (mountedRef.current) {
-          setSavingTiandituToken(true);
-          setTiandituTokenFeedback(null);
-        }
         try {
           const fresh = await getNetworkSettings();
           if (!fresh || !fresh.ok) {
@@ -337,7 +342,10 @@ export function NetworkProxySettingsTab() {
             ...payload,
           };
           loadedRawSettingsRef.current = mergedSaved;
-          tiandituDraftDirtyRef.current = false;
+          const draftUnchangedDuringSave = tiandituDraftRevisionRef.current === submitRevision;
+          if (draftUnchangedDuringSave) {
+            tiandituDraftDirtyRef.current = false;
+          }
           if (typeof window !== "undefined") {
             const EventCtor =
               typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
@@ -348,7 +356,9 @@ export function NetworkProxySettingsTab() {
           if (mountedRef.current) {
             setLoadedRawSettings(mergedSaved);
             setSavedTiandituToken(nextToken);
-            setTiandituTokenDraft(nextToken);
+            if (draftUnchangedDuringSave) {
+              setTiandituTokenDraft(nextToken);
+            }
             setLoadError(null);
             setTiandituTokenFeedback({
               kind: "success",
@@ -363,7 +373,10 @@ export function NetworkProxySettingsTab() {
             });
           }
         } finally {
-          if (mountedRef.current) setSavingTiandituToken(false);
+          pendingTiandituSavesRef.current = Math.max(0, pendingTiandituSavesRef.current - 1);
+          if (mountedRef.current && pendingTiandituSavesRef.current === 0) {
+            setSavingTiandituToken(false);
+          }
         }
       });
     },
@@ -637,6 +650,7 @@ export function NetworkProxySettingsTab() {
                     value={tiandituTokenDraft}
                     onChange={(e) => {
                       tiandituDraftDirtyRef.current = true;
+                      tiandituDraftRevisionRef.current += 1;
                       setTiandituTokenDraft(e.target.value);
                       if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
                     }}

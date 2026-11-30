@@ -748,3 +748,76 @@ test("NetworkProxySettingsTab serializes remount hydration behind pending save a
   });
   assert.equal(inputB.value, "UNSAVED_DRAFT");
 });
+
+test("NetworkProxySettingsTab queues token save synchronously and preserves newer draft edits made before queued save runs", async () => {
+  const fixture = createAccountSettingsFixture();
+  let backendState = {
+    ok: true as const,
+    proxy_enabled: false,
+    proxy_url: "",
+    cache_enabled: true,
+    cache_dir: "/tmp/queue-draft-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: false,
+    tianditu_token: "TOKEN_A",
+  };
+  let releaseProxySave!: () => void;
+  let saveCalls = 0;
+
+  fixture.bridge.application.getNetworkSettings = async () => ({ ...backendState });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    saveCalls += 1;
+    const rec = settings as unknown as Record<string, unknown>;
+    if (saveCalls === 1) {
+      await new Promise<void>((resolve) => {
+        releaseProxySave = resolve;
+      });
+    }
+    backendState = {
+      ok: true,
+      proxy_enabled: Boolean(rec.proxy_enabled),
+      proxy_url: String(rec.proxy_url ?? ""),
+      cache_enabled: Boolean(rec.cache_enabled),
+      cache_dir: String(rec.cache_dir ?? ""),
+      cache_limit_mb: Number(rec.cache_limit_mb ?? 2048),
+      asf_ssl_verify: Boolean(rec.asf_ssl_verify),
+      tianditu_token: String(rec.tianditu_token ?? ""),
+    };
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<NetworkProxySettingsTab />);
+  const input = (await view.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
+  await waitFor(() => {
+    assert.equal(input.value, "TOKEN_A");
+  });
+
+  // 1. Block mutation queue with a slow proxy mode save
+  fireEvent.click(view.getByRole("radio", { name: /自动识别系统代理/ }));
+  await waitFor(() => {
+    assert.equal(saveCalls, 1);
+  });
+
+  // 2. Edit token to TOKEN_B and submit while queue is blocked -> save button must disable immediately
+  fireEvent.change(input, { target: { value: "TOKEN_B" } });
+  const saveBtn = view.getByTestId("network-tianditu-save-btn") as HTMLButtonElement;
+  fireEvent.click(saveBtn);
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(input.disabled, true);
+
+  // 3. Even if another edit TOKEN_C enters before queued save completes, completing TOKEN_B must NOT clobber TOKEN_C
+  fireEvent.change(input, { target: { value: "TOKEN_C" } });
+  assert.equal(input.value, "TOKEN_C");
+
+  await act(async () => {
+    releaseProxySave();
+  });
+
+  await waitFor(() => {
+    assert.equal(saveCalls, 2);
+    assert.equal(saveBtn.disabled, false);
+  });
+  assert.equal(backendState.tianditu_token, "TOKEN_B");
+  assert.equal(input.value, "TOKEN_C");
+});

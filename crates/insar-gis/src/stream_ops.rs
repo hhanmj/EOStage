@@ -2540,33 +2540,99 @@ pub(crate) fn process_raster_window(
     }))
 }
 
-struct TileTempGuard {
-    paths: Vec<PathBuf>,
+struct TileStagingDirGuard {
+    dir: PathBuf,
 }
 
-impl TileTempGuard {
-    fn new() -> Self {
-        Self { paths: Vec::new() }
+impl TileStagingDirGuard {
+    fn create_in(parent: &Path, prefix: &str) -> Result<Self, NativeGisError> {
+        let base_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let candidate = base_dir.join(format!(".eostage_{prefix}_{pid}_{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self { dir: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "无法创建隔离暂存目录",
+                    ));
+                }
+            }
+        }
+        Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            "无法分配唯一隔离暂存目录",
+        ))
     }
 
-    fn push(&mut self, path: PathBuf) {
-        self.paths.push(path);
+    fn path(&self) -> &Path {
+        &self.dir
     }
+}
 
-    fn cleanup_path(path: &Path) {
-        let _ = fs::remove_file(path);
-        if let Some(s) = path.to_str() {
+impl Drop for TileStagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn replace_file_preserving_existing(
+    staged_src: &Path,
+    target_dst: &Path,
+    staging_dir: &Path,
+) -> Result<(), NativeGisError> {
+    if let Ok(meta) = fs::symlink_metadata(target_dst) {
+        if meta.file_type().is_symlink() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "目标输出文件为符号链接，拒绝覆盖",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "目标输出路径为目录，拒绝覆盖",
+            ));
+        }
+    }
+    if fs::rename(staged_src, target_dst).is_ok() {
+        if let Some(s) = target_dst.to_str() {
             let _ = fs::remove_file(format!("{s}.aux.xml"));
         }
+        return Ok(());
     }
-}
-
-impl Drop for TileTempGuard {
-    fn drop(&mut self) {
-        for p in &self.paths {
-            Self::cleanup_path(p);
+    if target_dst.exists() {
+        let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let bak_path = staging_dir.join(format!("replace_bak_{seq}"));
+        if fs::rename(target_dst, &bak_path).is_ok() {
+            if fs::rename(staged_src, target_dst).is_ok()
+                || fs::copy(staged_src, target_dst).is_ok()
+            {
+                let _ = fs::remove_file(&bak_path);
+                if let Some(s) = target_dst.to_str() {
+                    let _ = fs::remove_file(format!("{s}.aux.xml"));
+                }
+                return Ok(());
+            }
+            let _ = fs::rename(&bak_path, target_dst);
         }
+    } else if fs::copy(staged_src, target_dst).is_ok() {
+        if let Some(s) = target_dst.to_str() {
+            let _ = fs::remove_file(format!("{s}.aux.xml"));
+        }
+        return Ok(());
     }
+    Err(error(
+        NativeGisErrorCode::DemReprojectionFailed,
+        "无法将已验证的结果文件原子写入目标路径",
+    ))
 }
 
 struct TileGdalOps {
@@ -2912,7 +2978,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         )
     })?;
     let _proj_context = runtime.create_proj_context()?;
-    let out_c = c_path(
+    let _out_c = c_path(
         output_path,
         NativeGisErrorCode::DemReprojectionFailed,
         "拼接 GeoTIFF 输出路径编码无效",
@@ -3101,9 +3167,23 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 continue;
             }
             let src_guard = GdalDatasetGuard::new(src_ds, close);
+            let src_w = get_x(src_guard.raw());
+            let src_h = get_y(src_guard.raw());
             if (tile_ops.get_count)(src_guard.raw()) >= 1
-                && get_x(src_guard.raw()) > 0
-                && get_y(src_guard.raw()) > 0
+                && src_w > 0
+                && src_h > 0
+                && decode_gdal_dataset_rgba(
+                    &tile_ops,
+                    src_guard.raw(),
+                    0,
+                    0,
+                    src_w,
+                    src_h,
+                    src_w.min(256),
+                    src_h.min(256),
+                    false,
+                )
+                .is_some()
             {
                 readable_count += 1;
                 if !has_alpha && dataset_has_alpha(&tile_ops, src_guard.raw()) {
@@ -3114,7 +3194,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         if readable_count == 0 {
             return Err(error(
                 NativeGisErrorCode::DemInvalidRaster,
-                "没有任何可读的瓦片可用于拼接",
+                "没有任何可读且可解码的瓦片可用于拼接",
             ));
         }
 
@@ -3128,30 +3208,35 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             requested_comp_label
         };
 
-        // Create output parent dir ONLY after all driver/capability/readability validations succeed.
-        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(|_| {
+        // Create output parent dir ONLY after all driver/capability/readability validations succeed,
+        // and clean it up if we created it fresh and staging fails before publishing.
+        let parent_dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_existed = parent_dir.exists();
+        if !parent_existed {
+            fs::create_dir_all(parent_dir).map_err(|_| {
                 error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     "无法创建拼接 GeoTIFF 输出目录",
                 )
             })?;
         }
+        let parent_cleanup_on_err = !parent_existed;
 
-        let mut temp_guard = TileTempGuard::new();
-        // When exporting native COG, stitch into an uncompressed staging GTiff first so we
-        // can invoke GDAL's native COG CreateCopy driver for true front-IFD layout without
-        // double-compressing lossy JPEG/WEBP payloads.
-        let staging_path = if is_native_cog {
-            let p = output_path.with_extension("cog_staging.tif");
-            TileTempGuard::cleanup_path(&p);
-            temp_guard.push(p.clone());
-            p
-        } else {
-            output_path.to_path_buf()
+        let staging_dir = match TileStagingDirGuard::create_in(parent_dir, "mosaic_stage") {
+            Ok(g) => g,
+            Err(e) => {
+                if parent_cleanup_on_err {
+                    let _ = fs::remove_dir(parent_dir);
+                }
+                return Err(e);
+            }
         };
+        let staging_gtiff_path = staging_dir.path().join("mosaic_staging.tif");
         let staging_c = c_path(
-            &staging_path,
+            &staging_gtiff_path,
             NativeGisErrorCode::DemReprojectionFailed,
             "拼接临时路径编码无效",
         )?;
@@ -3178,11 +3263,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
 
         let out_ds = create(
             driver,
-            if is_native_cog {
-                staging_c.as_ptr()
-            } else {
-                out_c.as_ptr()
-            },
+            staging_c.as_ptr(),
             out_w,
             out_h,
             out_bands,
@@ -3190,6 +3271,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             create_opts,
         );
         if out_ds.is_null() {
+            drop(staging_dir);
+            if parent_cleanup_on_err {
+                let _ = fs::remove_dir(parent_dir);
+            }
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "创建拼接 GeoTIFF 数据集失败",
@@ -3204,13 +3289,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
             }
-            let Ok(tile_c) = c_path(
+            let tile_c = c_path(
                 tile_path,
                 NativeGisErrorCode::DemInvalidRaster,
                 "瓦片文件路径编码无效",
-            ) else {
-                continue;
-            };
+            )?;
             let src_ds = open(
                 tile_c.as_ptr(),
                 GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
@@ -3219,7 +3302,15 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 std::ptr::null(),
             );
             if src_ds.is_null() {
-                continue;
+                drop(out_guard);
+                drop(staging_dir);
+                if parent_cleanup_on_err {
+                    let _ = fs::remove_dir(parent_dir);
+                }
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("瓦片无法打开: {}", tile_path.display()),
+                ));
             }
             let src_guard = GdalDatasetGuard::new(src_ds, close);
             let src_w = get_x(src_guard.raw());
@@ -3235,39 +3326,75 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 256,
                 out_bands == 4,
             ) else {
-                continue;
+                drop(src_guard);
+                drop(out_guard);
+                drop(staging_dir);
+                if parent_cleanup_on_err {
+                    let _ = fs::remove_dir(parent_dir);
+                }
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("瓦片像素解码失败: {}", tile_path.display()),
+                ));
             };
             let dst_x = ((*tx - x_min) * 256) as c_int;
             let dst_y = ((*ty - y_min) * 256) as c_int;
 
             for (b_idx, buf) in decoded_bands.iter_mut().enumerate() {
                 let db = (tile_ops.get_band)(out_guard.raw(), (b_idx + 1) as c_int);
-                if db.is_null() {
-                    continue;
+                if db.is_null()
+                    || (tile_ops.raster_io)(
+                        db,
+                        GDAL_WRITE,
+                        dst_x,
+                        dst_y,
+                        256,
+                        256,
+                        buf.as_mut_ptr().cast(),
+                        256,
+                        256,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    ) != 0
+                {
+                    drop(src_guard);
+                    drop(out_guard);
+                    drop(staging_dir);
+                    if parent_cleanup_on_err {
+                        let _ = fs::remove_dir(parent_dir);
+                    }
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "写入拼接栅格数据失败",
+                    ));
                 }
-                let _ = (tile_ops.raster_io)(
-                    db,
-                    GDAL_WRITE,
-                    dst_x,
-                    dst_y,
-                    256,
-                    256,
-                    buf.as_mut_ptr().cast(),
-                    256,
-                    256,
-                    GDAL_BYTE,
-                    0,
-                    0,
-                );
             }
             stitched_count += 1;
         }
         flush(out_guard.raw());
 
+        if stitched_count == 0 {
+            drop(out_guard);
+            drop(staging_dir);
+            if parent_cleanup_on_err {
+                let _ = fs::remove_dir(parent_dir);
+            }
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "没有成功拼接任何有效瓦片",
+            ));
+        }
+
         let mut jpeg_alpha_flattened = false;
         if let Some(cog_drv) = cog_driver {
             let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
-            let _ = fs::remove_file(output_path);
+            let cog_staged_path = staging_dir.path().join("mosaic_cog.tif");
+            let cog_staged_c = c_path(
+                &cog_staged_path,
+                NativeGisErrorCode::DemReprojectionFailed,
+                "COG 暂存路径编码无效",
+            )?;
             let cog_comp = format!("COMPRESS={effective_comp_label}");
             let cog_cstrings = [
                 CString::new(cog_comp).unwrap(),
@@ -3284,7 +3411,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             ];
             let cog_ds = create_copy(
                 cog_drv,
-                out_c.as_ptr(),
+                cog_staged_c.as_ptr(),
                 out_guard.raw(),
                 0,
                 cog_ptrs.as_ptr(),
@@ -3293,6 +3420,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             );
             drop(out_guard);
             if cog_ds.is_null() {
+                drop(staging_dir);
+                if parent_cleanup_on_err {
+                    let _ = fs::remove_dir(parent_dir);
+                }
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     format!(
@@ -3302,6 +3433,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             }
             let cog_guard = GdalDatasetGuard::new(cog_ds, close);
             flush(cog_guard.raw());
+            drop(cog_guard);
+            replace_file_preserving_existing(&cog_staged_path, output_path, staging_dir.path())?;
             pyramids_built = true;
         } else {
             // Build internal multi-scale pyramid overviews (2x, 4x, 8x, 16x) if requested
@@ -3328,19 +3461,24 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 }
             }
 
-            // Export additional format (PNG / JPEG / ENVI) via GDALCreateCopy if requested
-            if let Some((copy_drv, drv_str, extra_path, world_ext_opt)) = extra_target {
+            // Export additional format (PNG / JPEG / ENVI) inside isolated staging dir BEFORE publishing
+            let staged_extra_info = if let Some((copy_drv, drv_str, extra_path, world_ext_opt)) =
+                extra_target
+            {
                 let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
-                let extra_c = c_path(
-                    &extra_path,
+                let ext_str = extra_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dat");
+                let extra_staged_path = staging_dir.path().join(format!("mosaic_extra.{ext_str}"));
+                let extra_staged_c = c_path(
+                    &extra_staged_path,
                     NativeGisErrorCode::DemReprojectionFailed,
                     "附加导出格式路径无效",
                 )?;
                 let mut _rgb_staging_guard_opt: Option<GdalDatasetGuard> = None;
                 let source_for_copy = if out_bands == 4 && drv_str == "JPEG" {
-                    let jpeg_staging_path = output_path.with_extension("jpeg_rgb_staging.tif");
-                    TileTempGuard::cleanup_path(&jpeg_staging_path);
-                    temp_guard.push(jpeg_staging_path.clone());
+                    let jpeg_staging_path = staging_dir.path().join("jpeg_rgb_staging.tif");
                     let jpeg_staging_c = c_path(
                         &jpeg_staging_path,
                         NativeGisErrorCode::DemReprojectionFailed,
@@ -3362,6 +3500,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                         rgb_opt_ptrs.as_ptr(),
                     );
                     if rgb_ds.is_null() {
+                        drop(out_guard);
+                        drop(staging_dir);
+                        if parent_cleanup_on_err {
+                            let _ = fs::remove_dir(parent_dir);
+                        }
                         return Err(error(
                             NativeGisErrorCode::DemReprojectionFailed,
                             "创建 JPEG 3波段临时拼接数据集失败",
@@ -3444,6 +3587,12 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                                 0,
                             ) == 0;
                             if !(r_ok && g_ok && b_ok && a_ok) {
+                                drop(rgb_guard);
+                                drop(out_guard);
+                                drop(staging_dir);
+                                if parent_cleanup_on_err {
+                                    let _ = fs::remove_dir(parent_dir);
+                                }
                                 return Err(error(
                                     NativeGisErrorCode::DemReprojectionFailed,
                                     "读取 RGBA 拼接块用于 JPEG 合成失败",
@@ -3455,7 +3604,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                                 tile_g[i] = ((u16::from(tile_g[i]) * a + 127) / 255) as u8;
                                 tile_b[i] = ((u16::from(tile_b[i]) * a + 127) / 255) as u8;
                             }
-                            let _ = (tile_ops.raster_io)(
+                            let w_r_ok = (tile_ops.raster_io)(
                                 b_r_out,
                                 GDAL_WRITE,
                                 x_off,
@@ -3468,8 +3617,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                                 GDAL_BYTE,
                                 0,
                                 0,
-                            );
-                            let _ = (tile_ops.raster_io)(
+                            ) == 0;
+                            let w_g_ok = (tile_ops.raster_io)(
                                 b_g_out,
                                 GDAL_WRITE,
                                 x_off,
@@ -3482,8 +3631,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                                 GDAL_BYTE,
                                 0,
                                 0,
-                            );
-                            let _ = (tile_ops.raster_io)(
+                            ) == 0;
+                            let w_b_ok = (tile_ops.raster_io)(
                                 b_b_out,
                                 GDAL_WRITE,
                                 x_off,
@@ -3496,7 +3645,19 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                                 GDAL_BYTE,
                                 0,
                                 0,
-                            );
+                            ) == 0;
+                            if !(w_r_ok && w_g_ok && w_b_ok) {
+                                drop(rgb_guard);
+                                drop(out_guard);
+                                drop(staging_dir);
+                                if parent_cleanup_on_err {
+                                    let _ = fs::remove_dir(parent_dir);
+                                }
+                                return Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "写入 JPEG 3波段临时拼接块失败",
+                                ));
+                            }
                         }
                     }
                     flush(rgb_guard.raw());
@@ -3509,7 +3670,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
 
                 let copy_ds = create_copy(
                     copy_drv,
-                    extra_c.as_ptr(),
+                    extra_staged_c.as_ptr(),
                     source_for_copy,
                     0,
                     std::ptr::null(),
@@ -3517,6 +3678,12 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                     std::ptr::null_mut(),
                 );
                 if copy_ds.is_null() {
+                    drop(_rgb_staging_guard_opt);
+                    drop(out_guard);
+                    drop(staging_dir);
+                    if parent_cleanup_on_err {
+                        let _ = fs::remove_dir(parent_dir);
+                    }
                     return Err(error(
                         NativeGisErrorCode::DemReprojectionFailed,
                         format!(
@@ -3528,6 +3695,31 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 flush(copy_guard.raw());
                 drop(copy_guard);
                 drop(_rgb_staging_guard_opt);
+                Some((drv_str, extra_staged_path, extra_path, world_ext_opt))
+            } else {
+                None
+            };
+
+            drop(out_guard);
+            replace_file_preserving_existing(&staging_gtiff_path, output_path, staging_dir.path())?;
+
+            if let Some((drv_str, extra_staged_path, extra_path, world_ext_opt)) = staged_extra_info
+            {
+                replace_file_preserving_existing(
+                    &extra_staged_path,
+                    &extra_path,
+                    staging_dir.path(),
+                )?;
+                if drv_str == "ENVI" {
+                    let staged_hdr = extra_staged_path.with_extension("hdr");
+                    if staged_hdr.is_file() {
+                        replace_file_preserving_existing(
+                            &staged_hdr,
+                            &extra_path.with_extension("hdr"),
+                            staging_dir.path(),
+                        )?;
+                    }
+                }
                 if let Some(w_ext) = world_ext_opt {
                     let ul_x = tf[0] + tf[1] * 0.5;
                     let ul_y = tf[3] + tf[5] * 0.5;
@@ -3535,8 +3727,22 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                         "{:.8}\n0.00000000\n0.00000000\n{:.8}\n{:.6}\n{:.6}\n",
                         tf[1], tf[5], ul_x, ul_y
                     );
-                    let _ = fs::write(extra_path.with_extension(w_ext), w_content);
-                    let _ = fs::write(extra_path.with_extension("prj"), projection_wkt);
+                    let staged_w = staging_dir.path().join(format!("mosaic_extra.{w_ext}"));
+                    let staged_prj = staging_dir.path().join("mosaic_extra.prj");
+                    if fs::write(&staged_w, w_content).is_ok() {
+                        let _ = replace_file_preserving_existing(
+                            &staged_w,
+                            &extra_path.with_extension(w_ext),
+                            staging_dir.path(),
+                        );
+                    }
+                    if fs::write(&staged_prj, projection_wkt).is_ok() {
+                        let _ = replace_file_preserving_existing(
+                            &staged_prj,
+                            &extra_path.with_extension("prj"),
+                            staging_dir.path(),
+                        );
+                    }
                 }
                 exported_extra_path = Some(extra_path.to_string_lossy().to_string());
             }
@@ -3728,10 +3934,12 @@ pub(crate) fn crop_and_upsample_subtile(
             }
         }
 
-        let mut temp_guard = TileTempGuard::new();
-        let tmp_tif = tile_path.with_extension("subtile_tmp.tif");
-        TileTempGuard::cleanup_path(&tmp_tif);
-        temp_guard.push(tmp_tif.clone());
+        let tile_parent = tile_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let staging_dir = TileStagingDirGuard::create_in(tile_parent, "subtile_stage")?;
+        let tmp_tif = staging_dir.path().join("subtile_tmp.tif");
         let tmp_tif_c = c_path(
             &tmp_tif,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -3764,8 +3972,8 @@ pub(crate) fn crop_and_upsample_subtile(
         set_mosaic_band_color_interps(&tile_ops, tmp_guard.raw(), bands);
         for (idx, mut buf) in upsampled_bands.into_iter().enumerate() {
             let db = (tile_ops.get_band)(tmp_guard.raw(), (idx + 1) as c_int);
-            if !db.is_null() {
-                let _ = (tile_ops.raster_io)(
+            if db.is_null()
+                || (tile_ops.raster_io)(
                     db,
                     GDAL_WRITE,
                     0,
@@ -3778,7 +3986,9 @@ pub(crate) fn crop_and_upsample_subtile(
                     GDAL_BYTE,
                     0,
                     0,
-                );
+                ) != 0
+            {
+                return Ok(false);
             }
         }
         flush(tmp_guard.raw());
@@ -3796,9 +4006,9 @@ pub(crate) fn crop_and_upsample_subtile(
         } else {
             "jpg"
         };
-        let tmp_out = tile_path.with_extension(format!("subtile_out.{target_out_ext}"));
-        TileTempGuard::cleanup_path(&tmp_out);
-        temp_guard.push(tmp_out.clone());
+        let tmp_out = staging_dir
+            .path()
+            .join(format!("subtile_out.{target_out_ext}"));
         let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
         let Ok(drv_c) = CString::new(target_drv_name) else {
             return Ok(false);
@@ -3829,28 +4039,11 @@ pub(crate) fn crop_and_upsample_subtile(
         drop(copy_guard);
         drop(tmp_guard);
 
-        let mut wrote_out = false;
-        if tmp_out.is_file() {
-            if fs::rename(&tmp_out, tile_path).is_ok() {
-                wrote_out = true;
-            } else {
-                let bak_path = tile_path.with_extension("subtile_bak");
-                let _ = fs::remove_file(&bak_path);
-                if fs::rename(tile_path, &bak_path).is_ok() {
-                    if fs::rename(&tmp_out, tile_path).is_ok()
-                        || fs::copy(&tmp_out, tile_path).is_ok()
-                    {
-                        let _ = fs::remove_file(&bak_path);
-                        wrote_out = true;
-                    } else {
-                        let _ = fs::rename(&bak_path, tile_path);
-                    }
-                }
-            }
-        }
-        if let Some(s) = tile_path.to_str() {
-            let _ = fs::remove_file(format!("{s}.aux.xml"));
-        }
+        let wrote_out = if tmp_out.is_file() {
+            replace_file_preserving_existing(&tmp_out, tile_path, staging_dir.path()).is_ok()
+        } else {
+            false
+        };
         Ok(wrote_out)
     }
 }
@@ -5809,6 +6002,111 @@ mod tests {
             !dir.join("never_created").exists(),
             "zero side effects before rejection: output dir must not be created"
         );
+
+        // E. Adversarial Major 1: predictable staging names placed as input source or unrelated file MUST NOT be deleted
+        let col_dir = dir.join("collision_guard");
+        fs::create_dir_all(&col_dir).unwrap();
+        let src_named_jpeg_staging = col_dir.join("mosaic.jpeg_rgb_staging.tif");
+        let src_named_cog_staging = col_dir.join("mosaic.cog_staging.tif");
+        let png_bytes = fs::read(&tile_rgba).unwrap();
+        fs::write(&src_named_jpeg_staging, &png_bytes).unwrap();
+        fs::write(&src_named_cog_staging, &png_bytes).unwrap();
+        let col_out_tif = col_dir.join("mosaic.tif");
+        let col_jpg_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, src_named_jpeg_staging.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &col_out_tif,
+            "DEFLATE",
+            false,
+            "jpg",
+        )
+        .expect("jpg export must not touch sibling mosaic.jpeg_rgb_staging.tif");
+        assert_eq!(col_jpg_res["ok"], true);
+        assert!(src_named_jpeg_staging.is_file());
+        assert_eq!(fs::read(&src_named_jpeg_staging).unwrap(), png_bytes);
+
+        let col_cog_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, src_named_cog_staging.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &col_out_tif,
+            "DEFLATE",
+            true,
+            "cog",
+        )
+        .expect("cog export must not touch sibling mosaic.cog_staging.tif");
+        assert_eq!(col_cog_res["ok"], true);
+        assert!(src_named_cog_staging.is_file());
+        assert_eq!(fs::read(&src_named_cog_staging).unwrap(), png_bytes);
+
+        // F. Adversarial Major 2A: PNG with valid IHDR + corrupt IDAT fails pixel decode without overwriting sentinel output
+        let sentinel_out = col_dir.join("sentinel_mosaic.tif");
+        let sentinel_bytes = b"EOSTAGE_SENTINEL_PRESERVED_OUTPUT_DO_NOT_OVERWRITE";
+        fs::write(&sentinel_out, sentinel_bytes).unwrap();
+        let mut corrupt_idat_png = encode_rgba_png(256, 256, &rgba_px).unwrap();
+        // Flip bytes inside IDAT payload after IHDR (byte ~50) so IHDR is valid but zlib stream is corrupt
+        let idat_pos = corrupt_idat_png
+            .windows(4)
+            .position(|w| w == b"IDAT")
+            .unwrap()
+            + 6;
+        corrupt_idat_png[idat_pos] ^= 0xFF;
+        corrupt_idat_png[idat_pos + 1] ^= 0x55;
+        let corrupt_tile_path = col_dir.join("corrupt_idat.png");
+        fs::write(&corrupt_tile_path, &corrupt_idat_png).unwrap();
+        let corrupt_err = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, corrupt_tile_path.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &sentinel_out,
+            "DEFLATE",
+            false,
+            "gtiff",
+        )
+        .unwrap_err();
+        assert_eq!(corrupt_err.code(), NativeGisErrorCode::DemInvalidRaster);
+        assert_eq!(
+            fs::read(&sentinel_out).unwrap(),
+            sentinel_bytes,
+            "corrupt IDAT failure must leave existing sentinel output completely untouched"
+        );
+        // Also when [valid_tile, corrupt_tile] is stitched, fail closed and keep sentinel untouched!
+        let mixed_corrupt_err = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, tile_rgba.clone()), (1, 0, corrupt_tile_path)],
+            0,
+            1,
+            0,
+            0,
+            gt,
+            wkt,
+            &sentinel_out,
+            "DEFLATE",
+            false,
+            "gtiff",
+        )
+        .unwrap_err();
+        assert_eq!(
+            mixed_corrupt_err.code(),
+            NativeGisErrorCode::DemInvalidRaster
+        );
+        assert_eq!(fs::read(&sentinel_out).unwrap(), sentinel_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
