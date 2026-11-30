@@ -72,6 +72,7 @@ function renderLeafletRasterLayer(
         opacity={opacity}
         zIndex={zIndex}
         bounds={bounds}
+        maxZoom={21}
       />
     );
   }

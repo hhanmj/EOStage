@@ -58,6 +58,7 @@ export function NetworkProxySettingsTab() {
   const [loadedRawSettings, setLoadedRawSettings] = useState<NetworkSettings | null>(null);
   const loadedRawSettingsRef = useRef<NetworkSettings | null>(null);
   const lastSavedSignatureRef = useRef<string>("");
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -134,6 +135,12 @@ export function NetworkProxySettingsTab() {
     })();
   }, []);
 
+  const enqueueNetworkSave = useCallback((task: () => Promise<void>): Promise<void> => {
+    const next = saveQueueRef.current.then(task, task);
+    saveQueueRef.current = next;
+    return next;
+  }, []);
+
   const persistNetworkMode = useCallback(
     async (targetMode: GlobalProxyMode, hostVal: string, portVal: string, options?: { reportInvalid?: boolean }) => {
       if (targetMode === "manual") {
@@ -159,63 +166,65 @@ export function NetworkProxySettingsTab() {
         return;
       }
 
-      let baseline = loadedRawSettingsRef.current;
-      if (!baseline) {
-        const fresh = await getNetworkSettings();
-        if (fresh && fresh.ok) {
-          baseline = fresh;
+      await enqueueNetworkSave(async () => {
+        setValidationError(null);
+        setIsSaving(true);
+        try {
+          const fresh = await getNetworkSettings();
+          if (!fresh || !fresh.ok) {
+            const msg = t("settings.network.missingBaseline");
+            setValidationError(msg);
+            showToast("error", msg);
+            return;
+          }
+
           loadedRawSettingsRef.current = fresh;
           setLoadedRawSettings(fresh);
-        }
-      }
-      if (!baseline) {
-        const msg = t("settings.network.missingBaseline");
-        setValidationError(msg);
-        showToast("error", msg);
-        return;
-      }
+          if (fresh.proxy_enabled === proxy_enabled && fresh.proxy_url === proxy_url) {
+            lastSavedSignatureRef.current = signature;
+            setLoadError(null);
+            return;
+          }
 
-      setValidationError(null);
-      setIsSaving(true);
-      try {
-        // 严格构造 7 字段载荷，绝不混入 ok 等额外字段（修复 Rust deny_unknown_fields 保存报错）
-        const payload: NetworkSettingsInput = {
-          proxy_enabled,
-          proxy_url,
-          cache_enabled: baseline.cache_enabled,
-          cache_dir: baseline.cache_dir,
-          cache_limit_mb: baseline.cache_limit_mb,
-          tianditu_token: baseline.tianditu_token,
-          asf_ssl_verify: baseline.asf_ssl_verify,
-        };
+          // 严格构造 7 字段载荷，绝不混入 ok 等额外字段（修复 Rust deny_unknown_fields 保存报错）
+          const payload: NetworkSettingsInput = {
+            proxy_enabled,
+            proxy_url,
+            cache_enabled: fresh.cache_enabled,
+            cache_dir: fresh.cache_dir,
+            cache_limit_mb: fresh.cache_limit_mb,
+            tianditu_token: fresh.tianditu_token,
+            asf_ssl_verify: fresh.asf_ssl_verify,
+          };
 
-        const saved = await saveNetworkSettings(payload);
-        if (!saved.ok) {
-          const errMsg = t("settings.network.saveFailed", { error: saved.error });
+          const saved = await saveNetworkSettings(payload);
+          if (!saved.ok) {
+            const errMsg = t("settings.network.saveFailed", { error: saved.error });
+            setValidationError(errMsg);
+            showToast("error", errMsg);
+            return;
+          }
+
+          const mergedSaved: NetworkSettings = {
+            ...(saved && typeof saved === "object" ? saved : { ok: true }),
+            ...payload,
+          };
+          loadedRawSettingsRef.current = mergedSaved;
+          setLoadedRawSettings(mergedSaved);
+          lastSavedSignatureRef.current = signature;
+          setLoadError(null);
+          const okMsg = t("settings.network.autoSaved");
+          showToast("success", okMsg);
+        } catch (err: any) {
+          const errMsg = t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") });
           setValidationError(errMsg);
           showToast("error", errMsg);
-          return;
+        } finally {
+          setIsSaving(false);
         }
-
-        const mergedSaved: NetworkSettings = {
-          ...(saved && typeof saved === "object" ? saved : { ok: true }),
-          ...payload,
-        };
-        loadedRawSettingsRef.current = mergedSaved;
-        setLoadedRawSettings(mergedSaved);
-        lastSavedSignatureRef.current = signature;
-        setLoadError(null);
-        const okMsg = t("settings.network.autoSaved");
-        showToast("success", okMsg);
-      } catch (err: any) {
-        const errMsg = t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") });
-        setValidationError(errMsg);
-        showToast("error", errMsg);
-      } finally {
-        setIsSaving(false);
-      }
+      });
     },
-    [showToast],
+    [enqueueNetworkSave, showToast],
   );
 
   const persistTiandituToken = useCallback(
@@ -229,73 +238,70 @@ export function NetworkProxySettingsTab() {
         return;
       }
 
-      let baseline = loadedRawSettingsRef.current;
-      if (!baseline) {
-        const fresh = await getNetworkSettings();
-        if (fresh && fresh.ok) {
-          baseline = fresh;
+      await enqueueNetworkSave(async () => {
+        setSavingTiandituToken(true);
+        setTiandituTokenFeedback(null);
+        try {
+          const fresh = await getNetworkSettings();
+          if (!fresh || !fresh.ok) {
+            setTiandituTokenFeedback({
+              kind: "error",
+              message: t("settings.network.missingBaseline"),
+            });
+            return;
+          }
+
           loadedRawSettingsRef.current = fresh;
           setLoadedRawSettings(fresh);
-        }
-      }
-      if (!baseline) {
-        setTiandituTokenFeedback({
-          kind: "error",
-          message: t("settings.network.missingBaseline"),
-        });
-        return;
-      }
 
-      setSavingTiandituToken(true);
-      setTiandituTokenFeedback(null);
-      try {
-        const payload: NetworkSettingsInput = {
-          proxy_enabled: baseline.proxy_enabled,
-          proxy_url: baseline.proxy_url,
-          cache_enabled: baseline.cache_enabled,
-          cache_dir: baseline.cache_dir,
-          cache_limit_mb: baseline.cache_limit_mb,
-          tianditu_token: nextToken,
-          asf_ssl_verify: baseline.asf_ssl_verify,
-        };
-        const saved = await saveNetworkSettings(payload);
-        if (!saved.ok) {
+          const payload: NetworkSettingsInput = {
+            proxy_enabled: fresh.proxy_enabled,
+            proxy_url: fresh.proxy_url,
+            cache_enabled: fresh.cache_enabled,
+            cache_dir: fresh.cache_dir,
+            cache_limit_mb: fresh.cache_limit_mb,
+            tianditu_token: nextToken,
+            asf_ssl_verify: fresh.asf_ssl_verify,
+          };
+          const saved = await saveNetworkSettings(payload);
+          if (!saved.ok) {
+            setTiandituTokenFeedback({
+              kind: "error",
+              message: t("settings.network.saveFailed", { error: saved.error }),
+            });
+            return;
+          }
+          const mergedSaved: NetworkSettings = {
+            ...(saved && typeof saved === "object" ? saved : { ok: true }),
+            ...payload,
+          };
+          loadedRawSettingsRef.current = mergedSaved;
+          setLoadedRawSettings(mergedSaved);
+          setSavedTiandituToken(nextToken);
+          setTiandituTokenDraft(nextToken);
+          setLoadError(null);
+          if (typeof window !== "undefined") {
+            const EventCtor =
+              typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+            window.dispatchEvent(
+              new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
+            );
+          }
+          setTiandituTokenFeedback({
+            kind: "success",
+            message: isClearing ? t("settings.network.tiandituCleared") : t("settings.network.tiandituSaved"),
+          });
+        } catch (err: any) {
           setTiandituTokenFeedback({
             kind: "error",
-            message: t("settings.network.saveFailed", { error: saved.error }),
+            message: t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") }),
           });
-          return;
+        } finally {
+          setSavingTiandituToken(false);
         }
-        const mergedSaved: NetworkSettings = {
-          ...(saved && typeof saved === "object" ? saved : { ok: true }),
-          ...payload,
-        };
-        loadedRawSettingsRef.current = mergedSaved;
-        setLoadedRawSettings(mergedSaved);
-        setSavedTiandituToken(nextToken);
-        setTiandituTokenDraft(nextToken);
-        setLoadError(null);
-        if (typeof window !== "undefined") {
-          const EventCtor =
-            typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
-          window.dispatchEvent(
-            new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
-          );
-        }
-        setTiandituTokenFeedback({
-          kind: "success",
-          message: isClearing ? t("settings.network.tiandituCleared") : t("settings.network.tiandituSaved"),
-        });
-      } catch (err: any) {
-        setTiandituTokenFeedback({
-          kind: "error",
-          message: t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") }),
-        });
-      } finally {
-        setSavingTiandituToken(false);
-      }
+      });
     },
-    [],
+    [enqueueNetworkSave],
   );
 
   const handleSelectMode = (nextMode: GlobalProxyMode) => {

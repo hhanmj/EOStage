@@ -363,6 +363,90 @@ test("NetworkProxySettingsTab saves and clears Tianditu token, preserves other n
   }
 });
 
+test("NetworkProxySettingsTab serializes concurrent saves and re-reads fresh settings to avoid proxy/token/cache_dir clobbering", async () => {
+  const fixture = createAccountSettingsFixture();
+  let backendState = {
+    ok: true as const,
+    proxy_enabled: false,
+    proxy_url: "",
+    cache_enabled: true,
+    cache_dir: "/tmp/initial-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: true,
+    tianditu_token: "",
+  };
+  let releaseFirstSave: (() => void) | null = null;
+  let inFlightSaves = 0;
+  let maxConcurrentSaves = 0;
+  const savedPayloads: Record<string, unknown>[] = [];
+
+  fixture.bridge.application.getNetworkSettings = async () => ({ ...backendState });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    inFlightSaves += 1;
+    maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
+    const rec = settings as unknown as Record<string, unknown>;
+    savedPayloads.push(rec);
+    if (savedPayloads.length === 1) {
+      await new Promise<void>((resolve) => {
+        releaseFirstSave = resolve;
+      });
+    }
+    backendState = {
+      ok: true,
+      proxy_enabled: Boolean(rec.proxy_enabled),
+      proxy_url: String(rec.proxy_url ?? ""),
+      cache_enabled: Boolean(rec.cache_enabled),
+      cache_dir: String(rec.cache_dir ?? ""),
+      cache_limit_mb: Number(rec.cache_limit_mb ?? 2048),
+      asf_ssl_verify: Boolean(rec.asf_ssl_verify),
+      tianditu_token: String(rec.tianditu_token ?? ""),
+    };
+    inFlightSaves -= 1;
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<NetworkProxySettingsTab />);
+  const systemRadio = await view.findByRole("radio", { name: /自动识别系统代理/ });
+
+  // 1. Trigger proxy mode save (blocks on deferred first save)
+  fireEvent.click(systemRadio);
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 1);
+  });
+
+  // 2. While first save is in flight, click Save Tianditu Token concurrently
+  const input = view.getByTestId("network-tianditu-token-input") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "queued-tdt-token-77" } });
+  fireEvent.click(view.getByTestId("network-tianditu-save-btn"));
+
+  // Second save MUST wait in queue until first save finishes
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(maxConcurrentSaves, 1);
+
+  releaseFirstSave?.();
+
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 2);
+  });
+  assert.equal(maxConcurrentSaves, 1);
+  assert.equal(backendState.proxy_enabled, true);
+  assert.equal(backendState.tianditu_token, "queued-tdt-token-77");
+
+  // 3. Simulate an out-of-band cache_dir update while tab stays mounted, then save again (clear token):
+  //    fresh getNetworkSettings() re-read inside queue must preserve the external cache_dir.
+  backendState = { ...backendState, cache_dir: "/tmp/updated-welcome-cache" };
+  fireEvent.click(view.getByTestId("network-tianditu-clear-btn"));
+
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 3);
+  });
+  assert.equal(backendState.proxy_enabled, true);
+  assert.equal(backendState.tianditu_token, "");
+  assert.equal(backendState.cache_dir, "/tmp/updated-welcome-cache");
+});
+
 test("GEE card auto-fills Project ID from pasted Service Account JSON when #gee-project-id is blank", async () => {
   const fixture = createAccountSettingsFixture();
   const savedRequests: Record<string, unknown>[] = [];
