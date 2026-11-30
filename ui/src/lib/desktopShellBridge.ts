@@ -1749,8 +1749,27 @@ export type DesktopApplicationBridge = {
     has_update: boolean;
     release_url: string | null;
     release_notes: string | null;
+    published_at?: string | null;
+    installer_asset_name?: string | null;
+    installer_download_url?: string | null;
+    installer_sha256?: string | null;
+    installer_size_bytes?: number | null;
+    install_strategy?: string | null;
     checked_at: string;
     status: string;
+    message_zh: string;
+  }>;
+  downloadAndApplyAppUpdate?(request: {
+    version: string;
+    asset_name?: string;
+    expected_sha256?: string;
+    launch_after_download?: boolean;
+  }): Promise<{
+    downloaded_path: string;
+    sha256: string;
+    size_bytes: number;
+    launched: boolean;
+    install_strategy: string;
     message_zh: string;
   }>;
   getReadiness(): Promise<DesktopApplicationReadiness>;

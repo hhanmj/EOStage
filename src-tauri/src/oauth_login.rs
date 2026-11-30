@@ -131,7 +131,7 @@ pub fn build_http_client(
         .map_err(|_| "网络配置不可用".to_owned())?;
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
-        .user_agent("EOStage/0.1.0");
+        .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")));
     builder = match settings.proxy_mode() {
         NetworkProxyMode::Auto => builder,
         NetworkProxyMode::Direct => builder.no_proxy(),

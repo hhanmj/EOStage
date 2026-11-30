@@ -2626,6 +2626,7 @@ fn run_desktop_with_application_service(
             commands::shell_diagnostics_clear,
             commands::shell_diagnostics_upload,
             commands::shell_check_app_update,
+            commands::shell_download_and_apply_app_update,
             transfer_engine_commands::transfer_engine_get_prefs,
             transfer_engine_commands::transfer_engine_save_prefs,
             commands::ui_smoke_status,

@@ -28,7 +28,7 @@ pub const TIANDITU_ATTRIBUTION: &str = "国家地理信息公共服务平台（�
 pub const TIANDITU_ADMIN_URL: &str = "https://api.tianditu.gov.cn/v2/administrative";
 /// OSMF and the other boundary sources ask that automated clients identify the
 /// application and a contact. Keep the version equal to `src-tauri/tauri.conf.json`.
-pub const EOSTAGE_USER_AGENT: &str = "EOStage/2.2.0-beta.0 (+https://github.com/hhanmj/EOStage)";
+pub const EOSTAGE_USER_AGENT: &str = "EOStage/0.1.0-beta.0 (+https://github.com/hhanmj/EOStage)";
 pub const NOMINATIM_USER_AGENT: &str = EOSTAGE_USER_AGENT;
 
 const MAX_RESULT_LIMIT: usize = 20;

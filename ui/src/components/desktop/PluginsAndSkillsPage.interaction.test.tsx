@@ -610,6 +610,10 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(allCategoryBtn.textContent?.includes("全部"));
     assert.ok(/\d+/.test(allCategoryBtn.textContent || ""), "分类边栏条目应包含数量统计");
     assert.equal(queryByTestId("skills-shared-components-section"), null);
+    assert.ok(
+      queryByTestId("hub-skills-section") === null,
+      "empty hub-skills-section placeholder must not render before remote skills are fetched",
+    );
 
     // 2) 点击「遥感影像分析 (remote-sensing-analysis)」的「查看技能包」按钮，验证作者归属与固定尺寸（w-[min(920px,92vw)] h-[min(640px,84vh)] rounded-[16px]）
     fireEvent.click(getByTestId("inspect-skill-btn-remote-sensing-analysis"));
@@ -1054,6 +1058,15 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
     assert.ok(!previewModal.textContent?.includes("eostage-gee-mcp"));
     assert.equal(queryByTestId("plugin-preview-goto-skills-btn"), null);
     assert.ok(getByTestId("plugins-unified-grid"));
+    fireEvent.click(getByTestId("plugin-skills-preview-close-btn"));
+    assert.ok(queryByTestId("plugin-skills-preview-modal") === null);
+
+    // 验证其余内置插件（如 Open GeoData 套件）内置技能提示词均已规范化为英文
+    fireEvent.click(getByTestId("btn-preview-plugin-skills-eostage-open-geodata-plugin"));
+    const openGeoPreview = getByTestId("plugin-skills-preview-modal");
+    assert.ok(openGeoPreview.textContent?.includes("Open GeoData Acquisition & Coordinate Alignment Workflow"));
+    assert.ok(openGeoPreview.textContent?.includes("lbs_coord_transform"));
+    assert.ok(!openGeoPreview.textContent?.includes("开放地学数据获取与坐标配准规程"));
     fireEvent.click(getByTestId("plugin-skills-preview-close-btn"));
     assert.ok(queryByTestId("plugin-skills-preview-modal") === null);
   });

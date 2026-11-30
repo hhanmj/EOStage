@@ -5199,6 +5199,32 @@ pub async fn shell_check_app_update(
 }
 
 #[tauri::command]
+pub async fn shell_download_and_apply_app_update(
+    window: tauri::WebviewWindow,
+    request: crate::app_update::AppUpdateInstallRequest,
+) -> Result<crate::app_update::AppUpdateInstallResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let current_version = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let application = app.state::<AgentHostState>().application().clone();
+        crate::app_update::download_and_apply_app_update(
+            &application,
+            &app_data,
+            &current_version,
+            &request,
+        )
+        .map_err(|msg| {
+            ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_runtime_components_inspect(
     window: tauri::WebviewWindow,
 ) -> Result<crate::application::RuntimeComponentsReport, ShellError> {
@@ -10098,6 +10124,23 @@ pub fn dispatch_macos_cdp_command(
         }
         "shell_check_app_update" => {
             match tauri::async_runtime::block_on(shell_check_app_update(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_download_and_apply_app_update" => {
+            let parsed_req: crate::app_update::AppUpdateInstallRequest = serde_json::from_value(
+                args.get("request").cloned().unwrap_or_else(|| args.clone()),
+            )
+            .map_err(|e| serde_json::json!({"code": "BAD_ARGS", "message": e.to_string()}))?;
+            match tauri::async_runtime::block_on(shell_download_and_apply_app_update(
+                window.clone(),
+                parsed_req,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

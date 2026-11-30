@@ -556,6 +556,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "shell_diagnostics_clear",
         "shell_diagnostics_upload",
         "shell_check_app_update",
+        "shell_download_and_apply_app_update",
         "ui_smoke_status",
         "ui_smoke_report",
         "ui_smoke_phase",
@@ -973,6 +974,7 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "desktop_onboarding_state_set",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
+        "shell_download_and_apply_app_update",
     ] {
         let body = command_block(commands, command);
         assert!(

@@ -1,6 +1,6 @@
 # 更新日志
 
-## [2.2.0-beta.0] - 2026-11-24
+## [0.1.0-beta.0] - 2026-11-29
 
 - 新增能力驱动的通用 SAR 合同、ASF 查询转换和结构化元数据映射。
 - 首批目录支持 Sentinel-1、ALOS PALSAR、ERS、JERS-1、RADARSAT-1、SEASAT。

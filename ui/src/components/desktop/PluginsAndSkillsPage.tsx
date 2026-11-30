@@ -369,7 +369,7 @@ export const MARKETPLACE_PLUGIN_SUITES: PluginSuiteItem[] = [
         description:
           "免下载全图，通过 HTTP Range 直接读取远程 STAC/COG 指定 BBox 窗口并完成地形因子或植被水体指数计算",
         prompt:
-          "# GDAL /vsicurl/ 在线流式窗口处理规程\n1. 优先调用 gis_raster_inspect 检查远程 COG 的 CRS、分辨率、波段数与 NoData；\n2. 调用 gis_raster_process 传入 crop_bbox=[west,south,east,north] 与 operation(clip/slope/aspect/hillshade/tpi/tri/roughness/ndvi/ndwi/nbr)；\n3. 核验输出 GeoTIFF 的有效像元占比与统计极值。",
+          "# GDAL /vsicurl/ Streaming COG Window Workflow (`plugin-skill-gdal-vsicurl-stream`)\n1. Call `gis_raster_inspect` first to inspect remote COG CRS, resolution, band count, and NoData value without downloading the full file.\n2. Call `gis_raster_process` with `crop_bbox=[west,south,east,north]` and the requested `operation` (`clip`, `slope`, `aspect`, `hillshade`, `tpi`, `tri`, `roughness`, `ndvi`, `ndwi`, or `nbr`).\n3. Verify valid-pixel ratio and min/max statistics of the generated GeoTIFF before delivering results.",
       },
     ],
   },
@@ -390,7 +390,7 @@ export const MARKETPLACE_PLUGIN_SUITES: PluginSuiteItem[] = [
         description:
           "一键获取研究区行政边界、多镜像 DEM 瓦片、ERA5 历史降水与 OSM 矢量，并自动校正 GCJ-02/BD-09 偏移至 WGS84/CGCS2000",
         prompt:
-          "# 开放地学数据获取与坐标配准规程\n1. 使用 open_geodata_query(dataset=mca_xzqh/datav_bound) 获取目标行政区编码与 GeoJSON 边界；\n2. 使用 open_geodata_query(dataset=open_dem_tiles) 解析 AWS/OpenTopography/Planetary Computer 多镜像 COG 链接；\n3. 若叠加国内互联网地图坐标，调用 lbs_coord_transform 统一转换至 WGS84/CGCS2000。",
+          "# Open GeoData Acquisition & Coordinate Alignment Workflow (`plugin-skill-open-geodata-fusion`)\n1. Call `open_geodata_query(dataset=\"mca_xzqh\" | \"datav_bound\")` to resolve the target administrative division code and GeoJSON boundary.\n2. Call `open_geodata_query(dataset=\"open_dem_tiles\")` to resolve multi-mirror COG DEM links (AWS, OpenTopography, or Planetary Computer).\n3. When overlaying domestic web-map coordinates, call `lbs_coord_transform` to normalize GCJ-02/BD-09 coordinates into WGS84/CGCS2000.",
       },
     ],
   },
@@ -411,7 +411,7 @@ export const MARKETPLACE_PLUGIN_SUITES: PluginSuiteItem[] = [
         description:
           "自动探查 MapGIS 点/线/面文件头、组装有向弧段外环与内岛拓扑，并批量输出标准 Shapefile 或 GeoJSON",
         prompt:
-          "# MapGIS 6.x 矢量图件转换规程\n1. 调用 mapgis_inspect 检查 .wt/.wl/.wp 是二进制格式还是明文交换格式，核实要素数量与坐标量级；\n2. 若为毫米图面坐标，设置适当的 scale 缩放系数；\n3. 调用 mapgis_convert 导出为 .shp 或 .geojson 并验证闭合环拓扑。",
+          "# MapGIS 6.x Vector Topology Migration & QC Workflow (`plugin-skill-mapgis-legacy-migration`)\n1. Call `mapgis_inspect` on `.wt`/`.wl`/`.wp` inputs to detect binary (WMAP D21/D22/D23) vs plain-text exchange format, feature counts, and coordinate scale.\n2. If coordinates are stored in millimeter map-sheet units, configure an appropriate `scale` factor before conversion.\n3. Call `mapgis_convert` to export standard ESRI Shapefile (`.shp`) or GeoJSON and verify closed polygon ring topology.",
       },
     ],
   },
@@ -2808,6 +2808,19 @@ export function PluginsAndSkillsPage({
                   >
                     {t("shell.pluginsPage.exportCustomBtn")}
                   </button>
+                  {hasLiveRegistryHost && (
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadRegistry(undefined, true)}
+                      disabled={registryLoading}
+                      aria-busy={registryLoading}
+                      data-testid="load-hub-skills-btn"
+                      className="inline-flex h-8 items-center gap-1 rounded-[7px] border border-sp-line bg-sp-card px-3 text-xs font-medium text-sp-text hover:bg-sp-hover transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={cn("h-3.5 w-3.5 shrink-0", registrySpinClass)} strokeWidth={1.75} />
+                      <span>{t("shell.pluginsPage.refreshHubBtn")}</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -3327,9 +3340,6 @@ export function PluginsAndSkillsPage({
                   <h2 className="text-base font-semibold text-sp-text">
                     {t("shell.pluginsPage.functionalModulesHeading")}
                   </h2>
-                  <p className="mt-0.5 text-xs text-sp-text-muted">
-                    {t("shell.pluginsPage.functionalModulesHint")}
-                  </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
                   {hasLiveRegistryHost && (
@@ -3885,39 +3895,28 @@ export function PluginsAndSkillsPage({
               )}
             </div>
 
-            {/* 扩展库 (eostage-hub) 可用技能区域 — 对齐技能卡片网格，未安装优先展示 */}
-            <div
-              data-testid="hub-skills-section"
-              className="pt-2 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-base font-semibold text-sp-text">
-                    {t("shell.pluginsPage.hubSkillsHeading")}
-                  </h2>
-                  {hubSkillStats.total > 0 && (
-                    <span className="text-xs text-sp-text-muted tabular-nums">
-                      {t("shell.pluginsPage.hubStatsSummary", {
-                        uninstalled: hubSkillStats.uninstalled,
-                        installed: hubSkillStats.installed,
-                      })}
-                    </span>
-                  )}
+            {/* 扩展库 (eostage-hub) 可用技能区域 — 仅在远端检索返回扩展技能时展示，避免底部空占位框 */}
+            {hubSkillEntries.length > 0 && (
+              <div
+                data-testid="hub-skills-section"
+                className="pt-2 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-semibold text-sp-text">
+                      {t("shell.pluginsPage.hubSkillsHeading")}
+                    </h2>
+                    {hubSkillStats.total > 0 && (
+                      <span className="text-xs text-sp-text-muted tabular-nums">
+                        {t("shell.pluginsPage.hubStatsSummary", {
+                          uninstalled: hubSkillStats.uninstalled,
+                          installed: hubSkillStats.installed,
+                        })}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleLoadRegistry(undefined, true)}
-                  disabled={registryLoading}
-                  aria-busy={registryLoading}
-                  data-testid="load-hub-skills-btn"
-                  className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs text-sp-text hover:bg-sp-hover cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={cn("h-3.5 w-3.5 shrink-0", registrySpinClass)} strokeWidth={1.75} />
-                  <span>{t("shell.pluginsPage.refreshHubBtn")}</span>
-                </button>
-              </div>
 
-              {hubSkillEntries.length > 0 ? (
                 <div className="sp-grid-cards-md">
                   {hubSkillEntries.map((entry) => {
                     const alreadyInstalled = isHubSkillInstalled(entry, skills);
@@ -4010,16 +4009,8 @@ export function PluginsAndSkillsPage({
                     );
                   })}
                 </div>
-              ) : (
-                <div className="rounded-sp-md border border-sp-line bg-sp-card p-4 text-xs text-sp-text-muted">
-                  {registryLoading
-                    ? t("shell.pluginsPage.loadingHubSkills")
-                    : skillSearch.trim()
-                      ? t("shell.pluginsPage.noHubSkillsForQuery", { query: skillSearch.trim() })
-                      : t("shell.pluginsPage.clickRefreshHubHint")}
-                </div>
-              )}
-            </div>
+              </div>
+            )}
             </div>
 
             {/* 新建/编辑技能右侧对照抽屉 (带高对比度蒙版且防误触关闭) */}
@@ -6240,16 +6231,16 @@ export function RuntimeToolsSettingsSection({
                     </span>
                     <span
                       className={cn(
-                        "inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap",
+                        "inline-flex items-center gap-1 rounded-full border border-sp-line px-2 py-0.5 text-xs font-medium whitespace-nowrap",
                         item.installed
-                          ? "text-sp-success-text"
-                          : "text-sp-text-muted",
+                          ? "bg-sp-success-bg text-sp-success-text"
+                          : "bg-sp-surface text-sp-text-muted",
                       )}
                     >
                       {item.installed ? (
-                        <CheckCircle2 className="h-3 w-3" strokeWidth={1.75} />
+                        <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                       ) : (
-                        <XCircle className="h-3 w-3" strokeWidth={1.75} />
+                        <XCircle className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                       )}
                       <span>{sourceLabel}</span>
                     </span>
@@ -6345,12 +6336,13 @@ export function RuntimeToolsSettingsSection({
                   <span className="text-xs font-semibold text-sp-text">
                     {t("shell.pluginsPage.logDehydratorTitle")}
                   </span>
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-sp-success-text whitespace-nowrap">
-                    <CheckCircle2 className="h-3 w-3" strokeWidth={1.75} />
+                  <span className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap">
+                    <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                     <span>{t("shell.pluginsPage.logDehydratorReady")}</span>
                   </span>
                   {sharedRtk?.installed && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs text-sp-success-text whitespace-nowrap">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap">
+                      <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                       <span>{t("shell.pluginsPage.sharedRtkReady")}</span>
                       {sharedRtk?.version && (
                         <span className="font-mono">{sharedRtk.version}</span>
@@ -6475,9 +6467,9 @@ export function RuntimeToolsSettingsSection({
                           {isDefault ? (
                             <span
                               data-testid={`conda-default-badge-${env.name}`}
-                              className="inline-flex h-6 items-center gap-1 rounded-full bg-sp-success-bg text-sp-success-text px-2 text-xs font-medium whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
                             >
-                              <Check className="h-3 w-3" strokeWidth={1.75} />
+                              <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
                               <span>{t("shell.pluginsPage.condaDefaultBadge")}</span>
                             </span>
                           ) : (
@@ -6583,9 +6575,10 @@ export function RuntimeToolsSettingsSection({
                                 {detected && (
                                   <span
                                     data-testid={`curated-conda-pkg-detected-${pkg.id}`}
-                                    className="rounded-full bg-sp-success-bg px-1.5 py-0.5 text-xs font-medium text-sp-success-text"
+                                    className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-success-bg px-2 py-0.5 text-xs font-medium text-sp-success-text whitespace-nowrap"
                                   >
-                                    {t("shell.pluginsPage.condaDetectedBadge")}
+                                    <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                                    <span>{t("shell.pluginsPage.condaDetectedBadge")}</span>
                                   </span>
                                 )}
                                 <code className="font-mono text-xs text-sp-text-muted">

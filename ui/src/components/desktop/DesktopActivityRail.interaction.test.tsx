@@ -1227,3 +1227,72 @@ test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中
     );
   }
 });
+
+test("Wave 7: collapsed main rail keeps Search + Inbox stacked in top slot and collapsed settings rail preserves all 9 buttons", async () => {
+  // 1. Collapsed main sidebar retains Search + Inbox buttons with 15px icons above primary nav
+  const collapsedMain = render(
+    <DesktopActivityRail
+      activeRoute="plugins"
+      onNavigate={() => {}}
+      expanded={false}
+      sidebarWidth={248}
+      onOpenCommandPalette={() => {}}
+    />
+  );
+  const searchBtn = collapsedMain.getByTestId("rail-open-command-palette-btn");
+  const inboxBtn = collapsedMain.getByTestId("rail-open-inbox-btn");
+  assert.ok(searchBtn && inboxBtn, "collapsed main sidebar keeps both Search and Inbox buttons");
+  assert.equal(collapsedMain.container.querySelectorAll("[data-rail-fade]").length, 0);
+  const topSlot = searchBtn.parentElement?.parentElement;
+  assert.ok(topSlot?.className.includes("h-[60px]"), "top slot maintains fixed height when collapsed");
+  cleanup();
+
+  // 2. Unified Settings rail preserves DOM identity of rail-settings-grouped-nav & all 9 buttons across collapse/expand
+  const selectedCategories: string[] = [];
+  function SettingsRailHarness() {
+    const [expanded, setExpanded] = useState(true);
+    const [cat, setCat] = useState<"appearance" | "auth" | "runtime_tools">("auth");
+    return (
+      <>
+        <button type="button" data-testid="toggle-settings-rail" onClick={() => setExpanded((v) => !v)}>
+          toggle
+        </button>
+        <DesktopActivityRail
+          activeRoute="settings"
+          settingsCategory={cat}
+          onSettingsCategoryChange={(next) => {
+            selectedCategories.push(next);
+            if (next === "appearance" || next === "auth" || next === "runtime_tools") {
+              setCat(next);
+            }
+          }}
+          onNavigate={() => {}}
+          expanded={expanded}
+          sidebarWidth={248}
+        />
+      </>
+    );
+  }
+
+  const settingsView = render(<SettingsRailHarness />);
+  const initialGroupedNav = settingsView.getByTestId("rail-settings-grouped-nav");
+  assert.equal(nav(settingsView.container).querySelectorAll("button").length, 9, "expanded settings rail has Back + 8 category buttons");
+
+  await act(async () => {
+    fireEvent.click(settingsView.getByTestId("toggle-settings-rail"));
+  });
+  assert.equal(nav(settingsView.container).style.width, "52px");
+  assert.equal(settingsView.getByTestId("rail-settings-grouped-nav"), initialGroupedNav, "settings nav container keeps DOM identity across collapse");
+  const collapsedBtns = Array.from(nav(settingsView.container).querySelectorAll("button"));
+  assert.equal(collapsedBtns.length, 9, "collapsed settings rail keeps Back + all 8 category buttons visible");
+  for (const btn of collapsedBtns) {
+    const svg = btn.querySelector("svg");
+    assert.ok(svg, "every collapsed settings button must render an icon");
+    assert.match(svg.getAttribute("class") ?? "", /h-\[15px\]\s+w-\[15px\]/);
+  }
+  const runtimeBtn = settingsView.container.querySelector('button[aria-label="运行环境与工具"]') as HTMLButtonElement;
+  assert.ok(runtimeBtn);
+  fireEvent.click(runtimeBtn);
+  assert.ok(selectedCategories.includes("runtime_tools"));
+  assert.equal(runtimeBtn.getAttribute("data-active"), "true");
+});

@@ -1,0 +1,314 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Calendar, CheckCircle2, Loader2, X } from "lucide-react";
+import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { downloadAndApplyAppUpdate, openExternalUrl } from "@/lib/bridge";
+import { useI18n } from "@/i18n";
+import {
+  type AppUpdateCheckResultView,
+  canInstallInApp,
+  formatReleaseDate,
+  formatVersionDisplay,
+  readAutoUpdateEnabled,
+  subscribeAutoUpdatePreferenceChanged,
+  writeAutoUpdateEnabled,
+} from "@/shell/api/appUpdateUi";
+
+export interface AppUpdateDialogStatusMessage {
+  kind: "success" | "error";
+  text: string;
+}
+
+export interface AppUpdateDialogProps {
+  open: boolean;
+  update: AppUpdateCheckResultView | null;
+  downloading?: boolean;
+  statusMessage?: AppUpdateDialogStatusMessage | null;
+  onStartDownload?: (snapshot: AppUpdateCheckResultView) => Promise<void> | void;
+  onClose: () => void;
+  onSkipVersion: (version: string) => void;
+}
+
+// Fallback single-flight guard when AppUpdateDialog is rendered standalone without controlled props.
+let standaloneDownloadInFlight = false;
+
+export function AppUpdateDialog({
+  open,
+  update,
+  downloading: controlledDownloading,
+  statusMessage: controlledStatusMessage,
+  onStartDownload,
+  onClose,
+  onSkipVersion,
+}: AppUpdateDialogProps) {
+  const { t, locale } = useI18n();
+  // Redline #4: Freeze an immutable snapshot when the dialog opens so background refreshes cannot mutate download targets mid-flow.
+  const [frozenUpdate, setFrozenUpdate] = useState<AppUpdateCheckResultView | null>(null);
+  const [autoInstall, setAutoInstall] = useState<boolean>(() => readAutoUpdateEnabled());
+  const [localDownloading, setLocalDownloading] = useState<boolean>(() => standaloneDownloadInFlight);
+  const [localStatusMessage, setLocalStatusMessage] =
+    useState<AppUpdateDialogStatusMessage | null>(null);
+  const downloadGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  const isControlledDownload = typeof onStartDownload === "function";
+  const effectiveDownloading = isControlledDownload
+    ? Boolean(controlledDownloading)
+    : localDownloading || standaloneDownloadInFlight;
+  const effectiveStatusMessage = isControlledDownload
+    ? (controlledStatusMessage ?? null)
+    : localStatusMessage;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      downloadGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeAutoUpdatePreferenceChanged(() => {
+      setAutoInstall(readAutoUpdateEnabled());
+    });
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setFrozenUpdate(update ? { ...update } : null);
+      setAutoInstall(readAutoUpdateEnabled());
+      if (!isControlledDownload) {
+        setLocalDownloading(standaloneDownloadInFlight);
+        setLocalStatusMessage(null);
+      }
+      downloadGenRef.current += 1;
+    } else {
+      downloadGenRef.current += 1;
+      if (!isControlledDownload) {
+        setLocalDownloading(standaloneDownloadInFlight);
+        setLocalStatusMessage(null);
+      }
+    }
+  }, [open, isControlledDownload]);
+
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!effectiveDownloading) {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose, effectiveDownloading]);
+
+  const activeSnapshot = frozenUpdate ?? (open ? update : null);
+  if (!open || !activeSnapshot) return null;
+
+  const displayVersion = formatVersionDisplay(activeSnapshot.latest_version);
+  const releaseDateText = formatReleaseDate(activeSnapshot.published_at, locale);
+
+  const handleToggleAutoInstall = (checked: boolean) => {
+    setAutoInstall(checked);
+    writeAutoUpdateEnabled(checked);
+  };
+
+  const handleSkip = () => {
+    if (effectiveDownloading) return;
+    if (activeSnapshot.latest_version) {
+      onSkipVersion(activeSnapshot.latest_version);
+    }
+    onClose();
+  };
+
+  const handleCloseSafe = () => {
+    if (effectiveDownloading) return;
+    onClose();
+  };
+
+  const handleDownload = async () => {
+    if (effectiveDownloading) return;
+    if (isControlledDownload && onStartDownload) {
+      await onStartDownload(activeSnapshot);
+      return;
+    }
+    if (canInstallInApp(activeSnapshot)) {
+      if (standaloneDownloadInFlight) {
+        setLocalStatusMessage({
+          kind: "error",
+          text: t("shell.appUpdate.alreadyInProgress"),
+        });
+        return;
+      }
+      const gen = ++downloadGenRef.current;
+      standaloneDownloadInFlight = true;
+      setLocalDownloading(true);
+      setLocalStatusMessage(null);
+      try {
+        const res = await downloadAndApplyAppUpdate({
+          version: activeSnapshot.latest_version!,
+          asset_name: activeSnapshot.installer_asset_name ?? undefined,
+          expected_sha256: activeSnapshot.installer_sha256 ?? undefined,
+          launch_after_download: true,
+        });
+        if (!mountedRef.current || downloadGenRef.current !== gen) return;
+        if (!res) {
+          setLocalStatusMessage({
+            kind: "error",
+            text: t("shell.appUpdate.downloadFailed"),
+          });
+          return;
+        }
+        setLocalStatusMessage({
+          kind: "success",
+          text: res.launched
+            ? t("shell.appUpdate.launchedSuccess")
+            : t("shell.appUpdate.downloadedFallback"),
+        });
+      } catch {
+        if (!mountedRef.current || downloadGenRef.current !== gen) return;
+        setLocalStatusMessage({
+          kind: "error",
+          text: t("shell.appUpdate.downloadFailed"),
+        });
+      } finally {
+        standaloneDownloadInFlight = false;
+        if (mountedRef.current && downloadGenRef.current === gen) {
+          setLocalDownloading(false);
+        }
+      }
+      return;
+    }
+
+    if (activeSnapshot.release_url) {
+      void openExternalUrl(activeSnapshot.release_url);
+    }
+    onClose();
+  };
+
+  return (
+    <ModalOverlay
+      closeOnBackdropClick={!effectiveDownloading}
+      onClose={handleCloseSafe}
+      role="dialog"
+      aria-modal={true}
+      aria-label={t("shell.appUpdate.modalAria")}
+      data-testid="app-update-dialog-overlay"
+      className="fixed inset-0 z-[2600] flex items-center justify-center p-4 bg-black/35"
+    >
+      <div
+        data-testid="app-update-dialog"
+        className="relative flex w-full max-w-[440px] flex-col rounded-card border border-sp-line bg-sp-card p-5 text-sp-text shadow-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          data-testid="update-dialog-close-btn"
+          aria-label={t("shell.about.closeAria")}
+          disabled={effectiveDownloading}
+          onClick={handleCloseSafe}
+          className="absolute right-3.5 top-3.5 flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <X className="h-4 w-4" />
+        </button>
+
+        {/* Identity Row */}
+        <div className="flex items-center gap-3.5 pr-8">
+          <img
+            src="/app-symbol-64.png"
+            alt="EOStage"
+            className="h-11 w-11 shrink-0 rounded-[10px] border border-sp-line object-contain bg-sp-surface p-1"
+          />
+          <div className="min-w-0 flex flex-col gap-1">
+            <h2
+              data-testid="update-dialog-title"
+              className="text-[15px] font-semibold leading-snug text-sp-text truncate"
+            >
+              {t("shell.appUpdate.foundTitle", { version: displayVersion })}
+            </h2>
+            {releaseDateText && (
+              <div
+                data-testid="update-dialog-release-date"
+                className="flex items-center gap-1.5 text-xs text-sp-text-muted tabular-nums"
+              >
+                <Calendar className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{releaseDateText}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Auto-update Opt-In Checkbox */}
+        <label className="mt-5 flex items-center gap-2.5 text-[13px] text-sp-text select-none cursor-pointer">
+          <input
+            type="checkbox"
+            data-testid="update-dialog-auto-checkbox"
+            checked={autoInstall}
+            onChange={(e) => handleToggleAutoInstall(e.target.checked)}
+            className="h-4 w-4 rounded border-sp-line accent-sp-accent cursor-pointer"
+          />
+          <span>{t("shell.appUpdate.autoInstallLabel")}</span>
+        </label>
+
+        {/* Download / Error Feedback */}
+        {effectiveStatusMessage && (
+          <div
+            role="status"
+            data-testid="update-dialog-status"
+            className={
+              effectiveStatusMessage.kind === "success"
+                ? "mt-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text"
+                : "mt-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+            }
+          >
+            {effectiveStatusMessage.kind === "success" && (
+              <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+            )}
+            <span className="leading-relaxed">{effectiveStatusMessage.text}</span>
+          </div>
+        )}
+
+        {/* Footer Actions */}
+        <div className="mt-6 flex items-center justify-between gap-3">
+          <button
+            type="button"
+            data-testid="update-dialog-skip-btn"
+            onClick={handleSkip}
+            disabled={effectiveDownloading}
+            className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap disabled:opacity-50"
+          >
+            {t("shell.appUpdate.skipVersionBtn")}
+          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="update-dialog-later-btn"
+              onClick={handleCloseSafe}
+              disabled={effectiveDownloading}
+              className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap disabled:opacity-50"
+            >
+              {t("shell.appUpdate.laterBtn")}
+            </button>
+            <button
+              type="button"
+              data-testid="update-dialog-download-btn"
+              disabled={effectiveDownloading}
+              onClick={() => void handleDownload()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm bg-[#18181b] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer disabled:opacity-60 whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
+            >
+              {effectiveDownloading && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
+              <span>
+                {effectiveDownloading
+                  ? t("shell.appUpdate.downloadingBtn")
+                  : t("shell.appUpdate.downloadUpdateBtn")}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </ModalOverlay>
+  );
+}

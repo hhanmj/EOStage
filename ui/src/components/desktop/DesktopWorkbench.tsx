@@ -193,6 +193,22 @@ import {
 } from "@/lib/runtimeComponentRequirement";
 import { EOStageLoginModal } from "./EOStageLoginModal";
 import { EOStageBillingModal, type BillingModalTab } from "./EOStageBillingModal";
+import { AppUpdateDialog, type AppUpdateDialogStatusMessage } from "./AppUpdateDialog";
+import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/lib/bridge";
+import {
+  type AppUpdateCheckResultView,
+  canInstallInApp,
+  isVersionSkipped,
+  normalizeVersionTag,
+  readAutoUpdateEnabled,
+  readLastAutoTriggeredVersion,
+  readLastUpdateCheckAt,
+  readSkippedUpdateVersion,
+  subscribeAutoUpdatePreferenceChanged,
+  writeLastAutoTriggeredVersion,
+  writeLastUpdateCheckAt,
+  writeSkippedUpdateVersion,
+} from "@/shell/api/appUpdateUi";
 import {
   eostageAccountLogout,
   eostageAccountStatus,
@@ -906,7 +922,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const toggleSidebarExpanded = useCallback(() => {
     setSidebarExpanded((prev) => {
       const next = !prev;
-      if (routeRefForSidebar.current !== "workbench") {
+      if (routeRefForSidebar.current !== "workbench" && routeRefForSidebar.current !== "settings") {
         preferredSidebarExpandedRef.current = next;
         try {
           window.localStorage.setItem(SIDEBAR_EXPANDED_KEY, next ? "1" : "0");
@@ -1140,6 +1156,149 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     open: boolean;
     tab: BillingModalTab;
   }>({ open: false, tab: "balance" });
+  const [latestUpdateResult, setLatestUpdateResult] = useState<AppUpdateCheckResultView | null>(null);
+  const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(() =>
+    readSkippedUpdateVersion()
+  );
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() =>
+    readAutoUpdateEnabled()
+  );
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [updateInstallBusy, setUpdateInstallBusy] = useState(false);
+  const [updateInstallStatus, setUpdateInstallStatus] =
+    useState<AppUpdateDialogStatusMessage | null>(null);
+  const startupUpdateCheckedRef = useRef(false);
+  const updateCheckGenRef = useRef(0);
+  const updateInstallInFlightRef = useRef(false);
+  const updateSectionMountedRef = useRef(true);
+
+  useEffect(() => {
+    updateSectionMountedRef.current = true;
+    return () => {
+      updateSectionMountedRef.current = false;
+      updateCheckGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeAutoUpdatePreferenceChanged(() => {
+      setAutoUpdateEnabled(readAutoUpdateEnabled());
+    });
+  }, []);
+
+  const startAppUpdateInstall = useCallback(async (snapshot: AppUpdateCheckResultView) => {
+    if (updateInstallInFlightRef.current) {
+      setUpdateInstallStatus({
+        kind: "error",
+        text: translate("shell.appUpdate.alreadyInProgress"),
+      });
+      return;
+    }
+    if (!canInstallInApp(snapshot)) {
+      if (snapshot.release_url) {
+        void openExternalUrl(snapshot.release_url);
+      }
+      setUpdateDialogOpen(false);
+      return;
+    }
+    updateInstallInFlightRef.current = true;
+    setUpdateInstallBusy(true);
+    setUpdateInstallStatus(null);
+    try {
+      const res = await downloadAndApplyAppUpdate({
+        version: snapshot.latest_version!,
+        asset_name: snapshot.installer_asset_name ?? undefined,
+        expected_sha256: snapshot.installer_sha256 ?? undefined,
+        launch_after_download: true,
+      });
+      if (!updateSectionMountedRef.current) return;
+      if (!res) {
+        setUpdateInstallStatus({
+          kind: "error",
+          text: translate("shell.appUpdate.downloadFailed"),
+        });
+        return;
+      }
+      setUpdateInstallStatus({
+        kind: "success",
+        text: res.launched
+          ? translate("shell.appUpdate.launchedSuccess")
+          : translate("shell.appUpdate.downloadedFallback"),
+      });
+    } catch {
+      if (!updateSectionMountedRef.current) return;
+      setUpdateInstallStatus({
+        kind: "error",
+        text: translate("shell.appUpdate.downloadFailed"),
+      });
+    } finally {
+      updateInstallInFlightRef.current = false;
+      if (updateSectionMountedRef.current) {
+        setUpdateInstallBusy(false);
+      }
+    }
+  }, []);
+
+  const runCoordinatedUpdateCheck = useCallback(async (): Promise<AppUpdateCheckResultView | null> => {
+    const gen = ++updateCheckGenRef.current;
+    const res = await checkAppUpdate();
+    if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen || !res) {
+      return res ?? null;
+    }
+    writeLastUpdateCheckAt(Date.now());
+    if (res.status === "update_available" || res.status === "up_to_date") {
+      setLatestUpdateResult(res);
+    }
+    if (
+      res.has_update &&
+      res.latest_version &&
+      readAutoUpdateEnabled() &&
+      !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
+      canInstallInApp(res) &&
+      readLastAutoTriggeredVersion() !== normalizeVersionTag(res.latest_version)
+    ) {
+      writeLastAutoTriggeredVersion(res.latest_version);
+      void startAppUpdateInstall(res);
+    }
+    return res;
+  }, [startAppUpdateInstall]);
+
+  const availableTitlebarUpdate = useMemo(() => {
+    if (!latestUpdateResult?.has_update || !latestUpdateResult.latest_version) {
+      return null;
+    }
+    if (isVersionSkipped(latestUpdateResult.latest_version, skippedUpdateVersion)) {
+      return null;
+    }
+    return latestUpdateResult;
+  }, [latestUpdateResult, skippedUpdateVersion]);
+
+  useEffect(() => {
+    // Privacy (PRIV-REG-001 / PRODUCT.md): Never send startup update checks unless the user explicitly opts in.
+    if (
+      isFixtureBackend() ||
+      typeof window === "undefined" ||
+      !autoUpdateEnabled ||
+      startupUpdateCheckedRef.current
+    ) {
+      return;
+    }
+    const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+    const lastCheckAt = readLastUpdateCheckAt();
+    if (lastCheckAt > 0 && Date.now() - lastCheckAt < SIX_HOURS_MS) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      void runCoordinatedUpdateCheck().catch(() => {});
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [autoUpdateEnabled, runCoordinatedUpdateCheck]);
 
   const officialModelsAutoSyncedRef = useRef(false);
   const refreshingAccountRef = useRef(false);
@@ -9850,6 +10009,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           setDownloadDrawerOpen(true);
         }}
+        availableUpdate={availableTitlebarUpdate}
+        onOpenUpdateDialog={() => {
+          if (!updateInstallBusy) {
+            setUpdateInstallStatus(null);
+          }
+          setUpdateDialogOpen(true);
+        }}
         newChat={
           route !== "settings" && effectivePageRoute === "agent" && !sidebarExpanded
             ? {
@@ -9949,6 +10115,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }}
           onReplayOnboarding={startGuidedTour}
           onReplayWelcome={() => setWelcomeOnboardingOpen(true)}
+          onCheckAppUpdate={runCoordinatedUpdateCheck}
+          onUpdateChecked={(res) => {
+            setLatestUpdateResult(res);
+            writeLastUpdateCheckAt(Date.now());
+          }}
         />
 
         {/* 内容区（浮起式四圆角纯白主画布 + 左侧层叠边缘阴影） */}
@@ -10486,6 +10657,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             onOpenOfficialModelSettings={() => {
               setSettingsCategory("models");
               navigate("settings");
+            }}
+          />
+
+          <AppUpdateDialog
+            open={updateDialogOpen}
+            update={availableTitlebarUpdate}
+            downloading={updateInstallBusy}
+            statusMessage={updateInstallStatus}
+            onStartDownload={startAppUpdateInstall}
+            onClose={() => setUpdateDialogOpen(false)}
+            onSkipVersion={(ver) => {
+              writeSkippedUpdateVersion(ver);
+              setSkippedUpdateVersion(ver);
             }}
           />
 

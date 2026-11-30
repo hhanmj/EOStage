@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
@@ -16,12 +16,20 @@ import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { useI18n } from "@/i18n";
 import { checkAppUpdate, getAppInfo, openExternalUrl } from "@/lib/bridge";
 import { modShortcut } from "@/lib/platformShortcuts";
+import {
+  type AppUpdateCheckResultView,
+  readAutoUpdateEnabled,
+  subscribeAutoUpdatePreferenceChanged,
+  writeAutoUpdateEnabled,
+} from "@/shell/api/appUpdateUi";
 
 export interface AboutEOStageModalProps {
   open: boolean;
   onClose: () => void;
   onReplayOnboarding?: () => void;
   onReplayWelcome?: () => void;
+  onCheckAppUpdate?: () => Promise<AppUpdateCheckResultView | null>;
+  onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
 }
 
 type LegalDocView = "about" | "terms" | "privacy" | "contact";
@@ -56,13 +64,32 @@ export function AboutEOStageModal({
   onClose,
   onReplayOnboarding,
   onReplayWelcome,
+  onCheckAppUpdate,
+  onUpdateChecked,
 }: AboutEOStageModalProps) {
   const { t, locale } = useI18n();
-  const [appVersion, setAppVersion] = useState("2.2.0-beta.0");
+  const [appVersion, setAppVersion] = useState("0.1.0-beta.0");
   const [docView, setDocView] = useState<LegalDocView>("about");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: "idle" });
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => readAutoUpdateEnabled());
   const [isDark, setIsDark] = useState(false);
+  const modalMountedRef = useRef(true);
+  const checkGenRef = useRef(0);
+
+  useEffect(() => {
+    modalMountedRef.current = true;
+    return () => {
+      modalMountedRef.current = false;
+      checkGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    return subscribeAutoUpdatePreferenceChanged(() => {
+      setAutoUpdateEnabled(readAutoUpdateEnabled());
+    });
+  }, []);
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
@@ -82,9 +109,11 @@ export function AboutEOStageModal({
   }, [open]);
 
   useEffect(() => {
+    checkGenRef.current += 1;
     if (!open) return;
     setDocView("about");
     setUpdateState({ status: "idle" });
+    setAutoUpdateEnabled(readAutoUpdateEnabled());
     let cancelled = false;
     void getAppInfo()
       .then((info) => {
@@ -114,15 +143,20 @@ export function AboutEOStageModal({
 
   const handleCheckUpdate = async () => {
     if (updateState.status === "checking") return;
+    const gen = ++checkGenRef.current;
     setUpdateState({ status: "checking" });
     try {
-      const res = await checkAppUpdate();
+      const res = await (onCheckAppUpdate ? onCheckAppUpdate() : checkAppUpdate());
+      if (!modalMountedRef.current || checkGenRef.current !== gen) return;
       if (!res) {
         setUpdateState({
           status: "offline_error",
           message: t("shell.about.updateUnsupported"),
         });
         return;
+      }
+      if (!onCheckAppUpdate) {
+        onUpdateChecked?.(res);
       }
       const nextStatus = (res.status as UpdateCheckState["status"]) || "up_to_date";
       const localizedFallback =
@@ -142,6 +176,7 @@ export function AboutEOStageModal({
         releaseUrl: res.release_url,
       });
     } catch {
+      if (!modalMountedRef.current || checkGenRef.current !== gen) return;
       setUpdateState({
         status: "offline_error",
         message: t("shell.about.updateCheckFailed"),
@@ -265,6 +300,21 @@ export function AboutEOStageModal({
                   <span>{t("shell.about.checkUpdate")}</span>
                 </button>
               </div>
+
+              <label className="flex items-center gap-2.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3.5 py-2 text-xs text-sp-text-secondary select-none cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="about-auto-update-checkbox"
+                  checked={autoUpdateEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAutoUpdateEnabled(next);
+                    writeAutoUpdateEnabled(next);
+                  }}
+                  className="h-3.5 w-3.5 rounded border-sp-line accent-sp-accent cursor-pointer"
+                />
+                <span>{t("shell.appUpdate.autoInstallLabel")}</span>
+              </label>
 
               {updateState.status !== "idle" && updateState.message && (
                 <div

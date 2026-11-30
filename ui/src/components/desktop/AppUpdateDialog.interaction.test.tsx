@@ -1,0 +1,297 @@
+import "../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { useState } from "react";
+import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { act, waitFor } from "@testing-library/react";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
+import { I18nProvider, LOCALE_STORAGE_KEY } from "@/i18n";
+import { DesktopTitlebar } from "./DesktopTitlebar";
+import { AppUpdateDialog } from "./AppUpdateDialog";
+import {
+  type AppUpdateCheckResultView,
+  isVersionSkipped,
+  readAutoUpdateEnabled,
+  readSkippedUpdateVersion,
+  writeSkippedUpdateVersion,
+} from "@/shell/api/appUpdateUi";
+
+test.afterEach(() => {
+  cleanup();
+  clearTestDesktopShellBridge();
+  window.localStorage.clear();
+});
+
+function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpdateCheckResultView {
+  return {
+    current_version: "0.1.0-beta.0",
+    latest_version: "v0.2.0",
+    has_update: true,
+    release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+    release_notes:
+      "## 新功能\n- 顶部栏更新提醒与悬浮更新日志\n- 支持下载后自动启动覆盖安装\n\n## 问题修复\n- 修复设置侧边栏收起后图标消失问题\n",
+    published_at: "2026-11-30T08:00:00Z",
+    installer_asset_name: "EOStage_0.2.0_aarch64.dmg",
+    installer_download_url:
+      "https://github.com/hhanmj/EOStage/releases/download/v0.2.0/EOStage_0.2.0_aarch64.dmg",
+    installer_sha256: "a".repeat(64),
+    installer_size_bytes: 52_000_000,
+    install_strategy: "macos_installer",
+    checked_at: "2026-11-30T08:05:00Z",
+    status: "update_available",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.0），可下载安装。",
+    ...overrides,
+  };
+}
+
+test("Titlebar Update pill displays hover changelog, opens Update dialog, persists auto-install & skip, and invokes verified installer download", async () => {
+  const downloadedRequests: unknown[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => {
+        downloadedRequests.push(req);
+        return {
+          downloaded_path: "/tmp/updates/0.2.0-EOStage_0.2.0_aarch64.dmg",
+          sha256: req.expected_sha256,
+          size_bytes: 52_000_000,
+          launched: true,
+          install_strategy: "macos_installer",
+          message_zh: "新版安装包校验通过并已启动安装程序：EOStage_0.2.0_aarch64.dmg",
+        };
+      },
+    },
+  });
+
+  function Harness() {
+    const [rawUpdate] = useState<AppUpdateCheckResultView>(sampleUpdate());
+    const [skipped, setSkipped] = useState<string | null>(() => readSkippedUpdateVersion());
+    const [open, setOpen] = useState(false);
+
+    const visibleUpdate =
+      rawUpdate.has_update && !isVersionSkipped(rawUpdate.latest_version, skipped)
+        ? rawUpdate
+        : null;
+
+    return (
+      <I18nProvider>
+        <DesktopTitlebar
+          availableUpdate={visibleUpdate}
+          onOpenUpdateDialog={() => setOpen(true)}
+        />
+        <AppUpdateDialog
+          open={open}
+          update={visibleUpdate}
+          onClose={() => setOpen(false)}
+          onSkipVersion={(v) => {
+            writeSkippedUpdateVersion(v);
+            setSkipped(v);
+          }}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<Harness />);
+  const pill = view.getByTestId("titlebar-update-pill");
+  assert.equal(pill.textContent?.trim(), "更新");
+
+  // Hover pill shows categorized changelog popover
+  fireEvent.mouseEnter(pill);
+  const popover = await waitFor(() => view.getByTestId("titlebar-update-changelog-popover"));
+  assert.ok(popover.textContent?.includes("v0.2.0 更新日志"));
+  assert.ok(popover.textContent?.includes("2026年11月30日"));
+  assert.ok(popover.textContent?.includes("新功能"));
+  assert.ok(popover.textContent?.includes("问题修复"));
+
+  // Click pill opens modal dialog
+  fireEvent.click(pill);
+  const dialog = await waitFor(() => view.getByTestId("app-update-dialog"));
+  assert.ok(dialog);
+  assert.ok(view.getByTestId("update-dialog-title").textContent?.includes("发现新版本 v0.2.0"));
+  assert.equal(view.getByTestId("update-dialog-release-date").textContent, "2026年11月30日");
+
+  // Auto-update checkbox defaults to false and persists when toggled
+  const checkbox = view.getByTestId("update-dialog-auto-checkbox") as HTMLInputElement;
+  assert.equal(checkbox.checked, false);
+  assert.equal(readAutoUpdateEnabled(), false);
+  fireEvent.click(checkbox);
+  assert.equal(checkbox.checked, true);
+  assert.equal(readAutoUpdateEnabled(), true);
+
+  // Download button calls hardened backend installer download (without caller-supplied download_url)
+  await act(async () => {
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => assert.equal(downloadedRequests.length, 1));
+  assert.deepEqual(downloadedRequests[0], {
+    version: "v0.2.0",
+    asset_name: "EOStage_0.2.0_aarch64.dmg",
+    expected_sha256: "a".repeat(64),
+    launch_after_download: true,
+  });
+
+  // Skip button persists skipped version and hides top-bar pill
+  fireEvent.click(view.getByTestId("update-dialog-skip-btn"));
+  assert.equal(view.queryByTestId("app-update-dialog"), null);
+  assert.equal(view.queryByTestId("titlebar-update-pill"), null);
+  assert.equal(readSkippedUpdateVersion(), "0.2.0");
+});
+
+test("AppUpdateDialog enforces single-flight close/reopen protection, z-[2600] overlay, and localized launch feedback", async () => {
+  let resolveDownload!: (val: {
+    downloaded_path: string;
+    sha256: string;
+    size_bytes: number;
+    launched: boolean;
+    install_strategy: string;
+    message_zh: string;
+  }) => void;
+  let calls = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () => {
+        calls += 1;
+        return new Promise((resolve) => {
+          resolveDownload = resolve;
+        });
+      },
+    },
+  });
+
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+  let closedCount = 0;
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate()}
+        onClose={() => {
+          closedCount += 1;
+        }}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+
+  // z-[2600] stacking above secondary modals/popovers
+  const overlay = view.getByTestId("app-update-dialog-overlay");
+  assert.ok(overlay.className.includes("z-[2600]"), `expected z-[2600], got ${overlay.className}`);
+
+  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  await waitFor(() => assert.equal(calls, 1));
+
+  // While downloading, backdrop click / Escape / X / Later must all be blocked cleanly
+  fireEvent.click(overlay);
+  fireEvent.keyDown(window, { key: "Escape" });
+  fireEvent.click(view.getByTestId("update-dialog-close-btn"));
+  fireEvent.click(view.getByTestId("update-dialog-later-btn"));
+  assert.equal(closedCount, 0);
+
+  // Second click cannot spawn a concurrent installer download
+  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  assert.equal(calls, 1);
+
+  await act(async () => {
+    resolveDownload({
+      downloaded_path: "/tmp/updates/0.2.0.dmg",
+      sha256: "a".repeat(64),
+      size_bytes: 52_000_000,
+      launched: true,
+      install_strategy: "macos_installer",
+      message_zh: "CHINESE_SHOULD_NOT_APPEAR_IN_EN",
+    });
+  });
+
+  const statusEl = await waitFor(() => view.getByTestId("update-dialog-status"));
+  assert.ok(!statusEl.textContent?.includes("CHINESE_SHOULD_NOT_APPEAR_IN_EN"));
+  assert.ok(statusEl.textContent?.includes("Installer verified and launched"));
+
+  // Once settled, Escape / Close works again
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(closedCount, 1);
+});
+
+test("AppUpdateDialog freezes update metadata snapshot when props change while open and falls back to release URL without verified digest", async () => {
+  const openedUrls: string[] = [];
+  const downloadedRequests: unknown[] = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => {
+        downloadedRequests.push(req);
+        return {
+          downloaded_path: "/tmp/updates/0.2.0.dmg",
+          sha256: req.expected_sha256,
+          size_bytes: 1000,
+          launched: false,
+          install_strategy: "macos_installer",
+          message_zh: "saved",
+        };
+      },
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+
+  function SnapshotHarness() {
+    const [upd, setUpd] = useState<AppUpdateCheckResultView>(
+      sampleUpdate({
+        latest_version: "v0.2.0",
+        install_strategy: "open_release_page",
+        installer_sha256: null,
+      })
+    );
+    return (
+      <I18nProvider>
+        <button
+          type="button"
+          data-testid="mutate-update-prop"
+          onClick={() =>
+            setUpd(
+              sampleUpdate({
+                latest_version: "v0.9.9",
+                release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.9.9",
+                install_strategy: "macos_installer",
+              })
+            )
+          }
+        >
+          mutate
+        </button>
+        <AppUpdateDialog
+          open={true}
+          update={upd}
+          onClose={() => {}}
+          onSkipVersion={() => {}}
+        />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<SnapshotHarness />);
+  assert.ok(view.getByTestId("update-dialog-title").textContent?.includes("v0.2.0"));
+
+  // Mutating update prop while dialog is open must NOT alter frozen dialog target
+  fireEvent.click(view.getByTestId("mutate-update-prop"));
+  assert.ok(view.getByTestId("update-dialog-title").textContent?.includes("v0.2.0"));
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  });
+  assert.equal(downloadedRequests.length, 0);
+  assert.deepEqual(openedUrls, ["https://github.com/hhanmj/EOStage/releases/tag/v0.2.0"]);
+});

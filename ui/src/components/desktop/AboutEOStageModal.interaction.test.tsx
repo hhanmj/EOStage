@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
-import { waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
+import { AboutEOStageModal } from "./AboutEOStageModal";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -50,14 +51,14 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
       checkAppUpdate: async () => {
         updateChecks += 1;
         return {
-          current_version: "2.2.0-beta.0",
-          latest_version: "v2.3.0",
+          current_version: "0.1.0-beta.0",
+          latest_version: "v0.2.0",
           has_update: true,
-          release_url: "https://github.com/hhanmj/ScenePort/releases/tag/v2.3.0",
+          release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
           release_notes: "New features",
-          checked_at: "2026-11-22T09:00:00Z",
+          checked_at: "2026-11-30T09:00:00Z",
           status: "update_available",
-          message_zh: "发现新版本 v2.3.0（当前 2.2.0-beta.0），可前往下载安装。",
+          message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.0），可前往下载安装。",
         };
       },
       openExternalUrl: async (url: string) => {
@@ -97,7 +98,16 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   // Explicit check update
   fireEvent.click(view.getByTestId("about-check-update-btn"));
   await waitFor(() => assert.equal(updateChecks, 1));
-  assert.match(view.getByTestId("about-update-status").textContent || "", /v2\.3\.0/);
+  assert.match(view.getByTestId("about-update-status").textContent || "", /v0\.2\.0/);
+
+  // Auto-update opt-in checkbox defaults unchecked and persists cleanly
+  const autoBox = view.getByTestId("about-auto-update-checkbox") as HTMLInputElement;
+  assert.equal(autoBox.checked, false);
+  fireEvent.click(autoBox);
+  assert.equal(autoBox.checked, true);
+  assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "1");
+  fireEvent.click(autoBox);
+  assert.equal(autoBox.checked, false);
 
   // Shortcuts toggle
   assert.equal(view.queryByTestId("about-shortcuts-list"), null);
@@ -159,4 +169,63 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   const collapsedHelpBtn = collapsedView.getByRole("button", { name: "快捷键与帮助" });
   fireEvent.click(collapsedHelpBtn);
   await waitFor(() => assert.ok(collapsedView.getByTestId("about-eostage-modal")));
+});
+
+test("AboutEOStageModal invalidates in-flight update checks across close and reopen", async () => {
+  let resolveStaleCheck!: (val: {
+    current_version: string;
+    latest_version: string | null;
+    has_update: boolean;
+    release_url: string | null;
+    release_notes: string | null;
+    checked_at: string;
+    status: string;
+    message_zh: string;
+  }) => void;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      checkAppUpdate: () =>
+        new Promise((resolve) => {
+          resolveStaleCheck = resolve;
+        }),
+    },
+  });
+
+  function Harness() {
+    const [open, setOpen] = React.useState(true);
+    return (
+      <I18nProvider>
+        <button type="button" data-testid="toggle-about" onClick={() => setOpen((prev) => !prev)}>
+          toggle
+        </button>
+        <AboutEOStageModal open={open} onClose={() => setOpen(false)} />
+      </I18nProvider>
+    );
+  }
+
+  const view = render(<Harness />);
+  fireEvent.click(view.getByTestId("about-check-update-btn"));
+  // Close and reopen while check is still in flight
+  fireEvent.click(view.getByTestId("toggle-about"));
+  assert.equal(view.queryByTestId("about-eostage-modal"), null);
+  fireEvent.click(view.getByTestId("toggle-about"));
+  await waitFor(() => assert.ok(view.getByTestId("about-eostage-modal")));
+
+  await act(async () => {
+    resolveStaleCheck({
+      current_version: "0.1.0-beta.0",
+      latest_version: "v9.9.9",
+      has_update: true,
+      release_url: "https://github.com/hhanmj/EOStage/releases/tag/v9.9.9",
+      release_notes: null,
+      checked_at: "2026-11-30T10:00:00Z",
+      status: "update_available",
+      message_zh: "STALE_CHECK_SHOULD_NOT_APPEAR",
+    });
+  });
+
+  assert.equal(view.queryByTestId("about-update-status"), null);
 });

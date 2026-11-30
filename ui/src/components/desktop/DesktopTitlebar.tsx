@@ -45,6 +45,12 @@ import type { ApplicationTask } from "@/shell/api/types";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { normalizeTaskDisplayName } from "./downloadFilterLogic";
 import { historyNavShortcut, isMacPlatform, modShortcut } from "@/lib/platformShortcuts";
+import {
+  type AppUpdateCheckResultView,
+  formatReleaseDate,
+  formatVersionDisplay,
+  parseReleaseChangelogSections,
+} from "@/shell/api/appUpdateUi";
 
 export interface StopAllProps {
   enabled: boolean;
@@ -87,6 +93,9 @@ export interface DesktopTitlebarProps {
   downloadTasks?: ApplicationTask[];
   onOpenDownloadCenter?: () => void;
   onOpenDownloadDrawer?: (taskId?: string) => void;
+  // Top-bar release update pill
+  availableUpdate?: AppUpdateCheckResultView | null;
+  onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   // Backward-compatible optional fields
   onOpenNotifications?: () => void;
   dark?: boolean;
@@ -187,12 +196,16 @@ export function DesktopTitlebar({
   downloadTasks = [],
   onOpenDownloadCenter,
   onOpenDownloadDrawer,
+  availableUpdate = null,
+  onOpenUpdateDialog,
   onOpenNotifications,
 }: DesktopTitlebarProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [downloadPopoverOpen, setDownloadPopoverOpen] = useState(false);
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [updateHoverOpen, setUpdateHoverOpen] = useState(false);
+  const updateHoverCloseTimerRef = useRef<number | null>(null);
   const [wsSurfacePresent, setWsSurfacePresent] = useState(false);
   const [dlSurfacePresent, setDlSurfacePresent] = useState(false);
   const [notifSurfacePresent, setNotifSurfacePresent] = useState(false);
@@ -380,6 +393,52 @@ export function DesktopTitlebar({
     }
   };
 
+  useEffect(() => {
+    return () => {
+      if (updateHoverCloseTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(updateHoverCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  const openUpdateHover = () => {
+    if (updateHoverCloseTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(updateHoverCloseTimerRef.current);
+      updateHoverCloseTimerRef.current = null;
+    }
+    setUpdateHoverOpen(true);
+  };
+
+  const scheduleCloseUpdateHover = () => {
+    if (updateHoverCloseTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(updateHoverCloseTimerRef.current);
+    }
+    if (typeof window !== "undefined") {
+      updateHoverCloseTimerRef.current = window.setTimeout(() => {
+        updateHoverCloseTimerRef.current = null;
+        setUpdateHoverOpen(false);
+      }, 140);
+    } else {
+      setUpdateHoverOpen(false);
+    }
+  };
+
+  const updateDisplayVersion = availableUpdate?.has_update
+    ? formatVersionDisplay(availableUpdate.latest_version)
+    : "";
+  const updateChangelogSections = useMemo(() => {
+    if (!availableUpdate?.has_update) return [];
+    return parseReleaseChangelogSections(
+      availableUpdate.release_notes,
+      t("shell.appUpdate.defaultSectionTitle"),
+      t("shell.appUpdate.defaultChangelogItem")
+    );
+  }, [availableUpdate?.has_update, availableUpdate?.release_notes, t]);
+  const updateDateText = useMemo(
+    () => formatReleaseDate(availableUpdate?.published_at, locale),
+    [availableUpdate?.published_at, locale]
+  );
+
   const isMac = isMacPlatform();
 
   return (
@@ -400,6 +459,7 @@ export function DesktopTitlebar({
         workspaceMenuOpen ||
         downloadPopoverOpen ||
         popoverOpen ||
+        updateHoverOpen ||
         wsSurfacePresent ||
         dlSurfacePresent ||
         notifSurfacePresent
@@ -499,6 +559,73 @@ export function DesktopTitlebar({
             <ArrowRight className="h-3.5 w-3.5 stroke-[1.75]" />
           </button>
         </div>
+
+        {/* 2.5 Top-Bar Update Pill + Hover Changelog Popover */}
+        {availableUpdate?.has_update && updateDisplayVersion && (
+          <div
+            data-no-drag
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseEnter={openUpdateHover}
+            onMouseLeave={scheduleCloseUpdateHover}
+            className="relative flex items-center ml-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              data-testid="titlebar-update-pill"
+              aria-label={t("shell.appUpdate.pillAria", { version: updateDisplayVersion })}
+              onClick={() => {
+                setUpdateHoverOpen(false);
+                onOpenUpdateDialog?.(availableUpdate);
+              }}
+              onFocus={openUpdateHover}
+              onBlur={(e) => {
+                const next = e.relatedTarget as Node | null;
+                if (!next || !e.currentTarget.parentElement?.contains(next)) {
+                  scheduleCloseUpdateHover();
+                }
+              }}
+              className="inline-flex h-[22px] items-center rounded-full bg-[#16a34a] px-2.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-[#15803d] cursor-pointer whitespace-nowrap dark:bg-[#22c55e] dark:text-[#052e16] dark:hover:bg-[#4ade80]"
+            >
+              {t("shell.appUpdate.pillLabel")}
+            </button>
+
+            {updateHoverOpen && (
+              <div
+                role="tooltip"
+                data-testid="titlebar-update-changelog-popover"
+                onMouseEnter={openUpdateHover}
+                onMouseLeave={scheduleCloseUpdateHover}
+                className="absolute left-0 top-full z-[2570] mt-2 w-[340px] max-w-[85vw] rounded-[12px] border border-sp-line bg-sp-card p-3.5 text-left text-sp-text shadow-modal select-text"
+              >
+                <div className="border-b border-sp-divider pb-2.5">
+                  <div className="text-[13px] font-semibold text-sp-text">
+                    {t("shell.appUpdate.changelogTitle", { version: updateDisplayVersion })}
+                  </div>
+                  {updateDateText && (
+                    <div className="mt-0.5 text-xs text-sp-text-muted tabular-nums">
+                      {updateDateText}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-2.5 max-h-[260px] space-y-3 overflow-y-auto pr-1">
+                  {updateChangelogSections.map((section) => (
+                    <div key={section.title} className="space-y-1.5">
+                      <div className="text-[13px] font-semibold text-sp-text">
+                        {section.title}
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-xs leading-relaxed text-sp-text-secondary">
+                        {section.items.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 3. Leading Badge & Active Context Subtitle */}
         <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 pl-1">

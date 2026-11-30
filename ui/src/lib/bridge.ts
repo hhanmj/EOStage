@@ -3291,10 +3291,10 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | ApiErr
     ok: true,
     checked: false,
     update_available: false,
-    current_version: "2.1.9",
-    latest_version: "2.1.9",
+    current_version: "0.1.0-beta.0",
+    latest_version: "0.1.0-beta.0",
     html_url: "https://github.com/hhanmj/EOStage/releases/latest",
-    release_name: "EOStage 2.2.0-beta.0",
+    release_name: "EOStage 0.1.0-beta.0",
     changelog: "Update checks run only in the packaged desktop app.",
     published_at: "",
     message: "Update checks run only in the packaged desktop app.",
@@ -10607,13 +10607,13 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
     ok: true,
     install_root: "D:\\EOStage",
     manifest_found: true,
-    app_version: "2.2.0-beta.0",
+    app_version: "0.1.0-beta.0",
     components: [
       {
         id: "eostage-core",
         name: "EOStage 主程序与核心服务",
         kind: "application",
-        version: "2.2.0-beta.0",
+        version: "0.1.0-beta.0",
         install_root: ".",
         status: "ready",
         file_count: 1,
@@ -11604,6 +11604,22 @@ export async function checkAppUpdate() {
   const bridge = getDesktopShellBridge();
   if (bridge?.application && typeof bridge.application.checkAppUpdate === "function") {
     return await bridge.application.checkAppUpdate();
+  }
+  return null;
+}
+
+export async function downloadAndApplyAppUpdate(request: {
+  version: string;
+  asset_name?: string;
+  expected_sha256?: string;
+  launch_after_download?: boolean;
+}) {
+  const bridge = getDesktopShellBridge();
+  if (
+    bridge?.application &&
+    typeof bridge.application.downloadAndApplyAppUpdate === "function"
+  ) {
+    return await bridge.application.downloadAndApplyAppUpdate(request);
   }
   return null;
 }

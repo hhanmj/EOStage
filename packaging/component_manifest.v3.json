@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "app_version": "2.2.0-beta.0",
+  "app_version": "0.1.0-beta.0",
   "channel": "public",
   "delivery_model": "tauri-component-layout-v1",
   "distribution_sources": [],
@@ -8,7 +8,7 @@
     {
       "id": "eostage-core",
       "kind": "application",
-      "version": "2.2.0-beta.0",
+      "version": "0.1.0-beta.0",
       "runtime": "Tauri + React + Rust ApplicationService",
       "install_root": ".",
       "entry": "EOStage.exe",
