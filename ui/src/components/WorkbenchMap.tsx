@@ -2934,12 +2934,26 @@ function WorkbenchMapComponent({
     t,
   ]);
 
+  const hasActiveStack = Boolean(activeStackScenes);
   useEffect(() => {
     if (declutterLegendItems.length === 0) return;
     const measureDock = () => {
       const leftEl = legendTriggerLeftRef.current;
       const gridEl = legendGridContentRef.current;
-      const maxDockW = containerWidth > 0 ? Math.max(88, containerWidth - 68) : 320;
+      const narrowShortVerticalDockActive = Boolean(
+        declutter &&
+          verticalTopRightControls &&
+          containerHeight > 0 &&
+          containerHeight < 340 &&
+          containerWidth > 0 &&
+          containerWidth < 420 &&
+          (layersOpen || hasActiveStack),
+      );
+      const maxDockW = narrowShortVerticalDockActive
+        ? 116
+        : containerWidth > 0
+          ? Math.max(88, containerWidth - 68)
+          : 320;
       const leftW = leftEl && leftEl.scrollWidth > 0
         ? Math.ceil(leftEl.scrollWidth)
         : 44 + declutterLegendItems.length * 12;
@@ -2964,7 +2978,16 @@ function WorkbenchMapComponent({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [declutterLegendItems, legendOpen, containerWidth]);
+  }, [
+    declutterLegendItems,
+    legendOpen,
+    containerWidth,
+    containerHeight,
+    declutter,
+    verticalTopRightControls,
+    layersOpen,
+    hasActiveStack,
+  ]);
 
   useEffect(() => {
     if (!declutter || hideDefaultLegend || declutterLegendItems.length === 0) {
@@ -3296,10 +3319,18 @@ function WorkbenchMapComponent({
     const observer = new ResizeObserver(measureHorizontalDock);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth]);
+  }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth, topOverlayOffsetClass]);
 
   const isShortHeight = containerHeight > 0 && containerHeight < 340;
   const isNarrowMap = containerWidth > 0 && containerWidth < 420;
+  const compactVerticalDockForShortNarrow = Boolean(
+    declutter &&
+      hasDeclutterTopRightDock &&
+      verticalTopRightControls &&
+      isShortHeight &&
+      isNarrowMap &&
+      (layersOpen || hasActiveStack),
+  );
   const shiftedTopOverlay = /\btop-(?:1[0-9]|2[0-9]|3[0-9]|\[)/.test(topOverlayOffsetClass);
   const declutterPopoverTopClass = !hasDeclutterTopRightDock
     ? "top-2"
@@ -3309,11 +3340,9 @@ function WorkbenchMapComponent({
         : shiftedTopOverlay
           ? "top-[12.25rem]"
           : "top-[9.5rem]"
-      : isShortHeight && shiftedTopOverlay
-        ? "top-14"
-        : shiftedTopOverlay
-          ? "top-24"
-          : "top-14";
+      : shiftedTopOverlay
+        ? "top-24"
+        : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
     ? "max-h-[calc(100%-1.5rem)]"
     : verticalTopRightControls
@@ -3322,28 +3351,33 @@ function WorkbenchMapComponent({
         : shiftedTopOverlay
           ? "max-h-[calc(100%-13rem)]"
           : "max-h-[calc(100%-10.25rem)]"
-      : isShortHeight && shiftedTopOverlay
-        ? "max-h-[calc(100%-4.25rem)]"
-        : shiftedTopOverlay
-          ? "max-h-[calc(100%-6.75rem)]"
-          : "max-h-[calc(100%-4.25rem)]";
+      : shiftedTopOverlay
+        ? "max-h-[calc(100%-6.75rem)]"
+        : "max-h-[calc(100%-4.25rem)]";
   const declutterStackWidthClass =
-    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight && !isNarrowMap
-      ? "w-[min(360px,calc(100%-14rem))]"
+    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
+      ? isNarrowMap
+        ? "w-[min(360px,calc(100%-12rem))]"
+        : "w-[min(360px,calc(100%-14rem))]"
       : "w-[min(360px,calc(100%-4.25rem))]";
   const declutterLayersWidthClass =
-    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight && !isNarrowMap
-      ? "w-[min(290px,calc(100%-14rem))]"
+    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
+      ? isNarrowMap
+        ? "w-[min(290px,calc(100%-12rem))]"
+        : "w-[min(290px,calc(100%-14rem))]"
       : "w-[min(290px,calc(100%-4.25rem))]";
   const baselineHorizontalTopPx = shiftedTopOverlay ? 96 : 56;
-  const wrappedDockTopPx =
+  const rawWrappedDockTopPx =
     declutter &&
     hasDeclutterTopRightDock &&
     !verticalTopRightControls &&
-    !isShortHeight &&
     horizontalDockBottomPx + 8 > baselineHorizontalTopPx
       ? horizontalDockBottomPx + 8
       : null;
+  const wrappedDockTopPx =
+    rawWrappedDockTopPx !== null && containerHeight > 0
+      ? Math.min(rawWrappedDockTopPx, Math.max(baselineHorizontalTopPx, containerHeight - 64))
+      : rawWrappedDockTopPx;
 
   return (
     <div
@@ -4289,7 +4323,10 @@ function WorkbenchMapComponent({
             ref={topRightDockRef}
             data-testid={verticalTopRightControls ? "agent-map-vertical-toolbar" : "map-declutter-top-right-dock"}
             className={cn(
-              "pointer-events-auto absolute right-3 z-[760] flex max-w-[calc(100%-4.25rem)]",
+              "pointer-events-auto absolute right-3 z-[760] flex",
+              compactVerticalDockForShortNarrow
+                ? "max-w-[7.25rem] overflow-hidden"
+                : "max-w-[calc(100%-4.25rem)]",
               verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
               topOverlayOffsetClass,
             )}
@@ -4502,14 +4539,17 @@ function WorkbenchMapComponent({
           onPointerDown={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            setLayersOpen(false);
           }}
           onPointerUp={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
           onMouseUp={(event) => event.stopPropagation()}
           onMouseMove={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
-          onClick={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setLayersOpen(false);
+          }}
           onDoubleClick={(event) => event.stopPropagation()}
           onContextMenu={(event) => event.stopPropagation()}
         />
@@ -4522,7 +4562,9 @@ function WorkbenchMapComponent({
           className={cn(
             "sp-popover-blur-in pointer-events-auto absolute z-[790] flex flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
-              ? "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
+              ? isShortHeight
+                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-4.25rem)] origin-top-right"
+                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
               : declutter
                 ? cn("left-14 origin-top-left", declutterLayersWidthClass, declutterPopoverTopClass, declutterPopoverMaxHClass)
                 : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)] origin-top-left",

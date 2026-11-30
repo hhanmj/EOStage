@@ -1216,23 +1216,75 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     cleanup();
   }
 
-  // Case 7: short-height (180px) declutter + verticalTopRightControls -> renders top-2 instead of top-[9.5rem]
+  // Case 7: short-height (180px) across 560px and 334px widths
   const origHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
   const origWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  let mockWidth = 560;
   Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 180 });
-  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 560 });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => mockWidth });
   try {
-    const shortView = render(
+    // 7a. 560x180 declutter + verticalTopRightControls -> top-2 + calc(100%-14rem)
+    const shortWideView = render(
       <div style={{ width: 560, height: 180 }}>
         <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
       </div>,
     );
     try {
-      fireEvent.click(shortView.getByTestId("map-tool-btn-layers"));
-      const layersPopover = await shortView.findByTestId("map-layers-popover");
+      fireEvent.click(shortWideView.getByTestId("map-tool-btn-layers"));
+      const layersPopover = await shortWideView.findByTestId("map-layers-popover");
       assert.ok(layersPopover.className.includes("top-2"));
       assert.equal(layersPopover.className.includes("top-[9.5rem]"), false);
       assert.ok(layersPopover.className.includes("calc(100%-14rem)"));
+    } finally {
+      cleanup();
+    }
+
+    // 7b. 334x180 declutter + verticalTopRightControls -> top-2 + calc(100%-12rem) & dock clamped to max-w-[7.25rem]
+    mockWidth = 334;
+    const shortNarrowVerticalView = render(
+      <div style={{ width: 334, height: 180 }}>
+        <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
+      </div>,
+    );
+    try {
+      fireEvent.click(shortNarrowVerticalView.getByTestId("map-tool-btn-layers"));
+      const layersPopover = await shortNarrowVerticalView.findByTestId("map-layers-popover");
+      assert.ok(layersPopover.className.includes("top-2"));
+      assert.ok(layersPopover.className.includes("calc(100%-12rem)"));
+      const dock = shortNarrowVerticalView.getByTestId("agent-map-vertical-toolbar");
+      assert.ok(dock.className.includes("max-w-[7.25rem]"));
+    } finally {
+      cleanup();
+    }
+
+    // 7c. 334x180 declutter + horizontal dock + topOverlayOffsetClass="top-14" -> top-24 (clears dock)
+    const shortNarrowShiftedDockView = render(
+      <div style={{ width: 334, height: 180 }}>
+        <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
+      </div>,
+    );
+    try {
+      fireEvent.click(shortNarrowShiftedDockView.getByTestId("map-tool-btn-layers"));
+      const layersPopover = await shortNarrowShiftedDockView.findByTestId("map-layers-popover");
+      assert.ok(layersPopover.className.includes("top-24"));
+      assert.equal(layersPopover.className.includes("top-14"), false);
+    } finally {
+      cleanup();
+    }
+
+    // 7d. 334x180 chrome="panel" + declutter=false -> layers shift to right-16 top-14 max-h-[calc(100%-4.25rem)]
+    const shortNarrowPanelView = render(
+      <div style={{ width: 334, height: 180 }}>
+        <WorkbenchMap {...baseProps} chrome="panel" declutter={false} />
+      </div>,
+    );
+    try {
+      fireEvent.click(shortNarrowPanelView.getByRole("button", { name: /切换底图|Switch basemap/ }));
+      const layersPopover = await shortNarrowPanelView.findByTestId("map-layers-popover");
+      assert.ok(layersPopover.className.includes("right-16"));
+      assert.ok(layersPopover.className.includes("top-14"));
+      assert.ok(layersPopover.className.includes("max-h-[calc(100%-4.25rem)]"));
+      assert.equal(layersPopover.className.includes("top-[8.25rem]"), false);
     } finally {
       cleanup();
     }
