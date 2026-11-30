@@ -912,10 +912,20 @@ fn read_loopback_mpc_base_url(app_data_dir: &Path) -> Option<String> {
 }
 
 fn apply_geodata_client_proxy(
-    mut builder: reqwest::blocking::ClientBuilder,
+    builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     honor_loopback: bool,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool), String> {
+    let (builder, loopback_tls_bypass, _) =
+        apply_geodata_client_proxy_with_status(builder, app_data_dir, honor_loopback)?;
+    Ok((builder, loopback_tls_bypass))
+}
+
+fn apply_geodata_client_proxy_with_status(
+    mut builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    honor_loopback: bool,
+) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
     let mut force_direct = loopback_tls_bypass;
@@ -967,23 +977,28 @@ fn apply_geodata_client_proxy(
         builder = builder.tls_built_in_root_certs(false);
     }
 
+    let mut using_proxy = false;
     if force_direct {
         builder = builder.no_proxy();
     } else if let Some(proxy_url) = manual_proxy_url {
         let proxy = reqwest::Proxy::all(&proxy_url)
             .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
         builder = builder.no_proxy().proxy(proxy);
-    } else if !has_ambient_proxy_env() {
-        if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
-            if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-                builder = builder.no_proxy().proxy(proxy);
-            }
+        using_proxy = true;
+    } else if has_ambient_proxy_env() {
+        using_proxy = true;
+    } else if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
+        if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
+            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+            builder = builder.no_proxy().proxy(proxy);
+            using_proxy = true;
         }
+    } else if cfg!(windows) {
+        // Windows GUI sessions use reqwest's built-in WinHTTP/Registry system-proxy lookup.
+        using_proxy = true;
     }
 
-    Ok((builder, loopback_tls_bypass))
+    Ok((builder, loopback_tls_bypass, using_proxy))
 }
 
 fn build_http_client(app_data_dir: &Path) -> Result<reqwest::blocking::Client, String> {
@@ -6968,20 +6983,29 @@ fn build_ssrf_guarded_hop_client(
     if let Some(jar) = cookie_jar {
         builder = builder.cookie_provider(jar);
     }
+    let (mut builder, _, using_proxy) =
+        apply_geodata_client_proxy_with_status(builder, app_data_dir, is_loopback_test)?;
     if !is_loopback_test {
-        let addrs = validate_preview_public_https_url(url_str)
-            .ok_or_else(|| format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host}"))?;
-        for addr in &addrs {
-            builder = builder.resolve(&host, *addr);
+        match validate_preview_public_https_url(url_str) {
+            Some(addrs) => {
+                if !using_proxy {
+                    for addr in &addrs {
+                        builder = builder.resolve(&host, *addr);
+                    }
+                }
+            }
+            None => {
+                // Reject literal private/loopback IPs or DNS that resolved to forbidden IPs;
+                // only permit local-DNS failure when routing over an active proxy tunnel.
+                use std::net::ToSocketAddrs;
+                let dns_ok = (host.as_str(), 443).to_socket_addrs();
+                let should_allow_proxy_tunnel = using_proxy && dns_ok.is_err();
+                if !should_allow_proxy_tunnel {
+                    return Err(format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host}"));
+                }
+            }
         }
     }
-    let builder = if is_loopback_test {
-        let (b, _) = apply_geodata_client_proxy(builder, app_data_dir, true)?;
-        b
-    } else {
-        let _ = host_allowlist_fn;
-        builder.no_proxy()
-    };
     let client = builder
         .build()
         .map_err(|e| format!("SSRF_HTTP_CLIENT_INIT_FAILED: {e}"))?;
@@ -25334,6 +25358,82 @@ files = [\n\
             assert!(sym_err.contains("符号链接"), "got: {sym_err}");
             assert_eq!(fs::read(&real_target).unwrap(), b"real");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_ssrf_guarded_hop_client_honors_manual_and_system_proxy_without_weakening_ip_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-geodata-proxy-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Manual proxy in network-settings.json applies proxy instead of no_proxy()
+        //    and still rejects invalid proxy URLs on production vsicurl URLs (proving it wasn't bypassed).
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"proxy_enabled":true,"proxy_url":"http://bad\u0000proxy:7890"}"#,
+        )
+        .unwrap();
+        let valid_target = reqwest::Url::parse(
+            "https://planetarycomputer.microsoft.com/api/data/v1/item/tile.tif",
+        )
+        .unwrap();
+        let bad_proxy_err =
+            build_ssrf_guarded_hop_client(&root, &valid_target, None, false, 15, None).expect_err(
+                "production SSRF hop client must consume manual proxy rather than no_proxy()",
+            );
+        assert!(
+            bad_proxy_err.contains("INVALID_PROXY_URL"),
+            "got: {bad_proxy_err}"
+        );
+
+        // 2. Valid manual proxy builds cleanly AND still blocks private/unresolved-DNS local hostnames or private IPs
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"proxy_enabled":true,"proxy_url":"http://127.0.0.1:7890"}"#,
+        )
+        .unwrap();
+        let priv_target = reqwest::Url::parse("https://169.254.169.254/latest/meta-data/").unwrap();
+        let priv_err = build_ssrf_guarded_hop_client(&root, &priv_target, None, false, 15, None)
+            .expect_err("private IP must be rejected even with manual proxy");
+        assert!(
+            priv_err.contains("SSRF_REJECTED_PRIVATE_IP"),
+            "got: {priv_err}"
+        );
+
+        let local_target = reqwest::Url::parse("https://127.0.0.1/secret.tif").unwrap();
+        let local_err = build_ssrf_guarded_hop_client(&root, &local_target, None, false, 15, None)
+            .expect_err("loopback IP must be rejected even with manual proxy");
+        assert!(
+            local_err.contains("SSRF_REJECTED_PRIVATE_IP"),
+            "got: {local_err}"
+        );
+
+        let nxdomain = reqwest::Url::parse("https://nonexistent.invalid/raster.tif").unwrap();
+        assert!(
+            build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None).is_ok(),
+            "manual proxy allows external HTTPS host when local DNS cannot resolve proxy-only hosts"
+        );
+
+        // 3. Direct mode (proxy_enabled=false) rejects unresolvable external DNS instead of tunneling
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"proxy_enabled":false,"proxy_url":""}"#,
+        )
+        .unwrap();
+        let direct_err = build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None)
+            .expect_err("Direct mode must reject unresolved host without proxy");
+        assert!(
+            direct_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST"),
+            "got: {direct_err}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

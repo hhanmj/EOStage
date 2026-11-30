@@ -405,7 +405,7 @@ pub(crate) fn probe_targets_with_settings(
         let spawn_result = std::thread::Builder::new()
             .name(format!("net-probe-{id}"))
             .spawn(move || {
-                let _ = sender.send(probe_endpoint_with_client(&client, id, &endpoint));
+                let _ = sender.send(probe_endpoint_with_client(&client, id, &endpoint, deadline));
             });
         if spawn_result.is_err() {
             waiting.remove(id);
@@ -478,10 +478,21 @@ fn probe_endpoint_with_client(
     client: &reqwest::blocking::Client,
     id: &'static str,
     endpoint: &str,
+    deadline: Instant,
 ) -> ProviderProbeOutcome {
     let started = Instant::now();
     let latency_ms = || started.elapsed().as_millis() as u64;
-    match client.head(endpoint).send() {
+    let Some(head_budget) = deadline.checked_duration_since(Instant::now()) else {
+        return ProviderProbeOutcome {
+            id,
+            ok: false,
+            latency_ms: latency_ms(),
+            http_status: None,
+            error_code: "timeout",
+        };
+    };
+    let head_timeout = head_budget.min(std::time::Duration::from_secs(12));
+    match client.head(endpoint).timeout(head_timeout).send() {
         Ok(response) => ProviderProbeOutcome {
             id,
             ok: true,
@@ -499,11 +510,23 @@ fn probe_endpoint_with_client(
                     error_code: "timeout",
                 };
             }
+            let Some(get_budget) = deadline.checked_duration_since(Instant::now()) else {
+                return ProviderProbeOutcome {
+                    id,
+                    ok: false,
+                    latency_ms: latency_ms(),
+                    http_status: None,
+                    error_code: "timeout",
+                };
+            };
+            let get_timeout = get_budget.min(std::time::Duration::from_secs(12));
             // Some academic/object-storage gateways reject or reset bare HEAD probes while
-            // accepting a ranged GET; retry once without credentials or reading the body.
+            // accepting a ranged GET; retry once without credentials or reading the body,
+            // strictly sharing the remaining probe deadline.
             match client
                 .get(endpoint)
                 .header(reqwest::header::RANGE, "bytes=0-0")
+                .timeout(get_timeout)
                 .send()
             {
                 Ok(response) => ProviderProbeOutcome {
@@ -1125,5 +1148,40 @@ mod tests {
         assert_eq!(service.network_apply.applied.load(Ordering::Acquire), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_endpoint_shares_single_deadline_across_head_reset_and_slow_get() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // 1. First connection (HEAD): immediately reset/close without HTTP response
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+            // 2. Second connection (fallback GET Range): stall beyond the 120ms deadline
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                thread::sleep(std::time::Duration::from_millis(450));
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let deadline = started + std::time::Duration::from_millis(120);
+        let outcome =
+            probe_endpoint_with_client(&client, "slow", &format!("http://{addr}/"), deadline);
+        let elapsed = started.elapsed();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error_code, "timeout");
+        assert!(
+            elapsed < std::time::Duration::from_millis(350),
+            "fallback GET must share remaining probe deadline instead of restarting a full 12s timeout (elapsed={elapsed:?})"
+        );
+        let _ = server.join();
     }
 }

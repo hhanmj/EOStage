@@ -51,6 +51,7 @@ import {
   type AppUpdateCheckResultView,
   formatReleaseDate,
   formatVersionDisplay,
+  normalizeVersionTag,
   parseReleaseChangelogSections,
 } from "@/shell/api/appUpdateUi";
 
@@ -98,7 +99,7 @@ export interface DesktopTitlebarProps {
   // Top-bar release update pill
   availableUpdate?: AppUpdateCheckResultView | null;
   updateInstallBusy?: boolean;
-  updateInstallStatus?: { kind: "success" | "error"; text: string } | null;
+  updateInstallStatus?: { kind: "success" | "error"; text: string; version?: string } | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   // Backward-compatible optional fields
   onOpenNotifications?: () => void;
@@ -567,7 +568,16 @@ export function DesktopTitlebar({
         </div>
 
         {/* 2.5 Top-Bar Update Pill + Hover Changelog Popover */}
-        {availableUpdate?.has_update && updateDisplayVersion && (
+        {availableUpdate?.has_update && updateDisplayVersion && (() => {
+          const matchingInstallStatus =
+            updateInstallStatus &&
+            (!updateInstallStatus.version ||
+              !availableUpdate.latest_version ||
+              normalizeVersionTag(updateInstallStatus.version) ===
+                normalizeVersionTag(availableUpdate.latest_version))
+              ? updateInstallStatus
+              : null;
+          return (
           <div
             data-no-drag
             onMouseDown={(e) => e.stopPropagation()}
@@ -583,8 +593,8 @@ export function DesktopTitlebar({
               title={
                 updateInstallBusy
                   ? t("shell.appUpdate.downloadingBtn")
-                  : updateInstallStatus?.kind === "error"
-                    ? updateInstallStatus.text
+                  : matchingInstallStatus?.kind === "error"
+                    ? matchingInstallStatus.text
                     : undefined
               }
               onClick={() => {
@@ -600,14 +610,14 @@ export function DesktopTitlebar({
               }}
               className={cn(
                 "inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-medium text-white shadow-xs transition-colors cursor-pointer whitespace-nowrap",
-                updateInstallStatus?.kind === "error" && !updateInstallBusy
+                matchingInstallStatus?.kind === "error" && !updateInstallBusy
                   ? "bg-[#dc2626] hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-[#18181b] dark:hover:bg-[#f87171]"
                   : "bg-[#16a34a] hover:bg-[#15803d] dark:bg-[#22c55e] dark:text-[#052e16] dark:hover:bg-[#4ade80]"
               )}
             >
               {updateInstallBusy ? (
                 <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
-              ) : updateInstallStatus?.kind === "error" ? (
+              ) : matchingInstallStatus?.kind === "error" ? (
                 <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
               ) : null}
               <span>{t("shell.appUpdate.pillLabel")}</span>
@@ -649,7 +659,8 @@ export function DesktopTitlebar({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         {/* 3. Leading Badge & Active Context Subtitle */}
         <div data-tauri-drag-region className="flex min-w-0 items-center gap-1.5 pl-1">

@@ -2,14 +2,39 @@
   "version": 1,
   "components": [
     {
-      "id": "dem-gdal",
-      "name": "DEM/GDAL 高程基准组件",
+      "id": "native-gis-runtime",
+      "name": "Native GIS 高级地理信息引擎",
       "version": "0.1.0-beta.1",
-      "size_mb": 205,
-      "url": "https://github.com/hhanmj/EOStage/releases/download/v0.1.0-beta.1/eostage-dem-gdal-win64.zip",
+      "size_mb": 44,
+      "url": "https://github.com/hhanmj/EOStage/releases/download/v0.1.0-beta.1/insar-gis-runtime-0.1.0-win64.zip",
       "sha256": "REPLACE_WITH_SHA256",
-      "entry": "site-packages",
-      "description": "按需安装的 GDAL/rasterio/numpy/PROJ 运行库与 EGM96、EGM2008 高程基准数据，用于本地 DEM 正高到 WGS84 椭球高转换和 SARscape DEM 适配输出。"
+      "install_root": "runtime/gis",
+      "entry": "runtime/gis/manifest.json",
+      "description": "按需安装的原生 GDAL/PROJ 运行时闭环，用于本地 DEM 拼接裁剪、高程基准转换、SARscape (.hdr/.sml) 导出及矢量/栅格坐标重投影。"
+    },
+    {
+      "id": "vertical-grid-egm96",
+      "name": "EGM96 大地水准面高程基准格网",
+      "version": "0.1.0-beta.1",
+      "size_mb": 3,
+      "url": "https://github.com/hhanmj/EOStage/releases/download/v0.1.0-beta.1/eostage-vertical-grid-egm96.zip",
+      "sha256": "REPLACE_WITH_SHA256",
+      "install_root": "runtime/vertical-grids",
+      "depends_on": ["native-gis-runtime"],
+      "entry": "runtime/vertical-grids/egm96_15.tif",
+      "description": "EGM96 大地水准面正高与 WGS84 椭球高之间的高程基准转换格网。"
+    },
+    {
+      "id": "vertical-grid-egm2008",
+      "name": "EGM2008 高精度全球大地水准面格网",
+      "version": "0.1.0-beta.1",
+      "size_mb": 26,
+      "url": "https://github.com/hhanmj/EOStage/releases/download/v0.1.0-beta.1/eostage-vertical-grid-egm2008.zip",
+      "sha256": "REPLACE_WITH_SHA256",
+      "install_root": "runtime/vertical-grids",
+      "depends_on": ["native-gis-runtime"],
+      "entry": "runtime/vertical-grids/egm2008_25.tif",
+      "description": "2.5 分高精度 EGM2008 大地水准面格网，适用于精密地形对齐与 InSAR 高程转换。"
     }
   ]
 }

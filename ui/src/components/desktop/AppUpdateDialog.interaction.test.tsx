@@ -319,7 +319,7 @@ test("DesktopTitlebar update pill reflects background auto-update busy and failu
       <DesktopTitlebar
         availableUpdate={sampleUpdate()}
         updateInstallBusy={false}
-        updateInstallStatus={{ kind: "error", text: "下载安装失败，请点击重试" }}
+        updateInstallStatus={{ kind: "error", text: "下载安装失败，请点击重试", version: "0.2.0" }}
       />
     </I18nProvider>
   );
@@ -327,4 +327,17 @@ test("DesktopTitlebar update pill reflects background auto-update busy and failu
   const errorPill = view.getByTestId("titlebar-update-pill");
   assert.equal(errorPill.getAttribute("aria-busy"), "false");
   assert.equal(errorPill.getAttribute("title"), "下载安装失败，请点击重试");
+
+  // Stale error tagged for 0.2.0 must never render on a 0.3.0 pill
+  view.rerender(
+    <I18nProvider>
+      <DesktopTitlebar
+        availableUpdate={sampleUpdate({ latest_version: "v0.3.0" })}
+        updateInstallBusy={false}
+        updateInstallStatus={{ kind: "error", text: "下载安装失败，请点击重试", version: "0.2.0" }}
+      />
+    </I18nProvider>
+  );
+  const newerPill = view.getByTestId("titlebar-update-pill");
+  assert.equal(newerPill.getAttribute("title"), null);
 });
