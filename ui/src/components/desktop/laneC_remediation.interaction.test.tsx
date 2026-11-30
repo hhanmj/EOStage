@@ -1044,13 +1044,18 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     onPointDraw: () => {},
   };
 
-  // Case 1: declutter=true + horizontal dock at top-3 + mutual exclusivity across stack/layers/legend
+  // Case 1: declutter=true + horizontal dock at top-3 + mutual exclusivity across stack/layers/legend + Escape + mode reset
   const declutterView = render(
     <div style={{ width: 334, height: 480 }}>
       <WorkbenchMap {...baseProps} declutter chrome="default" topOverlayOffsetClass="top-3" />
     </div>,
   );
   try {
+    const dock = declutterView.getByTestId("map-declutter-top-right-dock");
+    assert.ok(dock.className.includes("max-w-[calc(100%-4.25rem)]"));
+    assert.ok(dock.className.includes("flex-wrap"));
+    assert.ok(dock.className.includes("z-[760]"));
+
     const footprint = declutterView.container.querySelector("path.scene-footprint");
     assert.ok(footprint !== null, "footprint polygon must render");
     fireEvent.click(footprint!);
@@ -1058,6 +1063,8 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
     assert.ok(stackWrap.className.includes("left-14"));
     assert.ok(stackWrap.className.includes("top-14"));
+    assert.ok(stackWrap.className.includes("bottom-3"));
+    assert.ok(stackWrap.className.includes("overflow-hidden"));
 
     // Opening layers closes stack
     fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
@@ -1066,15 +1073,44 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     assert.ok(layersPopover.className.includes("top-14"));
     assert.equal(declutterView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
 
-    // Opening legend closes layers
-    fireEvent.click(declutterView.getByTestId("map-dock-legend-toggle"));
+    // Escape closes layers popover
+    fireEvent.keyDown(window, { key: "Escape" });
+    assert.equal(declutterView.queryByTestId("map-layers-popover") === null, true);
+
+    // Reopen layers, then real browser pointerDown + click on legend toggle transitions in 1 click
+    fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
+    await declutterView.findByTestId("map-layers-popover");
+    const legendToggle = declutterView.getByTestId("map-dock-legend-toggle");
+    fireEvent.pointerDown(legendToggle);
+    fireEvent.click(legendToggle);
     assert.equal(declutterView.queryByTestId("map-layers-popover") === null, true);
     assert.equal(
       declutterView.getByTestId("map-dock-legend").getAttribute("data-legend-state"),
       "open",
     );
 
-    // Opening layers again closes legend
+    // Toggling declutter off and back on resets stale legendOpen back to closed
+    declutterView.rerender(
+      <div style={{ width: 334, height: 480 }}>
+        <WorkbenchMap {...baseProps} declutter={false} chrome="default" topOverlayOffsetClass="top-3" />
+      </div>,
+    );
+    declutterView.rerender(
+      <div style={{ width: 334, height: 480 }}>
+        <WorkbenchMap {...baseProps} declutter chrome="default" topOverlayOffsetClass="top-3" />
+      </div>,
+    );
+    assert.equal(
+      declutterView.getByTestId("map-dock-legend").getAttribute("data-legend-state"),
+      "closed",
+    );
+
+    // Opening legend and then opening layers closes legend
+    fireEvent.click(declutterView.getByTestId("map-dock-legend-toggle"));
+    assert.equal(
+      declutterView.getByTestId("map-dock-legend").getAttribute("data-legend-state"),
+      "open",
+    );
     fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
     await declutterView.findByTestId("map-layers-popover");
     assert.equal(
@@ -1130,16 +1166,21 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     cleanup();
   }
 
-  // Case 5: chrome="panel" + declutter=false -> stack on left-3 clears right toolbar; layers on right-3 top-[8.25rem]
+  // Case 5: chrome="panel" + declutter=false + top-14 -> stack uses bottom-3 & overflow-hidden, hint shrink-0, layers on right-3 top-[8.25rem]
   const panelView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} chrome="panel" declutter={false} />
+      <WorkbenchMap {...baseProps} chrome="panel" declutter={false} topOverlayOffsetClass="top-14" />
     </div>,
   );
   try {
     const stackWrap = panelView.getByTestId("map-stack-overlay-container");
     assert.ok(stackWrap.className.includes("left-3"));
+    assert.ok(stackWrap.className.includes("top-14"));
+    assert.ok(stackWrap.className.includes("bottom-3"));
+    assert.ok(stackWrap.className.includes("overflow-hidden"));
     assert.ok(stackWrap.className.includes("calc(100%-4.75rem)"));
+    const hintEl = panelView.getByText(/悬停行高亮足迹|Hover a row/i);
+    assert.ok(hintEl.className.includes("shrink-0"));
 
     fireEvent.click(panelView.getByRole("button", { name: /切换底图|Switch basemap/ }));
     const layersPopover = await panelView.findByTestId("map-layers-popover");
@@ -1163,6 +1204,8 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     const stackWrap = defaultView.getByTestId("map-stack-overlay-container");
     assert.ok(stackWrap.className.includes("left-16"));
     assert.ok(stackWrap.className.includes("top-[4.25rem]"));
+    assert.ok(stackWrap.className.includes("bottom-3"));
+    assert.ok(stackWrap.className.includes("overflow-hidden"));
 
     fireEvent.click(defaultView.getByRole("button", { name: /切换底图|Switch basemap/ }));
     const layersPopover = await defaultView.findByTestId("map-layers-popover");
@@ -1171,5 +1214,38 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     assert.equal(defaultView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
   } finally {
     cleanup();
+  }
+
+  // Case 7: short-height (180px) declutter + verticalTopRightControls -> renders top-2 instead of top-[9.5rem]
+  const origHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  const origWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 180 });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 560 });
+  try {
+    const shortView = render(
+      <div style={{ width: 560, height: 180 }}>
+        <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
+      </div>,
+    );
+    try {
+      fireEvent.click(shortView.getByTestId("map-tool-btn-layers"));
+      const layersPopover = await shortView.findByTestId("map-layers-popover");
+      assert.ok(layersPopover.className.includes("top-2"));
+      assert.equal(layersPopover.className.includes("top-[9.5rem]"), false);
+      assert.ok(layersPopover.className.includes("calc(100%-14rem)"));
+    } finally {
+      cleanup();
+    }
+  } finally {
+    if (origHeightDesc) {
+      Object.defineProperty(HTMLElement.prototype, "clientHeight", origHeightDesc);
+    } else {
+      delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    }
+    if (origWidthDesc) {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
+    } else {
+      delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    }
   }
 });

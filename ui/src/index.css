@@ -1724,6 +1724,7 @@ select optgroup {
   display: flex;
   flex-direction: column;
   width: var(--sp-dock-closed-w, auto);
+  max-width: 100%;
   height: 28px;
   border-radius: 10px;
   background: var(--sp-surface);

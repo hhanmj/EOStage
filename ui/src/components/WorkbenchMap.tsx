@@ -2296,8 +2296,11 @@ function WorkbenchMapComponent({
     },
   });
   const [containerWidth, setContainerWidth] = useState<number>(1000);
+  const [containerHeight, setContainerHeight] = useState<number>(600);
   const [legendOpen, setLegendOpen] = useState(false);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
+  const topRightDockRef = useRef<HTMLDivElement | null>(null);
+  const [horizontalDockBottomPx, setHorizontalDockBottomPx] = useState<number>(0);
   const legendButtonRef = useRef<HTMLButtonElement | null>(null);
   const legendTriggerLeftRef = useRef<HTMLSpanElement | null>(null);
   const legendGridContentRef = useRef<HTMLDivElement | null>(null);
@@ -2343,16 +2346,18 @@ function WorkbenchMapComponent({
 
   useEffect(() => {
     if (!containerRef.current) return;
-    const updateWidth = () => {
+    const updateSize = () => {
       if (containerRef.current) {
         setContainerWidth(containerRef.current.clientWidth);
+        setContainerHeight(containerRef.current.clientHeight);
       }
     };
-    updateWidth();
+    updateSize();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         setContainerWidth(entry.contentRect.width);
+        setContainerHeight(entry.contentRect.height);
       }
     });
     observer.observe(containerRef.current);
@@ -2665,24 +2670,41 @@ function WorkbenchMapComponent({
     }
   }, [hideSceneTooltip, scenes.length]);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
+  const layersOpenRef = useRef(layersOpen);
+  layersOpenRef.current = layersOpen;
+  const legendOpenRef = useRef(legendOpen);
+  legendOpenRef.current = legendOpen;
   const toggleLayers = useCallback(() => {
-    const next = !layersOpen;
+    const next = !layersOpenRef.current;
     setLayersOpen(next);
     if (next) {
       setActiveStackScenes(null);
       setMapHoveredSceneId(null);
       setLegendOpen(false);
     }
-  }, [layersOpen]);
+  }, []);
   const toggleLegend = useCallback(() => {
-    const next = !legendOpen;
+    const next = !legendOpenRef.current;
     setLegendOpen(next);
     if (next) {
       setActiveStackScenes(null);
       setMapHoveredSceneId(null);
       setLayersOpen(false);
     }
-  }, [legendOpen]);
+  }, []);
+
+  useEffect(() => {
+    if (!layersOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLayersOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [layersOpen]);
 
   useEffect(() => {
     if (!activeStackScenes) return;
@@ -2917,13 +2939,14 @@ function WorkbenchMapComponent({
     const measureDock = () => {
       const leftEl = legendTriggerLeftRef.current;
       const gridEl = legendGridContentRef.current;
+      const maxDockW = containerWidth > 0 ? Math.max(88, containerWidth - 68) : 320;
       const leftW = leftEl && leftEl.scrollWidth > 0
         ? Math.ceil(leftEl.scrollWidth)
         : 44 + declutterLegendItems.length * 12;
-      const closedW = Math.max(88, leftW + 38);
+      const closedW = Math.min(maxDockW, Math.max(88, leftW + 38));
       const gridW = gridEl && gridEl.scrollWidth > 0 ? Math.ceil(gridEl.scrollWidth) + 2 : 176;
       const gridH = gridEl && gridEl.scrollHeight > 0 ? Math.ceil(gridEl.scrollHeight) : 52;
-      const openW = Math.max(closedW + 12, gridW);
+      const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
       setDockMetrics((prev) =>
         prev.closedW === closedW && prev.openW === openW && prev.openH === openH
@@ -2941,7 +2964,13 @@ function WorkbenchMapComponent({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [declutterLegendItems, legendOpen]);
+  }, [declutterLegendItems, legendOpen, containerWidth]);
+
+  useEffect(() => {
+    if (!declutter || hideDefaultLegend || declutterLegendItems.length === 0) {
+      setLegendOpen(false);
+    }
+  }, [declutter, hideDefaultLegend, declutterLegendItems.length]);
 
   const [bboxCopied, setBboxCopied] = useState(false);
   const copyFitBbox = useCallback(() => {
@@ -3249,25 +3278,72 @@ function WorkbenchMapComponent({
     ((!hideDefaultLegend && declutterLegendItems.length > 0) ||
       Boolean(topControls) ||
       Boolean(geodataOverlayToggleChip));
-  const shiftedTopOverlay = topOverlayOffsetClass.includes("top-14");
+
+  useEffect(() => {
+    if (!hasDeclutterTopRightDock || verticalTopRightControls) {
+      setHorizontalDockBottomPx(0);
+      return;
+    }
+    if (legendOpen) return;
+    const el = topRightDockRef.current;
+    if (!el) return;
+    const measureHorizontalDock = () => {
+      const bottomPx = Math.ceil(el.offsetTop + el.offsetHeight);
+      setHorizontalDockBottomPx((prev) => (prev === bottomPx ? prev : bottomPx));
+    };
+    measureHorizontalDock();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measureHorizontalDock);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasDeclutterTopRightDock, verticalTopRightControls, legendOpen, containerWidth]);
+
+  const isShortHeight = containerHeight > 0 && containerHeight < 340;
+  const isNarrowMap = containerWidth > 0 && containerWidth < 420;
+  const shiftedTopOverlay = /\btop-(?:1[0-9]|2[0-9]|3[0-9]|\[)/.test(topOverlayOffsetClass);
   const declutterPopoverTopClass = !hasDeclutterTopRightDock
     ? "top-2"
     : verticalTopRightControls
-      ? shiftedTopOverlay
-        ? "top-[12.25rem]"
-        : "top-[9.5rem]"
-      : shiftedTopOverlay
-        ? "top-24"
-        : "top-14";
+      ? isShortHeight
+        ? "top-2"
+        : shiftedTopOverlay
+          ? "top-[12.25rem]"
+          : "top-[9.5rem]"
+      : isShortHeight && shiftedTopOverlay
+        ? "top-14"
+        : shiftedTopOverlay
+          ? "top-24"
+          : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
     ? "max-h-[calc(100%-1.5rem)]"
     : verticalTopRightControls
-      ? shiftedTopOverlay
-        ? "max-h-[calc(100%-13rem)]"
-        : "max-h-[calc(100%-10.25rem)]"
-      : shiftedTopOverlay
-        ? "max-h-[calc(100%-6.75rem)]"
-        : "max-h-[calc(100%-4.25rem)]";
+      ? isShortHeight
+        ? "max-h-[calc(100%-1rem)]"
+        : shiftedTopOverlay
+          ? "max-h-[calc(100%-13rem)]"
+          : "max-h-[calc(100%-10.25rem)]"
+      : isShortHeight && shiftedTopOverlay
+        ? "max-h-[calc(100%-4.25rem)]"
+        : shiftedTopOverlay
+          ? "max-h-[calc(100%-6.75rem)]"
+          : "max-h-[calc(100%-4.25rem)]";
+  const declutterStackWidthClass =
+    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight && !isNarrowMap
+      ? "w-[min(360px,calc(100%-14rem))]"
+      : "w-[min(360px,calc(100%-4.25rem))]";
+  const declutterLayersWidthClass =
+    hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight && !isNarrowMap
+      ? "w-[min(290px,calc(100%-14rem))]"
+      : "w-[min(290px,calc(100%-4.25rem))]";
+  const baselineHorizontalTopPx = shiftedTopOverlay ? 96 : 56;
+  const wrappedDockTopPx =
+    declutter &&
+    hasDeclutterTopRightDock &&
+    !verticalTopRightControls &&
+    !isShortHeight &&
+    horizontalDockBottomPx + 8 > baselineHorizontalTopPx
+      ? horizontalDockBottomPx + 8
+      : null;
 
   return (
     <div
@@ -3994,21 +4070,20 @@ function WorkbenchMapComponent({
         <div
           data-testid="map-stack-overlay-container"
           className={cn(
-            "pointer-events-none absolute z-[550] flex flex-col items-start gap-2",
+            "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14 w-[min(360px,calc(100%-4.25rem))]", declutterPopoverTopClass, declutterPopoverMaxHClass)
+              ? cn("left-14", declutterStackWidthClass, declutterPopoverTopClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",
-                    geodataOverlayToggleChip
-                      ? "top-14 max-h-[calc(100%-4.25rem)]"
-                      : cn(topOverlayOffsetClass, "max-h-[calc(100%-1.5rem)]"),
+                    geodataOverlayToggleChip ? "top-14" : topOverlayOffsetClass,
                   )
-                : "left-16 top-[4.25rem] w-[min(360px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)]",
+                : "left-16 top-[4.25rem] w-[min(360px,calc(100%-4.75rem))]",
           )}
+          style={wrappedDockTopPx !== null ? { top: `${wrappedDockTopPx}px` } : undefined}
         >
           {chrome === "panel" && footprintCount > 0 && !declutter && (
-            <div className="pointer-events-auto max-w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-[12px] text-sp-text-muted shadow-overlay select-none">
+            <div className="pointer-events-auto shrink-0 max-w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-1 text-[12px] text-sp-text-muted shadow-overlay select-none">
               {t("panels.map.footprintHoverHint")}
             </div>
           )}
@@ -4017,9 +4092,9 @@ function WorkbenchMapComponent({
               ref={stackPopoverRef}
               role="dialog"
               aria-label={t("panels.map.sameTrackList")}
-              className="pointer-events-auto flex flex-col max-h-full rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
+              className="pointer-events-auto flex flex-col min-h-0 max-h-full rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
             >
-              <div className="flex items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
+              <div className="flex shrink-0 items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
                 <span className="text-[13px] font-semibold text-sp-text">
                   {t("panels.map.sameTrackStack", { scenes: activeStackScenes.length })}
                 </span>
@@ -4142,14 +4217,14 @@ function WorkbenchMapComponent({
       )}
 
       {chrome === "panel" && !declutter && geodataOverlayToggleChip && (
-        <div className="pointer-events-auto absolute right-14 top-3 z-[500] flex items-center gap-1.5">
+        <div className="pointer-events-auto absolute right-14 top-3 z-[500] flex max-w-[calc(100%-4.75rem)] items-center gap-1.5 overflow-hidden">
           {geodataOverlayToggleChip}
         </div>
       )}
 
       {chrome === "panel" && !declutter && (
         <div
-          className="pointer-events-auto absolute right-3 top-3 z-[500] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
+          className="pointer-events-auto absolute right-3 top-3 z-[760] flex flex-col gap-1 bg-sp-surface rounded-sp-md shadow-overlay border border-sp-line p-1"
           onPointerDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
         >
@@ -4211,10 +4286,11 @@ function WorkbenchMapComponent({
       {declutter ? (
         (!hideDefaultLegend && declutterLegendItems.length > 0) || topControls || geodataOverlayToggleChip ? (
           <div
+            ref={topRightDockRef}
             data-testid={verticalTopRightControls ? "agent-map-vertical-toolbar" : "map-declutter-top-right-dock"}
             className={cn(
-              "pointer-events-auto absolute right-3 z-[500] flex",
-              verticalTopRightControls ? "flex-col items-end gap-1.5" : "items-start gap-1.5",
+              "pointer-events-auto absolute right-3 z-[760] flex max-w-[calc(100%-4.25rem)]",
+              verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
               topOverlayOffsetClass,
             )}
           >
@@ -4276,7 +4352,7 @@ function WorkbenchMapComponent({
                     <div
                       ref={legendGridContentRef}
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max max-w-[20rem] border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max max-w-[min(20rem,100%)] overflow-x-auto border-t border-sp-divider",
                         declutterLegendItems.length === 1
                           ? "grid-cols-1"
                           : "grid-cols-[max-content_max-content]"
@@ -4448,10 +4524,14 @@ function WorkbenchMapComponent({
             chrome === "panel" && !declutter
               ? "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
               : declutter
-                ? cn("left-14 w-[min(290px,calc(100%-4.25rem))] origin-top-left", declutterPopoverTopClass, declutterPopoverMaxHClass)
+                ? cn("left-14 origin-top-left", declutterLayersWidthClass, declutterPopoverTopClass, declutterPopoverMaxHClass)
                 : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)] origin-top-left",
           )}
-          style={{ zIndex: 790 }}
+          style={
+            wrappedDockTopPx !== null
+              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 12}px)` }
+              : { zIndex: 790 }
+          }
           onPointerDown={(event) => event.stopPropagation()}
           onPointerUp={(event) => event.stopPropagation()}
           onMouseDown={(event) => event.stopPropagation()}
