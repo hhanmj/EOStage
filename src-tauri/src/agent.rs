@@ -1956,7 +1956,7 @@ impl DesktopGeeAgentService {
             .0
             .get_network_settings()
             .map(|settings| proxy_policy_from_network_settings(&settings))
-            .unwrap_or(insar_core::ProxyPolicy::Direct)
+            .unwrap_or(insar_core::ProxyPolicy::System)
     }
 
     fn execute_global_disaster_search(&self, input: &Value) -> Value {
@@ -4192,7 +4192,7 @@ fn proxy_policy_from_network_settings(
                     }
                 }
             }
-            insar_core::ProxyPolicy::Direct
+            insar_core::ProxyPolicy::System
         }
     }
 }

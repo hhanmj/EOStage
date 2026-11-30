@@ -51,14 +51,14 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
       checkAppUpdate: async () => {
         updateChecks += 1;
         return {
-          current_version: "0.1.0-beta.0",
+          current_version: "0.1.0-beta.1",
           latest_version: "v0.2.0",
           has_update: true,
           release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
           release_notes: "New features",
           checked_at: "2026-11-30T09:00:00Z",
           status: "update_available",
-          message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.0），可前往下载安装。",
+          message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.1），可前往下载安装。",
         };
       },
       openExternalUrl: async (url: string) => {
@@ -216,7 +216,7 @@ test("AboutEOStageModal invalidates in-flight update checks across close and reo
 
   await act(async () => {
     resolveStaleCheck({
-      current_version: "0.1.0-beta.0",
+      current_version: "0.1.0-beta.1",
       latest_version: "v9.9.9",
       has_update: true,
       release_url: "https://github.com/hhanmj/EOStage/releases/tag/v9.9.9",
@@ -227,5 +227,27 @@ test("AboutEOStageModal invalidates in-flight update checks across close and reo
     });
   });
 
+  assert.equal(view.queryByTestId("about-update-status"), null);
+});
+
+test("AboutEOStageModal ignores explicit { stale: true } coordinated check result without mutating state", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+
+  const view = render(
+    <I18nProvider>
+      <AboutEOStageModal
+        open={true}
+        onClose={() => {}}
+        onCheckAppUpdate={async () => ({ stale: true })}
+      />
+    </I18nProvider>
+  );
+
+  await act(async () => {
+    fireEvent.click(view.getByTestId("about-check-update-btn"));
+  });
+
+  // { stale: true } restores idle state cleanly (neither stuck checking nor showing updateUnsupported)
   assert.equal(view.queryByTestId("about-update-status"), null);
 });

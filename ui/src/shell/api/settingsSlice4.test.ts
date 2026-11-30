@@ -23,10 +23,10 @@ const INPLACE_LOGIN_SUCCESS_CONTINUE = translate("zh-CN", INPLACE_LOGIN_SUCCESS_
 import type { AccountId } from "./types.ts";
 
 describe("工作台调试 核心业务行为契约与自检", () => {
-  it("网络默认模式必须为直连，且 NISAR S 默认例外覆盖为系统代理", () => {
-    assert.equal(DEFAULT_GLOBAL_PROXY_MODE, "direct", "全局网络默认必须为直连 direct");
+  it("网络默认模式必须为自动识别系统代理，且 NISAR S 默认例外覆盖为系统代理", () => {
+    assert.equal(DEFAULT_GLOBAL_PROXY_MODE, "system", "全局网络默认必须为自动识别系统代理 system");
     const defaults = getDefaultNetworkProxySettings();
-    assert.equal(defaults.global_mode, "direct");
+    assert.equal(defaults.global_mode, "system");
     assert.equal(
       defaults.source_overrides["bhoonidhi"],
       "system",

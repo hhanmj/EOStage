@@ -3,6 +3,7 @@ import { useI18n, type MessageKey } from "@/i18n";
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   ExternalLink,
@@ -64,11 +65,23 @@ function openExternalUrlSafe(url: string): void {
     const bridge = getDesktopShellBridge();
     const openFn = bridge?.application?.openExternalUrl;
     if (typeof openFn === "function") {
-      Promise.resolve(openFn(url)).catch(() => {
-        if (typeof window !== "undefined") {
-          window.open(url, "_blank", "noopener,noreferrer");
-        }
-      });
+      Promise.resolve(openFn(url))
+        .then((res) => {
+          if (
+            res &&
+            typeof res === "object" &&
+            "ok" in res &&
+            (res as { ok?: boolean }).ok === false &&
+            typeof window !== "undefined"
+          ) {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }
+        })
+        .catch(() => {
+          if (typeof window !== "undefined") {
+            window.open(url, "_blank", "noopener,noreferrer");
+          }
+        });
       return;
     }
   } catch {
@@ -123,77 +136,95 @@ const PROVIDER_CHANNEL_COVERAGE: Record<string, { count: number; summary: string
   },
 };
 
-const OPEN_DIRECT_EXTRA_SOURCES: Array<{ id: string; name: string; count: number; detail: string }> = [
+export const OPEN_DIRECT_EXTRA_SOURCES: Array<{
+  id: string;
+  name: string;
+  count: number;
+  url: string;
+  detail: string;
+}> = [
   {
     id: "aws_cop_dem",
     name: "Copernicus DEM AWS Open Data",
     count: 2,
+    url: "https://registry.opendata.aws/copernicus-dem/",
     detail: "GLO-30 (30m) / GLO-90 (90m) 云原生 COG 公开瓦片",
   },
   {
     id: "fabdem",
     name: "FABDEM V1-2 全球裸地高程",
     count: 1,
+    url: "https://data.bris.ac.uk/data/dataset/s5hqmjcdj8yo2ibzi9b4ew3sn",
     detail: "University of Bristol / Fathom 30m 去除林冠建筑裸地高程",
   },
   {
     id: "gem15",
     name: "Google GEM-15 全球高程",
     count: 2,
+    url: "https://developers.google.com/earth-engine/datasets/catalog/projects_climate-and-sustainability_assets_gem-15_v1",
     detail: "GEM-15 DTM 裸地正高与 DSM 地表正高 15m 公开 COG 瓦片",
   },
   {
     id: "copernicus_pod",
     name: "Copernicus POD 哨兵精密轨道服务",
     count: 1,
+    url: "https://dataspace.copernicus.eu/explore-data/data-collections/sentinel-data/sentinel-1",
     detail: "Sentinel-1 AUX_POEORB 精密定轨星历免密直连",
   },
   {
     id: "comet_licsar",
     name: "COMET-LiCSAR 全球干涉图门户",
     count: 1,
+    url: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
     detail: "英国 NERC JASMIN 公开 Sentinel-1 干涉图与相干性产品",
   },
   {
     id: "arco_era5",
     name: "ARCO-ERA5 全球大气再分析",
     count: 1,
+    url: "https://github.com/google-research/arco-era5",
     detail: "云原生 ERA5 小时级气象与水汽时间序列公开检索",
   },
   {
     id: "usgs_fdsn",
     name: "USGS FDSN 全球地震事件目录",
     count: 1,
+    url: "https://earthquake.usgs.gov/fdsnws/event/1/",
     detail: "全球历史与实时发震时刻、震源机制及震中空间检索",
   },
   {
     id: "ngl_gnss",
     name: "Nevada Geodetic Lab (NGL) GNSS",
     count: 1,
+    url: "https://geodesy.unr.edu/",
     detail: "全球连续运行 GNSS 基准站三维形变时间序列公开直连",
   },
   {
     id: "global_xyz_tiles",
     name: "全球多源在线高清影像与地形底图",
     count: 1,
+    url: "https://livingatlas.arcgis.com/wayback/",
     detail: "聚合多组免密钥卫星、地形与行政区划在线瓦片源",
   },
   {
     id: "aws_sentinel1_grd",
     name: "Sentinel-1 GRD (AWS Open Data)",
     count: 1,
+    url: "https://registry.opendata.aws/sentinel-1/",
     detail: "Element 84 STAC 与 AWS S3 eu-central-1 免账号哨兵1号 GRD COG 直连",
   },
   {
     id: "noaa_aws_weather",
     name: "NOAA GFS / GOES 气象卫星 (AWS Open Data)",
     count: 1,
+    url: "https://registry.opendata.aws/noaa-gfs-bdp-pds/",
     detail: "AWS S3 免账号 NOAA GFS 0.25° .idx 分片子集与 GOES ABI NetCDF 观测",
   },
   {
     id: "overture_maps",
     name: "Overture Maps 全球开源矢量 (AWS Open Data)",
     count: 1,
+    url: "https://overturemaps.org/",
     detail: "Overture STAC 与 AWS S3 GeoParquet 全球建筑/道路/兴趣点按区直连",
   },
 ];
@@ -1307,38 +1338,67 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         </div>
       </div>
 
-      {/* Section 2: 免登录开放数据源 */}
-      {anonymousMetas.length > 0 && (
+      {/* Section 2: 免登录开放数据源（统一展示 MPC 与 12 个国际开放科学公共直连渠道，并附官网链接） */}
+      {(anonymousMetas.length > 0 || OPEN_DIRECT_EXTRA_SOURCES.length > 0) && (
         <div className="eo-settings-section">
-          <h3 className="text-[13px] font-semibold text-sp-text-secondary">
-            {t("accounts.catalog.openSectionTitle")}
-          </h3>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h3 className="text-[13px] font-semibold text-sp-text-secondary">
+              {t("accounts.catalog.openSectionTitle")}
+            </h3>
+            {renderStateBadge("not_required")}
+          </div>
           <div className="eo-settings-card">
-            <div className="eo-settings-card-content divide-y divide-sp-divider">
-              {anonymousMetas.map(renderAccountCard)}
+            <div className="eo-settings-card-content">
               <div data-testid="open-direct-channels-summary" className="eo-settings-card-row">
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-[13px] font-semibold text-sp-text">
-                      {t("accounts.catalog.openExtraGroupTitle")}
-                    </span>
-                    {renderStateBadge("not_required")}
-                  </div>
-                  <div className="sp-grid-cards-sm">
-                    {OPEN_DIRECT_EXTRA_SOURCES.map((src) => (
+                <div className="sp-grid-cards-sm">
+                  {anonymousMetas.map((meta) => (
+                    <div
+                      key={meta.id}
+                      id={`account-card-${meta.id}`}
+                      data-testid={`open-channel-card-${meta.id}`}
+                      className="flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2"
+                    >
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-[13px] font-semibold text-sp-text min-w-0 leading-snug">
+                          {meta.name_zh}
+                        </span>
+                        <AccountPortalLinkButton target={meta.id} className="-mt-0.5 -mr-1" />
+                      </div>
+                      <span className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
+                        {t(`accounts.catalog.providerSummaries.${meta.id}` as MessageKey)}
+                      </span>
+                    </div>
+                  ))}
+                  {OPEN_DIRECT_EXTRA_SOURCES.map((src) => {
+                    const sourceName = t(`accounts.catalog.openExtra.${src.id}_name` as MessageKey);
+                    const portalTitle = t("accounts.catalog.openPortalTitle", { name: sourceName });
+                    return (
                       <div
                         key={src.id}
+                        data-testid={`open-channel-card-${src.id}`}
                         className="flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2"
                       >
-                        <span className="text-[13px] font-semibold text-sp-text min-w-0">
-                          {t(`accounts.catalog.openExtra.${src.id}_name` as MessageKey)}
-                        </span>
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="text-[13px] font-semibold text-sp-text min-w-0 leading-snug">
+                            {sourceName}
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`open-channel-link-${src.id}`}
+                            aria-label={portalTitle}
+                            title={`${portalTitle} (${src.url})`}
+                            onClick={() => openExternalUrlSafe(src.url)}
+                            className="-mt-0.5 -mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
+                          >
+                            <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          </button>
+                        </div>
                         <span className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
                           {t(`accounts.catalog.openExtra.${src.id}_detail` as MessageKey)}
                         </span>
                       </div>
-                    ))}
-                  </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>

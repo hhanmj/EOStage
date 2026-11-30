@@ -206,6 +206,7 @@ export const accounts: Messages["accounts"] = {
     openSectionSubtitle: "Microsoft Planetary Computer（{mpc} ソース）および {extra} 件の国際公開科学データソースを含み、アカウント登録不要で検索・直接ダウンロードが可能です。",
     openExtraGroupTitle: "国際公開科学ダイレクトエンドポイント",
     openExtraCoveragePill: "{count} データソース対応",
+    openPortalTitle: "{name} 公式サイトを開く",
     sourceCountSuffix: "{count} ソース",
     otgPlaceholder: "OpenTopography API Key を入力",
     providerSummaries: {

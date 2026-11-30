@@ -1,6 +1,6 @@
 [package]
 name = "eostage-desktop"
-version = "0.1.0-beta.0"
+version = "0.1.0-beta.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -19,6 +19,7 @@ tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
 base64 = "0.22"
+cfb = "0.7"
 chrono = "0.4"
 flate2 = "1.1"
 insar-agent = { path = "../crates/insar-agent" }
@@ -29,6 +30,8 @@ insar-download = { path = "../crates/insar-download" }
 insar-gis = { path = "../crates/insar-gis" }
 insar-provider = { path = "../crates/insar-provider" }
 keyring = "4.1.6"
+plist = "1"
+quick-xml = "0.41"
 ring = "0.17"
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

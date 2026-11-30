@@ -2364,7 +2364,7 @@ let mockCredentials: CredentialStatus = {
 };
 let mockNetworkSettings: NetworkSettings = {
   ok: true,
-  proxy_enabled: false,
+  proxy_enabled: true,
   proxy_url: "",
   cache_enabled: true,
   cache_dir: "C:\\Users\\<user>\\AppData\\Local\\EOStage\\cache",
@@ -3291,10 +3291,10 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo | ApiErr
     ok: true,
     checked: false,
     update_available: false,
-    current_version: "0.1.0-beta.0",
-    latest_version: "0.1.0-beta.0",
+    current_version: "0.1.0-beta.1",
+    latest_version: "0.1.0-beta.1",
     html_url: "https://github.com/hhanmj/EOStage/releases/latest",
-    release_name: "EOStage 0.1.0-beta.0",
+    release_name: "EOStage 0.1.0-beta.1",
     changelog: "Update checks run only in the packaged desktop app.",
     published_at: "",
     message: "Update checks run only in the packaged desktop app.",
@@ -10607,13 +10607,13 @@ export async function getRuntimeComponents(): Promise<RuntimeComponentsReport> {
     ok: true,
     install_root: "D:\\EOStage",
     manifest_found: true,
-    app_version: "0.1.0-beta.0",
+    app_version: "0.1.0-beta.1",
     components: [
       {
         id: "eostage-core",
         name: "EOStage 主程序与核心服务",
         kind: "application",
-        version: "0.1.0-beta.0",
+        version: "0.1.0-beta.1",
         install_root: ".",
         status: "ready",
         file_count: 1,

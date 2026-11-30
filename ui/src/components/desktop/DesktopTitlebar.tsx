@@ -21,6 +21,8 @@ import {
   Layers,
   MapPin,
   SquarePen,
+  Loader2,
+  AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n, type MessageKey } from "@/i18n";
@@ -95,6 +97,8 @@ export interface DesktopTitlebarProps {
   onOpenDownloadDrawer?: (taskId?: string) => void;
   // Top-bar release update pill
   availableUpdate?: AppUpdateCheckResultView | null;
+  updateInstallBusy?: boolean;
+  updateInstallStatus?: { kind: "success" | "error"; text: string } | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   // Backward-compatible optional fields
   onOpenNotifications?: () => void;
@@ -197,6 +201,8 @@ export function DesktopTitlebar({
   onOpenDownloadCenter,
   onOpenDownloadDrawer,
   availableUpdate = null,
+  updateInstallBusy = false,
+  updateInstallStatus = null,
   onOpenUpdateDialog,
   onOpenNotifications,
 }: DesktopTitlebarProps) {
@@ -572,7 +578,15 @@ export function DesktopTitlebar({
             <button
               type="button"
               data-testid="titlebar-update-pill"
+              aria-busy={updateInstallBusy}
               aria-label={t("shell.appUpdate.pillAria", { version: updateDisplayVersion })}
+              title={
+                updateInstallBusy
+                  ? t("shell.appUpdate.downloadingBtn")
+                  : updateInstallStatus?.kind === "error"
+                    ? updateInstallStatus.text
+                    : undefined
+              }
               onClick={() => {
                 setUpdateHoverOpen(false);
                 onOpenUpdateDialog?.(availableUpdate);
@@ -584,9 +598,19 @@ export function DesktopTitlebar({
                   scheduleCloseUpdateHover();
                 }
               }}
-              className="inline-flex h-[22px] items-center rounded-full bg-[#16a34a] px-2.5 text-xs font-medium text-white shadow-xs transition-colors hover:bg-[#15803d] cursor-pointer whitespace-nowrap dark:bg-[#22c55e] dark:text-[#052e16] dark:hover:bg-[#4ade80]"
+              className={cn(
+                "inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-medium text-white shadow-xs transition-colors cursor-pointer whitespace-nowrap",
+                updateInstallStatus?.kind === "error" && !updateInstallBusy
+                  ? "bg-[#dc2626] hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-[#18181b] dark:hover:bg-[#f87171]"
+                  : "bg-[#16a34a] hover:bg-[#15803d] dark:bg-[#22c55e] dark:text-[#052e16] dark:hover:bg-[#4ade80]"
+              )}
             >
-              {t("shell.appUpdate.pillLabel")}
+              {updateInstallBusy ? (
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />
+              ) : updateInstallStatus?.kind === "error" ? (
+                <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : null}
+              <span>{t("shell.appUpdate.pillLabel")}</span>
             </button>
 
             {updateHoverOpen && (

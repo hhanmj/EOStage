@@ -408,8 +408,8 @@ export const shared: Messages["shared"] = {
     invalidPortRangeError: "Proxy port number must be between 1 and 65535",
     invalidProxyFormatError: "Invalid proxy address format; check the hostname and port",
     proxyModes: {
-      direct: "Direct Connection (Recommended Default)",
-      system: "Auto-detect System Proxy",
+      direct: "Direct Connection",
+      system: "Auto-detect System Proxy (Recommended Default)",
       manual: "Manual HTTP Proxy",
     },
     sourceOverrides: {
@@ -419,9 +419,11 @@ export const shared: Messages["shared"] = {
       manual: "Manual Proxy",
     },
     probeReasons: {
-      timeout: "Connection timed out (no response within 8s)",
+      timeout: "Connection timed out (no response within 12s)",
+      tls_error: "TLS/SSL handshake failed (check proxy or certificate configuration)",
       transport_unavailable: "Unable to establish connection (network unreachable or rejected by proxy)",
       proxy_configuration_rejected: "Proxy configuration rejected; check proxy address and port",
+      probe_deadline_exceeded: "Overall connectivity probe deadline exceeded; please try again",
     },
   },
   notificationBell: {

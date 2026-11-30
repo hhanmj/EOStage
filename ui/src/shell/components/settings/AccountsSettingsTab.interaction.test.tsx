@@ -347,3 +347,31 @@ test("GEE card auto-fills Project ID from pasted Service Account JSON when #gee-
     assert.equal(savedRequests[0]!.code, "ee-pasted-sa-proj");
   });
 });
+
+test("unified open-direct channels grid merges MPC and 12 public endpoints with clickable external portal links", async () => {
+  const fixture = createAccountSettingsFixture();
+  const openedUrls: string[] = [];
+  fixture.bridge.application.openExternalUrl = async (url: string) => {
+    openedUrls.push(url);
+    return { ok: true, url };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<AccountsSettingsTab />);
+  const summaryGrid = view.getByTestId("open-direct-channels-summary");
+  const cards = summaryGrid.querySelectorAll("[data-testid^='open-channel-card-']");
+  assert.equal(cards.length, 13, "Expected MPC + 12 open direct endpoints in unified 13-card grid");
+  assert.ok(summaryGrid.querySelector("#account-card-mpc"), "MPC must remain inside the unified grid");
+
+  fireEvent.click(view.getByTestId("account-portal-link-mpc"));
+  fireEvent.click(view.getByTestId("open-channel-link-comet_licsar"));
+  fireEvent.click(view.getByTestId("open-channel-link-overture_maps"));
+
+  await waitFor(() => {
+    assert.deepEqual(openedUrls, [
+      "https://planetarycomputer.microsoft.com/catalog",
+      "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
+      "https://overturemaps.org/",
+    ]);
+  });
+});

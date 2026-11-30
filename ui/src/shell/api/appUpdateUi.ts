@@ -18,6 +18,21 @@ export interface AppUpdateCheckResultView {
   message_zh: string;
 }
 
+export type CoordinatedUpdateCheckOutcome =
+  | { stale: true }
+  | { stale: false; result: AppUpdateCheckResultView | null };
+
+export function isCoordinatedUpdateOutcome(
+  value: unknown
+): value is CoordinatedUpdateCheckOutcome {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    "stale" in (value as Record<string, unknown>) &&
+    typeof (value as Record<string, unknown>).stale === "boolean"
+  );
+}
+
 export interface AppUpdateInstallRequest {
   version: string;
   asset_name?: string;

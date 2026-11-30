@@ -34,14 +34,21 @@ pub(crate) enum ServiceRoute {
 
 pub(crate) fn default_policy(service: ServiceRoute) -> ProviderNetworkPolicy {
     match service {
+        ServiceRoute::Ordinary | ServiceRoute::Bhoonidhi => ProviderNetworkPolicy::system(),
+    }
+}
+
+fn direct_policy(service: ServiceRoute) -> ProviderNetworkPolicy {
+    match service {
         ServiceRoute::Ordinary => ProviderNetworkPolicy::direct(),
         ServiceRoute::Bhoonidhi => ProviderNetworkPolicy::system(),
     }
 }
 
-/// The route a service uses under the saved network settings. Ordinary data
-/// sources follow the setting (direct by default). Bhoonidhi keeps the system
-/// route unless the user configured a manual proxy, which it then also uses.
+/// The route a service uses under the saved network settings. Both ordinary
+/// providers and Bhoonidhi default to automatic system-proxy recognition;
+/// explicit Direct mode switches ordinary providers to direct while keeping
+/// Bhoonidhi on the system route unless a manual proxy is configured.
 pub(crate) fn policy_for_settings(
     service: ServiceRoute,
     settings: &crate::ApplicationNetworkSettings,
@@ -52,7 +59,7 @@ pub(crate) fn policy_for_settings(
             // authority keeps the service default instead of a guessed route.
             .unwrap_or_else(|| default_policy(service)),
         crate::NetworkProxyMode::Auto => ProviderNetworkPolicy::system(),
-        crate::NetworkProxyMode::Direct => default_policy(service),
+        crate::NetworkProxyMode::Direct => direct_policy(service),
     }
 }
 
@@ -359,12 +366,13 @@ pub(crate) fn probe_targets_with_settings(
     let mut clients = Vec::with_capacity(targets.len());
     for target in targets {
         let builder = Client::builder()
+            .user_agent(insar_provider::boundary::EOSTAGE_USER_AGENT)
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .cookie_store(false)
             .referer(false)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(8));
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12));
         let builder = match probe_policy_for(target.id, settings) {
             insar_core::ProxyPolicy::System => builder,
             insar_core::ProxyPolicy::Direct => builder.no_proxy(),
@@ -382,7 +390,7 @@ pub(crate) fn probe_targets_with_settings(
     // The per-request timeout bounds a hanging endpoint, but not a worker that
     // panics before sending: an overall deadline turns a missing outcome into
     // an explicit failed entry instead of an omitted provider.
-    const PROBE_DEADLINE: Duration = Duration::from_secs(15);
+    const PROBE_DEADLINE: Duration = Duration::from_secs(20);
     let deadline = Instant::now() + PROBE_DEADLINE;
     let mut received: std::collections::HashMap<&'static str, ProviderProbeOutcome> =
         std::collections::HashMap::new();
@@ -442,6 +450,30 @@ pub(crate) fn probe_targets_with_settings(
         .collect()
 }
 
+fn classify_probe_error_code(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let mut chain_text = error.to_string().to_ascii_lowercase();
+    let mut current: Option<&dyn std::error::Error> = std::error::Error::source(error);
+    while let Some(src) = current {
+        chain_text.push(' ');
+        chain_text.push_str(&src.to_string().to_ascii_lowercase());
+        current = src.source();
+    }
+    if chain_text.contains("tls")
+        || chain_text.contains("ssl")
+        || chain_text.contains("certificate")
+        || chain_text.contains("webpki")
+        || chain_text.contains("rustls")
+        || chain_text.contains("handshake")
+        || chain_text.contains("unknown issuer")
+    {
+        return "tls_error";
+    }
+    "transport_unavailable"
+}
+
 fn probe_endpoint_with_client(
     client: &reqwest::blocking::Client,
     id: &'static str,
@@ -457,20 +489,39 @@ fn probe_endpoint_with_client(
             http_status: Some(response.status().as_u16()),
             error_code: "http_reached",
         },
-        Err(error) if error.is_timeout() => ProviderProbeOutcome {
-            id,
-            ok: false,
-            latency_ms: latency_ms(),
-            http_status: None,
-            error_code: "timeout",
-        },
-        Err(_) => ProviderProbeOutcome {
-            id,
-            ok: false,
-            latency_ms: latency_ms(),
-            http_status: None,
-            error_code: "transport_unavailable",
-        },
+        Err(head_err) => {
+            if head_err.is_timeout() {
+                return ProviderProbeOutcome {
+                    id,
+                    ok: false,
+                    latency_ms: latency_ms(),
+                    http_status: None,
+                    error_code: "timeout",
+                };
+            }
+            // Some academic/object-storage gateways reject or reset bare HEAD probes while
+            // accepting a ranged GET; retry once without credentials or reading the body.
+            match client
+                .get(endpoint)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .send()
+            {
+                Ok(response) => ProviderProbeOutcome {
+                    id,
+                    ok: true,
+                    latency_ms: latency_ms(),
+                    http_status: Some(response.status().as_u16()),
+                    error_code: "http_reached",
+                },
+                Err(get_err) => ProviderProbeOutcome {
+                    id,
+                    ok: false,
+                    latency_ms: latency_ms(),
+                    http_status: None,
+                    error_code: classify_probe_error_code(&get_err),
+                },
+            }
+        }
     }
 }
 
@@ -557,11 +608,11 @@ mod tests {
             proxy_url: "http://127.0.0.1:3128".to_owned(),
             ..ApplicationNetworkSettings::default()
         };
-        let auto = ApplicationNetworkSettings {
-            proxy_enabled: true,
+        let auto = ApplicationNetworkSettings::default();
+        let direct = ApplicationNetworkSettings {
+            proxy_enabled: false,
             ..ApplicationNetworkSettings::default()
         };
-        let direct = ApplicationNetworkSettings::default();
         let proxy =
             ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
         assert_eq!(policy_for_settings(ServiceRoute::Ordinary, &manual), proxy);
@@ -591,10 +642,10 @@ mod tests {
         let service = crate::ApplicationService::new(
             crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
         );
-        let direct = ProviderNetworkPolicy::direct();
+        let system = ProviderNetworkPolicy::system();
         assert_eq!(
             service.cdse_session_runtime().unwrap().network_policy,
-            direct
+            system
         );
         assert_eq!(
             service
@@ -602,7 +653,7 @@ mod tests {
                 .unwrap()
                 .session
                 .network_policy(),
-            direct
+            system
         );
         service
             .save_network_settings(&ApplicationNetworkSettings {
@@ -778,10 +829,22 @@ mod tests {
     fn ordinary_services_are_direct_bhoonidhi_inherits_system_route() {
         assert_eq!(
             default_policy(ServiceRoute::Ordinary),
-            ProviderNetworkPolicy::direct()
+            ProviderNetworkPolicy::system()
         );
         assert_eq!(
             default_policy(ServiceRoute::Bhoonidhi),
+            ProviderNetworkPolicy::system()
+        );
+        let direct = ApplicationNetworkSettings {
+            proxy_enabled: false,
+            ..ApplicationNetworkSettings::default()
+        };
+        assert_eq!(
+            policy_for_settings(ServiceRoute::Ordinary, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_settings(ServiceRoute::Bhoonidhi, &direct),
             ProviderNetworkPolicy::system()
         );
     }
@@ -903,7 +966,10 @@ mod tests {
                 site: "https://example.invalid/",
             },
         ];
-        let settings = ApplicationNetworkSettings::default();
+        let settings = ApplicationNetworkSettings {
+            proxy_enabled: false,
+            ..ApplicationNetworkSettings::default()
+        };
         let outcomes = probe_targets_with_settings(&targets, &settings);
         assert_eq!(
             outcomes
@@ -925,7 +991,10 @@ mod tests {
 
     #[test]
     fn probe_policy_matches_each_providers_real_client_route() {
-        let direct = ApplicationNetworkSettings::default();
+        let direct = ApplicationNetworkSettings {
+            proxy_enabled: false,
+            ..ApplicationNetworkSettings::default()
+        };
         // Direct mode: ordinary providers go direct, but Bhoonidhi's real
         // client inherits the system proxy, so its probe must too.
         assert_eq!(
@@ -952,10 +1021,8 @@ mod tests {
             );
         }
         // Every mode keeps the probe on the same route the real client uses.
-        let auto = ApplicationNetworkSettings {
-            proxy_enabled: true,
-            ..ApplicationNetworkSettings::default()
-        };
+        let auto = ApplicationNetworkSettings::default();
+        assert_eq!(auto.proxy_mode(), NetworkProxyMode::Auto);
         assert_eq!(
             probe_policy_for("bhoonidhi", &auto),
             insar_core::ProxyPolicy::System
@@ -983,7 +1050,10 @@ mod tests {
         // providers get. reqwest resolves and caches the concrete system proxy
         // once per process, so the contract is pinned at the policy seam the
         // probe's client builder consumes.
-        let direct = ApplicationNetworkSettings::default();
+        let direct = ApplicationNetworkSettings {
+            proxy_enabled: false,
+            ..ApplicationNetworkSettings::default()
+        };
         assert_eq!(direct.proxy_mode(), NetworkProxyMode::Direct);
         assert_eq!(
             probe_policy_for("bhoonidhi", &direct),
@@ -1008,7 +1078,10 @@ mod tests {
             endpoint: "http://127.0.0.1:1/".into(),
             site: "https://example.invalid/",
         }];
-        let settings = ApplicationNetworkSettings::default();
+        let settings = ApplicationNetworkSettings {
+            proxy_enabled: false,
+            ..ApplicationNetworkSettings::default()
+        };
         let outcomes = probe_targets_with_settings(&targets, &settings);
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].ok);

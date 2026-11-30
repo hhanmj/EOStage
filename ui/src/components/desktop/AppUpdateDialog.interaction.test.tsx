@@ -28,7 +28,7 @@ test.afterEach(() => {
 
 function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpdateCheckResultView {
   return {
-    current_version: "0.1.0-beta.0",
+    current_version: "0.1.0-beta.1",
     latest_version: "v0.2.0",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -43,7 +43,7 @@ function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpd
     install_strategy: "macos_installer",
     checked_at: "2026-11-30T08:05:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.0），可下载安装。",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.0-beta.1），可下载安装。",
     ...overrides,
   };
 }
@@ -294,4 +294,37 @@ test("AppUpdateDialog freezes update metadata snapshot when props change while o
   });
   assert.equal(downloadedRequests.length, 0);
   assert.deepEqual(openedUrls, ["https://github.com/hhanmj/EOStage/releases/tag/v0.2.0"]);
+});
+
+test("DesktopTitlebar update pill reflects background auto-update busy and failure states", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+
+  const view = render(
+    <I18nProvider>
+      <DesktopTitlebar
+        availableUpdate={sampleUpdate()}
+        updateInstallBusy={true}
+        updateInstallStatus={null}
+      />
+    </I18nProvider>
+  );
+
+  const busyPill = view.getByTestId("titlebar-update-pill");
+  assert.equal(busyPill.getAttribute("aria-busy"), "true");
+  assert.ok(busyPill.textContent?.includes("更新"));
+
+  view.rerender(
+    <I18nProvider>
+      <DesktopTitlebar
+        availableUpdate={sampleUpdate()}
+        updateInstallBusy={false}
+        updateInstallStatus={{ kind: "error", text: "下载安装失败，请点击重试" }}
+      />
+    </I18nProvider>
+  );
+
+  const errorPill = view.getByTestId("titlebar-update-pill");
+  assert.equal(errorPill.getAttribute("aria-busy"), "false");
+  assert.equal(errorPill.getAttribute("title"), "下载安装失败，请点击重试");
 });

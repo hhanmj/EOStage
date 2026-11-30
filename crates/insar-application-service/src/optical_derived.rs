@@ -131,16 +131,16 @@ pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkP
     let bytes = match std::fs::read(&settings_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return network_routes::default_policy(network_routes::ServiceRoute::Ordinary);
+            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings read failed; using default policy");
-            return network_routes::default_policy(network_routes::ServiceRoute::Ordinary);
+            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
         }
     };
     if bytes.len() > 64 * 1024 {
         eprintln!("[optical_derived] network settings exceeded size limit; using default policy");
-        return network_routes::default_policy(network_routes::ServiceRoute::Ordinary);
+        return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
     }
     match serde_json::from_slice::<ApplicationNetworkSettings>(&bytes) {
         Ok(settings) => {
@@ -149,13 +149,15 @@ pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkP
                     "[optical_derived] network settings validation failed; using default policy: code={}",
                     err.code()
                 );
-                return network_routes::default_policy(network_routes::ServiceRoute::Ordinary);
+                return provider_network_policy_from_settings(
+                    &ApplicationNetworkSettings::default(),
+                );
             }
             provider_network_policy_from_settings(&settings)
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings JSON invalid; using default policy");
-            network_routes::default_policy(network_routes::ServiceRoute::Ordinary)
+            provider_network_policy_from_settings(&ApplicationNetworkSettings::default())
         }
     }
 }
@@ -2540,6 +2542,21 @@ mod risk_audit_tests {
         assert_eq!(
             read_network_policy_for_store_path(&store_path),
             expected_default
+        );
+
+        let direct_settings = crate::ApplicationNetworkSettings {
+            proxy_enabled: false,
+            proxy_url: String::new(),
+            ..Default::default()
+        };
+        std::fs::write(
+            root.join("network-settings.json"),
+            serde_json::to_vec(&direct_settings).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_network_policy_for_store_path(&store_path),
+            insar_core::ProviderNetworkPolicy::direct()
         );
 
         let valid_proxy = crate::ApplicationNetworkSettings {

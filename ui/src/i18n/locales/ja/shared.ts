@@ -397,8 +397,8 @@ export const shared: Messages["shared"] = {
     invalidPortRangeError: "プロキシのポート番号は 1 から 65535 の間である必要があります",
     invalidProxyFormatError: "プロキシアドレスの形式が無効です。ホスト名とポートを確認してください",
     proxyModes: {
-      direct: "直接接続（デフォルト推奨）",
-      system: "システムプロキシを自動認識",
+      direct: "直接接続",
+      system: "システムプロキシを自動認識（デフォルト推奨）",
       manual: "手動 HTTP プロキシ",
     },
     sourceOverrides: {
@@ -408,9 +408,11 @@ export const shared: Messages["shared"] = {
       manual: "手動プロキシ",
     },
     probeReasons: {
-      timeout: "接続タイムアウト（8 秒以内に応答なし）",
+      timeout: "接続タイムアウト（12 秒以内に応答なし）",
+      tls_error: "TLS/SSL ハンドシェイクに失敗しました（プロキシまたは証明書設定を確認してください）",
       transport_unavailable: "接続を確立できません（ネットワーク到達不能またはプロキシにより拒否）",
       proxy_configuration_rejected: "プロキシ設定が拒否されました。プロキシアドレスとポートを確認してください",
+      probe_deadline_exceeded: "全体の疎通確認制限時間を超過しました。再試行してください",
     },
   },
   notificationBell: {

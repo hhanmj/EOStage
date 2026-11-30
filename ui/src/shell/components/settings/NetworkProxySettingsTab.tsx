@@ -9,6 +9,7 @@ import {
 import { t, useI18n, type MessageKey } from "@/i18n";
 import type { GlobalProxyMode } from "../../api/types.ts";
 import {
+  DEFAULT_GLOBAL_PROXY_MODE,
   PROXY_MODE_OPTIONS,
   validateProxyUrl,
   TEST_ENDPOINTS,
@@ -40,7 +41,7 @@ type SaveToast = {
 
 export function NetworkProxySettingsTab() {
   const { locale } = useI18n();
-  const [globalMode, setGlobalMode] = useState<GlobalProxyMode>("direct");
+  const [globalMode, setGlobalMode] = useState<GlobalProxyMode>(DEFAULT_GLOBAL_PROXY_MODE);
   const [manualHost, setManualHost] = useState("127.0.0.1");
   const [manualPort, setManualPort] = useState("7890");
 
@@ -461,7 +462,13 @@ export function NetworkProxySettingsTab() {
                         title={reason}
                       >
                         <AlertCircle className="h-3.5 w-3.5" aria-label={t("settings.network.unreachable")} />
-                        {t("settings.network.unreachable")}
+                        {result.error_code === "timeout" || result.error_code === "probe_deadline_exceeded"
+                          ? t("settings.network.statusTimeout")
+                          : result.error_code === "tls_error"
+                            ? t("settings.network.statusTlsError")
+                            : result.error_code === "proxy_configuration_rejected"
+                              ? t("settings.network.statusProxyRejected")
+                              : t("settings.network.unreachable")}
                       </span>
                     ))}
                   </div>

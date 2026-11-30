@@ -395,8 +395,8 @@ export const shared = {
     invalidPortRangeError: "代理端口号必须在 1 至 65535 之间",
     invalidProxyFormatError: "代理地址格式无效，请检查主机名与端口",
     proxyModes: {
-      direct: "直连（默认推荐）",
-      system: "自动识别系统代理",
+      direct: "直连",
+      system: "自动识别系统代理（默认推荐）",
       manual: "手动 HTTP 代理",
     },
     sourceOverrides: {
@@ -406,9 +406,11 @@ export const shared = {
       manual: "手动代理",
     },
     probeReasons: {
-      timeout: "连接超时（8 秒内未响应）",
+      timeout: "连接超时（12 秒内未响应）",
+      tls_error: "TLS/SSL 安全握手失败（请检查代理或证书配置）",
       transport_unavailable: "无法建立连接（网络不可达或被代理拒绝）",
       proxy_configuration_rejected: "代理配置被拒绝，请检查代理地址与端口",
+      probe_deadline_exceeded: "全量探测总耗时超时，请重试",
     },
   },
   notificationBell: {

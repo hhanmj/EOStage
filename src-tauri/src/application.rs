@@ -192,7 +192,7 @@ fn native_optical_derived_execute(
 
     let network_policy = store_path
         .map(insar_application_service::read_network_policy_for_store_path)
-        .unwrap_or_else(insar_core::ProviderNetworkPolicy::direct);
+        .unwrap_or_else(insar_core::ProviderNetworkPolicy::system);
     insar_application_service::sign_mpc_optical_request_in_memory(
         &mut request,
         network_policy,
@@ -676,7 +676,7 @@ fn native_dem_download_with_progress(
     let proxy_enabled = payload
         .get("proxy_enabled")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(true);
     let proxy_url = payload
         .get("proxy_url")
         .and_then(serde_json::Value::as_str)
@@ -684,12 +684,13 @@ fn native_dem_download_with_progress(
         .trim();
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(120))
-        // Provider routing must not inherit an ambient system proxy. The
-        // product-owned settings sidecar is the only proxy authority.
-        .no_proxy();
-    if proxy_enabled && !proxy_url.is_empty() {
+        .timeout(Duration::from_secs(120));
+    if !proxy_enabled {
+        // Explicit Direct mode bypasses any ambient system proxy.
+        builder = builder.no_proxy();
+    } else if !proxy_url.is_empty() {
         builder = builder
+            .no_proxy()
             .proxy(reqwest::Proxy::all(proxy_url).map_err(|_| {
                 "NATIVE_DEM_PROXY_INVALID: product proxy URL is invalid".to_owned()
             })?);

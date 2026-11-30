@@ -1110,9 +1110,10 @@ dependencies = [
 
 [[package]]
 name = "eostage-desktop"
-version = "0.1.0-beta.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "base64 0.22.1",
+ "cfb",
  "chrono",
  "flate2",
  "insar-agent",
@@ -1125,6 +1126,8 @@ dependencies = [
  "keyring",
  "objc2",
  "objc2-app-kit",
+ "plist",
+ "quick-xml",
  "reqwest 0.12.28",
  "ring",
  "rusqlite",

@@ -5,7 +5,7 @@ import type {
   SourceProxyOverride,
 } from "./types.ts";
 
-export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "direct";
+export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "system";
 
 export interface SourceProxyMeta {
   id: string;
@@ -95,8 +95,8 @@ export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: stri
 }
 
 export const PROXY_MODE_OPTIONS: { value: GlobalProxyMode; label_zh: string }[] = [
-  { value: "direct", get label_zh() { return t("shared.networkSettings.proxyModes.direct"); } },
   { value: "system", get label_zh() { return t("shared.networkSettings.proxyModes.system"); } },
+  { value: "direct", get label_zh() { return t("shared.networkSettings.proxyModes.direct"); } },
   { value: "manual", get label_zh() { return t("shared.networkSettings.proxyModes.manual"); } },
 ];
 
@@ -140,8 +140,10 @@ export function proxyFieldsForMode(
 
 export const PROBE_ERROR_REASONS: Record<string, string> = {
   get timeout() { return t("shared.networkSettings.probeReasons.timeout"); },
+  get tls_error() { return t("shared.networkSettings.probeReasons.tls_error"); },
   get transport_unavailable() { return t("shared.networkSettings.probeReasons.transport_unavailable"); },
   get proxy_configuration_rejected() { return t("shared.networkSettings.probeReasons.proxy_configuration_rejected"); },
+  get probe_deadline_exceeded() { return t("shared.networkSettings.probeReasons.probe_deadline_exceeded"); },
 };
 
 

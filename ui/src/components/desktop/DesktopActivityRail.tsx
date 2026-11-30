@@ -94,7 +94,11 @@ export interface DesktopActivityRailProps {
   onInboxOpenChange?: (open: boolean) => void;
   onReplayOnboarding?: () => void;
   onReplayWelcome?: () => void;
-  onCheckAppUpdate?: () => Promise<AppUpdateCheckResultView | null>;
+  onCheckAppUpdate?: () => Promise<
+    | AppUpdateCheckResultView
+    | import("@/shell/api/appUpdateUi").CoordinatedUpdateCheckOutcome
+    | null
+  >;
   onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
   accountStatus?: EOStageAccountStatus | null;
   onOpenLogin?: () => void;

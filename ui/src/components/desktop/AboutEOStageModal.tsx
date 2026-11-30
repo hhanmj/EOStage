@@ -18,6 +18,8 @@ import { checkAppUpdate, getAppInfo, openExternalUrl } from "@/lib/bridge";
 import { modShortcut } from "@/lib/platformShortcuts";
 import {
   type AppUpdateCheckResultView,
+  type CoordinatedUpdateCheckOutcome,
+  isCoordinatedUpdateOutcome,
   readAutoUpdateEnabled,
   subscribeAutoUpdatePreferenceChanged,
   writeAutoUpdateEnabled,
@@ -28,7 +30,9 @@ export interface AboutEOStageModalProps {
   onClose: () => void;
   onReplayOnboarding?: () => void;
   onReplayWelcome?: () => void;
-  onCheckAppUpdate?: () => Promise<AppUpdateCheckResultView | null>;
+  onCheckAppUpdate?: () => Promise<
+    AppUpdateCheckResultView | CoordinatedUpdateCheckOutcome | null
+  >;
   onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
 }
 
@@ -68,7 +72,7 @@ export function AboutEOStageModal({
   onUpdateChecked,
 }: AboutEOStageModalProps) {
   const { t, locale } = useI18n();
-  const [appVersion, setAppVersion] = useState("0.1.0-beta.0");
+  const [appVersion, setAppVersion] = useState("0.1.0-beta.1");
   const [docView, setDocView] = useState<LegalDocView>("about");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: "idle" });
@@ -144,10 +148,16 @@ export function AboutEOStageModal({
   const handleCheckUpdate = async () => {
     if (updateState.status === "checking") return;
     const gen = ++checkGenRef.current;
+    const prevState = updateState;
     setUpdateState({ status: "checking" });
     try {
-      const res = await (onCheckAppUpdate ? onCheckAppUpdate() : checkAppUpdate());
+      const raw = await (onCheckAppUpdate ? onCheckAppUpdate() : checkAppUpdate());
       if (!modalMountedRef.current || checkGenRef.current !== gen) return;
+      if (isCoordinatedUpdateOutcome(raw) && raw.stale) {
+        setUpdateState(prevState);
+        return;
+      }
+      const res = isCoordinatedUpdateOutcome(raw) ? raw.result : raw;
       if (!res) {
         setUpdateState({
           status: "offline_error",

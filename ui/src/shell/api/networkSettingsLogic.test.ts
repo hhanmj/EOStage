@@ -84,7 +84,13 @@ test("probe endpoint list covers every provider with valid site links", () => {
 });
 
 test("every non-green probe error code has a hover reason", () => {
-  for (const code of ["timeout", "transport_unavailable", "proxy_configuration_rejected"]) {
+  for (const code of [
+    "timeout",
+    "tls_error",
+    "transport_unavailable",
+    "proxy_configuration_rejected",
+    "probe_deadline_exceeded",
+  ]) {
     assert.ok(PROBE_ERROR_REASONS[code], `${code} needs a reason`);
   }
 });

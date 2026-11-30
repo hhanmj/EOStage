@@ -204,6 +204,7 @@ export const accounts = {
     openSectionSubtitle: "涵盖 Microsoft Planetary Computer（{mpc} 个云原生免密数据源）与 {extra} 个国际开放科学公开数据源，无需注册账号即可检索与直连下载",
     openExtraGroupTitle: "国际开放科学公共直连端点",
     openExtraCoveragePill: "覆盖 {count} 个数据源",
+    openPortalTitle: "前往 {name} 官网",
     sourceCountSuffix: "{count} 数据源",
     otgPlaceholder: "输入 OpenTopography API Key",
     providerSummaries: {

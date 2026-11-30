@@ -175,7 +175,7 @@ export function AppUpdateDialog({
         });
       } finally {
         standaloneDownloadInFlight = false;
-        if (mountedRef.current && downloadGenRef.current === gen) {
+        if (mountedRef.current) {
           setLocalDownloading(false);
         }
       }

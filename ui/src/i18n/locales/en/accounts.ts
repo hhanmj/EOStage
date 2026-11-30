@@ -206,6 +206,7 @@ export const accounts: Messages["accounts"] = {
     openSectionSubtitle: "Includes Microsoft Planetary Computer ({mpc} cloud-native open sources) and {extra} international open-science direct endpoints with zero registration required.",
     openExtraGroupTitle: "International open-science public endpoints",
     openExtraCoveragePill: "Covers {count} sources",
+    openPortalTitle: "Open {name} website",
     sourceCountSuffix: "{count} source(s)",
     otgPlaceholder: "Enter OpenTopography API Key",
     providerSummaries: {

@@ -197,6 +197,7 @@ import { AppUpdateDialog, type AppUpdateDialogStatusMessage } from "./AppUpdateD
 import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/lib/bridge";
 import {
   type AppUpdateCheckResultView,
+  type CoordinatedUpdateCheckOutcome,
   canInstallInApp,
   isVersionSkipped,
   normalizeVersionTag,
@@ -1165,12 +1166,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateInstallBusy, setUpdateInstallBusy] = useState(false);
-  const [updateInstallStatus, setUpdateInstallStatus] =
-    useState<AppUpdateDialogStatusMessage | null>(null);
+  const [updateInstallStatus, setUpdateInstallStatus] = useState<
+    (AppUpdateDialogStatusMessage & { version?: string }) | null
+  >(null);
   const startupUpdateCheckedRef = useRef(false);
   const updateCheckGenRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
+  const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
+  const updateDialogOpenRef = useRef(false);
   const updateSectionMountedRef = useRef(true);
+
+  useEffect(() => {
+    updateDialogOpenRef.current = updateDialogOpen;
+  }, [updateDialogOpen]);
 
   useEffect(() => {
     updateSectionMountedRef.current = true;
@@ -1186,82 +1194,127 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     });
   }, []);
 
-  const startAppUpdateInstall = useCallback(async (snapshot: AppUpdateCheckResultView) => {
-    if (updateInstallInFlightRef.current) {
-      setUpdateInstallStatus({
-        kind: "error",
-        text: translate("shell.appUpdate.alreadyInProgress"),
-      });
-      return;
-    }
-    if (!canInstallInApp(snapshot)) {
-      if (snapshot.release_url) {
-        void openExternalUrl(snapshot.release_url);
-      }
-      setUpdateDialogOpen(false);
-      return;
-    }
-    updateInstallInFlightRef.current = true;
-    setUpdateInstallBusy(true);
-    setUpdateInstallStatus(null);
-    try {
-      const res = await downloadAndApplyAppUpdate({
-        version: snapshot.latest_version!,
-        asset_name: snapshot.installer_asset_name ?? undefined,
-        expected_sha256: snapshot.installer_sha256 ?? undefined,
-        launch_after_download: true,
-      });
-      if (!updateSectionMountedRef.current) return;
-      if (!res) {
-        setUpdateInstallStatus({
-          kind: "error",
-          text: translate("shell.appUpdate.downloadFailed"),
-        });
+  const startAppUpdateInstall = useCallback(
+    async (snapshot: AppUpdateCheckResultView, options?: { isAuto?: boolean }) => {
+      const isAuto = Boolean(options?.isAuto);
+      const targetVersion = normalizeVersionTag(snapshot.latest_version);
+      if (updateInstallInFlightRef.current) {
+        if (!isAuto) {
+          setUpdateInstallStatus({
+            version: targetVersion,
+            kind: "error",
+            text: translate("shell.appUpdate.alreadyInProgress"),
+          });
+        }
         return;
       }
-      setUpdateInstallStatus({
-        kind: "success",
-        text: res.launched
-          ? translate("shell.appUpdate.launchedSuccess")
-          : translate("shell.appUpdate.downloadedFallback"),
-      });
-    } catch {
-      if (!updateSectionMountedRef.current) return;
-      setUpdateInstallStatus({
-        kind: "error",
-        text: translate("shell.appUpdate.downloadFailed"),
-      });
-    } finally {
-      updateInstallInFlightRef.current = false;
-      if (updateSectionMountedRef.current) {
-        setUpdateInstallBusy(false);
+      if (!canInstallInApp(snapshot)) {
+        if (!isAuto) {
+          if (snapshot.release_url) {
+            void openExternalUrl(snapshot.release_url);
+          }
+          setUpdateDialogOpen(false);
+        }
+        return;
       }
-    }
-  }, []);
+      updateInstallInFlightRef.current = true;
+      setUpdateInstallBusy(true);
+      setUpdateInstallStatus(null);
+      try {
+        const res = await downloadAndApplyAppUpdate({
+          version: snapshot.latest_version!,
+          asset_name: snapshot.installer_asset_name ?? undefined,
+          expected_sha256: snapshot.installer_sha256 ?? undefined,
+          launch_after_download: true,
+        });
+        if (!updateSectionMountedRef.current) return;
+        if (!res) {
+          const failMsg = translate("shell.appUpdate.downloadFailed");
+          setUpdateInstallStatus({
+            version: targetVersion,
+            kind: "error",
+            text: failMsg,
+          });
+          if (isAuto || !updateDialogOpenRef.current) {
+            emitTopToast({ tone: "danger", text: failMsg });
+          }
+          return;
+        }
+        // Only record auto-triggered completion after verified download/launch succeeds so failures remain retryable.
+        if (snapshot.latest_version) {
+          writeLastAutoTriggeredVersion(snapshot.latest_version);
+        }
+        const okMsg = res.launched
+          ? translate("shell.appUpdate.launchedSuccess")
+          : translate("shell.appUpdate.downloadedFallback");
+        setUpdateInstallStatus({
+          version: targetVersion,
+          kind: "success",
+          text: okMsg,
+        });
+        if (!updateDialogOpenRef.current) {
+          emitTopToast({ tone: "success", text: okMsg });
+        }
+      } catch {
+        if (!updateSectionMountedRef.current) return;
+        const failMsg = translate("shell.appUpdate.downloadFailed");
+        setUpdateInstallStatus({
+          version: targetVersion,
+          kind: "error",
+          text: failMsg,
+        });
+        if (isAuto || !updateDialogOpenRef.current) {
+          emitTopToast({ tone: "danger", text: failMsg });
+        }
+      } finally {
+        autoTriggeredInFlightVersionRef.current = null;
+        updateInstallInFlightRef.current = false;
+        if (updateSectionMountedRef.current) {
+          setUpdateInstallBusy(false);
+        }
+      }
+    },
+    []
+  );
 
-  const runCoordinatedUpdateCheck = useCallback(async (): Promise<AppUpdateCheckResultView | null> => {
-    const gen = ++updateCheckGenRef.current;
-    const res = await checkAppUpdate();
-    if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen || !res) {
-      return res ?? null;
-    }
-    writeLastUpdateCheckAt(Date.now());
-    if (res.status === "update_available" || res.status === "up_to_date") {
-      setLatestUpdateResult(res);
-    }
-    if (
-      res.has_update &&
-      res.latest_version &&
-      readAutoUpdateEnabled() &&
-      !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
-      canInstallInApp(res) &&
-      readLastAutoTriggeredVersion() !== normalizeVersionTag(res.latest_version)
-    ) {
-      writeLastAutoTriggeredVersion(res.latest_version);
-      void startAppUpdateInstall(res);
-    }
-    return res;
-  }, [startAppUpdateInstall]);
+  const runCoordinatedUpdateCheck =
+    useCallback(async (): Promise<CoordinatedUpdateCheckOutcome> => {
+      const gen = ++updateCheckGenRef.current;
+      const res = await checkAppUpdate();
+      if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen) {
+        return { stale: true };
+      }
+      if (!res) {
+        return { stale: false, result: null };
+      }
+      writeLastUpdateCheckAt(Date.now());
+      if (res.status === "update_available" || res.status === "up_to_date") {
+        setLatestUpdateResult(res);
+      }
+      setUpdateInstallStatus((prev) => {
+        if (!prev) return null;
+        if (!res.has_update || !res.latest_version) return null;
+        return normalizeVersionTag(prev.version) ===
+          normalizeVersionTag(res.latest_version)
+          ? prev
+          : null;
+      });
+      const normVersion = normalizeVersionTag(res.latest_version);
+      if (
+        res.has_update &&
+        res.latest_version &&
+        normVersion &&
+        readAutoUpdateEnabled() &&
+        !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
+        canInstallInApp(res) &&
+        readLastAutoTriggeredVersion() !== normVersion &&
+        autoTriggeredInFlightVersionRef.current !== normVersion
+      ) {
+        autoTriggeredInFlightVersionRef.current = normVersion;
+        void startAppUpdateInstall(res, { isAuto: true });
+      }
+      return { stale: false, result: res };
+    }, [startAppUpdateInstall]);
 
   const availableTitlebarUpdate = useMemo(() => {
     if (!latestUpdateResult?.has_update || !latestUpdateResult.latest_version) {
@@ -9551,7 +9604,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         fresh && "ok" in fresh && fresh.ok
           ? fresh
           : {
-              proxy_enabled: false,
+              proxy_enabled: true,
               proxy_url: "",
               cache_enabled: true,
               cache_dir: "",
@@ -9583,7 +9636,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         fresh && "ok" in fresh && fresh.ok
           ? fresh
           : {
-              proxy_enabled: false,
+              proxy_enabled: true,
               proxy_url: "",
               cache_enabled: true,
               cache_dir: "",
@@ -10010,8 +10063,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setDownloadDrawerOpen(true);
         }}
         availableUpdate={availableTitlebarUpdate}
-        onOpenUpdateDialog={() => {
-          if (!updateInstallBusy) {
+        updateInstallBusy={updateInstallBusy}
+        updateInstallStatus={updateInstallStatus}
+        onOpenUpdateDialog={(upd) => {
+          const openedVersion = normalizeVersionTag(upd?.latest_version ?? availableTitlebarUpdate?.latest_version);
+          if (
+            !updateInstallBusy &&
+            updateInstallStatus &&
+            updateInstallStatus.version &&
+            openedVersion &&
+            updateInstallStatus.version !== openedVersion
+          ) {
             setUpdateInstallStatus(null);
           }
           setUpdateDialogOpen(true);

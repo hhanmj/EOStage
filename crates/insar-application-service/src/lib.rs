@@ -1147,7 +1147,7 @@ impl ApplicationNetworkSettings {
 impl Default for ApplicationNetworkSettings {
     fn default() -> Self {
         Self {
-            proxy_enabled: false,
+            proxy_enabled: true,
             proxy_url: String::new(),
             cache_enabled: true,
             cache_dir: String::new(),
