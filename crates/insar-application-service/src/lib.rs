@@ -10309,6 +10309,7 @@ impl ApplicationService {
             && sar_batch_is_complete(
                 Some(&search_stats),
                 u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+                request.search.query.max_results,
             );
         search_stats.truncated = sar_frozen_possibly_incomplete(
             search_stats.truncated,
@@ -10479,16 +10480,11 @@ impl ApplicationService {
                 let mut search_stats = cached.search_stats;
                 if let Some(stats) = &mut search_stats {
                     stats.frozen_candidate_count = candidate_count;
-                    stats.truncated = (stopped_at_safety_ceiling(effective_continuation_limit)
+                    stats.truncated = stats.truncated
                         || stats
                             .matched_count
                             .is_some_and(|matched| matched > candidate_count)
-                        || stats.provider_returned_count > candidate_count)
-                        && (stats.truncated
-                            || stats
-                                .matched_count
-                                .is_some_and(|matched| matched > candidate_count)
-                            || stats.provider_returned_count > candidate_count);
+                        || stats.provider_returned_count > candidate_count;
                 }
                 let snapshot = self.save_reused_sar_cache_batch(
                     &request,
@@ -10627,13 +10623,14 @@ impl ApplicationService {
             .into_iter()
             .map(map_sar_product)
             .collect::<Result<Vec<_>, _>>()?;
+        let has_cached_extension = cached_extension.is_some();
         let (candidates, mut search_stats, provider_id) = match cached_extension {
             Some((source_batch, older_than, _)) => merge_incremental_sar_results(
                 source_batch,
                 provider_candidates,
                 provider_search_stats,
                 &older_than,
-                request.search.query.max_results,
+                effective_continuation_limit,
             )?,
             None => {
                 let provider_id = sar_candidate_provider_id(&provider_candidates)?;
@@ -10652,14 +10649,25 @@ impl ApplicationService {
             && first_page_len >= insar_store::PROGRESSIVE_PUBLICATION_ROWS
             && (search_stats.truncated
                 || provider_warned_incomplete
-                || remote_total.is_some_and(|total| total > first_page_len))
+                || remote_total.is_some_and(|total| total > first_page_len)
+                || (remote_total.is_none()
+                    && request
+                        .search
+                        .query
+                        .max_results
+                        .is_some_and(|limit| first_page_len >= limit)))
             && oldest_dt
                 .as_deref()
                 .is_some_and(|dt| strictly_before_rfc3339(dt).is_ok());
 
         if !can_continue {
+            let requested_limit = if has_cached_extension {
+                effective_continuation_limit
+            } else {
+                request.search.query.max_results
+            };
             let complete = !provider_mapping_failed
-                && sar_batch_is_complete(Some(&search_stats), first_page_len);
+                && sar_batch_is_complete(Some(&search_stats), first_page_len, requested_limit);
             search_stats.truncated = sar_frozen_possibly_incomplete(
                 search_stats.truncated,
                 provider_warned_incomplete,
@@ -11080,6 +11088,14 @@ impl ApplicationService {
         // (and writes fresh results back to SQLite on completion).
         let max_cache_age_seconds =
             catalog_search_cache_max_age_seconds(&request.search.provider_id);
+        if fixture.is_none() {
+            insar_provider::catalog::validate_catalog_search_query(
+                &request.search,
+                route_use,
+                self.catalogue_live_acceptance_candidate,
+            )
+            .map_err(ApplicationServiceError::Provider)?;
+        }
         let cached: Option<StoreCatalogCacheHit> = if fixture.is_some() || bypass_cache {
             None
         } else {
@@ -20008,12 +20024,22 @@ fn merge_incremental_sar_results(
     Ok((candidates, stats, provider_id))
 }
 
-fn sar_batch_is_complete(stats: Option<&FrozenSearchStats>, candidate_count: u64) -> bool {
+fn sar_batch_is_complete(
+    stats: Option<&FrozenSearchStats>,
+    candidate_count: u64,
+    requested_limit: Option<u64>,
+) -> bool {
     stats.is_some_and(|stats| {
-        stats
-            .matched_count
-            .is_some_and(|matched| matched <= candidate_count)
-            || (!stats.truncated && stats.provider_returned_count <= candidate_count)
+        if stats.truncated {
+            return false;
+        }
+        if let Some(matched) = stats.matched_count {
+            return matched <= candidate_count;
+        }
+        let limit_cap = requested_limit.unwrap_or(insar_core::SEARCH_SAFETY_CAP);
+        candidate_count < limit_cap
+            && stats.provider_returned_count <= candidate_count
+            && stats.provider_returned_count < limit_cap
     })
 }
 

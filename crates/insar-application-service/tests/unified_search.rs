@@ -1423,3 +1423,300 @@ fn unified_sar_search_reuses_300_item_superset_without_truncating_at_first_page(
     assert!(!stats.truncated);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn finite_sar_unknown_total_is_marked_incomplete_and_continues_past_250_in_unified_search() {
+    let db = TempStore::new();
+    let make_sar_products = |count: usize,
+                             prefix: &str,
+                             start_day: usize|
+     -> Vec<insar_core::SarProduct> {
+        (0..count)
+            .map(|idx| {
+                let day = start_day - (idx / 24);
+                let hour = 23 - (idx % 24);
+                serde_json::from_value(json!({
+                    "product_key": format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::{prefix}-{idx:03}"),
+                    "product_id": format!("{prefix}-{idx:03}"),
+                    "scene_id": format!("{prefix}-{idx:03}"),
+                    "provider": "asf.catalog",
+                    "dataset": "SENTINEL-1",
+                    "platform": "Sentinel-1A",
+                    "processing_level": "SLC",
+                    "beam_mode": "IW",
+                    "polarization": "VV+VH",
+                    "flight_direction": "ASCENDING",
+                    "look_direction": "RIGHT",
+                    "relative_orbit": 40,
+                    "frame": 97,
+                    "acquisition_start": format!("2026-01-{day:02}T{hour:02}:00:00Z"),
+                    "footprint_geojson": aoi(),
+                    "file_name": format!("{prefix}-{idx:03}.zip"),
+                    "download_url": format!("https://datapool.asf.alaska.edu/{prefix}-{idx:03}.zip"),
+                    "file_size_remote": 1024
+                }))
+                .unwrap()
+            })
+            .collect()
+    };
+
+    struct PagedAsf {
+        calls: AtomicU64,
+        page1: Vec<insar_core::SarProduct>,
+        page2: Vec<insar_core::SarProduct>,
+    }
+    impl LiveAsfSearch for PagedAsf {
+        fn search(
+            &self,
+            _request: &AsfRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<AsfRemoteSearchResponse> {
+            Err(insar_core::ContractError::new("FIXTURE_ONLY", "fixture only", Map::new()).unwrap())
+        }
+
+        fn search_sar(
+            &self,
+            request: &insar_core::SarRemoteSearchRequest,
+            _: &(dyn Fn() -> bool + Sync),
+        ) -> ProviderResult<insar_core::SarRemoteSearchResponse> {
+            let call = self.calls.fetch_add(1, Ordering::AcqRel);
+            let products = if call == 0 {
+                self.page1.clone()
+            } else {
+                self.page2.clone()
+            };
+            let returned = u64::try_from(products.len()).unwrap();
+            let requested = request.query.max_results.unwrap_or(250).max(1);
+            let stats: insar_core::AsfSearchStats = serde_json::from_value(json!({
+                "requested_limit": requested,
+                "query_limit": requested,
+                "candidate_count": returned,
+                "returned_count": returned,
+                "source": "ASF_BATCH",
+                "matched_count": null,
+                "truncated": false
+            }))
+            .unwrap();
+            Ok(insar_core::SarRemoteSearchResponse {
+                products,
+                errors: vec![],
+                stats,
+            })
+        }
+    }
+
+    let asf = Arc::new(PagedAsf {
+        calls: AtomicU64::new(0),
+        page1: make_sar_products(250, "S1A-P1", 28),
+        page2: make_sar_products(40, "S1A-P2", 5),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+
+    // Seed an exact-250 finite ASF search with unknown total via legacy sar_search_and_freeze:
+    // because matched_count is None and 250 == max_results, it MUST NOT be persisted with complete = 1.
+    let seed_req: insar_application_service::ApplicationSarSearchAndFreezeRequest =
+        serde_json::from_value(json!({
+            "request_id": "seed-finite-250",
+            "search": {
+                "query": {
+                    "provider": "ASF",
+                    "dataset": "SENTINEL-1",
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-02-01T00:00:00Z",
+                    "aoi_geojson": aoi(),
+                    "max_results": 250
+                }
+            },
+            "batch_id": "seed-finite-250-batch",
+            "created_at": "2026-02-01T00:00:00Z",
+            "aoi_name": "测试区",
+            "aoi_geojson": aoi(),
+            "page_size": 100
+        }))
+        .unwrap();
+    service.sar_search_and_freeze(&seed_req).unwrap();
+    assert_eq!(asf.calls.load(Ordering::Acquire), 1);
+    service.shutdown().unwrap();
+
+    // Verify SQLite recorded complete = 0 so narrower superset queries cannot treat it as exhaustive.
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    let complete_flag: i64 = conn
+        .query_row(
+            "SELECT complete FROM sar_search_batch_cache WHERE source_batch_id = 'seed-finite-250-batch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        complete_flag, 0,
+        "250/250 SAR batch without matched_count must be complete=0"
+    );
+    drop(conn);
+
+    // Reopen service and run unified_search for the same query: because cached row is complete=0
+    // with 250 < continuation_cap (2000), unified_search MUST NOT prematurely Reuse at 250,
+    // and MUST continue past page 1 (250) even when page 1 has remote_total == None.
+    let asf_reopened = Arc::new(PagedAsf {
+        calls: AtomicU64::new(0),
+        page1: make_sar_products(250, "S1A-R1", 28),
+        page2: make_sar_products(40, "S1A-R2", 5),
+    });
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        asf_reopened.clone(),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let unified_req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-continue-past-250",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-02-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(unified_req).unwrap();
+    let terminal = wait_terminal(&service, "unified-continue-past-250");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert_eq!(terminal.items_kept, 290);
+    assert_eq!(asf_reopened.calls.load(Ordering::Acquire), 2);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unified_sar_truncated_reuse_with_unknown_total_preserves_truncated_flag() {
+    let db = TempStore::new();
+    let q: insar_core::SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01T00:00:00Z",
+        "end": "2026-02-01T00:00:00Z",
+        "aoi_geojson": aoi(),
+        "max_results": 250
+    }))
+    .unwrap();
+    let cache_key = insar_core::sar_search_cache_key(&q).unwrap();
+    let candidates = (0..2_000)
+        .map(|idx| insar_core::SnapshotItem {
+            item_id: format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-T-{idx:04}"),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: format!("S1A-T-{idx:04}"),
+            acquisition_datetime: Some("2026-01-15T00:00:00Z".to_owned()),
+            footprint_geojson: Some(aoi()),
+            metadata: json!({"platform": "Sentinel-1A"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            payload: json!({
+                "file_name": format!("S1A-T-{idx:04}.zip"),
+                "download_url": format!("http://127.0.0.1:18080/S1A-T-{idx:04}.zip")
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: None,
+        })
+        .collect::<Vec<_>>();
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "sar-2k-truncated-unknown-total".to_owned(),
+        provider_id: "asf.catalog".to_owned(),
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        aoi_name: "测试区".to_owned(),
+        aoi_geojson: Some(aoi()),
+        query: serde_json::to_value(&q)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: Some(insar_core::FrozenSearchStats {
+            matched_count: None,
+            fetched_record_count: Some(2_000),
+            mapped_record_count: Some(2_000),
+            provider_returned_count: 2_000,
+            frozen_candidate_count: 2_000,
+            truncated: true,
+            source: "ASF_BATCH".to_owned(),
+            source_attempts: vec![],
+        }),
+        candidates,
+    };
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .save_search_batch_with_sar_cache(
+                &StoreSearchBatchRequest {
+                    batch,
+                    workbench: SearchWorkbenchState {
+                        batch_id: "sar-2k-truncated-unknown-total".to_owned(),
+                        checked_item_ids: Vec::new(),
+                        page_index: 0,
+                        page_size: 100,
+                        revision: 0,
+                    },
+                    activate_workbench: false,
+                },
+                &cache_key,
+                now_epoch,
+                false,
+            )
+            .unwrap();
+    }
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let req: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-sar-2k-reuse-truncated",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2026-01-01T00:00:00Z",
+            "end": "2026-02-01T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1"
+        }
+    }))
+    .unwrap();
+    service.search_start(req).unwrap();
+    let terminal = wait_terminal(&service, "unified-sar-2k-reuse-truncated");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert!(
+        terminal.possibly_incomplete,
+        "truncated Reuse batch with matched_count=None must stay truncated"
+    );
+    let frozen = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(frozen.candidates.len(), 2_000);
+    assert!(frozen.search_stats.unwrap().truncated);
+    service.shutdown().unwrap();
+}

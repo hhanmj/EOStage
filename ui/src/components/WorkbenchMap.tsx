@@ -4389,12 +4389,12 @@ function WorkbenchMapComponent({
         <div
           ref={layerPanelRef}
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-2rem)] w-[290px] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-2rem)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
-              ? "right-3 top-14 origin-top-right"
+              ? "right-3 top-14 w-[290px] origin-top-right"
               : declutter
-                ? "left-14 top-2 origin-top-left"
-                : "left-16 top-4 origin-top-left",
+                ? "left-14 top-2 w-[min(290px,calc(100%-4.25rem))] origin-top-left"
+                : "left-16 top-4 w-[290px] origin-top-left",
           )}
           style={{ zIndex: 790 }}
           onPointerDown={(event) => event.stopPropagation()}

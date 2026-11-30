@@ -202,21 +202,24 @@ pub fn sar_search_cache_key(query: &SarSearchQuery) -> ProviderResult<String> {
     query
         .validate()
         .map_err(|reason| cache_error("SAR_CACHE_QUERY_INVALID", "SAR 缓存检索条件无效", reason))?;
-    Ok(cache_key_with_route(
-        query,
-        legacy_cmr_route_generation(&query.dataset),
-    ))
+    cache_key_with_route(query, legacy_cmr_route_generation(&query.dataset))
 }
 
 /// The cache-key digest for one explicit route generation. `sar_search_cache_key`
 /// derives the generation from the dataset; tests pass the pre-CMR generation
 /// directly to prove the discriminator alone re-keys the restricted missions.
-fn cache_key_with_route(query: &SarSearchQuery, route: u64) -> String {
+fn cache_key_with_route(query: &SarSearchQuery, route: u64) -> ProviderResult<String> {
     let aoi_geojson_hash = match query.aoi_geojson.as_ref() {
         Some(geometry) => canonicalized_authoritative_polygonal_geojson(geometry)
             .map(|geometry| canonical_geojson_hash(&Value::Object(geometry.geojson)))
             .filter(|value| !value.is_empty())
-            .expect("validated query carries a canonical AOI hash"),
+            .ok_or_else(|| {
+                cache_error(
+                    "SAR_CACHE_QUERY_INVALID",
+                    "SAR 缓存 AOI 无效",
+                    "aoi_geojson",
+                )
+            })?,
         None => String::new(),
     };
     let identity = SarSearchCacheIdentity {
@@ -260,7 +263,7 @@ fn cache_key_with_route(query: &SarSearchQuery, route: u64) -> String {
         burst: normalized_burst(query.burst.as_ref()),
     };
     let raw = serde_json::to_vec(&identity).expect("SAR cache identity always serializes");
-    format!("{:x}", Sha256::digest(raw))
+    Ok(format!("{:x}", Sha256::digest(raw)))
 }
 
 fn canonical_acquisition(value: &str) -> Option<(DateTime<Utc>, String)> {
@@ -541,6 +544,8 @@ fn normalize_sar_polarization_token(value: &str) -> String {
     match normalized.as_str() {
         "DV" | "VV_VH" => "VV+VH".to_owned(),
         "DH" | "HH_HV" => "HH+HV".to_owned(),
+        "SV" => "VV".to_owned(),
+        "SH" => "HH".to_owned(),
         _ => normalized,
     }
 }
@@ -1714,7 +1719,15 @@ pub fn filter_catalog_batch_for_subset(
             else {
                 continue;
             };
-            if acq < start || acq >= end {
+            let outside_end = match family {
+                CatalogDatasetFamily::Nisar | CatalogDatasetFamily::Alos2 => acq >= end,
+                CatalogDatasetFamily::Sentinel2
+                | CatalogDatasetFamily::Sentinel3
+                | CatalogDatasetFamily::LandsatC2L2
+                | CatalogDatasetFamily::Hls
+                | CatalogDatasetFamily::DatetimeOnly => acq > end,
+            };
+            if acq < start || outside_end {
                 continue;
             }
         }
@@ -1956,7 +1969,7 @@ mod route_generation_tests {
         ] {
             let query = legacy_query(dataset);
             let current = sar_search_cache_key(&query).expect("current route-2 key");
-            let pre_cmr = cache_key_with_route(&query, 1);
+            let pre_cmr = cache_key_with_route(&query, 1).expect("route-1 key");
             assert_ne!(
                 current, pre_cmr,
                 "{dataset}: route-2 migration must change the cache key"
@@ -1966,7 +1979,7 @@ mod route_generation_tests {
         for control in ["SEASAT", "ALOS PALSAR", "NISAR"] {
             let query = legacy_query(control);
             let current = sar_search_cache_key(&query).expect("control key");
-            let generation_one = cache_key_with_route(&query, 1);
+            let generation_one = cache_key_with_route(&query, 1).expect("generation-1 key");
             assert_eq!(
                 current, generation_one,
                 "{control}: an unaffected dataset must keep its generation-1 key"
@@ -1986,7 +1999,7 @@ mod route_generation_tests {
             let query = legacy_query(dataset);
             let authenticated_route_key =
                 sar_search_cache_key(&query).expect("authenticated route key");
-            let pre_cmr_route_key = cache_key_with_route(&query, 1);
+            let pre_cmr_route_key = cache_key_with_route(&query, 1).expect("pre-cmr route key");
             assert_ne!(
                 authenticated_route_key, pre_cmr_route_key,
                 "{dataset}: a pre-fix route-1 cache row must not match"
@@ -2163,7 +2176,7 @@ mod superset_cache_tests {
             true
         ));
         // Rejected: pre-CMR route-1 key for SENTINEL-1.
-        let route1_key = cache_key_with_route(&sar_q, 1);
+        let route1_key = cache_key_with_route(&sar_q, 1).expect("route-1 key");
         assert!(!is_complete_sar_superset(
             &sar_q,
             &route1_key,
@@ -2767,5 +2780,190 @@ mod superset_cache_tests {
             &burst_unfiltered,
             &rfc_end_past
         ));
+
+        // Malformed SAR AOI (Polygon with empty coordinates) returns Err / false and never panics.
+        let mut bad_aoi_sar = burst_unfiltered.clone();
+        bad_aoi_sar.aoi_geojson = Some(
+            json!({"type": "Polygon", "coordinates": []})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        assert!(sar_search_cache_key(&bad_aoi_sar).is_err());
+        assert!(!is_complete_sar_superset(
+            &bad_aoi_sar,
+            &"f".repeat(64),
+            Some(&sar_stats(Some(1), 1, false)),
+            1,
+            true,
+        ));
+
+        // SAR polarization tokens SV <-> VV and SH <-> HH match equivalently.
+        let mut pol_wide: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "polarizations": ["SV", "SH"],
+            "start": "2026-01-01",
+            "end": "2026-02-01",
+            "max_results": 250,
+            "aoi_geojson": sample_polygon()
+        }))
+        .unwrap();
+        pol_wide.polarizations = vec!["SV".to_owned(), "SH".to_owned()];
+        let mut pol_narrow = pol_wide.clone();
+        pol_narrow.polarizations = vec!["VV".to_owned(), "HH".to_owned()];
+        assert!(sar_query_superset_contains(&pol_wide, &pol_narrow));
+        let pol_wide_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "pol-sv-sh".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&pol_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(2), 2, false)),
+            candidates: vec![
+                sar_item(
+                    "ITEM-VV",
+                    "2026-01-10T00:00:00Z",
+                    None,
+                    None,
+                    None,
+                    Some("VV"),
+                    None,
+                    None,
+                    None,
+                ),
+                sar_item(
+                    "ITEM-HH",
+                    "2026-01-10T00:00:00Z",
+                    None,
+                    None,
+                    None,
+                    Some("HH"),
+                    None,
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let (pol_filtered, pol_matched) = filter_sar_batch_for_subset(&pol_wide_batch, &pol_narrow)
+            .unwrap()
+            .expect("SV/SH superset matches VV/HH subset");
+        assert_eq!(pol_matched, 2);
+        assert_eq!(pol_filtered.candidates.len(), 2);
+
+        // STAC/optical datetime end is inclusive, whereas NISAR/ALOS-2 datetime end is half-open.
+        let s2_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "optical.sentinel-2.l2a",
+            "provider_id": "copernicus.dataspace.odata",
+            "native_collection_id": "SENTINEL-2",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 50,
+            "filters": {
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        let mut s2_at_end_item = sar_item(
+            "S2-END-INCLUSIVE",
+            "2026-01-15T12:00:00Z",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        s2_at_end_item.provider_id = "copernicus.dataspace.odata".to_owned();
+        s2_at_end_item.display_name = "S2A_END".to_owned();
+        s2_at_end_item
+            .metadata
+            .insert("properties".to_owned(), json!({"cloud_cover": 10.0}));
+        s2_at_end_item.payload.clear();
+        let s2_boundary_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "s2-end-boundary".to_owned(),
+            provider_id: "copernicus.dataspace.odata".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&s2_boundary_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![s2_at_end_item],
+        };
+        let mut s2_boundary_narrow = s2_boundary_wide.clone();
+        s2_boundary_narrow.filters.insert(
+            "datetime".to_owned(),
+            json!({"start": "2026-01-10T00:00:00Z", "end": "2026-01-15T12:00:00Z"}),
+        );
+        let (s2_filtered, s2_matched) =
+            filter_catalog_batch_for_subset(&s2_boundary_batch, &s2_boundary_narrow)
+                .unwrap()
+                .unwrap();
+        assert_eq!(s2_matched, 1);
+        assert_eq!(s2_filtered.candidates.len(), 1);
+
+        let nisar_boundary_wide: CatalogSearchQuery = serde_json::from_value(json!({
+            "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+            "provider_id": "asf.nisar.cmr",
+            "native_collection_id": "NISAR_L_RSLC_PROVISIONAL",
+            "aoi_geojson": sample_polygon(),
+            "cursor": null,
+            "result_limit": 50,
+            "filters": {
+                "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"}
+            }
+        }))
+        .unwrap();
+        let mut nisar_at_end_item = sar_item(
+            "NISAR-END-HALFOPEN",
+            "2026-01-15T12:00:00Z",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        nisar_at_end_item.provider_id = "asf.nisar.cmr".to_owned();
+        nisar_at_end_item.payload.clear();
+        let nisar_boundary_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "nisar-end-boundary".to_owned(),
+            provider_id: "asf.nisar.cmr".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&nisar_boundary_wide)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![nisar_at_end_item],
+        };
+        let mut nisar_boundary_narrow = nisar_boundary_wide.clone();
+        nisar_boundary_narrow.filters.insert(
+            "datetime".to_owned(),
+            json!({"start": "2026-01-10T00:00:00Z", "end": "2026-01-15T12:00:00Z"}),
+        );
+        let (nisar_filtered, nisar_matched) =
+            filter_catalog_batch_for_subset(&nisar_boundary_batch, &nisar_boundary_narrow)
+                .unwrap()
+                .unwrap();
+        assert_eq!(nisar_matched, 0);
+        assert!(nisar_filtered.candidates.is_empty());
     }
 }

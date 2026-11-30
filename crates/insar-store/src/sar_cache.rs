@@ -127,9 +127,9 @@ impl TaskStore {
             "SELECT c.cache_key, \
                     c.updated_at_epoch, \
                     b.batch_id, \
-                    CASE WHEN json_valid(b.snapshot_json) THEN json_extract(b.snapshot_json, '$.query') ELSE NULL END, \
-                    CASE WHEN json_valid(b.snapshot_json) THEN json_extract(b.snapshot_json, '$.search_stats') ELSE NULL END, \
-                    CASE WHEN json_valid(b.snapshot_json) THEN json_array_length(b.snapshot_json, '$.candidates') ELSE NULL END \
+                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.query') = 'object' THEN json_extract(b.snapshot_json, '$.query') ELSE NULL END, \
+                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.search_stats') = 'object' THEN json_extract(b.snapshot_json, '$.search_stats') ELSE NULL END, \
+                    CASE WHEN json_valid(b.snapshot_json) AND json_type(b.snapshot_json, '$.candidates') = 'array' THEN json_array_length(b.snapshot_json, '$.candidates') ELSE NULL END \
              FROM sar_search_batch_cache AS c \
              JOIN search_batches AS b ON b.batch_id = c.source_batch_id \
              WHERE c.updated_at_epoch >= ?1 AND c.complete = 1 \
@@ -142,9 +142,9 @@ impl TaskStore {
                     cache_key: row.get(0)?,
                     updated_at_epoch: row.get(1)?,
                     batch_id: row.get(2)?,
-                    query_json: row.get(3)?,
-                    stats_json: row.get(4)?,
-                    candidates_len: row.get(5)?,
+                    query_json: row.get::<_, Option<String>>(3).ok().flatten(),
+                    stats_json: row.get::<_, Option<String>>(4).ok().flatten(),
+                    candidates_len: row.get::<_, Option<i64>>(5).ok().flatten(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -340,7 +340,48 @@ impl TaskStore {
             match decide_sar_search_cache(query, &batch, complete == 1)
                 .map_err(|error| StoreError::invalid(error.user_message))?
             {
-                SarSearchCacheDecision::Reuse => return Ok(StoreSarCacheDecision::Reuse { batch }),
+                SarSearchCacheDecision::Reuse => {
+                    let available = u64::try_from(batch.candidates.len()).unwrap_or(u64::MAX);
+                    let under_continuation_cap = complete == 0
+                        && candidate_limit_override.is_some_and(|cap| available < cap);
+                    if !under_continuation_cap {
+                        return Ok(StoreSarCacheDecision::Reuse { batch });
+                    }
+                    let has_aoi = query.aoi_geojson.is_some()
+                        || query
+                            .aoi_wkt
+                            .as_deref()
+                            .is_some_and(|value| !value.trim().is_empty())
+                        || query.bbox.is_some();
+                    if !has_aoi {
+                        if let Some(cap) = candidate_limit_override {
+                            let mut effective_query = query.clone();
+                            effective_query.max_results = Some(
+                                effective_query
+                                    .max_results
+                                    .map_or(cap, |limit| limit.max(cap)),
+                            );
+                            match decide_sar_search_cache(&effective_query, &batch, false)
+                                .map_err(|error| StoreError::invalid(error.user_message))?
+                            {
+                                SarSearchCacheDecision::Reuse => {
+                                    return Ok(StoreSarCacheDecision::Reuse { batch })
+                                }
+                                SarSearchCacheDecision::Incremental {
+                                    older_than,
+                                    missing_results,
+                                } => {
+                                    return Ok(StoreSarCacheDecision::Incremental {
+                                        source_batch: batch,
+                                        older_than,
+                                        missing_results,
+                                    })
+                                }
+                                SarSearchCacheDecision::Miss => {}
+                            }
+                        }
+                    }
+                }
                 SarSearchCacheDecision::Incremental {
                     older_than,
                     missing_results,

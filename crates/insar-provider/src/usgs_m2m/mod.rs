@@ -37,8 +37,9 @@ pub use router::{
     USGS_M2M_LANDSAT_TM_C2_L2_LIVE_IDENTITY,
 };
 pub use scene_search::{
-    LandsatC2L2SearchFacts, UsgsM2mSceneSearchClient, UsgsM2mSceneSearchRouter,
-    UsgsM2mSceneSearchState, USGS_M2M_SCENE_SEARCH_CAPABILITY, USGS_M2M_SCENE_SEARCH_ROUTE_ID,
+    validate_landsat_scene_query, LandsatC2L2SearchFacts, UsgsM2mSceneSearchClient,
+    UsgsM2mSceneSearchRouter, UsgsM2mSceneSearchState, USGS_M2M_SCENE_SEARCH_CAPABILITY,
+    USGS_M2M_SCENE_SEARCH_ROUTE_ID,
 };
 pub use session::{
     UsgsM2mApiKey, UsgsM2mApplicationToken, UsgsM2mCredentialProfile, UsgsM2mLoginMaterial,

@@ -1168,3 +1168,49 @@ fn identical_nisar_typed_query_reuses_cache_resets_workbench_and_survives_store_
     assert_eq!(reopened_workbench.revision, 0);
     reopened_service.shutdown().unwrap();
 }
+
+#[test]
+fn invalid_nisar_subset_filters_are_rejected_even_when_complete_superset_exists() {
+    let database = TempStore::new("invalid-nisar-subset");
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = counting_service(&database, response(product(), false), Arc::clone(&calls));
+    bind_aoi(&service, "invalid-nisar-subset", false);
+
+    let mut wide_req = request("nisar-wide-superset", false);
+    wide_req.search.filters.remove("frame");
+    wide_req.search.filters.remove("track");
+    service
+        .catalog_search_and_freeze(&wide_req)
+        .expect("wide NISAR search succeeds and populates complete superset");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let mut invalid_frame = request("nisar-invalid-frame", false);
+    invalid_frame
+        .search
+        .filters
+        .insert("frame".to_owned(), json!(0));
+    let frame_err = service
+        .catalog_search_and_freeze(&invalid_frame)
+        .expect_err("NISAR frame=0 must be rejected before superset cache reuse");
+    assert!(!frame_err.to_string().is_empty());
+
+    let mut invalid_enum = request("nisar-invalid-enum", false);
+    invalid_enum
+        .search
+        .filters
+        .insert("flight_direction".to_owned(), json!("SIDEWAYS"));
+    let enum_err = service
+        .catalog_search_and_freeze(&invalid_enum)
+        .expect_err("NISAR invalid flight_direction enum must be rejected before cache reuse");
+    assert!(!enum_err.to_string().is_empty());
+
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let active_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    assert_eq!(active_batch.batch_id, wide_req.batch_id);
+    service.shutdown().unwrap();
+}

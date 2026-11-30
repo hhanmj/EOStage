@@ -113,3 +113,93 @@ pub use stac::{
 };
 #[doc(hidden)]
 pub use stac::{StacLoopbackClient, StacPublicValidationClient, StacTransportLimits};
+
+/// Validates provider-specific typed catalogue filter values without performing
+/// any network I/O, so cache hits never admit queries the live provider would reject.
+pub fn validate_catalog_search_query(
+    query: &insar_core::CatalogSearchQuery,
+    route_use: RouteUse,
+    usgs_live_acceptance_candidate: bool,
+) -> insar_core::ProviderResult<()> {
+    let clamped = insar_core::clamp_catalogue_search_query(query);
+    match (
+        clamped.provider_id.as_str(),
+        clamped.logical_dataset.as_str(),
+    ) {
+        (ALOS2_PROVIDER_ID, ALOS2_LOGICAL_DATASET) => {
+            let profile = CollectionProfileRegistry
+                .get(ALOS2_PROFILE_ID)
+                .ok_or_else(|| {
+                    insar_core::ContractError::new(
+                        "CATALOGUE_PROFILE_UNAVAILABLE",
+                        "ALOS-2 集合档案缺失",
+                        serde_json::Map::new(),
+                    )
+                    .expect("empty profile context is safe")
+                })?;
+            crate::asf::query::build_alos2_cmr_query(&clamped, profile)?;
+            Ok(())
+        }
+        (NISAR_PROVIDER_ID, NISAR_LOGICAL_DATASET) => {
+            let profile = CollectionProfileRegistry
+                .get(NISAR_PROFILE_ID)
+                .ok_or_else(|| {
+                    insar_core::ContractError::new(
+                        "CATALOGUE_PROFILE_UNAVAILABLE",
+                        "NISAR 集合档案缺失",
+                        serde_json::Map::new(),
+                    )
+                    .expect("empty profile context is safe")
+                })?;
+            crate::asf::nisar::build_nisar_rslc_query(&clamped, profile)?;
+            Ok(())
+        }
+        (
+            "copernicus.dataspace.odata",
+            "optical.sentinel-2.l2a" | "optical.sentinel-2.l1c" | "optical.sentinel-3.standard",
+        ) => {
+            crate::cdse::query::decode_sentinel2_search_facts_for_use(&clamped, route_use)?;
+            Ok(())
+        }
+        (MPC_SENTINEL2_L2A_PROVIDER_ID, "optical.sentinel-2.l2a") => {
+            mpc_sentinel2::normalize_query(&clamped)?;
+            Ok(())
+        }
+        (EARTH_SEARCH_SENTINEL2_L2A_PROVIDER_ID, "optical.sentinel-2.l2a") => {
+            earth_search_sentinel2::normalize_earth_search_sentinel2_query(&clamped)?;
+            Ok(())
+        }
+        (MPC_HLS_PROVIDER_ID, MPC_HLS_L30_LOGICAL_DATASET | MPC_HLS_S30_LOGICAL_DATASET) => {
+            mpc_hls::normalize_query(&clamped)?;
+            Ok(())
+        }
+        (MPC_LANDSAT_PROVIDER_ID, LANDSAT_C2_L2_LOGICAL_DATASET) => {
+            crate::planetary_computer::validate_mpc_landsat_query(&clamped)
+        }
+        (EARTH_SEARCH_LANDSAT_PROVIDER_ID, LANDSAT_C2_L2_LOGICAL_DATASET) => {
+            crate::planetary_computer::normalize_earth_search_landsat_query_with_exact_aoi(
+                &clamped,
+            )?;
+            Ok(())
+        }
+        (LANDSAT_C2_L2_PROVIDER_ID, LANDSAT_C2_L2_LOGICAL_DATASET) => {
+            crate::usgs_m2m::validate_landsat_scene_query(
+                &clamped,
+                route_use,
+                usgs_live_acceptance_candidate,
+            )
+        }
+        (
+            PLANETARY_COMPUTER_REVIEWED_PROVIDER_ID,
+            MPC_SENTINEL1_GRD_LOGICAL_DATASET | MPC_COPDEM_GLO30_LOGICAL_DATASET,
+        ) => {
+            mpc_reviewed::normalize_query(&clamped)?;
+            Ok(())
+        }
+        (BHOONIDHI_PROVIDER_ID, BHOONIDHI_LOGICAL_DATASET) => {
+            crate::bhoonidhi::build_search_request(&clamped)?;
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}

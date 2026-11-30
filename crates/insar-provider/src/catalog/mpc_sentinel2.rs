@@ -521,7 +521,7 @@ fn validate_map_item_evidence(
     Ok(())
 }
 
-fn normalize_query(query: &CatalogSearchQuery) -> ProviderResult<CatalogSearchQuery> {
+pub(crate) fn normalize_query(query: &CatalogSearchQuery) -> ProviderResult<CatalogSearchQuery> {
     if query.logical_dataset != "optical.sentinel-2.l2a"
         || query.provider_id != MPC_SENTINEL2_L2A_PROVIDER_ID
         || query.native_collection_id != MPC_SENTINEL2_L2A_COLLECTION_ID

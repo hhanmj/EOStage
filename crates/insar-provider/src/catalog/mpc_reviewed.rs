@@ -238,7 +238,7 @@ fn exact_class(query: &CatalogSearchQuery) -> ProviderResult<PlanetaryComputerRe
     }
 }
 
-fn normalize_query(query: &CatalogSearchQuery) -> ProviderResult<CatalogSearchQuery> {
+pub(crate) fn normalize_query(query: &CatalogSearchQuery) -> ProviderResult<CatalogSearchQuery> {
     exact_class(query)?;
     if query.cursor.is_some()
         || query

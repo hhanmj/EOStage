@@ -1171,3 +1171,57 @@ fn cancellation_after_provider_return_prevents_alos2_publication() {
     assert_empty_store(&service);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn invalid_alos2_subset_filters_are_rejected_even_when_complete_superset_exists() {
+    let database = TempStore::new("invalid-alos2-subset");
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = counting_service_without_hierarchy(
+        &database,
+        response(product(), false),
+        Arc::clone(&calls),
+    );
+    bind_aoi(&service, "invalid-alos2-subset", false);
+
+    let mut wide_req = request("alos2-wide-superset", false);
+    wide_req.search.filters.remove("polarizations");
+    service
+        .catalog_search_and_freeze(&wide_req)
+        .expect("wide ALOS-2 search succeeds and populates complete superset");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // WBD dual-polarization ScanSAR rejects unsupported single polarization ["HH"].
+    let mut invalid_pol = request("alos2-invalid-wbd-hh", false);
+    invalid_pol
+        .search
+        .filters
+        .insert("beam_mode".to_owned(), json!("WBD"));
+    invalid_pol
+        .search
+        .filters
+        .insert("polarizations".to_owned(), json!(["HH"]));
+    let pol_err = service
+        .catalog_search_and_freeze(&invalid_pol)
+        .expect_err("ALOS-2 WBD + [HH] must be rejected before superset cache reuse");
+    assert!(!pol_err.to_string().is_empty());
+
+    let mut invalid_path = request("alos2-invalid-path", false);
+    invalid_path
+        .search
+        .filters
+        .insert("path".to_owned(), json!(0));
+    let path_err = service
+        .catalog_search_and_freeze(&invalid_path)
+        .expect_err("ALOS-2 path=0 must be rejected before superset cache reuse");
+    assert!(!path_err.to_string().is_empty());
+
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let active_batch = service
+        .snapshot(true)
+        .unwrap()
+        .restore
+        .workbench_batch
+        .unwrap();
+    assert_eq!(active_batch.batch_id, wide_req.batch_id);
+    service.shutdown().unwrap();
+}

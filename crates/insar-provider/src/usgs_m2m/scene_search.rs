@@ -571,6 +571,42 @@ impl UsgsM2mSceneSearchRouter {
     }
 }
 
+pub fn validate_landsat_scene_query(
+    query: &CatalogSearchQuery,
+    use_case: RouteUse,
+    live_acceptance_candidate: bool,
+) -> insar_core::ProviderResult<()> {
+    #[cfg(feature = "usgs-m2m-live-acceptance")]
+    let admission = if live_acceptance_candidate && use_case == RouteUse::Production {
+        SceneRouteAdmission::LiveAcceptanceCandidate
+    } else {
+        SceneRouteAdmission::Standard
+    };
+    #[cfg(not(feature = "usgs-m2m-live-acceptance"))]
+    let admission = {
+        let _ = live_acceptance_candidate;
+        SceneRouteAdmission::Standard
+    };
+    let clamped = insar_core::clamp_catalogue_search_query(query);
+    decode_search_facts_for_admission(&clamped, use_case, admission)
+        .map(|_| ())
+        .map_err(|error| {
+            let mut context = Map::from_iter([(
+                "endpoint_class".to_owned(),
+                Value::String(error.endpoint().as_str().to_owned()),
+            )]);
+            if let Some(detail) = error.detail() {
+                context.insert("parser_stage".to_owned(), Value::String(detail.to_owned()));
+            }
+            insar_core::ContractError::new(
+                error.code_str(),
+                "USGS Landsat scene search failed",
+                context,
+            )
+            .expect("fixed USGS scene-search context is safe")
+        })
+}
+
 #[cfg(test)]
 fn decode_search_facts(
     query: &CatalogSearchQuery,

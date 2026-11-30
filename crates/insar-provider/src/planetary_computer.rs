@@ -1450,6 +1450,26 @@ impl LandsatStacSearchSource {
     }
 }
 
+pub(crate) fn validate_mpc_landsat_query(query: &CatalogSearchQuery) -> ProviderResult<()> {
+    validate_public_landsat_query(query)
+        .map(|_| ())
+        .map_err(|error| {
+            let mut context = Map::from_iter([(
+                "endpoint_class".to_owned(),
+                Value::String(error.endpoint().as_str().to_owned()),
+            )]);
+            if let Some(status) = error.http_status() {
+                context.insert("http_status".to_owned(), Value::Number(status.into()));
+            }
+            ContractError::new(
+                error.code_str(),
+                "Planetary Computer 公开 Landsat 目录请求失败",
+                context,
+            )
+            .expect("fixed Planetary Computer catalogue context is safe")
+        })
+}
+
 fn validate_public_landsat_query(
     query: &CatalogSearchQuery,
 ) -> Result<PublicLandsatQueryFilters, PlanetaryComputerError> {

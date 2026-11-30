@@ -794,3 +794,321 @@ fn complete_superset_cache_serves_multiple_narrow_queries_and_skips_corrupt_sibl
         StoreSarCacheDecision::Miss
     ));
 }
+
+#[test]
+fn superset_scan_skips_corrupt_scalar_or_malformed_aoi_rows_and_honors_candidate_limit_override() {
+    let database = TempDatabase::new("superset-scan-resilience");
+    let sample_polygon: serde_json::Map<String, serde_json::Value> = json!({
+        "type": "Polygon",
+        "coordinates": [[[110.0, 30.0], [111.0, 30.0], [111.0, 31.0], [110.0, 31.0], [110.0, 30.0]]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let s2_wide: CatalogSearchQuery = serde_json::from_value(json!({
+        "logical_dataset": "optical.sentinel-2.l2a",
+        "provider_id": "copernicus.dataspace.odata",
+        "native_collection_id": "SENTINEL-2",
+        "aoi_geojson": sample_polygon,
+        "cursor": null,
+        "result_limit": 50,
+        "filters": {
+            "datetime": {"start": "2026-01-01T00:00:00Z", "end": "2026-02-01T00:00:00Z"},
+            "cloud_cover_lte": 80.0
+        }
+    }))
+    .unwrap();
+    let s2_key = catalog_search_cache_key(&s2_wide).unwrap();
+    let mut s2_item = item("S2A-OK", "2026-01-12T00:00:00Z");
+    s2_item.provider_id = "copernicus.dataspace.odata".to_owned();
+    s2_item.display_name = "S2A_MSIL2A_20260112T000000".to_owned();
+    s2_item
+        .metadata
+        .insert("properties".to_owned(), json!({"cloud_cover": 12.0}));
+
+    let now_epoch = 1_000_u64;
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "good-s2-wide".to_owned(),
+                    provider_id: "copernicus.dataspace.odata".to_owned(),
+                    created_at: "2026-02-01T00:00:00Z".to_owned(),
+                    aoi_name: "AOI".to_owned(),
+                    aoi_geojson: Some(sample_polygon.clone()),
+                    query: serde_json::to_value(&s2_wide)
+                        .unwrap()
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    search_stats: Some(FrozenSearchStats {
+                        matched_count: Some(1),
+                        fetched_record_count: Some(1),
+                        mapped_record_count: Some(1),
+                        provider_returned_count: 1,
+                        frozen_candidate_count: 1,
+                        truncated: false,
+                        source_attempts: vec![],
+                        source: "TYPED_CATALOG".to_owned(),
+                    }),
+                    candidates: vec![s2_item],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "good-s2-wide".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .unwrap();
+    }
+
+    // Seed two adversarial complete=1 sibling rows:
+    // 1. Valid JSON whose $.query / $.search_stats / $.candidates are scalars (must not crash scan).
+    // 2. Valid SAR snapshot whose $.query.aoi_geojson is malformed Polygon coordinates=[] (must not panic).
+    let scalar_json = json!({
+        "query": 1,
+        "search_stats": false,
+        "candidates": "not-an-array"
+    })
+    .to_string();
+    let bad_sar_snapshot = json!({
+        "schema_version": 1,
+        "batch_id": "bad-aoi-sar-batch",
+        "provider_id": "asf.catalog",
+        "created_at": "2026-02-01T00:00:00Z",
+        "aoi_name": "Bad",
+        "aoi_geojson": {"type": "Polygon", "coordinates": []},
+        "query": {
+            "provider": "ASF",
+            "dataset": "SENTINEL-1",
+            "start": "2026-01-01",
+            "end": "2026-02-01",
+            "max_results": 50,
+            "aoi_geojson": {"type": "Polygon", "coordinates": []}
+        },
+        "search_stats": {
+            "matched_count": 0,
+            "fetched_record_count": 0,
+            "mapped_record_count": 0,
+            "provider_returned_count": 0,
+            "frozen_candidate_count": 0,
+            "truncated": false,
+            "source": "ASF",
+            "source_attempts": []
+        },
+        "candidates": []
+    })
+    .to_string();
+
+    let connection = Connection::open(database.path()).unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'good-s2-wide',1000,1)",
+            [&s2_key],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO search_batches(batch_id,provider_id,created_at,snapshot_json) VALUES('scalar-bad-batch','asf.catalog','2026-02-01T00:00:00Z',?1)",
+            [&scalar_json],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'scalar-bad-batch',1005,1)",
+            [&"a".repeat(64)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO search_batches(batch_id,provider_id,created_at,snapshot_json) VALUES('bad-aoi-sar-batch','asf.catalog','2026-02-01T00:00:00Z',?1)",
+            [&bad_sar_snapshot],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO sar_search_batch_cache(cache_key,source_batch_id,updated_at_epoch,complete) VALUES(?1,'bad-aoi-sar-batch',1006,1)",
+            [&"b".repeat(64)],
+        )
+        .unwrap();
+
+    // Seed an incomplete exact-key SAR batch with 250 items (both AOI and no-AOI variants).
+    let sar_aoi_q: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01",
+        "end": "2026-02-01",
+        "max_results": 250,
+        "aoi_geojson": sample_polygon
+    }))
+    .unwrap();
+    let sar_aoi_key = sar_search_cache_key(&sar_aoi_q).unwrap();
+    let sar_no_aoi_q: SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01",
+        "end": "2026-02-01",
+        "max_results": 250
+    }))
+    .unwrap();
+    let sar_no_aoi_key = sar_search_cache_key(&sar_no_aoi_q).unwrap();
+
+    // Complete exact-key 42-item AOI row AND incomplete 2000-item AOI row must still Reuse under cap=2000.
+    let mut sar_complete_small_q = sar_aoi_q.clone();
+    sar_complete_small_q.start = Some("2025-01-01".to_owned());
+    sar_complete_small_q.end = Some("2025-02-01".to_owned());
+    let sar_complete_small_key = sar_search_cache_key(&sar_complete_small_q).unwrap();
+
+    let mut sar_incomplete_2000_q = sar_aoi_q.clone();
+    sar_incomplete_2000_q.start = Some("2025-03-01".to_owned());
+    sar_incomplete_2000_q.end = Some("2025-04-01".to_owned());
+    sar_incomplete_2000_q.max_results = Some(250);
+    let sar_incomplete_2000_key = sar_search_cache_key(&sar_incomplete_2000_q).unwrap();
+    drop(connection);
+
+    let make_sar_items = |count: usize, prefix: &str| -> Vec<SnapshotItem> {
+        (0..count)
+            .map(|idx| {
+                let remaining = (count - 1) - idx;
+                let month = 1 + (remaining / (28 * 24));
+                let rem = remaining % (28 * 24);
+                let day = 1 + (rem / 24);
+                let hour = rem % 24;
+                item(
+                    &format!("{prefix}-{idx:04}"),
+                    &format!("2026-{month:02}-{day:02}T{hour:02}:00:00Z"),
+                )
+            })
+            .collect()
+    };
+
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        let mut req_aoi = request("sar-incomplete-aoi", &sar_aoi_q);
+        req_aoi.batch.candidates = make_sar_items(250, "AOI");
+        req_aoi.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: Some(1_000),
+            fetched_record_count: Some(250),
+            mapped_record_count: Some(250),
+            provider_returned_count: 250,
+            frozen_candidate_count: 250,
+            truncated: true,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(&req_aoi, &sar_aoi_key, now_epoch, false)
+            .unwrap();
+
+        let mut req_no_aoi = request("sar-incomplete-noaoi", &sar_no_aoi_q);
+        req_no_aoi.batch.candidates = make_sar_items(250, "NOAOI");
+        req_no_aoi.batch.search_stats = req_aoi.batch.search_stats.clone();
+        store
+            .save_search_batch_with_sar_cache(&req_no_aoi, &sar_no_aoi_key, now_epoch, false)
+            .unwrap();
+
+        let mut req_small_complete = request("sar-small-complete-aoi", &sar_complete_small_q);
+        req_small_complete.batch.candidates = make_sar_items(42, "SMALL");
+        req_small_complete.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: Some(42),
+            fetched_record_count: Some(42),
+            mapped_record_count: Some(42),
+            provider_returned_count: 42,
+            frozen_candidate_count: 42,
+            truncated: false,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(
+                &req_small_complete,
+                &sar_complete_small_key,
+                now_epoch,
+                true,
+            )
+            .unwrap();
+
+        let mut req_2000 = request("sar-incomplete-2000-aoi", &sar_incomplete_2000_q);
+        req_2000.batch.candidates = make_sar_items(2_000, "FULL2K");
+        req_2000.batch.search_stats = Some(FrozenSearchStats {
+            matched_count: None,
+            fetched_record_count: Some(2_000),
+            mapped_record_count: Some(2_000),
+            provider_returned_count: 2_000,
+            frozen_candidate_count: 2_000,
+            truncated: true,
+            source_attempts: vec![],
+            source: "ASF".to_owned(),
+        });
+        store
+            .save_search_batch_with_sar_cache(&req_2000, &sar_incomplete_2000_key, now_epoch, false)
+            .unwrap();
+    }
+
+    let store = TaskStore::open(database.path()).unwrap();
+
+    // Even with scalar/malformed-AOI complete=1 siblings present, Phase 1+2 scan still finds good-s2-wide.
+    let mut s2_narrow = s2_wide.clone();
+    s2_narrow
+        .filters
+        .insert("cloud_cover_lte".to_owned(), json!(20.0));
+    let s2_hit = store
+        .load_catalog_cache_hit(&s2_narrow, 1_010, 60)
+        .unwrap()
+        .expect("good S2 superset survives malformed sibling rows");
+    assert!(s2_hit.reused_from_superset);
+    assert_eq!(s2_hit.batch.candidates[0].item_id, "S2A-OK");
+
+    // Incomplete 250-item exact-key AOI batch must Miss under continuation cap 2000 (not prematurely Reuse at 250).
+    let aoi_decision = store
+        .load_sar_cache_decision_with_candidate_limit(&sar_aoi_q, 1_010, 60, Some(2_000))
+        .unwrap();
+    assert!(
+        matches!(aoi_decision, StoreSarCacheDecision::Miss),
+        "incomplete exact-key AOI batch must not Reuse at 250 under cap 2000: {aoi_decision:?}"
+    );
+
+    // Incomplete 250-item exact-key no-AOI batch asks Incremental for missing 1750 items under cap 2000.
+    let no_aoi_decision = store
+        .load_sar_cache_decision_with_candidate_limit(&sar_no_aoi_q, 1_010, 60, Some(2_000))
+        .unwrap();
+    assert!(
+        matches!(
+            no_aoi_decision,
+            StoreSarCacheDecision::Incremental {
+                missing_results: 1_750,
+                ..
+            }
+        ),
+        "incomplete exact-key no-AOI batch must request 1750 more under cap 2000: {no_aoi_decision:?}"
+    );
+
+    // Complete 42-item AOI row still Reuse under cap=2000 without breaking key identity.
+    let complete_small_decision = store
+        .load_sar_cache_decision_with_candidate_limit(&sar_complete_small_q, 1_010, 60, Some(2_000))
+        .unwrap();
+    assert!(matches!(
+        complete_small_decision,
+        StoreSarCacheDecision::Reuse { .. }
+    ));
+
+    // Incomplete 2000-item AOI row (>= cap) still Reuse under cap=2000 without breaking key identity.
+    let incomplete_2000_decision = store
+        .load_sar_cache_decision_with_candidate_limit(
+            &sar_incomplete_2000_q,
+            1_010,
+            60,
+            Some(2_000),
+        )
+        .unwrap();
+    assert!(matches!(
+        incomplete_2000_decision,
+        StoreSarCacheDecision::Reuse { .. }
+    ));
+}
