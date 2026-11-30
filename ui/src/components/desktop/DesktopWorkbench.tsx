@@ -10752,15 +10752,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             open={updateDialogOpen}
             update={availableTitlebarUpdate}
             downloading={updateInstallBusy}
-            statusMessage={
-              updateInstallStatus &&
-              (!updateInstallStatus.version ||
-                !availableTitlebarUpdate?.latest_version ||
-                normalizeVersionTag(updateInstallStatus.version) ===
-                  normalizeVersionTag(availableTitlebarUpdate.latest_version))
-                ? updateInstallStatus
-                : null
-            }
+            statusMessage={updateInstallStatus}
             onStartDownload={startAppUpdateInstall}
             onClose={() => setUpdateDialogOpen(false)}
             onSkipVersion={(ver) => {

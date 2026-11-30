@@ -4173,21 +4173,24 @@ fn proxy_policy_from_network_settings(
             let raw = settings.proxy_url.trim();
             if let Ok(url) = reqwest::Url::parse(raw) {
                 if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
-                    if let Ok(manual) = insar_core::ManualProxy::new(host, port) {
+                    if let Ok(manual) =
+                        insar_core::ManualProxy::new_with_scheme(url.scheme(), host, port)
+                    {
                         return insar_core::ProxyPolicy::Manual(manual);
                     }
                 }
             }
-            let authority = raw
-                .strip_prefix("http://")
-                .or_else(|| raw.strip_prefix("https://"))
-                .unwrap_or(raw)
-                .split('/')
-                .next()
-                .unwrap_or("");
+            let (scheme, authority) = if let Some(rest) = raw.strip_prefix("https://") {
+                ("https", rest.split('/').next().unwrap_or(""))
+            } else if let Some(rest) = raw.strip_prefix("http://") {
+                ("http", rest.split('/').next().unwrap_or(""))
+            } else {
+                ("http", raw.split('/').next().unwrap_or(""))
+            };
             if let Some((host, port_str)) = authority.rsplit_once(':') {
                 if let Ok(port) = port_str.parse::<u16>() {
-                    if let Ok(manual) = insar_core::ManualProxy::new(host, port) {
+                    if let Ok(manual) = insar_core::ManualProxy::new_with_scheme(scheme, host, port)
+                    {
                         return insar_core::ProxyPolicy::Manual(manual);
                     }
                 }

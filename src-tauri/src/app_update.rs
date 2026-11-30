@@ -15,6 +15,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -442,12 +446,19 @@ fn matches_no_proxy(no_proxy_raw: &str, host: &str, port: u16) -> bool {
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvProxyDecision {
+    Use(String),
+    Bypass,
+    Unset,
+}
+
 fn resolve_applicable_env_proxy_with_lookup<F>(
     scheme: &str,
     host: &str,
     port: u16,
     mut lookup: F,
-) -> Option<String>
+) -> EnvProxyDecision
 where
     F: FnMut(&str) -> Option<String>,
 {
@@ -455,7 +466,7 @@ where
         .or_else(|| lookup("no_proxy"))
         .unwrap_or_default();
     if !no_proxy.trim().is_empty() && matches_no_proxy(&no_proxy, host, port) {
-        return None;
+        return EnvProxyDecision::Bypass;
     }
     let keys: &[&str] = if scheme.eq_ignore_ascii_case("https") {
         &[
@@ -473,11 +484,11 @@ where
         if let Some(val) = lookup(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+                return EnvProxyDecision::Use(trimmed.to_owned());
             }
         }
     }
-    None
+    EnvProxyDecision::Unset
 }
 
 fn validate_proxy_url_scheme_and_host(raw: &str) -> Result<String, String> {
@@ -496,7 +507,7 @@ fn validate_proxy_url_scheme_and_host(raw: &str) -> Result<String, String> {
     };
     let parsed = reqwest::Url::parse(&normalized).map_err(|e| format!("代理地址无效: {e}"))?;
     let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+    if !matches!(scheme.as_str(), "http" | "https") {
         return Err(format!("不支持的代理协议: {scheme}"));
     }
     let host = parsed
@@ -520,9 +531,6 @@ fn parse_macos_scutil_proxy_output(raw: &str, host: &str, port: u16) -> Option<S
     let mut https_enable = false;
     let mut https_host = String::new();
     let mut https_port = String::new();
-    let mut socks_enable = false;
-    let mut socks_host = String::new();
-    let mut socks_port = String::new();
     let mut in_exceptions = false;
     let mut exceptions: Vec<String> = Vec::new();
 
@@ -557,9 +565,6 @@ fn parse_macos_scutil_proxy_output(raw: &str, host: &str, port: u16) -> Option<S
             "HTTPSEnable" => https_enable = val == "1",
             "HTTPSProxy" => https_host = val.to_owned(),
             "HTTPSPort" => https_port = val.to_owned(),
-            "SOCKSEnable" => socks_enable = val == "1",
-            "SOCKSProxy" => socks_host = val.to_owned(),
-            "SOCKSPort" => socks_port = val.to_owned(),
             _ => {}
         }
     }
@@ -573,9 +578,6 @@ fn parse_macos_scutil_proxy_output(raw: &str, host: &str, port: u16) -> Option<S
     }
     if http_enable && !http_host.is_empty() && !http_port.is_empty() {
         return Some(format!("http://{http_host}:{http_port}"));
-    }
-    if socks_enable && !socks_host.is_empty() && !socks_port.is_empty() {
-        return Some(format!("socks5h://{socks_host}:{socks_port}"));
     }
     None
 }
@@ -641,16 +643,14 @@ fn parse_windows_registry_proxy_output(
         }
     }
     let want_key = if scheme.eq_ignore_ascii_case("https") {
-        ["https", "http", "socks"]
+        ["https", "http"]
     } else {
-        ["http", "https", "socks"]
+        ["http", "https"]
     };
     for k in want_key {
         if let Some(addr) = scheme_map.get(k) {
             return Some(if addr.contains("://") {
                 addr.clone()
-            } else if k == "socks" {
-                format!("socks5h://{addr}")
             } else {
                 format!("http://{addr}")
             });
@@ -823,13 +823,18 @@ fn build_pinned_client_for_hop(
                 }
             }
             NetworkProxyMode::Auto => {
-                let detected_proxy = resolve_applicable_env_proxy_with_lookup(
+                let detected_proxy = match resolve_applicable_env_proxy_with_lookup(
                     &hop.scheme,
                     &hop.host,
                     hop.port,
                     |k| std::env::var(k).ok(),
-                )
-                .or_else(|| resolve_os_system_proxy(&hop.scheme, &hop.host, hop.port));
+                ) {
+                    EnvProxyDecision::Use(raw) => Some(raw),
+                    EnvProxyDecision::Bypass => None,
+                    EnvProxyDecision::Unset => {
+                        resolve_os_system_proxy(&hop.scheme, &hop.host, hop.port)
+                    }
+                };
                 if let Some(raw) = detected_proxy {
                     let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
                     proxy_override = Some(
@@ -1547,60 +1552,66 @@ fn ensure_not_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn is_recognized_pe_overlay(overlay: &[u8]) -> bool {
-    if overlay.len() < 16 {
+fn is_recognized_pe_overlay(overlay_head: &[u8], full_overlay_len: u64) -> bool {
+    if overlay_head.len() < 16 || full_overlay_len < overlay_head.len() as u64 {
         return false;
     }
-    let scan_len = overlay.len().min(64 * 1024);
-    let head = &overlay[..scan_len];
+    let scan_len = overlay_head.len().min(64 * 1024);
+    let head = &overlay_head[..scan_len];
 
     // 1. NSIS FirstHeader: flags(4) + DEADBEEF(4) + "NullsoftInst"(12) + header_size(4) + archive_size(4)
-    for pos in 0..=head.len().saturating_sub(28) {
-        if &head[pos + 4..pos + 20] == b"\xEF\xBE\xAD\xDENullsoftInst" {
-            let hdr_size = u32::from_le_bytes([
-                head[pos + 20],
-                head[pos + 21],
-                head[pos + 22],
-                head[pos + 23],
-            ]) as usize;
-            let archive_size = u32::from_le_bytes([
-                head[pos + 24],
-                head[pos + 25],
-                head[pos + 26],
-                head[pos + 27],
-            ]) as usize;
-            let remaining = overlay.len().saturating_sub(pos);
-            if hdr_size >= 28 && archive_size >= hdr_size && archive_size <= remaining {
-                return true;
+    if head.len() >= 28 {
+        for pos in 0..=(head.len() - 28) {
+            if &head[pos + 4..pos + 20] == b"\xEF\xBE\xAD\xDENullsoftInst" {
+                let hdr_size = u32::from_le_bytes([
+                    head[pos + 20],
+                    head[pos + 21],
+                    head[pos + 22],
+                    head[pos + 23],
+                ]) as u64;
+                let archive_size = u32::from_le_bytes([
+                    head[pos + 24],
+                    head[pos + 25],
+                    head[pos + 26],
+                    head[pos + 27],
+                ]) as u64;
+                let remaining = full_overlay_len.saturating_sub(pos as u64);
+                if hdr_size >= 28 && archive_size >= hdr_size && archive_size <= remaining {
+                    return true;
+                }
             }
         }
     }
 
     // 2. Microsoft Cabinet ("MSCF") SFX overlay
-    if overlay.len() >= 36 && &overlay[0..4] == b"MSCF" {
-        let cb_cabinet =
-            u32::from_le_bytes([overlay[8], overlay[9], overlay[10], overlay[11]]) as usize;
-        if cb_cabinet >= 36 && cb_cabinet <= overlay.len() {
+    if overlay_head.len() >= 36 && &overlay_head[0..4] == b"MSCF" {
+        let cb_cabinet = u32::from_le_bytes([
+            overlay_head[8],
+            overlay_head[9],
+            overlay_head[10],
+            overlay_head[11],
+        ]) as u64;
+        if cb_cabinet >= 36 && cb_cabinet <= full_overlay_len {
             return true;
         }
     }
 
     // 3. 7-Zip SFX ("7z\xBC\xAF\x27\x1C") header
-    if overlay.len() >= 32 && overlay[0..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
-        let next_hdr_off = u64::from_le_bytes(overlay[12..20].try_into().unwrap_or([0; 8]));
-        let next_hdr_sz = u64::from_le_bytes(overlay[20..28].try_into().unwrap_or([0; 8]));
+    if overlay_head.len() >= 32 && overlay_head[0..6] == [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+        let next_hdr_off = u64::from_le_bytes(overlay_head[12..20].try_into().unwrap_or([0; 8]));
+        let next_hdr_sz = u64::from_le_bytes(overlay_head[20..28].try_into().unwrap_or([0; 8]));
         if next_hdr_sz > 0
             && 32u64
                 .checked_add(next_hdr_off)
                 .and_then(|v| v.checked_add(next_hdr_sz))
-                .is_some_and(|end| end <= overlay.len() as u64)
+                .is_some_and(|end| end <= full_overlay_len)
         {
             return true;
         }
     }
 
     // 4. ZIP self-extractor overlay
-    if overlay.len() >= 30 && &overlay[0..4] == b"PK\x03\x04" {
+    if overlay_head.len() >= 30 && &overlay_head[0..4] == b"PK\x03\x04" {
         return true;
     }
 
@@ -1778,7 +1789,7 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     }
 
     // Validate ALL DataDirectory entries (Security table uses file offsets; all others use RVAs inside sections/image)
-    let mut cert_table_start: Option<u64> = None;
+    let mut cert_table: Option<(u64, u64)> = None;
     for dir_idx in 0..num_rva_sizes {
         let dir_off = dirs_off + dir_idx * 8;
         let dir_rva = u32::from_le_bytes([
@@ -1805,7 +1816,7 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
             {
                 return Err("INSTALLER_INVALID_EXE: PE 数字签名表偏移或长度越界".to_owned());
             }
-            cert_table_start = Some(dir_rva);
+            cert_table = Some((dir_rva, dir_size));
         } else {
             if dir_size == 0 || dir_rva == 0 {
                 return Err("INSTALLER_INVALID_EXE: PE 数据目录包含残缺 RVA/Size".to_owned());
@@ -1825,21 +1836,58 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
         }
     }
 
+    if let Some((cert_off, cert_size)) = cert_table {
+        let mut pos = 0u64;
+        let mut cert_count = 0usize;
+        while pos < cert_size {
+            if cert_size - pos < 8 {
+                return Err("INSTALLER_INVALID_EXE: PE WIN_CERTIFICATE 记录头截断".to_owned());
+            }
+            f.seek(SeekFrom::Start(cert_off + pos))
+                .map_err(|_| "INSTALLER_INVALID_EXE: 定位 PE 数字签名记录失败".to_owned())?;
+            let mut wh = [0u8; 8];
+            f.read_exact(&mut wh)
+                .map_err(|_| "INSTALLER_INVALID_EXE: 读取 PE 数字签名记录失败".to_owned())?;
+            let dw_len = u32::from_le_bytes([wh[0], wh[1], wh[2], wh[3]]) as u64;
+            let w_rev = u16::from_le_bytes([wh[4], wh[5]]);
+            let w_type = u16::from_le_bytes([wh[6], wh[7]]);
+            if dw_len < 8
+                || pos.checked_add(dw_len).is_none_or(|end| end > cert_size)
+                || !matches!(w_rev, 0x0100 | 0x0200)
+                || !matches!(w_type, 1..=4)
+            {
+                return Err(
+                    "INSTALLER_INVALID_EXE: PE WIN_CERTIFICATE 记录结构或边界非法".to_owned(),
+                );
+            }
+            cert_count += 1;
+            if cert_count > 64 {
+                return Err("INSTALLER_INVALID_EXE: PE WIN_CERTIFICATE 记录数量异常".to_owned());
+            }
+            let aligned_len = (dw_len + 7) & !7;
+            pos = pos.saturating_add(aligned_len);
+        }
+        if cert_count == 0 {
+            return Err("INSTALLER_INVALID_EXE: PE 数字签名表未包含有效证书记录".to_owned());
+        }
+    }
+
     // Validate appended installer overlay (NSIS / CAB / 7z / ZIP / Inno) after section data
-    let overlay_end = match cert_table_start {
-        Some(cert_off) if cert_off >= max_raw_end => cert_off,
+    let overlay_end = match cert_table {
+        Some((cert_off, _)) if cert_off >= max_raw_end => cert_off,
         _ => file_len,
     };
     if overlay_end <= max_raw_end {
         return Err("INSTALLER_INVALID_EXE: .exe 安装包缺少安装载荷附加区 (overlay)".to_owned());
     }
-    let overlay_len = (overlay_end - max_raw_end).min(2 * 1024 * 1024) as usize;
+    let full_overlay_len = overlay_end - max_raw_end;
+    let overlay_head_len = full_overlay_len.min(64 * 1024) as usize;
     f.seek(SeekFrom::Start(max_raw_end))
         .map_err(|_| "INSTALLER_INVALID_EXE: 定位安装包附加区失败".to_owned())?;
-    let mut overlay_head = vec![0u8; overlay_len];
+    let mut overlay_head = vec![0u8; overlay_head_len];
     f.read_exact(&mut overlay_head)
         .map_err(|_| "INSTALLER_INVALID_EXE: 读取安装包附加区失败".to_owned())?;
-    if !is_recognized_pe_overlay(&overlay_head) {
+    if !is_recognized_pe_overlay(&overlay_head, full_overlay_len) {
         return Err("INSTALLER_INVALID_EXE: .exe 附加区非有效安装程序载荷结构".to_owned());
     }
 
@@ -2018,6 +2066,7 @@ fn validate_msi_cfb_structure(f: &mut File, file_len: u64) -> Result<(), String>
     let mut columns_stream: Option<(PathBuf, u64)> = None;
     let mut pool_stream: Option<(PathBuf, u64)> = None;
     let mut strdata_stream: Option<(PathBuf, u64)> = None;
+    let mut other_streams: Vec<(PathBuf, u64)> = Vec::new();
 
     for entry in comp.walk() {
         if !entry.is_stream() {
@@ -2028,7 +2077,8 @@ fn validate_msi_cfb_structure(f: &mut File, file_len: u64) -> Result<(), String>
             "_Columns" => columns_stream = Some((entry.path().to_path_buf(), entry.len())),
             "_StringPool" => pool_stream = Some((entry.path().to_path_buf(), entry.len())),
             "_StringData" => strdata_stream = Some((entry.path().to_path_buf(), entry.len())),
-            _ => {}
+            "\u{0005}SummaryInformation" => {}
+            _ => other_streams.push((entry.path().to_path_buf(), entry.len())),
         }
     }
 
@@ -2070,33 +2120,62 @@ fn validate_msi_cfb_structure(f: &mut File, file_len: u64) -> Result<(), String>
         "_StringData",
     )?;
 
-    // Validate _StringPool header (4B codepage/flags) + 4B records within _StringData
+    for (stream_path, decl_len) in other_streams {
+        if decl_len > file_len {
+            return Err("INSTALLER_INVALID_MSI: 附属 CFB 流声明长度超出文件边界".to_owned());
+        }
+        let mut s = comp
+            .open_stream(&stream_path)
+            .map_err(|_| "INSTALLER_INVALID_MSI: 打开附属 CFB 流失败".to_owned())?;
+        if s.len() != decl_len {
+            return Err("INSTALLER_INVALID_MSI: 附属 CFB 流实际长度与目录声明不符".to_owned());
+        }
+        let copied = std::io::copy(&mut s, &mut std::io::sink())
+            .map_err(|_| "INSTALLER_INVALID_MSI: 读取附属 CFB 流失败或 FAT 链截断".to_owned())?;
+        if copied != decl_len {
+            return Err("INSTALLER_INVALID_MSI: 附属 CFB 流存在截断".to_owned());
+        }
+    }
+
+    // Validate _StringPool header (2B codepage + 2B flags where bit 0x8000 => 3-byte string refs) + 4B records
     if pool_buf.len() < 8 || (pool_buf.len() % 4) != 0 {
         return Err("INSTALLER_INVALID_MSI: _StringPool 结构或长度非法".to_owned());
     }
+    let header_flags = u16::from_le_bytes([pool_buf[2], pool_buf[3]]);
+    let str_ref_width = if (header_flags & 0x8000) != 0 {
+        3usize
+    } else {
+        2usize
+    };
     let mut total_str_bytes = 0usize;
     let mut pool_entries = 0usize;
     let mut off = 4usize;
     while off + 4 <= pool_buf.len() {
-        let len_or_lo = u16::from_le_bytes([pool_buf[off], pool_buf[off + 1]]) as usize;
+        let s_len_16 = u16::from_le_bytes([pool_buf[off], pool_buf[off + 1]]) as usize;
         let refs = u16::from_le_bytes([pool_buf[off + 2], pool_buf[off + 3]]);
-        off += 4;
-        pool_entries += 1;
-        if len_or_lo == 0 && refs == 0 {
-            continue;
-        }
-        let s_len = if (len_or_lo & 0x8000) != 0 {
-            // Extended >32KB / MSI 4-byte length slot
-            if off + 4 > pool_buf.len() {
-                return Err("INSTALLER_INVALID_MSI: _StringPool 扩展字符串头截断".to_owned());
-            }
-            let hi =
-                u32::from_le_bytes(pool_buf[off..off + 4].try_into().unwrap_or([0; 4])) as usize;
+        if s_len_16 == 0 && refs == 0 {
             off += 4;
             pool_entries += 1;
-            hi
+            continue;
+        }
+        let s_len = if s_len_16 == 0 {
+            // Extended MSI string (>64KB): lo=0, hi=refs; next 4 bytes hold full u32 byte length (occupies 2 slots).
+            if off + 8 > pool_buf.len() {
+                return Err("INSTALLER_INVALID_MSI: _StringPool 扩展字符串头截断".to_owned());
+            }
+            let ext_len =
+                u32::from_le_bytes(pool_buf[off + 4..off + 8].try_into().unwrap_or([0; 4]))
+                    as usize;
+            if ext_len == 0 {
+                return Err("INSTALLER_INVALID_MSI: _StringPool 扩展字符串长度为 0".to_owned());
+            }
+            off += 8;
+            pool_entries += 2;
+            ext_len
         } else {
-            len_or_lo & 0x7FFF
+            off += 4;
+            pool_entries += 1;
+            s_len_16
         };
         total_str_bytes = total_str_bytes
             .checked_add(s_len)
@@ -2106,28 +2185,51 @@ fn validate_msi_cfb_structure(f: &mut File, file_len: u64) -> Result<(), String>
         return Err("INSTALLER_INVALID_MSI: _StringPool 与 _StringData 长度不匹配".to_owned());
     }
 
-    // Validate _Tables (2-byte valid string pool indices) and _Columns (8-byte column definitions)
-    if tables_buf.len() < 2 || (tables_buf.len() % 2) != 0 {
+    let read_msi_ref = |buf: &[u8], pos: usize| -> usize {
+        let b0 = buf[pos] as usize;
+        let b1 = (buf[pos + 1] as usize) << 8;
+        let b2 = if str_ref_width == 3 {
+            (buf[pos + 2] as usize) << 16
+        } else {
+            0
+        };
+        b0 | b1 | b2
+    };
+
+    // Validate _Tables (string pool refs of width `str_ref_width`)
+    if tables_buf.len() < str_ref_width || (tables_buf.len() % str_ref_width) != 0 {
         return Err("INSTALLER_INVALID_MSI: _Tables 表目录为空或结构非法".to_owned());
     }
-    for tbl_entry in tables_buf.chunks_exact(2) {
-        let pool_idx = u16::from_le_bytes([tbl_entry[0], tbl_entry[1]]) as usize;
+    for tbl_idx_pos in (0..tables_buf.len()).step_by(str_ref_width) {
+        let pool_idx = read_msi_ref(&tables_buf, tbl_idx_pos);
         if pool_idx == 0 || pool_idx > pool_entries {
             return Err("INSTALLER_INVALID_MSI: _Tables 包含越界的字符串池索引".to_owned());
         }
     }
-    if columns_buf.len() < 8 || (columns_buf.len() % 8) != 0 {
+
+    // Validate columnar _Columns stream: [Table col (N*w), Number col (N*2), Name col (N*w), Type col (N*2)]
+    let row_stride = 2 * str_ref_width + 4;
+    if columns_buf.len() < row_stride || (columns_buf.len() % row_stride) != 0 {
         return Err("INSTALLER_INVALID_MSI: _Columns 表列定义为空或结构非法".to_owned());
     }
-    for col_entry in columns_buf.chunks_exact(8) {
-        let tbl_idx = u16::from_le_bytes([col_entry[0], col_entry[1]]) as usize;
-        let col_name_idx = u16::from_le_bytes([col_entry[4], col_entry[5]]) as usize;
+    let nrows = columns_buf.len() / row_stride;
+    let col0_off = 0usize;
+    let col1_off = nrows * str_ref_width;
+    let col2_off = col1_off + nrows * 2;
+    for r in 0..nrows {
+        let tbl_idx = read_msi_ref(&columns_buf, col0_off + r * str_ref_width);
+        let col_num = u16::from_le_bytes([
+            columns_buf[col1_off + r * 2],
+            columns_buf[col1_off + r * 2 + 1],
+        ]);
+        let col_name_idx = read_msi_ref(&columns_buf, col2_off + r * str_ref_width);
         if tbl_idx == 0
             || tbl_idx > pool_entries
             || col_name_idx == 0
             || col_name_idx > pool_entries
+            || (col_num & 0x7FFF) == 0
         {
-            return Err("INSTALLER_INVALID_MSI: _Columns 包含越界的表/列名索引".to_owned());
+            return Err("INSTALLER_INVALID_MSI: _Columns 列式表包含越界索引或非法列号".to_owned());
         }
     }
 
@@ -2153,6 +2255,7 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
     let data_fork_len = u64::from_be_bytes(koly[32..40].try_into().unwrap_or([0; 8]));
     let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap_or([0; 8]));
     let xml_len = u64::from_be_bytes(koly[224..232].try_into().unwrap_or([0; 8]));
+    let koly_sector_count = u64::from_be_bytes(koly[492..500].try_into().unwrap_or([0; 8]));
 
     if version != 4
         || header_size != 512
@@ -2201,13 +2304,23 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
                 return Err("INSTALLER_INVALID_DMG: blkx Data 缺少有效 mish 块头".to_owned());
             }
             let mish_version = u32::from_be_bytes(mish_bytes[4..8].try_into().unwrap_or([0; 4]));
+            let mish_start_sector =
+                u64::from_be_bytes(mish_bytes[8..16].try_into().unwrap_or([0; 8]));
             let mish_sector_count =
                 u64::from_be_bytes(mish_bytes[16..24].try_into().unwrap_or([0; 8]));
             let mish_data_offset =
                 u64::from_be_bytes(mish_bytes[24..32].try_into().unwrap_or([0; 8]));
-            if mish_version != 1 || mish_sector_count == 0 || mish_data_offset > data_fork_len {
+            if mish_version != 1
+                || mish_sector_count == 0
+                || mish_data_offset > data_fork_len
+                || (koly_sector_count > 0
+                    && mish_start_sector
+                        .checked_add(mish_sector_count)
+                        .is_none_or(|end| end > koly_sector_count))
+            {
                 return Err(
-                    "INSTALLER_INVALID_DMG: mish 头版本、扇区数或 DataFork 基址偏移非法".to_owned(),
+                    "INSTALLER_INVALID_DMG: mish 头版本、扇区范围或 DataFork 基址偏移非法"
+                        .to_owned(),
                 );
             }
             let num_chunks = u32::from_be_bytes([
@@ -2288,6 +2401,15 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
                         "INSTALLER_INVALID_DMG: mish 压缩或原始数据块缺少有效字节长度".to_owned(),
                     );
                 }
+                if entry_type == 0x0000_0001
+                    && sector_cnt
+                        .checked_mul(512)
+                        .is_none_or(|expected_raw| comp_len != expected_raw)
+                {
+                    return Err(
+                        "INSTALLER_INVALID_DMG: mish 原始数据块字节长度与扇区数不匹配".to_owned(),
+                    );
+                }
 
                 if comp_len > 0 {
                     let in_fork_end = mish_data_offset
@@ -2336,7 +2458,9 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
     let cksum_alg = u32::from_be_bytes(hdr[24..28].try_into().unwrap_or([0; 4]));
     let (expected_style, expected_cksum_len) = match cksum_alg {
         1 => ("sha1", 20u64),
-        2 => ("md5", 16u64),
+        2 => {
+            return Err("INSTALLER_INVALID_PKG: 拒绝不安全的 XAR MD5 校验算法".to_owned());
+        }
         3 => ("sha256", 32u64),
         4 => ("sha512", 64u64),
         _ => {
@@ -2392,6 +2516,8 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
     let mut cur_data_offset: Option<u64> = None;
     let mut cur_data_length: Option<u64> = None;
     let mut cur_data_size: Option<u64> = None;
+    let mut cksum_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut data_ranges: Vec<(u64, u64)> = Vec::new();
     let mut valid_installer_file_count = 0usize;
     let mut text_buf = String::new();
 
@@ -2478,26 +2604,41 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
                     let abs_off = heap_start.checked_add(off).ok_or_else(|| {
                         "INSTALLER_INVALID_PKG: XAR <checksum> 偏移溢出".to_owned()
                     })?;
+                    let cksum_end = off.checked_add(sz).ok_or_else(|| {
+                        "INSTALLER_INVALID_PKG: XAR <checksum> 偏移溢出".to_owned()
+                    })?;
                     if abs_off.checked_add(sz).is_none_or(|end| end > file_len) {
                         return Err(
                             "INSTALLER_INVALID_PKG: XAR <checksum> heap 范围越界".to_owned()
                         );
                     }
-                    if cksum_alg == 3 {
-                        f.seek(SeekFrom::Start(abs_off)).map_err(|_| {
-                            "INSTALLER_INVALID_PKG: 定位 XAR TOC 摘要失败".to_owned()
-                        })?;
-                        let mut stored = [0u8; 32];
-                        f.read_exact(&mut stored).map_err(|_| {
-                            "INSTALLER_INVALID_PKG: 读取 XAR TOC 摘要失败".to_owned()
-                        })?;
-                        let computed = Sha256::digest(&comp_buf);
-                        if stored != computed.as_slice() {
-                            return Err(
-                                "INSTALLER_INVALID_PKG: XAR TOC SHA-256 摘要校验失败".to_owned()
+                    f.seek(SeekFrom::Start(abs_off))
+                        .map_err(|_| "INSTALLER_INVALID_PKG: 定位 XAR TOC 摘要失败".to_owned())?;
+                    let mut stored = vec![0u8; sz as usize];
+                    f.read_exact(&mut stored)
+                        .map_err(|_| "INSTALLER_INVALID_PKG: 读取 XAR TOC 摘要失败".to_owned())?;
+                    let digest_matches = match cksum_alg {
+                        1 => {
+                            let computed = ring::digest::digest(
+                                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                                &comp_buf,
                             );
+                            stored.as_slice() == computed.as_ref()
                         }
+                        3 => {
+                            let computed = Sha256::digest(&comp_buf);
+                            stored.as_slice() == computed.as_slice()
+                        }
+                        4 => {
+                            let computed = ring::digest::digest(&ring::digest::SHA512, &comp_buf);
+                            stored.as_slice() == computed.as_ref()
+                        }
+                        _ => false,
+                    };
+                    if !digest_matches {
+                        return Err("INSTALLER_INVALID_PKG: XAR TOC 摘要校验失败".to_owned());
                     }
+                    cksum_ranges.push((off, cksum_end));
                     valid_checksum_block = true;
                 } else if stack.last().is_some_and(|p| p == "file") {
                     if tag == "name" {
@@ -2526,9 +2667,11 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
                                     .to_owned(),
                             );
                         }
+                        let data_end = off.checked_add(len).ok_or_else(|| {
+                            "INSTALLER_INVALID_PKG: XAR <data> heap 偏移溢出".to_owned()
+                        })?;
                         if heap_start
-                            .checked_add(off)
-                            .and_then(|s| s.checked_add(len))
+                            .checked_add(data_end)
                             .is_none_or(|end| end > file_len)
                         {
                             return Err(
@@ -2536,6 +2679,7 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
                                     .to_owned(),
                             );
                         }
+                        data_ranges.push((off, data_end));
                         cur_file_has_data = true;
                     }
                 } else if stack.len() >= 2
@@ -2591,6 +2735,16 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
         }
     }
 
+    for &(c_off, c_end) in &cksum_ranges {
+        for &(d_off, d_end) in &data_ranges {
+            if d_off < c_end && c_off < d_end {
+                return Err(
+                    "INSTALLER_INVALID_PKG: XAR <file>/<data> 与 <checksum> 堆区域重叠".to_owned(),
+                );
+            }
+        }
+    }
+
     if !stack.is_empty()
         || !root_xar_seen
         || !toc_seen
@@ -2623,7 +2777,17 @@ fn validate_installer_binary_structure(
     }
 }
 
-fn spawn_os_installer(path: &Path, asset_name: &str) -> Result<bool, String> {
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn fchdir(fd: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
+fn spawn_os_installer(
+    path: &Path,
+    asset_name: &str,
+    #[cfg(unix)] stage_dir_fd: &File,
+    #[cfg(unix)] expected_stage_dev_ino: (u64, u64),
+) -> Result<bool, String> {
     if std::env::var("EOSTAGE_DISABLE_INSTALLER_LAUNCH")
         .ok()
         .as_deref()
@@ -2635,8 +2799,35 @@ fn spawn_os_installer(path: &Path, asset_name: &str) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg(path)
+            let dir_meta = stage_dir_fd
+                .metadata()
+                .map_err(|e| format!("校验发布暂存目录句柄失败: {e}"))?;
+            if !dir_meta.is_dir()
+                || (dir_meta.dev(), dir_meta.ino()) != expected_stage_dev_ino
+                || (dir_meta.permissions().mode() & 0o222) != 0
+            {
+                return Err(
+                    "UPDATE_POST_PUBLISH_MISMATCH: 启动前暂存目录句柄节点或权限异常".to_owned(),
+                );
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+                .ok_or_else(|| "UPDATE_POST_PUBLISH_MISMATCH: 发布文件名无效".to_owned())?;
+            let raw_dir_fd = stage_dir_fd.as_raw_fd();
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            cmd.arg(format!("./{file_name}"));
+            // Anchor child working directory to the verified 0o500 stage_dir fd so parent dir swaps cannot redirect lookup.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if fchdir(raw_dir_fd) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let status = cmd
                 .status()
                 .map_err(|e| format!("启动 macOS 安装程序失败: {e}"))?;
             if !status.success() {
@@ -2662,6 +2853,8 @@ fn spawn_os_installer(path: &Path, asset_name: &str) -> Result<bool, String> {
             return Ok(true);
         }
     }
+    #[cfg(unix)]
+    let _ = (stage_dir_fd, expected_stage_dev_ino);
     let _ = (path, lower);
     Ok(false)
 }
@@ -2953,6 +3146,7 @@ fn download_and_apply_app_update_inner(
 
     struct StagedDownload {
         temp_path: PathBuf,
+        cleanup: TempFileCleanupGuard,
         #[cfg(unix)]
         temp_file: File,
         #[cfg(unix)]
@@ -2970,7 +3164,7 @@ fn download_and_apply_app_update_inner(
     let asset_name_w = asset_name.clone();
     let expected_sha_w = expected_sha256.clone();
 
-    let staged = run_with_hard_deadline(
+    let mut staged = run_with_hard_deadline(
         deadline,
         "UPDATE_DOWNLOAD_TIMEOUT",
         &dl_cancel,
@@ -2996,19 +3190,38 @@ fn download_and_apply_app_update_inner(
                 ));
             }
             reject_unexpected_encoding(&resp)?;
-            if let Some(ct) = resp
+            if let Some(ct_raw) = resp
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .map(str::to_ascii_lowercase)
             {
-                if ct.contains("text/html")
-                    || ct.contains("application/xhtml")
-                    || ct.contains("text/plain")
-                    || ct.contains("application/json")
+                let mime = ct_raw
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !mime.is_empty()
+                    && !matches!(
+                        mime.as_str(),
+                        "application/octet-stream"
+                            | "binary/octet-stream"
+                            | "application/x-apple-diskimage"
+                            | "application/x-newton-compatible-pkg"
+                            | "application/vnd.apple.installer+xml"
+                            | "application/x-msdownload"
+                            | "application/x-msi"
+                            | "application/x-dosexec"
+                            | "application/vnd.microsoft.portable-executable"
+                            | "application/x-executable"
+                            | "application/x-msdos-program"
+                            | "application/zip"
+                            | "application/x-zip-compressed"
+                            | "application/octet"
+                    )
                 {
                     return Err(format!(
-                        "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({ct})"
+                        "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({mime})"
                     ));
                 }
             }
@@ -3065,7 +3278,7 @@ fn download_and_apply_app_update_inner(
             let mut temp_file = temp_opts
                 .open(&temp_path)
                 .map_err(|e| format!("创建独占临时更新文件失败: {e}"))?;
-            let mut cleanup = TempFileCleanupGuard::new(temp_path.clone());
+            let cleanup = TempFileCleanupGuard::new(temp_path.clone());
 
             let mut hasher = Sha256::new();
             let mut written: u64 = 0;
@@ -3150,9 +3363,9 @@ fn download_and_apply_app_update_inner(
             if cancelled.load(Ordering::SeqCst) {
                 return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
             }
-            cleanup.disarm();
             Ok(StagedDownload {
                 temp_path,
+                cleanup,
                 #[cfg(unix)]
                 temp_file,
                 #[cfg(unix)]
@@ -3163,7 +3376,6 @@ fn download_and_apply_app_update_inner(
         },
     )?;
 
-    let mut cleanup = TempFileCleanupGuard::new(staged.temp_path.clone());
     ensure_not_symlink(&updates_dir)?;
     ensure_not_symlink(&stage_dir)?;
     ensure_not_symlink(&final_path)?;
@@ -3183,7 +3395,7 @@ fn download_and_apply_app_update_inner(
 
     // Keep `temp_file` open across rename on Unix so no external unlink/recreate can swap the inode.
     fs::rename(&staged.temp_path, &final_path).map_err(|e| format!("原子落盘安装包失败: {e}"))?;
-    cleanup.disarm();
+    staged.cleanup.disarm();
     #[cfg(windows)]
     win_ro_restore.disarm();
 
@@ -3198,6 +3410,28 @@ fn download_and_apply_app_update_inner(
         fs::set_permissions(&updates_dir, fs::Permissions::from_mode(0o500))
             .map_err(|e| format!("锁定更新根目录只读权限失败: {e}"))?;
         UpdatesDirUnlockGuard(Some(updates_dir.clone()))
+    };
+
+    #[cfg(unix)]
+    let (stage_dir_fd, stage_dev_ino) = {
+        let dir_fd =
+            File::open(&stage_dir).map_err(|e| format!("打开只读暂存目录句柄失败: {e}"))?;
+        let fd_meta = dir_fd
+            .metadata()
+            .map_err(|e| format!("读取暂存目录句柄属性失败: {e}"))?;
+        let path_meta = fs::symlink_metadata(&stage_dir)
+            .map_err(|e| format!("校验暂存目录路径属性失败: {e}"))?;
+        if path_meta.file_type().is_symlink()
+            || !fd_meta.is_dir()
+            || (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino())
+            || (fd_meta.permissions().mode() & 0o222) != 0
+        {
+            return Err(
+                "UPDATE_POST_PUBLISH_MISMATCH: 暂存目录在锁定期间发生替换或未锁定只读权限"
+                    .to_owned(),
+            );
+        }
+        (dir_fd, (fd_meta.dev(), fd_meta.ino()))
     };
 
     let locked_published = match verify_published_file_identity(
@@ -3216,6 +3450,7 @@ fn download_and_apply_app_update_inner(
             #[cfg(unix)]
             {
                 drop(staged.temp_file);
+                drop(stage_dir_fd);
                 let _ = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700));
             }
             remove_regular_file_if_present(&final_path);
@@ -3230,12 +3465,27 @@ fn download_and_apply_app_update_inner(
     };
     let should_launch = request.launch_after_download.unwrap_or(true);
     let launched = if should_launch {
-        let res = spawn_os_installer(&final_path, &asset_name);
+        let res = spawn_os_installer(
+            &final_path,
+            &asset_name,
+            #[cfg(unix)]
+            &stage_dir_fd,
+            #[cfg(unix)]
+            stage_dev_ino,
+        );
         #[cfg(unix)]
         if res.is_ok() {
+            let post_dir_meta = stage_dir_fd
+                .metadata()
+                .map_err(|e| format!("启动后复核暂存目录句柄失败: {e}"))?;
+            let post_stage_path_meta = fs::symlink_metadata(&stage_dir)
+                .map_err(|e| format!("启动后复核暂存目录路径失败: {e}"))?;
             let post_meta = fs::symlink_metadata(&final_path)
                 .map_err(|e| format!("启动后复核安装包属性失败: {e}"))?;
-            if (post_meta.dev(), post_meta.ino()) != staged.pre_dev_ino {
+            if (post_dir_meta.dev(), post_dir_meta.ino()) != stage_dev_ino
+                || (post_stage_path_meta.dev(), post_stage_path_meta.ino()) != stage_dev_ino
+                || (post_meta.dev(), post_meta.ino()) != staged.pre_dev_ino
+            {
                 drop(locked_published);
                 return Err("UPDATE_POST_PUBLISH_MISMATCH: 启动期间安装包路径发生替换".to_owned());
             }
@@ -3350,6 +3600,7 @@ mod tests {
         koly[32..40].copy_from_slice(&(data_fork.len() as u64).to_be_bytes());
         koly[216..224].copy_from_slice(&(data_fork.len() as u64).to_be_bytes());
         koly[224..232].copy_from_slice(&(xml.len() as u64).to_be_bytes());
+        koly[492..500].copy_from_slice(&1u64.to_be_bytes()); // sectorCount = 1
         dmg.extend_from_slice(&koly);
         dmg
     }
@@ -3475,21 +3726,31 @@ mod tests {
         }
         let s1 = b"Property";
         let s2 = b"Name";
-        // _StringPool: 4B header + 2 entries (len=8, refs=1) and (len=4, refs=1)
-        let mut pool = vec![0u8; 12];
+        let s3 = b"Value";
+        // _StringPool: 4B header + 3 entries (len=8,4,5; refs=1)
+        let mut pool = vec![0u8; 16];
         pool[4..6].copy_from_slice(&(s1.len() as u16).to_le_bytes());
         pool[6..8].copy_from_slice(&1u16.to_le_bytes());
         pool[8..10].copy_from_slice(&(s2.len() as u16).to_le_bytes());
         pool[10..12].copy_from_slice(&1u16.to_le_bytes());
+        pool[12..14].copy_from_slice(&(s3.len() as u16).to_le_bytes());
+        pool[14..16].copy_from_slice(&1u16.to_le_bytes());
         let mut str_data = Vec::new();
         str_data.extend_from_slice(s1);
         str_data.extend_from_slice(s2);
+        str_data.extend_from_slice(s3);
 
         let tables = 1u16.to_le_bytes().to_vec();
-        let mut columns = [0u8; 8];
-        columns[0..2].copy_from_slice(&1u16.to_le_bytes()); // table idx = 1
-        columns[2..4].copy_from_slice(&1u16.to_le_bytes()); // col num = 1
-        columns[4..6].copy_from_slice(&2u16.to_le_bytes()); // col name idx = 2
+        // Columnar _Columns (2 rows): [Table col (4B), Number col (4B), Name col (4B), Type col (4B)]
+        let mut columns = [0u8; 16];
+        columns[0..2].copy_from_slice(&1u16.to_le_bytes()); // row0 Table = 1
+        columns[2..4].copy_from_slice(&1u16.to_le_bytes()); // row1 Table = 1
+        columns[4..6].copy_from_slice(&0x8001u16.to_le_bytes()); // row0 Number = 1
+        columns[6..8].copy_from_slice(&0x8002u16.to_le_bytes()); // row1 Number = 2
+        columns[8..10].copy_from_slice(&2u16.to_le_bytes()); // row0 Name = 2 ("Name")
+        columns[10..12].copy_from_slice(&3u16.to_le_bytes()); // row1 Name = 3 ("Value")
+        columns[12..14].copy_from_slice(&0x8F00u16.to_le_bytes()); // row0 Type
+        columns[14..16].copy_from_slice(&0x8F00u16.to_le_bytes()); // row1 Type
 
         for (name, bytes) in [
             ("_StringPool", pool),
@@ -3633,14 +3894,14 @@ mod tests {
         )
         .is_ok());
 
-        // NO_PROXY bypass verification
+        // NO_PROXY bypass verification (must stop without falling back to OS proxy)
         let proxy_when_no_proxy_matches =
             resolve_applicable_env_proxy_with_lookup("https", "github.com", 443, |k| match k {
                 "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
                 "NO_PROXY" => Some(".github.com,github.com".to_owned()),
                 _ => None,
             });
-        assert!(proxy_when_no_proxy_matches.is_none());
+        assert_eq!(proxy_when_no_proxy_matches, EnvProxyDecision::Bypass);
 
         let proxy_when_active =
             resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |k| match k {
@@ -3648,7 +3909,20 @@ mod tests {
                 "NO_PROXY" => Some("localhost,127.0.0.1".to_owned()),
                 _ => None,
             });
-        assert_eq!(proxy_when_active.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            proxy_when_active,
+            EnvProxyDecision::Use("http://127.0.0.1:7890".to_owned())
+        );
+
+        let proxy_when_unset =
+            resolve_applicable_env_proxy_with_lookup("https", "api.github.com", 443, |_| None);
+        assert_eq!(proxy_when_unset, EnvProxyDecision::Unset);
+
+        assert!(
+            validate_proxy_url_scheme_and_host("socks5h://127.0.0.1:1080")
+                .unwrap_err()
+                .contains("不支持的代理协议")
+        );
     }
 
     #[test]
@@ -4527,5 +4801,273 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             },
         )
         .expect("proxy route succeeds when local DNS cannot resolve external hostnames");
+    }
+
+    #[test]
+    fn round2_structural_and_mime_hardening_regression_guards() {
+        let tmp = TestTempDir::new("upd-r2-guards");
+
+        // 1. PE overlay > 2 MiB (3 MiB NSIS) succeeds while 16B/24B short overlays fail cleanly without panic
+        let headers_size = 512usize;
+        let sec_size = 512usize;
+        let base_pe = build_valid_pe_bytes();
+        let big_overlay_len = 3 * 1024 * 1024;
+        let mut pe_3mb = vec![0u8; headers_size + sec_size + big_overlay_len];
+        pe_3mb[..headers_size + sec_size].copy_from_slice(&base_pe[..headers_size + sec_size]);
+        pe_3mb[headers_size + sec_size..].copy_from_slice(&build_nsis_overlay(big_overlay_len));
+        let pe_3mb_path = tmp.path().join("big_nsis.exe");
+        fs::write(&pe_3mb_path, &pe_3mb).unwrap();
+        let mut f = File::open(&pe_3mb_path).unwrap();
+        validate_installer_binary_structure(&mut f, pe_3mb.len() as u64, "setup.exe")
+            .expect("3 MiB NSIS overlay must validate cleanly");
+
+        for short_len in [16usize, 24usize] {
+            assert!(!is_recognized_pe_overlay(
+                &vec![0u8; short_len],
+                short_len as u64
+            ));
+        }
+
+        // 2. PE WIN_CERTIFICATE table validation: zeroed cert rejected; valid PKCS#7 WIN_CERTIFICATE accepted
+        let cert_off = (headers_size + sec_size + 128) as u64;
+        let mut pe_bad_cert = base_pe.clone();
+        pe_bad_cert.resize(cert_off as usize + 16, 0);
+        let dir4 = 88 + 112 + 4 * 8;
+        pe_bad_cert[dir4..dir4 + 4].copy_from_slice(&(cert_off as u32).to_le_bytes());
+        pe_bad_cert[dir4 + 4..dir4 + 8].copy_from_slice(&16u32.to_le_bytes());
+        let bad_cert_path = tmp.path().join("bad_cert.exe");
+        fs::write(&bad_cert_path, &pe_bad_cert).unwrap();
+        let mut f = File::open(&bad_cert_path).unwrap();
+        assert!(
+            validate_installer_binary_structure(&mut f, pe_bad_cert.len() as u64, "setup.exe")
+                .is_err()
+        );
+
+        let mut pe_good_cert = pe_bad_cert.clone();
+        let cs = cert_off as usize;
+        pe_good_cert[cs..cs + 4].copy_from_slice(&16u32.to_le_bytes()); // dwLength = 16
+        pe_good_cert[cs + 4..cs + 6].copy_from_slice(&0x0200u16.to_le_bytes()); // WIN_CERT_REVISION_2_0
+        pe_good_cert[cs + 6..cs + 8].copy_from_slice(&0x0002u16.to_le_bytes()); // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        let good_cert_path = tmp.path().join("good_cert.exe");
+        fs::write(&good_cert_path, &pe_good_cert).unwrap();
+        let mut f = File::open(&good_cert_path).unwrap();
+        validate_installer_binary_structure(&mut f, pe_good_cert.len() as u64, "setup.exe")
+            .expect("valid WIN_CERTIFICATE table must pass");
+
+        // 3. MSI columnar _Columns rejects out-of-range Name ref even in row 1 of multi-row table
+        let mut bad_msi_bytes = build_valid_msi_cfb_bytes();
+        // Replace row1 Name col ref (value 3) with invalid 99 in raw file? Build fresh CFB with forged _Columns
+        let _ = &mut bad_msi_bytes;
+        {
+            let cursor = std::io::Cursor::new(Vec::new());
+            let mut comp = cfb::CompoundFile::create(cursor).unwrap();
+            comp.create_stream("/\u{0005}SummaryInformation")
+                .unwrap()
+                .write_all(&build_valid_msi_summary_stream())
+                .unwrap();
+            let mut pool = vec![0u8; 12];
+            pool[4..6].copy_from_slice(&4u16.to_le_bytes());
+            pool[6..8].copy_from_slice(&1u16.to_le_bytes());
+            pool[8..10].copy_from_slice(&4u16.to_le_bytes());
+            pool[10..12].copy_from_slice(&1u16.to_le_bytes());
+            let str_data = b"TblANamB".to_vec();
+            let tables = 1u16.to_le_bytes().to_vec();
+            // Old row-wise layout that columnar layout rejects (at offset 8..10 where Name[0] lives, Value=0x8001 > pool_entries=2!)
+            let mut forged_cols = [0u8; 16];
+            forged_cols[0..2].copy_from_slice(&1u16.to_le_bytes());
+            forged_cols[2..4].copy_from_slice(&1u16.to_le_bytes());
+            forged_cols[4..6].copy_from_slice(&2u16.to_le_bytes());
+            forged_cols[8..10].copy_from_slice(&0x0099u16.to_le_bytes());
+            forged_cols[10..12].copy_from_slice(&2u16.to_le_bytes());
+            forged_cols[12..14].copy_from_slice(&2u16.to_le_bytes());
+            for (name, bytes) in [
+                ("_StringPool", pool),
+                ("_StringData", str_data),
+                ("_Tables", tables),
+                ("_Columns", forged_cols.to_vec()),
+            ] {
+                comp.create_stream(format!("/{}", encode_msi_stream_name(name)))
+                    .unwrap()
+                    .write_all(&bytes)
+                    .unwrap();
+            }
+            comp.flush().unwrap();
+            let mut raw = comp.into_inner().into_inner();
+            let sshift = u16::from_le_bytes([raw[30], raw[31]]);
+            let ssize = 1usize << sshift;
+            let fdir = u32::from_le_bytes([raw[48], raw[49], raw[50], raw[51]]) as usize;
+            let doff = (1 + fdir) * ssize;
+            let clsid: [u8; 16] = [
+                0x84, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x46,
+            ];
+            raw[doff + 80..doff + 96].copy_from_slice(&clsid);
+            let bad_col_path = tmp.path().join("bad_cols.msi");
+            fs::write(&bad_col_path, &raw).unwrap();
+            let mut f = File::open(&bad_col_path).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, raw.len() as u64, "bad.msi").is_err()
+            );
+        }
+
+        // 4. DMG raw chunk comp_len != sector_cnt * 512 is rejected
+        {
+            let data_fork = vec![0x78u8; 512];
+            let mut mish = vec![0u8; 204 + 2 * 40];
+            mish[0..4].copy_from_slice(b"mish");
+            mish[4..8].copy_from_slice(&1u32.to_be_bytes());
+            mish[16..24].copy_from_slice(&1u64.to_be_bytes());
+            mish[200..204].copy_from_slice(&2u32.to_be_bytes());
+            mish[204..208].copy_from_slice(&0x0000_0001u32.to_be_bytes()); // raw chunk
+            mish[220..228].copy_from_slice(&1u64.to_be_bytes()); // sector_cnt = 1
+            mish[236..244].copy_from_slice(&1u64.to_be_bytes()); // comp_len = 1 (!= 512!)
+            mish[244..248].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+            let mut blkx = plist::Dictionary::new();
+            blkx.insert("Data".to_owned(), plist::Value::Data(mish));
+            let mut rf = plist::Dictionary::new();
+            rf.insert(
+                "blkx".to_owned(),
+                plist::Value::Array(vec![plist::Value::Dictionary(blkx)]),
+            );
+            let mut root = plist::Dictionary::new();
+            root.insert("resource-fork".to_owned(), plist::Value::Dictionary(rf));
+            let mut xml = Vec::new();
+            plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(root)).unwrap();
+            let mut dmg = Vec::new();
+            dmg.extend_from_slice(&data_fork);
+            dmg.extend_from_slice(&xml);
+            let mut koly = [0u8; 512];
+            koly[0..4].copy_from_slice(b"koly");
+            koly[4..8].copy_from_slice(&4u32.to_be_bytes());
+            koly[8..12].copy_from_slice(&512u32.to_be_bytes());
+            koly[32..40].copy_from_slice(&(data_fork.len() as u64).to_be_bytes());
+            koly[216..224].copy_from_slice(&(data_fork.len() as u64).to_be_bytes());
+            koly[224..232].copy_from_slice(&(xml.len() as u64).to_be_bytes());
+            koly[492..500].copy_from_slice(&1u64.to_be_bytes());
+            dmg.extend_from_slice(&koly);
+            let bad_raw_dmg = tmp.path().join("bad_raw.dmg");
+            fs::write(&bad_raw_dmg, &dmg).unwrap();
+            let mut f = File::open(&bad_raw_dmg).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, dmg.len() as u64, "bad.dmg").is_err()
+            );
+        }
+
+        // 5. PKG XAR rejects MD5, verifies SHA-1 digest, and rejects overlapping <checksum>/<data>
+        {
+            // Valid SHA-1 pkg passes, corrupted SHA-1 digest fails
+            let toc = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><xar><toc><checksum style=\"sha1\"><offset>0</offset><size>20</size></checksum><file id=\"1\"><name>Distribution</name><type>file</type><data><length>16</length><offset>20</offset><size>16</size></data></file></toc></xar>";
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(toc).unwrap();
+            let compressed = enc.finish().unwrap();
+            let toc_sha1 =
+                ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &compressed);
+            let mut pkg_sha1 = Vec::new();
+            pkg_sha1.extend_from_slice(b"xar!");
+            pkg_sha1.extend_from_slice(&28u16.to_be_bytes());
+            pkg_sha1.extend_from_slice(&1u16.to_be_bytes());
+            pkg_sha1.extend_from_slice(&(compressed.len() as u64).to_be_bytes());
+            pkg_sha1.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+            pkg_sha1.extend_from_slice(&1u32.to_be_bytes()); // SHA-1
+            pkg_sha1.extend_from_slice(&compressed);
+            pkg_sha1.extend_from_slice(toc_sha1.as_ref());
+            pkg_sha1.extend_from_slice(&[0x44u8; 16]);
+            let sha1_path = tmp.path().join("valid_sha1.pkg");
+            fs::write(&sha1_path, &pkg_sha1).unwrap();
+            let mut f = File::open(&sha1_path).unwrap();
+            validate_installer_binary_structure(&mut f, pkg_sha1.len() as u64, "valid.pkg")
+                .expect("valid SHA-1 pkg must pass");
+
+            let mut bad_sha1_pkg = pkg_sha1.clone();
+            let dig_off = 28 + compressed.len();
+            bad_sha1_pkg[dig_off] ^= 0xFF;
+            let bad_sha1_path = tmp.path().join("bad_sha1.pkg");
+            fs::write(&bad_sha1_path, &bad_sha1_pkg).unwrap();
+            let mut f = File::open(&bad_sha1_path).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                bad_sha1_pkg.len() as u64,
+                "bad.pkg"
+            )
+            .is_err());
+
+            // Overlapping <checksum> [0..32) and <data> [16..32) rejected
+            let overlap_toc = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><xar><toc><checksum style=\"sha256\"><offset>0</offset><size>32</size></checksum><file id=\"1\"><name>Distribution</name><type>file</type><data><length>16</length><offset>16</offset><size>16</size></data></file></toc></xar>";
+            let mut enc2 = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc2.write_all(overlap_toc).unwrap();
+            let comp2 = enc2.finish().unwrap();
+            let d2 = Sha256::digest(&comp2);
+            let mut overlap_pkg = Vec::new();
+            overlap_pkg.extend_from_slice(b"xar!");
+            overlap_pkg.extend_from_slice(&28u16.to_be_bytes());
+            overlap_pkg.extend_from_slice(&1u16.to_be_bytes());
+            overlap_pkg.extend_from_slice(&(comp2.len() as u64).to_be_bytes());
+            overlap_pkg.extend_from_slice(&(overlap_toc.len() as u64).to_be_bytes());
+            overlap_pkg.extend_from_slice(&3u32.to_be_bytes());
+            overlap_pkg.extend_from_slice(&comp2);
+            overlap_pkg.extend_from_slice(&d2);
+            let ov_path = tmp.path().join("overlap.pkg");
+            fs::write(&ov_path, &overlap_pkg).unwrap();
+            let mut f = File::open(&ov_path).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                overlap_pkg.len() as u64,
+                "ov.pkg"
+            )
+            .is_err());
+        }
+
+        // 6. Strict binary MIME rejection occurs before creating updates_dir/stage_dir
+        {
+            let app = test_application(tmp.path());
+            let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+            let sha_hex = format!("{:x}", Sha256::digest(&payload_bytes));
+            let xml_server = spawn_once_http_server(
+                "200 OK",
+                vec![("Content-Type", "text/xml; charset=utf-8".to_owned())],
+                payload_bytes.clone(),
+                true,
+            );
+            let meta_url = spawn_metadata_server(
+                "v0.2.0",
+                asset_name,
+                &format!("{xml_server}/{asset_name}"),
+                &sha_hex,
+                payload_bytes.len(),
+            );
+            let isolated_data = tmp.path().join("mime-reject-data");
+            let flag = AtomicBool::new(false);
+            let err = download_and_apply_app_update_inner(
+                &app,
+                &isolated_data,
+                "0.1.0-beta.0",
+                &AppUpdateInstallRequest {
+                    version: "v0.2.0".to_owned(),
+                    asset_name: None,
+                    expected_sha256: None,
+                    launch_after_download: Some(false),
+                },
+                &meta_url,
+                &flag,
+                true,
+                1024 * 1024,
+            )
+            .unwrap_err();
+            assert!(err.contains("UPDATE_UNEXPECTED_CONTENT_TYPE"));
+            assert!(!isolated_data.join("updates").exists());
+        }
+
+        // 7. OS proxy discovery ignores SOCKS-only setups instead of passing unsupported socks5h:// scheme
+        let mac_socks_only =
+            "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_socks_only, "github.com", 443),
+            None
+        );
+        let win_socks_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ socks=127.0.0.1:1080\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_socks_only, "https", "github.com", 443),
+            None
+        );
     }
 }

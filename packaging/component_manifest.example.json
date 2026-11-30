@@ -21,7 +21,7 @@
       "sha256": "REPLACE_WITH_SHA256",
       "install_root": "runtime/vertical-grids",
       "depends_on": ["native-gis-runtime"],
-      "entry": "runtime/vertical-grids/egm96_15.tif",
+      "entry": "runtime/vertical-grids/egm96/us_nga_egm96_15.tif",
       "description": "EGM96 大地水准面正高与 WGS84 椭球高之间的高程基准转换格网。"
     },
     {
@@ -33,7 +33,7 @@
       "sha256": "REPLACE_WITH_SHA256",
       "install_root": "runtime/vertical-grids",
       "depends_on": ["native-gis-runtime"],
-      "entry": "runtime/vertical-grids/egm2008_25.tif",
+      "entry": "runtime/vertical-grids/egm2008/us_nga_egm08_25.tif",
       "description": "2.5 分高精度 EGM2008 大地水准面格网，适用于精密地形对齐与 InSAR 高程转换。"
     }
   ]

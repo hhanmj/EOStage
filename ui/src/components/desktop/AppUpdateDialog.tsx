@@ -8,6 +8,7 @@ import {
   canInstallInApp,
   formatReleaseDate,
   formatVersionDisplay,
+  normalizeVersionTag,
   readAutoUpdateEnabled,
   subscribeAutoUpdatePreferenceChanged,
   writeAutoUpdateEnabled,
@@ -16,6 +17,7 @@ import {
 export interface AppUpdateDialogStatusMessage {
   kind: "success" | "error";
   text: string;
+  version?: string;
 }
 
 export interface AppUpdateDialogProps {
@@ -50,12 +52,21 @@ export function AppUpdateDialog({
   const downloadGenRef = useRef(0);
   const mountedRef = useRef(true);
 
+  const activeSnapshot = frozenUpdate ?? (open ? update : null);
   const isControlledDownload = typeof onStartDownload === "function";
   const effectiveDownloading = isControlledDownload
     ? Boolean(controlledDownloading)
     : localDownloading || standaloneDownloadInFlight;
+  const matchingControlledStatus =
+    controlledStatusMessage &&
+    (!controlledStatusMessage.version ||
+      !activeSnapshot?.latest_version ||
+      normalizeVersionTag(controlledStatusMessage.version) ===
+        normalizeVersionTag(activeSnapshot.latest_version))
+      ? controlledStatusMessage
+      : null;
   const effectiveStatusMessage = isControlledDownload
-    ? (controlledStatusMessage ?? null)
+    ? matchingControlledStatus
     : localStatusMessage;
 
   useEffect(() => {
@@ -104,7 +115,6 @@ export function AppUpdateDialog({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose, effectiveDownloading]);
 
-  const activeSnapshot = frozenUpdate ?? (open ? update : null);
   if (!open || !activeSnapshot) return null;
 
   const displayVersion = formatVersionDisplay(activeSnapshot.latest_version);

@@ -911,19 +911,287 @@ fn read_loopback_mpc_base_url(app_data_dir: &Path) -> Option<String> {
     Some(base.trim_end_matches('/').to_owned())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GeodataEnvProxy {
+    Use(String),
+    Bypass,
+    Unset,
+}
+
+fn matches_geodata_no_proxy(no_proxy_raw: &str, host: &str, port: u16) -> bool {
+    let clean_host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    for entry in no_proxy_raw.split([',', ';']) {
+        let token = entry.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "*" {
+            return true;
+        }
+        let (pattern_host, pattern_port) = if let Some((h, p)) = token.rsplit_once(':') {
+            if let Ok(parsed_port) = p.parse::<u16>() {
+                (h.trim_matches(['[', ']']), Some(parsed_port))
+            } else {
+                (token.as_str(), None)
+            }
+        } else {
+            (token.as_str(), None)
+        };
+        if let Some(pp) = pattern_port {
+            if pp != port {
+                continue;
+            }
+        }
+        let normalized_pat = pattern_host
+            .strip_prefix("*.")
+            .unwrap_or(pattern_host)
+            .trim_start_matches('.');
+        if !normalized_pat.is_empty()
+            && (clean_host == normalized_pat
+                || (clean_host.len() > normalized_pat.len()
+                    && clean_host.ends_with(&format!(".{normalized_pat}"))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_geodata_env_proxy_with_lookup<F>(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    mut lookup: F,
+) -> GeodataEnvProxy
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let no_proxy = lookup("NO_PROXY")
+        .or_else(|| lookup("no_proxy"))
+        .unwrap_or_default();
+    if !no_proxy.trim().is_empty() && matches_geodata_no_proxy(&no_proxy, host, port) {
+        return GeodataEnvProxy::Bypass;
+    }
+    let keys: &[&str] = if scheme.eq_ignore_ascii_case("https") {
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    } else {
+        &[
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    };
+    for key in keys {
+        if let Some(val) = lookup(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let lower = trimmed.to_ascii_lowercase();
+                if lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || !lower.contains("://")
+                {
+                    let normalized = if lower.contains("://") {
+                        trimmed.to_owned()
+                    } else {
+                        format!("http://{trimmed}")
+                    };
+                    return GeodataEnvProxy::Use(normalized);
+                }
+            }
+        }
+    }
+    GeodataEnvProxy::Unset
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_scutil_proxy_for_host(raw: &str, host: &str, port: u16) -> Option<String> {
+    let mut http_enable = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut https_enable = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut in_exceptions = false;
+    let mut exceptions = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ExceptionsList :") {
+            in_exceptions = true;
+            continue;
+        }
+        if in_exceptions {
+            if trimmed == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, val)) = trimmed.split_once(':') {
+                let pat = val.trim();
+                if !pat.is_empty() {
+                    exceptions.push(pat.to_owned());
+                }
+            }
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPProxy" => http_host = val.to_owned(),
+            "HTTPPort" => http_port = val.to_owned(),
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPSProxy" => https_host = val.to_owned(),
+            "HTTPSPort" => https_port = val.to_owned(),
+            _ => {}
+        }
+    }
+    if !exceptions.is_empty() && matches_geodata_no_proxy(&exceptions.join(","), host, port) {
+        return None;
+    }
+    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+        return Some(format!("http://{https_host}:{https_port}"));
+    }
+    if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+        return Some(format!("http://{http_host}:{http_port}"));
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_registry_proxy_for_url(
+    raw: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    let mut enabled = false;
+    let mut server = String::new();
+    let mut override_raw = String::new();
+
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0];
+        let val = parts[2..].join(" ");
+        match name {
+            "ProxyEnable" => {
+                let clean = val.trim();
+                enabled = clean == "0x1" || clean == "1";
+            }
+            "ProxyServer" => server = val.trim().to_owned(),
+            "ProxyOverride" => override_raw = val.trim().to_owned(),
+            _ => {}
+        }
+    }
+    if !enabled || server.is_empty() {
+        return None;
+    }
+    if !override_raw.trim().is_empty() {
+        let normalized = override_raw.replace("<local>", "localhost,127.0.0.1,::1");
+        if matches_geodata_no_proxy(&normalized, host, port) {
+            return None;
+        }
+    }
+    if !server.contains('=') {
+        let lower = server.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(server);
+        }
+        if !lower.contains("://") {
+            return Some(format!("http://{server}"));
+        }
+        return None;
+    }
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for seg in server.split(';') {
+        if let Some((proto, addr)) = seg.split_once('=') {
+            let p = proto.trim().to_ascii_lowercase();
+            let a = addr.trim();
+            if !p.is_empty() && !a.is_empty() {
+                map.insert(p, a.to_owned());
+            }
+        }
+    }
+    let order = if scheme.eq_ignore_ascii_case("https") {
+        ["https", "http"]
+    } else {
+        ["http", "https"]
+    };
+    for k in order {
+        if let Some(addr) = map.get(k) {
+            let lower = addr.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return Some(addr.clone());
+            }
+            if !lower.contains("://") {
+                return Some(format!("http://{addr}"));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_os_system_proxy_for_url(scheme: &str, host: &str, port: u16) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = scheme;
+        let out = std::process::Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let txt = String::from_utf8(out.stdout).ok()?;
+        parse_macos_scutil_proxy_for_host(&txt, host, port)
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        parse_windows_registry_proxy_for_url(&txt, scheme, host, port)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (scheme, host, port);
+        None
+    }
+}
+
 fn apply_geodata_client_proxy(
     builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     honor_loopback: bool,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool), String> {
     let (builder, loopback_tls_bypass, _) =
-        apply_geodata_client_proxy_with_status(builder, app_data_dir, honor_loopback)?;
+        apply_geodata_client_proxy_for_url(builder, app_data_dir, None, honor_loopback)?;
     Ok((builder, loopback_tls_bypass))
 }
 
-fn apply_geodata_client_proxy_with_status(
+fn apply_geodata_client_proxy_for_url(
     mut builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
+    target_url: Option<&reqwest::Url>,
     honor_loopback: bool,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String> {
     let mut loopback_tls_bypass =
@@ -977,25 +1245,57 @@ fn apply_geodata_client_proxy_with_status(
         builder = builder.tls_built_in_root_certs(false);
     }
 
+    // Always disable implicit reqwest env/OS proxy fallback and attach an explicit per-URL proxy
+    // so `using_proxy` accurately reflects whether THIS URL routes via a proxy or directly.
+    builder = builder.no_proxy();
     let mut using_proxy = false;
-    if force_direct {
-        builder = builder.no_proxy();
-    } else if let Some(proxy_url) = manual_proxy_url {
-        let proxy = reqwest::Proxy::all(&proxy_url)
-            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-        builder = builder.no_proxy().proxy(proxy);
-        using_proxy = true;
-    } else if has_ambient_proxy_env() {
-        using_proxy = true;
-    } else if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
-        if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-            builder = builder.no_proxy().proxy(proxy);
+    if !force_direct {
+        if let Some(proxy_url) = manual_proxy_url {
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            builder = builder.proxy(proxy);
+            using_proxy = true;
+        } else if let Some(url) = target_url {
+            let scheme = url.scheme();
+            let host = url.host_str().unwrap_or("");
+            let port = url.port_or_known_default().unwrap_or(443);
+            match resolve_geodata_env_proxy_with_lookup(scheme, host, port, |k| {
+                std::env::var(k).ok()
+            }) {
+                GeodataEnvProxy::Use(proxy_url) => {
+                    if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                        builder = builder.proxy(proxy);
+                        using_proxy = true;
+                    }
+                }
+                GeodataEnvProxy::Bypass => {}
+                GeodataEnvProxy::Unset => {
+                    if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port)
+                    {
+                        if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
+                            builder = builder.proxy(proxy);
+                            using_proxy = true;
+                        }
+                    }
+                }
+            }
+        } else if !has_ambient_proxy_env() {
+            if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
+                if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
+                    let proxy =
+                        proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                    builder = builder.proxy(proxy);
+                    using_proxy = true;
+                }
+            }
+        } else {
+            // Unscoped client with ambient env vars (e.g. Stac callers without fixed target host)
+            builder = reqwest::blocking::Client::builder();
+            if loopback_tls_bypass {
+                builder = builder.tls_built_in_root_certs(false);
+            }
             using_proxy = true;
         }
-    } else if cfg!(windows) {
-        // Windows GUI sessions use reqwest's built-in WinHTTP/Registry system-proxy lookup.
-        using_proxy = true;
     }
 
     Ok((builder, loopback_tls_bypass, using_proxy))
@@ -6691,6 +6991,16 @@ fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> 
     }
 }
 
+fn is_trusted_opera_preview_hostname(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "datapool.asf.alaska.edu"
+        || h.ends_with(".asf.alaska.edu")
+        || h.ends_with(".earthdatacloud.nasa.gov")
+        || h.ends_with(".earthdata.nasa.gov")
+        || h.ends_with(".nasa.gov")
+        || h.ends_with(".jasmin.ac.uk")
+}
+
 fn is_trusted_opera_preview_host(raw_url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
         return false;
@@ -6698,32 +7008,25 @@ fn is_trusted_opera_preview_host(raw_url: &str) -> bool {
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    host == "datapool.asf.alaska.edu"
-        || host.ends_with(".asf.alaska.edu")
-        || host.ends_with(".earthdatacloud.nasa.gov")
-        || host.ends_with(".earthdata.nasa.gov")
-        || host.ends_with(".nasa.gov")
-        || host.ends_with(".jasmin.ac.uk")
+    let host = parsed.host_str().unwrap_or("");
+    is_trusted_opera_preview_hostname(host)
 }
 
-fn fetch_opera_trusted_preview_data_url(_app_data_dir: &Path, url: &str) -> Option<String> {
+fn fetch_opera_trusted_preview_data_url(app_data_dir: &Path, url: &str) -> Option<String> {
     let trimmed = url.trim();
     if !is_trusted_opera_preview_host(trimmed) {
         return None;
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;
-    let host = parsed.host_str()?;
-    let addrs = validate_preview_public_https_url(trimmed)?;
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(6))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("EOStage-GeoDataTools/1.0");
-    for addr in &addrs {
-        builder = builder.resolve(host, *addr);
-    }
-    let client = builder.no_proxy().build().ok()?;
+    let (client, _, _) = build_ssrf_guarded_hop_client(
+        app_data_dir,
+        &parsed,
+        Some(is_trusted_opera_preview_hostname),
+        false,
+        6,
+        None,
+    )
+    .ok()?;
     fetch_preview_png_data_url(&client, trimmed)
 }
 
@@ -6805,7 +7108,7 @@ pub fn validate_allowlisted_geodata_preview_url(raw: &str) -> Result<reqwest::Ur
 }
 
 pub fn fetch_allowlisted_preview_data_url(
-    _app_data_dir: &Path,
+    app_data_dir: &Path,
     raw_url: &str,
 ) -> Result<String, String> {
     let validated = validate_allowlisted_geodata_preview_url(raw_url)?;
@@ -6815,25 +7118,8 @@ pub fn fetch_allowlisted_preview_data_url(
             return Ok(hit);
         }
     }
-    let host = validated
-        .host_str()
-        .ok_or_else(|| "PREVIEW_URL_HOST_MISSING".to_owned())?;
-    let addrs = validate_preview_public_https_url(&key)
-        .ok_or_else(|| "PREVIEW_URL_PRIVATE_OR_UNRESOLVED".to_owned())?;
-    let mut builder = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(10))
-        // Reject redirects at the transport boundary so an allowlisted host
-        // cannot bounce to an internal or untrusted destination.
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("EOStage-GeoDataTools/1.0");
-    for addr in &addrs {
-        builder = builder.resolve(host, *addr);
-    }
-    let client = builder
-        .no_proxy()
-        .build()
-        .map_err(|err| format!("PREVIEW_HTTP_CLIENT_FAILED: {err}"))?;
+    let (client, _, _) =
+        build_ssrf_guarded_hop_client(app_data_dir, &validated, None, false, 10, None)?;
     let data_url = fetch_preview_png_data_url(&client, &key)
         .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
@@ -6927,6 +7213,25 @@ fn is_configured_debug_loopback_url(app_data_dir: &Path, raw_url: &str) -> bool 
     raw_url.trim().starts_with(base.as_str())
 }
 
+fn resolve_geodata_host_bounded(
+    host: &str,
+    port: u16,
+    budget: Duration,
+) -> Option<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    use std::sync::mpsc;
+    let host_owned = host.to_owned();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .map(|it| it.collect::<Vec<_>>());
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(budget).ok().flatten()
+}
+
 fn build_ssrf_guarded_hop_client(
     app_data_dir: &Path,
     parsed_url: &reqwest::Url,
@@ -6953,6 +7258,11 @@ fn build_ssrf_guarded_hop_client(
         if parsed_url.port().is_some_and(|p| p != 443) {
             return Err(format!("SSRF_REJECTED_NONSTANDARD_PORT: {url_str}"));
         }
+        if let Some(allow_fn) = host_allowlist_fn {
+            if !allow_fn(&host) {
+                return Err(format!("SSRF_REJECTED_UNTRUSTED_HOST: {host}"));
+            }
+        }
         if host.is_empty()
             || host == "localhost"
             || host.ends_with(".local")
@@ -6968,11 +7278,6 @@ fn build_ssrf_guarded_hop_client(
                 return Err(format!("SSRF_REJECTED_PRIVATE_IP: {host}"));
             }
         }
-        if let Some(allow_fn) = host_allowlist_fn {
-            if !allow_fn(&host) {
-                return Err(format!("SSRF_REJECTED_UNTRUSTED_HOST: {host}"));
-            }
-        }
     }
 
     let mut builder = reqwest::blocking::Client::builder()
@@ -6983,24 +7288,32 @@ fn build_ssrf_guarded_hop_client(
     if let Some(jar) = cookie_jar {
         builder = builder.cookie_provider(jar);
     }
-    let (mut builder, _, using_proxy) =
-        apply_geodata_client_proxy_with_status(builder, app_data_dir, is_loopback_test)?;
+    let (mut builder, _, using_proxy) = apply_geodata_client_proxy_for_url(
+        builder,
+        app_data_dir,
+        Some(parsed_url),
+        is_loopback_test,
+    )?;
     if !is_loopback_test {
-        match validate_preview_public_https_url(url_str) {
-            Some(addrs) => {
+        let dns_budget = Duration::from_secs(if using_proxy {
+            timeout_secs.min(2)
+        } else {
+            timeout_secs.min(5)
+        });
+        let clean_host = host.trim_matches(['[', ']']);
+        match resolve_geodata_host_bounded(clean_host, 443, dns_budget) {
+            Some(addrs) if !addrs.is_empty() => {
+                if addrs.iter().any(|sa| is_forbidden_preview_ip(sa.ip())) {
+                    return Err(format!("SSRF_REJECTED_PRIVATE_IP: {host}"));
+                }
                 if !using_proxy {
                     for addr in &addrs {
-                        builder = builder.resolve(&host, *addr);
+                        builder = builder.resolve(clean_host, *addr);
                     }
                 }
             }
-            None => {
-                // Reject literal private/loopback IPs or DNS that resolved to forbidden IPs;
-                // only permit local-DNS failure when routing over an active proxy tunnel.
-                use std::net::ToSocketAddrs;
-                let dns_ok = (host.as_str(), 443).to_socket_addrs();
-                let should_allow_proxy_tunnel = using_proxy && dns_ok.is_err();
-                if !should_allow_proxy_tunnel {
+            _ => {
+                if !using_proxy {
                     return Err(format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host}"));
                 }
             }
@@ -7162,7 +7475,7 @@ fn is_trusted_edl_or_science_host(host: &str) -> bool {
 }
 
 fn execute_edl_manual_get(
-    _app_data_dir: &Path,
+    app_data_dir: &Path,
     data_url: &str,
     auth: &EarthdataAuthMaterials,
     auth_err_msg: &str,
@@ -7172,34 +7485,14 @@ fn execute_edl_manual_get(
     for _hop in 0..10 {
         let parsed_url = reqwest::Url::parse(&current_url)
             .map_err(|e| format!("INVALID_DATA_URL ({current_url}): {e}"))?;
-        if parsed_url.scheme() != "https" {
-            return Err(format!("SSRF_REJECTED_NON_HTTPS_URL: {current_url}"));
-        }
-        if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
-            return Err("SSRF_REJECTED_CREDENTIALS_IN_URL".to_owned());
-        }
-        if parsed_url.port().is_some_and(|p| p != 443) {
-            return Err(format!("SSRF_REJECTED_NONSTANDARD_PORT: {current_url}"));
-        }
-        let host = parsed_url.host_str().unwrap_or("").to_ascii_lowercase();
-        if !is_trusted_edl_or_science_host(&host) {
-            return Err(format!("SSRF_REJECTED_UNTRUSTED_HOST: {host}"));
-        }
-        let addrs = validate_preview_public_https_url(parsed_url.as_str())
-            .ok_or_else(|| format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host}"))?;
-        let mut hop_builder = reqwest::blocking::Client::builder()
-            .cookie_provider(cookie_jar.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(1800))
-            .user_agent("EOStage-GeoDataTools/1.0");
-        for addr in &addrs {
-            hop_builder = hop_builder.resolve(&host, *addr);
-        }
-        let hop_client = hop_builder
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("EDL_HTTP_CLIENT_INIT_FAILED: {e}"))?;
+        let (hop_client, host, _) = build_ssrf_guarded_hop_client(
+            app_data_dir,
+            &parsed_url,
+            Some(is_trusted_edl_or_science_host),
+            false,
+            1800,
+            Some(cookie_jar.clone()),
+        )?;
 
         let is_presigned_s3 = current_url.contains("X-Amz-Signature=")
             || current_url.contains("x-amz-signature=")
@@ -25433,6 +25726,61 @@ files = [\n\
         assert!(
             direct_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST"),
             "got: {direct_err}"
+        );
+
+        // 4. Per-URL NO_PROXY bypass never marks using_proxy=true and fails closed on unresolved DNS
+        assert_eq!(
+            resolve_geodata_env_proxy_with_lookup(
+                "https",
+                "nonexistent.invalid",
+                443,
+                |k| match k {
+                    "HTTPS_PROXY" => Some("http://127.0.0.1:7890".to_owned()),
+                    "NO_PROXY" => Some("*.invalid".to_owned()),
+                    _ => None,
+                }
+            ),
+            GeodataEnvProxy::Bypass
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy_for_host(
+                "ExceptionsList : {\n 0 : *.invalid\n}\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890",
+                "nonexistent.invalid",
+                443,
+            ),
+            None
+        );
+
+        // 5. execute_edl_manual_get and fetch_allowlisted_preview_data_url honor saved Manual proxy from app_data_dir
+        fs::write(
+            root.join("network-settings.json"),
+            r#"{"proxy_enabled":true,"proxy_url":"http://bad\u0000proxy:7890"}"#,
+        )
+        .unwrap();
+        let dummy_auth = EarthdataAuthMaterials {
+            bearer: None,
+            basic: None,
+        };
+        let edl_proxy_err = execute_edl_manual_get(
+            &root,
+            "https://datapool.asf.alaska.edu/test.tif",
+            &dummy_auth,
+            "AUTH",
+        )
+        .expect_err("EDL download must honor app_data_dir proxy config");
+        assert!(
+            edl_proxy_err.contains("INVALID_PROXY_URL"),
+            "got: {edl_proxy_err}"
+        );
+
+        let preview_proxy_err = fetch_allowlisted_preview_data_url(
+            &root,
+            "https://gws-access.jasmin.ac.uk/public/nci/test.png",
+        )
+        .expect_err("allowlisted preview must honor app_data_dir proxy config");
+        assert!(
+            preview_proxy_err.contains("INVALID_PROXY_URL"),
+            "got: {preview_proxy_err}"
         );
 
         let _ = fs::remove_dir_all(&root);

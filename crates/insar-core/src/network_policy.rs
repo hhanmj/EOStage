@@ -18,19 +18,31 @@ pub enum ProxyPolicy {
 
 const MAX_PROXY_HOST_BYTES: usize = 253;
 
-/// A validated, credential-free HTTP proxy authority (host and explicit port).
+/// A validated, credential-free HTTP or HTTPS proxy authority (scheme, host and explicit port).
 /// Stored inline so policies stay `Copy` across provider construction.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManualProxy {
     host: [u8; MAX_PROXY_HOST_BYTES],
     host_len: u8,
     port: u16,
+    is_https: bool,
 }
 
 impl ManualProxy {
     /// Accepts a DNS name or an IP literal (IPv6 optionally bracketed) and a
-    /// nonzero port. Schemes, user info and paths cannot be represented.
+    /// nonzero port, defaulting to HTTP.
     pub fn new(host: &str, port: u16) -> Result<Self, &'static str> {
+        Self::new_with_scheme("http", host, port)
+    }
+
+    /// Accepts `"http"` or `"https"`, a DNS name or an IP literal (IPv6 optionally
+    /// bracketed), and a nonzero port.
+    pub fn new_with_scheme(scheme: &str, host: &str, port: u16) -> Result<Self, &'static str> {
+        let is_https = match scheme.trim().to_ascii_lowercase().as_str() {
+            "http" => false,
+            "https" => true,
+            _ => return Err("unsupported_proxy_scheme"),
+        };
         if port == 0 {
             return Err("invalid_proxy_port");
         }
@@ -52,6 +64,7 @@ impl ManualProxy {
             host: bytes,
             host_len: normalized.len() as u8,
             port,
+            is_https,
         })
     }
 
@@ -64,12 +77,13 @@ impl ManualProxy {
         self.port
     }
 
-    /// The proxy URL for HTTP clients, e.g. `http://proxy.example:8080`.
+    /// The proxy URL for HTTP clients, e.g. `http://proxy.example:8080` or `https://proxy.example:8443`.
     pub fn url(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
         if self.host().contains(':') {
-            format!("http://[{}]:{}", self.host(), self.port)
+            format!("{scheme}://[{}]:{}", self.host(), self.port)
         } else {
-            format!("http://{}:{}", self.host(), self.port)
+            format!("{scheme}://{}:{}", self.host(), self.port)
         }
     }
 }
@@ -78,6 +92,7 @@ impl std::fmt::Debug for ManualProxy {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ManualProxy")
+            .field("scheme", &if self.is_https { "https" } else { "http" })
             .field("host", &self.host())
             .field("port", &self.port)
             .finish()
@@ -150,4 +165,20 @@ pub fn dns_name_matches(host: &str, allowed: &str) -> bool {
         || host
             .strip_suffix(&allowed)
             .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManualProxy;
+
+    #[test]
+    fn manual_proxy_preserves_http_and_https_schemes() {
+        let http = ManualProxy::new_with_scheme("http", "127.0.0.1", 7890).unwrap();
+        assert_eq!(http.url(), "http://127.0.0.1:7890");
+        let https = ManualProxy::new_with_scheme("https", "proxy.example", 8443).unwrap();
+        assert_eq!(https.url(), "https://proxy.example:8443");
+        let v6 = ManualProxy::new_with_scheme("HTTPS", "[::1]", 8443).unwrap();
+        assert_eq!(v6.url(), "https://[::1]:8443");
+        assert!(ManualProxy::new_with_scheme("ftp", "proxy.example", 21).is_err());
+    }
 }

@@ -65,7 +65,12 @@ pub(crate) fn policy_for_settings(
 
 fn manual_policy(proxy_url: &str) -> Option<ProviderNetworkPolicy> {
     let url = reqwest::Url::parse(proxy_url.trim()).ok()?;
-    let proxy = insar_core::ManualProxy::new(url.host_str()?, url.port_or_known_default()?).ok()?;
+    let proxy = insar_core::ManualProxy::new_with_scheme(
+        url.scheme(),
+        url.host_str()?,
+        url.port_or_known_default()?,
+    )
+    .ok()?;
     Some(ProviderNetworkPolicy::manual(proxy))
 }
 

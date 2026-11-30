@@ -340,4 +340,45 @@ test("DesktopTitlebar update pill reflects background auto-update busy and failu
   );
   const newerPill = view.getByTestId("titlebar-update-pill");
   assert.equal(newerPill.getAttribute("title"), null);
+
+  // Frozen open v0.2.0 dialog preserves v0.2.0 status even if props update to v0.3.0, and ignores v0.3.0 errors
+  const dlgView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.0" })}
+        statusMessage={{ kind: "error", text: "v0.2.0 failure", version: "0.2.0" }}
+        onStartDownload={() => {}}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(dlgView.getByText("v0.2.0 failure"));
+  dlgView.rerender(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.3.0" })}
+        statusMessage={{ kind: "error", text: "v0.2.0 failure", version: "0.2.0" }}
+        onStartDownload={() => {}}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(dlgView.getByText("v0.2.0 failure"));
+  dlgView.rerender(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.3.0" })}
+        statusMessage={{ kind: "error", text: "v0.3.0 failure", version: "0.3.0" }}
+        onStartDownload={() => {}}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.equal(dlgView.queryByText("v0.3.0 failure"), null);
 });
