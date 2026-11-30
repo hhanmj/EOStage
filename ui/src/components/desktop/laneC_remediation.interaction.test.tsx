@@ -992,3 +992,184 @@ test("[WAYBACK-FULL] Esri Wayback source selection, AOI maxZoom clipping, previe
     cleanup();
   }
 });
+
+test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclusivity", async () => {
+  const stackScenes = [
+    {
+      scene_id: "S1A-OVERLAP-01",
+      product_key: "S1A-OVERLAP-01",
+      dataset: "science.sentinel-1.standard.v1",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2026-10-01T10:00:00Z",
+      orbit_direction: "ascending",
+      footprint_geojson: {
+        type: "Polygon",
+        coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+      },
+    },
+    {
+      scene_id: "S1A-OVERLAP-02",
+      product_key: "S1A-OVERLAP-02",
+      dataset: "science.sentinel-1.standard.v1",
+      platform: "Sentinel-1B",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2026-10-13T10:00:00Z",
+      orbit_direction: "ascending",
+      footprint_geojson: {
+        type: "Polygon",
+        coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+      },
+    },
+  ] as any[];
+
+  const baseProps = {
+    bbox: { west: 117.0, south: 31.6, east: 117.5, north: 32.0 },
+    aoiBbox: { west: 117.1, south: 31.7, east: 117.4, north: 31.9 },
+    layerKey: "arcgisWorldImagery" as const,
+    scenes: stackScenes,
+    stackScenesFor: () => stackScenes,
+    drawMode: "rect" as const,
+    drawActive: false,
+    onLayerChange: () => {},
+    onDrawModeChange: () => {},
+    onDrawActiveChange: () => {},
+    onClearLayers: () => {},
+    onRectDraw: () => {},
+    onPolygonDraw: () => {},
+    onPointDraw: () => {},
+  };
+
+  // Case 1: declutter=true + horizontal dock at top-3 + mutual exclusivity across stack/layers/legend
+  const declutterView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} declutter chrome="default" topOverlayOffsetClass="top-3" />
+    </div>,
+  );
+  try {
+    const footprint = declutterView.container.querySelector("path.scene-footprint");
+    assert.ok(footprint !== null, "footprint polygon must render");
+    fireEvent.click(footprint!);
+    await declutterView.findByRole("dialog", { name: "同幅影像清单" });
+    const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
+    assert.ok(stackWrap.className.includes("left-14"));
+    assert.ok(stackWrap.className.includes("top-14"));
+
+    // Opening layers closes stack
+    fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
+    const layersPopover = await declutterView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("left-14"));
+    assert.ok(layersPopover.className.includes("top-14"));
+    assert.equal(declutterView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
+
+    // Opening legend closes layers
+    fireEvent.click(declutterView.getByTestId("map-dock-legend-toggle"));
+    assert.equal(declutterView.queryByTestId("map-layers-popover") === null, true);
+    assert.equal(
+      declutterView.getByTestId("map-dock-legend").getAttribute("data-legend-state"),
+      "open",
+    );
+
+    // Opening layers again closes legend
+    fireEvent.click(declutterView.getByTestId("map-tool-btn-layers"));
+    await declutterView.findByTestId("map-layers-popover");
+    assert.equal(
+      declutterView.getByTestId("map-dock-legend").getAttribute("data-legend-state"),
+      "closed",
+    );
+  } finally {
+    cleanup();
+  }
+
+  // Case 2: declutter=true + topOverlayOffsetClass="top-14" + verticalTopRightControls=false -> top-24
+  const declutterShiftedView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
+    </div>,
+  );
+  try {
+    fireEvent.click(declutterShiftedView.getByTestId("map-tool-btn-layers"));
+    const layersPopover = await declutterShiftedView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("left-14"));
+    assert.ok(layersPopover.className.includes("top-24"));
+  } finally {
+    cleanup();
+  }
+
+  // Case 3: declutter=true + verticalTopRightControls -> top-[9.5rem]
+  const declutterVerticalView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} declutter chrome="panel" verticalTopRightControls />
+    </div>,
+  );
+  try {
+    fireEvent.click(declutterVerticalView.getByTestId("map-tool-btn-layers"));
+    const layersPopover = await declutterVerticalView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("left-14"));
+    assert.ok(layersPopover.className.includes("top-[9.5rem]"));
+  } finally {
+    cleanup();
+  }
+
+  // Case 4: declutter=true + no dock (hideDefaultLegend + no topControls) -> top-2
+  const declutterNoDockView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} declutter chrome="panel" hideDefaultLegend />
+    </div>,
+  );
+  try {
+    fireEvent.click(declutterNoDockView.getByTestId("map-tool-btn-layers"));
+    const layersPopover = await declutterNoDockView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("left-14"));
+    assert.ok(layersPopover.className.includes("top-2"));
+  } finally {
+    cleanup();
+  }
+
+  // Case 5: chrome="panel" + declutter=false -> stack on left-3 clears right toolbar; layers on right-3 top-[8.25rem]
+  const panelView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} chrome="panel" declutter={false} />
+    </div>,
+  );
+  try {
+    const stackWrap = panelView.getByTestId("map-stack-overlay-container");
+    assert.ok(stackWrap.className.includes("left-3"));
+    assert.ok(stackWrap.className.includes("calc(100%-4.75rem)"));
+
+    fireEvent.click(panelView.getByRole("button", { name: /切换底图|Switch basemap/ }));
+    const layersPopover = await panelView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("right-3"));
+    assert.ok(layersPopover.className.includes("top-[8.25rem]"));
+  } finally {
+    cleanup();
+  }
+
+  // Case 6: chrome="default" + declutter=false -> stack/layers at left-16 top-[4.25rem] clearing top workspace strip
+  const defaultView = render(
+    <div style={{ width: 334, height: 480 }}>
+      <WorkbenchMap {...baseProps} chrome="default" declutter={false} />
+    </div>,
+  );
+  try {
+    const footprint = defaultView.container.querySelector("path.scene-footprint");
+    assert.ok(footprint !== null);
+    fireEvent.click(footprint!);
+    await defaultView.findByRole("dialog", { name: "同幅影像清单" });
+    const stackWrap = defaultView.getByTestId("map-stack-overlay-container");
+    assert.ok(stackWrap.className.includes("left-16"));
+    assert.ok(stackWrap.className.includes("top-[4.25rem]"));
+
+    fireEvent.click(defaultView.getByRole("button", { name: /切换底图|Switch basemap/ }));
+    const layersPopover = await defaultView.findByTestId("map-layers-popover");
+    assert.ok(layersPopover.className.includes("left-16"));
+    assert.ok(layersPopover.className.includes("top-[4.25rem]"));
+    assert.equal(defaultView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
+  } finally {
+    cleanup();
+  }
+});

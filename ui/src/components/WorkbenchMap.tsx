@@ -2665,6 +2665,24 @@ function WorkbenchMapComponent({
     }
   }, [hideSceneTooltip, scenes.length]);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
+  const toggleLayers = useCallback(() => {
+    const next = !layersOpen;
+    setLayersOpen(next);
+    if (next) {
+      setActiveStackScenes(null);
+      setMapHoveredSceneId(null);
+      setLegendOpen(false);
+    }
+  }, [layersOpen]);
+  const toggleLegend = useCallback(() => {
+    const next = !legendOpen;
+    setLegendOpen(next);
+    if (next) {
+      setActiveStackScenes(null);
+      setMapHoveredSceneId(null);
+      setLayersOpen(false);
+    }
+  }, [legendOpen]);
 
   useEffect(() => {
     if (!activeStackScenes) return;
@@ -2684,6 +2702,8 @@ function WorkbenchMapComponent({
       if (stackScenesFor) {
         const stack = stackScenesFor(sceneId);
         if (stack && stack.length >= 2) {
+          setLayersOpen(false);
+          setLegendOpen(false);
           setActiveStackScenes(stack);
           return;
         }
@@ -3223,6 +3243,31 @@ function WorkbenchMapComponent({
       DomEvent.disableScrollPropagation(element);
     }
   }, [layersOpen]);
+
+  const hasDeclutterTopRightDock =
+    declutter &&
+    ((!hideDefaultLegend && declutterLegendItems.length > 0) ||
+      Boolean(topControls) ||
+      Boolean(geodataOverlayToggleChip));
+  const shiftedTopOverlay = topOverlayOffsetClass.includes("top-14");
+  const declutterPopoverTopClass = !hasDeclutterTopRightDock
+    ? "top-2"
+    : verticalTopRightControls
+      ? shiftedTopOverlay
+        ? "top-[12.25rem]"
+        : "top-[9.5rem]"
+      : shiftedTopOverlay
+        ? "top-24"
+        : "top-14";
+  const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
+    ? "max-h-[calc(100%-1.5rem)]"
+    : verticalTopRightControls
+      ? shiftedTopOverlay
+        ? "max-h-[calc(100%-13rem)]"
+        : "max-h-[calc(100%-10.25rem)]"
+      : shiftedTopOverlay
+        ? "max-h-[calc(100%-6.75rem)]"
+        : "max-h-[calc(100%-4.25rem)]";
 
   return (
     <div
@@ -3945,16 +3990,21 @@ function WorkbenchMapComponent({
 
       <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />
 
-      {(chrome === "panel" || Boolean(activeStackScenes)) && (
+      {((chrome === "panel" && footprintCount > 0 && !declutter) || Boolean(activeStackScenes)) && (
         <div
+          data-testid="map-stack-overlay-container"
           className={cn(
             "pointer-events-none absolute z-[550] flex flex-col items-start gap-2",
-            topOverlayOffsetClass,
             declutter
-              ? "left-14 w-[min(360px,calc(100%-4.25rem))]"
+              ? cn("left-14 w-[min(360px,calc(100%-4.25rem))]", declutterPopoverTopClass, declutterPopoverMaxHClass)
               : chrome === "panel"
-                ? "left-3 w-[min(360px,calc(100%-4.25rem))]"
-                : "left-16 w-[min(360px,calc(100%-4.75rem))]",
+                ? cn(
+                    "left-3 w-[min(360px,calc(100%-4.75rem))]",
+                    geodataOverlayToggleChip
+                      ? "top-14 max-h-[calc(100%-4.25rem)]"
+                      : cn(topOverlayOffsetClass, "max-h-[calc(100%-1.5rem)]"),
+                  )
+                : "left-16 top-[4.25rem] w-[min(360px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)]",
           )}
         >
           {chrome === "panel" && footprintCount > 0 && !declutter && (
@@ -3967,7 +4017,7 @@ function WorkbenchMapComponent({
               ref={stackPopoverRef}
               role="dialog"
               aria-label={t("panels.map.sameTrackList")}
-              className="pointer-events-auto rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
+              className="pointer-events-auto flex flex-col max-h-full rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-full max-w-full min-w-0"
             >
               <div className="flex items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
                 <span className="text-[13px] font-semibold text-sp-text">
@@ -3987,7 +4037,7 @@ function WorkbenchMapComponent({
                 </button>
               </div>
               <div
-                className="max-h-[220px] overflow-y-auto"
+                className="min-h-0 flex-1 max-h-[220px] overflow-y-auto"
                 onMouseLeave={() => setMapHoveredSceneId(null)}
               >
                 {activeStackScenes.map((item) => {
@@ -4086,7 +4136,7 @@ function WorkbenchMapComponent({
           onDrawModeChange={onDrawModeChange}
           onDrawActiveChange={onDrawActiveChange}
           onClearLayers={onClearLayers}
-          onToggleLayers={() => setLayersOpen((value) => !value)}
+          onToggleLayers={toggleLayers}
           declutter={declutter}
         />
       )}
@@ -4126,7 +4176,7 @@ function WorkbenchMapComponent({
             title={t("panels.map.switchBasemap")}
             aria-label={t("panels.map.switchBasemap")}
             aria-pressed={layersOpen}
-            onClick={() => setLayersOpen((value) => !value)}
+            onClick={toggleLayers}
             className={cn(
               "w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors",
               layersOpen && "bg-sp-hover text-sp-text"
@@ -4196,7 +4246,7 @@ function WorkbenchMapComponent({
                   aria-expanded={legendOpen}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setLegendOpen((prev) => !prev);
+                    toggleLegend();
                   }}
                   className={cn(
                     "sp-dock-trigger flex h-7 shrink-0 w-full items-center justify-between gap-2 px-2.5 text-xs text-sp-text-secondary hover:text-sp-text cursor-pointer select-none outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
@@ -4392,13 +4442,14 @@ function WorkbenchMapComponent({
       {layersOpen && (
         <div
           ref={layerPanelRef}
+          data-testid="map-layers-popover"
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-2rem)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
-              ? "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] origin-top-right"
+              ? "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
               : declutter
-                ? "left-14 top-2 w-[min(290px,calc(100%-4.25rem))] origin-top-left"
-                : "left-16 top-4 w-[min(290px,calc(100%-4.75rem))] origin-top-left",
+                ? cn("left-14 w-[min(290px,calc(100%-4.25rem))] origin-top-left", declutterPopoverTopClass, declutterPopoverMaxHClass)
+                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)] origin-top-left",
           )}
           style={{ zIndex: 790 }}
           onPointerDown={(event) => event.stopPropagation()}
