@@ -1165,10 +1165,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     readAutoUpdateEnabled()
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
-  const [updateInstallBusy, setUpdateInstallBusy] = useState(false);
-  const [updateInstallStatus, setUpdateInstallStatus] = useState<
-    (AppUpdateDialogStatusMessage & { version?: string }) | null
-  >(null);
+  const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
+  const [updateInstallStatuses, setUpdateInstallStatuses] = useState<
+    Record<string, AppUpdateDialogStatusMessage>
+  >({});
   const startupUpdateCheckedRef = useRef(false);
   const updateCheckGenRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
@@ -1206,12 +1206,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const isAuto = Boolean(options?.isAuto);
       const targetVersion = normalizeVersionTag(snapshot.latest_version);
       if (updateInstallInFlightRef.current) {
-        if (!isAuto) {
-          setUpdateInstallStatus({
-            version: targetVersion,
-            kind: "error",
-            text: translate("shell.appUpdate.alreadyInProgress"),
-          });
+        if (!isAuto && targetVersion) {
+          setUpdateInstallStatuses((prev) => ({
+            ...prev,
+            [targetVersion]: {
+              version: targetVersion,
+              kind: "error",
+              text: translate("shell.appUpdate.alreadyInProgress"),
+            },
+          }));
         }
         return;
       }
@@ -1225,8 +1228,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       updateInstallInFlightRef.current = true;
-      setUpdateInstallBusy(true);
-      setUpdateInstallStatus(null);
+      setUpdateInstallBusyVersion(targetVersion || null);
+      setUpdateInstallStatuses((prev) => {
+        if (!targetVersion || !(targetVersion in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetVersion];
+        return next;
+      });
       try {
         const res = await downloadAndApplyAppUpdate({
           version: snapshot.latest_version!,
@@ -1239,11 +1247,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
         if (!res) {
           const failMsg = translate("shell.appUpdate.downloadFailed");
-          setUpdateInstallStatus({
-            version: targetVersion,
-            kind: "error",
-            text: failMsg,
-          });
+          if (targetVersion) {
+            setUpdateInstallStatuses((prev) => ({
+              ...prev,
+              [targetVersion]: {
+                version: targetVersion,
+                kind: "error",
+                text: failMsg,
+              },
+            }));
+          }
           if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
             emitTopToast({ tone: "danger", text: failMsg });
           }
@@ -1256,11 +1269,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const okMsg = res.launched
           ? translate("shell.appUpdate.launchedSuccess")
           : translate("shell.appUpdate.downloadedFallback");
-        setUpdateInstallStatus({
-          version: targetVersion,
-          kind: "success",
-          text: okMsg,
-        });
+        if (targetVersion) {
+          setUpdateInstallStatuses((prev) => ({
+            ...prev,
+            [targetVersion]: {
+              version: targetVersion,
+              kind: "success",
+              text: okMsg,
+            },
+          }));
+        }
         if (!updateDialogOpenRef.current && statusMatchesDisplayed) {
           emitTopToast({ tone: "success", text: okMsg });
         }
@@ -1269,11 +1287,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const displayedVer = latestUpdateVersionRef.current;
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
         const failMsg = translate("shell.appUpdate.downloadFailed");
-        setUpdateInstallStatus({
-          version: targetVersion,
-          kind: "error",
-          text: failMsg,
-        });
+        if (targetVersion) {
+          setUpdateInstallStatuses((prev) => ({
+            ...prev,
+            [targetVersion]: {
+              version: targetVersion,
+              kind: "error",
+              text: failMsg,
+            },
+          }));
+        }
         if ((isAuto || !updateDialogOpenRef.current) && statusMatchesDisplayed) {
           emitTopToast({ tone: "danger", text: failMsg });
         }
@@ -1281,7 +1304,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         autoTriggeredInFlightVersionRef.current = null;
         updateInstallInFlightRef.current = false;
         if (updateSectionMountedRef.current) {
-          setUpdateInstallBusy(false);
+          setUpdateInstallBusyVersion(null);
         }
       }
     },
@@ -1303,20 +1326,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
         setLatestUpdateResult(res);
       }
-      setUpdateInstallStatus((prev) => {
-        if (!prev) return null;
-        if (updateDialogOpenRef.current) return prev;
-        if (!res.has_update || !res.latest_version) return null;
-        return normalizeVersionTag(prev.version) ===
-          normalizeVersionTag(res.latest_version)
-          ? prev
-          : null;
-      });
       const normVersion = normalizeVersionTag(res.latest_version);
+      if (!updateDialogOpenRef.current) {
+        setUpdateInstallStatuses((prev) => {
+          if (!res.has_update || !normVersion) {
+            return Object.keys(prev).length === 0 ? prev : {};
+          }
+          const kept = prev[normVersion];
+          return kept ? { [normVersion]: kept } : {};
+        });
+      }
       if (
         res.has_update &&
         res.latest_version &&
         normVersion &&
+        !updateInstallInFlightRef.current &&
+        !updateDialogOpenRef.current &&
         readAutoUpdateEnabled() &&
         !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
         canInstallInApp(res) &&
@@ -10076,27 +10101,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setDownloadDrawerOpen(true);
         }}
         availableUpdate={availableTitlebarUpdate}
-        updateInstallBusy={updateInstallBusy}
+        updateInstallBusy={Boolean(
+          updateInstallBusyVersion &&
+            availableTitlebarUpdate?.latest_version &&
+            normalizeVersionTag(availableTitlebarUpdate.latest_version) === updateInstallBusyVersion
+        )}
         updateInstallStatus={
-          updateInstallStatus &&
-          (!updateInstallStatus.version ||
-            !availableTitlebarUpdate?.latest_version ||
-            normalizeVersionTag(updateInstallStatus.version) ===
-              normalizeVersionTag(availableTitlebarUpdate.latest_version))
-            ? updateInstallStatus
+          availableTitlebarUpdate?.latest_version
+            ? (updateInstallStatuses[normalizeVersionTag(availableTitlebarUpdate.latest_version)] ??
+              null)
             : null
         }
-        onOpenUpdateDialog={(upd) => {
-          const openedVersion = normalizeVersionTag(upd?.latest_version ?? availableTitlebarUpdate?.latest_version);
-          if (
-            !updateInstallBusy &&
-            updateInstallStatus &&
-            updateInstallStatus.version &&
-            openedVersion &&
-            updateInstallStatus.version !== openedVersion
-          ) {
-            setUpdateInstallStatus(null);
-          }
+        onOpenUpdateDialog={() => {
           setUpdateDialogOpen(true);
         }}
         newChat={
@@ -10746,8 +10762,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           <AppUpdateDialog
             open={updateDialogOpen}
             update={availableTitlebarUpdate}
-            downloading={updateInstallBusy}
-            statusMessage={updateInstallStatus}
+            downloading={Boolean(updateInstallBusyVersion)}
+            downloadingVersion={updateInstallBusyVersion}
+            statusByVersion={updateInstallStatuses}
             onStartDownload={startAppUpdateInstall}
             onClose={() => setUpdateDialogOpen(false)}
             onSkipVersion={(ver) => {

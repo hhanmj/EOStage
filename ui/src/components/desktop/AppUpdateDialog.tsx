@@ -24,7 +24,9 @@ export interface AppUpdateDialogProps {
   open: boolean;
   update: AppUpdateCheckResultView | null;
   downloading?: boolean;
+  downloadingVersion?: string | null;
   statusMessage?: AppUpdateDialogStatusMessage | null;
+  statusByVersion?: Record<string, AppUpdateDialogStatusMessage>;
   onStartDownload?: (snapshot: AppUpdateCheckResultView) => Promise<void> | void;
   onClose: () => void;
   onSkipVersion: (version: string) => void;
@@ -37,7 +39,9 @@ export function AppUpdateDialog({
   open,
   update,
   downloading: controlledDownloading,
+  downloadingVersion: controlledDownloadingVersion,
   statusMessage: controlledStatusMessage,
+  statusByVersion: controlledStatusByVersion,
   onStartDownload,
   onClose,
   onSkipVersion,
@@ -53,18 +57,33 @@ export function AppUpdateDialog({
   const mountedRef = useRef(true);
 
   const activeSnapshot = frozenUpdate ?? (open ? update : null);
+  const activeVersionKey = normalizeVersionTag(activeSnapshot?.latest_version);
   const isControlledDownload = typeof onStartDownload === "function";
+  const hasScopedDownloadingVersion = controlledDownloadingVersion !== undefined;
   const effectiveDownloading = isControlledDownload
-    ? Boolean(controlledDownloading)
+    ? hasScopedDownloadingVersion
+      ? Boolean(
+          controlledDownloadingVersion &&
+            activeVersionKey &&
+            normalizeVersionTag(controlledDownloadingVersion) === activeVersionKey
+        )
+      : Boolean(controlledDownloading)
     : localDownloading || standaloneDownloadInFlight;
+  const anyControlledDownloadInFlight = isControlledDownload
+    ? Boolean(controlledDownloading || controlledDownloadingVersion)
+    : effectiveDownloading;
+  const scopedVersionStatus =
+    controlledStatusByVersion && activeVersionKey
+      ? controlledStatusByVersion[activeVersionKey] ?? null
+      : null;
   const matchingControlledStatus =
-    controlledStatusMessage &&
+    scopedVersionStatus ??
+    (controlledStatusMessage &&
     (!controlledStatusMessage.version ||
       !activeSnapshot?.latest_version ||
-      normalizeVersionTag(controlledStatusMessage.version) ===
-        normalizeVersionTag(activeSnapshot.latest_version))
+      normalizeVersionTag(controlledStatusMessage.version) === activeVersionKey)
       ? controlledStatusMessage
-      : null;
+      : null);
   const effectiveStatusMessage = isControlledDownload
     ? matchingControlledStatus
     : localStatusMessage;
@@ -139,7 +158,7 @@ export function AppUpdateDialog({
   };
 
   const handleDownload = async () => {
-    if (effectiveDownloading) return;
+    if (anyControlledDownloadInFlight) return;
     if (isControlledDownload && onStartDownload) {
       await onStartDownload(activeSnapshot);
       return;
@@ -305,7 +324,7 @@ export function AppUpdateDialog({
             <button
               type="button"
               data-testid="update-dialog-download-btn"
-              disabled={effectiveDownloading}
+              disabled={anyControlledDownloadInFlight}
               onClick={() => void handleDownload()}
               className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm bg-[#18181b] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer disabled:opacity-60 whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
             >

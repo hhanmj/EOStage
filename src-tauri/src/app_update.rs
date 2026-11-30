@@ -1672,6 +1672,9 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
         if pos + 22 + comment_len != tail.len() {
             continue;
         }
+        let disk_num = u16::from_le_bytes([tail[pos + 4], tail[pos + 5]]);
+        let cd_disk = u16::from_le_bytes([tail[pos + 6], tail[pos + 7]]);
+        let entries_disk = u16::from_le_bytes([tail[pos + 8], tail[pos + 9]]) as u64;
         let total_entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
         let cd_size = u32::from_le_bytes([
             tail[pos + 12],
@@ -1686,8 +1689,15 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
             tail[pos + 19],
         ]) as u64;
         let eocd_rel_off = (tail_start - overlay_start) + pos as u64;
-        if total_entries == 0
+        if disk_num != 0
+            || cd_disk != 0
+            || entries_disk != total_entries
+            || total_entries == 0
+            || total_entries == 0xFFFF
+            || cd_size == 0xFFFF_FFFF
+            || cd_offset == 0xFFFF_FFFF
             || cd_size < 46
+            || cd_size > 16 * 1024 * 1024
             || cd_offset
                 .checked_add(cd_size)
                 .is_none_or(|cd_end| cd_end > eocd_rel_off)
@@ -1697,11 +1707,68 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
         if f.seek(SeekFrom::Start(overlay_start + cd_offset)).is_err() {
             return false;
         }
-        let mut cd_sig = [0u8; 4];
-        if f.read_exact(&mut cd_sig).is_err() {
+        let mut cd_buf = vec![0u8; cd_size as usize];
+        if f.read_exact(&mut cd_buf).is_err() {
             return false;
         }
-        return &cd_sig == b"PK\x01\x02";
+        let mut cursor = 0usize;
+        for _ in 0..total_entries {
+            if cursor + 46 > cd_buf.len() || &cd_buf[cursor..cursor + 4] != b"PK\x01\x02" {
+                return false;
+            }
+            let cd_flags = u16::from_le_bytes([cd_buf[cursor + 8], cd_buf[cursor + 9]]);
+            let cd_comp_size = u32::from_le_bytes([
+                cd_buf[cursor + 20],
+                cd_buf[cursor + 21],
+                cd_buf[cursor + 22],
+                cd_buf[cursor + 23],
+            ]) as u64;
+            let name_len = u16::from_le_bytes([cd_buf[cursor + 28], cd_buf[cursor + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([cd_buf[cursor + 30], cd_buf[cursor + 31]]) as usize;
+            let cmt_len = u16::from_le_bytes([cd_buf[cursor + 32], cd_buf[cursor + 33]]) as usize;
+            let lfh_rel_off = u32::from_le_bytes([
+                cd_buf[cursor + 42],
+                cd_buf[cursor + 43],
+                cd_buf[cursor + 44],
+                cd_buf[cursor + 45],
+            ]) as u64;
+            if name_len == 0
+                || cd_comp_size == 0xFFFF_FFFF
+                || lfh_rel_off == 0xFFFF_FFFF
+                || cursor + 46 + name_len + extra_len + cmt_len > cd_buf.len()
+                || lfh_rel_off
+                    .checked_add(30)
+                    .is_none_or(|hdr_end| hdr_end > cd_offset)
+            {
+                return false;
+            }
+            if f.seek(SeekFrom::Start(overlay_start + lfh_rel_off))
+                .is_err()
+            {
+                return false;
+            }
+            let mut rec_lfh = [0u8; 30];
+            if f.read_exact(&mut rec_lfh).is_err() || &rec_lfh[0..4] != b"PK\x03\x04" {
+                return false;
+            }
+            let lfh_comp_size =
+                u32::from_le_bytes([rec_lfh[18], rec_lfh[19], rec_lfh[20], rec_lfh[21]]) as u64;
+            let lfh_name_len = u16::from_le_bytes([rec_lfh[26], rec_lfh[27]]) as usize;
+            let lfh_extra_len = u16::from_le_bytes([rec_lfh[28], rec_lfh[29]]) as u64;
+            if lfh_name_len != name_len
+                || ((cd_flags & 0x0008) == 0 && lfh_comp_size != cd_comp_size)
+                || lfh_rel_off
+                    .checked_add(30)
+                    .and_then(|v| v.checked_add(lfh_name_len as u64))
+                    .and_then(|v| v.checked_add(lfh_extra_len))
+                    .and_then(|v| v.checked_add(cd_comp_size))
+                    .is_none_or(|data_end| data_end > cd_offset)
+            {
+                return false;
+            }
+            cursor += 46 + name_len + extra_len + cmt_len;
+        }
+        return cursor == cd_buf.len();
     }
     false
 }
@@ -5315,6 +5382,34 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let mut f = File::open(&p_good_zip).unwrap();
             validate_installer_binary_structure(&mut f, pe_zip.len() as u64, "good_zip.exe")
                 .expect("PE with valid ZIP EOCD+CD overlay must pass");
+
+            // 99-byte forged ZIP declaring 4 GiB payload or 65535B filename in CD must be rejected
+            let mut forged_giant_zip = pe_zip.clone();
+            let giant_cd_comp = pe_hdr_len + (cd_off as usize) + 20;
+            forged_giant_zip[giant_cd_comp..giant_cd_comp + 4]
+                .copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            let p_giant_zip = tmp.path().join("giant_zip.exe");
+            fs::write(&p_giant_zip, &forged_giant_zip).unwrap();
+            let mut f = File::open(&p_giant_zip).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                forged_giant_zip.len() as u64,
+                "giant_zip.exe"
+            )
+            .is_err());
+
+            let mut forged_name_zip = pe_zip.clone();
+            let cd_name_off = pe_hdr_len + (cd_off as usize) + 28;
+            forged_name_zip[cd_name_off..cd_name_off + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+            let p_name_zip = tmp.path().join("giant_name_zip.exe");
+            fs::write(&p_name_zip, &forged_name_zip).unwrap();
+            let mut f = File::open(&p_name_zip).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                forged_name_zip.len() as u64,
+                "giant_name_zip.exe"
+            )
+            .is_err());
         }
     }
 }

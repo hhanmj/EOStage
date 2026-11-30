@@ -796,6 +796,7 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
     });
 }
 
+#[cfg(test)]
 fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
     let mut http_enable = false;
     let mut http_host = String::new();
@@ -835,39 +836,6 @@ fn parse_scutil_proxy_output(raw: &str) -> Option<String> {
     if socks_enable && !socks_host.is_empty() && !socks_port.is_empty() {
         return Some(format!("socks5h://{socks_host}:{socks_port}"));
     }
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn detect_macos_scutil_proxy_url() -> Option<String> {
-    use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
-
-    type ScutilProxyCache = Option<(Instant, Option<String>)>;
-    static CACHE: OnceLock<Mutex<ScutilProxyCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < Duration::from_secs(10) {
-                return cached.clone();
-            }
-        }
-    }
-    let detected = std::process::Command::new("scutil")
-        .arg("--proxy")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|txt| parse_scutil_proxy_output(&txt));
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), detected.clone()));
-    }
-    detected
-}
-
-#[cfg(not(target_os = "macos"))]
-fn detect_macos_scutil_proxy_url() -> Option<String> {
     None
 }
 
@@ -1178,6 +1146,50 @@ fn resolve_os_system_proxy_for_url(scheme: &str, host: &str, port: u16) -> Optio
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_windows_registry_custom_proxy(reg_txt: String) -> Option<reqwest::Proxy> {
+    if parse_windows_registry_proxy_for_url(&reg_txt, "https", "example.com", 443).is_none()
+        && parse_windows_registry_proxy_for_url(&reg_txt, "http", "example.com", 80).is_none()
+    {
+        return None;
+    }
+    let reg_arc = std::sync::Arc::new(reg_txt);
+    Some(reqwest::Proxy::custom(move |url| {
+        let host = url.host_str().unwrap_or("");
+        if host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+        {
+            return None;
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let raw = parse_windows_registry_proxy_for_url(&reg_arc, url.scheme(), host, port)?;
+        reqwest::Url::parse(&raw).ok()
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_scutil_custom_proxy(scutil_txt: String) -> Option<reqwest::Proxy> {
+    if parse_macos_scutil_proxy_for_host(&scutil_txt, "example.com", 443).is_none() {
+        return None;
+    }
+    let txt_arc = std::sync::Arc::new(scutil_txt);
+    Some(reqwest::Proxy::custom(move |url| {
+        let host = url.host_str().unwrap_or("");
+        if host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+        {
+            return None;
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let raw = parse_macos_scutil_proxy_for_host(&txt_arc, host, port)?;
+        reqwest::Url::parse(&raw).ok()
+    }))
+}
+
 fn apply_geodata_client_proxy(
     builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
@@ -1299,15 +1311,40 @@ where
         using_proxy = true;
     } else {
         #[cfg(target_os = "macos")]
-        if let Some(sys_proxy_url) = detect_macos_scutil_proxy_url() {
-            if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
-                builder = builder.no_proxy().proxy(proxy);
-                using_proxy = true;
+        {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+                .arg("--proxy")
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(txt) = String::from_utf8(out.stdout) {
+                        if let Some(proxy) = build_macos_scutil_custom_proxy(txt) {
+                            builder = builder.no_proxy().proxy(proxy);
+                            using_proxy = true;
+                        }
+                    }
+                }
             }
         }
-        // On Windows/Linux without ambient proxy env, preserve caller builder + reqwest's built-in `system-proxy`.
+        #[cfg(windows)]
+        {
+            if let Ok(out) = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                ])
+                .output()
+            {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if let Some(proxy) = build_windows_registry_custom_proxy(txt) {
+                        builder = builder.no_proxy().proxy(proxy);
+                        using_proxy = true;
+                    }
+                }
+            }
+        }
+        // Preserve caller Policy::none, timeouts, and user-agent across all OS branches.
     }
 
     Ok((builder, loopback_tls_bypass, using_proxy))
@@ -25835,6 +25872,57 @@ files = [\n\
             "missing custom user-agent: {raw_req}"
         );
         let _ = redir_srv.join();
+
+        // 7. Unscoped Windows per-protocol registry ProxyServer (`http=...;https=...`) routes via custom proxy,
+        // honors ProxyOverride, and keeps caller Policy::none() and User-Agent.
+        let win_proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let win_proxy_addr = win_proxy_listener.local_addr().unwrap();
+        let (win_req_tx, win_req_rx) = std::sync::mpsc::channel();
+        let win_proxy_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = win_proxy_listener.accept() {
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                let _ = win_req_tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/never\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let reg_txt = format!(
+            "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http={win_proxy_addr};https=127.0.0.1:1\n    ProxyOverride    REG_SZ    *.bypass.local;<local>\n"
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_for_url(&reg_txt, "http", "svc.bypass.local", 80),
+            None
+        );
+        let win_custom_proxy = build_windows_registry_custom_proxy(reg_txt)
+            .expect("per-protocol Windows registry must build custom proxy");
+        let win_client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent("EOStage-GeoDataTools/1.0")
+            .no_proxy()
+            .proxy(win_custom_proxy)
+            .build()
+            .unwrap();
+        let win_resp = win_client.get("http://routed.example/ping").send().expect(
+            "http request must route through per-protocol http= proxy without following 302",
+        );
+        assert_eq!(win_resp.status().as_u16(), 302);
+        let proxied_raw = win_req_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            proxied_raw.contains("http://routed.example/ping"),
+            "got: {proxied_raw}"
+        );
+        assert!(
+            proxied_raw
+                .to_ascii_lowercase()
+                .contains("user-agent: eostage-geodatatools/1.0"),
+            "missing custom user-agent: {proxied_raw}"
+        );
+        let _ = win_proxy_srv.join();
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -381,4 +381,49 @@ test("DesktopTitlebar update pill reflects background auto-update busy and failu
     </I18nProvider>
   );
   assert.equal(dlgView.queryByText("v0.3.0 failure"), null);
+
+  // Scoped downloadingVersion + statusByVersion: busy & status belong strictly to frozen 0.2.0 and never leak to/from 0.3.0
+  dlgView.rerender(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.3.0" })}
+        downloading={true}
+        downloadingVersion="0.2.0"
+        statusByVersion={{
+          "0.2.0": { kind: "error", text: "retained 0.2.0 error", version: "0.2.0" },
+          "0.3.0": { kind: "success", text: "other 0.3.0 success", version: "0.3.0" },
+        }}
+        onStartDownload={() => {}}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.ok(dlgView.getByText("retained 0.2.0 error"));
+  assert.equal(dlgView.queryByText("other 0.3.0 success"), null);
+  assert.ok(dlgView.getByTestId("update-dialog-download-btn").textContent?.includes("正在下载校验"));
+  dlgView.unmount();
+
+  // Freshly opened 0.3.0 dialog does NOT show 0.2.0 spinner text while still preventing concurrent download launch
+  const dlgV3 = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.3.0" })}
+        downloading={true}
+        downloadingVersion="0.2.0"
+        statusByVersion={{
+          "0.2.0": { kind: "error", text: "retained 0.2.0 error", version: "0.2.0" },
+        }}
+        onStartDownload={() => {}}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>
+  );
+  assert.equal(dlgV3.queryByText("retained 0.2.0 error"), null);
+  const v3DownloadBtn = dlgV3.getByTestId("update-dialog-download-btn") as HTMLButtonElement;
+  assert.equal(v3DownloadBtn.disabled, true);
+  assert.ok(!v3DownloadBtn.textContent?.includes("正在下载校验"));
 });
