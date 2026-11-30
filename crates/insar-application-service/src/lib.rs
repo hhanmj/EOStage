@@ -10057,7 +10057,7 @@ impl ApplicationService {
             .validate()
             .map_err(|reason| ApplicationServiceError::InvalidRequest { reason })?;
         hls_catalogue::reject_asf_removed_legacy_dataset(&request.search.query.dataset)?;
-
+        validate_sar_provider_capabilities(&request.search.query)?;
         progress(SarSearchProgressUpdate::live(
             &request.request_id,
             SarSearchProgressStage::Planning,
@@ -10423,7 +10423,7 @@ impl ApplicationService {
             .validate()
             .map_err(|reason| ApplicationServiceError::InvalidRequest { reason })?;
         hls_catalogue::reject_asf_removed_legacy_dataset(&request.search.query.dataset)?;
-
+        validate_sar_provider_capabilities(&request.search.query)?;
         progress(SarSearchProgressUpdate::live(
             &request.request_id,
             SarSearchProgressStage::Planning,
@@ -10454,18 +10454,24 @@ impl ApplicationService {
                     .lock()
                     .map_err(|_| ApplicationServiceError::StatePoisoned)?;
                 store
-                    .load_sar_cache_decision(
+                    .load_sar_cache_decision_with_candidate_limit(
                         &request.search.query,
                         cache_now,
                         SAR_SEARCH_CACHE_MAX_AGE_SECONDS,
+                        Some(continuation_cap),
                     )
                     .map_err(ApplicationServiceError::from)
             })?
         };
+        let effective_continuation_limit = request
+            .search
+            .query
+            .max_results
+            .map(|target| target.max(continuation_cap));
         let incremental = match cache_decision {
             StoreSarCacheDecision::Reuse { batch: cached } => {
                 let mut candidates = cached.candidates;
-                if let Some(target) = request.search.query.max_results {
+                if let Some(target) = effective_continuation_limit {
                     let target = usize::try_from(target).unwrap_or(usize::MAX);
                     candidates.truncate(target);
                 }
@@ -10473,7 +10479,11 @@ impl ApplicationService {
                 let mut search_stats = cached.search_stats;
                 if let Some(stats) = &mut search_stats {
                     stats.frozen_candidate_count = candidate_count;
-                    stats.truncated = stopped_at_safety_ceiling(request.search.query.max_results)
+                    stats.truncated = (stopped_at_safety_ceiling(effective_continuation_limit)
+                        || stats
+                            .matched_count
+                            .is_some_and(|matched| matched > candidate_count)
+                        || stats.provider_returned_count > candidate_count)
                         && (stats.truncated
                             || stats
                                 .matched_count
@@ -10496,18 +10506,21 @@ impl ApplicationService {
                 matched_count,
             } => {
                 let candidate_count = u64::try_from(cached.candidates.len()).unwrap_or(u64::MAX);
-                let search_stats = Some(recompute_subset_search_stats(
+                let mut stats = recompute_subset_search_stats(
                     cached.search_stats.as_ref(),
                     matched_count,
                     candidate_count,
-                    request.search.query.max_results,
+                    effective_continuation_limit,
                     "ASF",
-                ));
+                );
+                if matched_count > candidate_count {
+                    stats.truncated = true;
+                }
                 let snapshot = self.save_reused_sar_cache_batch(
                     &request,
                     cached.provider_id,
                     query,
-                    search_stats,
+                    Some(stats),
                     cached.candidates,
                     request.page_size,
                     progress,
@@ -14388,6 +14401,20 @@ fn reused_catalogue_search_stats(
         stats.source_attempts.clear();
     }
     stats
+}
+
+fn validate_sar_provider_capabilities(
+    query: &insar_core::SarSearchQuery,
+) -> Result<(), ApplicationServiceError> {
+    if query.dataset.trim().eq_ignore_ascii_case("SLC-BURST") {
+        insar_provider::asf::burst::build_burst_cmr_query(query)
+            .map(|_| ())
+            .map_err(ApplicationServiceError::Provider)
+    } else {
+        insar_provider::asf::query::plan_sar_query(query)
+            .map(|_| ())
+            .map_err(ApplicationServiceError::Provider)
+    }
 }
 
 fn recompute_subset_search_stats(

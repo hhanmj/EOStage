@@ -2,10 +2,10 @@ use std::cmp::Reverse;
 
 use insar_core::{
     catalog_query_superset_contains, catalog_search_cache_key, decide_sar_search_cache,
-    filter_catalog_batch_for_subset, filter_sar_batch_for_subset, is_complete_catalog_superset,
-    is_complete_sar_superset, sar_query_superset_contains, sar_search_cache_key,
-    CatalogSearchQuery, FrozenSearchBatch, FrozenSearchStats, SarSearchCacheDecision,
-    SarSearchQuery, SearchWorkbenchState, StoreSearchBatchRequest,
+    filter_catalog_batch_for_subset, filter_sar_batch_for_subset_with_limit,
+    is_complete_catalog_superset, is_complete_sar_superset, sar_query_superset_contains,
+    sar_search_cache_key, CatalogSearchQuery, FrozenSearchBatch, FrozenSearchStats,
+    SarSearchCacheDecision, SarSearchQuery, SearchWorkbenchState, StoreSearchBatchRequest,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
@@ -305,6 +305,16 @@ impl TaskStore {
         now_epoch: u64,
         max_age_seconds: u64,
     ) -> Result<StoreSarCacheDecision, StoreError> {
+        self.load_sar_cache_decision_with_candidate_limit(query, now_epoch, max_age_seconds, None)
+    }
+
+    pub fn load_sar_cache_decision_with_candidate_limit(
+        &self,
+        query: &SarSearchQuery,
+        now_epoch: u64,
+        max_age_seconds: u64,
+        candidate_limit_override: Option<u64>,
+    ) -> Result<StoreSarCacheDecision, StoreError> {
         let cache_key =
             sar_search_cache_key(query).map_err(|error| StoreError::invalid(error.user_message))?;
         let cutoff = sqlite_epoch(
@@ -344,13 +354,14 @@ impl TaskStore {
                 SarSearchCacheDecision::Miss => {}
             }
         }
-        self.load_sar_superset_decision(query, cutoff)
+        self.load_sar_superset_decision(query, cutoff, candidate_limit_override)
     }
 
     fn load_sar_superset_decision(
         &self,
         query: &SarSearchQuery,
         cutoff: i64,
+        candidate_limit_override: Option<u64>,
     ) -> Result<StoreSarCacheDecision, StoreError> {
         let rows = self.scan_fresh_complete_cache_rows(cutoff)?;
         let mut candidates = Vec::new();
@@ -395,6 +406,8 @@ impl TaskStore {
                 .then_with(|| left.cache_key.cmp(&right.cache_key))
         });
 
+        let limit_override =
+            candidate_limit_override.map(|cap| query.max_results.map(|limit| limit.max(cap)));
         for candidate in candidates {
             let Some(snapshot_json) = self
                 .connection
@@ -428,7 +441,7 @@ impl TaskStore {
                 continue;
             }
             if let Ok(Some((filtered_batch, matched_count))) =
-                filter_sar_batch_for_subset(&batch, query)
+                filter_sar_batch_for_subset_with_limit(&batch, query, limit_override)
             {
                 return Ok(StoreSarCacheDecision::SubsetReuse {
                     batch: filtered_batch,

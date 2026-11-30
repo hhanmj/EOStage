@@ -1295,3 +1295,131 @@ fn sentinel2_l1c_and_sentinel3_standard_live_public_cdse_search_persists_snapsho
 
     service.shutdown().unwrap();
 }
+
+#[test]
+fn unified_sar_search_reuses_300_item_superset_without_truncating_at_first_page() {
+    let db = TempStore::new();
+    let wide_query: insar_core::SarSearchQuery = serde_json::from_value(json!({
+        "provider": "ASF",
+        "dataset": "SENTINEL-1",
+        "start": "2026-01-01T00:00:00Z",
+        "end": "2026-02-01T00:00:00Z",
+        "aoi_geojson": aoi(),
+        "max_results": 2000
+    }))
+    .unwrap();
+    let cache_key = insar_core::sar_search_cache_key(&wide_query).unwrap();
+    let candidates = (0..300)
+        .map(|idx| insar_core::SnapshotItem {
+            item_id: format!("PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1A-{idx:03}"),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: format!("S1A-SCENE-{idx:03}"),
+            acquisition_datetime: Some("2026-01-15T00:00:00Z".to_owned()),
+            footprint_geojson: Some(aoi()),
+            metadata: json!({
+                "platform": "Sentinel-1A",
+                "processing_level": "SLC",
+                "flight_direction": "ASCENDING"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            payload: json!({
+                "file_name": format!("S1A-{idx:03}.zip"),
+                "download_url": format!("http://127.0.0.1:18080/S1A-{idx:03}.zip")
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: None,
+        })
+        .collect::<Vec<_>>();
+    let wide_batch = insar_core::FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "sar-300-wide".to_owned(),
+        provider_id: "asf.catalog".to_owned(),
+        created_at: "2026-02-01T00:00:00Z".to_owned(),
+        aoi_name: "测试区".to_owned(),
+        aoi_geojson: Some(aoi()),
+        query: serde_json::to_value(&wide_query)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+        search_stats: Some(insar_core::FrozenSearchStats {
+            matched_count: Some(300),
+            fetched_record_count: Some(300),
+            mapped_record_count: Some(300),
+            provider_returned_count: 300,
+            frozen_candidate_count: 300,
+            truncated: false,
+            source: "ASF_BATCH".to_owned(),
+            source_attempts: vec![],
+        }),
+        candidates,
+    };
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        store
+            .save_search_batch_with_sar_cache(
+                &insar_core::StoreSearchBatchRequest {
+                    batch: wide_batch,
+                    workbench: insar_core::SearchWorkbenchState {
+                        batch_id: "sar-300-wide".to_owned(),
+                        checked_item_ids: Vec::new(),
+                        page_index: 0,
+                        page_size: 100,
+                        revision: 0,
+                    },
+                    activate_workbench: false,
+                },
+                &cache_key,
+                now_epoch,
+                true,
+            )
+            .unwrap();
+    }
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let narrow: UnifiedSearchRequest = serde_json::from_value(json!({
+        "request_id": "unified-sar-300-narrow",
+        "resource_id": "science.sentinel-1.standard.v1",
+        "aoi": aoi(),
+        "aoi_name": "测试区",
+        "time_range": {
+            "start": "2026-01-05T00:00:00Z",
+            "end": "2026-01-25T00:00:00Z"
+        },
+        "filters": {
+            "dataset": "SENTINEL-1",
+            "flight_direction": "ASCENDING"
+        }
+    }))
+    .unwrap();
+    service.search_start(narrow).unwrap();
+    let terminal = wait_terminal(&service, "unified-sar-300-narrow");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    assert!(!terminal.possibly_incomplete);
+    assert_eq!(terminal.items_kept, 300);
+
+    let batch = service.restore(true).unwrap().workbench_batch.unwrap();
+    assert_eq!(batch.candidates.len(), 300);
+    let stats = batch.search_stats.unwrap();
+    assert_eq!(stats.matched_count, Some(300));
+    assert_eq!(stats.frozen_candidate_count, 300);
+    assert!(!stats.truncated);
+    service.shutdown().unwrap();
+}

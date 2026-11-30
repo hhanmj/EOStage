@@ -5846,6 +5846,32 @@ fn sar_superset_cache_reuses_without_remote_calls_and_respects_bypass_cache() {
         desc_batch.candidates[0].item_id,
         "PROVIDER::asf.catalog::COLLECTION::SENTINEL-1::ITEM::S1B-DESC"
     );
+
+    // Unsupported provider capabilities MUST still fail even when a complete superset exists!
+    let mut bad_look = wide.clone();
+    bad_look.request_id = "sar-bad-look".to_owned();
+    bad_look.batch_id = "sar-bad-look-batch".to_owned();
+    bad_look.search.query.look_direction = Some("RIGHT".to_owned());
+    let look_err = service.sar_search_and_freeze(&bad_look).unwrap_err();
+    assert!(matches!(
+        look_err,
+        insar_application_service::ApplicationServiceError::Provider(ref e)
+            if e.code == "ASF_QUERY_UNSUPPORTED"
+    ));
+
+    let mut bad_grd_pol = wide.clone();
+    bad_grd_pol.request_id = "sar-bad-grd".to_owned();
+    bad_grd_pol.batch_id = "sar-bad-grd-batch".to_owned();
+    bad_grd_pol.search.query.processing_levels = vec!["GRD_HD".to_owned()];
+    bad_grd_pol.search.query.polarizations = vec!["VV".to_owned()];
+    let grd_err = service.sar_search_and_freeze(&bad_grd_pol).unwrap_err();
+    assert!(matches!(
+        grd_err,
+        insar_application_service::ApplicationServiceError::Provider(ref e)
+            if e.code == "ASF_QUERY_INVALID"
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
     service.shutdown().unwrap();
 }
 

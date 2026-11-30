@@ -466,7 +466,7 @@ fn parse_sar_bound(raw: Option<&str>, is_end: bool) -> Result<Option<DateTime<Ut
     if normalized.len() == 10 {
         let date = NaiveDate::parse_from_str(&normalized, "%Y-%m-%d").map_err(|_| ())?;
         let naive = if is_end {
-            date.and_hms_nano_opt(23, 59, 59, 999_999_999).ok_or(())?
+            date.and_hms_opt(23, 59, 59).ok_or(())?
         } else {
             date.and_hms_opt(0, 0, 0).ok_or(())?
         };
@@ -553,6 +553,21 @@ fn normalize_sar_polarization_set(values: &[String]) -> BTreeSet<String> {
         .filter(|item| !item.is_empty())
         .map(normalize_sar_polarization_token)
         .collect()
+}
+
+fn is_slc_burst_dataset(dataset: &str) -> bool {
+    dataset.trim().eq_ignore_ascii_case("SLC-BURST")
+}
+
+fn normalize_sar_processing_levels_for_dataset(
+    dataset: &str,
+    values: &[String],
+) -> BTreeSet<String> {
+    let tokens = normalize_sar_token_set(values);
+    if is_slc_burst_dataset(dataset) && tokens.is_empty() {
+        return BTreeSet::from(["BURST".to_owned()]);
+    }
+    tokens
 }
 
 fn token_set_superset_contains(cached: &BTreeSet<String>, requested: &BTreeSet<String>) -> bool {
@@ -719,8 +734,12 @@ pub fn sar_query_superset_contains(cached: &SarSearchQuery, requested: &SarSearc
 
     // SAR-REG-004 guard: broad legacy `"GRD"` must never collapse with or expand
     // into/from sub-qualifiers like `GRD_HD`, `GRD_HS`, `GRD_MD`, `GRD_MS`, `GRD_FD`.
-    let cached_levels = normalize_sar_token_set(&cached.processing_levels);
-    let req_levels = normalize_sar_token_set(&requested.processing_levels);
+    let cached_levels =
+        normalize_sar_processing_levels_for_dataset(&cached.dataset, &cached.processing_levels);
+    let req_levels = normalize_sar_processing_levels_for_dataset(
+        &requested.dataset,
+        &requested.processing_levels,
+    );
     if (cached_levels.contains("GRD") || req_levels.contains("GRD")) && cached_levels != req_levels
     {
         return false;
@@ -809,6 +828,17 @@ pub fn filter_sar_batch_for_subset(
     cached: &FrozenSearchBatch,
     requested: &SarSearchQuery,
 ) -> ProviderResult<Option<(FrozenSearchBatch, u64)>> {
+    filter_sar_batch_for_subset_with_limit(cached, requested, None)
+}
+
+/// Like [`filter_sar_batch_for_subset`], with an optional override for the maximum
+/// candidate count kept from cache (used by progressive unified-search callers whose
+/// `max_results` is a remote first-page chunk size rather than the desired local cap).
+pub fn filter_sar_batch_for_subset_with_limit(
+    cached: &FrozenSearchBatch,
+    requested: &SarSearchQuery,
+    candidate_limit_override: Option<Option<u64>>,
+) -> ProviderResult<Option<(FrozenSearchBatch, u64)>> {
     cached
         .validate()
         .map_err(|reason| cache_error("SAR_CACHE_BATCH_INVALID", "SAR 缓存批次无效", reason))?;
@@ -823,7 +853,11 @@ pub fn filter_sar_batch_for_subset(
         return Ok(None);
     };
     let req_platforms = normalize_sar_token_set(&requested.platforms);
-    let req_levels = normalize_sar_token_set(&requested.processing_levels);
+    let is_burst = is_slc_burst_dataset(&requested.dataset);
+    let req_levels = normalize_sar_processing_levels_for_dataset(
+        &requested.dataset,
+        &requested.processing_levels,
+    );
     let req_beams = normalize_sar_beam_set(&requested.dataset, &requested.beam_modes);
     let req_pols = normalize_sar_polarization_set(&requested.polarizations);
     let Ok(req_flight) = normalize_sar_flight_direction(requested.flight_direction.as_deref())
@@ -890,18 +924,29 @@ pub fn filter_sar_batch_for_subset(
             }
         }
         if !req_levels.is_empty() {
-            let Some(level) = candidate
+            let level = candidate
                 .metadata
                 .get("processing_level")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .map(str::to_ascii_uppercase)
-            else {
-                continue;
-            };
-            if !req_levels.contains(&level) {
-                continue;
+                .map(str::to_ascii_uppercase);
+            let burst_family_matches = is_burst
+                && req_levels.len() == 1
+                && req_levels.contains("BURST")
+                && (candidate
+                    .metadata
+                    .get("product_family")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pf| pf.trim().eq_ignore_ascii_case("BURST"))
+                    || matches!(level.as_deref(), Some("BURST" | "L1")));
+            if !burst_family_matches {
+                let Some(level) = level else {
+                    continue;
+                };
+                if !req_levels.contains(&level) {
+                    continue;
+                }
             }
         }
         if !req_beams.is_empty() {
@@ -996,7 +1041,8 @@ pub fn filter_sar_batch_for_subset(
     }
 
     let matched_count = u64::try_from(filtered.len()).unwrap_or(u64::MAX);
-    if let Some(limit) = requested.max_results {
+    let effective_limit = candidate_limit_override.unwrap_or(requested.max_results);
+    if let Some(limit) = effective_limit {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         filtered.truncate(limit);
     }
@@ -2630,5 +2676,96 @@ mod superset_cache_tests {
             &s2_limit_all
         ));
         assert!(catalog_query_superset_contains(&s2_limit_100, &s2_limit_50));
+
+        // 6. SLC-BURST processing_levels: ["BURST"] <-> [] reuse + candidate matching (product_family/L1).
+        let burst_unfiltered: SarSearchQuery = serde_json::from_value(json!({
+            "provider": "ASF",
+            "dataset": "SLC-BURST",
+            "start": "2026-01-01",
+            "end": "2026-01-31",
+            "max_results": 500,
+            "aoi_geojson": sample_polygon(),
+        }))
+        .unwrap();
+        let mut burst_item = sar_item(
+            "BURST-1",
+            "2026-01-10T00:00:00Z",
+            Some("Sentinel-1A"),
+            Some("L1"),
+            Some("IW"),
+            Some("VV"),
+            Some("ASCENDING"),
+            Some(40),
+            None,
+        );
+        burst_item
+            .metadata
+            .insert("product_family".to_owned(), json!("BURST"));
+        let mut burst_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "burst-wide".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-02-01T00:00:00Z".to_owned(),
+            aoi_name: "AOI".to_owned(),
+            aoi_geojson: Some(sample_polygon()),
+            query: serde_json::to_value(&burst_unfiltered)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+            search_stats: Some(sar_stats(Some(1), 1, false)),
+            candidates: vec![burst_item],
+        };
+        let mut burst_with_level = burst_unfiltered.clone();
+        burst_with_level.processing_levels = vec!["BURST".to_owned()];
+        burst_with_level.max_results = Some(250);
+        let (filtered_burst, matched_burst) =
+            filter_sar_batch_for_subset(&burst_batch, &burst_with_level)
+                .unwrap()
+                .expect(
+                    "SLC-BURST processing_levels=[\"BURST\"] must reuse unfiltered burst batch",
+                );
+        assert_eq!(matched_burst, 1);
+        assert_eq!(filtered_burst.candidates.len(), 1);
+        assert_eq!(filtered_burst.candidates[0].item_id, "BURST-1");
+
+        // `filter_sar_batch_for_subset_with_limit` preserves >250 items under continuation cap override.
+        let many_bursts = (0..300)
+            .map(|i| {
+                let mut item = sar_item(
+                    &format!("BURST-{i}"),
+                    "2026-01-10T00:00:00Z",
+                    Some("Sentinel-1A"),
+                    Some("L1"),
+                    Some("IW"),
+                    Some("VV"),
+                    Some("ASCENDING"),
+                    Some(40),
+                    None,
+                );
+                item.metadata
+                    .insert("product_family".to_owned(), json!("BURST"));
+                item
+            })
+            .collect::<Vec<_>>();
+        burst_batch.candidates = many_bursts;
+        burst_batch.search_stats = Some(sar_stats(Some(300), 300, false));
+        let (overridden, over_matched) = filter_sar_batch_for_subset_with_limit(
+            &burst_batch,
+            &burst_with_level,
+            Some(Some(2_000)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(over_matched, 300);
+        assert_eq!(overridden.candidates.len(), 300);
+
+        // Date-only `end` aligns with ASF's 23:59:59Z (never accepts 23:59:59.500Z).
+        let mut rfc_end_past = burst_unfiltered.clone();
+        rfc_end_past.end = Some("2026-01-31T23:59:59.500Z".to_owned());
+        assert!(!sar_query_superset_contains(
+            &burst_unfiltered,
+            &rfc_end_past
+        ));
     }
 }

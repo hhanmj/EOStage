@@ -3963,7 +3963,7 @@ function WorkbenchMapComponent({
               ref={stackPopoverRef}
               role="dialog"
               aria-label={t("panels.map.sameTrackList")}
-              className="pointer-events-auto rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden min-w-[290px] max-w-[380px]"
+              className="pointer-events-auto rounded-sp-md border border-sp-line bg-sp-surface shadow-overlay overflow-hidden w-[min(360px,100%)] min-w-0"
             >
               <div className="flex items-center justify-between px-3 py-2 border-b border-sp-line bg-sp-surface-muted select-none">
                 <span className="text-[13px] font-semibold text-sp-text">
