@@ -1788,35 +1788,81 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
     }
 
     const MAX_PNG_DECOMPRESSED: u64 = 64 * 1024 * 1024;
-    let row_bits = u64::from(width)
-        .checked_mul(channels)
-        .and_then(|v| v.checked_mul(u64::from(bit_depth)));
-    let expected_non_interlaced = row_bits.and_then(|bits| {
-        let row_bytes = 1u64.checked_add(bits.div_ceil(8))?;
-        u64::from(height).checked_mul(row_bytes)
-    });
-    let Some(expected_len) = expected_non_interlaced else {
-        return false;
+    let scanline_bytes = |w: u32| -> Option<u64> {
+        let bits = u64::from(w)
+            .checked_mul(channels)
+            .and_then(|v| v.checked_mul(u64::from(bit_depth)))?;
+        1u64.checked_add(bits.div_ceil(8))
     };
-    if interlace == 0 && expected_len > MAX_PNG_DECOMPRESSED {
+
+    let (expected_len, passes): (u64, Vec<(u32, u64)>) = if interlace == 0 {
+        let Some(row_bytes) = scanline_bytes(width) else {
+            return false;
+        };
+        let Some(total) = row_bytes.checked_mul(u64::from(height)) else {
+            return false;
+        };
+        (total, vec![(height, row_bytes)])
+    } else {
+        // Adam7 7-pass interlaced layout: exact pass byte counts + per-scanline filter check
+        const ADAM7_X_ORIG: [u32; 7] = [0, 4, 0, 2, 0, 1, 0];
+        const ADAM7_Y_ORIG: [u32; 7] = [0, 0, 4, 0, 2, 0, 1];
+        const ADAM7_X_STEP: [u32; 7] = [8, 8, 4, 4, 2, 2, 1];
+        const ADAM7_Y_STEP: [u32; 7] = [8, 8, 8, 4, 4, 2, 2];
+        let mut total = 0u64;
+        let mut pass_dims = Vec::with_capacity(7);
+        for p in 0..7 {
+            if width <= ADAM7_X_ORIG[p] || height <= ADAM7_Y_ORIG[p] {
+                continue;
+            }
+            let pass_w = (width - 1 - ADAM7_X_ORIG[p]) / ADAM7_X_STEP[p] + 1;
+            let pass_h = (height - 1 - ADAM7_Y_ORIG[p]) / ADAM7_Y_STEP[p] + 1;
+            let Some(row_bytes) = scanline_bytes(pass_w) else {
+                return false;
+            };
+            let Some(pass_bytes) = row_bytes.checked_mul(u64::from(pass_h)) else {
+                return false;
+            };
+            let Some(next_total) = total.checked_add(pass_bytes) else {
+                return false;
+            };
+            total = next_total;
+            pass_dims.push((pass_h, row_bytes));
+        }
+        (total, pass_dims)
+    };
+
+    if expected_len == 0 || expected_len > MAX_PNG_DECOMPRESSED {
         return false;
     }
-    let read_cap = if interlace == 0 {
-        expected_len.saturating_add(1)
-    } else {
-        MAX_PNG_DECOMPRESSED.saturating_add(1)
-    };
+    let read_cap = expected_len.saturating_add(1);
     let mut decoder = ZlibDecoder::new(std::io::Cursor::new(idat)).take(read_cap);
     let mut decoded = Vec::new();
     if decoder.read_to_end(&mut decoded).is_err() {
         return false;
     }
-    let decoded_len = decoded.len() as u64;
-    if interlace == 0 {
-        decoded_len == expected_len
-    } else {
-        decoded_len > 0 && decoded_len <= MAX_PNG_DECOMPRESSED
+    if decoded.len() as u64 != expected_len {
+        return false;
     }
+    let mut pos = 0usize;
+    for (pass_h, row_bytes) in passes {
+        let Ok(row_stride) = usize::try_from(row_bytes) else {
+            return false;
+        };
+        for _ in 0..pass_h {
+            let Some(&filter_byte) = decoded.get(pos) else {
+                return false;
+            };
+            if filter_byte > 4 {
+                return false;
+            }
+            pos = match pos.checked_add(row_stride) {
+                Some(next) if next <= decoded.len() => next,
+                _ => return false,
+            };
+        }
+    }
+    pos == decoded.len()
 }
 
 fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
@@ -1825,13 +1871,13 @@ fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
     }
     let mut i = 2usize;
     let mut saw_sof = false;
+    let mut is_lossless_sof = false;
+    let mut is_arithmetic_sof = false;
+    let mut saw_dqt = false;
+    let mut saw_dht = false;
     while let Some(marker_pos) = i.checked_add(1) {
-        if marker_pos >= bytes.len() {
+        if marker_pos >= bytes.len() || bytes[i] != 0xFF {
             return false;
-        }
-        if bytes[i] != 0xFF {
-            i += 1;
-            continue;
         }
         let marker = bytes[marker_pos];
         if marker == 0xFF {
@@ -1876,7 +1922,17 @@ fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 | 0xCE
                 | 0xCF
         );
-        if is_sof {
+        if marker == 0xDB {
+            if seg_len < 67 {
+                return false;
+            }
+            saw_dqt = true;
+        } else if marker == 0xC4 {
+            if seg_len < 19 {
+                return false;
+            }
+            saw_dht = true;
+        } else if is_sof {
             if seg_len < 8 {
                 return false;
             }
@@ -1886,9 +1942,60 @@ fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             if width == 0 || height == 0 || !matches!(comps, 1 | 3 | 4) {
                 return false;
             }
+            if matches!(marker, 0xC3 | 0xC7 | 0xCB | 0xCF) {
+                is_lossless_sof = true;
+            }
+            if matches!(marker, 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF) {
+                is_arithmetic_sof = true;
+            }
             saw_sof = true;
         } else if marker == 0xDA {
-            return saw_sof && bytes[next_i..].windows(2).any(|w| w == [0xFF, 0xD9]);
+            if !saw_sof || (!saw_dqt && !is_lossless_sof) || (!saw_dht && !is_arithmetic_sof) {
+                return false;
+            }
+            if seg_len < 6 {
+                return false;
+            }
+            let ns = usize::from(bytes[i + 4]);
+            if !(1..=4).contains(&ns) || seg_len != 6 + 2 * ns {
+                return false;
+            }
+            let mut pos = next_i;
+            let mut scan_entropy_bytes = 0usize;
+            let mut resumed_marker_pos = None;
+            while pos < bytes.len() {
+                if bytes[pos] != 0xFF {
+                    scan_entropy_bytes += 1;
+                    pos += 1;
+                    continue;
+                }
+                while pos + 1 < bytes.len() && bytes[pos + 1] == 0xFF {
+                    pos += 1;
+                }
+                if pos + 1 >= bytes.len() {
+                    return false;
+                }
+                let scan_marker = bytes[pos + 1];
+                if scan_marker == 0x00 {
+                    scan_entropy_bytes += 1;
+                    pos += 2;
+                } else if (0xD0..=0xD7).contains(&scan_marker) {
+                    pos += 2;
+                } else if scan_marker == 0xD9 {
+                    return scan_entropy_bytes > 0;
+                } else {
+                    if scan_entropy_bytes == 0 {
+                        return false;
+                    }
+                    resumed_marker_pos = Some(pos);
+                    break;
+                }
+            }
+            let Some(next_marker) = resumed_marker_pos else {
+                return false;
+            };
+            i = next_marker;
+            continue;
         }
         i = next_i;
     }
@@ -1903,26 +2010,295 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
     let Some(riff_end) = 8usize.checked_add(riff_size) else {
         return false;
     };
-    if riff_size < 12 || riff_end > bytes.len() {
+    if riff_size < 12 || riff_end != bytes.len() {
         return false;
     }
-    let tag = &bytes[12..16];
-    let chunk_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
-    let Some(chunk_end) = 20usize.checked_add(chunk_len) else {
-        return false;
+
+    let validate_vp8_payload = |payload: &[u8]| -> bool {
+        if payload.len() <= 10 || (payload[0] & 1) != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+            return false;
+        }
+        let first_part_size =
+            ((u32::from(payload[0]) | (u32::from(payload[1]) << 8) | (u32::from(payload[2]) << 16))
+                >> 5) as usize;
+        if first_part_size == 0
+            || 10usize
+                .checked_add(first_part_size)
+                .is_none_or(|end| end > payload.len())
+        {
+            return false;
+        }
+        let w = u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF;
+        let h = u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF;
+        w > 0 && h > 0
     };
-    if chunk_end > riff_end {
-        return false;
+    let validate_vp8l_payload = |payload: &[u8]| -> bool {
+        if payload.len() <= 5 || payload[0] != 0x2F {
+            return false;
+        }
+        let packed = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        let w = (packed & 0x3FFF) + 1;
+        let h = ((packed >> 14) & 0x3FFF) + 1;
+        w <= 16_384 && h <= 16_384
+    };
+
+    let mut offset = 12usize;
+    let mut first_chunk = true;
+    let mut saw_image_bitstream = false;
+    while let Some(hdr_end) = offset.checked_add(8) {
+        if hdr_end > riff_end {
+            return false;
+        }
+        let tag = &bytes[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let Some(data_end) = hdr_end.checked_add(chunk_len) else {
+            return false;
+        };
+        if data_end > riff_end {
+            return false;
+        }
+        let payload = &bytes[hdr_end..data_end];
+        if first_chunk {
+            first_chunk = false;
+            if tag == b"VP8 " {
+                if !validate_vp8_payload(payload) {
+                    return false;
+                }
+                saw_image_bitstream = true;
+            } else if tag == b"VP8L" {
+                if !validate_vp8l_payload(payload) {
+                    return false;
+                }
+                saw_image_bitstream = true;
+            } else if tag == b"VP8X" {
+                if chunk_len != 10 {
+                    return false;
+                }
+                let canvas_w = (u32::from_le_bytes([payload[4], payload[5], payload[6], 0])) + 1;
+                let canvas_h = (u32::from_le_bytes([payload[7], payload[8], payload[9], 0])) + 1;
+                if canvas_w == 0 || canvas_h == 0 || canvas_w > 16_384 || canvas_h > 16_384 {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if tag == b"VP8 " {
+            if !validate_vp8_payload(payload) {
+                return false;
+            }
+            saw_image_bitstream = true;
+        } else if tag == b"VP8L" {
+            if !validate_vp8l_payload(payload) {
+                return false;
+            }
+            saw_image_bitstream = true;
+        }
+        let next_off = data_end.saturating_add(chunk_len & 1);
+        if next_off >= riff_end {
+            return saw_image_bitstream && (next_off == riff_end || data_end == riff_end);
+        }
+        offset = next_off;
     }
-    if tag == b"VP8 " {
-        chunk_len >= 10 && bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A]
-    } else if tag == b"VP8L" {
-        chunk_len >= 5 && bytes.len() >= 25 && bytes[20] == 0x2F
-    } else if tag == b"VP8X" {
-        chunk_len >= 10 && bytes.len() >= 30
-    } else {
-        false
+    false
+}
+
+struct ClassicTiffMeta {
+    width: u32,
+    height: u32,
+    samples_per_pixel: u32,
+    photometric: u16,
+    has_colormap: bool,
+    has_extra_samples: bool,
+    data_offsets_valid: bool,
+}
+
+fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
+    if bytes.len() < 16 || (&bytes[0..4] != b"II*\0" && &bytes[0..4] != b"MM\0*") {
+        return None;
     }
+    let le = &bytes[0..4] == b"II*\0";
+    let rd_u16 = |off: usize| -> u16 {
+        if le {
+            u16::from_le_bytes([bytes[off], bytes[off + 1]])
+        } else {
+            u16::from_be_bytes([bytes[off], bytes[off + 1]])
+        }
+    };
+    let rd_u32 = |off: usize| -> u32 {
+        if le {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        } else {
+            u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        }
+    };
+    let ifd_off = rd_u32(4) as usize;
+    if ifd_off < 8 || ifd_off.checked_add(2).is_none_or(|end| end > bytes.len()) {
+        return None;
+    }
+    let entries = rd_u16(ifd_off) as usize;
+    if entries == 0
+        || ifd_off
+            .checked_add(2)
+            .and_then(|v| v.checked_add(entries * 12 + 4))
+            .is_none_or(|end| end > bytes.len())
+    {
+        return None;
+    }
+
+    let read_int_array = |eoff: usize,
+                          ftype: u16,
+                          count: usize,
+                          total_bytes: usize,
+                          val_or_off: u32|
+     -> Option<Vec<usize>> {
+        let cap = count.min(64);
+        let mut out = Vec::with_capacity(cap);
+        if total_bytes <= 4 {
+            match ftype {
+                1 => {
+                    for k in 0..cap {
+                        out.push(usize::from(bytes[eoff + 8 + k]));
+                    }
+                }
+                3 | 8 => {
+                    for k in 0..cap {
+                        out.push(usize::from(rd_u16(eoff + 8 + k * 2)));
+                    }
+                }
+                4 | 9 => {
+                    out.push(val_or_off as usize);
+                }
+                _ => return None,
+            }
+        } else {
+            let table_off = val_or_off as usize;
+            match ftype {
+                1 => {
+                    for k in 0..cap {
+                        out.push(usize::from(bytes[table_off + k]));
+                    }
+                }
+                3 | 8 => {
+                    for k in 0..cap {
+                        out.push(usize::from(rd_u16(table_off + k * 2)));
+                    }
+                }
+                4 | 9 => {
+                    for k in 0..cap {
+                        out.push(rd_u32(table_off + k * 4) as usize);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    };
+
+    let mut tiff_w = 0u32;
+    let mut tiff_h = 0u32;
+    let mut samples_per_pixel = 1u32;
+    let mut photometric = 1u16;
+    let mut has_colormap = false;
+    let mut has_extra_samples = false;
+    let mut strip_offsets: Option<Vec<usize>> = None;
+    let mut strip_counts: Option<Vec<usize>> = None;
+    let mut tile_offsets: Option<Vec<usize>> = None;
+    let mut tile_counts: Option<Vec<usize>> = None;
+
+    for e in 0..entries {
+        let eoff = ifd_off + 2 + e * 12;
+        let tag = rd_u16(eoff);
+        let ftype = rd_u16(eoff + 2);
+        let count = rd_u32(eoff + 4) as usize;
+        let val_or_off = rd_u32(eoff + 8);
+        let type_size: usize = match ftype {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => return None,
+        };
+        let total_bytes = count.checked_mul(type_size)?;
+        if total_bytes > 4 {
+            let off = val_or_off as usize;
+            if off < 8
+                || off
+                    .checked_add(total_bytes)
+                    .is_none_or(|end| end > bytes.len())
+            {
+                return None;
+            }
+        }
+        let scalar_val = if total_bytes <= 4 && (ftype == 3 || ftype == 8) {
+            u32::from(rd_u16(eoff + 8))
+        } else {
+            val_or_off
+        };
+        match tag {
+            256 => tiff_w = scalar_val,
+            257 => tiff_h = scalar_val,
+            262 => photometric = scalar_val as u16,
+            277 if count >= 1 => samples_per_pixel = scalar_val.max(1),
+            320 if count > 0 => has_colormap = true,
+            338 if count > 0 => has_extra_samples = true,
+            273 if count > 0 => {
+                strip_offsets = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
+            }
+            279 if count > 0 => {
+                strip_counts = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
+            }
+            324 if count > 0 => {
+                tile_offsets = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
+            }
+            325 if count > 0 => {
+                tile_counts = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
+            }
+            _ => {}
+        }
+    }
+    if tiff_w == 0 || tiff_h == 0 || tiff_w > 16_384 || tiff_h > 16_384 {
+        return None;
+    }
+    let check_ranges = |offsets: &[usize], counts: Option<&[usize]>| -> bool {
+        if offsets.is_empty() {
+            return false;
+        }
+        for (idx, &off) in offsets.iter().enumerate() {
+            if off < 8 || off >= bytes.len() {
+                return false;
+            }
+            if let Some(cnts) = counts {
+                let Some(&cnt) = cnts.get(idx) else {
+                    return false;
+                };
+                if cnt == 0 || off.checked_add(cnt).is_none_or(|end| end > bytes.len()) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let data_offsets_valid = strip_offsets
+        .as_deref()
+        .is_some_and(|offs| check_ranges(offs, strip_counts.as_deref()))
+        || tile_offsets
+            .as_deref()
+            .is_some_and(|offs| check_ranges(offs, tile_counts.as_deref()));
+
+    Some(ClassicTiffMeta {
+        width: tiff_w,
+        height: tiff_h,
+        samples_per_pixel,
+        photometric,
+        has_colormap,
+        has_extra_samples,
+        data_offsets_valid,
+    })
 }
 
 pub(crate) fn is_valid_tile_image_bytes(bytes: &[u8]) -> bool {
@@ -1935,45 +2311,8 @@ pub(crate) fn is_valid_tile_image_bytes(bytes: &[u8]) -> bool {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return validate_webp_tile_structure(bytes);
     }
-    if bytes.len() >= 14 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
-        let w = u16::from_le_bytes([bytes[6], bytes[7]]);
-        let h = u16::from_le_bytes([bytes[8], bytes[9]]);
-        let trimmed = bytes
-            .iter()
-            .rposition(|&b| b != 0)
-            .map(|idx| &bytes[..=idx])
-            .unwrap_or(&[]);
-        return w > 0 && h > 0 && trimmed.last().copied() == Some(0x3B);
-    }
-    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
-        let file_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
-        let px_off = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
-        return file_size <= bytes.len()
-            && px_off >= 14 + dib_size
-            && px_off < bytes.len()
-            && dib_size >= 12;
-    }
     if bytes.len() >= 16 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
-        let le = &bytes[0..4] == b"II*\0";
-        let ifd_off = if le {
-            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
-        } else {
-            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize
-        };
-        if ifd_off < 8 || ifd_off.checked_add(2).is_none_or(|end| end > bytes.len()) {
-            return false;
-        }
-        let entries = if le {
-            u16::from_le_bytes([bytes[ifd_off], bytes[ifd_off + 1]]) as usize
-        } else {
-            u16::from_be_bytes([bytes[ifd_off], bytes[ifd_off + 1]]) as usize
-        };
-        return entries > 0
-            && ifd_off
-                .checked_add(2)
-                .and_then(|v| v.checked_add(entries * 12 + 4))
-                .is_some_and(|end| end <= bytes.len());
+        return parse_classic_tiff_header(bytes).is_some_and(|m| m.data_offsets_valid);
     }
     false
 }
@@ -2403,14 +2742,29 @@ pub(crate) fn inspect_xyz_tile_header(bytes: &[u8]) -> XyzTileHeaderInfo {
         };
     }
 
-    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
-        let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]])).max(1);
-        let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]])).max(1);
+    if let Some(meta) = parse_classic_tiff_header(bytes) {
+        let layout = if meta.photometric == 3 || meta.has_colormap {
+            XyzTilePixelLayout::Paletted {
+                has_alpha: meta.has_extra_samples,
+            }
+        } else if meta.samples_per_pixel >= 4 {
+            XyzTilePixelLayout::Rgba
+        } else if meta.samples_per_pixel == 2 {
+            XyzTilePixelLayout::GrayAlpha
+        } else if meta.samples_per_pixel == 1 {
+            XyzTilePixelLayout::Gray {
+                has_trns: meta.has_extra_samples,
+            }
+        } else {
+            XyzTilePixelLayout::Rgb {
+                has_trns: meta.has_extra_samples,
+            }
+        };
         return XyzTileHeaderInfo {
-            width,
-            height,
-            layout: XyzTilePixelLayout::Paletted { has_alpha: true },
-            detected_ext: Some("gif"),
+            width: meta.width.max(1),
+            height: meta.height.max(1),
+            layout,
+            detected_ext: Some("tif"),
         };
     }
 
@@ -4342,26 +4696,45 @@ pub(crate) fn read_text_response_bounded(
     String::from_utf8(buf).map_err(|e| format!("{context_tag}: TEXT_UTF8_FAILED ({e})"))
 }
 
+fn is_macos_os_root_symlink_path(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
+}
+
+fn check_no_symlink_ancestors_io(path: &Path, context_tag: &str) -> Result<(), String> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || is_macos_os_root_symlink_path(ancestor) {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight_safe_output_file(dest: &Path, context_tag: &str) -> Result<(), String> {
+    check_no_symlink_ancestors_io(dest, context_tag)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
+        }
+        if meta.is_dir() {
+            return Err(format!("{context_tag}: 目标路径为目录，拒绝覆写"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn atomic_rename_no_symlink(
     tmp: &Path,
     dest: &Path,
     context_tag: &str,
 ) -> Result<(), String> {
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if fs::symlink_metadata(parent)
-            .ok()
-            .is_some_and(|m| m.file_type().is_symlink())
-        {
-            let _ = fs::remove_file(tmp);
-            return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
-        }
-    }
-    if fs::symlink_metadata(dest)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
+    if let Err(err) = preflight_safe_output_file(dest, context_tag) {
         let _ = fs::remove_file(tmp);
-        return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
+        return Err(err);
     }
     fs::rename(tmp, dest).map_err(|e| {
         let _ = fs::remove_file(tmp);
@@ -4379,18 +4752,7 @@ pub(crate) fn atomic_write_bytes_exclusive(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("{tag}: INVALID_DEST_PARENT"))?;
-    if fs::symlink_metadata(parent)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!("{tag}: UNSAFE_SYMLINK_DIR"));
-    }
-    if fs::symlink_metadata(dest_path)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!("{tag}: UNSAFE_SYMLINK_FILE"));
-    }
+    preflight_safe_output_file(dest_path, tag)?;
     fs::create_dir_all(parent).map_err(|e| format!("{tag}: CREATE_DIR_FAILED: {e}"))?;
     let stem = dest_path
         .file_stem()
@@ -9837,14 +10199,71 @@ pub fn execute_open_geodata_query_with_progress(
                         .join("geodata_downloads")
                         .join(format!("satellite_tiles_{}_{}", source_key, zoom_tag))
                 });
-            if fs::symlink_metadata(&out_dir)
-                .ok()
-                .is_some_and(|m| m.file_type().is_symlink())
-            {
-                return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接瓦片目录".to_owned());
+            check_no_symlink_ancestors_io(&out_dir, "UNSAFE_OUTPUT_DIR")?;
+            if let Ok(meta) = fs::symlink_metadata(&out_dir) {
+                if meta.file_type().is_symlink() {
+                    return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接瓦片目录".to_owned());
+                }
+                if !meta.is_dir() {
+                    return Err("UNSAFE_OUTPUT_DIR: 输出瓦片路径已存在且不是目录".to_owned());
+                }
             }
-            fs::create_dir_all(&out_dir)
-                .map_err(|err| format!("CREATE_TILE_DIR_FAILED: {err}"))?;
+            let mut created_out_ancestors: Vec<PathBuf> = Vec::new();
+            {
+                let mut cur: Option<&Path> = Some(out_dir.as_path());
+                while let Some(p) = cur {
+                    if p.as_os_str().is_empty() || p.exists() {
+                        break;
+                    }
+                    created_out_ancestors.push(p.to_path_buf());
+                    cur = p.parent();
+                }
+            }
+            if created_out_ancestors.is_empty() {
+                preflight_safe_output_file(&out_dir.join("tiles_manifest.json"), "XYZ_MANIFEST")?;
+                if will_stitch_raster
+                    || export_format == "vrt"
+                    || (!stitch_mosaic && export_format != "mbtiles" && export_format != "zip")
+                {
+                    preflight_safe_output_file(
+                        &out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.vrt")),
+                        "XYZ_VRT",
+                    )?;
+                }
+                if will_stitch_raster {
+                    let planned_tif = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.tif"));
+                    preflight_safe_output_file(&planned_tif, "XYZ_MOSAIC")?;
+                    match export_format.as_str() {
+                        "png" => {
+                            preflight_safe_output_file(&planned_tif.with_extension("png"), "XYZ_MOSAIC")?;
+                            preflight_safe_output_file(&planned_tif.with_extension("pgw"), "XYZ_MOSAIC")?;
+                            preflight_safe_output_file(&planned_tif.with_extension("prj"), "XYZ_MOSAIC")?;
+                        }
+                        "jpg" | "jpeg" => {
+                            preflight_safe_output_file(&planned_tif.with_extension("jpg"), "XYZ_MOSAIC")?;
+                            preflight_safe_output_file(&planned_tif.with_extension("jgw"), "XYZ_MOSAIC")?;
+                            preflight_safe_output_file(&planned_tif.with_extension("prj"), "XYZ_MOSAIC")?;
+                        }
+                        "envi" => {
+                            preflight_safe_output_file(&planned_tif.with_extension("bin"), "XYZ_MOSAIC")?;
+                            preflight_safe_output_file(&planned_tif.with_extension("hdr"), "XYZ_MOSAIC")?;
+                        }
+                        _ => {}
+                    }
+                }
+                if export_format == "mbtiles" {
+                    preflight_safe_output_file(
+                        &out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles")),
+                        "XYZ_MBTILES",
+                    )?;
+                }
+                if export_format == "zip" {
+                    preflight_safe_output_file(
+                        &out_dir.join(format!("tiles_{source_key}_{zoom_tag}.zip")),
+                        "XYZ_ZIP",
+                    )?;
+                }
+            }
 
             let ext = if source_key.contains("osm")
                 || source_key.contains("openstreetmap")
@@ -9944,6 +10363,7 @@ pub fn execute_open_geodata_query_with_progress(
                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
             };
             let early_failure_threshold = worker_count.clamp(6, 12);
+            let shared_native_engine = discover_native_gis_engine();
 
             std::thread::scope(|scope| {
                 for _ in 0..worker_count {
@@ -10074,7 +10494,6 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                             continue;
                         };
-                        consecutive_failures.store(0, std::sync::atomic::Ordering::Relaxed);
 
                         let mut header_info = inspect_xyz_tile_header(&bytes);
                         let tile_ext = header_info
@@ -10107,10 +10526,9 @@ pub fn execute_open_geodata_query_with_progress(
                                 "sub_ix": sub_ix,
                                 "sub_iy": sub_iy,
                             }));
-                            let engine = discover_native_gis_engine();
-                            if engine.is_discovered()
+                            if shared_native_engine.is_discovered()
                                 && matches!(
-                                    engine.crop_and_upsample_subtile(&img_path, sub_ix, sub_iy, shift),
+                                    shared_native_engine.crop_and_upsample_subtile(&img_path, sub_ix, sub_iy, shift),
                                     Ok(true)
                                 )
                             {
@@ -10121,8 +10539,24 @@ pub fn execute_open_geodata_query_with_progress(
                                         if post_ext != tile_ext {
                                             let renamed_path =
                                                 out_dir.join(format!("{stem}.{post_ext}"));
-                                            if fs::rename(&img_path, &renamed_path).is_ok() {
-                                                img_path = renamed_path;
+                                            match preflight_safe_output_file(
+                                                &renamed_path,
+                                                "XYZ_SUBTILE_RENAME",
+                                            ) {
+                                                Err(err) => {
+                                                    if let Ok(mut guard) = write_error.lock() {
+                                                        if guard.is_none() {
+                                                            *guard = Some(err);
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                                Ok(()) => {
+                                                    if fs::rename(&img_path, &renamed_path).is_ok()
+                                                    {
+                                                        img_path = renamed_path;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -10139,6 +10573,54 @@ pub fn execute_open_geodata_query_with_progress(
                                 ]);
                             }
                         }
+
+                        // Full native GDAL pixel + alpha decode verification before a tile can enter
+                        // VRT / MBTiles / ZIP / mosaic outputs. Distinguish Ok(false) (corrupt bytes)
+                        // from Err(_) (runtime unavailability) so valid tiles are not misclassified.
+                        if shared_native_engine.is_discovered() {
+                            match shared_native_engine.verify_xyz_tile_decodable(&img_path) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    let _ = fs::remove_file(&img_path);
+                                    let failed = failed_atomic
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                        + 1;
+                                    let streak = consecutive_failures
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                        + 1;
+                                    let done =
+                                        completed_atomic.load(std::sync::atomic::Ordering::Acquire);
+                                    if done == 0 && streak >= early_failure_threshold {
+                                        record_abort(format!(
+                                            "XYZ_TILE_DECODE_FAILED: 连续 {streak} 次瓦片像素解码校验失败（{source_key}），已中止并发下载。"
+                                        ));
+                                        break;
+                                    }
+                                    if (done + failed).is_multiple_of(progress_step)
+                                        || (done + failed) == total_planned_tiles
+                                    {
+                                        on_progress(json!({
+                                            "phase": "downloading",
+                                            "source": source_key,
+                                            "zooms": target_zooms,
+                                            "zoom": z,
+                                            "x": x,
+                                            "y": y,
+                                            "completed_tiles": done,
+                                            "failed_tiles": failed,
+                                            "total_tiles": total_planned_tiles,
+                                            "total_bytes": total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed),
+                                        }));
+                                    }
+                                    continue;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        let done = completed_atomic
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
                         let final_tile_ext = img_path
                             .extension()
                             .and_then(|s| s.to_str())
@@ -10179,9 +10661,6 @@ pub fn execute_open_geodata_query_with_progress(
                         let running_bytes = total_bytes_atomic
                             .fetch_add(actual_file_bytes, std::sync::atomic::Ordering::Relaxed)
                             + actual_file_bytes;
-                        let done = completed_atomic
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
                         let failed = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
                         if (done + failed).is_multiple_of(progress_step)
                             || (done + failed) == total_planned_tiles
@@ -10246,6 +10725,9 @@ pub fn execute_open_geodata_query_with_progress(
 
             if let Ok(mut err_guard) = write_error.lock() {
                 if let Some(err) = err_guard.take() {
+                    for d in &created_out_ancestors {
+                        let _ = fs::remove_dir(d);
+                    }
                     return Err(err);
                 }
             }
@@ -10255,6 +10737,9 @@ pub fn execute_open_geodata_query_with_progress(
                 .into_inner()
                 .map_err(|_| "XYZ_TILE_COLLECTION_POISONED".to_owned())?;
             if tiles_sorted.is_empty() {
+                for d in &created_out_ancestors {
+                    let _ = fs::remove_dir(d);
+                }
                 return Err(aborted_reason.unwrap_or_else(|| {
                     format!(
                         "XYZ_TILES_ALL_FAILED: 计划下载 {total_planned_tiles} 张瓦片但全部失败（{source_key}）"
@@ -10430,9 +10915,8 @@ pub fn execute_open_geodata_query_with_progress(
                         vrt_xml.push_str("  </VRTRasterBand>\n");
                     }
                     vrt_xml.push_str("</VRTDataset>\n");
-                    if atomic_write_bytes_exclusive(&vrt_path, vrt_xml.as_bytes(), "XYZ_VRT").is_ok() {
-                        mosaic_vrt_path_str = Some(vrt_path.to_string_lossy().to_string());
-                    }
+                    atomic_write_bytes_exclusive(&vrt_path, vrt_xml.as_bytes(), "XYZ_VRT")?;
+                    mosaic_vrt_path_str = Some(vrt_path.to_string_lossy().to_string());
                 }
 
                 if will_stitch_raster {
@@ -10441,9 +10925,8 @@ pub fn execute_open_geodata_query_with_progress(
                         "mbtiles" | "zip" | "vrt" => "gtiff",
                         other => other,
                     };
-                    let engine = discover_native_gis_engine();
-                    if engine.is_discovered() {
-                        let stitch_res = engine
+                    if shared_native_engine.is_discovered() {
+                        let stitch_res = shared_native_engine
                             .stitch_xyz_tiles_to_geotiff(
                                 &tile_files_for_stitch,
                                 actual_x_min,
@@ -10501,76 +10984,101 @@ pub fn execute_open_geodata_query_with_progress(
             if export_format == "mbtiles" && !all_tile_files.is_empty() {
                 let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
                 let mbt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles"));
-                let _ = fs::remove_file(&mbt_path);
-                let mut conn = rusqlite::Connection::open(&mbt_path)
-                    .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
-                conn.execute_batch(
-                    "CREATE TABLE metadata (name text, value text);
-                     CREATE UNIQUE INDEX name ON metadata (name);
-                     CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
-                     CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
-                )
-                .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
-
-                let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
-                let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
-                let bounds_str = format!(
-                    "{:.6},{:.6},{:.6},{:.6}",
-                    grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
+                preflight_safe_output_file(&mbt_path, "XYZ_MBTILES")?;
+                let mbt_tmp = make_unique_tmp_path(
+                    &out_dir,
+                    &format!("mosaic_{source_key}_{zoom_tag}"),
+                    "mbtiles",
                 );
-                let center_str = format!(
-                    "{:.6},{:.6},{}",
-                    (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
-                    (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
-                    max_zoom
-                );
-                let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
-                    "png"
-                } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
-                    "webp"
-                } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
-                    "png"
-                } else {
-                    "jpg"
+                let cleanup_mbt_tmp = |tmp_p: &Path| {
+                    let _ = fs::remove_file(tmp_p);
+                    if let Some(s) = tmp_p.to_str() {
+                        for suffix in ["-journal", "-wal", "-shm"] {
+                            let _ = fs::remove_file(format!("{s}{suffix}"));
+                        }
+                    }
                 };
-                let meta_rows = [
-                    ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
-                    ("type", "baselayer".to_owned()),
-                    ("version", "1.3".to_owned()),
-                    (
-                        "description",
-                        format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
-                    ),
-                    ("format", mbt_format.to_owned()),
-                    ("bounds", bounds_str),
-                    ("center", center_str),
-                    ("minzoom", min_zoom.to_string()),
-                    ("maxzoom", max_zoom.to_string()),
-                ];
-                let tx = conn
-                    .transaction()
-                    .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
-                for (k, v) in &meta_rows {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
-                        rusqlite::params![k, v],
+                let build_mbt_res: Result<(), String> = (|| {
+                    let mut conn = rusqlite::Connection::open(&mbt_tmp)
+                        .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                    conn.execute_batch(
+                        "CREATE TABLE metadata (name text, value text);
+                         CREATE UNIQUE INDEX name ON metadata (name);
+                         CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+                         CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
                     )
-                    .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
+                    .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
+
+                    let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
+                    let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
+                    let bounds_str = format!(
+                        "{:.6},{:.6},{:.6},{:.6}",
+                        grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
+                    );
+                    let center_str = format!(
+                        "{:.6},{:.6},{}",
+                        (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
+                        (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
+                        max_zoom
+                    );
+                    let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
+                        "png"
+                    } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
+                        "webp"
+                    } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    let meta_rows = [
+                        ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
+                        ("type", "baselayer".to_owned()),
+                        ("version", "1.3".to_owned()),
+                        (
+                            "description",
+                            format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
+                        ),
+                        ("format", mbt_format.to_owned()),
+                        ("bounds", bounds_str),
+                        ("center", center_str),
+                        ("minzoom", min_zoom.to_string()),
+                        ("maxzoom", max_zoom.to_string()),
+                    ];
+                    let tx = conn
+                        .transaction()
+                        .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
+                    for (k, v) in &meta_rows {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
+                            rusqlite::params![k, v],
+                        )
+                        .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
+                    }
+                    for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
+                        let tile_bytes = fs::read(img_path)
+                            .map_err(|e| format!("MBTILES_READ_TILE_FAILED: {e}"))?;
+                        // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
+                        let max_y_idx = (1u32 << tile_z) - 1;
+                        let tms_row = max_y_idx - *tile_y;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
+                        )
+                        .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
+                    }
+                    tx.commit()
+                        .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
+                    drop(conn);
+                    Ok(())
+                })();
+                if let Err(err) = build_mbt_res {
+                    cleanup_mbt_tmp(&mbt_tmp);
+                    return Err(err);
                 }
-                for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
-                    let tile_bytes = fs::read(img_path)
-                        .map_err(|e| format!("MBTILES_READ_TILE_FAILED: {e}"))?;
-                    // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
-                    let max_y_idx = (1u32 << tile_z) - 1;
-                    let tms_row = max_y_idx - *tile_y;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
-                    )
-                    .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
+                if let Err(err) = atomic_rename_no_symlink(&mbt_tmp, &mbt_path, "XYZ_MBTILES") {
+                    cleanup_mbt_tmp(&mbt_tmp);
+                    return Err(err);
                 }
-                tx.commit()
-                    .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
                 let mbt_str = mbt_path.to_string_lossy().to_string();
                 mbtiles_path_str = Some(mbt_str.clone());
                 exported_mosaic_path_str = Some(mbt_str);
@@ -10654,101 +11162,114 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
             let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-            let _ = atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST");
+            atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
 
             // Real ZIP archive packaging (`{z}/{x}/{y}.{ext}` + sidecars + stitched `.tif`/`.vrt` + `tiles_manifest.json`)
             if let Some(ref zip_s) = zip_archive_path_str {
                 use std::io::Write;
                 let zip_path = Path::new(zip_s);
-                if fs::symlink_metadata(zip_path)
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_symlink())
-                {
-                    return Err("UNSAFE_OUTPUT_FILE: 拒绝覆写符号链接归档文件".to_owned());
-                }
-                let _ = fs::remove_file(zip_path);
-                let zfile = fs::File::create(zip_path)
-                    .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
-                let mut zwriter = zip::ZipWriter::new(zfile);
-                let zopts = zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated);
+                preflight_safe_output_file(zip_path, "XYZ_ZIP")?;
+                let zip_tmp = make_unique_tmp_path(
+                    &out_dir,
+                    &format!("tiles_{source_key}_{zoom_tag}"),
+                    "zip",
+                );
+                let build_zip_res: Result<(), String> = (|| {
+                    let zfile = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&zip_tmp)
+                        .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
+                    let mut zwriter = zip::ZipWriter::new(zfile);
+                    let zopts = zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
 
-                for (tile_z, tile_x, tile_y, img_path, tile_ext) in &all_tile_files {
-                    let tile_bytes = fs::read(img_path)
-                        .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
-                    let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{tile_ext}");
-                    zwriter
-                        .start_file(entry_name, zopts)
-                        .map_err(|e| format!("ZIP_ENTRY_FAILED: {e}"))?;
-                    zwriter
-                        .write_all(&tile_bytes)
-                        .map_err(|e| format!("ZIP_WRITE_FAILED: {e}"))?;
+                    for (tile_z, tile_x, tile_y, img_path, tile_ext) in &all_tile_files {
+                        let tile_bytes = fs::read(img_path)
+                            .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
+                        let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{tile_ext}");
+                        zwriter
+                            .start_file(entry_name, zopts)
+                            .map_err(|e| format!("ZIP_ENTRY_FAILED: {e}"))?;
+                        zwriter
+                            .write_all(&tile_bytes)
+                            .map_err(|e| format!("ZIP_WRITE_FAILED: {e}"))?;
 
-                    if write_sidecars {
-                        let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
-                        let tile_world_ext = if tile_ext == "png" {
-                            "pgw"
-                        } else if tile_ext == "webp" {
-                            "wld"
-                        } else {
-                            "jgw"
-                        };
-                        for side_ext in [tile_world_ext, "prj"] {
-                            let side_path = out_dir.join(format!("{stem}.{side_ext}"));
-                            if let Ok(side_bytes) = fs::read(&side_path) {
-                                let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
-                                zwriter
-                                    .start_file(side_entry, zopts)
-                                    .map_err(|e| format!("ZIP_SIDE_ENTRY_FAILED: {e}"))?;
-                                zwriter
-                                    .write_all(&side_bytes)
-                                    .map_err(|e| format!("ZIP_SIDE_WRITE_FAILED: {e}"))?;
+                        if write_sidecars {
+                            let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
+                            let tile_world_ext = if tile_ext == "png" {
+                                "pgw"
+                            } else if tile_ext == "webp" {
+                                "wld"
+                            } else {
+                                "jgw"
+                            };
+                            for side_ext in [tile_world_ext, "prj"] {
+                                let side_path = out_dir.join(format!("{stem}.{side_ext}"));
+                                if let Ok(side_bytes) = fs::read(&side_path) {
+                                    let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
+                                    zwriter
+                                        .start_file(side_entry, zopts)
+                                        .map_err(|e| format!("ZIP_SIDE_ENTRY_FAILED: {e}"))?;
+                                    zwriter
+                                        .write_all(&side_bytes)
+                                        .map_err(|e| format!("ZIP_SIDE_WRITE_FAILED: {e}"))?;
+                                }
                             }
                         }
                     }
-                }
-                if let Some(ref tif_s) = mosaic_tif_path_str {
-                    let tif_p = Path::new(tif_s);
-                    if let (Some(fname), Ok(mut tif_file)) = (
-                        tif_p.file_name().and_then(|n| n.to_str()),
-                        fs::File::open(tif_p),
-                    ) {
-                        let tif_len = fs::metadata(tif_p).map(|m| m.len()).unwrap_or(0);
-                        let tif_zopts = if tif_len >= 0xFFFF_FFFF {
-                            zopts.large_file(true)
-                        } else {
-                            zopts
-                        };
-                        zwriter
-                            .start_file(fname, tif_zopts)
-                            .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
-                        std::io::copy(&mut tif_file, &mut zwriter)
-                            .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
+                    if let Some(ref tif_s) = mosaic_tif_path_str {
+                        let tif_p = Path::new(tif_s);
+                        if let (Some(fname), Ok(mut tif_file)) = (
+                            tif_p.file_name().and_then(|n| n.to_str()),
+                            fs::File::open(tif_p),
+                        ) {
+                            let tif_len = fs::metadata(tif_p).map(|m| m.len()).unwrap_or(0);
+                            let tif_zopts = if tif_len >= 0xFFFF_FFFF {
+                                zopts.large_file(true)
+                            } else {
+                                zopts
+                            };
+                            zwriter
+                                .start_file(fname, tif_zopts)
+                                .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
+                            std::io::copy(&mut tif_file, &mut zwriter)
+                                .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
+                        }
                     }
-                }
-                if let Some(ref vrt_s) = mosaic_vrt_path_str {
-                    let vrt_p = Path::new(vrt_s);
-                    if let (Some(fname), Ok(vrt_bytes)) = (
-                        vrt_p.file_name().and_then(|n| n.to_str()),
-                        fs::read(vrt_p),
-                    ) {
-                        zwriter
-                            .start_file(fname, zopts)
-                            .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
-                        zwriter
-                            .write_all(&vrt_bytes)
-                            .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
+                    if let Some(ref vrt_s) = mosaic_vrt_path_str {
+                        let vrt_p = Path::new(vrt_s);
+                        if let (Some(fname), Ok(vrt_bytes)) = (
+                            vrt_p.file_name().and_then(|n| n.to_str()),
+                            fs::read(vrt_p),
+                        ) {
+                            zwriter
+                                .start_file(fname, zopts)
+                                .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
+                            zwriter
+                                .write_all(&vrt_bytes)
+                                .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
+                        }
                     }
+                    zwriter
+                        .start_file("tiles_manifest.json", zopts)
+                        .map_err(|e| format!("ZIP_MANIFEST_ENTRY_FAILED: {e}"))?;
+                    zwriter
+                        .write_all(manifest_pretty.as_bytes())
+                        .map_err(|e| format!("ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
+                    let finished_file = zwriter
+                        .finish()
+                        .map_err(|e| format!("ZIP_FINISH_FAILED: {e}"))?;
+                    finished_file
+                        .sync_all()
+                        .map_err(|e| format!("ZIP_SYNC_FAILED: {e}"))?;
+                    Ok(())
+                })();
+                if let Err(err) = build_zip_res {
+                    let _ = fs::remove_file(&zip_tmp);
+                    return Err(err);
                 }
-                zwriter
-                    .start_file("tiles_manifest.json", zopts)
-                    .map_err(|e| format!("ZIP_MANIFEST_ENTRY_FAILED: {e}"))?;
-                zwriter
-                    .write_all(manifest_pretty.as_bytes())
-                    .map_err(|e| format!("ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
-                zwriter
-                    .finish()
-                    .map_err(|e| format!("ZIP_FINISH_FAILED: {e}"))?;
+                atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
             }
 
             const MAX_IPC_TILES: usize = 2_000;
@@ -25096,15 +25617,128 @@ files = [\n\
             "PNG with valid IHDR but corrupted IDAT must be rejected"
         );
 
-        let valid_minimal_jpeg: Vec<u8> = vec![
-            0xFF, 0xD8, // SOI
+        let mut valid_minimal_jpeg: Vec<u8> = vec![0xFF, 0xD8];
+        // Baseline 8-bit DQT segment (length = 67: 2 len + 1 Pq/Tq + 64 table bytes)
+        valid_minimal_jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        valid_minimal_jpeg.extend(std::iter::repeat_n(1u8, 64));
+        // Minimal valid DHT segment (length = 20: 2 len + 1 Tc/Th + 16 BITS + 1 HUFFVAL)
+        valid_minimal_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        valid_minimal_jpeg.extend(std::iter::repeat_n(0u8, 15));
+        valid_minimal_jpeg.extend_from_slice(&[0x01, 0x00]);
+        valid_minimal_jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
             0x00, // SOF0
             0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
-            0x00, // scan byte
+            0x01, // entropy scan byte
             0xFF, 0xD9, // EOI
-        ];
+        ]);
         assert!(is_valid_tile_image_bytes(&valid_minimal_jpeg));
+
+        // Codex R4 + R5 Major 1: DQT-less JPEG, DHT-less Huffman JPEG, empty-scan JPEG,
+        // GIF89a/BM unsupported stubs, 11B VP8 with out-of-range first_part_size, and trailing-garbage WebP MUST be rejected
+        let dqtless_jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 0, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+        ];
+        assert!(!is_valid_tile_image_bytes(&dqtless_jpeg));
+
+        let mut dhtless_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        dhtless_jpeg.extend(std::iter::repeat_n(1u8, 64));
+        dhtless_jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+            0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+        ]);
+        assert!(
+            !is_valid_tile_image_bytes(&dhtless_jpeg),
+            "Huffman JPEG without DHT must be rejected"
+        );
+
+        let mut empty_scan_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        empty_scan_jpeg.extend(std::iter::repeat_n(1u8, 64));
+        empty_scan_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        empty_scan_jpeg.extend(std::iter::repeat_n(0u8, 15));
+        empty_scan_jpeg.extend_from_slice(&[0x01, 0x00]);
+        empty_scan_jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+            0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0xFF, 0xD9,
+        ]);
+        assert!(!is_valid_tile_image_bytes(&empty_scan_jpeg));
+
+        // Progressive multi-scan JPEG (SOF2) truncated on second scan MUST be rejected
+        let mut truncated_multiscan_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        truncated_multiscan_jpeg.extend(std::iter::repeat_n(1u8, 64));
+        truncated_multiscan_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        truncated_multiscan_jpeg.extend(std::iter::repeat_n(0u8, 15));
+        truncated_multiscan_jpeg.extend_from_slice(&[0x01, 0x00]);
+        truncated_multiscan_jpeg.extend_from_slice(&[
+            0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, // SOF2
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x11, // scan 1
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F,
+            0x00, // scan 2 truncated without EOI!
+        ]);
+        assert!(!is_valid_tile_image_bytes(&truncated_multiscan_jpeg));
+
+        // 11-byte VP8 stub with oversized first_part_size and GIF89a/BM unsupported container stubs
+        let bad_vp8_part_size = [
+            b"RIFF".as_slice(),
+            &24u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8 ",
+            &11u32.to_le_bytes(),
+            &[0x20, 0x03, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0, 0xAA],
+            &[0],
+        ]
+        .concat();
+        assert!(!is_valid_tile_image_bytes(&bad_vp8_part_size));
+        assert!(!is_valid_tile_image_bytes(
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+        ));
+        assert!(!is_valid_tile_image_bytes(&[
+            b'B', b'M', 28, 0, 0, 0, 0, 0, 0, 0, 26, 0, 0, 0, 12, 0, 0, 0, 1, 0, 1, 0, 1, 0, 24, 0,
+            0, 0
+        ]));
+
+        // Codex R4 Major 1: CRC-correct PNG with illegal scanline filter byte 5 (non-interlaced & Adam7)
+        let build_raw_png = |w: u32, h: u32, interlace: u8, raw_scanlines: &[u8]| -> Vec<u8> {
+            use flate2::write::ZlibEncoder;
+            use flate2::{Compression, Crc};
+            use std::io::Write;
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, interlace]);
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(raw_scanlines).unwrap();
+            let idat = enc.finish().unwrap();
+            let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(tag);
+                out.extend_from_slice(data);
+                let mut crc = Crc::new();
+                crc.update(tag);
+                crc.update(data);
+                out.extend_from_slice(&crc.sum().to_be_bytes());
+            };
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            push_chunk(&mut png, b"IDAT", &idat);
+            push_chunk(&mut png, b"IEND", &[]);
+            png
+        };
+        let bad_filter5_png = build_raw_png(1, 1, 0, &[5, 10, 20, 30]);
+        assert!(
+            !is_valid_tile_image_bytes(&bad_filter5_png),
+            "PNG with illegal filter byte 5 must be rejected"
+        );
+        // 2x2 Adam7 passes: pass 0 (1x1 -> 4B), pass 5 (1x1 -> 4B), pass 6 (2x1 -> 7B) = 15 bytes
+        let valid_adam7_png =
+            build_raw_png(2, 2, 1, &[0, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+        assert!(is_valid_tile_image_bytes(&valid_adam7_png));
+        let bad_adam7_png =
+            build_raw_png(2, 2, 1, &[0, 1, 2, 3, 5, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+        assert!(!is_valid_tile_image_bytes(&bad_adam7_png));
 
         let mut valid_webp = Vec::new();
         valid_webp.extend_from_slice(b"RIFF");
@@ -25115,6 +25749,58 @@ files = [\n\
         valid_webp.push(0x2F);
         valid_webp.extend_from_slice(&[0u8; 7]);
         assert!(is_valid_tile_image_bytes(&valid_webp));
+
+        // Codex R4 Major 1: header-only WebP (10B VP8, 5B VP8L, chunkless VP8X) MUST be rejected
+        let header_only_vp8l = [
+            b"RIFF".as_slice(),
+            &18u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8L",
+            &5u32.to_le_bytes(),
+            &[0x2F, 0, 0, 0, 0],
+            &[0], // RIFF even-byte padding
+        ]
+        .concat();
+        assert!(!is_valid_tile_image_bytes(&header_only_vp8l));
+        let header_only_vp8 = [
+            b"RIFF".as_slice(),
+            &22u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8 ",
+            &10u32.to_le_bytes(),
+            &[0, 0, 0, 0x9D, 0x01, 0x2A, 1, 0, 1, 0],
+        ]
+        .concat();
+        assert!(!is_valid_tile_image_bytes(&header_only_vp8));
+        let chunkless_vp8x = [
+            b"RIFF".as_slice(),
+            &22u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8X",
+            &10u32.to_le_bytes(),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+        .concat();
+        assert!(!is_valid_tile_image_bytes(&chunkless_vp8x));
+        let valid_vp8x_with_vp8l = [
+            b"RIFF".as_slice(),
+            &38u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8X",
+            &10u32.to_le_bytes(),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            b"VP8L",
+            &8u32.to_le_bytes(),
+            &[0x2F, 0, 0, 0, 0, 1, 2, 3],
+        ]
+        .concat();
+        assert!(is_valid_tile_image_bytes(&valid_vp8x_with_vp8l));
+        let mut trailing_garbage_webp = valid_vp8x_with_vp8l.clone();
+        trailing_garbage_webp.extend_from_slice(b"<html>bad</html>");
+        assert!(
+            !is_valid_tile_image_bytes(&trailing_garbage_webp),
+            "WebP with trailing bytes past riff_end must be rejected"
+        );
 
         // Magic-only / truncated stubs MUST be rejected
         assert!(!is_valid_tile_image_bytes(&[
@@ -27575,6 +28261,312 @@ files = [\n\
             assert_eq!(cog_out["compression_adjusted_for_alpha"], true);
             let tif_p = PathBuf::from(cog_out["mosaic_geotiff_path"].as_str().unwrap());
             assert!(tif_p.is_file());
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xyz_satellite_tiles_rejects_malformed_scanline_png_and_header_only_webp_for_vrt_mbtiles_zip()
+    {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-corrupt-tile-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bad_png = {
+            use flate2::write::ZlibEncoder;
+            use flate2::{Compression, Crc};
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&1u32.to_be_bytes());
+            ihdr.extend_from_slice(&1u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&[5u8, 10, 20, 30]).unwrap();
+            let idat = enc.finish().unwrap();
+            let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(tag);
+                out.extend_from_slice(data);
+                let mut crc = Crc::new();
+                crc.update(tag);
+                crc.update(data);
+                out.extend_from_slice(&crc.sum().to_be_bytes());
+            };
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            push_chunk(&mut png, b"IHDR", &ihdr);
+            push_chunk(&mut png, b"IDAT", &idat);
+            push_chunk(&mut png, b"IEND", &[]);
+            png
+        };
+        let bad_webp = [
+            b"RIFF".as_slice(),
+            &18u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8L",
+            &5u32.to_le_bytes(),
+            &[0x2F, 0, 0, 0, 0],
+            &[0],
+        ]
+        .concat();
+        let mut bad_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        bad_jpeg.extend(std::iter::repeat_n(1u8, 64));
+        bad_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
+        bad_jpeg.extend(std::iter::repeat_n(0u8, 15));
+        bad_jpeg.extend_from_slice(&[0x01, 0x00]);
+        bad_jpeg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+            0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+        ]);
+        assert!(
+            is_valid_tile_image_bytes(&bad_jpeg),
+            "structural stub JPEG with DQT+DHT+SOF+SOS+EOI passes structural check so GDAL defense layer is exercised"
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let bad_jpeg_srv = bad_jpeg.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (ctype, body): (&str, &[u8]) = if path.contains("/webp/") {
+                            ("image/webp", &bad_webp)
+                        } else if path.contains("/badjpeg/") {
+                            ("image/jpeg", &bad_jpeg_srv)
+                        } else {
+                            ("image/png", &bad_png)
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        for (kind, tmpl, mode) in [
+            (
+                "png_vrt",
+                format!("http://{addr}/png/{{z}}/{{y}}/{{x}}"),
+                "custom:10:raw:vrt:DEFLATE",
+            ),
+            (
+                "png_mbtiles",
+                format!("http://{addr}/png/{{z}}/{{y}}/{{x}}"),
+                "custom:10:nomosaic:mbtiles:DEFLATE",
+            ),
+            (
+                "webp_zip",
+                format!("http://{addr}/webp/{{z}}/{{y}}/{{x}}"),
+                "custom:10:raw:zip:DEFLATE",
+            ),
+        ] {
+            let out_dir = dir.join(format!("out_{kind}"));
+            let res = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(tmpl),
+                    keyword: Some(mode.to_owned()),
+                    bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                    lat: None,
+                    lng: None,
+                    start_date: None,
+                    end_date: None,
+                    osm_tag: None,
+                    dem_product: None,
+                    iso3: None,
+                    year: None,
+                    output_path: Some(out_dir.to_string_lossy().to_string()),
+                    full_children: None,
+                    tool_name: None,
+                    tool_args: None,
+                    sql: None,
+                    gee_params: None,
+                    aoi_geojson: None,
+                    zooms: None,
+                },
+            );
+            assert!(
+                res.is_err(),
+                "{kind}: corrupt tiles must fail before publishing VRT/MBTiles/ZIP, got: {res:?}"
+            );
+            if out_dir.exists() {
+                for entry in fs::read_dir(&out_dir).unwrap().flatten() {
+                    let ext = entry
+                        .path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    assert!(
+                        !matches!(ext.as_str(), "vrt" | "mbtiles" | "zip" | "png" | "webp"),
+                        "{kind}: malformed tile/bundle artifact {:?} must not exist on disk",
+                        entry.path()
+                    );
+                }
+            }
+        }
+
+        if discover_native_gis_engine().is_discovered() {
+            for (kind, mode) in [
+                ("badjpeg_vrt", "custom:10:raw:vrt:DEFLATE"),
+                ("badjpeg_mbtiles", "custom:10:nomosaic:mbtiles:DEFLATE"),
+            ] {
+                let out_dir = dir.join(format!("out_{kind}"));
+                let res = execute_open_geodata_query(
+                    &dir,
+                    &OpenGeodataQueryRequest {
+                        dataset: "xyz_satellite_tiles".to_owned(),
+                        code: Some(format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}")),
+                        keyword: Some(mode.to_owned()),
+                        bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                        lat: None,
+                        lng: None,
+                        start_date: None,
+                        end_date: None,
+                        osm_tag: None,
+                        dem_product: None,
+                        iso3: None,
+                        year: None,
+                        output_path: Some(out_dir.to_string_lossy().to_string()),
+                        full_children: None,
+                        tool_name: None,
+                        tool_args: None,
+                        sql: None,
+                        gee_params: None,
+                        aoi_geojson: None,
+                        zooms: None,
+                    },
+                );
+                assert!(
+                    res.is_err(),
+                    "{kind}: structurally valid but un-decodable JPEG must be rejected by verify_xyz_tile_decodable, got: {res:?}"
+                );
+                assert!(
+                    !out_dir.exists(),
+                    "{kind}: Redline #1 zero side effects before rejection: nested non-existent output_dir {:?} must not remain on disk",
+                    out_dir
+                );
+            }
+        }
+
+        // Redline #1: symlink/directory at mosaic.mbtiles or tiles.zip rejects upfront without deleting target
+        #[cfg(unix)]
+        {
+            let mbt_sym_dir = dir.join("sym_mbt_dir");
+            fs::create_dir_all(&mbt_sym_dir).unwrap();
+            let real_target = dir.join("do_not_touch.bin");
+            fs::write(&real_target, b"KEEP_ME").unwrap();
+            let sym_mbt = mbt_sym_dir.join("mosaic_custom_z10.mbtiles");
+            std::os::unix::fs::symlink(&real_target, &sym_mbt).unwrap();
+            let sym_err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}")),
+                    keyword: Some("custom:10:nomosaic:mbtiles:DEFLATE".to_owned()),
+                    bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                    lat: None,
+                    lng: None,
+                    start_date: None,
+                    end_date: None,
+                    osm_tag: None,
+                    dem_product: None,
+                    iso3: None,
+                    year: None,
+                    output_path: Some(mbt_sym_dir.to_string_lossy().to_string()),
+                    full_children: None,
+                    tool_name: None,
+                    tool_args: None,
+                    sql: None,
+                    gee_params: None,
+                    aoi_geojson: None,
+                    zooms: None,
+                },
+            )
+            .expect_err("symlink mbtiles target must fail upfront");
+            assert!(
+                sym_err.contains("XYZ_MBTILES"),
+                "expected XYZ_MBTILES error, got: {sym_err}"
+            );
+            assert!(
+                fs::symlink_metadata(&sym_mbt)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must not be deleted or overwritten"
+            );
+            assert_eq!(fs::read(&real_target).unwrap(), b"KEEP_ME");
+
+            let real_anc = dir.join("real_parent_target");
+            fs::create_dir_all(&real_anc).unwrap();
+            let sym_anc = dir.join("sym_parent_dir");
+            std::os::unix::fs::symlink(&real_anc, &sym_anc).unwrap();
+            let nested_out = sym_anc.join("nested_new");
+            let sym_anc_err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(format!("http://{addr}/png/{{z}}/{{y}}/{{x}}")),
+                    keyword: Some("custom:10:raw:vrt:DEFLATE".to_owned()),
+                    bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                    output_path: Some(nested_out.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("symlinked ancestor with non-existent child dir must be rejected upfront");
+            assert!(
+                sym_anc_err.contains("UNSAFE_OUTPUT_DIR"),
+                "expected UNSAFE_OUTPUT_DIR, got: {sym_anc_err}"
+            );
+            assert!(
+                !real_anc.join("nested_new").exists(),
+                "must never create child dir inside symlinked ancestor"
+            );
         }
 
         stop.store(true, Ordering::Relaxed);
