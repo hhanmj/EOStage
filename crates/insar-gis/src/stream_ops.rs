@@ -4,13 +4,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_short, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type Dataset = *mut c_void;
 type RasterBand = *mut c_void;
 type Driver = *mut c_void;
+type ColorTable = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GdalColorEntry {
+    c1: c_short,
+    c2: c_short,
+    c3: c_short,
+    c4: c_short,
+}
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -21,8 +31,21 @@ const GDAL_WRITE: c_int = 1;
 const GDAL_BYTE: c_int = 1;
 const GDAL_FLOAT32: c_int = 6;
 const GDAL_FLOAT64: c_int = 7;
+const GCI_RED_BAND: c_int = 3;
+const GCI_GREEN_BAND: c_int = 4;
+const GCI_BLUE_BAND: c_int = 5;
+const GCI_ALPHA_BAND: c_int = 6;
+const GMF_ALL_VALID: c_int = 0x01;
+const GMF_ALPHA: c_int = 0x04;
 type GdalGetRasterScale = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
 type GdalGetRasterOffset = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
+type GdalGetRasterColorInterpretation = unsafe extern "C" fn(RasterBand) -> c_int;
+type GdalSetRasterColorInterpretation = unsafe extern "C" fn(RasterBand, c_int) -> c_int;
+type GdalGetRasterColorTable = unsafe extern "C" fn(RasterBand) -> ColorTable;
+type GdalGetColorEntryCount = unsafe extern "C" fn(ColorTable) -> c_int;
+type GdalGetColorEntry = unsafe extern "C" fn(ColorTable, c_int) -> *const GdalColorEntry;
+type GdalGetMaskBand = unsafe extern "C" fn(RasterBand) -> RasterBand;
+type GdalGetMaskFlags = unsafe extern "C" fn(RasterBand) -> c_int;
 
 type GdalOpenEx = unsafe extern "C" fn(
     *const c_char,
@@ -2517,6 +2540,330 @@ pub(crate) fn process_raster_window(
     }))
 }
 
+struct TileTempGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TileTempGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn cleanup_path(path: &Path) {
+        let _ = fs::remove_file(path);
+        if let Some(s) = path.to_str() {
+            let _ = fs::remove_file(format!("{s}.aux.xml"));
+        }
+    }
+}
+
+impl Drop for TileTempGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            Self::cleanup_path(p);
+        }
+    }
+}
+
+struct TileGdalOps {
+    get_band: GdalGetRasterBand,
+    get_count: GdalGetRasterCount,
+    raster_io: GdalRasterIo,
+    get_color_interp: GdalGetRasterColorInterpretation,
+    set_color_interp: GdalSetRasterColorInterpretation,
+    get_color_table: GdalGetRasterColorTable,
+    get_color_entry_count: GdalGetColorEntryCount,
+    get_color_entry: GdalGetColorEntry,
+    get_mask_band: GdalGetMaskBand,
+    get_mask_flags: GdalGetMaskFlags,
+}
+
+impl TileGdalOps {
+    unsafe fn load(runtime: &NativeGisRuntime) -> Result<Self, NativeGisError> {
+        Ok(Self {
+            get_band: *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?,
+            get_count: *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?,
+            raster_io: *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?,
+            get_color_interp: *runtime.gdal_symbol::<GdalGetRasterColorInterpretation>(
+                b"GDALGetRasterColorInterpretation\0",
+            )?,
+            set_color_interp: *runtime.gdal_symbol::<GdalSetRasterColorInterpretation>(
+                b"GDALSetRasterColorInterpretation\0",
+            )?,
+            get_color_table: *runtime
+                .gdal_symbol::<GdalGetRasterColorTable>(b"GDALGetRasterColorTable\0")?,
+            get_color_entry_count: *runtime
+                .gdal_symbol::<GdalGetColorEntryCount>(b"GDALGetColorEntryCount\0")?,
+            get_color_entry: *runtime.gdal_symbol::<GdalGetColorEntry>(b"GDALGetColorEntry\0")?,
+            get_mask_band: *runtime.gdal_symbol::<GdalGetMaskBand>(b"GDALGetMaskBand\0")?,
+            get_mask_flags: *runtime.gdal_symbol::<GdalGetMaskFlags>(b"GDALGetMaskFlags\0")?,
+        })
+    }
+}
+
+fn xyz_allowed_tile_driver_cstrings() -> [CString; 5] {
+    [
+        CString::new("PNG").expect("static GDAL driver"),
+        CString::new("JPEG").expect("static GDAL driver"),
+        CString::new("WEBP").expect("static GDAL driver"),
+        CString::new("GTiff").expect("static GDAL driver"),
+        CString::new("ENVI").expect("static GDAL driver"),
+    ]
+}
+
+fn fast_tile_has_alpha_probe(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut head = [0u8; 65_536];
+    let n = file.read(&mut head).ok()?;
+    let bytes = &head[..n];
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(false);
+    }
+    if bytes.len() >= 33 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let color_type = bytes[25];
+        if color_type == 4 || color_type == 6 {
+            return Some(true);
+        }
+        let mut offset = 8usize;
+        while let Some(len_end) = offset.checked_add(8) {
+            if len_end > bytes.len() {
+                return None;
+            }
+            let chunk_len = u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            let ctype = &bytes[offset + 4..offset + 8];
+            let data_start = offset + 8;
+            let data_end = data_start.checked_add(chunk_len)?;
+            let next_off = data_end.checked_add(4)?;
+            if next_off > bytes.len() {
+                return None;
+            }
+            if ctype == b"tRNS" {
+                let trns_slice = &bytes[data_start..data_end];
+                return Some(match color_type {
+                    3 => trns_slice.iter().any(|&a| a < 255),
+                    0 | 2 => !trns_slice.is_empty(),
+                    _ => true,
+                });
+            }
+            if ctype == b"IDAT" || ctype == b"IEND" {
+                return Some(false);
+            }
+            offset = next_off;
+        }
+        return None;
+    }
+    None
+}
+
+unsafe fn dataset_has_alpha(ops: &TileGdalOps, ds: Dataset) -> bool {
+    let bands = (ops.get_count)(ds);
+    if bands < 1 {
+        return false;
+    }
+    if bands >= 4 {
+        let b4 = (ops.get_band)(ds, 4);
+        if !b4.is_null() && ((ops.get_color_interp)(b4) == GCI_ALPHA_BAND || bands == 4) {
+            return true;
+        }
+    }
+    if bands == 2 {
+        let b2 = (ops.get_band)(ds, 2);
+        if !b2.is_null() {
+            let ci = (ops.get_color_interp)(b2);
+            let mf = (ops.get_mask_flags)(b2);
+            if ci == GCI_ALPHA_BAND || (mf & GMF_ALPHA) != 0 || bands == 2 {
+                return true;
+            }
+        }
+    }
+    let b1 = (ops.get_band)(ds, 1);
+    if b1.is_null() {
+        return false;
+    }
+    let ct = (ops.get_color_table)(b1);
+    if !ct.is_null() {
+        let count = (ops.get_color_entry_count)(ct).clamp(0, 256);
+        for idx in 0..count {
+            let entry = (ops.get_color_entry)(ct, idx);
+            if !entry.is_null() && (*entry).c4 < 255 {
+                return true;
+            }
+        }
+    }
+    let mf = (ops.get_mask_flags)(b1);
+    (mf & GMF_ALL_VALID) == 0
+}
+
+unsafe fn set_mosaic_band_color_interps(ops: &TileGdalOps, ds: Dataset, bands: c_int) {
+    let interps = [GCI_RED_BAND, GCI_GREEN_BAND, GCI_BLUE_BAND, GCI_ALPHA_BAND];
+    for (idx, ci) in interps.iter().take(bands.clamp(1, 4) as usize).enumerate() {
+        let band = (ops.get_band)(ds, (idx + 1) as c_int);
+        if !band.is_null() {
+            let _ = (ops.set_color_interp)(band, *ci);
+        }
+    }
+}
+
+unsafe fn decode_gdal_dataset_rgba(
+    ops: &TileGdalOps,
+    ds: Dataset,
+    src_x: c_int,
+    src_y: c_int,
+    src_w: c_int,
+    src_h: c_int,
+    dst_w: c_int,
+    dst_h: c_int,
+    need_alpha: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let src_bands = (ops.get_count)(ds);
+    if src_bands < 1 || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return None;
+    }
+    let px_len = (dst_w as usize).checked_mul(dst_h as usize)?;
+    let out_bands = if need_alpha { 4 } else { 3 };
+    let b1 = (ops.get_band)(ds, 1);
+    if b1.is_null() {
+        return None;
+    }
+
+    let read_band_into = |band: RasterBand, buf: &mut [u8]| -> bool {
+        (ops.raster_io)(
+            band,
+            GDAL_READ,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            buf.as_mut_ptr().cast(),
+            dst_w,
+            dst_h,
+            GDAL_BYTE,
+            0,
+            0,
+        ) == 0
+    };
+
+    let ct = if src_bands == 1 {
+        (ops.get_color_table)(b1)
+    } else {
+        std::ptr::null_mut()
+    };
+
+    if src_bands == 1 && !ct.is_null() && (ops.get_color_entry_count)(ct) > 0 {
+        let count = (ops.get_color_entry_count)(ct).clamp(0, 256);
+        let mut lut = [[0u8, 0u8, 0u8, 255u8]; 256];
+        let mut palette_has_alpha = false;
+        for (i, slot) in lut.iter_mut().enumerate().take(count as usize) {
+            let entry = (ops.get_color_entry)(ct, i as c_int);
+            if !entry.is_null() {
+                let c4 = (*entry).c4.clamp(0, 255) as u8;
+                if c4 < 255 {
+                    palette_has_alpha = true;
+                }
+                *slot = [
+                    (*entry).c1.clamp(0, 255) as u8,
+                    (*entry).c2.clamp(0, 255) as u8,
+                    (*entry).c3.clamp(0, 255) as u8,
+                    c4,
+                ];
+            } else {
+                *slot = [0, 0, 0, 255];
+            }
+        }
+        let mut idx_buf = vec![0u8; px_len];
+        if !read_band_into(b1, &mut idx_buf) {
+            return None;
+        }
+        let mut bufs = vec![vec![0u8; px_len]; out_bands];
+        for (i, &pidx) in idx_buf.iter().enumerate() {
+            let rgba = lut[pidx as usize];
+            bufs[0][i] = rgba[0];
+            bufs[1][i] = rgba[1];
+            bufs[2][i] = rgba[2];
+            if need_alpha {
+                bufs[3][i] = rgba[3];
+            }
+        }
+        if need_alpha && !palette_has_alpha && ((ops.get_mask_flags)(b1) & GMF_ALL_VALID) == 0 {
+            let mb = (ops.get_mask_band)(b1);
+            if !mb.is_null() {
+                let mut mask_buf = vec![255u8; px_len];
+                if read_band_into(mb, &mut mask_buf) {
+                    for i in 0..px_len {
+                        bufs[3][i] = bufs[3][i].min(mask_buf[i]);
+                    }
+                }
+            }
+        }
+        return Some(bufs);
+    }
+
+    let mut bufs = vec![vec![0u8; px_len]; out_bands];
+    if src_bands >= 3 {
+        for b in 0..3usize {
+            let sb = (ops.get_band)(ds, (b + 1) as c_int);
+            if sb.is_null() || !read_band_into(sb, &mut bufs[b]) {
+                return None;
+            }
+        }
+        if need_alpha {
+            if src_bands >= 4 {
+                let b4 = (ops.get_band)(ds, 4);
+                if b4.is_null() || !read_band_into(b4, &mut bufs[3]) {
+                    return None;
+                }
+            } else if ((ops.get_mask_flags)(b1) & GMF_ALL_VALID) == 0 {
+                let mb = (ops.get_mask_band)(b1);
+                if !mb.is_null() && read_band_into(mb, &mut bufs[3]) {
+                    // mask populated bufs[3]
+                } else {
+                    bufs[3].fill(255);
+                }
+            } else {
+                bufs[3].fill(255);
+            }
+        }
+        return Some(bufs);
+    }
+
+    // 1-band Gray or 2-band Gray + Alpha
+    let mut gray_buf = vec![0u8; px_len];
+    if !read_band_into(b1, &mut gray_buf) {
+        return None;
+    }
+    bufs[0].copy_from_slice(&gray_buf);
+    bufs[1].copy_from_slice(&gray_buf);
+    bufs[2] = gray_buf;
+    if need_alpha {
+        if src_bands == 2 {
+            let b2 = (ops.get_band)(ds, 2);
+            if b2.is_null() || !read_band_into(b2, &mut bufs[3]) {
+                return None;
+            }
+        } else if ((ops.get_mask_flags)(b1) & GMF_ALL_VALID) == 0 {
+            let mb = (ops.get_mask_band)(b1);
+            if !mb.is_null() && read_band_into(mb, &mut bufs[3]) {
+                // mask populated bufs[3]
+            } else {
+                bufs[3].fill(255);
+            }
+        } else {
+            bufs[3].fill(255);
+        }
+    }
+    Some(bufs)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stitch_xyz_tiles_to_geotiff(
     runtime: &NativeGisRuntime,
@@ -2538,10 +2885,32 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             "没有可用于拼接的瓦片",
         ));
     }
-    let cols = (x_max - x_min + 1) as c_int;
-    let rows = (y_max - y_min + 1) as c_int;
-    let out_w = cols * 256;
-    let out_h = rows * 256;
+    let cols_u64 = u64::from(x_max - x_min) + 1;
+    let rows_u64 = u64::from(y_max - y_min) + 1;
+    let cols = c_int::try_from(cols_u64).map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拼接栅格列数超出支持范围",
+        )
+    })?;
+    let rows = c_int::try_from(rows_u64).map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拼接栅格行数超出支持范围",
+        )
+    })?;
+    let out_w = cols.checked_mul(256).ok_or_else(|| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拼接栅格宽度超出支持范围",
+        )
+    })?;
+    let out_h = rows.checked_mul(256).ok_or_else(|| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拼接栅格高度超出支持范围",
+        )
+    })?;
     let _proj_context = runtime.create_proj_context()?;
     let out_c = c_path(
         output_path,
@@ -2556,7 +2925,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     let mut exported_extra_path: Option<String> = None;
 
     let norm_comp = compression.trim().to_ascii_uppercase();
-    let (effective_comp, comp_label) = match norm_comp.as_str() {
+    let (mut effective_comp, requested_comp_label) = match norm_comp.as_str() {
         "LZW" => (Some("COMPRESS=LZW"), "LZW"),
         "DEFLATE" => (Some("COMPRESS=DEFLATE"), "DEFLATE"),
         "JPEG" => (Some("COMPRESS=JPEG"), "JPEG"),
@@ -2566,6 +2935,12 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     };
     let fmt_lower = export_format.trim().to_ascii_lowercase();
     let is_native_cog = fmt_lower == "cog";
+    let extra_driver_and_ext = match fmt_lower.as_str() {
+        "png" => Some(("PNG", "png", Some("pgw"))),
+        "jpg" | "jpeg" => Some(("JPEG", "jpg", Some("jgw"))),
+        "envi" => Some(("ENVI", "bin", None)),
+        _ => None,
+    };
 
     unsafe {
         configure_gdal_runtime_for_source(runtime, false)?;
@@ -2576,12 +2951,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
         let set_proj = *runtime.gdal_symbol::<GdalSetProjection>(b"GDALSetProjection\0")?;
         let set_tf = *runtime.gdal_symbol::<GdalSetGeoTransform>(b"GDALSetGeoTransform\0")?;
-        let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
-        let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
-        let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
         let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let tile_ops = TileGdalOps::load(runtime)?;
 
         let driver_supports_webp = |drv: Driver| -> bool {
             let opt_key = CString::new("DMD_CREATIONOPTIONLIST").unwrap();
@@ -2614,7 +2987,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                     "产品 GDAL runtime 缺少原生 COG 驱动",
                 ));
             }
-            if comp_label == "WEBP" && !driver_supports_webp(drv) {
+            if requested_comp_label == "WEBP" && !driver_supports_webp(drv) {
                 return Err(error(
                     NativeGisErrorCode::GisDriverUnavailable,
                     "当前 GDAL COG 驱动不支持 WEBP 压缩",
@@ -2622,7 +2995,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             }
             Some(drv)
         } else {
-            if comp_label == "WEBP" && !driver_supports_webp(driver) {
+            if requested_comp_label == "WEBP" && !driver_supports_webp(driver) {
                 return Err(error(
                     NativeGisErrorCode::GisDriverUnavailable,
                     "当前 GDAL GTiff 驱动不支持 WEBP 压缩",
@@ -2631,7 +3004,35 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             None
         };
 
-        // Create output parent dir ONLY after all driver/capability validations succeed.
+        let extra_target = if let Some((drv_str, ext_str, world_ext_opt)) = extra_driver_and_ext {
+            let drv_c = CString::new(drv_str).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("GDAL 驱动名称无效: {drv_str}"),
+                )
+            })?;
+            let copy_drv = get_driver(drv_c.as_ptr());
+            if copy_drv.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("GDAL 未注册 {drv_str} 驱动，无法导出 {fmt_lower} 格式"),
+                ));
+            }
+            let extra_path = output_path.with_extension(ext_str);
+            if fs::symlink_metadata(&extra_path)
+                .ok()
+                .is_some_and(|m| m.file_type().is_symlink())
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "导出目标文件为符号链接，拒绝写入",
+                ));
+            }
+            Some((copy_drv, drv_str, extra_path, world_ext_opt))
+        } else {
+            None
+        };
+
         if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if fs::symlink_metadata(parent)
                 .ok()
@@ -2642,6 +3043,93 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                     "拼接 GeoTIFF 输出父目录为符号链接，拒绝写入",
                 ));
             }
+        }
+        if fs::symlink_metadata(output_path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "拼接 GeoTIFF 输出路径为符号链接，拒绝写入",
+            ));
+        }
+
+        // Redline #1: Pre-scan tiles for readability & alpha BEFORE creating output directory/files.
+        let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
+        let allowed_driver_ptrs = [
+            allowed_driver_names[0].as_ptr(),
+            allowed_driver_names[1].as_ptr(),
+            allowed_driver_names[2].as_ptr(),
+            allowed_driver_names[3].as_ptr(),
+            allowed_driver_names[4].as_ptr(),
+            std::ptr::null(),
+        ];
+
+        let mut readable_count = 0usize;
+        let mut has_alpha = false;
+        for (tx, ty, tile_path) in tiles {
+            if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
+                continue;
+            }
+            if readable_count > 0 && has_alpha {
+                break;
+            }
+            if readable_count > 0 {
+                if let Some(alpha_known) = fast_tile_has_alpha_probe(tile_path) {
+                    if alpha_known {
+                        has_alpha = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let Ok(tile_c) = c_path(
+                tile_path,
+                NativeGisErrorCode::DemInvalidRaster,
+                "瓦片文件路径编码无效",
+            ) else {
+                continue;
+            };
+            let src_ds = open(
+                tile_c.as_ptr(),
+                GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                allowed_driver_ptrs.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if src_ds.is_null() {
+                continue;
+            }
+            let src_guard = GdalDatasetGuard::new(src_ds, close);
+            if (tile_ops.get_count)(src_guard.raw()) >= 1
+                && get_x(src_guard.raw()) > 0
+                && get_y(src_guard.raw()) > 0
+            {
+                readable_count += 1;
+                if !has_alpha && dataset_has_alpha(&tile_ops, src_guard.raw()) {
+                    has_alpha = true;
+                }
+            }
+        }
+        if readable_count == 0 {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "没有任何可读的瓦片可用于拼接",
+            ));
+        }
+
+        let out_bands: c_int = if has_alpha { 4 } else { 3 };
+        let mut compression_adjusted_for_alpha = false;
+        let effective_comp_label = if has_alpha && requested_comp_label == "JPEG" {
+            effective_comp = Some("COMPRESS=DEFLATE");
+            compression_adjusted_for_alpha = true;
+            "DEFLATE"
+        } else {
+            requested_comp_label
+        };
+
+        // Create output parent dir ONLY after all driver/capability/readability validations succeed.
+        if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|_| {
                 error(
                     NativeGisErrorCode::DemReprojectionFailed,
@@ -2650,15 +3138,18 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             })?;
         }
 
+        let mut temp_guard = TileTempGuard::new();
         // When exporting native COG, stitch into an uncompressed staging GTiff first so we
         // can invoke GDAL's native COG CreateCopy driver for true front-IFD layout without
         // double-compressing lossy JPEG/WEBP payloads.
         let staging_path = if is_native_cog {
-            output_path.with_extension("cog_staging.tif")
+            let p = output_path.with_extension("cog_staging.tif");
+            TileTempGuard::cleanup_path(&p);
+            temp_guard.push(p.clone());
+            p
         } else {
             output_path.to_path_buf()
         };
-        let _ = fs::remove_file(&staging_path);
         let staging_c = c_path(
             &staging_path,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -2666,6 +3157,9 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         )?;
 
         let mut opt_cstrings: Vec<CString> = vec![CString::new("BIGTIFF=IF_SAFER").unwrap()];
+        if out_bands == 4 {
+            opt_cstrings.push(CString::new("ALPHA=YES").unwrap());
+        }
         if !is_native_cog {
             if let Some(comp_opt) = effective_comp {
                 if let Ok(cs) = CString::new(comp_opt) {
@@ -2680,11 +3174,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         }
         let mut opt_ptrs: Vec<*const c_char> = opt_cstrings.iter().map(|c| c.as_ptr()).collect();
         opt_ptrs.push(std::ptr::null());
-        let create_opts = if opt_cstrings.is_empty() {
-            std::ptr::null()
-        } else {
-            opt_ptrs.as_ptr()
-        };
+        let create_opts = opt_ptrs.as_ptr();
 
         let out_ds = create(
             driver,
@@ -2695,16 +3185,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             },
             out_w,
             out_h,
-            3,
+            out_bands,
             GDAL_BYTE,
             create_opts,
         );
         if out_ds.is_null() {
-            let _ = if is_native_cog {
-                fs::remove_file(&staging_path)
-            } else {
-                Ok(())
-            };
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "创建拼接 GeoTIFF 数据集失败",
@@ -2713,8 +3198,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
         let out_guard = GdalDatasetGuard::new(out_ds, close);
         set_proj(out_guard.raw(), wkt_c.as_ptr());
         set_tf(out_guard.raw(), tf.as_mut_ptr());
+        set_mosaic_band_color_interps(&tile_ops, out_guard.raw(), out_bands);
 
-        let mut tile_buf = vec![0u8; 256 * 256];
         for (tx, ty, tile_path) in tiles {
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
@@ -2726,21 +3211,6 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             ) else {
                 continue;
             };
-            let allowed_driver_names = [
-                CString::new("PNG").expect("static GDAL driver"),
-                CString::new("JPEG").expect("static GDAL driver"),
-                CString::new("WEBP").expect("static GDAL driver"),
-                CString::new("GTiff").expect("static GDAL driver"),
-                CString::new("ENVI").expect("static GDAL driver"),
-            ];
-            let allowed_driver_ptrs = [
-                allowed_driver_names[0].as_ptr(),
-                allowed_driver_names[1].as_ptr(),
-                allowed_driver_names[2].as_ptr(),
-                allowed_driver_names[3].as_ptr(),
-                allowed_driver_names[4].as_ptr(),
-                std::ptr::null(),
-            ];
             let src_ds = open(
                 tile_c.as_ptr(),
                 GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
@@ -2752,62 +3222,53 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 continue;
             }
             let src_guard = GdalDatasetGuard::new(src_ds, close);
-            let src_bands = get_count(src_guard.raw());
-            let src_w = get_x(src_guard.raw()).max(1);
-            let src_h = get_y(src_guard.raw()).max(1);
-            if src_bands < 1 {
+            let src_w = get_x(src_guard.raw());
+            let src_h = get_y(src_guard.raw());
+            let Some(mut decoded_bands) = decode_gdal_dataset_rgba(
+                &tile_ops,
+                src_guard.raw(),
+                0,
+                0,
+                src_w,
+                src_h,
+                256,
+                256,
+                out_bands == 4,
+            ) else {
                 continue;
-            }
+            };
             let dst_x = ((*tx - x_min) * 256) as c_int;
             let dst_y = ((*ty - y_min) * 256) as c_int;
 
-            for b in 1..=3 {
-                let src_b = if src_bands >= b { b } else { 1 };
-                let sb = get_band(src_guard.raw(), src_b);
-                let db = get_band(out_guard.raw(), b);
-                if sb.is_null() || db.is_null() {
+            for (b_idx, buf) in decoded_bands.iter_mut().enumerate() {
+                let db = (tile_ops.get_band)(out_guard.raw(), (b_idx + 1) as c_int);
+                if db.is_null() {
                     continue;
                 }
-                tile_buf.fill(0);
-                if raster_io(
-                    sb,
-                    GDAL_READ,
-                    0,
-                    0,
-                    src_w,
-                    src_h,
-                    tile_buf.as_mut_ptr().cast(),
+                let _ = (tile_ops.raster_io)(
+                    db,
+                    GDAL_WRITE,
+                    dst_x,
+                    dst_y,
+                    256,
+                    256,
+                    buf.as_mut_ptr().cast(),
                     256,
                     256,
                     GDAL_BYTE,
                     0,
                     0,
-                ) == 0
-                {
-                    let _ = raster_io(
-                        db,
-                        GDAL_WRITE,
-                        dst_x,
-                        dst_y,
-                        256,
-                        256,
-                        tile_buf.as_mut_ptr().cast(),
-                        256,
-                        256,
-                        GDAL_BYTE,
-                        0,
-                        0,
-                    );
-                }
+                );
             }
             stitched_count += 1;
         }
         flush(out_guard.raw());
 
+        let mut jpeg_alpha_flattened = false;
         if let Some(cog_drv) = cog_driver {
             let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
             let _ = fs::remove_file(output_path);
-            let cog_comp = format!("COMPRESS={comp_label}");
+            let cog_comp = format!("COMPRESS={effective_comp_label}");
             let cog_cstrings = [
                 CString::new(cog_comp).unwrap(),
                 CString::new("BLOCKSIZE=256").unwrap(),
@@ -2831,13 +3292,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 std::ptr::null_mut(),
             );
             drop(out_guard);
-            let _ = fs::remove_file(&staging_path);
-            let _ = fs::remove_file(staging_path.with_extension("tif.aux.xml"));
             if cog_ds.is_null() {
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     format!(
-                        "GDAL COG 驱动生成 Cloud-Optimized GeoTIFF 失败 (COMPRESS={comp_label})"
+                        "GDAL COG 驱动生成 Cloud-Optimized GeoTIFF 失败 (COMPRESS={effective_comp_label})"
                     ),
                 ));
             }
@@ -2870,37 +3329,188 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             }
 
             // Export additional format (PNG / JPEG / ENVI) via GDALCreateCopy if requested
-            let extra_driver_and_ext = match fmt_lower.as_str() {
-                "png" => Some(("PNG", "png", Some("pgw"))),
-                "jpg" | "jpeg" => Some(("JPEG", "jpg", Some("jgw"))),
-                "envi" => Some(("ENVI", "bin", None)),
-                _ => None,
-            };
-            if let Some((drv_str, ext_str, world_ext_opt)) = extra_driver_and_ext {
+            if let Some((copy_drv, drv_str, extra_path, world_ext_opt)) = extra_target {
                 let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
-                let drv_c = CString::new(drv_str).map_err(|_| {
-                    error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        format!("GDAL 驱动名称无效: {drv_str}"),
-                    )
-                })?;
-                let copy_drv = get_driver(drv_c.as_ptr());
-                if copy_drv.is_null() {
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        format!("GDAL 未注册 {drv_str} 驱动，无法导出 {fmt_lower} 格式"),
-                    ));
-                }
-                let extra_path = output_path.with_extension(ext_str);
                 let extra_c = c_path(
                     &extra_path,
                     NativeGisErrorCode::DemReprojectionFailed,
                     "附加导出格式路径无效",
                 )?;
+                let mut _rgb_staging_guard_opt: Option<GdalDatasetGuard> = None;
+                let source_for_copy = if out_bands == 4 && drv_str == "JPEG" {
+                    let jpeg_staging_path = output_path.with_extension("jpeg_rgb_staging.tif");
+                    TileTempGuard::cleanup_path(&jpeg_staging_path);
+                    temp_guard.push(jpeg_staging_path.clone());
+                    let jpeg_staging_c = c_path(
+                        &jpeg_staging_path,
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "JPEG 临时 RGB 路径无效",
+                    )?;
+                    let rgb_opts = [
+                        CString::new("BIGTIFF=IF_SAFER").unwrap(),
+                        CString::new("TILED=YES").unwrap(),
+                    ];
+                    let rgb_opt_ptrs =
+                        [rgb_opts[0].as_ptr(), rgb_opts[1].as_ptr(), std::ptr::null()];
+                    let rgb_ds = create(
+                        driver,
+                        jpeg_staging_c.as_ptr(),
+                        out_w,
+                        out_h,
+                        3,
+                        GDAL_BYTE,
+                        rgb_opt_ptrs.as_ptr(),
+                    );
+                    if rgb_ds.is_null() {
+                        return Err(error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "创建 JPEG 3波段临时拼接数据集失败",
+                        ));
+                    }
+                    let rgb_guard = GdalDatasetGuard::new(rgb_ds, close);
+                    set_proj(rgb_guard.raw(), wkt_c.as_ptr());
+                    set_tf(rgb_guard.raw(), tf.as_mut_ptr());
+                    set_mosaic_band_color_interps(&tile_ops, rgb_guard.raw(), 3);
+
+                    let b_r_in = (tile_ops.get_band)(out_guard.raw(), 1);
+                    let b_g_in = (tile_ops.get_band)(out_guard.raw(), 2);
+                    let b_b_in = (tile_ops.get_band)(out_guard.raw(), 3);
+                    let b_a_in = (tile_ops.get_band)(out_guard.raw(), 4);
+                    let b_r_out = (tile_ops.get_band)(rgb_guard.raw(), 1);
+                    let b_g_out = (tile_ops.get_band)(rgb_guard.raw(), 2);
+                    let b_b_out = (tile_ops.get_band)(rgb_guard.raw(), 3);
+                    let mut tile_r = vec![0u8; 256 * 256];
+                    let mut tile_g = vec![0u8; 256 * 256];
+                    let mut tile_b = vec![0u8; 256 * 256];
+                    let mut tile_a = vec![0u8; 256 * 256];
+                    for by in 0..rows {
+                        for bx in 0..cols {
+                            let x_off = bx * 256;
+                            let y_off = by * 256;
+                            let r_ok = (tile_ops.raster_io)(
+                                b_r_in,
+                                GDAL_READ,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_r.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            ) == 0;
+                            let g_ok = (tile_ops.raster_io)(
+                                b_g_in,
+                                GDAL_READ,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_g.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            ) == 0;
+                            let b_ok = (tile_ops.raster_io)(
+                                b_b_in,
+                                GDAL_READ,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_b.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            ) == 0;
+                            let a_ok = (tile_ops.raster_io)(
+                                b_a_in,
+                                GDAL_READ,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_a.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            ) == 0;
+                            if !(r_ok && g_ok && b_ok && a_ok) {
+                                return Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "读取 RGBA 拼接块用于 JPEG 合成失败",
+                                ));
+                            }
+                            for i in 0..tile_r.len() {
+                                let a = u16::from(tile_a[i]);
+                                tile_r[i] = ((u16::from(tile_r[i]) * a + 127) / 255) as u8;
+                                tile_g[i] = ((u16::from(tile_g[i]) * a + 127) / 255) as u8;
+                                tile_b[i] = ((u16::from(tile_b[i]) * a + 127) / 255) as u8;
+                            }
+                            let _ = (tile_ops.raster_io)(
+                                b_r_out,
+                                GDAL_WRITE,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_r.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            );
+                            let _ = (tile_ops.raster_io)(
+                                b_g_out,
+                                GDAL_WRITE,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_g.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            );
+                            let _ = (tile_ops.raster_io)(
+                                b_b_out,
+                                GDAL_WRITE,
+                                x_off,
+                                y_off,
+                                256,
+                                256,
+                                tile_b.as_mut_ptr().cast(),
+                                256,
+                                256,
+                                GDAL_BYTE,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    flush(rgb_guard.raw());
+                    jpeg_alpha_flattened = true;
+                    _rgb_staging_guard_opt = Some(rgb_guard);
+                    _rgb_staging_guard_opt.as_ref().unwrap().raw()
+                } else {
+                    out_guard.raw()
+                };
+
                 let copy_ds = create_copy(
                     copy_drv,
                     extra_c.as_ptr(),
-                    out_guard.raw(),
+                    source_for_copy,
                     0,
                     std::ptr::null(),
                     std::ptr::null(),
@@ -2916,6 +3526,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 }
                 let copy_guard = GdalDatasetGuard::new(copy_ds, close);
                 flush(copy_guard.raw());
+                drop(copy_guard);
+                drop(_rgb_staging_guard_opt);
                 if let Some(w_ext) = world_ext_opt {
                     let ul_x = tf[0] + tf[1] * 0.5;
                     let ul_y = tf[3] + tf[5] * 0.5;
@@ -2929,26 +3541,30 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 exported_extra_path = Some(extra_path.to_string_lossy().to_string());
             }
         }
-    }
 
-    let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    let exported_path_final = exported_extra_path
-        .clone()
-        .unwrap_or_else(|| output_path.to_string_lossy().to_string());
-    Ok(json!({
-        "ok": stitched_count > 0 && bytes > 0,
-        "output_path": output_path.to_string_lossy(),
-        "exported_extra_path": exported_extra_path,
-        "exported_path": exported_path_final,
-        "compression": comp_label,
-        "pyramids_built": pyramids_built,
-        "export_format": fmt_lower,
-        "width": out_w,
-        "height": out_h,
-        "bands": 3,
-        "stitched_tiles": stitched_count,
-        "bytes": bytes,
-    }))
+        let bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        let exported_path_final = exported_extra_path
+            .clone()
+            .unwrap_or_else(|| output_path.to_string_lossy().to_string());
+        Ok(json!({
+            "ok": stitched_count > 0 && bytes > 0,
+            "output_path": output_path.to_string_lossy(),
+            "exported_extra_path": exported_extra_path,
+            "exported_path": exported_path_final,
+            "compression": effective_comp_label,
+            "requested_compression": requested_comp_label,
+            "compression_adjusted_for_alpha": compression_adjusted_for_alpha,
+            "jpeg_alpha_flattened": jpeg_alpha_flattened,
+            "pyramids_built": pyramids_built,
+            "export_format": fmt_lower,
+            "width": out_w,
+            "height": out_h,
+            "bands": out_bands,
+            "has_alpha": has_alpha,
+            "stitched_tiles": stitched_count,
+            "bytes": bytes,
+        }))
+    }
 }
 
 /// Crop a parent tile at `tile_path` to the child quadrant `(sub_ix, sub_iy)` at zoom
@@ -2982,21 +3598,13 @@ pub(crate) fn crop_and_upsample_subtile(
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
         let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
         let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
-        let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
-        let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
-        let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
         let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let tile_ops = TileGdalOps::load(runtime)?;
 
         let (bands, crop_w, crop_h, band_buffers) = {
-            let allowed_driver_names = [
-                CString::new("GTiff").expect("static GDAL driver"),
-                CString::new("PNG").expect("static GDAL driver"),
-                CString::new("JPEG").expect("static GDAL driver"),
-                CString::new("WEBP").expect("static GDAL driver"),
-                CString::new("ENVI").expect("static GDAL driver"),
-            ];
+            let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
             let allowed_driver_ptrs = [
                 allowed_driver_names[0].as_ptr(),
                 allowed_driver_names[1].as_ptr(),
@@ -3018,46 +3626,34 @@ pub(crate) fn crop_and_upsample_subtile(
             let src_guard = GdalDatasetGuard::new(src_ds, close);
             let src_w = get_x(src_guard.raw()).max(1) as u32;
             let src_h = get_y(src_guard.raw()).max(1) as u32;
-            let b_count = get_count(src_guard.raw()).clamp(1, 4);
+            let src_has_alpha = dataset_has_alpha(&tile_ops, src_guard.raw());
             let sub_div = (1u32 << shift.min(6)).max(2);
             let cw = (src_w / sub_div).max(1);
             let ch = (src_h / sub_div).max(1);
             let cx = (sub_ix.min(sub_div - 1) * cw).min(src_w.saturating_sub(cw));
             let cy = (sub_iy.min(sub_div - 1) * ch).min(src_h.saturating_sub(ch));
 
-            let mut bufs = Vec::with_capacity(b_count as usize);
-            for b in 1..=b_count {
-                let sb = get_band(src_guard.raw(), b);
-                if sb.is_null() {
-                    return Ok(false);
-                }
-                let mut src_buf = vec![0u8; (cw as usize) * (ch as usize)];
-                if raster_io(
-                    sb,
-                    GDAL_READ,
-                    cx as c_int,
-                    cy as c_int,
-                    cw as c_int,
-                    ch as c_int,
-                    src_buf.as_mut_ptr().cast(),
-                    cw as c_int,
-                    ch as c_int,
-                    GDAL_BYTE,
-                    0,
-                    0,
-                ) != 0
-                {
-                    return Ok(false);
-                }
-                bufs.push(src_buf);
-            }
+            let Some(bufs) = decode_gdal_dataset_rgba(
+                &tile_ops,
+                src_guard.raw(),
+                cx as c_int,
+                cy as c_int,
+                cw as c_int,
+                ch as c_int,
+                cw as c_int,
+                ch as c_int,
+                src_has_alpha,
+            ) else {
+                return Ok(false);
+            };
+            let b_count = bufs.len() as c_int;
             (b_count, cw as usize, ch as usize, bufs)
         };
 
-        // Bilinearly upsample each band from (crop_w x crop_h) to (256 x 256)
-        let mut upsampled_bands: Vec<Vec<u8>> = Vec::with_capacity(bands as usize);
-        for src_buf in &band_buffers {
-            let mut dst_buf = vec![0u8; 256 * 256];
+        // Bilinearly upsample from (crop_w x crop_h) to (256 x 256).
+        // When alpha is present (bands == 4), interpolate premultiplied RGB to avoid dark edge halos.
+        let mut upsampled_bands: Vec<Vec<u8>> = vec![vec![0u8; 256 * 256]; bands as usize];
+        if bands == 4 && band_buffers.len() == 4 {
             for dy in 0..256usize {
                 let sy = ((dy as f64 + 0.5) * (crop_h as f64) / 256.0 - 0.5)
                     .clamp(0.0, (crop_h.saturating_sub(1)) as f64);
@@ -3070,20 +3666,72 @@ pub(crate) fn crop_and_upsample_subtile(
                     let x0 = sx.floor() as usize;
                     let x1 = (x0 + 1).min(crop_w.saturating_sub(1));
                     let wx = sx - (x0 as f64);
-                    let v00 = f64::from(src_buf[y0 * crop_w + x0]);
-                    let v10 = f64::from(src_buf[y0 * crop_w + x1]);
-                    let v01 = f64::from(src_buf[y1 * crop_w + x0]);
-                    let v11 = f64::from(src_buf[y1 * crop_w + x1]);
-                    let top = v00 * (1.0 - wx) + v10 * wx;
-                    let bot = v01 * (1.0 - wx) + v11 * wx;
-                    let val = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-                    dst_buf[dy * 256 + dx] = val;
+
+                    let i00 = y0 * crop_w + x0;
+                    let i10 = y0 * crop_w + x1;
+                    let i01 = y1 * crop_w + x0;
+                    let i11 = y1 * crop_w + x1;
+
+                    let a00 = f64::from(band_buffers[3][i00]);
+                    let a10 = f64::from(band_buffers[3][i10]);
+                    let a01 = f64::from(band_buffers[3][i01]);
+                    let a11 = f64::from(band_buffers[3][i11]);
+                    let a_top = a00 * (1.0 - wx) + a10 * wx;
+                    let a_bot = a01 * (1.0 - wx) + a11 * wx;
+                    let a_val = a_top * (1.0 - wy) + a_bot * wy;
+                    let dst_idx = dy * 256 + dx;
+                    upsampled_bands[3][dst_idx] = a_val.round().clamp(0.0, 255.0) as u8;
+
+                    if a_val <= 1e-6 {
+                        upsampled_bands[0][dst_idx] = 0;
+                        upsampled_bands[1][dst_idx] = 0;
+                        upsampled_bands[2][dst_idx] = 0;
+                    } else {
+                        for b in 0..3usize {
+                            let v00 = f64::from(band_buffers[b][i00]) * a00;
+                            let v10 = f64::from(band_buffers[b][i10]) * a10;
+                            let v01 = f64::from(band_buffers[b][i01]) * a01;
+                            let v11 = f64::from(band_buffers[b][i11]) * a11;
+                            let top = v00 * (1.0 - wx) + v10 * wx;
+                            let bot = v01 * (1.0 - wx) + v11 * wx;
+                            let premul = top * (1.0 - wy) + bot * wy;
+                            upsampled_bands[b][dst_idx] =
+                                (premul / a_val).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
                 }
             }
-            upsampled_bands.push(dst_buf);
+        } else {
+            for (b_idx, src_buf) in band_buffers.iter().enumerate() {
+                for dy in 0..256usize {
+                    let sy = ((dy as f64 + 0.5) * (crop_h as f64) / 256.0 - 0.5)
+                        .clamp(0.0, (crop_h.saturating_sub(1)) as f64);
+                    let y0 = sy.floor() as usize;
+                    let y1 = (y0 + 1).min(crop_h.saturating_sub(1));
+                    let wy = sy - (y0 as f64);
+                    for dx in 0..256usize {
+                        let sx = ((dx as f64 + 0.5) * (crop_w as f64) / 256.0 - 0.5)
+                            .clamp(0.0, (crop_w.saturating_sub(1)) as f64);
+                        let x0 = sx.floor() as usize;
+                        let x1 = (x0 + 1).min(crop_w.saturating_sub(1));
+                        let wx = sx - (x0 as f64);
+                        let v00 = f64::from(src_buf[y0 * crop_w + x0]);
+                        let v10 = f64::from(src_buf[y0 * crop_w + x1]);
+                        let v01 = f64::from(src_buf[y1 * crop_w + x0]);
+                        let v11 = f64::from(src_buf[y1 * crop_w + x1]);
+                        let top = v00 * (1.0 - wx) + v10 * wx;
+                        let bot = v01 * (1.0 - wx) + v11 * wx;
+                        let val = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                        upsampled_bands[b_idx][dy * 256 + dx] = val;
+                    }
+                }
+            }
         }
 
+        let mut temp_guard = TileTempGuard::new();
         let tmp_tif = tile_path.with_extension("subtile_tmp.tif");
+        TileTempGuard::cleanup_path(&tmp_tif);
+        temp_guard.push(tmp_tif.clone());
         let tmp_tif_c = c_path(
             &tmp_tif,
             NativeGisErrorCode::DemReprojectionFailed,
@@ -3094,6 +3742,8 @@ pub(crate) fn crop_and_upsample_subtile(
         if gtiff_drv.is_null() {
             return Ok(false);
         }
+        let alpha_opt = CString::new("ALPHA=YES").unwrap();
+        let tmp_opts = [alpha_opt.as_ptr(), std::ptr::null()];
         let tmp_ds = create(
             gtiff_drv,
             tmp_tif_c.as_ptr(),
@@ -3101,105 +3751,107 @@ pub(crate) fn crop_and_upsample_subtile(
             256,
             bands,
             GDAL_BYTE,
-            std::ptr::null(),
+            if bands == 4 {
+                tmp_opts.as_ptr()
+            } else {
+                std::ptr::null()
+            },
         );
         if tmp_ds.is_null() {
             return Ok(false);
         }
-        {
-            let tmp_guard = GdalDatasetGuard::new(tmp_ds, close);
-            for (idx, mut buf) in upsampled_bands.into_iter().enumerate() {
-                let db = get_band(tmp_guard.raw(), (idx + 1) as c_int);
-                if !db.is_null() {
-                    let _ = raster_io(
-                        db,
-                        GDAL_WRITE,
-                        0,
-                        0,
-                        256,
-                        256,
-                        buf.as_mut_ptr().cast(),
-                        256,
-                        256,
-                        GDAL_BYTE,
-                        0,
-                        0,
-                    );
-                }
-            }
-            flush(tmp_guard.raw());
-
-            let target_drv_name = if ext_lower == "png" {
-                Some("PNG")
-            } else if ext_lower == "jpg" || ext_lower == "jpeg" {
-                Some("JPEG")
-            } else {
-                None
-            };
-            let mut wrote_out = false;
-            if let Some(drv_str) = target_drv_name {
-                if let Ok(create_copy) = runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")
-                {
-                    if let Ok(drv_c) = CString::new(drv_str) {
-                        let copy_drv = get_driver(drv_c.as_ptr());
-                        if !copy_drv.is_null() {
-                            let tmp_out =
-                                tile_path.with_extension(format!("subtile_out.{ext_lower}"));
-                            if let Ok(tmp_out_c) = c_path(
-                                &tmp_out,
-                                NativeGisErrorCode::DemReprojectionFailed,
-                                "临时输出瓦片路径编码无效",
-                            ) {
-                                let copy_ds = (*create_copy)(
-                                    copy_drv,
-                                    tmp_out_c.as_ptr(),
-                                    tmp_guard.raw(),
-                                    0,
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    std::ptr::null_mut(),
-                                );
-                                if !copy_ds.is_null() {
-                                    let copy_guard = GdalDatasetGuard::new(copy_ds, close);
-                                    flush(copy_guard.raw());
-                                    drop(copy_guard);
-                                    if tmp_out.is_file() {
-                                        let _ = fs::remove_file(tile_path);
-                                        if fs::rename(&tmp_out, tile_path).is_ok() {
-                                            wrote_out = true;
-                                        } else if fs::copy(&tmp_out, tile_path).is_ok() {
-                                            let _ = fs::remove_file(&tmp_out);
-                                            wrote_out = true;
-                                        }
-                                    }
-                                    let _ = fs::remove_file(
-                                        tmp_out.with_extension(format!("{ext_lower}.aux.xml")),
-                                    );
-                                    let _ = fs::remove_file(
-                                        tile_path.with_extension(format!("{ext_lower}.aux.xml")),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !wrote_out {
-                drop(tmp_guard);
-                if tmp_tif.is_file() {
-                    let _ = fs::remove_file(tile_path);
-                    if fs::rename(&tmp_tif, tile_path).is_ok() {
-                        wrote_out = true;
-                    } else if fs::copy(&tmp_tif, tile_path).is_ok() {
-                        let _ = fs::remove_file(&tmp_tif);
-                        wrote_out = true;
-                    }
-                }
-                return Ok(wrote_out);
+        let tmp_guard = GdalDatasetGuard::new(tmp_ds, close);
+        set_mosaic_band_color_interps(&tile_ops, tmp_guard.raw(), bands);
+        for (idx, mut buf) in upsampled_bands.into_iter().enumerate() {
+            let db = (tile_ops.get_band)(tmp_guard.raw(), (idx + 1) as c_int);
+            if !db.is_null() {
+                let _ = (tile_ops.raster_io)(
+                    db,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    256,
+                    256,
+                    buf.as_mut_ptr().cast(),
+                    256,
+                    256,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                );
             }
         }
-        let _ = fs::remove_file(&tmp_tif);
-        Ok(true)
+        flush(tmp_guard.raw());
+
+        // Never attempt 4-band JPEG CreateCopy; preserve alpha via PNG when bands == 4.
+        let target_drv_name = if bands == 4 || ext_lower == "png" {
+            "PNG"
+        } else if ext_lower == "jpg" || ext_lower == "jpeg" {
+            "JPEG"
+        } else {
+            "PNG"
+        };
+        let target_out_ext = if target_drv_name == "PNG" {
+            "png"
+        } else {
+            "jpg"
+        };
+        let tmp_out = tile_path.with_extension(format!("subtile_out.{target_out_ext}"));
+        TileTempGuard::cleanup_path(&tmp_out);
+        temp_guard.push(tmp_out.clone());
+        let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
+        let Ok(drv_c) = CString::new(target_drv_name) else {
+            return Ok(false);
+        };
+        let copy_drv = get_driver(drv_c.as_ptr());
+        if copy_drv.is_null() {
+            return Ok(false);
+        }
+        let tmp_out_c = c_path(
+            &tmp_out,
+            NativeGisErrorCode::DemReprojectionFailed,
+            "临时输出瓦片路径编码无效",
+        )?;
+        let copy_ds = create_copy(
+            copy_drv,
+            tmp_out_c.as_ptr(),
+            tmp_guard.raw(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if copy_ds.is_null() {
+            return Ok(false);
+        }
+        let copy_guard = GdalDatasetGuard::new(copy_ds, close);
+        flush(copy_guard.raw());
+        drop(copy_guard);
+        drop(tmp_guard);
+
+        let mut wrote_out = false;
+        if tmp_out.is_file() {
+            if fs::rename(&tmp_out, tile_path).is_ok() {
+                wrote_out = true;
+            } else {
+                let bak_path = tile_path.with_extension("subtile_bak");
+                let _ = fs::remove_file(&bak_path);
+                if fs::rename(tile_path, &bak_path).is_ok() {
+                    if fs::rename(&tmp_out, tile_path).is_ok()
+                        || fs::copy(&tmp_out, tile_path).is_ok()
+                    {
+                        let _ = fs::remove_file(&bak_path);
+                        wrote_out = true;
+                    } else {
+                        let _ = fs::rename(&bak_path, tile_path);
+                    }
+                }
+            }
+        }
+        if let Some(s) = tile_path.to_str() {
+            let _ = fs::remove_file(format!("{s}.aux.xml"));
+        }
+        Ok(wrote_out)
     }
 }
 
@@ -4621,6 +5273,542 @@ mod tests {
         .unwrap();
         assert_eq!(outside["in_bounds"], false);
         assert_eq!(outside["bands"].as_array().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_test_png_custom(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        palette_rgb: Option<&[[u8; 3]]>,
+        trns: Option<&[u8]>,
+        raw_pixels: &[u8],
+    ) -> Vec<u8> {
+        use flate2::write::ZlibEncoder;
+        use flate2::{Compression, Crc};
+        use std::io::Write;
+
+        let bpp: usize = match color_type {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => panic!("unsupported color_type"),
+        };
+        let row_bytes = (width as usize) * bpp;
+        assert_eq!(raw_pixels.len(), row_bytes * (height as usize));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let write_chunk = |dest: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]| {
+            dest.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            dest.extend_from_slice(chunk_type);
+            dest.extend_from_slice(data);
+            let mut crc = Crc::new();
+            crc.update(chunk_type);
+            crc.update(data);
+            dest.extend_from_slice(&crc.sum().to_be_bytes());
+        };
+
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = color_type;
+        write_chunk(&mut out, b"IHDR", &ihdr);
+
+        if let Some(pal) = palette_rgb {
+            let mut plte = Vec::with_capacity(pal.len() * 3);
+            for rgb in pal {
+                plte.extend_from_slice(rgb);
+            }
+            write_chunk(&mut out, b"PLTE", &plte);
+        }
+        if let Some(trns_bytes) = trns {
+            write_chunk(&mut out, b"tRNS", trns_bytes);
+        }
+
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        for y in 0..(height as usize) {
+            enc.write_all(&[0u8]).unwrap();
+            enc.write_all(&raw_pixels[y * row_bytes..(y + 1) * row_bytes])
+                .unwrap();
+        }
+        let idat = enc.finish().unwrap();
+        write_chunk(&mut out, b"IDAT", &idat);
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn fast_tile_has_alpha_probe_handles_all_formats_and_malformed_chunks() {
+        let dir = std::env::temp_dir().join(format!("insar-gis-probe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_rgba = dir.join("rgba.png");
+        fs::write(
+            &p_rgba,
+            encode_test_png_custom(2, 2, 6, None, None, &[0u8; 16]),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_rgba), Some(true));
+
+        let p_ga = dir.join("ga.png");
+        fs::write(
+            &p_ga,
+            encode_test_png_custom(2, 2, 4, None, None, &[0u8; 8]),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_ga), Some(true));
+
+        let p_pal_alpha = dir.join("pal_alpha.png");
+        fs::write(
+            &p_pal_alpha,
+            encode_test_png_custom(
+                2,
+                2,
+                3,
+                Some(&[[0, 0, 0], [255, 0, 0]]),
+                Some(&[0, 255]),
+                &[0, 1, 1, 0],
+            ),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_pal_alpha), Some(true));
+
+        let p_pal_opaque = dir.join("pal_opaque.png");
+        fs::write(
+            &p_pal_opaque,
+            encode_test_png_custom(
+                2,
+                2,
+                3,
+                Some(&[[10, 20, 30], [40, 50, 60]]),
+                Some(&[255, 255]),
+                &[0, 1, 1, 0],
+            ),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_pal_opaque), Some(false));
+
+        let p_pal_notrns = dir.join("pal_notrns.png");
+        fs::write(
+            &p_pal_notrns,
+            encode_test_png_custom(2, 2, 3, Some(&[[10, 20, 30]]), None, &[0; 4]),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_pal_notrns), Some(false));
+
+        let p_rgb_trns = dir.join("rgb_trns.png");
+        fs::write(
+            &p_rgb_trns,
+            encode_test_png_custom(2, 2, 2, None, Some(&[0, 0, 0, 0, 0, 0]), &[10u8; 12]),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_rgb_trns), Some(true));
+
+        let p_gray_trns = dir.join("gray_trns.png");
+        fs::write(
+            &p_gray_trns,
+            encode_test_png_custom(2, 2, 0, None, Some(&[0, 0]), &[10u8; 4]),
+        )
+        .unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_gray_trns), Some(true));
+
+        let p_jpg = dir.join("opaque.jpg");
+        fs::write(&p_jpg, b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01").unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_jpg), Some(false));
+
+        // Malformed PNG with u32::MAX chunk length must fail safely without panic -> None
+        let p_bad = dir.join("bad_len.png");
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bad.extend_from_slice(&13u32.to_be_bytes());
+        bad.extend_from_slice(b"IHDR");
+        bad.extend_from_slice(&[0u8; 13]);
+        bad[17] = 1;
+        bad[21] = 1;
+        bad[24] = 8;
+        bad[25] = 3; // paletted
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        bad.extend_from_slice(&u32::MAX.to_be_bytes());
+        bad.extend_from_slice(b"tRNS");
+        bad.extend_from_slice(&[0u8; 8]);
+        fs::write(&p_bad, &bad).unwrap();
+        assert_eq!(fast_tile_has_alpha_probe(&p_bad), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn xyz_tile_stitch_and_subtile_preserve_alpha_palette_and_handle_jpeg_edge_cases() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!("insar-gis-xyz-alpha-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let gt = [13_050_000.0, 10.0, 0.0, 3_750_000.0, 0.0, -10.0];
+
+        let read_rgba_band_pixels = |path: &Path| -> (c_int, Vec<c_int>, Vec<Vec<u8>>) {
+            unsafe {
+                configure_gdal_runtime_for_source(&runtime, false).unwrap();
+                let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0").unwrap();
+                let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0").unwrap();
+                let get_count = *runtime
+                    .gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")
+                    .unwrap();
+                let get_x = *runtime
+                    .gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")
+                    .unwrap();
+                let get_y = *runtime
+                    .gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")
+                    .unwrap();
+                let get_band = *runtime
+                    .gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")
+                    .unwrap();
+                let get_ci = *runtime
+                    .gdal_symbol::<GdalGetRasterColorInterpretation>(
+                        b"GDALGetRasterColorInterpretation\0",
+                    )
+                    .unwrap();
+                let raster_io = *runtime
+                    .gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")
+                    .unwrap();
+                let pc = c_path(path, NativeGisErrorCode::DemInvalidRaster, "bad").unwrap();
+                let ds = open(
+                    pc.as_ptr(),
+                    GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                assert!(!ds.is_null(), "failed to open {}", path.display());
+                let g = GdalDatasetGuard::new(ds, close);
+                let bands = get_count(g.raw());
+                let w = get_x(g.raw()) as usize;
+                let h = get_y(g.raw()) as usize;
+                let mut interps = Vec::new();
+                let mut out_bufs = Vec::new();
+                for b in 1..=bands {
+                    let band = get_band(g.raw(), b);
+                    interps.push(get_ci(band));
+                    let mut buf = vec![0u8; w * h];
+                    assert_eq!(
+                        raster_io(
+                            band,
+                            GDAL_READ,
+                            0,
+                            0,
+                            w as c_int,
+                            h as c_int,
+                            buf.as_mut_ptr().cast(),
+                            w as c_int,
+                            h as c_int,
+                            GDAL_BYTE,
+                            0,
+                            0,
+                        ),
+                        0
+                    );
+                    out_bufs.push(buf);
+                }
+                (bands, interps, out_bufs)
+            }
+        };
+
+        // 1. Tile (0,0): 4-band RGBA PNG (left transparent A=0, right opaque (20,40,60,255))
+        let mut rgba_px = vec![0u8; 256 * 256 * 4];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let i = (y * 256 + x) * 4;
+                if x >= 128 {
+                    rgba_px[i] = 20;
+                    rgba_px[i + 1] = 40;
+                    rgba_px[i + 2] = 60;
+                    rgba_px[i + 3] = 255;
+                }
+            }
+        }
+        let tile_rgba = dir.join("tile_rgba.png");
+        fs::write(&tile_rgba, encode_rgba_png(256, 256, &rgba_px).unwrap()).unwrap();
+
+        // 2. Tile (1,0): 1-band paletted PNG (PLTE + tRNS: index 0 -> transparent (0,0,0,0), index 1 -> opaque green (15,210,35,255))
+        let mut pal_px = vec![0u8; 256 * 256];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if y >= 128 {
+                    pal_px[y * 256 + x] = 1;
+                }
+            }
+        }
+        let tile_pal = dir.join("tile_pal.png");
+        fs::write(
+            &tile_pal,
+            encode_test_png_custom(
+                256,
+                256,
+                3,
+                Some(&[[10, 10, 10], [15, 210, 35]]),
+                Some(&[0, 255]),
+                &pal_px,
+            ),
+        )
+        .unwrap();
+
+        // 3. Tile (0,1): 2-band Gray+Alpha PNG (top transparent A=0, bottom opaque gray=180, A=255)
+        let mut ga_px = vec![0u8; 256 * 256 * 2];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                let i = (y * 256 + x) * 2;
+                if y >= 128 {
+                    ga_px[i] = 180;
+                    ga_px[i + 1] = 255;
+                }
+            }
+        }
+        let tile_ga = dir.join("tile_ga.png");
+        fs::write(
+            &tile_ga,
+            encode_test_png_custom(256, 256, 4, None, None, &ga_px),
+        )
+        .unwrap();
+
+        // 4. Tile (1,1): 3-band opaque RGB PNG (90,100,110) — wait: put this at (2,0) so (1,1) stays missing!
+        let mut rgb_px = vec![0u8; 256 * 256 * 3];
+        for px in rgb_px.chunks_exact_mut(3) {
+            px[0] = 90;
+            px[1] = 100;
+            px[2] = 110;
+        }
+        let tile_rgb = dir.join("tile_rgb.png");
+        fs::write(
+            &tile_rgb,
+            encode_test_png_custom(256, 256, 2, None, None, &rgb_px),
+        )
+        .unwrap();
+
+        // A. Mixed mosaic (3x2 grid with missing gap at (1,1), (2,1)) -> GTiff DEFLATE
+        let mixed_tif = dir.join("mixed_mosaic.tif");
+        let mixed_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[
+                (10, 20, tile_rgba.clone()),
+                (11, 20, tile_pal.clone()),
+                (12, 20, tile_rgb.clone()),
+                (10, 21, tile_ga.clone()),
+            ],
+            10,
+            12,
+            20,
+            21,
+            gt,
+            wkt,
+            &mixed_tif,
+            "DEFLATE",
+            true,
+            "gtiff",
+        )
+        .expect("mixed mosaic gtiff");
+        assert_eq!(mixed_res["bands"], 4);
+        assert_eq!(mixed_res["has_alpha"], true);
+        let (b, interps, bufs) = read_rgba_band_pixels(&mixed_tif);
+        assert_eq!(b, 4);
+        assert_eq!(
+            interps,
+            vec![GCI_RED_BAND, GCI_GREEN_BAND, GCI_BLUE_BAND, GCI_ALPHA_BAND]
+        );
+        let w = 768usize;
+        // RGBA tile (0,0): x=10 transparent, x=200 opaque (20,40,60,255)
+        assert_eq!(bufs[3][10 * w + 10], 0);
+        assert_eq!(
+            (
+                bufs[0][10 * w + 200],
+                bufs[1][10 * w + 200],
+                bufs[2][10 * w + 200],
+                bufs[3][10 * w + 200]
+            ),
+            (20, 40, 60, 255)
+        );
+        // Paletted+tRNS tile (1,0): top transparent (A=0), bottom expanded RGB (15,210,35,255)
+        assert_eq!(bufs[3][10 * w + 300], 0);
+        assert_eq!(
+            (
+                bufs[0][200 * w + 300],
+                bufs[1][200 * w + 300],
+                bufs[2][200 * w + 300],
+                bufs[3][200 * w + 300]
+            ),
+            (15, 210, 35, 255)
+        );
+        // Opaque RGB tile (2,0): must receive A=255 in mixed 4-band mosaic
+        assert_eq!(
+            (
+                bufs[0][50 * w + 550],
+                bufs[1][50 * w + 550],
+                bufs[2][50 * w + 550],
+                bufs[3][50 * w + 550]
+            ),
+            (90, 100, 110, 255)
+        );
+        // Gray+Alpha tile (0,1): top A=0, bottom (180,180,180,255)
+        assert_eq!(bufs[3][270 * w + 50], 0);
+        assert_eq!(
+            (
+                bufs[0][450 * w + 50],
+                bufs[1][450 * w + 50],
+                bufs[2][450 * w + 50],
+                bufs[3][450 * w + 50]
+            ),
+            (180, 180, 180, 255)
+        );
+        // Missing tile gap (1,1): must be transparent (A=0)
+        assert_eq!(bufs[3][350 * w + 350], 0);
+
+        // B. PNG, ENVI, COG (with COMPRESS=JPEG -> DEFLATE alpha fallback), and export_format="jpg"
+        let out_png_tif = dir.join("pal_png.tif");
+        let png_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, tile_pal.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &out_png_tif,
+            "DEFLATE",
+            false,
+            "png",
+        )
+        .expect("paletted tile -> png export");
+        assert_eq!(png_res["bands"], 4);
+        let exported_png = PathBuf::from(png_res["exported_extra_path"].as_str().unwrap());
+        let (pb, p_interps, p_bufs) = read_rgba_band_pixels(&exported_png);
+        assert_eq!(pb, 4);
+        assert_eq!(p_interps[3], GCI_ALPHA_BAND);
+        assert_eq!(p_bufs[3][10 * 256 + 10], 0);
+        assert_eq!(
+            (
+                p_bufs[0][200 * 256 + 10],
+                p_bufs[1][200 * 256 + 10],
+                p_bufs[2][200 * 256 + 10],
+                p_bufs[3][200 * 256 + 10]
+            ),
+            (15, 210, 35, 255)
+        );
+
+        let cog_jpeg_fallback = dir.join("cog_jpeg_fallback.tif");
+        let cog_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, tile_pal.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &cog_jpeg_fallback,
+            "JPEG",
+            true,
+            "cog",
+        )
+        .expect("COG with JPEG compression on alpha tile must fall back to DEFLATE");
+        assert_eq!(cog_res["compression"], "DEFLATE");
+        assert_eq!(cog_res["requested_compression"], "JPEG");
+        assert_eq!(cog_res["compression_adjusted_for_alpha"], true);
+        assert_eq!(cog_res["bands"], 4);
+        let (cb, _, c_bufs) = read_rgba_band_pixels(&cog_jpeg_fallback);
+        assert_eq!(cb, 4);
+        assert_eq!(c_bufs[3][10 * 256 + 10], 0);
+        assert_eq!(c_bufs[3][200 * 256 + 10], 255);
+        assert!(!dir.join("cog_jpeg_fallback.cog_staging.tif").exists());
+
+        let jpg_export_tif = dir.join("jpg_export.tif");
+        let jpg_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, tile_rgba.clone())],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &jpg_export_tif,
+            "DEFLATE",
+            false,
+            "jpg",
+        )
+        .expect("export_format=jpg on RGBA tile");
+        assert_eq!(jpg_res["bands"], 4);
+        assert_eq!(jpg_res["jpeg_alpha_flattened"], true);
+        let exported_jpg = PathBuf::from(jpg_res["exported_extra_path"].as_str().unwrap());
+        assert!(exported_jpg.is_file());
+        let (jb, _, _) = read_rgba_band_pixels(&exported_jpg);
+        assert_eq!(jb, 3);
+        let (j_tif_b, _, _) = read_rgba_band_pixels(&jpg_export_tif);
+        assert_eq!(j_tif_b, 4);
+        assert!(!dir.join("jpg_export.jpeg_rgb_staging.tif").exists());
+
+        // C. crop_and_upsample_subtile on paletted+tRNS & RGBA preserves colors, alpha & does not delete tile_path!
+        let sub_pal = dir.join("sub_pal.png");
+        fs::copy(&tile_pal, &sub_pal).unwrap();
+        assert_eq!(
+            crop_and_upsample_subtile(&runtime, &sub_pal, 1, 1, 1).expect("crop paletted tile"),
+            true
+        );
+        assert!(
+            sub_pal.is_file(),
+            "crop_and_upsample_subtile must preserve output file"
+        );
+        assert!(!dir.join("sub_pal.subtile_tmp.tif").exists());
+        assert!(!dir.join("sub_pal.subtile_out.png").exists());
+        let (sb, s_interps, s_bufs) = read_rgba_band_pixels(&sub_pal);
+        assert_eq!(sb, 4);
+        assert_eq!(s_interps[3], GCI_ALPHA_BAND);
+        // Bottom-right quadrant (1,1) of tile_pal is uniformly opaque green (15,210,35,255)
+        assert_eq!(
+            (s_bufs[0][0], s_bufs[1][0], s_bufs[2][0], s_bufs[3][0]),
+            (15, 210, 35, 255)
+        );
+
+        let sub_rgba = dir.join("sub_rgba.png");
+        fs::copy(&tile_rgba, &sub_rgba).unwrap();
+        assert_eq!(
+            crop_and_upsample_subtile(&runtime, &sub_rgba, 0, 0, 1).expect("crop rgba tile"),
+            true
+        );
+        assert!(sub_rgba.is_file());
+        let (srb, _, sr_bufs) = read_rgba_band_pixels(&sub_rgba);
+        assert_eq!(srb, 4);
+        // Top-left quadrant (0,0) of tile_rgba is all transparent (0,0,0,0)
+        assert_eq!(sr_bufs[3][128 * 256 + 128], 0);
+
+        // D. Negative Redline #1: unreadable tiles create zero directories on disk
+        let ghost_dir = dir.join("never_created/nested");
+        let neg_err = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, dir.join("missing_tile.png"))],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &ghost_dir.join("mosaic.tif"),
+            "DEFLATE",
+            false,
+            "gtiff",
+        )
+        .unwrap_err();
+        assert_eq!(neg_err.code(), NativeGisErrorCode::DemInvalidRaster);
+        assert!(
+            !dir.join("never_created").exists(),
+            "zero side effects before rejection: output dir must not be created"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

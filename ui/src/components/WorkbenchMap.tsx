@@ -1278,7 +1278,7 @@ function latToTileY(lat: number, zoom: number): number {
   return Math.max(0, Math.min(n - 1, Math.floor(val * n)));
 }
 
-function ParentZoomTilePrewarmer({
+export function ParentZoomTilePrewarmer({
   urlTemplate,
   subdomains,
   maxNativeZoom,
@@ -1343,6 +1343,7 @@ function ParentZoomTilePrewarmer({
 
         cancelActiveImages();
         const waveCap = Math.min(PREWARM_MAX_TILES_PER_WAVE, PREWARM_MAX_CONCURRENT);
+        const waveSeen = new Set<string>();
         const urls: string[] = [];
         for (const dz of [1, 2]) {
           if (urls.length >= waveCap) break;
@@ -1364,12 +1365,8 @@ function ParentZoomTilePrewarmer({
                 resolved = resolved.replaceAll("{s}", sub);
               }
               if (!resolved.startsWith("https://")) continue;
-              if (seenUrlsRef.current.has(resolved)) continue;
-              if (seenUrlsRef.current.size >= PREWARM_SEEN_URL_LIMIT) {
-                const oldest = seenUrlsRef.current.values().next().value;
-                if (typeof oldest === "string") seenUrlsRef.current.delete(oldest);
-              }
-              seenUrlsRef.current.add(resolved);
+              if (seenUrlsRef.current.has(resolved) || waveSeen.has(resolved)) continue;
+              waveSeen.add(resolved);
               urls.push(resolved);
             }
           }
@@ -1385,7 +1382,16 @@ function ParentZoomTilePrewarmer({
             img.onload = null;
             img.onerror = null;
           };
-          img.onload = clear;
+          img.onload = () => {
+            if (!disposed) {
+              if (seenUrlsRef.current.size >= PREWARM_SEEN_URL_LIMIT) {
+                const oldest = seenUrlsRef.current.values().next().value;
+                if (typeof oldest === "string") seenUrlsRef.current.delete(oldest);
+              }
+              seenUrlsRef.current.add(url);
+            }
+            clear();
+          };
           img.onerror = clear;
           img.src = url;
         }
@@ -3492,6 +3498,8 @@ function WorkbenchMapComponent({
       Boolean(topControls) ||
       Boolean(geodataOverlayToggleChip));
 
+  const suppressHorizontalDockForPopoverRef = useRef(false);
+
   useEffect(() => {
     if (!hasDeclutterTopRightDock || verticalTopRightControls) {
       setHorizontalDockBottomPx(0);
@@ -3501,6 +3509,9 @@ function WorkbenchMapComponent({
     const el = topRightDockRef.current;
     if (!el) return;
     const measureHorizontalDock = () => {
+      if (suppressHorizontalDockForPopoverRef.current && el.offsetHeight === 0) {
+        return;
+      }
       const bottomPx = Math.ceil(el.offsetTop + el.offsetHeight);
       setHorizontalDockBottomPx((prev) => (prev === bottomPx ? prev : bottomPx));
     };
@@ -3570,6 +3581,7 @@ function WorkbenchMapComponent({
       rawWrappedDockTopPx > containerHeight - 64 &&
       (layersOpen || Boolean(activeStackScenes)),
   );
+  suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
 
   return (
@@ -4525,12 +4537,14 @@ function WorkbenchMapComponent({
           <div
             ref={topRightDockRef}
             data-testid={verticalTopRightControls ? "agent-map-vertical-toolbar" : "map-declutter-top-right-dock"}
+            data-suppressed-for-popover={suppressHorizontalDockForPopover ? "true" : undefined}
+            aria-hidden={suppressHorizontalDockForPopover || undefined}
             className={cn(
-              "pointer-events-auto absolute right-3 z-[760] flex",
+              "absolute right-3 z-[760] flex",
               compactVerticalDockForShortNarrow
                 ? "max-w-[7.25rem] overflow-hidden"
                 : "max-w-[calc(100%-4.25rem)]",
-              suppressHorizontalDockForPopover && "hidden",
+              suppressHorizontalDockForPopover ? "invisible pointer-events-none" : "pointer-events-auto",
               verticalTopRightControls ? "flex-col items-end gap-1.5" : "flex-wrap items-start justify-end gap-1.5",
               topOverlayOffsetClass,
             )}

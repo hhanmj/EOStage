@@ -1,7 +1,7 @@
 import "../../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -673,4 +673,78 @@ test("unified open-direct channels grid merges MPC and 12 public endpoints with 
       "https://overturemaps.org/",
     ]);
   });
+});
+
+test("NetworkProxySettingsTab serializes remount hydration behind pending save and syncs live token without overwriting dirty drafts", async () => {
+  const fixture = createAccountSettingsFixture();
+  let backendState = {
+    ok: true as const,
+    proxy_enabled: false,
+    proxy_url: "",
+    cache_enabled: true,
+    cache_dir: "/tmp/remount-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: false,
+    tianditu_token: "OLD",
+  };
+  let releaseSave!: () => void;
+  let saveCalls = 0;
+
+  fixture.bridge.application.getNetworkSettings = async () => ({ ...backendState });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    saveCalls += 1;
+    const rec = settings as unknown as Record<string, unknown>;
+    if (saveCalls === 1) {
+      await new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+    }
+    backendState = {
+      ok: true,
+      proxy_enabled: Boolean(rec.proxy_enabled),
+      proxy_url: String(rec.proxy_url ?? ""),
+      cache_enabled: Boolean(rec.cache_enabled),
+      cache_dir: String(rec.cache_dir ?? ""),
+      cache_limit_mb: Number(rec.cache_limit_mb ?? 2048),
+      asf_ssl_verify: Boolean(rec.asf_ssl_verify),
+      tianditu_token: String(rec.tianditu_token ?? ""),
+    };
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  // 1. Mount A reads "OLD", edits to "NEW", clicks Save (blocked on releaseSave), then unmounts immediately
+  const viewA = render(<NetworkProxySettingsTab />);
+  const inputA = (await viewA.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
+  await waitFor(() => {
+    assert.equal(inputA.value, "OLD");
+  });
+  fireEvent.change(inputA, { target: { value: "NEW" } });
+  fireEvent.click(viewA.getByTestId("network-tianditu-save-btn"));
+  await waitFor(() => {
+    assert.equal(saveCalls, 1);
+  });
+  viewA.unmount();
+
+  // 2. Mount B while A's save is still in flight -> hydration waits in mutation queue until A finishes
+  const viewB = render(<NetworkProxySettingsTab />);
+  const inputB = (await viewB.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
+
+  await act(async () => {
+    releaseSave();
+  });
+
+  await waitFor(() => {
+    assert.equal(inputB.value, "NEW");
+  });
+
+  // 3. User edits unsaved draft in B, then external TIANDITU_TOKEN_UPDATED_EVENT arrives -> must NOT clobber draft
+  fireEvent.change(inputB, { target: { value: "UNSAVED_DRAFT" } });
+  act(() => {
+    const EventCtor = typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+    window.dispatchEvent(
+      new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: "EXTERNAL_SYNC" } }),
+    );
+  });
+  assert.equal(inputB.value, "UNSAVED_DRAFT");
 });

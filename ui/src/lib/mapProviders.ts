@@ -1,5 +1,5 @@
 import contract from "../../../contracts/map-providers.v1.json" with { type: "json" };
-import { effectiveTiandituToken } from "./mapRuntimeCredentials";
+import { effectiveTiandituToken } from "./mapRuntimeCredentials.ts";
 
 export const MAP_PROVIDER_KEYS = [
   "osm",

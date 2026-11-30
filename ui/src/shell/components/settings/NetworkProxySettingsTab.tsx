@@ -99,10 +99,15 @@ export function NetworkProxySettingsTab() {
     };
   }, []);
 
-  // 初始化加载已有设置（三档投影：direct / auto / manual）
+  const tiandituDraftDirtyRef = useRef(false);
+  const proxyModeDirtyRef = useRef(false);
+  const manualProxyDirtyRef = useRef(false);
+
+  // 初始化加载已有设置（三档投影：direct / auto / manual；串行排队在在途写入之后，避免旧挂载覆盖）
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
+    void enqueueNetworkSettingsMutation(async () => {
+      if (cancelled || !mountedRef.current) return;
       try {
         const net = await getNetworkSettings();
         if (cancelled || !mountedRef.current) return;
@@ -111,9 +116,13 @@ export function NetworkProxySettingsTab() {
           loadedRawSettingsRef.current = net;
           const persistedToken = typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
           setSavedTiandituToken(persistedToken);
-          setTiandituTokenDraft(persistedToken);
+          if (!tiandituDraftDirtyRef.current) {
+            setTiandituTokenDraft(persistedToken);
+          }
           const mode = projectProxyMode(net);
-          setGlobalMode(mode);
+          if (!proxyModeDirtyRef.current) {
+            setGlobalMode(mode);
+          }
           let resolvedHost = "127.0.0.1";
           let resolvedPort = "7890";
           if (mode === "manual") {
@@ -124,14 +133,18 @@ export function NetworkProxySettingsTab() {
               const url = new URL(urlCandidate);
               resolvedHost = url.hostname || "127.0.0.1";
               resolvedPort = url.port || "7890";
-              setManualHost(resolvedHost);
-              setManualPort(resolvedPort);
+              if (!manualProxyDirtyRef.current) {
+                setManualHost(resolvedHost);
+                setManualPort(resolvedPort);
+              }
             } catch (_e) {
               // 保留默认
             }
           }
-          const initialFields = proxyFieldsForMode(mode, { host: resolvedHost, port: resolvedPort });
-          lastSavedSignatureRef.current = `${initialFields.proxy_enabled}|${initialFields.proxy_url}`;
+          if (!proxyModeDirtyRef.current && !manualProxyDirtyRef.current) {
+            const initialFields = proxyFieldsForMode(mode, { host: resolvedHost, port: resolvedPort });
+            lastSavedSignatureRef.current = `${initialFields.proxy_enabled}|${initialFields.proxy_url}`;
+          }
         } else {
           setLoadError(t("settings.network.loadFailed"));
         }
@@ -139,9 +152,35 @@ export function NetworkProxySettingsTab() {
         if (cancelled || !mountedRef.current) return;
         setLoadError(t("settings.network.loadError", { error: err?.message || t("settings.channels.backendError") }));
       }
-    })();
+    });
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onTokenUpdated = (event: Event) => {
+      if (!mountedRef.current) return;
+      const custom = event as CustomEvent<{ token?: unknown }>;
+      const nextToken =
+        typeof custom?.detail?.token === "string" ? custom.detail.token.trim() : "";
+      setSavedTiandituToken(nextToken);
+      if (loadedRawSettingsRef.current) {
+        const synced: NetworkSettings = {
+          ...loadedRawSettingsRef.current,
+          tianditu_token: nextToken,
+        };
+        loadedRawSettingsRef.current = synced;
+        setLoadedRawSettings(synced);
+      }
+      if (!tiandituDraftDirtyRef.current) {
+        setTiandituTokenDraft(nextToken);
+      }
+    };
+    window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
+    return () => {
+      window.removeEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
     };
   }, []);
 
@@ -298,6 +337,7 @@ export function NetworkProxySettingsTab() {
             ...payload,
           };
           loadedRawSettingsRef.current = mergedSaved;
+          tiandituDraftDirtyRef.current = false;
           if (typeof window !== "undefined") {
             const EventCtor =
               typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
@@ -335,6 +375,7 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    proxyModeDirtyRef.current = true;
     setGlobalMode(nextMode);
     setValidationError(null);
     void persistNetworkMode(nextMode, manualHost, manualPort, { reportInvalid: nextMode === "manual" });
@@ -460,6 +501,7 @@ export function NetworkProxySettingsTab() {
                       value={manualHost}
                       onChange={(e) => {
                         const next = e.target.value;
+                        manualProxyDirtyRef.current = true;
                         setManualHost(next);
                         setValidationError(null);
                         scheduleManualAutoSave(next, manualPort);
@@ -479,6 +521,7 @@ export function NetworkProxySettingsTab() {
                       value={manualPort}
                       onChange={(e) => {
                         const next = e.target.value;
+                        manualProxyDirtyRef.current = true;
                         setManualPort(next);
                         setValidationError(null);
                         scheduleManualAutoSave(manualHost, next);
@@ -593,6 +636,7 @@ export function NetworkProxySettingsTab() {
                     placeholder={t("settings.network.tiandituPlaceholder")}
                     value={tiandituTokenDraft}
                     onChange={(e) => {
+                      tiandituDraftDirtyRef.current = true;
                       setTiandituTokenDraft(e.target.value);
                       if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
                     }}

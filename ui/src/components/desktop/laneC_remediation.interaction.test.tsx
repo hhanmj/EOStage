@@ -15,8 +15,10 @@ import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { PluginsAndSkillsPage, MARKETPLACE_PLUGIN_SUITES } from "./PluginsAndSkillsPage";
 import {
   WorkbenchMap,
+  ParentZoomTilePrewarmer,
   extractGeodataRasterOverlayFromResponse,
 } from "@/components/WorkbenchMap";
+import { MapContainer, useMap } from "@/components/map/leafletBindings";
 import {
   GeeLayerStackHud,
   formatCleanSwipeLayerTitle,
@@ -1300,5 +1302,206 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     } else {
       delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
     }
+  }
+});
+
+test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObserver loop and prewarmer retries canceled/errored tiles", async () => {
+  const baseProps = {
+    bbox: null,
+    aoiBbox: { west: 117.1, south: 31.7, east: 117.4, north: 31.9 },
+    topControls: <button type="button">Controls</button>,
+    layerKey: "arcgisWorldImagery" as const,
+    drawMode: "rect" as const,
+    drawActive: false,
+    onLayerChange: () => {},
+    onDrawModeChange: () => {},
+    onDrawActiveChange: () => {},
+    onClearLayers: () => {},
+    onRectDraw: () => {},
+    onPolygonDraw: () => {},
+    onPointDraw: () => {},
+  };
+
+  // Part A: Short-map (334x180) + wrapped 72px dock under ResizeObserver deliveries -> zero hidden->visible->hidden oscillation
+  const origHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  const origWidthDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origOffsetHeightDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+  const origOffsetTopDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetTop");
+  const OrigResizeObserver = globalThis.ResizeObserver;
+
+  const observerCallbacks: Array<() => void> = [];
+  class MockResizeObserver {
+    private cb: () => void;
+    constructor(cb: ResizeObserverCallback) {
+      this.cb = () => cb([], this as unknown as ResizeObserver);
+      observerCallbacks.push(this.cb);
+    }
+    observe() {
+      this.cb();
+    }
+    unobserve() {}
+    disconnect() {}
+  }
+
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 180 });
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 334 });
+  Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+    configurable: true,
+    get() {
+      const el = this as HTMLElement;
+      if (el.getAttribute("data-testid") === "map-declutter-top-right-dock") {
+        return el.classList.contains("hidden") ? 0 : 72;
+      }
+      return 0;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, "offsetTop", {
+    configurable: true,
+    get() {
+      const el = this as HTMLElement;
+      if (el.getAttribute("data-testid") === "map-declutter-top-right-dock") {
+        return el.classList.contains("hidden") ? 0 : 56;
+      }
+      return 0;
+    },
+  });
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+  try {
+    const view = render(
+      <div style={{ width: 334, height: 180 }}>
+        <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
+      </div>,
+    );
+    try {
+      const dock = view.getByTestId("map-declutter-top-right-dock");
+      fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+      assert.equal(dock.getAttribute("data-suppressed-for-popover"), "true");
+      assert.ok(dock.className.includes("invisible"));
+      assert.ok(dock.className.includes("pointer-events-none"));
+      assert.equal(dock.className.includes("hidden"), false);
+
+      // Simulate repeated ResizeObserver deliveries; dock must stay steadily suppressed (no oscillation)
+      for (let i = 0; i < 4; i++) {
+        act(() => {
+          for (const cb of observerCallbacks) cb();
+        });
+        assert.equal(dock.getAttribute("data-suppressed-for-popover"), "true");
+        assert.ok(dock.className.includes("invisible"));
+      }
+
+      // Closing popover cleanly restores dock visibility & interactivity
+      fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+      assert.equal(dock.getAttribute("data-suppressed-for-popover"), null);
+      assert.equal(dock.className.includes("invisible"), false);
+      assert.ok(dock.className.includes("pointer-events-auto"));
+    } finally {
+      cleanup();
+    }
+  } finally {
+    globalThis.ResizeObserver = OrigResizeObserver;
+    if (origHeightDesc) Object.defineProperty(HTMLElement.prototype, "clientHeight", origHeightDesc);
+    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    if (origWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
+    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+    if (origOffsetHeightDesc) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetHeightDesc);
+    else delete (HTMLElement.prototype as { offsetHeight?: number }).offsetHeight;
+    if (origOffsetTopDesc) Object.defineProperty(HTMLElement.prototype, "offsetTop", origOffsetTopDesc);
+    else delete (HTMLElement.prototype as { offsetTop?: number }).offsetTop;
+  }
+
+  // Part B: ParentZoomTilePrewarmer retries canceled/errored URLs and deduplicates only onload-succeeded URLs
+  const OrigImage = globalThis.Image;
+  const createdImages: Array<{
+    src: string;
+    onload: (() => void) | null;
+    onerror: (() => void) | null;
+  }> = [];
+  class MockImage {
+    referrerPolicy = "";
+    decoding = "";
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    private _src = "";
+    constructor() {
+      createdImages.push(this);
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val: string) {
+      this._src = val;
+    }
+  }
+  globalThis.Image = MockImage as unknown as typeof Image;
+
+  let mapHandle: { fire: (ev: string) => void } | null = null;
+  function MapGrabber() {
+    const map = useMap();
+    mapHandle = map as unknown as { fire: (ev: string) => void };
+    return null;
+  }
+
+  try {
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 600 });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 400 });
+    render(
+      <div style={{ width: 600, height: 400 }}>
+        <MapContainer center={[31.86, 117.27]} zoom={10} style={{ width: 600, height: 400 }}>
+          <MapGrabber />
+          <ParentZoomTilePrewarmer
+            urlTemplate="https://example.test/tiles/{z}/{x}/{y}.png"
+            subdomains={[]}
+            maxNativeZoom={18}
+            skipPrewarm={false}
+          />
+        </MapContainer>
+      </div>,
+    );
+    assert.ok(mapHandle);
+
+    // Wave 1: schedule moveend, let timer fire -> creates pending images, then immediately supersede with Wave 2 (cancels Wave 1!)
+    act(() => {
+      mapHandle!.fire("moveend");
+    });
+    await new Promise((r) => setTimeout(r, 220));
+    const wave1Count = createdImages.length;
+    assert.ok(wave1Count > 0, "Wave 1 must issue prewarm images");
+    const wave1Urls = createdImages.slice(0, wave1Count).map((im) => im.src);
+    assert.ok(wave1Urls.every((u) => u.startsWith("https://example.test/tiles/")));
+
+    // Wave 2 on same viewport: because Wave 1 never completed onload, URLs must NOT be skipped!
+    act(() => {
+      mapHandle!.fire("moveend");
+    });
+    await new Promise((r) => setTimeout(r, 220));
+    const wave2Images = createdImages.slice(wave1Count);
+    assert.equal(wave2Images.length, wave1Count, "Canceled Wave 1 URLs must be retried in Wave 2");
+
+    // Wave 2 fails first image via onerror and succeeds remaining images via onload
+    const retriedErrorUrl = wave2Images[0]!.src;
+    wave2Images[0]!.onerror?.();
+    for (let i = 1; i < wave2Images.length; i++) {
+      wave2Images[i]!.onload?.();
+    }
+
+    // Wave 3 on same viewport: only the errored URL should be retried; onload-succeeded URLs stay deduplicated
+    const beforeWave3 = createdImages.length;
+    act(() => {
+      mapHandle!.fire("moveend");
+    });
+    await new Promise((r) => setTimeout(r, 220));
+    const wave3Images = createdImages.slice(beforeWave3);
+    assert.deepEqual(
+      wave3Images.map((im) => im.src),
+      [retriedErrorUrl],
+    );
+  } finally {
+    cleanup();
+    globalThis.Image = OrigImage;
+    if (origHeightDesc) Object.defineProperty(HTMLElement.prototype, "clientHeight", origHeightDesc);
+    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
+    if (origWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
+    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
   }
 });

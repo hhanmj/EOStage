@@ -508,3 +508,138 @@ test("AppUpdateDialog standalone mode isolates completion status by version afte
 
   assert.equal(view.queryByTestId("update-dialog-status") === null, true);
 });
+
+test("AppUpdateDialog standalone mode syncs completion and failure to remounted instances after initiating dialog unmounts", async () => {
+  type ApplyResult = {
+    downloaded_path: string;
+    sha256: string;
+    size_bytes: number;
+    launched: boolean;
+    install_strategy: string;
+    message_zh: string;
+  };
+  let resolveFirst!: (val: ApplyResult) => void;
+  let rejectSecond!: (err: Error) => void;
+  let callIndex = 0;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () => {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return new Promise<ApplyResult>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<ApplyResult>((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      },
+    },
+  });
+
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+
+  // 1. Mount A starts download v0.2.1, then A unmounts while download is still in flight
+  const viewA = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.1" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(viewA.getByTestId("update-dialog-download-btn"));
+  await waitFor(() =>
+    assert.equal(
+      (viewA.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      true,
+    ),
+  );
+  viewA.unmount();
+
+  // 2. Replacement instance B mounts for v0.2.1 while in flight -> busy initially, then settles to completion
+  const viewB = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.1" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  assert.equal(
+    (viewB.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+    true,
+  );
+
+  await act(async () => {
+    resolveFirst({
+      downloaded_path: "/tmp/updates/0.2.1.dmg",
+      sha256: "b".repeat(64),
+      size_bytes: 48_000_000,
+      launched: true,
+      install_strategy: "macos_installer",
+      message_zh: "ok",
+    });
+  });
+
+  await waitFor(() => {
+    const status = viewB.getByTestId("update-dialog-status");
+    assert.ok(status.textContent?.includes("Installer verified and launched"));
+    assert.equal(
+      (viewB.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+  viewB.unmount();
+
+  // 3. Verify rejection path across unmount -> remount resets busy state and shows error feedback
+  const viewC = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.2" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(viewC.getByTestId("update-dialog-download-btn"));
+  await waitFor(() =>
+    assert.equal(
+      (viewC.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      true,
+    ),
+  );
+  viewC.unmount();
+
+  const viewD = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({ latest_version: "v0.2.2" })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  await act(async () => {
+    rejectSecond(new Error("network timeout"));
+  });
+
+  await waitFor(() => {
+    const status = viewD.getByTestId("update-dialog-status");
+    assert.ok(status.textContent && status.textContent.length > 0);
+    assert.equal(
+      (viewD.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      false,
+    );
+  });
+});

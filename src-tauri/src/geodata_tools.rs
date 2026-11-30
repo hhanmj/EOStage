@@ -1892,6 +1892,256 @@ pub(crate) fn build_xyz_tile_url(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XyzTilePixelLayout {
+    Rgba,
+    GrayAlpha,
+    Paletted { has_alpha: bool },
+    Rgb { has_trns: bool },
+    Gray { has_trns: bool },
+}
+
+impl XyzTilePixelLayout {
+    pub(crate) fn has_alpha(self) -> bool {
+        match self {
+            Self::Rgba | Self::GrayAlpha => true,
+            Self::Paletted { has_alpha } => has_alpha,
+            Self::Rgb { has_trns } | Self::Gray { has_trns } => has_trns,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XyzTileHeaderInfo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) layout: XyzTilePixelLayout,
+    pub(crate) detected_ext: Option<&'static str>,
+}
+
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn inspect_xyz_tile_header(bytes: &[u8]) -> XyzTileHeaderInfo {
+    let default_info = XyzTileHeaderInfo {
+        width: 256,
+        height: 256,
+        layout: XyzTilePixelLayout::Rgb { has_trns: false },
+        detected_ext: None,
+    };
+    if bytes.len() >= 33 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]).max(1);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]).max(1);
+        let color_type = bytes[25];
+        let mut saw_trns = false;
+        let mut palette_alpha = false;
+        let mut offset = 8usize;
+        while let Some(len_end) = offset.checked_add(8) {
+            if len_end > bytes.len() {
+                break;
+            }
+            let chunk_len = u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            let ctype = &bytes[offset + 4..offset + 8];
+            let data_start = len_end;
+            let Some(data_end) = data_start.checked_add(chunk_len) else {
+                break;
+            };
+            let Some(next_off) = data_end.checked_add(4) else {
+                break;
+            };
+            if next_off > bytes.len() {
+                break;
+            }
+            if ctype == b"tRNS" {
+                let trns_slice = &bytes[data_start..data_end];
+                if color_type == 3 {
+                    if trns_slice.iter().any(|&a| a < 255) {
+                        palette_alpha = true;
+                        saw_trns = true;
+                    }
+                } else if !trns_slice.is_empty() {
+                    saw_trns = true;
+                }
+                break;
+            }
+            if ctype == b"IDAT" || ctype == b"IEND" {
+                break;
+            }
+            offset = next_off;
+        }
+        let layout = match color_type {
+            6 => XyzTilePixelLayout::Rgba,
+            4 => XyzTilePixelLayout::GrayAlpha,
+            3 => XyzTilePixelLayout::Paletted {
+                has_alpha: palette_alpha,
+            },
+            0 => XyzTilePixelLayout::Gray { has_trns: saw_trns },
+            _ => XyzTilePixelLayout::Rgb { has_trns: saw_trns },
+        };
+        return XyzTileHeaderInfo {
+            width,
+            height,
+            layout,
+            detected_ext: Some("png"),
+        };
+    }
+
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if bytes.len() >= 30 && &bytes[12..16] == b"VP8X" {
+            let flags = bytes[20];
+            let w = (u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1).max(1);
+            let h = (u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1).max(1);
+            let has_alpha = (flags & 0x10) != 0;
+            return XyzTileHeaderInfo {
+                width: w,
+                height: h,
+                layout: if has_alpha {
+                    XyzTilePixelLayout::Rgba
+                } else {
+                    XyzTilePixelLayout::Rgb { has_trns: false }
+                },
+                detected_ext: Some("webp"),
+            };
+        }
+        if bytes.len() >= 25 && &bytes[12..16] == b"VP8L" && bytes[20] == 0x2F {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = ((bits & 0x3FFF) + 1).max(1);
+            let h = (((bits >> 14) & 0x3FFF) + 1).max(1);
+            let has_alpha = (bits & (1 << 28)) != 0;
+            return XyzTileHeaderInfo {
+                width: w,
+                height: h,
+                layout: if has_alpha {
+                    XyzTilePixelLayout::Rgba
+                } else {
+                    XyzTilePixelLayout::Rgb { has_trns: false }
+                },
+                detected_ext: Some("webp"),
+            };
+        }
+        if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && &bytes[23..26] == [0x9D, 0x01, 0x2A] {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF).max(1);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF).max(1);
+            return XyzTileHeaderInfo {
+                width: w,
+                height: h,
+                layout: XyzTilePixelLayout::Rgb { has_trns: false },
+                detected_ext: Some("webp"),
+            };
+        }
+        return XyzTileHeaderInfo {
+            detected_ext: Some("webp"),
+            ..default_info
+        };
+    }
+
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while let Some(marker_pos) = i.checked_add(1) {
+            if marker_pos >= bytes.len() {
+                break;
+            }
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[marker_pos];
+            if marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            let Some(len_end) = i.checked_add(4) else {
+                break;
+            };
+            if len_end > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            let Some(next_i) = i.checked_add(2).and_then(|v| v.checked_add(seg_len)) else {
+                break;
+            };
+            if next_i > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0 | 0xC1
+                    | 0xC2
+                    | 0xC3
+                    | 0xC5
+                    | 0xC6
+                    | 0xC7
+                    | 0xC9
+                    | 0xCA
+                    | 0xCB
+                    | 0xCD
+                    | 0xCE
+                    | 0xCF
+            );
+            if is_sof && seg_len >= 8 {
+                let height = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]])).max(1);
+                let width = u32::from(u16::from_be_bytes([bytes[i + 7], bytes[i + 8]])).max(1);
+                let comps = bytes[i + 9];
+                return XyzTileHeaderInfo {
+                    width,
+                    height,
+                    layout: if comps == 1 {
+                        XyzTilePixelLayout::Gray { has_trns: false }
+                    } else {
+                        XyzTilePixelLayout::Rgb { has_trns: false }
+                    },
+                    detected_ext: Some("jpg"),
+                };
+            }
+            i = next_i;
+        }
+        return XyzTileHeaderInfo {
+            detected_ext: Some("jpg"),
+            ..default_info
+        };
+    }
+
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]])).max(1);
+        let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]])).max(1);
+        return XyzTileHeaderInfo {
+            width,
+            height,
+            layout: XyzTilePixelLayout::Paletted { has_alpha: true },
+            detected_ext: Some("gif"),
+        };
+    }
+
+    default_info
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum XyzTileFetchOutcome {
     Ok(Vec<u8>),
@@ -9322,6 +9572,7 @@ pub fn execute_open_geodata_query_with_progress(
                 .map_err(|err| format!("CREATE_TILE_DIR_FAILED: {err}"))?;
 
             let ext = if source_key.contains("osm")
+                || source_key.contains("openstreetmap")
                 || source_key.contains("carto")
                 || source_key.contains("opentopo")
                 || source_key.contains("gaode_map")
@@ -9354,7 +9605,6 @@ pub fn execute_open_geodata_query_with_progress(
             } else {
                 "jpg"
             };
-            let world_ext = if ext == "png" { "pgw" } else { "jgw" };
             let write_sidecars = export_format != "mbtiles" && (stitch_mosaic || export_format != "zip");
             let epsg3857_prj = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
 
@@ -9386,6 +9636,10 @@ pub fn execute_open_geodata_query_with_progress(
                 x: u32,
                 y: u32,
                 img_path: PathBuf,
+                tile_ext: String,
+                pixel_layout: XyzTilePixelLayout,
+                tile_w: u32,
+                tile_h: u32,
                 src_rect: Option<[u32; 4]>,
                 bytes: u64,
                 manifest_entry: Value,
@@ -9547,9 +9801,13 @@ pub fn execute_open_geodata_query_with_progress(
                         };
                         consecutive_failures.store(0, std::sync::atomic::Ordering::Relaxed);
 
+                        let mut header_info = inspect_xyz_tile_header(&bytes);
+                        let tile_ext = header_info
+                            .detected_ext
+                            .unwrap_or(ext)
+                            .to_owned();
                         let stem = format!("tile_z{z}_x{x}_y{y}");
-                        let img_path = out_dir.join(format!("{stem}.{ext}"));
-                        let world_path = out_dir.join(format!("{stem}.{world_ext}"));
+                        let mut img_path = out_dir.join(format!("{stem}.{tile_ext}"));
                         let prj_path = out_dir.join(format!("{stem}.prj"));
                         if let Err(err) = atomic_write_bytes_exclusive(&img_path, &bytes, "XYZ_TILE") {
                             if let Ok(mut guard) = write_error.lock() {
@@ -9582,18 +9840,43 @@ pub fn execute_open_geodata_query_with_progress(
                                 )
                             {
                                 subtile_cropped = true;
+                                if let Ok(post_bytes) = fs::read(&img_path) {
+                                    header_info = inspect_xyz_tile_header(&post_bytes);
+                                    if let Some(post_ext) = header_info.detected_ext {
+                                        if post_ext != tile_ext {
+                                            let renamed_path =
+                                                out_dir.join(format!("{stem}.{post_ext}"));
+                                            if fs::rename(&img_path, &renamed_path).is_ok() {
+                                                img_path = renamed_path;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if !subtile_cropped {
-                                let sub_w = (256 / sub_div).max(1);
-                                let sub_h = (256 / sub_div).max(1);
+                                let sub_w = (header_info.width.max(1) / sub_div).max(1);
+                                let sub_h = (header_info.height.max(1) / sub_div).max(1);
                                 src_rect = Some([
-                                    (sub_ix * sub_w).min(255),
-                                    (sub_iy * sub_h).min(255),
+                                    (sub_ix * sub_w).min(header_info.width.saturating_sub(sub_w)),
+                                    (sub_iy * sub_h).min(header_info.height.saturating_sub(sub_h)),
                                     sub_w,
                                     sub_h,
                                 ]);
                             }
                         }
+                        let final_tile_ext = img_path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(tile_ext.as_str())
+                            .to_ascii_lowercase();
+                        let final_world_ext = if final_tile_ext == "png" {
+                            "pgw"
+                        } else if final_tile_ext == "webp" {
+                            "wld"
+                        } else {
+                            "jgw"
+                        };
+                        let world_path = out_dir.join(format!("{stem}.{final_world_ext}"));
 
                         let actual_file_bytes =
                             fs::metadata(&img_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
@@ -9663,6 +9946,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 Value::Null
                             },
                             "bytes": actual_file_bytes,
+                            "has_alpha": header_info.layout.has_alpha(),
                             "mercator_bounds": [min_x, min_y, max_x, max_y],
                         });
                         if let Ok(mut guard) = collected_tiles.lock() {
@@ -9672,6 +9956,10 @@ pub fn execute_open_geodata_query_with_progress(
                                 x,
                                 y,
                                 img_path,
+                                tile_ext: final_tile_ext,
+                                pixel_layout: header_info.layout,
+                                tile_w: header_info.width.max(1),
+                                tile_h: header_info.height.max(1),
                                 src_rect,
                                 bytes: actual_file_bytes,
                                 manifest_entry: entry,
@@ -9706,21 +9994,40 @@ pub fn execute_open_geodata_query_with_progress(
                 .max()
                 .unwrap_or(primary_zoom);
             let mut downloaded_tiles = Vec::with_capacity(tiles_sorted.len());
-            let mut all_tile_files: Vec<(u32, u32, u32, PathBuf)> =
+            let mut all_tile_files: Vec<(u32, u32, u32, PathBuf, String)> =
                 Vec::with_capacity(tiles_sorted.len());
             let mut tile_files_for_stitch: Vec<(u32, u32, PathBuf)> = Vec::new();
-            let mut tile_src_rects: std::collections::HashMap<(u32, u32), [u32; 4]> =
-                std::collections::HashMap::new();
+            let mut tile_vrt_entries: Vec<(
+                u32,
+                u32,
+                PathBuf,
+                XyzTilePixelLayout,
+                u32,
+                u32,
+                Option<[u32; 4]>,
+            )> = Vec::new();
             let mut total_bytes: u64 = 0;
 
             for item in tiles_sorted {
                 total_bytes += item.bytes;
-                all_tile_files.push((item.z, item.x, item.y, item.img_path.clone()));
+                all_tile_files.push((
+                    item.z,
+                    item.x,
+                    item.y,
+                    item.img_path.clone(),
+                    item.tile_ext.clone(),
+                ));
                 if item.z == stitch_zoom {
-                    if let Some(rect) = item.src_rect {
-                        tile_src_rects.insert((item.x, item.y), rect);
-                    }
-                    tile_files_for_stitch.push((item.x, item.y, item.img_path));
+                    tile_files_for_stitch.push((item.x, item.y, item.img_path.clone()));
+                    tile_vrt_entries.push((
+                        item.x,
+                        item.y,
+                        item.img_path,
+                        item.pixel_layout,
+                        item.tile_w,
+                        item.tile_h,
+                        item.src_rect,
+                    ));
                 }
                 downloaded_tiles.push(item.manifest_entry);
             }
@@ -9742,6 +10049,15 @@ pub fn execute_open_geodata_query_with_progress(
             let mut mbtiles_path_str: Option<String> = None;
             let mut zip_archive_path_str: Option<String> = None;
             let mut computed_grid_wgs84_bbox: Option<[f64; 4]> = None;
+            let vrt_has_alpha = tile_vrt_entries
+                .iter()
+                .any(|(_, _, _, layout, _, _, _)| layout.has_alpha());
+            let mut effective_compression_out = compression.clone();
+            let mut effective_pyramids_out = build_pyramids;
+            let mut effective_has_alpha_out = vrt_has_alpha;
+            let mut effective_bands_out: usize = if vrt_has_alpha { 4 } else { 3 };
+            let mut compression_adjusted_for_alpha_out = false;
+            let mut jpeg_alpha_flattened_out = false;
 
             if !tile_files_for_stitch.is_empty() {
                 let actual_x_min = tile_files_for_stitch.iter().map(|(x, _, _)| *x).min().unwrap_or(x_min);
@@ -9786,19 +10102,55 @@ pub fn execute_open_geodata_query_with_progress(
                         "<VRTDataset rasterXSize=\"{total_w}\" rasterYSize=\"{total_h}\">\n  <SRS>{epsg3857_prj}</SRS>\n  <GeoTransform>{:.8}, {:.8}, 0.0, {:.8}, 0.0, {:.8}</GeoTransform>\n",
                         geotransform[0], geotransform[1], geotransform[3], geotransform[5]
                     );
-                    let band_colors = [(1, "Red"), (2, "Green"), (3, "Blue")];
-                    for (b, color) in band_colors {
+                    let band_colors: &[(usize, &str)] = if vrt_has_alpha {
+                        &[(1, "Red"), (2, "Green"), (3, "Blue"), (4, "Alpha")]
+                    } else {
+                        &[(1, "Red"), (2, "Green"), (3, "Blue")]
+                    };
+                    for &(b, color) in band_colors {
                         vrt_xml.push_str(&format!(
                             "  <VRTRasterBand dataType=\"Byte\" band=\"{b}\">\n    <ColorInterp>{color}</ColorInterp>\n"
                         ));
-                        for (tx, ty, tpath) in &tile_files_for_stitch {
-                            let fname = tpath.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        for (tx, ty, tpath, layout, tw, th, srect) in &tile_vrt_entries {
+                            let fname_raw = tpath.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            let fname = xml_escape_text(fname_raw);
                             let dst_x = (tx - actual_x_min) * 256;
                             let dst_y = (ty - actual_y_min) * 256;
-                            let [sx, sy, sw, sh] = tile_src_rects.get(&(*tx, *ty)).copied().unwrap_or([0, 0, 256, 256]);
-                            vrt_xml.push_str(&format!(
-                                "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{b}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
-                            ));
+                            let [sx, sy, sw, sh] = srect.unwrap_or([0, 0, (*tw).max(1), (*th).max(1)]);
+                            match layout {
+                                XyzTilePixelLayout::Paletted { .. } => {
+                                    vrt_xml.push_str(&format!(
+                                        "    <ComplexSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>1</SourceBand>\n      <ColorTableComponent>{b}</ColorTableComponent>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </ComplexSource>\n"
+                                    ));
+                                }
+                                XyzTilePixelLayout::Rgba => {
+                                    vrt_xml.push_str(&format!(
+                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{b}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                                    ));
+                                }
+                                XyzTilePixelLayout::GrayAlpha => {
+                                    let src_band = if b == 4 { "2" } else { "1" };
+                                    vrt_xml.push_str(&format!(
+                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                                    ));
+                                }
+                                XyzTilePixelLayout::Rgb { .. } => {
+                                    let src_band = if b == 4 {
+                                        "mask,1".to_owned()
+                                    } else {
+                                        b.to_string()
+                                    };
+                                    vrt_xml.push_str(&format!(
+                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                                    ));
+                                }
+                                XyzTilePixelLayout::Gray { .. } => {
+                                    let src_band = if b == 4 { "mask,1" } else { "1" };
+                                    vrt_xml.push_str(&format!(
+                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                                    ));
+                                }
+                            }
                         }
                         vrt_xml.push_str("  </VRTRasterBand>\n");
                     }
@@ -9831,6 +10183,24 @@ pub fn execute_open_geodata_query_with_progress(
                                 stitch_fmt,
                             )
                             .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
+                        if let Some(comp_str) = stitch_res["compression"].as_str() {
+                            effective_compression_out = comp_str.to_owned();
+                        }
+                        if let Some(pyr) = stitch_res["pyramids_built"].as_bool() {
+                            effective_pyramids_out = pyr;
+                        }
+                        if let Some(b_num) = stitch_res["bands"].as_u64() {
+                            effective_bands_out = b_num as usize;
+                        }
+                        if let Some(ha) = stitch_res["has_alpha"].as_bool() {
+                            effective_has_alpha_out = ha;
+                        }
+                        compression_adjusted_for_alpha_out =
+                            stitch_res["compression_adjusted_for_alpha"]
+                                .as_bool()
+                                .unwrap_or(false);
+                        jpeg_alpha_flattened_out =
+                            stitch_res["jpeg_alpha_flattened"].as_bool().unwrap_or(false);
                         if stitch_res["ok"] == true && tif_path.is_file() {
                             mosaic_tif_path_str = Some(tif_path.to_string_lossy().to_string());
                         }
@@ -9879,7 +10249,15 @@ pub fn execute_open_geodata_query_with_progress(
                     (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
                     max_zoom
                 );
-                let mbt_format = if ext == "png" { "png" } else { "jpg" };
+                let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
+                    "png"
+                } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
+                    "webp"
+                } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
+                    "png"
+                } else {
+                    "jpg"
+                };
                 let meta_rows = [
                     ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
                     ("type", "baselayer".to_owned()),
@@ -9904,7 +10282,7 @@ pub fn execute_open_geodata_query_with_progress(
                     )
                     .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
                 }
-                for (tile_z, tile_x, tile_y, img_path) in &all_tile_files {
+                for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
                     let tile_bytes = fs::read(img_path)
                         .map_err(|e| format!("MBTILES_READ_TILE_FAILED: {e}"))?;
                     // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
@@ -9960,8 +10338,12 @@ pub fn execute_open_geodata_query_with_progress(
                 "crs": "EPSG:3857",
                 "gcj02_offset_corrected": is_gcj02,
                 "export_format": export_format,
-                "compression": compression,
-                "pyramids_built": build_pyramids,
+                "compression": effective_compression_out,
+                "compression_adjusted_for_alpha": compression_adjusted_for_alpha_out,
+                "jpeg_alpha_flattened": jpeg_alpha_flattened_out,
+                "pyramids_built": effective_pyramids_out,
+                "bands": effective_bands_out,
+                "has_alpha": effective_has_alpha_out,
                 "requested_bbox_wgs84": bbox,
                 "tiles_clamped": tiles_clamped,
                 "tile_grid": {
@@ -10016,10 +10398,10 @@ pub fn execute_open_geodata_query_with_progress(
                 let zopts = zip::write::SimpleFileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated);
 
-                for (tile_z, tile_x, tile_y, img_path) in &all_tile_files {
+                for (tile_z, tile_x, tile_y, img_path, tile_ext) in &all_tile_files {
                     let tile_bytes = fs::read(img_path)
                         .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
-                    let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{ext}");
+                    let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{tile_ext}");
                     zwriter
                         .start_file(entry_name, zopts)
                         .map_err(|e| format!("ZIP_ENTRY_FAILED: {e}"))?;
@@ -10029,7 +10411,14 @@ pub fn execute_open_geodata_query_with_progress(
 
                     if write_sidecars {
                         let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
-                        for side_ext in [world_ext, "prj"] {
+                        let tile_world_ext = if tile_ext == "png" {
+                            "pgw"
+                        } else if tile_ext == "webp" {
+                            "wld"
+                        } else {
+                            "jgw"
+                        };
+                        for side_ext in [tile_world_ext, "prj"] {
                             let side_path = out_dir.join(format!("{stem}.{side_ext}"));
                             if let Ok(side_bytes) = fs::read(&side_path) {
                                 let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
@@ -26486,5 +26875,399 @@ files = [\n\
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn encode_test_png_stored(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        palette_rgb: Option<&[[u8; 3]]>,
+        trns: Option<&[u8]>,
+        raw_pixels: &[u8],
+    ) -> Vec<u8> {
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        };
+        let adler32 = |data: &[u8]| -> u32 {
+            let mut s1: u32 = 1;
+            let mut s2: u32 = 0;
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        };
+        let bpp: usize = match color_type {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => panic!("unsupported color_type"),
+        };
+        let row_bytes = (width as usize) * bpp;
+        assert_eq!(raw_pixels.len(), row_bytes * (height as usize));
+
+        let mut scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+        for y in 0..(height as usize) {
+            scanlines.push(0u8);
+            scanlines.extend_from_slice(&raw_pixels[y * row_bytes..(y + 1) * row_bytes]);
+        }
+        let mut zlib = Vec::with_capacity(scanlines.len() + 32);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let chunks: Vec<&[u8]> = if scanlines.is_empty() {
+            vec![&[]]
+        } else {
+            scanlines.chunks(65_535).collect()
+        };
+        for (idx, block) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len = block.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let write_chunk = |dest: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]| {
+            dest.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            dest.extend_from_slice(chunk_type);
+            dest.extend_from_slice(data);
+            let mut crc_buf = Vec::with_capacity(4 + data.len());
+            crc_buf.extend_from_slice(chunk_type);
+            crc_buf.extend_from_slice(data);
+            dest.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+        };
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = color_type;
+        write_chunk(&mut out, b"IHDR", &ihdr);
+        if let Some(pal) = palette_rgb {
+            let mut plte = Vec::with_capacity(pal.len() * 3);
+            for rgb in pal {
+                plte.extend_from_slice(rgb);
+            }
+            write_chunk(&mut out, b"PLTE", &plte);
+        }
+        if let Some(trns_bytes) = trns {
+            write_chunk(&mut out, b"tRNS", trns_bytes);
+        }
+        write_chunk(&mut out, b"IDAT", &zlib);
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn inspect_xyz_tile_header_and_xml_escape_handle_all_layouts() {
+        let rgba = inspect_xyz_tile_header(&encode_test_png_stored(
+            512,
+            512,
+            6,
+            None,
+            None,
+            &vec![0u8; 512 * 512 * 4],
+        ));
+        assert_eq!(rgba.width, 512);
+        assert_eq!(rgba.height, 512);
+        assert_eq!(rgba.layout, XyzTilePixelLayout::Rgba);
+        assert_eq!(rgba.detected_ext, Some("png"));
+        assert!(rgba.layout.has_alpha());
+
+        let ga = inspect_xyz_tile_header(&encode_test_png_stored(4, 4, 4, None, None, &[0u8; 32]));
+        assert_eq!(ga.layout, XyzTilePixelLayout::GrayAlpha);
+        assert!(ga.layout.has_alpha());
+
+        let pal_alpha = inspect_xyz_tile_header(&encode_test_png_stored(
+            2,
+            2,
+            3,
+            Some(&[[0, 0, 0], [200, 100, 50]]),
+            Some(&[0, 255]),
+            &[0, 1, 1, 0],
+        ));
+        assert_eq!(
+            pal_alpha.layout,
+            XyzTilePixelLayout::Paletted { has_alpha: true }
+        );
+        assert!(pal_alpha.layout.has_alpha());
+
+        let pal_opaque = inspect_xyz_tile_header(&encode_test_png_stored(
+            2,
+            2,
+            3,
+            Some(&[[10, 20, 30]]),
+            Some(&[255]),
+            &[0; 4],
+        ));
+        assert_eq!(
+            pal_opaque.layout,
+            XyzTilePixelLayout::Paletted { has_alpha: false }
+        );
+        assert!(!pal_opaque.layout.has_alpha());
+
+        let rgb_trns = inspect_xyz_tile_header(&encode_test_png_stored(
+            2,
+            2,
+            2,
+            None,
+            Some(&[0, 0, 0, 0, 0, 0]),
+            &[9u8; 12],
+        ));
+        assert_eq!(rgb_trns.layout, XyzTilePixelLayout::Rgb { has_trns: true });
+        assert!(rgb_trns.layout.has_alpha());
+
+        let gray_trns = inspect_xyz_tile_header(&encode_test_png_stored(
+            2,
+            2,
+            0,
+            None,
+            Some(&[0, 0]),
+            &[9u8; 4],
+        ));
+        assert_eq!(
+            gray_trns.layout,
+            XyzTilePixelLayout::Gray { has_trns: true }
+        );
+        assert!(gray_trns.layout.has_alpha());
+
+        // WebP VP8X alpha flag
+        let mut webp_alpha = Vec::new();
+        webp_alpha.extend_from_slice(b"RIFF");
+        webp_alpha.extend_from_slice(&100u32.to_le_bytes());
+        webp_alpha.extend_from_slice(b"WEBP");
+        webp_alpha.extend_from_slice(b"VP8X");
+        webp_alpha.extend_from_slice(&10u32.to_le_bytes());
+        webp_alpha.extend_from_slice(&[0x10, 0, 0, 0]);
+        webp_alpha.extend_from_slice(&[0xFF, 0x00, 0x00]); // w = 256
+        webp_alpha.extend_from_slice(&[0xFF, 0x00, 0x00]); // h = 256
+        let webp_info = inspect_xyz_tile_header(&webp_alpha);
+        assert_eq!(webp_info.detected_ext, Some("webp"));
+        assert_eq!(webp_info.layout, XyzTilePixelLayout::Rgba);
+
+        // JPEG SOF0 3 components
+        let jpg_hdr = [
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x00, 0x01, 0x00, 0x03, 0x01, 0x11,
+            0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        let jpg_info = inspect_xyz_tile_header(&jpg_hdr);
+        assert_eq!(jpg_info.detected_ext, Some("jpg"));
+        assert_eq!(jpg_info.width, 256);
+        assert_eq!(jpg_info.height, 256);
+        assert_eq!(jpg_info.layout, XyzTilePixelLayout::Rgb { has_trns: false });
+
+        // Truncated PNG cannot panic
+        let mut bad_png = encode_test_png_stored(2, 2, 3, Some(&[[0, 0, 0]]), None, &[0; 4]);
+        bad_png.truncate(42);
+        let bad_info = inspect_xyz_tile_header(&bad_png);
+        assert_eq!(bad_info.detected_ext, Some("png"));
+
+        assert_eq!(
+            xml_escape_text("a&b<c>d\"e'f"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+        );
+    }
+
+    #[test]
+    fn xyz_satellite_tiles_vrt_and_mosaic_preserve_alpha_across_paletted_rgba_and_custom_urls() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-vrt-alpha-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut pal_px = vec![0u8; 256 * 256];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if y >= 128 {
+                    pal_px[y * 256 + x] = 1;
+                }
+            }
+        }
+        let pal_png = encode_test_png_stored(
+            256,
+            256,
+            3,
+            Some(&[[0, 0, 0], [210, 40, 190]]),
+            Some(&[0, 255]),
+            &pal_px,
+        );
+        let mut rgba_px = vec![0u8; 256 * 256 * 4];
+        for y in 0..256usize {
+            for x in 0..256usize {
+                if x >= 128 {
+                    let idx = (y * 256 + x) * 4;
+                    rgba_px[idx] = 20;
+                    rgba_px[idx + 1] = 180;
+                    rgba_px[idx + 2] = 170;
+                    rgba_px[idx + 3] = 255;
+                }
+            }
+        }
+        let rgba_png = encode_test_png_stored(256, 256, 6, None, None, &rgba_px);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pal_srv = pal_png.clone();
+        let rgba_srv = rgba_png.clone();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                        let body = if path.contains("/tile/") {
+                            let x_val = path
+                                .trim_end_matches("?FORMAT=tiles")
+                                .rsplit('/')
+                                .next()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(0);
+                            if x_val % 2 == 0 {
+                                &pal_srv
+                            } else {
+                                &rgba_srv
+                            }
+                        } else {
+                            &pal_srv
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tile_template = format!("http://{addr}/tile/{{z}}/{{y}}/{{x}}?FORMAT=tiles");
+        let out_dir_vrt = dir.join("out_vrt_alpha");
+        let vrt_out = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(tile_template.clone()),
+                keyword: Some("custom:10:raw:vrt:DEFLATE".to_owned()),
+                bbox: Some([116.8, 31.4, 117.6, 31.8]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(out_dir_vrt.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: None,
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+        )
+        .expect("custom VRT alpha download");
+
+        assert_eq!(vrt_out["ok"], true);
+        assert_eq!(vrt_out["has_alpha"], true);
+        assert_eq!(vrt_out["bands"], 4);
+        assert!(vrt_out["tile_count"].as_u64().unwrap() >= 2);
+        let first_file = vrt_out["tiles"][0]["file_path"].as_str().unwrap();
+        assert!(
+            first_file.ends_with(".png"),
+            "custom WMTS PNG response without .png URL must save as .png, got {first_file}"
+        );
+        let vrt_path = PathBuf::from(vrt_out["mosaic_vrt_path"].as_str().unwrap());
+        let vrt_xml = fs::read_to_string(&vrt_path).unwrap();
+        assert!(vrt_xml.contains("<ColorInterp>Alpha</ColorInterp>"));
+        assert!(vrt_xml.contains("<ColorTableComponent>4</ColorTableComponent>"));
+
+        let engine = discover_native_gis_engine();
+        if engine.is_discovered() {
+            let out_dir_cog = dir.join("out_cog_jpeg_fallback");
+            let cog_out = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(tile_template),
+                    keyword: Some("custom:10:mosaic:cog:JPEG:pyramids".to_owned()),
+                    bbox: Some([116.8, 31.4, 117.6, 31.8]),
+                    lat: None,
+                    lng: None,
+                    start_date: None,
+                    end_date: None,
+                    osm_tag: None,
+                    dem_product: None,
+                    iso3: None,
+                    year: None,
+                    output_path: Some(out_dir_cog.to_string_lossy().to_string()),
+                    full_children: None,
+                    tool_name: None,
+                    tool_args: None,
+                    sql: None,
+                    gee_params: None,
+                    aoi_geojson: None,
+                    zooms: None,
+                },
+            )
+            .expect("custom COG JPEG->DEFLATE alpha fallback");
+            assert_eq!(cog_out["ok"], true);
+            assert_eq!(cog_out["bands"], 4);
+            assert_eq!(cog_out["has_alpha"], true);
+            assert_eq!(cog_out["compression"], "DEFLATE");
+            assert_eq!(cog_out["compression_adjusted_for_alpha"], true);
+            let tif_p = PathBuf::from(cog_out["mosaic_geotiff_path"].as_str().unwrap());
+            assert!(tif_p.is_file());
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
