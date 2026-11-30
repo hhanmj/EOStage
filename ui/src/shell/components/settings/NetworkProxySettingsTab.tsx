@@ -161,10 +161,6 @@ export function NetworkProxySettingsTab() {
         port: portVal,
       });
       const signature = `${proxy_enabled}|${proxy_url}`;
-      if (signature === lastSavedSignatureRef.current && loadedRawSettingsRef.current) {
-        setValidationError(null);
-        return;
-      }
 
       await enqueueNetworkSave(async () => {
         setValidationError(null);
@@ -562,6 +558,7 @@ export function NetworkProxySettingsTab() {
                     id="network-tianditu-token"
                     data-testid="network-tianditu-token-input"
                     type={showTiandituToken ? "text" : "password"}
+                    disabled={savingTiandituToken}
                     aria-label={t("settings.network.tiandituFieldLabel")}
                     placeholder={t("settings.network.tiandituPlaceholder")}
                     value={tiandituTokenDraft}

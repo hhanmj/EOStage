@@ -66,8 +66,24 @@ test("all Leaflet surfaces can switch between reviewed provider identities throu
   const osm = mapTileLayer("osm");
   const satellite = mapTileLayer("arcgisSatellite");
   assert.notEqual(osm.url, satellite.url);
+  assert.equal(osm.key, "osm");
   assert.equal(osm.attribution, "&copy; OpenStreetMap contributors");
+  assert.equal(osm.maxNativeZoom, 19);
+  assert.equal(satellite.key, "arcgisSatellite");
   assert.equal(satellite.attribution, "&copy; Esri");
+  assert.equal(satellite.maxNativeZoom, 20);
+  assert.equal(mapTileLayer("googleSatellite").maxNativeZoom, 21);
+  assert.equal(mapTileLayer("eoxSentinel2").maxNativeZoom, 14);
+  assert.equal(mapTileLayer("nasaBlueMarble").maxNativeZoom, 8);
+
+  const terrainDefault = mapTileLayer("tiandituTerrain");
+  assert.equal(terrainDefault.key, "tiandituTerrain");
+  assert.equal(terrainDefault.maxNativeZoom, 14);
+  assert.equal(terrainDefault.url.includes("{token}"), false);
+  assert.ok(terrainDefault.url.includes("tk=" + effectiveTiandituToken("")));
+
+  const terrainOverride = mapTileLayer("tiandituTerrain", "user+custom=9");
+  assert.ok(terrainOverride.url.includes("tk=user%2Bcustom%3D9"));
 });
 
 test("the provider contract owns every Leaflet subdomain and exact resolved host", () => {

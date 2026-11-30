@@ -427,6 +427,7 @@ export function AoiDrawMap({
       <MapContainer
         center={center}
         zoom={10}
+        maxZoom={21}
         scrollWheelZoom
         zoomControl={false}
         attributionControl={false}
@@ -434,10 +435,14 @@ export function AoiDrawMap({
         style={{ minHeight, background: "transparent" }}
       >
         <TileLayer
+          key={`tile:${tileLayer.key}`}
           url={tileLayer.url}
           subdomains={tileLayer.subdomains}
           attribution={tileLayer.attribution}
-          updateWhenIdle
+          maxZoom={21}
+          maxNativeZoom={tileLayer.maxNativeZoom}
+          updateWhenIdle={false}
+          updateWhenZooming={true}
           keepBuffer={4}
           eventHandlers={{
             load: () => setTilesReady(true),

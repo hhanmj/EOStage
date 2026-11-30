@@ -82,15 +82,19 @@ export function MapCard({
         key={key}
         center={center}
         zoom={10}
+        maxZoom={21}
         scrollWheelZoom={false}
         zoomControl={false}
         className="h-full w-full"
         style={{ minHeight }}
       >
         <TileLayer
+          key={`tile:${tileLayer.key}`}
           url={tileLayer.url}
           subdomains={tileLayer.subdomains}
           attribution={tileLayer.attribution}
+          maxZoom={21}
+          maxNativeZoom={tileLayer.maxNativeZoom}
         />
         <ZoomControl position="topright" />
         <FitBounds bounds={fitBounds} />

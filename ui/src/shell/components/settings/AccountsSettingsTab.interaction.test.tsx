@@ -447,6 +447,76 @@ test("NetworkProxySettingsTab serializes concurrent saves and re-reads fresh set
   assert.equal(backendState.cache_dir, "/tmp/updated-welcome-cache");
 });
 
+test("NetworkProxySettingsTab rapid proxy mode toggle/revert (system -> direct -> system) does not drop revert while first save is in flight", async () => {
+  const fixture = createAccountSettingsFixture();
+  let backendState = {
+    ok: true as const,
+    proxy_enabled: true,
+    proxy_url: "",
+    cache_enabled: true,
+    cache_dir: "/tmp/rapid-toggle-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: false,
+    tianditu_token: "keep-tk",
+  };
+  let releaseFirstSave: (() => void) | null = null;
+  const savedPayloads: Record<string, unknown>[] = [];
+
+  fixture.bridge.application.getNetworkSettings = async () => ({ ...backendState });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    const rec = settings as unknown as Record<string, unknown>;
+    savedPayloads.push(rec);
+    if (savedPayloads.length === 1) {
+      await new Promise<void>((resolve) => {
+        releaseFirstSave = resolve;
+      });
+    }
+    backendState = {
+      ok: true,
+      proxy_enabled: Boolean(rec.proxy_enabled),
+      proxy_url: String(rec.proxy_url ?? ""),
+      cache_enabled: Boolean(rec.cache_enabled),
+      cache_dir: String(rec.cache_dir ?? ""),
+      cache_limit_mb: Number(rec.cache_limit_mb ?? 2048),
+      asf_ssl_verify: Boolean(rec.asf_ssl_verify),
+      tianditu_token: String(rec.tianditu_token ?? ""),
+    };
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<NetworkProxySettingsTab />);
+  const systemRadio = (await view.findByRole("radio", { name: /自动识别系统代理/ })) as HTMLInputElement;
+  const directRadio = view.getByRole("radio", { name: /直连/ }) as HTMLInputElement;
+  await waitFor(() => {
+    assert.equal(systemRadio.checked, true);
+  });
+
+  // 1. Click "direct" -> starts save #1 and blocks in-flight
+  fireEvent.click(directRadio);
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0]!.proxy_enabled, false);
+  });
+
+  // 2. While save #1 ("direct") is in-flight, immediately click back to "system"
+  fireEvent.click(systemRadio);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(savedPayloads.length, 1);
+
+  releaseFirstSave?.();
+
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 2);
+  });
+  assert.equal(savedPayloads[1]!.proxy_enabled, true);
+  assert.equal(savedPayloads[1]!.proxy_url, "");
+  assert.equal(backendState.proxy_enabled, true);
+  assert.equal(backendState.proxy_url, "");
+  assert.equal(backendState.tianditu_token, "keep-tk");
+  assert.equal(systemRadio.checked, true);
+});
+
 test("GEE card auto-fills Project ID from pasted Service Account JSON when #gee-project-id is blank", async () => {
   const fixture = createAccountSettingsFixture();
   const savedRequests: Record<string, unknown>[] = [];

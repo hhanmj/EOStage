@@ -1,4 +1,5 @@
 import contract from "../../../contracts/map-providers.v1.json" with { type: "json" };
+import { effectiveTiandituToken } from "./mapRuntimeCredentials";
 
 export const MAP_PROVIDER_KEYS = [
   "osm",
@@ -75,15 +76,28 @@ export function isEnabledMapProvider(key: MapProviderKey): boolean {
 }
 
 /** One provider authority for every Leaflet surface, including small cards. */
-export function mapTileLayer(key: MapProviderKey = DEFAULT_MAP_PROVIDER.key): {
+export function mapTileLayer(
+  key: MapProviderKey = DEFAULT_MAP_PROVIDER.key,
+  tiandituTokenOverride?: string | null,
+): {
+  key: MapProviderKey;
   url: string;
   attribution: string;
   subdomains: string[];
+  maxNativeZoom: number;
 } {
   const provider = mapProvider(key);
+  const resolvedUrl = provider.requires_token
+    ? provider.tile_url_template.replaceAll(
+        "{token}",
+        encodeURIComponent(effectiveTiandituToken(tiandituTokenOverride)),
+      )
+    : provider.tile_url_template;
   return {
-    url: provider.tile_url_template,
+    key: provider.key,
+    url: resolvedUrl,
     attribution: provider.attribution,
     subdomains: [...provider.subdomains],
+    maxNativeZoom: provider.max_zoom ?? 18,
   };
 }

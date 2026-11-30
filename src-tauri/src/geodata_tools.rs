@@ -9234,6 +9234,18 @@ pub fn execute_open_geodata_query_with_progress(
                 .unwrap_or((primary_zoom, 0, 0, 0, 0));
 
             let tianditu_token = resolve_tianditu_token(app_data_dir);
+            let is_search_or_preview = req.tool_name.as_deref().is_some_and(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low == "search" || low == "preview"
+            });
+            if !is_search_or_preview
+                && source_key.starts_with("tianditu")
+                && tianditu_token.trim().is_empty()
+            {
+                return Err(
+                    "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 网络与代理」中填写后重试。".to_owned(),
+                );
+            }
             let sample_tile_url =
                 build_xyz_tile_url(&source_key, &custom_url_template, primary_zoom, x_min, y_min, &tianditu_token);
             let sample_parsed = reqwest::Url::parse(&sample_tile_url).map_err(|e| {
@@ -9242,7 +9254,11 @@ pub fn execute_open_geodata_query_with_progress(
                     redact_tile_url_secrets(&sample_tile_url)
                 )
             })?;
-            if !(cfg!(debug_assertions) && is_configured_debug_loopback_url(app_data_dir, &sample_tile_url)) {
+            let is_custom_xyz = matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms");
+            if (!is_search_or_preview || is_custom_xyz)
+                && !(cfg!(debug_assertions)
+                    && is_configured_debug_loopback_url(app_data_dir, &sample_tile_url))
+            {
                 let (chk_client, _, _) = build_ssrf_guarded_hop_client(
                     app_data_dir,
                     &sample_parsed,
@@ -9254,10 +9270,6 @@ pub fn execute_open_geodata_query_with_progress(
                 drop(chk_client);
             }
 
-            let is_search_or_preview = req.tool_name.as_deref().is_some_and(|t| {
-                let low = t.trim().to_ascii_lowercase();
-                low == "search" || low == "preview"
-            });
             if is_search_or_preview {
                 return Ok(json!({
                     "ok": true,
@@ -9266,7 +9278,7 @@ pub fn execute_open_geodata_query_with_progress(
                     "wayback_version_id": wayback::parse_wayback_version_id(&source_key),
                     "tile_url_template": wayback::parse_wayback_version_id(&source_key)
                         .map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE)),
-                    "custom_url_template": if matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms") {
+                    "custom_url_template": if is_custom_xyz {
                         Some(redact_tile_url_secrets(&custom_url_template))
                     } else {
                         None
@@ -9287,12 +9299,6 @@ pub fn execute_open_geodata_query_with_progress(
                     "bytes_written": 0,
                     "items": [],
                 }));
-            }
-
-            if source_key.starts_with("tianditu") && tianditu_token.trim().is_empty() {
-                return Err(
-                    "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 网络与代理」中填写后重试。".to_owned(),
-                );
             }
 
             let out_dir = req
@@ -9326,7 +9332,14 @@ pub fn execute_open_geodata_query_with_progress(
                 || source_key.ends_with("_labels")
                 || matches!(
                     source_key.as_str(),
-                    "tianditu_cia"
+                    "gaodemap"
+                        | "gaode_vector"
+                        | "gaode_vec"
+                        | "autonavi_vector"
+                        | "amap_vector"
+                        | "googlemap"
+                        | "google_roadmap"
+                        | "tianditu_cia"
                         | "tianditu_cva"
                         | "tianditu_cta"
                         | "tianditu_image_label"
