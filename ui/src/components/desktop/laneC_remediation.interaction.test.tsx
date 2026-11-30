@@ -742,7 +742,8 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
     assert.equal(view.queryByTestId("map-tile-download-source-select"), null);
     assert.doesNotMatch(view.container.textContent ?? "", /审查后的预览来源/);
     const cartoBtn = view.getByText(/Carto Light/i).closest("button");
-    assert.ok(cartoBtn?.getAttribute("title")?.includes("浅色极简底图（已切换 Esri 浅灰免密源）"));
+    assert.ok(cartoBtn?.getAttribute("title")?.includes("浅色极简底图"));
+    assert.equal(cartoBtn?.getAttribute("title")?.includes("已切换 Esri"), false);
     fireEvent.click(jumpBtn);
     assert.deepEqual(jumpTargets, ["carto_light"]);
 
