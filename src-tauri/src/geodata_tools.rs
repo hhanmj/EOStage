@@ -4742,30 +4742,18 @@ pub(crate) fn atomic_rename_no_symlink(
     })
 }
 
-pub(crate) fn atomic_write_bytes_exclusive(
-    dest_path: &Path,
+fn write_exclusive_temp_in_dir(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
     bytes: &[u8],
     tag: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     use std::io::Write;
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("{tag}: INVALID_DEST_PARENT"))?;
-    preflight_safe_output_file(dest_path, tag)?;
-    fs::create_dir_all(parent).map_err(|e| format!("{tag}: CREATE_DIR_FAILED: {e}"))?;
-    let stem = dest_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("data");
-    let ext = dest_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
     let mut tmp_path = None;
     let mut handle = None;
     for _ in 0..8 {
-        let cand = make_unique_tmp_path(parent, stem, ext);
+        let cand = make_unique_tmp_path(dir, stem, ext);
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -4788,6 +4776,46 @@ pub(crate) fn atomic_write_bytes_exclusive(
         return Err(format!("{tag}: WRITE_TMP_FAILED: {e}"));
     }
     drop(f);
+    Ok(tmp)
+}
+
+fn write_staged_tile_temp(
+    out_dir: &Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let probe_path = out_dir.join(format!("{stem}.{ext}"));
+    check_no_symlink_ancestors_io(&probe_path, "XYZ_TILE")?;
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("XYZ_TILE: UNSAFE_SYMLINK_DIR".to_owned());
+        }
+    }
+    fs::create_dir_all(out_dir).map_err(|e| format!("XYZ_TILE: CREATE_DIR_FAILED: {e}"))?;
+    write_exclusive_temp_in_dir(out_dir, stem, ext, bytes, "XYZ_TILE")
+}
+
+pub(crate) fn atomic_write_bytes_exclusive(
+    dest_path: &Path,
+    bytes: &[u8],
+    tag: &str,
+) -> Result<(), String> {
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{tag}: INVALID_DEST_PARENT"))?;
+    preflight_safe_output_file(dest_path, tag)?;
+    fs::create_dir_all(parent).map_err(|e| format!("{tag}: CREATE_DIR_FAILED: {e}"))?;
+    let stem = dest_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data");
+    let ext = dest_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tmp");
+    let tmp = write_exclusive_temp_in_dir(parent, stem, ext, bytes, tag)?;
     atomic_rename_no_symlink(&tmp, dest_path, tag)
 }
 
@@ -10501,16 +10529,24 @@ pub fn execute_open_geodata_query_with_progress(
                             .unwrap_or(ext)
                             .to_owned();
                         let stem = format!("tile_z{z}_x{x}_y{y}");
-                        let mut img_path = out_dir.join(format!("{stem}.{tile_ext}"));
+                        let mut final_tile_ext = tile_ext.clone();
                         let prj_path = out_dir.join(format!("{stem}.prj"));
-                        if let Err(err) = atomic_write_bytes_exclusive(&img_path, &bytes, "XYZ_TILE") {
-                            if let Ok(mut guard) = write_error.lock() {
-                                if guard.is_none() {
-                                    *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                        let staged_tile_tmp = match write_staged_tile_temp(
+                            &out_dir,
+                            &stem,
+                            &tile_ext,
+                            &bytes,
+                        ) {
+                            Ok(tmp) => tmp,
+                            Err(err) => {
+                                if let Ok(mut guard) = write_error.lock() {
+                                    if guard.is_none() {
+                                        *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                                    }
                                 }
+                                break;
                             }
-                            break;
-                        }
+                        };
 
                         let mut subtile_cropped = false;
                         let mut sub_quadrant_info = None;
@@ -10528,37 +10564,20 @@ pub fn execute_open_geodata_query_with_progress(
                             }));
                             if shared_native_engine.is_discovered()
                                 && matches!(
-                                    shared_native_engine.crop_and_upsample_subtile(&img_path, sub_ix, sub_iy, shift),
+                                    shared_native_engine.crop_and_upsample_subtile(
+                                        &staged_tile_tmp,
+                                        sub_ix,
+                                        sub_iy,
+                                        shift
+                                    ),
                                     Ok(true)
                                 )
                             {
                                 subtile_cropped = true;
-                                if let Ok(post_bytes) = fs::read(&img_path) {
+                                if let Ok(post_bytes) = fs::read(&staged_tile_tmp) {
                                     header_info = inspect_xyz_tile_header(&post_bytes);
                                     if let Some(post_ext) = header_info.detected_ext {
-                                        if post_ext != tile_ext {
-                                            let renamed_path =
-                                                out_dir.join(format!("{stem}.{post_ext}"));
-                                            match preflight_safe_output_file(
-                                                &renamed_path,
-                                                "XYZ_SUBTILE_RENAME",
-                                            ) {
-                                                Err(err) => {
-                                                    if let Ok(mut guard) = write_error.lock() {
-                                                        if guard.is_none() {
-                                                            *guard = Some(err);
-                                                        }
-                                                    }
-                                                    break;
-                                                }
-                                                Ok(()) => {
-                                                    if fs::rename(&img_path, &renamed_path).is_ok()
-                                                    {
-                                                        img_path = renamed_path;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        final_tile_ext = post_ext.to_owned();
                                     }
                                 }
                             }
@@ -10574,14 +10593,13 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                         }
 
-                        // Full native GDAL pixel + alpha decode verification before a tile can enter
-                        // VRT / MBTiles / ZIP / mosaic outputs. Distinguish Ok(false) (corrupt bytes)
-                        // from Err(_) (runtime unavailability) so valid tiles are not misclassified.
+                        // Full native GDAL pixel + alpha decode verification on staged temp file BEFORE
+                        // publishing over out_dir/{stem}.{ext} so corrupt bytes never destroy a good cached tile.
                         if shared_native_engine.is_discovered() {
-                            match shared_native_engine.verify_xyz_tile_decodable(&img_path) {
+                            match shared_native_engine.verify_xyz_tile_decodable(&staged_tile_tmp) {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    let _ = fs::remove_file(&img_path);
+                                    let _ = fs::remove_file(&staged_tile_tmp);
                                     let failed = failed_atomic
                                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                                         + 1;
@@ -10617,21 +10635,29 @@ pub fn execute_open_geodata_query_with_progress(
                                 Err(_) => {}
                             }
                         }
+                        let final_tile_ext = final_tile_ext.to_ascii_lowercase();
+                        let img_path = out_dir.join(format!("{stem}.{final_tile_ext}"));
+                        if let Err(err) = atomic_rename_no_symlink(
+                            &staged_tile_tmp,
+                            &img_path,
+                            "XYZ_TILE",
+                        ) {
+                            if let Ok(mut guard) = write_error.lock() {
+                                if guard.is_none() {
+                                    *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                                }
+                            }
+                            break;
+                        }
                         let done = completed_atomic
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                             + 1;
                         consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
-                        let final_tile_ext = img_path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(tile_ext.as_str())
-                            .to_ascii_lowercase();
-                        let final_world_ext = if final_tile_ext == "png" {
-                            "pgw"
-                        } else if final_tile_ext == "webp" {
-                            "wld"
-                        } else {
-                            "jgw"
+                        let final_world_ext = match final_tile_ext.as_str() {
+                            "png" => "pgw",
+                            "webp" => "wld",
+                            "tif" | "tiff" => "tfw",
+                            _ => "jgw",
                         };
                         let world_path = out_dir.join(format!("{stem}.{final_world_ext}"));
 
@@ -11162,7 +11188,6 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
             let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-            atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
 
             // Real ZIP archive packaging (`{z}/{x}/{y}.{ext}` + sidecars + stitched `.tif`/`.vrt` + `tiles_manifest.json`)
             if let Some(ref zip_s) = zip_archive_path_str {
@@ -11197,12 +11222,11 @@ pub fn execute_open_geodata_query_with_progress(
 
                         if write_sidecars {
                             let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
-                            let tile_world_ext = if tile_ext == "png" {
-                                "pgw"
-                            } else if tile_ext == "webp" {
-                                "wld"
-                            } else {
-                                "jgw"
+                            let tile_world_ext = match tile_ext.as_str() {
+                                "png" => "pgw",
+                                "webp" => "wld",
+                                "tif" | "tiff" => "tfw",
+                                _ => "jgw",
                             };
                             for side_ext in [tile_world_ext, "prj"] {
                                 let side_path = out_dir.join(format!("{stem}.{side_ext}"));
@@ -11271,6 +11295,7 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
             }
+            atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
 
             const MAX_IPC_TILES: usize = 2_000;
             let total_tile_count = downloaded_tiles.len();
@@ -28566,6 +28591,36 @@ files = [\n\
             assert!(
                 !real_anc.join("nested_new").exists(),
                 "must never create child dir inside symlinked ancestor"
+            );
+        }
+
+        if discover_native_gis_engine().is_discovered() {
+            let preserve_dir = dir.join("out_preserve_existing");
+            fs::create_dir_all(&preserve_dir).unwrap();
+            let existing_good = preserve_dir.join("tile_z10_x845_y416.jpg");
+            let good_sentinel = b"EXISTING_GOOD_TILE_MUST_SURVIVE_CORRUPT_REDOWNLOAD";
+            fs::write(&existing_good, good_sentinel).unwrap();
+            let redl_err = execute_open_geodata_query(
+                &dir,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    code: Some(format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}")),
+                    keyword: Some("custom:10:raw:vrt:DEFLATE".to_owned()),
+                    bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                    output_path: Some(preserve_dir.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("corrupt tile re-download must fail before overwriting existing tile");
+            assert!(
+                redl_err.contains("XYZ_TILE_DECODE_FAILED")
+                    || redl_err.contains("XYZ_TILES_ALL_FAILED"),
+                "got: {redl_err}"
+            );
+            assert_eq!(
+                fs::read(&existing_good).unwrap(),
+                good_sentinel,
+                "staged tile decode check must leave pre-existing valid cached tile untouched"
             );
         }
 

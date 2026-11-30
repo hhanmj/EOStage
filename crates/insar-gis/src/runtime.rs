@@ -110,6 +110,49 @@ impl NativeGisRuntimeIdentity {
 
 type GdalAllRegisterFn = unsafe extern "C" fn();
 type CplSetConfigOptionFn = unsafe extern "C" fn(*const c_char, *const c_char);
+type CplGetThreadLocalConfigOptionFn =
+    unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char;
+type CplSetThreadLocalConfigOptionFn = unsafe extern "C" fn(*const c_char, *const c_char);
+
+pub(crate) struct ThreadLocalGdalConfigGuard {
+    set_tl: CplSetThreadLocalConfigOptionFn,
+    saved: Vec<(CString, Option<CString>)>,
+}
+
+impl ThreadLocalGdalConfigGuard {
+    pub(crate) unsafe fn push(
+        runtime: &NativeGisRuntime,
+        overrides: &[(&str, &str)],
+    ) -> Result<Self, NativeGisError> {
+        let get_tl = *runtime
+            .gdal_symbol::<CplGetThreadLocalConfigOptionFn>(b"CPLGetThreadLocalConfigOption\0")?;
+        let set_tl = *runtime
+            .gdal_symbol::<CplSetThreadLocalConfigOptionFn>(b"CPLSetThreadLocalConfigOption\0")?;
+        let mut saved = Vec::with_capacity(overrides.len());
+        for &(key, value) in overrides {
+            let key_c = CString::new(key).expect("static config key");
+            let val_c = CString::new(value).expect("static config value");
+            let prev_ptr = get_tl(key_c.as_ptr(), std::ptr::null());
+            let prev_c = if prev_ptr.is_null() {
+                None
+            } else {
+                Some(std::ffi::CStr::from_ptr(prev_ptr).to_owned())
+            };
+            set_tl(key_c.as_ptr(), val_c.as_ptr());
+            saved.push((key_c, prev_c));
+        }
+        Ok(Self { set_tl, saved })
+    }
+}
+
+impl Drop for ThreadLocalGdalConfigGuard {
+    fn drop(&mut self) {
+        for (key_c, prev_opt) in self.saved.iter().rev() {
+            let ptr = prev_opt.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+            unsafe { (self.set_tl)(key_c.as_ptr(), ptr) };
+        }
+    }
+}
 
 struct LoadedGisLibraries {
     #[cfg(windows)]
@@ -283,6 +326,41 @@ impl NativeGisRuntime {
                 register();
                 registered.insert(handle_key);
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_gdal_registered_with_data_dirs(
+        &self,
+        proj_data: &std::ffi::CStr,
+        gdal_data: &std::ffi::CStr,
+    ) -> Result<(), NativeGisError> {
+        let lock = GDAL_REGISTERED_HANDLES.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut registered = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle_key = Arc::as_ptr(&self.libraries) as usize;
+        if !registered.contains(&handle_key) {
+            unsafe {
+                let set_config =
+                    *self.gdal_symbol::<CplSetConfigOptionFn>(b"CPLSetConfigOption\0")?;
+                for &(key, value) in &[
+                    ("PROJ_NETWORK", "OFF"),
+                    ("CPL_CURL_VERBOSE", "NO"),
+                    ("GDAL_DRIVER_PATH", ""),
+                ] {
+                    let key_c = CString::new(key).expect("static config key");
+                    let val_c = CString::new(value).expect("static config value");
+                    set_config(key_c.as_ptr(), val_c.as_ptr());
+                }
+                let proj_key = CString::new("PROJ_DATA").expect("static config key");
+                set_config(proj_key.as_ptr(), proj_data.as_ptr());
+                let gdal_key = CString::new("GDAL_DATA").expect("static config key");
+                set_config(gdal_key.as_ptr(), gdal_data.as_ptr());
+                let register = *self.gdal_symbol::<GdalAllRegisterFn>(b"GDALAllRegister\0")?;
+                register();
+            }
+            registered.insert(handle_key);
         }
         Ok(())
     }

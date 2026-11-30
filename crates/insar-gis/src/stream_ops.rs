@@ -712,10 +712,32 @@ pub(crate) unsafe fn configure_gdal_runtime_for_source(
             ("GDAL_HTTP_MULTIPLEX", "YES"),
             ("GDAL_DISABLE_READDIR_ON_OPEN", readdir),
             ("GDAL_DRIVER_PATH", ""),
-            ("GDAL_ERROR_ON_LIBJPEG_WARNING", "TRUE"),
         ],
         &proj_data,
         &gdal_data,
+    )
+}
+
+unsafe fn enter_xyz_tile_gdal_scope(
+    runtime: &NativeGisRuntime,
+) -> Result<super::runtime::ThreadLocalGdalConfigGuard, NativeGisError> {
+    let proj_data = c_path(
+        &runtime.root().join(&runtime.manifest().proj_data_dir),
+        NativeGisErrorCode::GisEngineUnavailable,
+        "PROJ 数据目录编码无效",
+    )?;
+    let gdal_data = c_path(
+        &runtime.root().join(&runtime.manifest().gdal_data_dir),
+        NativeGisErrorCode::GisEngineUnavailable,
+        "GDAL 数据目录编码无效",
+    )?;
+    runtime.ensure_gdal_registered_with_data_dirs(&proj_data, &gdal_data)?;
+    super::runtime::ThreadLocalGdalConfigGuard::push(
+        runtime,
+        &[
+            ("GDAL_DISABLE_READDIR_ON_OPEN", "NO"),
+            ("GDAL_ERROR_ON_LIBJPEG_WARNING", "TRUE"),
+        ],
     )
 }
 
@@ -2768,6 +2790,9 @@ fn publish_file_batch_atomically(
                     let _ = fs::remove_file(c_dst);
                 }
             }
+            if !backups.iter().any(|(bi, _)| *bi == idx) {
+                let _ = fs::remove_file(target_dst);
+            }
             for (b_idx, b_path) in backups.iter() {
                 if !committed.contains(b_idx) {
                     let _ = move_or_copy_file(b_path, &entries[*b_idx].1);
@@ -3170,7 +3195,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
     };
 
     unsafe {
-        configure_gdal_runtime_for_source(runtime, false)?;
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
         let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
@@ -3918,7 +3943,7 @@ pub(crate) fn crop_and_upsample_subtile(
         .to_ascii_lowercase();
 
     unsafe {
-        configure_gdal_runtime_for_source(runtime, false)?;
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
         let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
@@ -4188,7 +4213,7 @@ pub(crate) fn verify_xyz_tile_decodable(
         "瓦片文件路径编码无效",
     )?;
     unsafe {
-        configure_gdal_runtime_for_source(runtime, false)?;
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
@@ -6449,6 +6474,62 @@ mod tests {
             assert!(
                 !real_anc.join("nested_new").exists(),
                 "must reject symlinked ancestor before create_dir_all writes through symlink"
+            );
+        }
+
+        // L. Claude Opus M1 regression: GDAL_ERROR_ON_LIBJPEG_WARNING is strictly thread-local
+        // to XYZ tile paths (must NOT leak to non-tile GDAL callers or clobber global GDAL_HTTP_MAX_RETRY).
+        {
+            let valid_jpg = col_dir.join("mosaic.jpg");
+            let mut jpg_bytes = fs::read(&valid_jpg).expect("read GDAL-generated mosaic.jpg");
+            let sos_pos = jpg_bytes
+                .windows(2)
+                .position(|w| w == [0xFF, 0xDA])
+                .expect("find SOS marker in JPEG");
+            jpg_bytes.splice(sos_pos..sos_pos, [0x00u8, 0x00u8]);
+            let warn_jpg = col_dir.join("extraneous_warn.jpg");
+            fs::write(&warn_jpg, &jpg_bytes).unwrap();
+            fs::copy(
+                col_dir.join("mosaic.jgw"),
+                col_dir.join("extraneous_warn.jgw"),
+            )
+            .unwrap();
+            fs::copy(
+                col_dir.join("mosaic.prj"),
+                col_dir.join("extraneous_warn.prj"),
+            )
+            .unwrap();
+
+            unsafe {
+                configure_gdal_runtime_for_source(&runtime, true).expect("set remote retry=3");
+            }
+            assert_eq!(
+                verify_xyz_tile_decodable(&runtime, &warn_jpg)
+                    .expect("verify warn_jpg in tile mode"),
+                false,
+                "strict thread-local tile mode must reject JPEG triggering libjpeg warning"
+            );
+            unsafe {
+                let get_cfg = *runtime
+                    .gdal_symbol::<unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char>(
+                        b"CPLGetConfigOption\0",
+                    )
+                    .unwrap();
+                let key = CString::new("GDAL_HTTP_MAX_RETRY").unwrap();
+                let val = CStr::from_ptr(get_cfg(key.as_ptr(), std::ptr::null()))
+                    .to_string_lossy()
+                    .to_string();
+                assert_eq!(
+                    val, "3",
+                    "verify_xyz_tile_decodable must not overwrite global GDAL_HTTP_MAX_RETRY"
+                );
+            }
+            let (preview_png, _) = render_raster_preview_png(&runtime, &warn_jpg, 256).expect(
+                "non-tile GDAL caller must still decode JPEG with non-fatal libjpeg warning",
+            );
+            assert!(
+                preview_png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "render_raster_preview_png must return valid PNG for warning-tolerant raster"
             );
         }
 
