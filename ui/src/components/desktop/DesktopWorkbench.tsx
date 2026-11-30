@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
-import { getCurrentLocale, translate as translateMessage, useI18n } from "@/i18n";
+import {
+  getCurrentLocale,
+  translate as translateMessage,
+  useI18n,
+} from "@/i18n";
+import { TIANDITU_TOKEN_UPDATED_EVENT } from "@/lib/mapRuntimeCredentials";
 
 function dispatchPendingAccountCardFocus(accountId?: string) {
   if (accountId && typeof window !== "undefined") {
@@ -9535,6 +9540,34 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [welcomeCacheDir, setWelcomeCacheDir] = useState<string>("");
   const [welcomeDefaultCacheDir, setWelcomeDefaultCacheDir] = useState<string>("");
   const [welcomeInstallRoot, setWelcomeInstallRoot] = useState<string>("");
+  const [tiandituToken, setTiandituToken] = useState<string>("");
+
+  useEffect(() => {
+    let cancelled = false;
+    void getNetworkSettings()
+      .then((net) => {
+        if (cancelled) return;
+        if (net && "ok" in net && net.ok && typeof net.tianditu_token === "string") {
+          setTiandituToken(net.tianditu_token.trim());
+        }
+      })
+      .catch(() => {});
+    const handleTokenUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ token?: string }>).detail;
+      if (detail && typeof detail.token === "string") {
+        setTiandituToken(detail.token.trim());
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, handleTokenUpdated);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== "undefined") {
+        window.removeEventListener(TIANDITU_TOKEN_UPDATED_EVENT, handleTokenUpdated);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!welcomeOnboardingOpen) return;
@@ -9638,18 +9671,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (!picked || !picked.ok || !picked.path?.trim()) return;
       const nextCacheDir = picked.path.trim();
       const fresh = await getNetworkSettings();
-      const base =
-        fresh && "ok" in fresh && fresh.ok
-          ? fresh
-          : {
-              proxy_enabled: true,
-              proxy_url: "",
-              cache_enabled: true,
-              cache_dir: "",
-              cache_limit_mb: 0,
-              tianditu_token: "",
-              asf_ssl_verify: true,
-            };
+      if (!fresh || !("ok" in fresh) || !fresh.ok) {
+        return;
+      }
+      const base = fresh;
       const saved = await saveNetworkSettings({
         proxy_enabled: base.proxy_enabled,
         proxy_url: base.proxy_url,
@@ -9670,18 +9695,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleResetWelcomeCacheDir = useCallback(async () => {
     try {
       const fresh = await getNetworkSettings();
-      const base =
-        fresh && "ok" in fresh && fresh.ok
-          ? fresh
-          : {
-              proxy_enabled: true,
-              proxy_url: "",
-              cache_enabled: true,
-              cache_dir: "",
-              cache_limit_mb: 0,
-              tianditu_token: "",
-              asf_ssl_verify: true,
-            };
+      if (!fresh || !("ok" in fresh) || !fresh.ok) {
+        return;
+      }
+      const base = fresh;
       const saved = await saveNetworkSettings({
         proxy_enabled: base.proxy_enabled,
         proxy_url: base.proxy_url,
@@ -10339,6 +10356,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onPointDraw={(lat, lng) => void handleAgentPointDraw(lat, lng)}
                 mapLayerKey={mapLayerKey}
                 onMapLayerChange={setMapLayerKey}
+                tiandituToken={tiandituToken}
                 onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
                 forcedSubscene={
                   import.meta.env.DEV && (window.location.hash.includes("subscene=") || window.location.search.includes("subscene="))
@@ -10647,6 +10665,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onPointDraw={(lat, lng) => void handlePointDraw(lat, lng)}
               mapLayerKey={mapLayerKey}
               onLayerChange={setMapLayerKey}
+              tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
@@ -11398,6 +11417,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sourceBatchLabel={nisarSubsetWorkspaceSession.sourceBatchLabel}
           currentAoiName={nisarSubsetWorkspaceSession.currentAoiName}
           mapBbox={nisarSubsetWorkspaceSession.mapBbox}
+          tiandituToken={tiandituToken}
           onClose={() => {
             setNisarSubsetWorkspaceSession(null);
             setNisarSubsetConfirmation(null);

@@ -15,6 +15,9 @@ export const MAP_PROVIDER_KEYS = [
   "gaodeSatellite",
   "tiandituSatellite",
   "tiandituVector",
+  "tiandituTerrain",
+  "eoxSentinel2",
+  "nasaBlueMarble",
 ] as const;
 
 export type MapProviderKey = (typeof MAP_PROVIDER_KEYS)[number];
@@ -33,6 +36,7 @@ export type MapProviderDefinition = {
   crs?: string;
   csp_origins?: string[];
   contains_labels: boolean;
+  max_zoom?: number;
   attribution: string;
   attribution_full?: string;
   category_note?: string;

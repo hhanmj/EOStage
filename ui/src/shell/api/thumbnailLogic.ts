@@ -48,6 +48,8 @@ export const CSP_ALLOWED_IMAGE_HOSTS = new Set<string>([
   "t5.tianditu.gov.cn",
   "t6.tianditu.gov.cn",
   "t7.tianditu.gov.cn",
+  "tiles.maps.eox.at",
+  "gibs.earthdata.nasa.gov",
 ]);
 
 /**

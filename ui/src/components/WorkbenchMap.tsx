@@ -31,6 +31,7 @@ import {
   useMapEvents,
 } from "@/components/map/leafletBindings";
 import {
+  AlertTriangle,
   ArrowUpRight,
   Check,
   ChevronDown,
@@ -55,7 +56,7 @@ import {
   importVectorFromNativePaths,
   useNativeVectorDropTarget,
 } from "@/lib/vectorDropImport";
-import type { Bbox, Json, SceneRow } from "@/lib/bridge";
+import { openExternalUrl, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
 import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
   type PreviewRuntimeState,
@@ -74,8 +75,13 @@ import {
   type MapProviderKey,
 } from "@/lib/mapProviders";
 import { getGeeLayerStoreSnapshot, subscribeGeeLayerStore } from "@/lib/geeCloudSuiteClient";
-import { MAP_ANNOTATION_PROVIDERS, type MapAnnotationProviderKey } from "@/lib/mapAnnotationProviders";
 import {
+  MAP_ANNOTATION_PROVIDERS,
+  type MapAnnotationProviderKey,
+  type MapAnnotationZIndexRole,
+} from "@/lib/mapAnnotationProviders";
+import {
+  TIANDITU_TOKEN_CONSOLE_URL,
   effectiveTiandituToken,
   hasEffectiveTiandituToken,
 } from "@/lib/mapRuntimeCredentials";
@@ -199,11 +205,15 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   gaodeSatellite: "panels.map.basemapLabelGaodeSatellite",
   tiandituSatellite: "panels.map.basemapLabelTiandituSatellite",
   tiandituVector: "panels.map.basemapLabelTiandituVector",
+  tiandituTerrain: "panels.map.basemapLabelTiandituTerrain",
+  eoxSentinel2: "panels.map.basemapLabelEoxSentinel2",
+  nasaBlueMarble: "panels.map.basemapLabelNasaBlueMarble",
 };
 
 const ANNOTATION_LABEL_KEYS: Record<MapAnnotationProviderKey, Parameters<typeof translateNow>[0]> = {
   tiandituImageLabels: "panels.map.annotationLabelTiandituImage",
   tiandituVectorLabels: "panels.map.annotationLabelTiandituVector",
+  tiandituTerrainLabels: "panels.map.annotationLabelTiandituTerrain",
 };
 
 const BASEMAP_CATEGORY_NOTE_KEYS: Partial<Record<MapProviderKey, Parameters<typeof translateNow>[0]>> = {
@@ -229,6 +239,9 @@ const BASEMAP_SHORT_DESC_KEYS: Record<MapProviderKey, Parameters<typeof translat
   gaodeSatellite: "panels.map.basemapDescGaodeSatellite",
   tiandituSatellite: "panels.map.basemapDescTiandituSatellite",
   tiandituVector: "panels.map.basemapDescTiandituVector",
+  tiandituTerrain: "panels.map.basemapDescTiandituTerrain",
+  eoxSentinel2: "panels.map.basemapDescEoxSentinel2",
+  nasaBlueMarble: "panels.map.basemapDescNasaBlueMarble",
 };
 
 const MAP_LAYERS = Object.fromEntries(
@@ -247,7 +260,7 @@ const MAP_LAYERS = Object.fromEntries(
       subdomains: provider.subdomains,
       attribution: provider.attribution,
       attributionFull: provider.attribution_full,
-      maxZoom: provider.key === "openTopoMap" ? 17 : 19,
+      maxZoom: provider.max_zoom ?? (provider.key === "openTopoMap" ? 17 : 19),
       requiresToken: provider.requires_token,
       get category() {
         const noteKey = BASEMAP_CATEGORY_NOTE_KEYS[provider.key];
@@ -263,9 +276,39 @@ const MAP_LAYERS = Object.fromEntries(
   ]),
 ) as Record<MapLayerKey, MapLayerConfig>;
 
+const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
+  MapAnnotationZIndexRole,
+  keyof AnnotationOverlayPreference
+> = {
+  imageAnnotation: "image",
+  vectorAnnotation: "vector",
+  terrainAnnotation: "terrain",
+};
+
 const DEFAULT_ANNOTATION_PREFERENCE: AnnotationOverlayPreference = {
   image: true,
   vector: false,
+  terrain: false,
+};
+
+const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
+  osm: "osm",
+  cartoLight: "carto_light",
+  cartoDark: "carto_dark",
+  arcgisSatellite: "arcgis_satellite",
+  arcgisTopo: "arcgis_topo",
+  arcgisStreet: "arcgis_street",
+  openTopoMap: "opentopomap",
+  googleSatellite: "google_satellite",
+  googleMap: "google_map",
+  googleHybrid: "google_hybrid",
+  gaodeMap: "gaode_map",
+  gaodeSatellite: "gaode_satellite",
+  tiandituSatellite: "tianditu_satellite",
+  tiandituVector: "tianditu_vector",
+  tiandituTerrain: "tianditu_terrain",
+  eoxSentinel2: "eox_sentinel2_2024",
+  nasaBlueMarble: "nasa_blue_marble",
 };
 
 function tileUrlWithUserToken(template: string, token: string): string {
@@ -1214,6 +1257,140 @@ function ResizeMapWithContainer() {
       cancel(frame);
     };
   }, [map]);
+
+  return null;
+}
+
+const PREWARM_MAX_TILES_PER_WAVE = 16;
+const PREWARM_SEEN_URL_LIMIT = 320;
+
+function lonToTileX(lon: number, zoom: number): number {
+  const n = Math.pow(2, zoom);
+  const clamped = Math.max(-179.9999, Math.min(179.9999, lon));
+  return Math.max(0, Math.min(n - 1, Math.floor(((clamped + 180) / 360) * n)));
+}
+
+function latToTileY(lat: number, zoom: number): number {
+  const n = Math.pow(2, zoom);
+  const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const rad = (clamped * Math.PI) / 180;
+  const val = (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2;
+  return Math.max(0, Math.min(n - 1, Math.floor(val * n)));
+}
+
+function ParentZoomTilePrewarmer({
+  urlTemplate,
+  subdomains,
+  maxNativeZoom,
+  skipPrewarm,
+}: {
+  urlTemplate: string;
+  subdomains: readonly string[];
+  maxNativeZoom: number;
+  skipPrewarm: boolean;
+}) {
+  const map = useMap();
+  const seenUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (
+      skipPrewarm ||
+      typeof window === "undefined" ||
+      typeof Image !== "function" ||
+      typeof map.getBounds !== "function" ||
+      typeof map.getZoom !== "function" ||
+      typeof map.on !== "function" ||
+      typeof map.off !== "function"
+    ) {
+      return;
+    }
+
+    let timerId: number | null = null;
+    let disposed = false;
+
+    const schedulePrewarm = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (disposed) return;
+        const currentZoom = Math.round(map.getZoom());
+        if (!Number.isFinite(currentZoom) || currentZoom < 4) return;
+        const bounds = map.getBounds();
+        if (!bounds || typeof bounds.getWest !== "function") return;
+        const west = bounds.getWest();
+        const east = bounds.getEast();
+        const south = bounds.getSouth();
+        const north = bounds.getNorth();
+        if (
+          ![west, east, south, north].every(Number.isFinite) ||
+          west >= east ||
+          south >= north
+        ) {
+          return;
+        }
+
+        const urls: string[] = [];
+        for (const dz of [1, 2]) {
+          if (urls.length >= PREWARM_MAX_TILES_PER_WAVE) break;
+          const targetZoom = Math.min(maxNativeZoom, currentZoom - dz);
+          if (targetZoom < 1 || targetZoom >= currentZoom) continue;
+          const xMin = lonToTileX(west, targetZoom);
+          const xMax = lonToTileX(east, targetZoom);
+          const yMin = latToTileY(north, targetZoom);
+          const yMax = latToTileY(south, targetZoom);
+          for (let x = xMin; x <= xMax && urls.length < PREWARM_MAX_TILES_PER_WAVE; x++) {
+            for (let y = yMin; y <= yMax && urls.length < PREWARM_MAX_TILES_PER_WAVE; y++) {
+              let resolved = urlTemplate
+                .replaceAll("{z}", String(targetZoom))
+                .replaceAll("{x}", String(x))
+                .replaceAll("{y}", String(y))
+                .replaceAll("{r}", "");
+              if (resolved.includes("{s}") && subdomains.length > 0) {
+                const sub = subdomains[(Math.abs(x) + Math.abs(y)) % subdomains.length]!;
+                resolved = resolved.replaceAll("{s}", sub);
+              }
+              if (!resolved.startsWith("https://")) continue;
+              if (seenUrlsRef.current.has(resolved)) continue;
+              if (seenUrlsRef.current.size >= PREWARM_SEEN_URL_LIMIT) {
+                const oldest = seenUrlsRef.current.values().next().value;
+                if (typeof oldest === "string") seenUrlsRef.current.delete(oldest);
+              }
+              seenUrlsRef.current.add(resolved);
+              urls.push(resolved);
+            }
+          }
+        }
+
+        for (const url of urls) {
+          const img = new Image();
+          img.referrerPolicy = "no-referrer";
+          img.decoding = "async";
+          const clear = () => {
+            img.onload = null;
+            img.onerror = null;
+          };
+          img.onload = clear;
+          img.onerror = clear;
+          img.src = url;
+        }
+      }, 180);
+    };
+
+    map.on("moveend", schedulePrewarm);
+    map.on("zoomend", schedulePrewarm);
+    schedulePrewarm();
+
+    return () => {
+      disposed = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      map.off("moveend", schedulePrewarm);
+      map.off("zoomend", schedulePrewarm);
+    };
+  }, [map, urlTemplate, subdomains, maxNativeZoom, skipPrewarm]);
 
   return null;
 }
@@ -3175,9 +3352,7 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
-      const enabled = annotation.z_index_role === "imageAnnotation"
-        ? effectiveAnnotations.image
-        : effectiveAnnotations.vector;
+      const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
       if (enabled && hasTiandituToken && annotation.attribution) {
         const cleaned = clean(annotation.attribution);
         if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
@@ -3424,6 +3599,7 @@ function WorkbenchMapComponent({
       <MapContainer
         center={centerFromBbox(fitBbox)}
         zoom={10}
+        maxZoom={21}
         scrollWheelZoom
         zoomControl={false}
         attributionControl={false}
@@ -3436,14 +3612,15 @@ function WorkbenchMapComponent({
           url={effectiveBaseTileUrl}
           subdomains={effectiveBaseSubdomains}
           attribution={effectiveBaseAttribution}
+          maxZoom={21}
           maxNativeZoom={isCartoLayer && cartoFallbackActive ? 16 : layer.maxZoom}
           bounds={[
             [-85.05112878, -540],
             [85.05112878, 540],
           ]}
-          updateWhenIdle
-          updateWhenZooming={false}
-          keepBuffer={2}
+          updateWhenIdle={false}
+          updateWhenZooming={true}
+          keepBuffer={4}
           detectRetina={false}
           eventHandlers={{
             load: () => setBaseTileRuntime((rt) => baseTileOnLoadEvent(rt)),
@@ -3463,6 +3640,12 @@ function WorkbenchMapComponent({
             },
           }}
         />
+        <ParentZoomTilePrewarmer
+          urlTemplate={effectiveBaseTileUrl}
+          subdomains={effectiveBaseSubdomains}
+          maxNativeZoom={isCartoLayer && cartoFallbackActive ? 16 : (layer.maxZoom ?? 18)}
+          skipPrewarm={layer.requiresToken && tiandituToken.trim().length === 0}
+        />
         {isCartoLayer && cartoFallbackActive && (
           <TileLayer
             key={`base-ref:${effectiveLayerKey}`}
@@ -3472,14 +3655,15 @@ function WorkbenchMapComponent({
                 ? "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
                 : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
             }
+            maxZoom={21}
             maxNativeZoom={16}
             bounds={[
               [-85.05112878, -540],
               [85.05112878, 540],
             ]}
-            updateWhenIdle
-            updateWhenZooming={false}
-            keepBuffer={2}
+            updateWhenIdle={false}
+            updateWhenZooming={true}
+            keepBuffer={4}
             detectRetina={false}
           />
         )}
@@ -3508,7 +3692,7 @@ function WorkbenchMapComponent({
                       bounds={boundsFromBbox(projectedEntryBbox)}
                       attribution={entry.tileLayer.attribution}
                       maxNativeZoom={isCoarseOptical ? 13 : 15}
-                      maxZoom={20}
+                      maxZoom={21}
                       opacity={1}
                       updateWhenIdle
                       updateWhenZooming={false}
@@ -3580,7 +3764,7 @@ function WorkbenchMapComponent({
                       ? 13
                       : 15
                   }
-                  maxZoom={20}
+                  maxZoom={21}
                   opacity={1}
                   updateWhenIdle
                   updateWhenZooming={false}
@@ -3669,6 +3853,7 @@ function WorkbenchMapComponent({
                     : undefined
                 }
                 maxNativeZoom={effectiveGeodataOverlay.maxZoom ?? 20}
+                maxZoom={21}
                 opacity={0.88}
                 updateWhenIdle
                 updateWhenZooming={false}
@@ -3692,9 +3877,7 @@ function WorkbenchMapComponent({
           </Pane>
         )}
         {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-          const enabled = annotation.z_index_role === "imageAnnotation"
-            ? effectiveAnnotations.image
-            : effectiveAnnotations.vector;
+          const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
           if (!enabled || !hasTiandituToken) return null;
           return (
           <TileLayer
@@ -3703,9 +3886,11 @@ function WorkbenchMapComponent({
             url={tileUrlWithUserToken(annotation.tile_url_template, effectiveToken)}
             subdomains={annotation.subdomains}
             attribution={annotation.attribution}
-            updateWhenIdle
-            updateWhenZooming={false}
-            keepBuffer={2}
+            maxZoom={21}
+            maxNativeZoom={annotation.max_zoom ?? 18}
+            updateWhenIdle={false}
+            updateWhenZooming={true}
+            keepBuffer={4}
             detectRetina={false}
           />
           );
@@ -4660,7 +4845,7 @@ function WorkbenchMapComponent({
           <div className="mt-3 border-t border-sp-line px-1.5 pb-1 pt-2 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.annotation")}</span></div>
           <div className="space-y-1">
             {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-              const preferenceKey = annotation.z_index_role === "imageAnnotation" ? "image" : "vector";
+              const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
               const preferred = annotationPreference[preferenceKey];
               const effective = effectiveAnnotations[preferenceKey];
               const lockedByLabels = layer.containsLabels;
@@ -4717,6 +4902,36 @@ function WorkbenchMapComponent({
           <div className="mt-3 border-t border-sp-line px-1.5 pt-2 text-[11px] leading-5 text-sp-text-muted">
             {t("panels.map.tiandituNote")}
           </div>
+          {tiandituToken.trim().length === 0 && (
+            <div className="mt-2 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-2 text-[11px] leading-relaxed text-sp-warning-text">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <span>{t("panels.map.tiandituSharedKeyNotice")} </span>
+                <a
+                  href={TIANDITU_TOKEN_CONSOLE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void openExternalUrl(TIANDITU_TOKEN_CONSOLE_URL).then((res) => {
+                      if (!res?.ok && typeof window !== "undefined") {
+                        window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                      }
+                    }).catch(() => {
+                      if (typeof window !== "undefined") {
+                        window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                      }
+                    });
+                  }}
+                  className="inline-flex items-center gap-0.5 underline hover:opacity-80 cursor-pointer"
+                >
+                  <span>{t("panels.map.tiandituApplyTokenLink")}</span>
+                  <ArrowUpRight className="h-3 w-3 shrink-0" />
+                </a>
+              </div>
+            </div>
+          )}
           </div>
           <div className="mt-2 shrink-0 border-t border-sp-line px-1 pt-2">
             <button
@@ -4726,33 +4941,7 @@ function WorkbenchMapComponent({
                 event.preventDefault();
                 event.stopPropagation();
                 const resolvedCurrentKey =
-                  effectiveLayerKey === "cartoDark"
-                    ? "carto_dark"
-                    : effectiveLayerKey === "cartoLight"
-                      ? "carto_light"
-                      : effectiveLayerKey === "osm"
-                        ? "osm"
-                        : effectiveLayerKey === "openTopoMap"
-                          ? "opentopomap"
-                          : effectiveLayerKey === "arcgisTopo"
-                            ? "arcgis_topo"
-                            : effectiveLayerKey === "arcgisStreet"
-                              ? "arcgis_street"
-                              : effectiveLayerKey === "googleHybrid"
-                                ? "google_hybrid"
-                                : effectiveLayerKey === "googleMap"
-                                  ? "google_map"
-                                  : effectiveLayerKey === "googleSatellite"
-                                    ? "google_satellite"
-                                    : effectiveLayerKey === "gaodeMap"
-                                      ? "gaode_map"
-                                      : effectiveLayerKey === "gaodeSatellite"
-                                        ? "gaode_satellite"
-                                        : effectiveLayerKey === "tiandituVector"
-                                          ? "tianditu_vector"
-                                          : effectiveLayerKey === "tiandituSatellite"
-                                            ? "tianditu_satellite"
-                                            : "arcgis_satellite";
+                  PROVIDER_TO_XYZ_DOWNLOAD_SOURCE[effectiveLayerKey] ?? "arcgis_satellite";
                 setLayersOpen(false);
                 onOpenTileDownloadWorkbench?.(resolvedCurrentKey);
               }}

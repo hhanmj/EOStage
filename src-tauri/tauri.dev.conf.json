@@ -52,7 +52,9 @@
           "https://t4.tianditu.gov.cn",
           "https://t5.tianditu.gov.cn",
           "https://t6.tianditu.gov.cn",
-          "https://t7.tianditu.gov.cn"
+          "https://t7.tianditu.gov.cn",
+          "https://tiles.maps.eox.at",
+          "https://gibs.earthdata.nasa.gov"
         ],
         "font-src": ["'self'", "data:"],
         "connect-src": [

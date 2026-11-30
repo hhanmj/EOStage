@@ -2,11 +2,20 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Loader2,
   Activity,
   ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Trash2,
 } from "lucide-react";
 import { t, useI18n, type MessageKey } from "@/i18n";
+import {
+  TIANDITU_TOKEN_CONSOLE_URL,
+  TIANDITU_TOKEN_UPDATED_EVENT,
+} from "@/lib/mapRuntimeCredentials";
 import type { GlobalProxyMode } from "../../api/types.ts";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
@@ -59,6 +68,14 @@ export function NetworkProxySettingsTab() {
 
   const [testingConnection, setTestingConnection] = useState(false);
   const [probeStatus, setProbeStatus] = useState<ProbeStatus | null>(null);
+  const [tiandituTokenDraft, setTiandituTokenDraft] = useState("");
+  const [savedTiandituToken, setSavedTiandituToken] = useState("");
+  const [showTiandituToken, setShowTiandituToken] = useState(false);
+  const [savingTiandituToken, setSavingTiandituToken] = useState(false);
+  const [tiandituTokenFeedback, setTiandituTokenFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
   const showSavingSpinner = useDelayedFlag(isSaving);
   const showTestingSpinner = useDelayedFlag(testingConnection);
 
@@ -85,6 +102,9 @@ export function NetworkProxySettingsTab() {
         if (net && net.ok) {
           setLoadedRawSettings(net);
           loadedRawSettingsRef.current = net;
+          const persistedToken = typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
+          setSavedTiandituToken(persistedToken);
+          setTiandituTokenDraft(persistedToken);
           const mode = projectProxyMode(net);
           setGlobalMode(mode);
           let resolvedHost = "127.0.0.1";
@@ -177,8 +197,12 @@ export function NetworkProxySettingsTab() {
           return;
         }
 
-        loadedRawSettingsRef.current = saved;
-        setLoadedRawSettings(saved);
+        const mergedSaved: NetworkSettings = {
+          ...(saved && typeof saved === "object" ? saved : { ok: true }),
+          ...payload,
+        };
+        loadedRawSettingsRef.current = mergedSaved;
+        setLoadedRawSettings(mergedSaved);
         lastSavedSignatureRef.current = signature;
         setLoadError(null);
         const okMsg = t("settings.network.autoSaved");
@@ -192,6 +216,86 @@ export function NetworkProxySettingsTab() {
       }
     },
     [showToast],
+  );
+
+  const persistTiandituToken = useCallback(
+    async (nextTokenRaw: string, isClearing = false) => {
+      const nextToken = nextTokenRaw.trim();
+      if (!isClearing && nextToken.length === 0) {
+        setTiandituTokenFeedback({
+          kind: "error",
+          message: t("settings.network.tiandituInvalidEmpty"),
+        });
+        return;
+      }
+
+      let baseline = loadedRawSettingsRef.current;
+      if (!baseline) {
+        const fresh = await getNetworkSettings();
+        if (fresh && fresh.ok) {
+          baseline = fresh;
+          loadedRawSettingsRef.current = fresh;
+          setLoadedRawSettings(fresh);
+        }
+      }
+      if (!baseline) {
+        setTiandituTokenFeedback({
+          kind: "error",
+          message: t("settings.network.missingBaseline"),
+        });
+        return;
+      }
+
+      setSavingTiandituToken(true);
+      setTiandituTokenFeedback(null);
+      try {
+        const payload: NetworkSettingsInput = {
+          proxy_enabled: baseline.proxy_enabled,
+          proxy_url: baseline.proxy_url,
+          cache_enabled: baseline.cache_enabled,
+          cache_dir: baseline.cache_dir,
+          cache_limit_mb: baseline.cache_limit_mb,
+          tianditu_token: nextToken,
+          asf_ssl_verify: baseline.asf_ssl_verify,
+        };
+        const saved = await saveNetworkSettings(payload);
+        if (!saved.ok) {
+          setTiandituTokenFeedback({
+            kind: "error",
+            message: t("settings.network.saveFailed", { error: saved.error }),
+          });
+          return;
+        }
+        const mergedSaved: NetworkSettings = {
+          ...(saved && typeof saved === "object" ? saved : { ok: true }),
+          ...payload,
+        };
+        loadedRawSettingsRef.current = mergedSaved;
+        setLoadedRawSettings(mergedSaved);
+        setSavedTiandituToken(nextToken);
+        setTiandituTokenDraft(nextToken);
+        setLoadError(null);
+        if (typeof window !== "undefined") {
+          const EventCtor =
+            typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+          window.dispatchEvent(
+            new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
+          );
+        }
+        setTiandituTokenFeedback({
+          kind: "success",
+          message: isClearing ? t("settings.network.tiandituCleared") : t("settings.network.tiandituSaved"),
+        });
+      } catch (err: any) {
+        setTiandituTokenFeedback({
+          kind: "error",
+          message: t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") }),
+        });
+      } finally {
+        setSavingTiandituToken(false);
+      }
+    },
+    [],
   );
 
   const handleSelectMode = (nextMode: GlobalProxyMode) => {
@@ -384,7 +488,148 @@ export function NetworkProxySettingsTab() {
         </div>
       </div>
 
-      {/* 2. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
+      {/* 2. 地图底图密钥 · 天地图 Token */}
+      <div className="eo-settings-section">
+        <div className="flex flex-col gap-1">
+          <h3 className="text-[13px] font-semibold text-sp-text-secondary">
+            {t("settings.network.tiandituTitle")}
+          </h3>
+          <p className="text-[13px] text-sp-text-secondary">
+            {t("settings.network.tiandituDescription")}
+          </p>
+        </div>
+
+        <div className="eo-settings-card">
+          <div className="eo-settings-card-content space-y-3">
+            <div className="eo-settings-card-row space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">
+                  {t("settings.network.tiandituFieldLabel")}
+                </h4>
+                <a
+                  href={TIANDITU_TOKEN_CONSOLE_URL}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    void handleOpenProviderSite(TIANDITU_TOKEN_CONSOLE_URL);
+                  }}
+                  title={TIANDITU_TOKEN_CONSOLE_URL}
+                  className="inline-flex shrink-0 items-center gap-1 text-xs text-sp-accent-strong hover:underline cursor-pointer"
+                >
+                  <span>{t("settings.network.tiandituApplyLink")}</span>
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                </a>
+              </div>
+
+              {savedTiandituToken.length === 0 ? (
+                <div
+                  data-testid="network-tianditu-shared-notice"
+                  className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-3 text-xs leading-relaxed text-sp-warning-text"
+                >
+                  <AlertTriangle className="mt-1 h-4 w-4 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <span>{t("settings.network.tiandituSharedNotice")} </span>
+                    <a
+                      href={TIANDITU_TOKEN_CONSOLE_URL}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        void handleOpenProviderSite(TIANDITU_TOKEN_CONSOLE_URL);
+                      }}
+                      title={TIANDITU_TOKEN_CONSOLE_URL}
+                      className="inline-flex items-center gap-1 underline hover:opacity-80 cursor-pointer"
+                    >
+                      <span>{t("settings.network.tiandituApplyLink")}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-xs text-sp-success-text">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t("settings.network.tiandituConfiguredStatus")}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative min-w-0 flex-1">
+                  <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
+                  <input
+                    id="network-tianditu-token"
+                    data-testid="network-tianditu-token-input"
+                    type={showTiandituToken ? "text" : "password"}
+                    aria-label={t("settings.network.tiandituFieldLabel")}
+                    placeholder={t("settings.network.tiandituPlaceholder")}
+                    value={tiandituTokenDraft}
+                    onChange={(e) => {
+                      setTiandituTokenDraft(e.target.value);
+                      if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
+                    }}
+                    className="eo-settings-input w-full pl-8 pr-16 font-mono text-[13px] placeholder:font-sans"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTiandituToken((prev) => !prev)}
+                    aria-label={showTiandituToken ? t("settings.network.tiandituHideBtn") : t("settings.network.tiandituShowBtn")}
+                    className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 px-2 py-1 text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                  >
+                    {showTiandituToken ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="network-tianditu-save-btn"
+                  disabled={savingTiandituToken}
+                  onClick={() => void persistTiandituToken(tiandituTokenDraft, false)}
+                  className="eo-settings-btn-primary shrink-0 disabled:opacity-50"
+                >
+                  {savingTiandituToken && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{t("settings.network.tiandituSaveBtn")}</span>
+                </button>
+
+                {savedTiandituToken.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="network-tianditu-clear-btn"
+                    disabled={savingTiandituToken}
+                    onClick={() => void persistTiandituToken("", true)}
+                    className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>{t("settings.network.tiandituClearBtn")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {tiandituTokenFeedback && (
+            <div className="eo-settings-card-beard">
+              <span
+                role={tiandituTokenFeedback.kind === "error" ? "alert" : "status"}
+                data-testid="network-tianditu-feedback"
+                className={`flex items-center gap-1 text-xs ${
+                  tiandituTokenFeedback.kind === "error"
+                    ? "text-sp-danger-text"
+                    : "text-sp-success-text"
+                }`}
+              >
+                {tiandituTokenFeedback.kind === "error" ? (
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span>{tiandituTokenFeedback.message}</span>
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 3. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
       <div className="eo-settings-section">
         <div className="flex items-center justify-between gap-4">
           <div className="flex flex-col gap-1">

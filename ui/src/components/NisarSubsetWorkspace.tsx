@@ -93,6 +93,7 @@ export type NisarSubsetWorkspaceProps = {
   sourceBatchLabel: string;
   currentAoiName: string;
   mapBbox?: Bbox | null;
+  tiandituToken?: string;
   effectiveGeometries?: readonly Geometry[];
   onClose: () => void;
   onPreviewItem?: (itemId: string) => void;
@@ -220,6 +221,7 @@ export function NisarSubsetWorkspace({
   sourceBatchLabel,
   currentAoiName,
   mapBbox,
+  tiandituToken = "",
   effectiveGeometries = [],
   onClose,
   onPreviewItem,
@@ -995,6 +997,7 @@ export function NisarSubsetWorkspace({
                 aoiName={draft.requestedGeometry ? "裁剪请求范围" : undefined}
                 layerKey={mapLayerKey}
                 onLayerChange={setMapLayerKey}
+                tiandituToken={tiandituToken}
                 drawMode={drawMode}
                 drawActive={!taskContext && !reviewBusy && drawActive}
                 drawDisabled={Boolean(taskContext) || reviewBusy}

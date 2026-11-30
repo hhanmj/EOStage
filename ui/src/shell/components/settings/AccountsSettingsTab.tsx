@@ -1358,11 +1358,11 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                       data-testid={`open-channel-card-${meta.id}`}
                       className="flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2"
                     >
-                      <div className="flex items-start justify-between gap-1.5">
+                      <div className="flex items-start justify-between gap-2">
                         <span className="text-[13px] font-semibold text-sp-text min-w-0 leading-snug">
                           {meta.name_zh}
                         </span>
-                        <AccountPortalLinkButton target={meta.id} className="-mt-0.5 -mr-1" />
+                        <AccountPortalLinkButton target={meta.id} className="-mt-1 -mr-1" />
                       </div>
                       <span className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
                         {t(`accounts.catalog.providerSummaries.${meta.id}` as MessageKey)}
@@ -1378,7 +1378,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         data-testid={`open-channel-card-${src.id}`}
                         className="flex flex-col gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2"
                       >
-                        <div className="flex items-start justify-between gap-1.5">
+                        <div className="flex items-start justify-between gap-2">
                           <span className="text-[13px] font-semibold text-sp-text min-w-0 leading-snug">
                             {sourceName}
                           </span>
@@ -1388,7 +1388,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                             aria-label={portalTitle}
                             title={`${portalTitle} (${src.url})`}
                             onClick={() => openExternalUrlSafe(src.url)}
-                            className="-mt-0.5 -mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
+                            className="-mt-1 -mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
                           >
                             <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                           </button>

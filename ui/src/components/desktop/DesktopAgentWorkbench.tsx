@@ -375,6 +375,7 @@ export interface DesktopAgentWorkbenchProps {
   onPointDraw?: (lat: number, lng: number) => void;
   mapLayerKey?: MapLayerKey;
   onMapLayerChange?: (key: MapLayerKey) => void;
+  tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   forcedSubscene?:
     | "plan-pending"
@@ -455,6 +456,12 @@ function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
     dark: "cartoDark",
     carto_dark: "cartoDark",
     深色: "cartoDark",
+    tianditu_terrain: "tiandituTerrain",
+    天地图地形: "tiandituTerrain",
+    eox_sentinel2: "eoxSentinel2",
+    eox_sentinel2_2024: "eoxSentinel2",
+    nasa_blue_marble: "nasaBlueMarble",
+    blue_marble: "nasaBlueMarble",
   };
   const mapped = aliasMap[lower];
   return mapped && isEnabledMapProvider(mapped) ? mapped : null;
@@ -584,6 +591,7 @@ export function DesktopAgentWorkbench({
   onPointDraw,
   mapLayerKey = "arcgisSatellite",
   onMapLayerChange,
+  tiandituToken = "",
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
 }: DesktopAgentWorkbenchProps) {
@@ -4289,6 +4297,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   bbox={workbenchAoi}
                   aoiBbox={workbenchAoi}
                   aoiGeometry={workingGeometry}
+                  tiandituToken={tiandituToken}
                   adminPreviewGeometry={adminBoundaryPreview?.geometry ?? null}
                   aoiName={aoiLabel}
                   geodataRasterOverlay={geodataRasterOverlay}

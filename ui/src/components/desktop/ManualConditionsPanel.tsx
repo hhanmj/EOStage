@@ -14,10 +14,12 @@ import {
   X,
   Layers,
   AlertTriangle,
+  ExternalLink,
   Square,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
+import { TIANDITU_TOKEN_CONSOLE_URL } from "@/lib/mapRuntimeCredentials";
 import {
   detectMissingComponentsFromError,
   type RequiredRuntimeComponentId,
@@ -37,7 +39,7 @@ import {
   buildYearBoundOptions,
   getDataSourceFilterSpec,
 } from "@/lib/dataSourceFilterContract";
-import type { AoiPreviewOk, Bbox } from "@/lib/bridge";
+import { openExternalUrl, type AoiPreviewOk, type Bbox } from "@/lib/bridge";
 import type { SourceDescriptor, SourceView } from "@/shell/api/types";
 import {
   initialGroupState,
@@ -712,6 +714,7 @@ export interface ManualConditionsPanelProps {
   onToggleAutoConvertEllipsoid?: () => void;
   orbitSourceType?: "current" | "local";
   onOrbitSourceTypeChange?: (type: "current" | "local") => void;
+  tiandituToken?: string;
   localSlcPath?: string;
   onChangeLocalSlcPath?: (path: string) => void;
   onPickLocalSlcPath?: () => void;
@@ -896,6 +899,7 @@ export function ManualConditionsPanel({
   onToggleAutoConvertEllipsoid,
   orbitSourceType = "current",
   onOrbitSourceTypeChange,
+  tiandituToken = "",
   localSlcPath = "",
   onChangeLocalSlcPath,
   onPickLocalSlcPath,
@@ -2492,16 +2496,22 @@ export function ManualConditionsPanel({
                               [
                                 "arcgis_satellite",
                                 "esri_wayback",
+                                "eox_sentinel2_2024",
+                                "nasa_blue_marble",
                                 "google_satellite",
                                 "google_hybrid",
                                 "gaode_satellite",
                                 "tianditu_satellite",
                                 "arcgis_topo",
                                 "opentopomap",
+                                "tianditu_terrain",
                                 "arcgis_street",
                                 "google_map",
                                 "gaode_map",
                                 "tianditu_vector",
+                                "tianditu_satellite_label",
+                                "tianditu_vector_label",
+                                "tianditu_terrain_label",
                                 "osm",
                                 "carto_light",
                                 "carto_dark",
@@ -2515,6 +2525,40 @@ export function ManualConditionsPanel({
                           aria-label={L.xyz.sourcePickerAria}
                         />
                       </div>
+
+                      {toolOptions.xyzTileSource.startsWith("tianditu") && tiandituToken.trim().length === 0 && (
+                        <div
+                          data-testid="xyz-tianditu-token-notice"
+                          className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-2.5 text-xs leading-snug text-sp-warning-text"
+                        >
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <span>{t("panels.map.tiandituSharedKeyNotice")} </span>
+                            <a
+                              href={TIANDITU_TOKEN_CONSOLE_URL}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                void openExternalUrl(TIANDITU_TOKEN_CONSOLE_URL).then((res) => {
+                                  if (!res?.ok && typeof window !== "undefined") {
+                                    window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                                  }
+                                }).catch(() => {
+                                  if (typeof window !== "undefined") {
+                                    window.open(TIANDITU_TOKEN_CONSOLE_URL, "_blank", "noopener,noreferrer");
+                                  }
+                                });
+                              }}
+                              className="inline-flex items-center gap-0.5 underline hover:opacity-80 cursor-pointer"
+                            >
+                              <span>{t("panels.map.tiandituApplyTokenLink")}</span>
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                          </div>
+                        </div>
+                      )}
 
                       {isWaybackSource && (
                         <WaybackPanel

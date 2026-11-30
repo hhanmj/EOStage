@@ -48,6 +48,9 @@ test("map provider contract keeps the enabled list and exact image origins bound
       "gaodeSatellite",
       "tiandituSatellite",
       "tiandituVector",
+      "tiandituTerrain",
+      "eoxSentinel2",
+      "nasaBlueMarble",
     ],
   );
   assert.equal(contract.providers.some((provider) => provider.key === "localFallback"), false);
@@ -83,6 +86,9 @@ test("the provider contract owns every Leaflet subdomain and exact resolved host
     gaodeSatellite: ["1", "2", "3", "4"],
     tiandituSatellite: ["0", "1", "2", "3", "4", "5", "6", "7"],
     tiandituVector: ["0", "1", "2", "3", "4", "5", "6", "7"],
+    tiandituTerrain: ["0", "1", "2", "3", "4", "5", "6", "7"],
+    eoxSentinel2: [],
+    nasaBlueMarble: [],
   };
 
   for (const provider of ENABLED_MAP_PROVIDERS) {

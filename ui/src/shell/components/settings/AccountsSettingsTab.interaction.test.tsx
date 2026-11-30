@@ -10,6 +10,7 @@ import { within, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { createAccountSettingsFixture } from "@/test-utils/account-settings-fixture";
+import { TIANDITU_TOKEN_UPDATED_EVENT } from "@/lib/mapRuntimeCredentials";
 import { NetworkProxySettingsTab } from "./NetworkProxySettingsTab";
 
 const hooks = registerHooks({
@@ -289,6 +290,77 @@ test("NetworkProxySettingsTab removes manual save button, auto-saves sanitized p
     assert.equal(savedPayloads[0]!.tianditu_token, "my-token");
     assert.ok(view.getByTestId("network-autosave-toast"));
   });
+});
+
+test("NetworkProxySettingsTab saves and clears Tianditu token, preserves other network settings, and toggles shared-key warning + event", async () => {
+  const fixture = createAccountSettingsFixture();
+  const savedPayloads: Record<string, unknown>[] = [];
+  let currentToken = "";
+  fixture.bridge.application.getNetworkSettings = async () => ({
+    ok: true,
+    proxy_enabled: true,
+    proxy_url: "http://127.0.0.1:7890",
+    cache_enabled: true,
+    cache_dir: "/tmp/eostage-cache",
+    cache_limit_mb: 2048,
+    asf_ssl_verify: false,
+    tianditu_token: currentToken,
+  });
+  fixture.bridge.application.saveNetworkSettings = async (settings) => {
+    const rec = settings as unknown as Record<string, unknown>;
+    savedPayloads.push(rec);
+    currentToken = String(rec.tianditu_token ?? "");
+    return { ok: true, settings };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const dispatchedTokens: string[] = [];
+  const onTokenUpdated = (event: Event) => {
+    const detail = (event as CustomEvent<{ token?: string }>).detail;
+    dispatchedTokens.push(String(detail?.token ?? ""));
+  };
+  window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
+
+  try {
+    const view = render(<NetworkProxySettingsTab />);
+
+    // Blank token initially shows shared-key warning notice
+    const notice = await view.findByTestId("network-tianditu-shared-notice");
+    assert.ok(notice !== null);
+
+    const input = view.getByTestId("network-tianditu-token-input") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "  personal-tdt-token-2026  " } });
+    fireEvent.click(view.getByTestId("network-tianditu-save-btn"));
+
+    await waitFor(() => {
+      assert.equal(savedPayloads.length, 1);
+      assert.equal("ok" in savedPayloads[0]!, false);
+      assert.equal(savedPayloads[0]!.tianditu_token, "personal-tdt-token-2026");
+      assert.equal(savedPayloads[0]!.proxy_enabled, true);
+      assert.equal(savedPayloads[0]!.proxy_url, "http://127.0.0.1:7890");
+      assert.equal(savedPayloads[0]!.cache_enabled, true);
+      assert.equal(savedPayloads[0]!.cache_dir, "/tmp/eostage-cache");
+      assert.equal(savedPayloads[0]!.cache_limit_mb, 2048);
+      assert.equal(savedPayloads[0]!.asf_ssl_verify, false);
+      assert.equal(view.queryByTestId("network-tianditu-shared-notice") === null, true);
+      const feedback = view.getByTestId("network-tianditu-feedback");
+      assert.ok(feedback !== null);
+      assert.match(feedback.textContent || "", /已保存|Saved/i);
+    });
+    assert.deepEqual(dispatchedTokens, ["personal-tdt-token-2026"]);
+
+    fireEvent.click(view.getByTestId("network-tianditu-clear-btn"));
+
+    await waitFor(() => {
+      assert.equal(savedPayloads.length, 2);
+      assert.equal(savedPayloads[1]!.tianditu_token, "");
+      assert.equal(savedPayloads[1]!.proxy_url, "http://127.0.0.1:7890");
+      assert.ok(view.queryByTestId("network-tianditu-shared-notice") !== null);
+    });
+    assert.deepEqual(dispatchedTokens, ["personal-tdt-token-2026", ""]);
+  } finally {
+    window.removeEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
+  }
 });
 
 test("GEE card auto-fills Project ID from pasted Service Account JSON when #gee-project-id is blank", async () => {

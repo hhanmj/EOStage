@@ -78,10 +78,16 @@ test("formatTileCount and formatXyzByteSize format KB, MB, and GB readably", () 
 });
 
 test("xyzTileEstimator enforces per-source maxZoom, 50k vs 200k limits, and JPEG 65535 px guard", () => {
+  assert.equal(getXyzSourceMaxZoom("nasa_blue_marble"), 8);
+  assert.equal(getXyzSourceMaxZoom("tianditu_terrain"), 14);
+  assert.equal(getXyzSourceMaxZoom("tianditu_terrain_label"), 14);
+  assert.equal(getXyzSourceMaxZoom("eox_sentinel2_2024"), 14);
   assert.equal(getXyzSourceMaxZoom("carto_light"), 16);
   assert.equal(getXyzSourceMaxZoom("opentopomap"), 17);
   assert.equal(getXyzSourceMaxZoom("tianditu_satellite"), 18);
   assert.equal(getXyzSourceMaxZoom("tianditu_vector"), 18);
+  assert.equal(getXyzSourceMaxZoom("tianditu_satellite_label"), 18);
+  assert.equal(getXyzSourceMaxZoom("tianditu_vector_label"), 18);
   assert.equal(getXyzSourceMaxZoom("gaode_satellite"), 18);
   assert.equal(getXyzSourceMaxZoom("osm"), 19);
   assert.equal(getXyzSourceMaxZoom("arcgis_topo"), 19);

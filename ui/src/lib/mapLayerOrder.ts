@@ -1,6 +1,7 @@
 export const MAP_TILE_Z_INDEX = {
   base: 0,
   imageAnnotation: 10,
+  terrainAnnotation: 15,
   vectorAnnotation: 20,
   preview: 30,
 } as const;
@@ -10,6 +11,7 @@ export const MAP_PREVIEW_PANE_Z_INDEX = 620;
 export type AnnotationOverlayPreference = {
   image: boolean;
   vector: boolean;
+  terrain: boolean;
 };
 
 export function effectiveAnnotationOverlays(
@@ -17,7 +19,7 @@ export function effectiveAnnotationOverlays(
   baseLayerContainsLabels: boolean,
 ): AnnotationOverlayPreference {
   if (!baseLayerContainsLabels) return { ...preference };
-  return { image: false, vector: false };
+  return { image: false, vector: false, terrain: false };
 }
 
 export type MapSummaryBbox = {

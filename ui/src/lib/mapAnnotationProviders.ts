@@ -3,10 +3,14 @@ import contract from "../../../contracts/map-providers.v1.json" with { type: "js
 export const MAP_ANNOTATION_PROVIDER_KEYS = [
   "tiandituImageLabels",
   "tiandituVectorLabels",
+  "tiandituTerrainLabels",
 ] as const;
 
 export type MapAnnotationProviderKey = (typeof MAP_ANNOTATION_PROVIDER_KEYS)[number];
-export type MapAnnotationZIndexRole = "imageAnnotation" | "vectorAnnotation";
+export type MapAnnotationZIndexRole =
+  | "imageAnnotation"
+  | "vectorAnnotation"
+  | "terrainAnnotation";
 
 export type MapAnnotationProviderDefinition = {
   key: MapAnnotationProviderKey;
@@ -17,10 +21,11 @@ export type MapAnnotationProviderDefinition = {
   requires_token: boolean;
   enabled_in_preview: boolean;
   production_available: boolean;
-  layer: "cia" | "cva";
-  source_key: "cia_w" | "cva_w";
+  layer: "cia" | "cva" | "cta";
+  source_key: "cia_w" | "cva_w" | "cta_w";
   csp_origins: string[];
   z_index_role: MapAnnotationZIndexRole;
+  max_zoom?: number;
   attribution: string;
 };
 

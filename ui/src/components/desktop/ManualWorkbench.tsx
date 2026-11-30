@@ -256,6 +256,7 @@ export interface ManualWorkbenchProps {
   onPointDraw: (lat: number, lng: number) => void;
   mapLayerKey: MapLayerKey;
   onLayerChange: (layer: MapLayerKey) => void;
+  tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
@@ -400,6 +401,7 @@ export function ManualWorkbench({
   onPointDraw,
   mapLayerKey,
   onLayerChange,
+  tiandituToken = "",
   onOpenTileDownloadWorkbench,
   geodataRasterOverlay = null,
   onPreviewWaybackOverlay,
@@ -1130,6 +1132,7 @@ export function ManualWorkbench({
       onVectorAoiImported={onImportVectorSuccess}
       layerKey={mapLayerKey}
       onLayerChange={onLayerChange}
+      tiandituToken={tiandituToken}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       topControls={
         <>
@@ -1250,6 +1253,7 @@ export function ManualWorkbench({
         onToggleAutoConvertEllipsoid={onToggleAutoConvertEllipsoid}
         orbitSourceType={orbitSourceType}
         onOrbitSourceTypeChange={onOrbitSourceTypeChange}
+        tiandituToken={tiandituToken}
         localSlcPath={localSlcPath}
         onChangeLocalSlcPath={onChangeLocalSlcPath}
         onPickLocalSlcPath={onPickLocalSlcPath}

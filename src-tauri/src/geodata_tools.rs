@@ -1536,13 +1536,44 @@ pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
         return 20;
     }
     match source_key.trim().to_ascii_lowercase().as_str() {
+        "nasa_blue_marble" | "nasabluemarble" | "blue_marble" => 8,
+        "tianditu_terrain"
+        | "tiandituterrain"
+        | "tianditu_ter"
+        | "tianditu_terrain_label"
+        | "tiandituterrainlabel"
+        | "tianditu_cta"
+        | "eox_sentinel2_2024"
+        | "eoxsentinel22024"
+        | "eox_sentinel2"
+        | "s2cloudless" => 14,
         "esri_wayback" => 20,
         "carto_light" | "cartolight" | "carto_dark" | "cartodark" => 16,
         "opentopomap" | "opentopo" => 17,
-        "tianditu_satellite" | "tianditusatellite" | "tianditu_img" | "tianditu_vector"
-        | "tiandituvector" | "tianditu_vec" | "gaode_satellite" | "gaodesatellite"
-        | "gaode_sat" | "gaode" | "autonavi_satellite" | "amap_satellite" | "amap"
-        | "gaode_map" | "gaodemap" | "gaode_vector" | "gaode_vec" | "autonavi_vector"
+        "tianditu_satellite"
+        | "tianditusatellite"
+        | "tianditu_img"
+        | "tianditu_satellite_label"
+        | "tianditusatellitelabel"
+        | "tianditu_cia"
+        | "tianditu_vector"
+        | "tiandituvector"
+        | "tianditu_vec"
+        | "tianditu_vector_label"
+        | "tiandituvectorlabel"
+        | "tianditu_cva"
+        | "gaode_satellite"
+        | "gaodesatellite"
+        | "gaode_sat"
+        | "gaode"
+        | "autonavi_satellite"
+        | "amap_satellite"
+        | "amap"
+        | "gaode_map"
+        | "gaodemap"
+        | "gaode_vector"
+        | "gaode_vec"
+        | "autonavi_vector"
         | "amap_vector" => 18,
         "osm" | "openstreetmap" | "arcgis_topo" | "arcgistopo" | "esri_topo" | "arcgis_street"
         | "arcgisstreet" | "esri_street" => 19,
@@ -1699,8 +1730,11 @@ pub(crate) fn build_xyz_tile_url(
     if let Some(version_id) = wayback::parse_wayback_version_id(source_key) {
         return wayback::wayback_tile_url(version_id, z, x, y);
     }
-    if (source_key == "custom" || source_key == "custom_xyz" || source_key == "custom_tms")
-        && !custom_url_template.is_empty()
+    let normalized_key = source_key.trim().to_ascii_lowercase();
+    if matches!(
+        normalized_key.as_str(),
+        "custom" | "custom_xyz" | "custom_tms"
+    ) && !custom_url_template.is_empty()
     {
         let tms_y = (1u64 << z.min(28))
             .saturating_sub(1)
@@ -1726,7 +1760,7 @@ pub(crate) fn build_xyz_tile_url(
             .replace("{Y}", &y.to_string())
             .replace("{s}", &sub);
     }
-    match source_key {
+    match normalized_key.as_str() {
         "arcgis_satellite" | "arcgissatellite" | "esri_satellite" | "esri" => {
             format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -1740,6 +1774,16 @@ pub(crate) fn build_xyz_tile_url(
         "arcgis_street" | "arcgisstreet" | "esri_street" => {
             format!(
                 "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
+            )
+        }
+        "eox_sentinel2_2024" | "eox_sentinel2" | "eoxsentinel2" => {
+            format!(
+                "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg"
+            )
+        }
+        "nasa_blue_marble" | "nasabluemarble" | "blue_marble" => {
+            format!(
+                "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_ShadedRelief_Bathymetry/default/GoogleMapsCompatible_Level8/{z}/{y}/{x}.jpg"
             )
         }
         "opentopomap" | "opentopo" => {
@@ -1756,13 +1800,16 @@ pub(crate) fn build_xyz_tile_url(
             )
         }
         "google_satellite" | "googlesatellite" | "google_sat" | "google" => {
-            format!("https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}")
+            let sub = (x + y) % 4;
+            format!("https://mt{sub}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}")
         }
         "google_hybrid" | "googlehybrid" => {
-            format!("https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}")
+            let sub = (x + y) % 4;
+            format!("https://mt{sub}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}")
         }
         "google_map" | "googlemap" | "google_roadmap" => {
-            format!("https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}")
+            let sub = (x + y) % 4;
+            format!("https://mt{sub}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}")
         }
         "gaode_satellite" | "gaodesatellite" | "gaode_sat" | "gaode" | "autonavi_satellite"
         | "amap_satellite" | "amap" => {
@@ -1788,6 +1835,37 @@ pub(crate) fn build_xyz_tile_url(
             let tk = percent_encode_query_component(tianditu_token);
             format!(
                 "https://t{sub}.tianditu.gov.cn/vec_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=vec&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            )
+        }
+        "tianditu_terrain" | "tiandituterrain" | "tianditu_ter" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            format!(
+                "https://t{sub}.tianditu.gov.cn/ter_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=ter&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            )
+        }
+        "tianditu_satellite_label"
+        | "tianditu_satellite_labels"
+        | "tianditu_image_label"
+        | "tianditu_cia" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            format!(
+                "https://t{sub}.tianditu.gov.cn/cia_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cia&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            )
+        }
+        "tianditu_vector_label" | "tianditu_vector_labels" | "tianditu_cva" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            format!(
+                "https://t{sub}.tianditu.gov.cn/cva_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cva&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
+            )
+        }
+        "tianditu_terrain_label" | "tianditu_terrain_labels" | "tianditu_cta" => {
+            let sub = (x + y) % 8;
+            let tk = percent_encode_query_component(tianditu_token);
+            format!(
+                "https://t{sub}.tianditu.gov.cn/cta_w/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=cta&STYLE=default&TILEMATRIXSET=w&FORMAT=tiles&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&tk={tk}"
             )
         }
         "osm" | "openstreetmap" => {
@@ -7420,11 +7498,12 @@ fn build_ssrf_guarded_hop_client(
         return Err("SSRF_REJECTED_CREDENTIALS_IN_URL".to_owned());
     }
     if !is_loopback_test {
+        let safe_url = redact_tile_url_secrets(url_str);
         if parsed_url.scheme() != "https" {
-            return Err(format!("SSRF_REJECTED_NON_HTTPS_URL: {url_str}"));
+            return Err(format!("SSRF_REJECTED_NON_HTTPS_URL: {safe_url}"));
         }
         if parsed_url.port().is_some_and(|p| p != 443) {
-            return Err(format!("SSRF_REJECTED_NONSTANDARD_PORT: {url_str}"));
+            return Err(format!("SSRF_REJECTED_NONSTANDARD_PORT: {safe_url}"));
         }
         if let Some(allow_fn) = host_allowlist_fn {
             if !allow_fn(&host) {
@@ -9143,8 +9222,12 @@ pub fn execute_open_geodata_query_with_progress(
             }
             let sample_tile_url =
                 build_xyz_tile_url(&source_key, &custom_url_template, primary_zoom, x_min, y_min, &tianditu_token);
-            let sample_parsed = reqwest::Url::parse(&sample_tile_url)
-                .map_err(|e| format!("XYZ_INVALID_URL_TEMPLATE ({sample_tile_url}): {e}"))?;
+            let sample_parsed = reqwest::Url::parse(&sample_tile_url).map_err(|e| {
+                format!(
+                    "XYZ_INVALID_URL_TEMPLATE ({}): {e}",
+                    redact_tile_url_secrets(&sample_tile_url)
+                )
+            })?;
             if !(cfg!(debug_assertions) && is_configured_debug_loopback_url(app_data_dir, &sample_tile_url)) {
                 let (chk_client, _, _) = build_ssrf_guarded_hop_client(
                     app_data_dir,
@@ -9219,6 +9302,12 @@ pub fn execute_open_geodata_query_with_progress(
                 || source_key.contains("google_map")
                 || source_key.contains("tianditu_vec")
                 || source_key == "tiandituvector"
+                || source_key.ends_with("_label")
+                || source_key.ends_with("_labels")
+                || matches!(
+                    source_key.as_str(),
+                    "tianditu_cia" | "tianditu_cva" | "tianditu_cta" | "tianditu_image_label"
+                )
                 || (matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms")
                     && custom_url_template.to_ascii_lowercase().contains(".png"))
             {
@@ -23876,11 +23965,17 @@ files = [\n\
 
     #[test]
     fn unit_xyz_source_max_zoom_tianditu_routing_and_redaction() {
+        assert_eq!(xyz_source_max_zoom("nasa_blue_marble"), 8);
+        assert_eq!(xyz_source_max_zoom("tianditu_terrain"), 14);
+        assert_eq!(xyz_source_max_zoom("tianditu_terrain_label"), 14);
+        assert_eq!(xyz_source_max_zoom("eox_sentinel2_2024"), 14);
         assert_eq!(xyz_source_max_zoom("carto_light"), 16);
         assert_eq!(xyz_source_max_zoom("carto_dark"), 16);
         assert_eq!(xyz_source_max_zoom("opentopomap"), 17);
         assert_eq!(xyz_source_max_zoom("tianditu_satellite"), 18);
         assert_eq!(xyz_source_max_zoom("tianditu_vector"), 18);
+        assert_eq!(xyz_source_max_zoom("tianditu_satellite_label"), 18);
+        assert_eq!(xyz_source_max_zoom("tianditu_vector_label"), 18);
         assert_eq!(xyz_source_max_zoom("gaode_satellite"), 18);
         assert_eq!(xyz_source_max_zoom("gaode_map"), 18);
         assert_eq!(xyz_source_max_zoom("osm"), 19);
@@ -23906,6 +24001,48 @@ files = [\n\
         assert!(vec_url.contains("tianditu.gov.cn/vec_w/wmts"));
         assert!(vec_url.contains("LAYER=vec"));
         assert!(!vec_url.contains("openstreetmap.org"));
+
+        let ter_url = build_xyz_tile_url("tianditu_terrain", "", 10, 845, 416, "my_secret");
+        assert!(ter_url.contains("tianditu.gov.cn/ter_w/wmts"));
+        assert!(ter_url.contains("LAYER=ter"));
+        assert_eq!(
+            redact_tile_url_secrets(&ter_url).contains("my_secret"),
+            false
+        );
+
+        let cta_url = build_xyz_tile_url("tianditu_terrain_label", "", 10, 845, 416, "my_secret");
+        assert!(cta_url.contains("tianditu.gov.cn/cta_w/wmts"));
+        assert!(cta_url.contains("LAYER=cta"));
+
+        let cia_url = build_xyz_tile_url("tianditu_satellite_label", "", 10, 845, 416, "my_secret");
+        assert!(cia_url.contains("tianditu.gov.cn/cia_w/wmts"));
+        assert!(cia_url.contains("LAYER=cia"));
+
+        let cva_url = build_xyz_tile_url("tianditu_vector_label", "", 10, 845, 416, "my_secret");
+        assert!(cva_url.contains("tianditu.gov.cn/cva_w/wmts"));
+        assert!(cva_url.contains("LAYER=cva"));
+
+        let eox_url = build_xyz_tile_url("eox_sentinel2_2024", "", 6, 52, 26, "");
+        assert_eq!(
+            eox_url,
+            "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/6/26/52.jpg"
+        );
+
+        let nasa_url = build_xyz_tile_url("nasa_blue_marble", "", 5, 26, 12, "");
+        assert_eq!(
+            nasa_url,
+            "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/BlueMarble_ShadedRelief_Bathymetry/default/GoogleMapsCompatible_Level8/5/12/26.jpg"
+        );
+
+        // Google rotates across mt0..mt3
+        assert!(build_xyz_tile_url("google_satellite", "", 12, 0, 0, "")
+            .starts_with("https://mt0.google.com/"));
+        assert!(build_xyz_tile_url("google_satellite", "", 12, 1, 0, "")
+            .starts_with("https://mt1.google.com/"));
+        assert!(build_xyz_tile_url("google_hybrid", "", 12, 2, 0, "")
+            .starts_with("https://mt2.google.com/"));
+        assert!(build_xyz_tile_url("google_map", "", 12, 3, 0, "")
+            .starts_with("https://mt3.google.com/"));
 
         let redacted = redact_tile_url_secrets(&sat_url);
         assert!(redacted.contains("tk=[REDACTED]"));
@@ -23964,6 +24101,93 @@ files = [\n\
         assert!(
             !tdt_out.exists(),
             "output_dir must not be created on invalid zoom"
+        );
+
+        // 1b. New sources enforce exact maxZoom and missing-token gate before touching output_dir
+        let nasa_out = dir.join("nasa_z9_should_not_exist");
+        let err_nasa = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(
+                    "nasa_blue_marble:9:mosaic:gtiff:DEFLATE:nopyramids:wgs84".to_owned(),
+                ),
+                bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                output_path: Some(nasa_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("nasa_blue_marble:9 must fail explicitly");
+        assert!(
+            err_nasa.contains("XYZ_ZOOM_OUT_OF_RANGE"),
+            "got: {err_nasa}"
+        );
+        assert!(
+            !nasa_out.exists(),
+            "nasa output_dir must not exist on rejection"
+        );
+
+        let eox_out = dir.join("eox_z15_should_not_exist");
+        let err_eox = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(
+                    "eox_sentinel2_2024:15:mosaic:gtiff:DEFLATE:nopyramids:wgs84".to_owned(),
+                ),
+                bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                output_path: Some(eox_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("eox_sentinel2_2024:15 must fail explicitly");
+        assert!(err_eox.contains("XYZ_ZOOM_OUT_OF_RANGE"), "got: {err_eox}");
+        assert!(
+            !eox_out.exists(),
+            "eox output_dir must not exist on rejection"
+        );
+
+        let ter_out = dir.join("ter_z15_should_not_exist");
+        let err_ter = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(
+                    "tianditu_terrain:15:mosaic:gtiff:DEFLATE:nopyramids:wgs84".to_owned(),
+                ),
+                bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                output_path: Some(ter_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("tianditu_terrain:15 must fail explicitly");
+        assert!(err_ter.contains("XYZ_ZOOM_OUT_OF_RANGE"), "got: {err_ter}");
+        assert!(
+            !ter_out.exists(),
+            "terrain output_dir must not exist on rejection"
+        );
+
+        let cta_out = dir.join("cta_missing_tk_should_not_exist");
+        let err_cta = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(
+                    "tianditu_terrain_label:10:nomosaic:zip:DEFLATE:nopyramids:wgs84".to_owned(),
+                ),
+                bbox: Some([117.27, 31.85, 117.28, 31.86]),
+                output_path: Some(cta_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("tianditu_terrain_label without personal token must fail explicitly");
+        assert!(
+            err_cta.contains("TIANDITU_TOKEN_REQUIRED"),
+            "got: {err_cta}"
+        );
+        assert!(
+            !cta_out.exists(),
+            "cta output_dir must not exist on missing token rejection"
         );
 
         // 2. OSM Z20 via req.zooms exceeds Z19 maxZoom

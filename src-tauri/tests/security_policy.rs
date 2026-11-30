@@ -148,6 +148,9 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             "gaodeSatellite",
             "tiandituSatellite",
             "tiandituVector",
+            "tiandituTerrain",
+            "eoxSentinel2",
+            "nasaBlueMarble",
         ])
     );
     assert_eq!(contract["default_provider_key"], "arcgisSatellite");
@@ -210,7 +213,11 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             .iter()
             .map(|overlay| overlay["key"].as_str().unwrap().to_owned())
             .collect::<BTreeSet<_>>(),
-        expected_strings(&["tiandituImageLabels", "tiandituVectorLabels"])
+        expected_strings(&[
+            "tiandituImageLabels",
+            "tiandituVectorLabels",
+            "tiandituTerrainLabels",
+        ])
     );
     for overlay in overlays {
         for field in [
