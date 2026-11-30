@@ -271,3 +271,44 @@ test("SettingsModal General Settings hosts the auto-download & install updates s
   assert.equal(autoSwitch.getAttribute("aria-checked"), "false");
   assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "0");
 });
+
+test("AboutEOStageModal renders one-click download button when an update is found and closes to start update", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+
+  const startedUpdates: string[] = [];
+  let closed = 0;
+  const mockResult = {
+    current_version: "0.1.0-beta.1",
+    latest_version: "v0.2.0-beta.1",
+    has_update: true,
+    release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0-beta.1",
+    release_notes: "Highlights",
+    checked_at: "2026-11-30T09:00:00Z",
+    status: "update_available",
+    message_zh: "发现新版本 v0.2.0-beta.1",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <AboutEOStageModal
+        open={true}
+        onClose={() => {
+          closed += 1;
+        }}
+        onCheckAppUpdate={async () => mockResult}
+        onStartUpdate={(res) => {
+          startedUpdates.push(String(res.latest_version ?? ""));
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByTestId("about-check-update-btn"));
+  const downloadBtn = await view.findByTestId("about-download-update-btn");
+  assert.ok(downloadBtn !== null);
+
+  fireEvent.click(downloadBtn);
+  assert.equal(closed, 1);
+  assert.deepEqual(startedUpdates, ["v0.2.0-beta.1"]);
+});

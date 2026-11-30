@@ -110,9 +110,13 @@ export function AppUpdateDialog({
         setLocalDownloading(standaloneDownloadInFlight);
         setLocalStatusMessage(null);
       }
-      downloadGenRef.current += 1;
+      if (!standaloneDownloadInFlight) {
+        downloadGenRef.current += 1;
+      }
     } else {
-      downloadGenRef.current += 1;
+      if (!standaloneDownloadInFlight) {
+        downloadGenRef.current += 1;
+      }
       if (!isControlledDownload) {
         setLocalDownloading(standaloneDownloadInFlight);
         setLocalStatusMessage(null);
@@ -125,14 +129,12 @@ export function AppUpdateDialog({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (!effectiveDownloading) {
-          onClose();
-        }
+        onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, effectiveDownloading]);
+  }, [open, onClose]);
 
   if (!open || !activeSnapshot) return null;
 
@@ -153,7 +155,6 @@ export function AppUpdateDialog({
   };
 
   const handleCloseSafe = () => {
-    if (effectiveDownloading) return;
     onClose();
   };
 
@@ -219,7 +220,7 @@ export function AppUpdateDialog({
 
   return (
     <ModalOverlay
-      closeOnBackdropClick={!effectiveDownloading}
+      closeOnBackdropClick={true}
       onClose={handleCloseSafe}
       role="dialog"
       aria-modal={true}
@@ -236,9 +237,8 @@ export function AppUpdateDialog({
           type="button"
           data-testid="update-dialog-close-btn"
           aria-label={t("shell.about.closeAria")}
-          disabled={effectiveDownloading}
           onClick={handleCloseSafe}
-          className="absolute right-3.5 top-3.5 flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          className="absolute right-3.5 top-3.5 flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
         >
           <X className="h-4 w-4" />
         </button>
@@ -316,10 +316,9 @@ export function AppUpdateDialog({
               type="button"
               data-testid="update-dialog-later-btn"
               onClick={handleCloseSafe}
-              disabled={effectiveDownloading}
-              className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap disabled:opacity-50"
+              className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap"
             >
-              {t("shell.appUpdate.laterBtn")}
+              {effectiveDownloading ? t("shell.appUpdate.backgroundBtn") : t("shell.appUpdate.laterBtn")}
             </button>
             <button
               type="button"

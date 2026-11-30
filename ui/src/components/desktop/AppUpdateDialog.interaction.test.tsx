@@ -190,35 +190,42 @@ test("AppUpdateDialog enforces single-flight close/reopen protection, z-[2600] o
   fireEvent.click(view.getByTestId("update-dialog-download-btn"));
   await waitFor(() => assert.equal(calls, 1));
 
-  // While downloading, backdrop click / Escape / X / Later must all be blocked cleanly
-  fireEvent.click(overlay);
-  fireEvent.keyDown(window, { key: "Escape" });
-  fireEvent.click(view.getByTestId("update-dialog-close-btn"));
-  fireEvent.click(view.getByTestId("update-dialog-later-btn"));
-  assert.equal(closedCount, 0);
+  try {
+    // While downloading, secondary button changes to "Hide to background" and Escape / X / Hide / settled backdrop all close cleanly without spawning duplicate downloads
+    const skipBtn = view.getByTestId("update-dialog-skip-btn") as HTMLButtonElement;
+    const laterBtn = view.getByTestId("update-dialog-later-btn") as HTMLButtonElement;
+    const closeBtn = view.getByTestId("update-dialog-close-btn") as HTMLButtonElement;
+    assert.equal(skipBtn.disabled, true);
+    assert.equal(laterBtn.disabled, false);
+    assert.equal(closeBtn.disabled, false);
+    assert.equal(laterBtn.textContent, "Hide to background");
 
-  // Second click cannot spawn a concurrent installer download
-  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
-  assert.equal(calls, 1);
+    await new Promise((r) => setTimeout(r, 270));
+    fireEvent.click(overlay);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(closeBtn);
+    fireEvent.click(laterBtn);
+    assert.equal(closedCount, 4);
 
-  await act(async () => {
-    resolveDownload({
-      downloaded_path: "/tmp/updates/0.2.0.dmg",
-      sha256: "a".repeat(64),
-      size_bytes: 52_000_000,
-      launched: true,
-      install_strategy: "macos_installer",
-      message_zh: "CHINESE_SHOULD_NOT_APPEAR_IN_EN",
+    // Second click while in-flight cannot spawn a concurrent installer download
+    fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+    assert.equal(calls, 1);
+  } finally {
+    await act(async () => {
+      resolveDownload({
+        downloaded_path: "/tmp/updates/0.2.0.dmg",
+        sha256: "a".repeat(64),
+        size_bytes: 52_000_000,
+        launched: true,
+        install_strategy: "macos_installer",
+        message_zh: "CHINESE_SHOULD_NOT_APPEAR_IN_EN",
+      });
     });
-  });
+  }
 
   const statusEl = await waitFor(() => view.getByTestId("update-dialog-status"));
   assert.ok(!statusEl.textContent?.includes("CHINESE_SHOULD_NOT_APPEAR_IN_EN"));
   assert.ok(statusEl.textContent?.includes("Installer verified and launched"));
-
-  // Once settled, Escape / Close works again
-  fireEvent.keyDown(window, { key: "Escape" });
-  assert.equal(closedCount, 1);
 });
 
 test("AppUpdateDialog freezes update metadata snapshot when props change while open and falls back to release URL without verified digest", async () => {

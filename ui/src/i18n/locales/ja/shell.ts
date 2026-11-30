@@ -894,6 +894,7 @@ export const shell: Messages["shell"] = {
     autoInstallLabel: "今後自動的にアップデートをダウンロードしてインストールする",
     skipVersionBtn: "このバージョンをスキップ",
     laterBtn: "後で",
+    backgroundBtn: "バックグラウンドで続行",
     downloadUpdateBtn: "アップデートをダウンロード",
     downloadingBtn: "ダウンロード・検証中…",
     downloadFailed: "インストーラーのダウンロードまたは起動に失敗しました。リリースページをお試しください。",

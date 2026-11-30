@@ -892,6 +892,7 @@ export const shell = {
     autoInstallLabel: "以后自动下载并安装更新",
     skipVersionBtn: "跳过此版本",
     laterBtn: "稍后",
+    backgroundBtn: "后台下载",
     downloadUpdateBtn: "下载更新",
     downloadingBtn: "正在下载校验…",
     downloadFailed: "下载或启动安装程序失败，请尝试前往发布页手动下载。",

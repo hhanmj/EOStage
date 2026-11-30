@@ -894,6 +894,7 @@ export const shell: Messages["shell"] = {
     autoInstallLabel: "Download and install updates automatically in the future",
     skipVersionBtn: "Skip This Version",
     laterBtn: "Later",
+    backgroundBtn: "Hide to background",
     downloadUpdateBtn: "Download Update",
     downloadingBtn: "Downloading & Verifying...",
     downloadFailed: "Failed to download or launch the installer. Try opening the release page instead.",

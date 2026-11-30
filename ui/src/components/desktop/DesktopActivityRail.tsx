@@ -100,6 +100,7 @@ export interface DesktopActivityRailProps {
     | null
   >;
   onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
+  onStartAppUpdate?: (result: AppUpdateCheckResultView) => void;
   accountStatus?: EOStageAccountStatus | null;
   onOpenLogin?: () => void;
   onOpenBilling?: (tab?: "balance" | "usage") => void;
@@ -225,6 +226,7 @@ export function DesktopActivityRail({
   onReplayWelcome,
   onCheckAppUpdate,
   onUpdateChecked,
+  onStartAppUpdate,
   accountStatus,
   onOpenLogin,
   onOpenBilling,
@@ -1920,6 +1922,7 @@ export function DesktopActivityRail({
         onReplayWelcome={onReplayWelcome}
         onCheckAppUpdate={onCheckAppUpdate}
         onUpdateChecked={onUpdateChecked}
+        onStartUpdate={onStartAppUpdate}
       />
       <NotificationPopover
         open={inboxOpen}

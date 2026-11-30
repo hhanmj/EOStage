@@ -10236,6 +10236,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             setLatestUpdateResult(res);
             writeLastUpdateCheckAt(Date.now());
           }}
+          onStartAppUpdate={(res) => {
+            setLatestUpdateResult(res);
+            setSkippedUpdateVersion(null);
+            writeSkippedUpdateVersion(null);
+            setUpdateDialogOpen(true);
+            if (canInstallInApp(res)) {
+              void startAppUpdateInstall(res);
+            }
+          }}
         />
 
         {/* 内容区（浮起式四圆角纯白主画布 + 左侧层叠边缘阴影） */}

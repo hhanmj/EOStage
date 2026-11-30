@@ -403,6 +403,12 @@ export function DesktopHarness({
           open={aboutModalOpen}
           onClose={() => setAboutModalOpen(false)}
           onCheckAppUpdate={async () => sampleAvailableUpdate}
+          onStartUpdate={() => {
+            setSkippedDemoVersion(null);
+            setAboutModalOpen(false);
+            setUpdateFlowMode("downloading");
+            setUpdateDialogOpen(true);
+          }}
         />
 
         <SettingsModal

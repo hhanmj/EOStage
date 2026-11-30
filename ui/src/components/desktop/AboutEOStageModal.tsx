@@ -31,6 +31,7 @@ export interface AboutEOStageModalProps {
     AppUpdateCheckResultView | CoordinatedUpdateCheckOutcome | null
   >;
   onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
+  onStartUpdate?: (result: AppUpdateCheckResultView) => void;
 }
 
 type LegalDocView = "about" | "terms" | "privacy" | "contact";
@@ -40,6 +41,7 @@ interface UpdateCheckState {
   message?: string;
   latestVersion?: string | null;
   releaseUrl?: string | null;
+  updateResult?: AppUpdateCheckResultView | null;
 }
 
 function GitHubCatOutlineIcon({ className }: { className?: string }) {
@@ -67,6 +69,7 @@ export function AboutEOStageModal({
   onReplayWelcome,
   onCheckAppUpdate,
   onUpdateChecked,
+  onStartUpdate,
 }: AboutEOStageModalProps) {
   const { t, locale } = useI18n();
   const [appVersion, setAppVersion] = useState("0.1.0-beta.1");
@@ -173,6 +176,7 @@ export function AboutEOStageModal({
         message: locale === "zh-CN" && res.message_zh ? res.message_zh : localizedFallback,
         latestVersion: res.latest_version,
         releaseUrl: res.release_url,
+        updateResult: res,
       });
     } catch {
       if (!modalMountedRef.current || checkGenRef.current !== gen) return;
@@ -307,19 +311,40 @@ export function AboutEOStageModal({
                   className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2 text-xs text-sp-text-secondary"
                 >
                   <span>{updateState.message}</span>
-                  {updateState.releaseUrl &&
-                    (updateState.status === "update_available" ||
-                      updateState.status === "no_release" ||
-                      updateState.status === "offline_error") && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {updateState.status === "update_available" && updateState.updateResult && (onStartUpdate || updateState.releaseUrl) && (
                       <button
                         type="button"
-                        onClick={() => void openExternalUrl(updateState.releaseUrl!)}
-                        className="inline-flex items-center gap-1 font-medium text-sp-text hover:underline cursor-pointer"
+                        data-testid="about-download-update-btn"
+                        onClick={() => {
+                          if (onStartUpdate && updateState.updateResult) {
+                            onClose();
+                            onStartUpdate(updateState.updateResult);
+                            return;
+                          }
+                          if (updateState.releaseUrl) {
+                            void openExternalUrl(updateState.releaseUrl);
+                          }
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
                       >
-                        <span>{t("shell.about.openReleasePage")}</span>
-                        <ExternalLink className="h-3 w-3" />
+                        {t("shell.appUpdate.downloadUpdateBtn")}
                       </button>
                     )}
+                    {updateState.releaseUrl &&
+                      (updateState.status === "update_available" ||
+                        updateState.status === "no_release" ||
+                        updateState.status === "offline_error") && (
+                        <button
+                          type="button"
+                          onClick={() => void openExternalUrl(updateState.releaseUrl!)}
+                          className="inline-flex items-center gap-1 font-medium text-sp-text hover:underline cursor-pointer"
+                        >
+                          <span>{t("shell.about.openReleasePage")}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                      )}
+                  </div>
                 </div>
               )}
 
