@@ -982,7 +982,12 @@ where
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_scutil_proxy_for_host(raw: &str, host: &str, port: u16) -> Option<String> {
+fn parse_macos_scutil_proxy_for_host(
+    raw: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Option<String> {
     let mut http_enable = false;
     let mut http_host = String::new();
     let mut http_port = String::new();
@@ -1029,13 +1034,101 @@ fn parse_macos_scutil_proxy_for_host(raw: &str, host: &str, port: u16) -> Option
     if !exceptions.is_empty() && matches_geodata_no_proxy(&exceptions.join(","), host, port) {
         return None;
     }
-    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
-        return Some(format!("http://{https_host}:{https_port}"));
+    if scheme.eq_ignore_ascii_case("https") {
+        if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+            return Some(format!("http://{https_host}:{https_port}"));
+        }
+        return None;
     }
-    if http_enable && !http_host.is_empty() && !http_port.is_empty() {
-        return Some(format!("http://{http_host}:{http_port}"));
+    if scheme.eq_ignore_ascii_case("http") {
+        if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+            return Some(format!("http://{http_host}:{http_port}"));
+        }
+        return None;
     }
     None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len()
+            && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase())
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn matches_windows_proxy_override(override_raw: &str, scheme: &str, host: &str, port: u16) -> bool {
+    let clean_host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return false;
+    }
+    let clean_scheme = scheme.trim().to_ascii_lowercase();
+    for raw_entry in override_raw.split(';') {
+        let token = raw_entry.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "<local>" {
+            if (!clean_host.contains('.') && !clean_host.contains(':'))
+                || clean_host == "localhost"
+                || clean_host == "127.0.0.1"
+                || clean_host == "::1"
+            {
+                return true;
+            }
+            continue;
+        }
+        let rest = if let Some((pat_scheme, after)) = token.split_once("://") {
+            if !wildcard_match_ascii(pat_scheme, &clean_scheme) {
+                continue;
+            }
+            after
+        } else {
+            token.as_str()
+        };
+        let (pat_host, pat_port) = if let Some((h, p)) = rest.rsplit_once(':') {
+            if let Ok(parsed_port) = p.parse::<u16>() {
+                (h.trim_matches(['[', ']']), Some(parsed_port))
+            } else {
+                (rest.trim_matches(['[', ']']), None)
+            }
+        } else {
+            (rest.trim_matches(['[', ']']), None)
+        };
+        if let Some(pp) = pat_port {
+            if pp != port {
+                continue;
+            }
+        }
+        if !pat_host.is_empty() && wildcard_match_ascii(pat_host, &clean_host) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1069,11 +1162,10 @@ fn parse_windows_registry_proxy_for_url(
     if !enabled || server.is_empty() {
         return None;
     }
-    if !override_raw.trim().is_empty() {
-        let normalized = override_raw.replace("<local>", "localhost,127.0.0.1,::1");
-        if matches_geodata_no_proxy(&normalized, host, port) {
-            return None;
-        }
+    if !override_raw.trim().is_empty()
+        && matches_windows_proxy_override(&override_raw, scheme, host, port)
+    {
+        return None;
     }
     if !server.contains('=') {
         let lower = server.to_ascii_lowercase();
@@ -1095,20 +1187,20 @@ fn parse_windows_registry_proxy_for_url(
             }
         }
     }
-    let order = if scheme.eq_ignore_ascii_case("https") {
-        ["https", "http"]
+    let want_key = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
     } else {
-        ["http", "https"]
+        return None;
     };
-    for k in order {
-        if let Some(addr) = map.get(k) {
-            let lower = addr.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                return Some(addr.clone());
-            }
-            if !lower.contains("://") {
-                return Some(format!("http://{addr}"));
-            }
+    if let Some(addr) = map.get(want_key) {
+        let lower = addr.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(addr.clone());
+        }
+        if !lower.contains("://") {
+            return Some(format!("http://{addr}"));
         }
     }
     None
@@ -1117,14 +1209,13 @@ fn parse_windows_registry_proxy_for_url(
 fn resolve_os_system_proxy_for_url(scheme: &str, host: &str, port: u16) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = scheme;
         let out = std::process::Command::new("/usr/sbin/scutil")
             .arg("--proxy")
             .output()
             .ok()
             .filter(|o| o.status.success())?;
         let txt = String::from_utf8(out.stdout).ok()?;
-        parse_macos_scutil_proxy_for_host(&txt, host, port)
+        parse_macos_scutil_proxy_for_host(&txt, scheme, host, port)
     }
     #[cfg(windows)]
     {
@@ -1171,7 +1262,9 @@ fn build_windows_registry_custom_proxy(reg_txt: String) -> Option<reqwest::Proxy
 
 #[cfg(target_os = "macos")]
 fn build_macos_scutil_custom_proxy(scutil_txt: String) -> Option<reqwest::Proxy> {
-    if parse_macos_scutil_proxy_for_host(&scutil_txt, "example.com", 443).is_none() {
+    if parse_macos_scutil_proxy_for_host(&scutil_txt, "https", "example.com", 443).is_none()
+        && parse_macos_scutil_proxy_for_host(&scutil_txt, "http", "example.com", 80).is_none()
+    {
         return None;
     }
     let txt_arc = std::sync::Arc::new(scutil_txt);
@@ -1185,7 +1278,7 @@ fn build_macos_scutil_custom_proxy(scutil_txt: String) -> Option<reqwest::Proxy>
             return None;
         }
         let port = url.port_or_known_default().unwrap_or(443);
-        let raw = parse_macos_scutil_proxy_for_host(&txt_arc, host, port)?;
+        let raw = parse_macos_scutil_proxy_for_host(&txt_arc, url.scheme(), host, port)?;
         reqwest::Url::parse(&raw).ok()
     }))
 }
@@ -25794,10 +25887,49 @@ files = [\n\
         assert_eq!(
             parse_macos_scutil_proxy_for_host(
                 "ExceptionsList : {\n 0 : *.invalid\n}\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890",
+                "https",
                 "nonexistent.invalid",
                 443,
             ),
             None
+        );
+        // Protocol-scoped macOS scutil & Windows ProxyServer/ProxyOverride checks
+        let mac_http_only = "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 8080\n";
+        assert_eq!(
+            parse_macos_scutil_proxy_for_host(mac_http_only, "http", "example.com", 80).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy_for_host(mac_http_only, "https", "example.com", 443),
+            None
+        );
+        let mac_both = "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 8080\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 8443\n";
+        assert_eq!(
+            parse_macos_scutil_proxy_for_host(mac_both, "http", "example.com", 80).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy_for_host(mac_both, "https", "example.com", 443).as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+
+        let win_http_only = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n    ProxyServer    REG_SZ    http=127.0.0.1:8080\n    ProxyOverride    REG_SZ    <local>;api.*\n";
+        assert_eq!(
+            parse_windows_registry_proxy_for_url(win_http_only, "https", "www.example.com", 443),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_for_url(win_http_only, "http", "intranet", 80),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_for_url(win_http_only, "http", "api.example.com", 80),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_for_url(win_http_only, "http", "www.example.com", 80)
+                .as_deref(),
+            Some("http://127.0.0.1:8080")
         );
 
         // 5. execute_edl_manual_get and fetch_allowlisted_preview_data_url honor saved Manual proxy from app_data_dir

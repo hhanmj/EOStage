@@ -544,7 +544,12 @@ fn validate_proxy_url_scheme_and_host(raw: &str) -> Result<String, String> {
 }
 
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-fn parse_macos_scutil_proxy_output(raw: &str, host: &str, port: u16) -> Option<String> {
+fn parse_macos_scutil_proxy_output(
+    raw: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Option<String> {
     let mut http_enable = false;
     let mut http_host = String::new();
     let mut http_port = String::new();
@@ -593,13 +598,101 @@ fn parse_macos_scutil_proxy_output(raw: &str, host: &str, port: u16) -> Option<S
         return None;
     }
 
-    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
-        return Some(format!("http://{https_host}:{https_port}"));
+    if scheme.eq_ignore_ascii_case("https") {
+        if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+            return Some(format!("http://{https_host}:{https_port}"));
+        }
+        return None;
     }
-    if http_enable && !http_host.is_empty() && !http_port.is_empty() {
-        return Some(format!("http://{http_host}:{http_port}"));
+    if scheme.eq_ignore_ascii_case("http") {
+        if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+            return Some(format!("http://{http_host}:{http_port}"));
+        }
+        return None;
     }
     None
+}
+
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len()
+            && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase())
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg_attr(not(any(test, windows)), allow(dead_code))]
+fn matches_windows_proxy_override(override_raw: &str, scheme: &str, host: &str, port: u16) -> bool {
+    let clean_host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return false;
+    }
+    let clean_scheme = scheme.trim().to_ascii_lowercase();
+    for raw_entry in override_raw.split(';') {
+        let token = raw_entry.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        if token == "<local>" {
+            if (!clean_host.contains('.') && !clean_host.contains(':'))
+                || clean_host == "localhost"
+                || clean_host == "127.0.0.1"
+                || clean_host == "::1"
+            {
+                return true;
+            }
+            continue;
+        }
+        let rest = if let Some((pat_scheme, after)) = token.split_once("://") {
+            if !wildcard_match_ascii(pat_scheme, &clean_scheme) {
+                continue;
+            }
+            after
+        } else {
+            token.as_str()
+        };
+        let (pat_host, pat_port) = if let Some((h, p)) = rest.rsplit_once(':') {
+            if let Ok(parsed_port) = p.parse::<u16>() {
+                (h.trim_matches(['[', ']']), Some(parsed_port))
+            } else {
+                (rest.trim_matches(['[', ']']), None)
+            }
+        } else {
+            (rest.trim_matches(['[', ']']), None)
+        };
+        if let Some(pp) = pat_port {
+            if pp != port {
+                continue;
+            }
+        }
+        if !pat_host.is_empty() && wildcard_match_ascii(pat_host, &clean_host) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg_attr(not(any(test, windows)), allow(dead_code))]
@@ -634,13 +727,10 @@ fn parse_windows_registry_proxy_output(
     if !enabled || server.is_empty() {
         return None;
     }
-    if !override_raw.trim().is_empty() {
-        let normalized_no_proxy = override_raw
-            .replace(';', ",")
-            .replace("<local>", "localhost,127.0.0.1,::1");
-        if matches_no_proxy(&normalized_no_proxy, host, port) {
-            return None;
-        }
+    if !override_raw.trim().is_empty()
+        && matches_windows_proxy_override(&override_raw, scheme, host, port)
+    {
+        return None;
     }
 
     if !server.contains('=') {
@@ -663,18 +753,18 @@ fn parse_windows_registry_proxy_output(
         }
     }
     let want_key = if scheme.eq_ignore_ascii_case("https") {
-        ["https", "http"]
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
     } else {
-        ["http", "https"]
+        return None;
     };
-    for k in want_key {
-        if let Some(addr) = scheme_map.get(k) {
-            return Some(if addr.contains("://") {
-                addr.clone()
-            } else {
-                format!("http://{addr}")
-            });
-        }
+    if let Some(addr) = scheme_map.get(want_key) {
+        return Some(if addr.contains("://") {
+            addr.clone()
+        } else {
+            format!("http://{addr}")
+        });
     }
     None
 }
@@ -682,14 +772,13 @@ fn parse_windows_registry_proxy_output(
 fn resolve_os_system_proxy(scheme: &str, host: &str, port: u16) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = scheme;
         if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
             .arg("--proxy")
             .output()
         {
             if out.status.success() {
                 if let Ok(txt) = String::from_utf8(out.stdout) {
-                    return parse_macos_scutil_proxy_output(&txt, host, port);
+                    return parse_macos_scutil_proxy_output(&txt, scheme, host, port);
                 }
             }
         }
@@ -1717,15 +1806,28 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
                 return false;
             }
             let cd_flags = u16::from_le_bytes([cd_buf[cursor + 8], cd_buf[cursor + 9]]);
+            let cd_crc = u32::from_le_bytes([
+                cd_buf[cursor + 16],
+                cd_buf[cursor + 17],
+                cd_buf[cursor + 18],
+                cd_buf[cursor + 19],
+            ]);
             let cd_comp_size = u32::from_le_bytes([
                 cd_buf[cursor + 20],
                 cd_buf[cursor + 21],
                 cd_buf[cursor + 22],
                 cd_buf[cursor + 23],
             ]) as u64;
+            let cd_uncomp_size = u32::from_le_bytes([
+                cd_buf[cursor + 24],
+                cd_buf[cursor + 25],
+                cd_buf[cursor + 26],
+                cd_buf[cursor + 27],
+            ]) as u64;
             let name_len = u16::from_le_bytes([cd_buf[cursor + 28], cd_buf[cursor + 29]]) as usize;
             let extra_len = u16::from_le_bytes([cd_buf[cursor + 30], cd_buf[cursor + 31]]) as usize;
             let cmt_len = u16::from_le_bytes([cd_buf[cursor + 32], cd_buf[cursor + 33]]) as usize;
+            let cd_disk_start = u16::from_le_bytes([cd_buf[cursor + 34], cd_buf[cursor + 35]]);
             let lfh_rel_off = u32::from_le_bytes([
                 cd_buf[cursor + 42],
                 cd_buf[cursor + 43],
@@ -1733,7 +1835,9 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
                 cd_buf[cursor + 45],
             ]) as u64;
             if name_len == 0
+                || cd_disk_start != 0
                 || cd_comp_size == 0xFFFF_FFFF
+                || cd_uncomp_size == 0xFFFF_FFFF
                 || lfh_rel_off == 0xFFFF_FFFF
                 || cursor + 46 + name_len + extra_len + cmt_len > cd_buf.len()
                 || lfh_rel_off
@@ -1751,20 +1855,63 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
             if f.read_exact(&mut rec_lfh).is_err() || &rec_lfh[0..4] != b"PK\x03\x04" {
                 return false;
             }
+            let lfh_flags = u16::from_le_bytes([rec_lfh[6], rec_lfh[7]]);
+            let lfh_crc = u32::from_le_bytes([rec_lfh[14], rec_lfh[15], rec_lfh[16], rec_lfh[17]]);
             let lfh_comp_size =
                 u32::from_le_bytes([rec_lfh[18], rec_lfh[19], rec_lfh[20], rec_lfh[21]]) as u64;
+            let lfh_uncomp_size =
+                u32::from_le_bytes([rec_lfh[22], rec_lfh[23], rec_lfh[24], rec_lfh[25]]) as u64;
             let lfh_name_len = u16::from_le_bytes([rec_lfh[26], rec_lfh[27]]) as usize;
             let lfh_extra_len = u16::from_le_bytes([rec_lfh[28], rec_lfh[29]]) as u64;
+            let Some(data_end) = lfh_rel_off
+                .checked_add(30)
+                .and_then(|v| v.checked_add(lfh_name_len as u64))
+                .and_then(|v| v.checked_add(lfh_extra_len))
+                .and_then(|v| v.checked_add(cd_comp_size))
+            else {
+                return false;
+            };
             if lfh_name_len != name_len
-                || ((cd_flags & 0x0008) == 0 && lfh_comp_size != cd_comp_size)
-                || lfh_rel_off
-                    .checked_add(30)
-                    .and_then(|v| v.checked_add(lfh_name_len as u64))
-                    .and_then(|v| v.checked_add(lfh_extra_len))
-                    .and_then(|v| v.checked_add(cd_comp_size))
-                    .is_none_or(|data_end| data_end > cd_offset)
+                || (lfh_flags & 0x0008) != (cd_flags & 0x0008)
+                || data_end > cd_offset
             {
                 return false;
+            }
+            if (cd_flags & 0x0008) == 0 {
+                if lfh_comp_size != cd_comp_size
+                    || lfh_uncomp_size != cd_uncomp_size
+                    || lfh_crc != cd_crc
+                {
+                    return false;
+                }
+            } else {
+                if lfh_comp_size != 0
+                    || lfh_uncomp_size != 0
+                    || lfh_crc != 0
+                    || data_end.checked_add(12).is_none_or(|d| d > cd_offset)
+                {
+                    return false;
+                }
+                let avail_desc = (cd_offset - data_end).min(16) as usize;
+                let mut dd = [0u8; 16];
+                if f.seek(SeekFrom::Start(overlay_start + data_end)).is_err()
+                    || f.read_exact(&mut dd[..avail_desc]).is_err()
+                {
+                    return false;
+                }
+                let matches_prefixed = avail_desc >= 16
+                    && &dd[0..4] == b"PK\x07\x08"
+                    && u32::from_le_bytes([dd[4], dd[5], dd[6], dd[7]]) == cd_crc
+                    && u32::from_le_bytes([dd[8], dd[9], dd[10], dd[11]]) as u64 == cd_comp_size
+                    && u32::from_le_bytes([dd[12], dd[13], dd[14], dd[15]]) as u64
+                        == cd_uncomp_size;
+                let matches_unprefixed = avail_desc >= 12
+                    && u32::from_le_bytes([dd[0], dd[1], dd[2], dd[3]]) == cd_crc
+                    && u32::from_le_bytes([dd[4], dd[5], dd[6], dd[7]]) as u64 == cd_comp_size
+                    && u32::from_le_bytes([dd[8], dd[9], dd[10], dd[11]]) as u64 == cd_uncomp_size;
+                if !matches_prefixed && !matches_unprefixed {
+                    return false;
+                }
             }
             cursor += 46 + name_len + extra_len + cmt_len;
         }
@@ -4903,11 +5050,15 @@ mod tests {
   HTTPSProxy : 127.0.0.1
 }";
         assert_eq!(
-            parse_macos_scutil_proxy_output(mac_scutil, "github.com", 443).as_deref(),
+            parse_macos_scutil_proxy_output(mac_scutil, "https", "github.com", 443).as_deref(),
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(
-            parse_macos_scutil_proxy_output(mac_scutil, "svc.internal.corp", 443),
+            parse_macos_scutil_proxy_output(mac_scutil, "http", "github.com", 80),
+            None
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy_output(mac_scutil, "https", "svc.internal.corp", 443),
             None
         );
 
@@ -5211,17 +5362,35 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert!(!isolated_data.join("updates").exists());
         }
 
-        // 7. OS proxy discovery ignores SOCKS-only setups instead of passing unsupported socks5h:// scheme
+        // 7. OS proxy discovery ignores SOCKS-only setups and scopes cleanly by protocol + ProxyOverride
         let mac_socks_only =
             "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}";
         assert_eq!(
-            parse_macos_scutil_proxy_output(mac_socks_only, "github.com", 443),
+            parse_macos_scutil_proxy_output(mac_socks_only, "https", "github.com", 443),
             None
         );
         let win_socks_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ socks=127.0.0.1:1080\n";
         assert_eq!(
             parse_windows_registry_proxy_output(win_socks_only, "https", "github.com", 443),
             None
+        );
+        let win_http_only = "HKEY_CURRENT_USER\\...\n    ProxyEnable REG_DWORD 0x1\n    ProxyServer REG_SZ http=127.0.0.1:8080\n    ProxyOverride REG_SZ <local>;api.*\n";
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_http_only, "https", "github.com", 443),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_http_only, "http", "intranet", 80),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_http_only, "http", "api.github.com", 80),
+            None
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_output(win_http_only, "http", "www.github.com", 80)
+                .as_deref(),
+            Some("http://127.0.0.1:8080")
         );
 
         // 8. Unsupported SOCKS env proxy is skipped so valid fallback HTTP_PROXY remains reachable
@@ -5410,6 +5579,45 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 "giant_name_zip.exe"
             )
             .is_err());
+
+            // Non-zero CD disk_start (+34), ZIP64 uncomp_size sentinel (+24), and mismatched CD bit-3 vs LFH flags rejected
+            let mut disk_zip = pe_zip.clone();
+            let cd_disk_off = pe_hdr_len + (cd_off as usize) + 34;
+            disk_zip[cd_disk_off..cd_disk_off + 2].copy_from_slice(&1u16.to_le_bytes());
+            let p_disk_zip = tmp.path().join("disk_zip.exe");
+            fs::write(&p_disk_zip, &disk_zip).unwrap();
+            let mut f = File::open(&p_disk_zip).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, disk_zip.len() as u64, "disk.exe")
+                    .is_err()
+            );
+
+            let mut uncomp_zip = pe_zip.clone();
+            let cd_uncomp_off = pe_hdr_len + (cd_off as usize) + 24;
+            uncomp_zip[cd_uncomp_off..cd_uncomp_off + 4]
+                .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            let p_uncomp_zip = tmp.path().join("uncomp_zip.exe");
+            fs::write(&p_uncomp_zip, &uncomp_zip).unwrap();
+            let mut f = File::open(&p_uncomp_zip).unwrap();
+            assert!(validate_installer_binary_structure(
+                &mut f,
+                uncomp_zip.len() as u64,
+                "uncomp.exe"
+            )
+            .is_err());
+
+            let mut bit3_zip = pe_zip.clone();
+            let cd_flags_off = pe_hdr_len + (cd_off as usize) + 8;
+            bit3_zip[cd_flags_off..cd_flags_off + 2].copy_from_slice(&0x0008u16.to_le_bytes());
+            bit3_zip[pe_hdr_len + 18..pe_hdr_len + 22]
+                .copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+            let p_bit3_zip = tmp.path().join("bit3_zip.exe");
+            fs::write(&p_bit3_zip, &bit3_zip).unwrap();
+            let mut f = File::open(&p_bit3_zip).unwrap();
+            assert!(
+                validate_installer_binary_structure(&mut f, bit3_zip.len() as u64, "bit3.exe")
+                    .is_err()
+            );
         }
     }
 }
