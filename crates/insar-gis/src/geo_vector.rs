@@ -19,9 +19,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static PREPARE_REV_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const AUTO_TILE_CAP: usize = 16;
 pub const MAX_TILE_PNG_BYTES: usize = 1_572_864; // 1.5 MiB
@@ -53,6 +58,8 @@ type GdalGetRasterYSize = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetRasterCount = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetProjectionRef = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
+type GdalGetDatasetDriver = unsafe extern "C" fn(Dataset) -> *mut c_void;
+type GdalGetDescription = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type GdalGetRasterBand = unsafe extern "C" fn(Dataset, c_int) -> RasterBand;
 type GdalGetRasterNoDataValue = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
 type GdalGetRasterScale = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
@@ -349,6 +356,8 @@ pub struct GeoVectorTileMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeoVectorJobMeta {
     pub job_id: String,
+    #[serde(default)]
+    pub prepare_revision: String,
     pub source_raster_path: String,
     pub target_profile: TargetProfileSpec,
     pub width: u32,
@@ -515,22 +524,91 @@ pub struct GeoVectorVectorizeOutput {
     pub manifest: Value,
 }
 
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+}
+
+fn next_prepare_revision() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = PREPARE_REV_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("rev-{}-{nanos}-{seq}", std::process::id())
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("无法创建输出目录: {e}"),
-            )
-        })?;
+    if is_symlink_path(path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拒绝覆盖符号链接目标产物",
+        ));
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|e| {
+    let Some(parent) = path.parent() else {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "目标产物缺少有效父目录",
+        ));
+    };
+    if is_symlink_path(parent) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "拒绝写入符号链接父目录",
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
-            format!("写入临时产物失败: {e}"),
+            format!("无法创建输出目录: {e}"),
         )
     })?;
+    if is_symlink_path(parent) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "输出父目录为符号链接，已拒绝写入",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.{nanos}.{seq}.tmp",
+        std::process::id()
+    ));
+    let mut handle = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("独占创建临时产物失败: {e}"),
+            )
+        })?;
+    if let Err(e) = handle.write_all(bytes).and_then(|_| handle.sync_all()) {
+        drop(handle);
+        let _ = fs::remove_file(&tmp);
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("写入临时产物失败: {e}"),
+        ));
+    }
+    drop(handle);
+    if is_symlink_path(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "原子替换前检测到目标路径已变为符号链接",
+        ));
+    }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         NativeGisError::contract(
@@ -1023,11 +1101,50 @@ pub fn prepare_geo_vector_job(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
 ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+    if is_symlink_path(&request.input_path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+        ));
+    }
+    let raw_input_str = request.input_path.to_string_lossy();
+    let lower_input = raw_input_str.trim().to_ascii_lowercase();
+    if lower_input.starts_with("/vsi")
+        || lower_input.starts_with("http://")
+        || lower_input.starts_with("https://")
+        || request
+            .input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vrt"))
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 禁止加载 VRT 或 GDAL /vsi* 虚拟路径",
+        ));
+    }
     if !request.input_path.is_file() {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "待矢量化栅格文件不存在或不可读",
         ));
+    }
+    {
+        let mut head_buf = [0u8; 512];
+        let mut f = fs::File::open(&request.input_path).map_err(|_| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "无法读取待矢量化栅格文件头",
+            )
+        })?;
+        let n = f.read(&mut head_buf).unwrap_or(0);
+        let sniff = String::from_utf8_lossy(&head_buf[..n]).to_ascii_lowercase();
+        if sniff.contains("<vrtdataset") {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头，已拒绝加载",
+            ));
+        }
     }
     let profile = resolve_target_profile(&request.target_type);
     let max_preview_dim = request
@@ -1044,6 +1161,25 @@ pub fn prepare_geo_vector_job(
         .min(tile_size / 2);
 
     let raster_c = c_path(&request.input_path)?;
+    let allowed_driver_names = [
+        CString::new("GTiff").expect("static GDAL driver"),
+        CString::new("PNG").expect("static GDAL driver"),
+        CString::new("JPEG").expect("static GDAL driver"),
+        CString::new("ENVI").expect("static GDAL driver"),
+        CString::new("HFA").expect("static GDAL driver"),
+        CString::new("JP2OpenJPEG").expect("static GDAL driver"),
+        CString::new("WEBP").expect("static GDAL driver"),
+    ];
+    let allowed_driver_ptrs = [
+        allowed_driver_names[0].as_ptr(),
+        allowed_driver_names[1].as_ptr(),
+        allowed_driver_names[2].as_ptr(),
+        allowed_driver_names[3].as_ptr(),
+        allowed_driver_names[4].as_ptr(),
+        allowed_driver_names[5].as_ptr(),
+        allowed_driver_names[6].as_ptr(),
+        std::ptr::null(),
+    ];
     unsafe {
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
@@ -1053,21 +1189,43 @@ pub fn prepare_geo_vector_job(
         let get_cnt = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
         let get_proj = *runtime.gdal_symbol::<GdalGetProjectionRef>(b"GDALGetProjectionRef\0")?;
         let get_tf = *runtime.gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?;
+        let get_driver = *runtime.gdal_symbol::<GdalGetDatasetDriver>(b"GDALGetDatasetDriver\0")?;
+        let get_desc = *runtime.gdal_symbol::<GdalGetDescription>(b"GDALGetDescription\0")?;
 
         let ds = open(
             raster_c.as_ptr(),
             GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-            std::ptr::null(),
+            allowed_driver_ptrs.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
         );
         if ds.is_null() {
             return Err(NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                "GDAL 无法打开该栅格文件",
+                "GDAL 无法通过受限栅格驱动打开该文件",
             ));
         }
         let guard = DatasetGuard { ds, close };
+        let drv = get_driver(guard.ds);
+        let drv_name = if drv.is_null() {
+            String::new()
+        } else {
+            let ptr = get_desc(drv);
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr)
+                    .to_string_lossy()
+                    .trim()
+                    .to_ascii_uppercase()
+            }
+        };
+        if drv_name == "VRT" || drv_name == "HTTP" || drv_name == "WMS" || drv_name == "WMTS" {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("SSRF_REJECTED_DRIVER: 禁止使用受限 GDAL 驱动 '{drv_name}'"),
+            ));
+        }
         let src_w = get_w(guard.ds);
         let src_h = get_h(guard.ds);
         let band_cnt = get_cnt(guard.ds);
@@ -1211,12 +1369,51 @@ pub fn prepare_geo_vector_job(
         )?;
         let confirm_required = tiles.len() > AUTO_TILE_CAP && !request.confirm_tiles;
 
+        if is_symlink_path(&request.job_dir) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录",
+            ));
+        }
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 format!("无法创建任务目录: {e}"),
             )
         })?;
+        let outputs_dir_to_purge = request.job_dir.join("outputs");
+        if is_symlink_path(&outputs_dir_to_purge) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 拒绝清理符号链接 outputs 目录",
+            ));
+        }
+        if outputs_dir_to_purge.exists() {
+            fs::remove_dir_all(&outputs_dir_to_purge).map_err(|e| {
+                NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("清理旧版 outputs 产物失败: {e}"),
+                )
+            })?;
+        }
+        let tiles_dir_to_purge = request.job_dir.join("tiles");
+        if is_symlink_path(&tiles_dir_to_purge) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 拒绝访问符号链接 tiles 目录",
+            ));
+        }
+        if !confirm_required && tiles_dir_to_purge.exists() {
+            let _ = fs::remove_dir_all(&tiles_dir_to_purge);
+        } else if confirm_required {
+            let ov_path = request.job_dir.join("overview.png");
+            if !is_symlink_path(&ov_path) && ov_path.exists() {
+                let _ = fs::remove_file(&ov_path);
+            }
+            if tiles_dir_to_purge.exists() {
+                let _ = fs::remove_dir_all(&tiles_dir_to_purge);
+            }
+        }
 
         let (overview_w, overview_h, overview_png) = if confirm_required {
             (init_ov_w, init_ov_h, None)
@@ -1265,8 +1462,10 @@ pub fn prepare_geo_vector_job(
         let overview_sx = f64::from(src_w_u32) / f64::from(overview_w);
         let overview_sy = f64::from(src_h_u32) / f64::from(overview_h);
         let effective_preview_gsd_m = native_gsd_m * overview_sx.max(overview_sy);
+        let prepare_revision = next_prepare_revision();
         let meta = GeoVectorJobMeta {
             job_id: request.job_id.clone(),
+            prepare_revision,
             source_raster_path: request.input_path.to_string_lossy().into_owned(),
             target_profile: profile,
             width: src_w_u32,
@@ -2441,6 +2640,12 @@ pub fn vectorize_geo_vector_annotations(
     };
 
     let outputs_dir = request.job_dir.join("outputs");
+    if is_symlink_path(&outputs_dir) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝写入符号链接 outputs 目录",
+        ));
+    }
     fs::create_dir_all(&outputs_dir).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2559,6 +2764,7 @@ pub fn vectorize_geo_vector_annotations(
     let manifest = json!({
         "schema_version": 1,
         "job_id": meta.job_id,
+        "prepare_revision": meta.prepare_revision,
         "status": "candidate_unverified",
         "target_profile": meta.target_profile.profile,
         "crs": meta.crs_label,
@@ -3301,6 +3507,165 @@ mod tests {
         let short_non_ascii = short_crs_label(&non_ascii_crs);
         assert!(short_non_ascii.ends_with("..."));
         assert_eq!(short_non_ascii.chars().count(), 48);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_vector_blocks_vrt_vsicurl_symlink_tmp_and_reused_job_stale_outputs() {
+        let engine = test_engine();
+        let dir = temp_dir("gv-sec");
+
+        // 1. VRT and disguised-VRT (.tif containing <VRTDataset>) must fail closed BEFORE opening/touching job_dir
+        let evil_vrt = dir.join("evil.vrt");
+        fs::write(
+            &evil_vrt,
+            r#"<VRTDataset rasterXSize="10" rasterYSize="10"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">/vsicurl/http://127.0.0.1:9/target.tif</SourceFilename></SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )
+        .unwrap();
+        let evil_job_dir = dir.join("job_evil_vrt");
+        let vrt_err = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: evil_vrt.clone(),
+                job_dir: evil_job_dir.clone(),
+                job_id: "job_evil_vrt".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect_err("VRT must fail closed");
+        assert!(vrt_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
+        assert!(
+            !evil_job_dir.exists(),
+            "rejected VRT must create zero job directory"
+        );
+
+        let disguised_tif = dir.join("disguised_vrt.tif");
+        fs::copy(&evil_vrt, &disguised_tif).unwrap();
+        let dis_err = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: disguised_tif,
+                job_dir: evil_job_dir.clone(),
+                job_id: "job_evil_vrt".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect_err("renamed VRT .tif must fail closed");
+        assert!(dis_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
+        assert!(!evil_job_dir.exists());
+
+        // 2. write_file_atomic refuses symlink destination and leaves predictable overview.tmp canary untouched
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, b"CANARY-UNTOUCHED").unwrap();
+        let sym_job = dir.join("job_sym");
+        fs::create_dir_all(&sym_job).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&canary, sym_job.join("overview.tmp")).unwrap();
+            std::os::unix::fs::symlink(&canary, dir.join("target_symlink.png")).unwrap();
+            assert!(write_file_atomic(&dir.join("target_symlink.png"), b"OVERWRITE").is_err());
+            assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED");
+        }
+
+        let tif_a = dir.join("scene_a.tif");
+        let w = 256usize;
+        let h = 256usize;
+        write_synthetic_geotiff(
+            &engine,
+            &tif_a,
+            4326,
+            [117.0, 0.0001, 0.0, 31.8, 0.0, -0.0001],
+            w,
+            h,
+        );
+
+        let prep_a = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif_a,
+                job_dir: sym_job.clone(),
+                job_id: "job_sym".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect("prepare with overview.tmp symlink succeeds safely via unique atomic temp");
+        assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED");
+
+        // 3. Reusing job_id with a different source purges stale outputs/ and updates prepare_revision
+        engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: sym_job.clone(),
+                tile_id: Some("tile_0_0".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b1".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 120.0, 120.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                max_area_m2: None,
+                min_circularity: None,
+                simplify_m: Some(0.0),
+                iou_threshold: Some(0.5),
+                point_dedup_px: None,
+                line_dedup_px: None,
+                stitch_touching: Some(false),
+            })
+            .expect("vectorize A ok");
+        assert!(sym_job.join("outputs/manifest.json").is_file());
+
+        let tif_b = dir.join("scene_b.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif_b,
+            32650,
+            [500000.0, 1.0, 0.0, 3500000.0, 0.0, -1.0],
+            w,
+            h,
+        );
+        let prep_b = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif_b,
+                job_dir: sym_job.clone(),
+                job_id: "job_sym".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect("re-prepare with same job_id succeeds");
+        assert_ne!(prep_a.meta.prepare_revision, prep_b.meta.prepare_revision);
+        assert!(
+            !sym_job.join("outputs").exists(),
+            "stale outputs/ from source A must be purged on re-prepare"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

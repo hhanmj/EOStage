@@ -851,6 +851,7 @@ pub(crate) fn select_best_declass_download_option(
     candidates.into_iter().next().map(|(_, _, opt)| opt)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_declass_archive_magic(head: &[u8]) -> Result<(), String> {
     if head.len() < 8 {
         return Err("USGS_DECLASS_INVALID_BINARY: 下载文件过短或为空".to_owned());
@@ -1046,16 +1047,38 @@ fn download_declass_url_verified(
     let file_name =
         filename_from_headers_or_url(resp.headers(), &current_url, entity_id, product_code);
     let final_path = out_dir.join(&file_name);
+    super::preflight_safe_output_file(
+        &final_path,
+        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
+    )?;
     if let Some(existing_bytes) = super::existing_valid_science_file_bytes(&final_path) {
         return Ok((final_path, existing_bytes));
     }
 
+    let staging_path = super::make_unique_tmp_path(out_dir, &file_name, "download.tmp");
     let written = super::stream_http_to_file_verified(
         resp,
-        &final_path,
+        &staging_path,
         super::MAX_SCIENCE_DOWNLOAD_BYTES,
         &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
     )?;
+    let canonical_ext = super::canonical_science_artifact_ext(&final_path);
+    if let Err(err) = super::validate_science_artifact_file_with_ext(&staging_path, &canonical_ext)
+    {
+        let _ = fs::remove_file(&staging_path);
+        return Err(format!(
+            "USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"
+        ));
+    }
+    super::atomic_replace_file(
+        &staging_path,
+        &final_path,
+        &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
+    )
+    .map_err(|e| {
+        let _ = fs::remove_file(&staging_path);
+        e
+    })?;
     Ok((final_path, written))
 }
 
@@ -2343,5 +2366,157 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn corrupt_tgz_and_tar_gz_archives_are_rejected_without_publishing_final_file() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "eostage-declass-corrupt-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = tmp_dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}/api/api/json/stable");
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(12) {
+                let Ok(stream) = stream else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    let low = h.to_ascii_lowercase();
+                    if let Some(v) = low.strip_prefix("content-length:") {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut writer = reader.into_inner();
+                if path == "/api/api/json/stable/login-token" {
+                    let resp = json!({ "errorCode": null, "data": "tok-neg" }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = writer.write_all(hdr.as_bytes());
+                } else if path == "/api/api/json/stable/logout" {
+                    let resp = json!({ "errorCode": null, "data": null }).to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = writer.write_all(hdr.as_bytes());
+                } else if path == "/api/api/json/stable/download-options" {
+                    let resp = json!({
+                        "errorCode": null,
+                        "data": [{
+                            "entityId": "DS_CORRUPT_01",
+                            "id": "opt_corrupt",
+                            "productCode": "STD",
+                            "productName": "High Resolution Product",
+                            "downloadSystem": "dds_ms",
+                            "available": true,
+                            "filesize": 128
+                        }]
+                    })
+                    .to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = writer.write_all(hdr.as_bytes());
+                } else if path == "/api/api/json/stable/download-request" {
+                    let resp = json!({
+                        "errorCode": null,
+                        "data": {
+                            "availableDownloads": [{ "url": format!("http://{addr}/files/DS_CORRUPT_01_STD.tgz") }],
+                            "preparingDownloads": []
+                        }
+                    })
+                    .to_string();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        resp.len(),
+                        resp
+                    );
+                    let _ = writer.write_all(hdr.as_bytes());
+                } else if path == "/files/DS_CORRUPT_01_STD.tgz" {
+                    let body = b"not-a-tar";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = writer.write_all(hdr.as_bytes());
+                    let _ = writer.write_all(body);
+                } else {
+                    break;
+                }
+            }
+        });
+
+        let req = super::super::OpenGeodataQueryRequest {
+            dataset: "corona2".to_owned(),
+            osm_tag: Some("DS_CORRUPT_01".to_owned()),
+            keyword: Some("download".to_owned()),
+            output_path: Some(out_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let err = execute_usgs_declass_query_with_origin(
+            &tmp_dir,
+            &req,
+            &origin,
+            "test_user",
+            "tok",
+            Duration::from_millis(1),
+        )
+        .expect_err("corrupt .tgz body must fail structural validation before publish");
+        assert!(
+            err.contains("USGS_DECLASS_INVALID_ARTIFACT"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::read_dir(&out_dir).unwrap().next().is_none(),
+            "corrupt USGS download must publish zero final or leftover temp files"
+        );
+        drop(handle);
+
+        // Also verify valid gzip wrapping non-tar bytes saved with .tar.gz double extension fails validation
+        let bad_targz = tmp_dir.join("not_a_tar_inside.tar.gz");
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, b"plain-text-not-a-tar-stream").unwrap();
+        fs::write(&bad_targz, enc.finish().unwrap()).unwrap();
+        let gz_err = super::super::validate_science_artifact_file(&bad_targz)
+            .expect_err(".tar.gz with non-tar gzip payload must fail tar validation");
+        assert!(
+            gz_err.contains("INVALID_TAR")
+                || gz_err.contains("TRUNCATED_TAR")
+                || gz_err.contains("INVALID_TGZ"),
+            "unexpected .tar.gz err: {gz_err}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

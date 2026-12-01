@@ -8524,6 +8524,93 @@ data: [DONE]
                 .len(),
             1
         );
+
+        // 6. VRT /vsicurl/ source is rejected before opening; reusing job_id for Source B purges stale Source A outputs
+        let evil_vrt = gis_outputs.join("evil.vrt");
+        std::fs::write(
+            &evil_vrt,
+            r#"<VRTDataset rasterXSize="10" rasterYSize="10"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">/vsicurl/http://127.0.0.1:9/secret.tif</SourceFilename></SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )
+        .unwrap();
+        let evil_res = svc
+            .application_call_extension_tool(
+                "geo_vector_prepare",
+                &json!({
+                    "job_id": "gv-evil-vrt-test",
+                    "gis_output_name": "evil.vrt",
+                    "target_type": "buildings"
+                }),
+            )
+            .expect("geo_vector_prepare handled")
+            .expect("evil vrt envelope");
+        assert_eq!(evil_res["ok"], false);
+        assert!(!root.join("geo_vector_jobs/gv-evil-vrt-test").exists());
+
+        let tif_b_name = "study_b.tif";
+        engine
+            .write_test_geotiff_u8(
+                &gis_outputs.join(tif_b_name),
+                4326,
+                [118.2000, 0.0001, 0.0, 32.1000, 0.0, -0.0001],
+                [w as i32, h as i32],
+                None,
+                &pixels,
+            )
+            .unwrap();
+        let mut prep_b = svc
+            .application_call_extension_tool(
+                "geo_vector_prepare",
+                &json!({
+                    "job_id": job_id,
+                    "gis_output_name": tif_b_name,
+                    "target_type": "buildings"
+                }),
+            )
+            .expect("geo_vector_prepare B handled")
+            .expect("geo_vector_prepare B ok");
+        assert_eq!(prep_b["ok"], true, "{prep_b}");
+        prep_b.as_object_mut().unwrap().remove("_vision_images");
+        let ui_art_after_reprepare =
+            crate::geodata_tools::execute_open_geodata_query_with_progress(
+                &root,
+                &crate::geodata_tools::OpenGeodataQueryRequest {
+                    dataset: "geo_vector_artifact_get".into(),
+                    keyword: Some(job_id.clone()),
+                    ..Default::default()
+                },
+                &|_| {},
+            )
+            .expect("geo_vector_artifact_get after re-prepare ok");
+        assert_eq!(ui_art_after_reprepare["status"], "prepared");
+        assert!(ui_art_after_reprepare["qa_overlay_data_url"].is_null());
+        assert!(ui_art_after_reprepare["features_geojson_4326"].is_null());
+
+        // Even if a stale manifest with old/mismatched prepare_revision is planted, UI loader ignores outputs/
+        let planted_out = root.join("geo_vector_jobs").join(&job_id).join("outputs");
+        std::fs::create_dir_all(&planted_out).unwrap();
+        std::fs::write(
+            planted_out.join("manifest.json"),
+            r#"{"job_id":"x","prepare_revision":"stale-old-rev","output_files":["features_4326.geojson"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            planted_out.join("features_4326.geojson"),
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature"}]}"#,
+        )
+        .unwrap();
+        let ui_art_mismatch = crate::geodata_tools::execute_open_geodata_query_with_progress(
+            &root,
+            &crate::geodata_tools::OpenGeodataQueryRequest {
+                dataset: "geo_vector_artifact_get".into(),
+                keyword: Some(job_id.clone()),
+                ..Default::default()
+            },
+            &|_| {},
+        )
+        .expect("geo_vector_artifact_get mismatch check ok");
+        assert_eq!(ui_art_mismatch["status"], "prepared");
+        assert!(ui_art_mismatch["features_geojson_4326"].is_null());
+        assert!(ui_art_mismatch["manifest"].is_null());
         // Must NEVER include download-task trigger keys or local paths
         assert!(ui_art.get("output_path").is_none());
         assert!(ui_art.get("downloaded_file").is_none());

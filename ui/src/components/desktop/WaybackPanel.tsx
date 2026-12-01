@@ -425,11 +425,13 @@ export function WaybackPanel({
   }, [onSyncWaybackResults, versions, scanResult]);
 
   const pollScanProgress = useCallback(
-    async (id: string) => {
-      if (activeScanIdRef.current !== id) return;
+    async (id: string, scanGen: number) => {
+      if (scanGen !== scanGenRef.current || activeScanIdRef.current !== id) return;
       try {
         const st = await getWaybackScanStatus(id);
-        if (activeScanIdRef.current !== id) return;
+        if (!mountedRef.current || scanGen !== scanGenRef.current || activeScanIdRef.current !== id) {
+          return;
+        }
         setScanCompleted(st.completed ?? 0);
         setScanTotal(st.total ?? 0);
         if (typeof st.effective_layer === "number") {
@@ -452,10 +454,12 @@ export function WaybackPanel({
           return;
         }
         pollTimerRef.current = setTimeout(() => {
-          void pollScanProgress(id);
+          void pollScanProgress(id, scanGen);
         }, 400);
       } catch (err) {
-        if (activeScanIdRef.current !== id) return;
+        if (!mountedRef.current || scanGen !== scanGenRef.current || activeScanIdRef.current !== id) {
+          return;
+        }
         activeScanIdRef.current = null;
         setScanStatus("failed");
         setScanError(err instanceof Error ? err.message : String(err));
@@ -505,7 +509,7 @@ export function WaybackPanel({
         } else {
           activeScanIdRef.current = res.scan_id;
           pollTimerRef.current = setTimeout(() => {
-            void pollScanProgress(res.scan_id);
+            void pollScanProgress(res.scan_id, scanGen);
           }, 350);
         }
       } catch (err) {
@@ -519,6 +523,7 @@ export function WaybackPanel({
   );
 
   const handleCancelScan = useCallback(() => {
+    scanGenRef.current += 1;
     clearPollTimer();
     const currentId = activeScanIdRef.current ?? scanId;
     activeScanIdRef.current = null;

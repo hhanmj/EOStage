@@ -1726,6 +1726,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   scientificModeRef.current = scientificMode;
   const activeSearchOwnerRef = useRef(0);
   const geodataResultVersionRef = useRef(0);
+  const geePreviewGenerationRef = useRef(0);
   const lastTriggerErrorRef = useRef<string | null>(null);
   type FrozenGeodataSnapshot = {
     resourceId: string;
@@ -2358,6 +2359,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     searchRunTokenRef.current += 1;
     searchingRef.current = false;
     geodataResultVersionRef.current += 1;
+    geePreviewGenerationRef.current += 1;
     activeSearchOwnerRef.current = 0;
     setSearching(false);
     lastCompletedGeodataSearchRef.current = null;
@@ -2398,6 +2400,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const advanceScientificModeGeneration = useCallback((nextMode: typeof scientificMode) => {
     modeSwitchGenerationRef.current += 1;
     searchRunTokenRef.current += 1;
+    geePreviewGenerationRef.current += 1;
     searchingRef.current = false;
     setSearching(false);
     scientificModeRef.current = nextMode;
@@ -7700,13 +7703,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handlePreviewGeeScene = useCallback(async (scene: SceneRow) => {
-    const startSourceGen = sourceSwitchGenerationRef.current;
-    const startResourceId = activeResourceIdRef.current;
     const isComposite = scene.scene_id.startsWith("gee-composite::");
     const isScene = scene.scene_id.startsWith("gee-scene::");
     if (!isComposite && !isScene) return;
+    const reqPreviewGen = ++geePreviewGenerationRef.current;
+    const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
+    const isCurrentPreviewRequest = () =>
+      reqPreviewGen === geePreviewGenerationRef.current &&
+      capturedModeGen === modeSwitchGenerationRef.current &&
+      capturedSourceGen === sourceSwitchGenerationRef.current &&
+      capturedResultVer === geodataResultVersionRef.current;
     const targetAssetId = scene.scene_id.slice(
       isComposite ? "gee-composite::".length : "gee-scene::".length,
     );
@@ -7730,10 +7738,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         ...(reqEnd ? { end_date: reqEnd } : {}),
         ...(typeof reqCloud === "number" ? { max_cloud: reqCloud } : {}),
       });
-      if (
-        capturedSourceGen !== sourceSwitchGenerationRef.current ||
-        capturedResultVer !== geodataResultVersionRef.current
-      ) {
+      if (!isCurrentPreviewRequest()) {
         return;
       }
       if (res && typeof res.artifact_id === "string") {
@@ -7775,10 +7780,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
       }
     } catch (err: unknown) {
-      if (
-        capturedSourceGen !== sourceSwitchGenerationRef.current ||
-        capturedResultVer !== geodataResultVersionRef.current
-      ) {
+      if (!isCurrentPreviewRequest()) {
         return;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -11191,6 +11193,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               scientificMode={scientificMode}
               onScientificModeChange={(nextMode) => {
                 if (nextMode !== scientificMode) {
+                  geePreviewGenerationRef.current += 1;
                   sourceSwitchGenerationRef.current += 1;
                   geodataResultVersionRef.current += 1;
                   clearUnpinnedGeeMapLayers();
@@ -11575,6 +11578,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (mode !== scientificModeRef.current) {
                 modeSwitchGenerationRef.current += 1;
                 searchRunTokenRef.current += 1;
+                geePreviewGenerationRef.current += 1;
                 searchingRef.current = false;
                 setSearching(false);
                 scientificModeRef.current = mode;

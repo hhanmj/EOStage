@@ -19,12 +19,13 @@ use insar_gis::{
 };
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static GEO_VECTOR_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const ALLOWED_RASTER_EXTS: &[&str] = &["tif", "tiff", "img", "vrt", "png", "jpg", "jpeg"];
+const ALLOWED_RASTER_EXTS: &[&str] = &["tif", "tiff", "img", "png", "jpg", "jpeg"];
 
 pub(crate) fn is_valid_opaque_id(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -76,6 +77,13 @@ fn validate_raster_file_path(path: &Path) -> Result<PathBuf, String> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("UNSAFE_RASTER_PATH: 拒绝包含上级目录跳转的栅格路径".to_owned());
     }
+    let raw_lower = path.to_string_lossy().trim().to_ascii_lowercase();
+    if raw_lower.starts_with("/vsi")
+        || raw_lower.starts_with("http://")
+        || raw_lower.starts_with("https://")
+    {
+        return Err("SSRF_REJECTED_VRT_SOURCE: 禁止传递远程或 /vsi* 虚拟文件系统路径".to_owned());
+    }
     if is_symlink_path(path) {
         return Err("UNSAFE_RASTER_PATH: 拒绝通过符号链接读取源栅格".to_owned());
     }
@@ -86,7 +94,7 @@ fn validate_raster_file_path(path: &Path) -> Result<PathBuf, String> {
         .unwrap_or_default();
     if !ALLOWED_RASTER_EXTS.contains(&ext.as_str()) {
         return Err(format!(
-            "UNSUPPORTED_RASTER_FORMAT: 不支持的影像扩展名 .{ext}（仅支持 GeoTIFF/IMG/VRT/PNG/JPEG）"
+            "UNSUPPORTED_RASTER_FORMAT: 不支持的影像扩展名 .{ext}（仅支持 GeoTIFF/IMG/PNG/JPEG）"
         ));
     }
     if !path.is_file() {
@@ -638,7 +646,15 @@ fn read_png_data_url_bounded(path: &Path) -> Option<String> {
     if is_symlink_path(path) || !path.is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() == 0 || meta.len() > MAX_TILE_PNG_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_TILE_PNG_BYTES));
+    file.take(MAX_TILE_PNG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.is_empty()
         || bytes.len() > MAX_TILE_PNG_BYTES
         || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -655,11 +671,18 @@ fn read_json_bounded(path: &Path, max_bytes: usize) -> Option<Value> {
     if is_symlink_path(path) || !path.is_file() {
         return None;
     }
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() as usize > max_bytes {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.len() > max_bytes as u64 {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -678,14 +701,34 @@ pub(crate) fn load_geo_vector_artifact_for_ui(
     }
 
     let overview_data_url = read_png_data_url_bounded(&job_dir.join("overview.png"));
-    let qa_overlay_data_url = read_png_data_url_bounded(&outputs_dir.join("qa_overlay.png"));
-    let boundaries_geojson = read_json_bounded(
-        &outputs_dir.join("boundaries_4326.geojson"),
-        8 * 1024 * 1024,
-    );
-    let features_geojson_4326 =
-        read_json_bounded(&outputs_dir.join("features_4326.geojson"), 8 * 1024 * 1024);
-    let manifest = read_json_bounded(&outputs_dir.join("manifest.json"), 1024 * 1024);
+    let raw_manifest = read_json_bounded(&outputs_dir.join("manifest.json"), 1024 * 1024);
+    let manifest_matches_revision = raw_manifest.as_ref().is_some_and(|m| {
+        if meta.prepare_revision.trim().is_empty() {
+            true
+        } else {
+            m.get("prepare_revision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(meta.prepare_revision.trim())
+        }
+    });
+    let manifest = if manifest_matches_revision {
+        raw_manifest
+    } else {
+        None
+    };
+    let (qa_overlay_data_url, boundaries_geojson, features_geojson_4326) = if manifest.is_some() {
+        (
+            read_png_data_url_bounded(&outputs_dir.join("qa_overlay.png")),
+            read_json_bounded(
+                &outputs_dir.join("boundaries_4326.geojson"),
+                8 * 1024 * 1024,
+            ),
+            read_json_bounded(&outputs_dir.join("features_4326.geojson"), 8 * 1024 * 1024),
+        )
+    } else {
+        (None, None, None)
+    };
 
     let status = if manifest.is_some() {
         "candidate_unverified"

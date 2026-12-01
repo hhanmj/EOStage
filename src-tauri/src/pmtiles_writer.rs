@@ -933,12 +933,26 @@ impl PmTilesStreamingSession {
         let mut recovered = false;
 
         if resume && blobs_path.is_file() && ckpt_path.is_file() {
-            if let (Ok(blobs_meta), Ok(ckpt_file)) =
-                (fs::metadata(&blobs_path), fs::File::open(&ckpt_path))
-            {
+            let blobs_meta = fs::symlink_metadata(&blobs_path);
+            let blobs_not_symlink = blobs_meta
+                .as_ref()
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file());
+            let mut blobs_reader = if blobs_not_symlink {
+                crate::geodata_tools::open_file_readonly_nofollow(&blobs_path, "PMTILES_RESUME")
+                    .ok()
+            } else {
+                None
+            };
+            if let (Ok(blobs_meta), Ok(ckpt_file), Some(ref mut blobs_verify_f)) = (
+                blobs_meta,
+                fs::File::open(&ckpt_path),
+                blobs_reader.as_mut(),
+            ) {
                 let blobs_file_len = blobs_meta.len();
                 let mut reader = BufReader::new(ckpt_file);
                 let mut header_line = String::new();
+                let mut verify_buf = Vec::new();
                 if reader.read_line(&mut header_line).is_ok() {
                     if let Ok(hdr_val) = serde_json::from_str::<Value>(header_line.trim()) {
                         let version_ok = hdr_val.get("v").and_then(Value::as_u64) == Some(1);
@@ -988,7 +1002,10 @@ impl PmTilesStreamingSession {
                                         let Some(end) = off.checked_add(u64::from(len)) else {
                                             break;
                                         };
-                                        if len == 0 || end > blobs_file_len {
+                                        if len == 0
+                                            || len > 64 * 1024 * 1024
+                                            || end > blobs_file_len
+                                        {
                                             break;
                                         }
                                         let Some(hash) = hex_decode_32(sha_str) else {
@@ -997,6 +1014,17 @@ impl PmTilesStreamingSession {
                                         let Ok(tile_id) = zxy_to_tile_id(z, x, y) else {
                                             break;
                                         };
+                                        verify_buf.resize(len as usize, 0);
+                                        if blobs_verify_f.seek(SeekFrom::Start(off)).is_err()
+                                            || blobs_verify_f.read_exact(&mut verify_buf).is_err()
+                                        {
+                                            break;
+                                        }
+                                        let actual_hash: [u8; 32] =
+                                            Sha256::digest(&verify_buf).into();
+                                        if actual_hash != hash {
+                                            break;
+                                        }
                                         if completed_tiles.insert((z, x, y)) {
                                             blob_map.entry(hash).or_insert((off, len));
                                             tile_records.push((tile_id, z, off, len));
@@ -2101,6 +2129,63 @@ mod tests {
                 .contains("PMTILES_ARCHIVE_NOT_FOUND")
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_rejects_corrupted_blobs_tmp_record_via_sha256_recompute() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-pmtiles-corrupt-resume-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("corrupt_resume.pmtiles");
+        let tile_a = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let tile_b = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+
+        {
+            let mut s = PmTilesStreamingSession::open_or_resume(&out, "fp-sha", false).unwrap();
+            s.append_tile(4, 1, 1, &tile_a).unwrap();
+            s.append_tile(4, 1, 2, &tile_b).unwrap();
+        }
+
+        // Flip 1 byte inside tile_b in .blobs.tmp without altering file length
+        let blobs_path = dir.join("corrupt_resume.pmtiles.blobs.tmp");
+        let mut raw = fs::read(&blobs_path).unwrap();
+        let last_idx = raw.len() - 1;
+        raw[last_idx] ^= 0xFF;
+        fs::write(&blobs_path, &raw).unwrap();
+
+        let mut resumed = PmTilesStreamingSession::open_or_resume(&out, "fp-sha", true).unwrap();
+        assert_eq!(resumed.resumed_count(), 1);
+        assert!(resumed.is_completed(4, 1, 1));
+        assert!(
+            !resumed.is_completed(4, 1, 2),
+            "corrupted tile_b in .blobs.tmp must fail SHA-256 verification on resume"
+        );
+        resumed.append_tile(4, 1, 2, &tile_b).unwrap();
+        resumed
+            .finalize(
+                &PmTilesWriteMetadata {
+                    name: "ShaResume",
+                    description: "SHA verified",
+                    bounds_wgs84: [110.0, 25.0, 120.0, 35.0],
+                    center_zoom: 4,
+                    fallback_ext: "png",
+                },
+                PMTILES_MAX_ROOT_DIR_BYTES,
+            )
+            .unwrap();
+        let info = inspect_and_register_local_pmtiles(&out).unwrap();
+        let b_read = read_registered_local_pmtiles_tile(&info.archive_id, 4, 1, 2)
+            .unwrap()
+            .unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&b_read.data_base64)
+            .unwrap();
+        assert_eq!(decoded, tile_b);
+        invalidate_local_pmtiles_cache(&out);
         let _ = fs::remove_dir_all(&dir);
     }
 }

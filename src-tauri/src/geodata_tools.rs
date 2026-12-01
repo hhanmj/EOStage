@@ -338,8 +338,14 @@ where
     for raw in &clean_urls {
         let parsed =
             reqwest::Url::parse(raw).map_err(|e| format!("VSICURL_BRIDGE_INVALID_URL: {e}"))?;
-        let (chk_client, _, _) =
-            build_ssrf_guarded_hop_client(app_data_dir, &parsed, None, false, 15, None)?;
+        let (chk_client, _, _) = build_ssrf_guarded_hop_client(
+            app_data_dir,
+            &parsed,
+            Some(is_trusted_builtin_geodata_host),
+            false,
+            15,
+            None,
+        )?;
         drop(chk_client);
     }
     let listener =
@@ -438,7 +444,7 @@ where
                         target_url,
                         bearer_owned.as_deref(),
                         range_hdr.as_deref(),
-                        None,
+                        Some(is_trusted_builtin_geodata_host),
                         false,
                         60,
                         "VSICURL_BRIDGE",
@@ -5002,13 +5008,51 @@ fn fetch_xyz_tile_bytes(
     XyzTileFetchOutcome::TransientError
 }
 
+fn xyz_canonical_source_tag(
+    source_key: &str,
+    custom_url_template: &str,
+    custom_headers: Option<&[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+) -> String {
+    let is_custom = matches!(source_key, "custom" | "custom_xyz" | "custom_tms");
+    if is_custom || !custom_url_template.trim().is_empty() {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(source_key.as_bytes());
+        h.update(b"|");
+        h.update(custom_url_template.trim().as_bytes());
+        let mut hdr_pairs: Vec<(String, Vec<u8>)> = custom_headers
+            .map(|hdrs| {
+                hdrs.iter()
+                    .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.as_bytes().to_vec()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (k, v) in hdr_pairs {
+            h.update(b"|");
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(&v);
+        }
+        let d: [u8; 32] = h.finalize().into();
+        let mut hex = String::with_capacity(12);
+        for b in &d[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("{source_key}_{hex}")
+    } else {
+        source_key.to_owned()
+    }
+}
+
 #[allow(dead_code)]
 fn fetch_xyz_tile_bytes_guarded(
     app_data_dir: &Path,
     url: &str,
     abort_flag: &std::sync::atomic::AtomicBool,
 ) -> XyzTileFetchOutcome {
-    fetch_xyz_tile_bytes_guarded_with_headers(app_data_dir, url, abort_flag, None)
+    fetch_xyz_tile_bytes_guarded_with_headers(app_data_dir, url, abort_flag, None, None)
 }
 
 fn fetch_xyz_tile_bytes_guarded_with_headers(
@@ -5016,6 +5060,7 @@ fn fetch_xyz_tile_bytes_guarded_with_headers(
     url: &str,
     abort_flag: &std::sync::atomic::AtomicBool,
     custom_headers: Option<&[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
 ) -> XyzTileFetchOutcome {
     const MAX_XYZ_TILE_BYTES: u64 = 16 * 1024 * 1024;
     let mut had_error = false;
@@ -5051,7 +5096,7 @@ fn fetch_xyz_tile_bytes_guarded_with_headers(
             None,
             None,
             Some(&hdrs),
-            None,
+            host_allowlist_fn,
             true,
             25,
             "XYZ_TILE",
@@ -9888,7 +9933,7 @@ fn execute_gem15_public_gcs_query(
                 &dl_url,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 1800,
                 "GEM15_DOWNLOAD",
@@ -12296,11 +12341,17 @@ fn validate_tar_stream<R: std::io::Read>(reader: &mut R) -> Result<(), String> {
             return Err("INVALID_TAR_CHECKSUM_MISMATCH".to_owned());
         }
         let member_size: u64 = if (hdr[124] & 0x80) != 0 {
-            let mut v = u64::from(hdr[124] & 0x7F);
-            for &b in &hdr[125..136] {
-                v = (v << 8) | u64::from(b);
+            if (hdr[124] & 0x40) != 0 {
+                return Err("INVALID_TAR_NEGATIVE_SIZE".to_owned());
             }
-            v
+            if (hdr[124] & 0x7F) != 0 || hdr[125] != 0 || hdr[126] != 0 || hdr[127] != 0 {
+                return Err("INVALID_TAR_SIZE_OVERFLOW".to_owned());
+            }
+            u64::from_be_bytes(
+                hdr[128..136]
+                    .try_into()
+                    .map_err(|_| "INVALID_TAR_SIZE_FIELD".to_owned())?,
+            )
         } else {
             let sz_str = std::str::from_utf8(&hdr[124..136])
                 .map_err(|_| "INVALID_TAR_SIZE_FIELD".to_owned())?
@@ -12375,7 +12426,28 @@ fn validate_gzip_stream_file(file: &mut fs::File, is_tar_gzip: bool) -> Result<(
     Ok(())
 }
 
-fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> Result<u64, String> {
+pub(crate) fn canonical_science_artifact_ext(path: &Path) -> String {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if lower_name.ends_with(".tar.gz") {
+        return "tgz".to_owned();
+    }
+    if lower_name.ends_with(".tar.bz2") {
+        return "tbz2".to_owned();
+    }
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_science_artifact_file_with_ext(
+    path: &Path,
+    expected_ext: &str,
+) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = open_file_readonly_nofollow(path, "INVALID_SCIENCE_ARTIFACT")?;
     let meta = f
@@ -12591,9 +12663,9 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
     }
 }
 
-fn validate_science_artifact_file(path: &Path) -> Result<u64, String> {
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    validate_science_artifact_file_with_ext(path, ext)
+pub(crate) fn validate_science_artifact_file(path: &Path) -> Result<u64, String> {
+    let ext = canonical_science_artifact_ext(path);
+    validate_science_artifact_file_with_ext(path, &ext)
 }
 
 pub(crate) fn existing_valid_science_file_bytes(path: &Path) -> Option<u64> {
@@ -12858,6 +12930,11 @@ pub fn validate_allowlisted_geodata_preview_url(raw: &str) -> Result<reqwest::Ur
     Ok(parsed)
 }
 
+fn is_geodata_preview_allowed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    GEODATA_PREVIEW_ALLOWED_HOSTS.contains(&h.as_str())
+}
+
 pub fn fetch_allowlisted_preview_data_url(
     app_data_dir: &Path,
     raw_url: &str,
@@ -12869,8 +12946,14 @@ pub fn fetch_allowlisted_preview_data_url(
             return Ok(hit);
         }
     }
-    let (client, _, _) =
-        build_ssrf_guarded_hop_client(app_data_dir, &validated, None, false, 10, None)?;
+    let (client, _, _) = build_ssrf_guarded_hop_client(
+        app_data_dir,
+        &validated,
+        Some(is_geodata_preview_allowed_host),
+        false,
+        10,
+        None,
+    )?;
     let data_url = fetch_preview_png_data_url(&client, &key)
         .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
@@ -12939,6 +13022,61 @@ fn resolve_earthdata_auth_materials(auth_err_msg: &str) -> Result<EarthdataAuthM
         return Err(auth_err_msg.to_owned());
     }
     Ok(EarthdataAuthMaterials { bearer, basic })
+}
+
+fn host_matches_domain(h: &str, domain: &str) -> bool {
+    h == domain
+        || (h.len() > domain.len()
+            && h.ends_with(domain)
+            && h.as_bytes()[h.len() - domain.len() - 1] == b'.')
+}
+
+pub(crate) fn is_trusted_builtin_geodata_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    !h.is_empty()
+        && [
+            "nasa.gov",
+            "alaska.edu",
+            "usgs.gov",
+            "amazonaws.com",
+            "blob.core.windows.net",
+            "planetarycomputer.microsoft.com",
+            "googleapis.com",
+            "dataspace.copernicus.eu",
+            "arcgis.com",
+            "arcgisonline.com",
+            "google.com",
+            "tianditu.gov.cn",
+            "openstreetmap.org",
+            "opentopomap.org",
+            "cartocdn.com",
+            "amap.com",
+            "autonavi.com",
+            "aliyun.com",
+            "mca.gov.cn",
+            "open-meteo.com",
+            "nrsc.gov.in",
+            "ceda.ac.uk",
+            "worldpop.org",
+            "unr.edu",
+            "jasmin.ac.uk",
+            "bundesamt.de",
+            "ign.fr",
+            "sdsc.edu",
+            "opentopography.org",
+            "overpass-api.de",
+            "overpass.kumi.systems",
+            "overturemaps.org",
+            "eox.at",
+            "noaa.gov",
+            "seanoe.org",
+            "zenodo.org",
+            "element84.com",
+            "nsidc.org",
+            "ornl.gov",
+        ]
+        .iter()
+        .any(|d| host_matches_domain(&h, d))
 }
 
 fn is_trusted_stac_host(host: &str) -> bool {
@@ -13047,6 +13185,9 @@ fn build_ssrf_guarded_hop_client(
         is_loopback_test,
     )?;
     if !is_loopback_test {
+        if using_proxy && host_allowlist_fn.is_none() {
+            return Err(format!("SSRF_REJECTED_PROXY_UNTRUSTED_HOST: {host}"));
+        }
         let dns_budget = Duration::from_secs(if using_proxy {
             timeout_secs.min(2)
         } else {
@@ -13708,7 +13849,7 @@ pub fn execute_open_geodata_query_with_progress(
                 url.as_str(),
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 30,
                 "MCA_XZQH",
@@ -13765,7 +13906,7 @@ pub fn execute_open_geodata_query_with_progress(
                 url.as_str(),
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 30,
                 "MCA_PLACENAME",
@@ -13800,7 +13941,7 @@ pub fn execute_open_geodata_query_with_progress(
                 &url,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 30,
                 "DATAV_BOUND",
@@ -14364,7 +14505,7 @@ pub fn execute_open_geodata_query_with_progress(
                     app_data_dir,
                     ep,
                     &[("data", ql.as_str())],
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     35,
                     "OVERPASS_OSM",
                 ) {
@@ -14966,6 +15107,16 @@ pub fn execute_open_geodata_query_with_progress(
                 )
             })?;
             let is_custom_xyz = matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms");
+            let xyz_host_allowlist: Option<fn(&str) -> bool> = if is_custom_xyz {
+                None
+            } else {
+                Some(is_trusted_builtin_geodata_host)
+            };
+            let canonical_source_tag = xyz_canonical_source_tag(
+                &source_key,
+                &custom_url_template,
+                effective_custom_headers,
+            );
             if (!is_search_or_preview || is_custom_xyz)
                 && !(cfg!(debug_assertions)
                     && is_configured_debug_loopback_url(app_data_dir, &sample_tile_url))
@@ -14973,7 +15124,7 @@ pub fn execute_open_geodata_query_with_progress(
                 let (chk_client, _, _) = build_ssrf_guarded_hop_client(
                     app_data_dir,
                     &sample_parsed,
-                    None,
+                    xyz_host_allowlist,
                     true,
                     15,
                     None,
@@ -15071,12 +15222,13 @@ pub fn execute_open_geodata_query_with_progress(
                     || (!stitch_mosaic && export_format != "mbtiles" && export_format != "zip")
                 {
                     preflight_safe_output_file(
-                        &out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.vrt")),
+                        &out_dir.join(format!("mosaic_{canonical_source_tag}_{zoom_tag}.vrt")),
                         "XYZ_VRT",
                     )?;
                 }
                 if will_stitch_raster {
-                    let planned_tif = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.tif"));
+                    let planned_tif =
+                        out_dir.join(format!("mosaic_{canonical_source_tag}_{zoom_tag}.tif"));
                     preflight_safe_output_file(&planned_tif, "XYZ_MOSAIC")?;
                     match export_format.as_str() {
                         "png" => {
@@ -15098,19 +15250,21 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 if export_format == "mbtiles" {
                     preflight_safe_output_file(
-                        &out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles")),
+                        &out_dir.join(format!("mosaic_{canonical_source_tag}_{zoom_tag}.mbtiles")),
                         "XYZ_MBTILES",
                     )?;
                 }
                 if export_format == "pmtiles" {
                     preflight_safe_output_file(
-                        &out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.pmtiles")),
+                        &out_dir.join(format!(
+                            "mosaic_{canonical_source_tag}_{zoom_tag}_{aoi_tag}.pmtiles"
+                        )),
                         "XYZ_PMTILES",
                     )?;
                 }
                 if export_format == "zip" {
                     preflight_safe_output_file(
-                        &out_dir.join(format!("tiles_{source_key}_{zoom_tag}.zip")),
+                        &out_dir.join(format!("tiles_{canonical_source_tag}_{zoom_tag}.zip")),
                         "XYZ_ZIP",
                     )?;
                 }
@@ -15173,7 +15327,21 @@ pub fn execute_open_geodata_query_with_progress(
                 let mut h = Sha256::new();
                 h.update(source_key.as_bytes());
                 h.update(b"|");
-                h.update(redact_tile_url_secrets(&custom_url_template).as_bytes());
+                h.update(custom_url_template.trim().as_bytes());
+                let mut hdr_pairs: Vec<(String, Vec<u8>)> = effective_custom_headers
+                    .map(|hdrs| {
+                        hdrs.iter()
+                            .map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.as_bytes().to_vec()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (k, v) in hdr_pairs {
+                    h.update(b"|");
+                    h.update(k.as_bytes());
+                    h.update(b"=");
+                    h.update(&v);
+                }
                 h.update(b"|");
                 h.update(export_format.as_bytes());
                 h.update(b"|");
@@ -15181,7 +15349,7 @@ pub fn execute_open_geodata_query_with_progress(
                 h.update(b"|");
                 h.update(
                     format!(
-                        "{target_zooms:?}|{norm_bbox:?}|{clip_to_aoi}|{is_gcj02}|{}|{custom_header_names:?}",
+                        "{target_zooms:?}|{norm_bbox:?}|{clip_to_aoi}|{is_gcj02}|{}",
                         overlay_source.as_deref().unwrap_or("none")
                     )
                     .as_bytes(),
@@ -15222,8 +15390,9 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     Vec::new()
                 };
-            let pmt_path =
-                out_dir.join(format!("mosaic_{source_key}_{zoom_tag}_{aoi_tag}.pmtiles"));
+            let pmt_path = out_dir.join(format!(
+                "mosaic_{canonical_source_tag}_{zoom_tag}_{aoi_tag}.pmtiles"
+            ));
             let pmt_session_mtx: std::sync::Mutex<
                 Option<crate::pmtiles_writer::PmTilesStreamingSession>,
             > = if is_direct_stream_pmtiles {
@@ -15448,6 +15617,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 &final_url,
                                 &abort_flag,
                                 effective_custom_headers,
+                                xyz_host_allowlist,
                             ) {
                                 XyzTileFetchOutcome::Ok(bytes) => {
                                     final_bytes = Some(std::sync::Arc::new(bytes));
@@ -15562,6 +15732,7 @@ pub fn execute_open_geodata_query_with_progress(
                                         &fb_url,
                                         &abort_flag,
                                         effective_custom_headers,
+                                        xyz_host_allowlist,
                                     ) {
                                         XyzTileFetchOutcome::Ok(vec_b) => {
                                             let vec_b_arc = std::sync::Arc::new(vec_b);
@@ -15840,6 +16011,7 @@ pub fn execute_open_geodata_query_with_progress(
                                         &ov_url,
                                         &abort_flag,
                                         None,
+                                        Some(is_trusted_builtin_geodata_host),
                                     ) {
                                         XyzTileFetchOutcome::Ok(ov_bytes) => {
                                             match shared_native_engine
@@ -16366,7 +16538,9 @@ pub fn execute_open_geodata_query_with_progress(
                     obj.insert("manifest_path".into(), json!(manifest_path.to_string_lossy()));
                     obj.insert(
                         "target_item_id".into(),
-                        json!(format!("xyz_{source_key}_{zoom_tag}_{export_format}_{aoi_tag}")),
+                        json!(format!(
+                            "xyz_{canonical_source_tag}_{zoom_tag}_{export_format}_{aoi_tag}"
+                        )),
                     );
                     obj.insert("overlay_source".into(), json!(overlay_source));
                     obj.insert("overlay_composited_tiles".into(), json!(overlay_composited_count));
@@ -16925,7 +17099,7 @@ pub fn execute_open_geodata_query_with_progress(
                             && export_format != "zip"
                             && tile_files_for_stitch.len() <= XYZ_MAX_TILES_MOSAIC);
                     if should_write_vrt {
-                        let vrt_name = format!("mosaic_{source_key}_{zoom_tag}.vrt");
+                        let vrt_name = format!("mosaic_{canonical_source_tag}_{zoom_tag}.vrt");
                         let vrt_final_path = out_dir.join(&vrt_name);
                         let vrt_stage_path = stage_dir.join(&vrt_name);
                         let vrt_xml = build_xyz_mosaic_vrt_xml(
@@ -16975,7 +17149,7 @@ pub fn execute_open_geodata_query_with_progress(
                     }
 
                     if will_stitch_raster {
-                        let tif_name = format!("mosaic_{source_key}_{zoom_tag}.tif");
+                        let tif_name = format!("mosaic_{canonical_source_tag}_{zoom_tag}.tif");
                         let tif_final_path = out_dir.join(&tif_name);
                         let tif_stage_path = stage_dir.join(&tif_name);
                         let stitch_fmt = match export_format.as_str() {
@@ -17143,7 +17317,7 @@ pub fn execute_open_geodata_query_with_progress(
                 // and written into `stage_dir` before transactional atomic publish.
                 if export_format == "mbtiles" && !all_tile_files.is_empty() {
                     let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
-                    let mbt_name = format!("mosaic_{source_key}_{zoom_tag}.mbtiles");
+                    let mbt_name = format!("mosaic_{canonical_source_tag}_{zoom_tag}.mbtiles");
                     let mbt_final_path = out_dir.join(&mbt_name);
                     let mbt_stage_path = stage_dir.join(&mbt_name);
                     preflight_safe_output_file(&mbt_final_path, "XYZ_MBTILES")?;
@@ -17359,7 +17533,7 @@ pub fn execute_open_geodata_query_with_progress(
 
                 let mut zip_name_opt: Option<String> = None;
                 if export_format == "zip" && !all_tile_files.is_empty() {
-                    let zip_name = format!("tiles_{source_key}_{zoom_tag}.zip");
+                    let zip_name = format!("tiles_{canonical_source_tag}_{zoom_tag}.zip");
                     let zip_path = out_dir.join(&zip_name);
                     let zip_str = zip_path.to_string_lossy().to_string();
                     zip_name_opt = Some(zip_name);
@@ -17467,7 +17641,9 @@ pub fn execute_open_geodata_query_with_progress(
                     obj.insert("manifest_path".into(), json!(manifest_path.to_string_lossy()));
                     obj.insert(
                         "target_item_id".into(),
-                        json!(format!("xyz_{source_key}_{zoom_tag}_{export_format}_{aoi_tag}")),
+                        json!(format!(
+                            "xyz_{canonical_source_tag}_{zoom_tag}_{export_format}_{aoi_tag}"
+                        )),
                     );
                     obj.insert("overlay_source".into(), json!(overlay_source));
                     obj.insert(
@@ -18448,7 +18624,7 @@ pub fn execute_open_geodata_query_with_progress(
                         signed_url,
                         None,
                         None,
-                        None,
+                        Some(is_trusted_builtin_geodata_host),
                         true,
                         120,
                         "MPC_STAC_DOWNLOAD",
@@ -19582,7 +19758,7 @@ pub fn execute_open_geodata_query_with_progress(
                     list_url,
                     None,
                     None,
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     false,
                     45,
                     "NGL_GNSS_INDEX",
@@ -19805,7 +19981,7 @@ pub fn execute_open_geodata_query_with_progress(
                             url,
                             None,
                             None,
-                            None,
+                            Some(is_trusted_builtin_geodata_host),
                             false,
                             30,
                             "COMET_LICSAR_HTML",
@@ -20686,7 +20862,7 @@ pub fn execute_open_geodata_query_with_progress(
                     url,
                     None,
                     None,
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     false,
                     15,
                     "IONEX_MIRROR",
@@ -20719,7 +20895,7 @@ pub fn execute_open_geodata_query_with_progress(
                             cddis_url,
                             Some(token.as_str()),
                             None,
-                            None,
+                            Some(is_trusted_builtin_geodata_host),
                             false,
                             20,
                             "IONEX_CDDIS",
@@ -21119,7 +21295,7 @@ pub fn execute_open_geodata_query_with_progress(
                         &data_url,
                         Some(access_token),
                         None,
-                        None,
+                        Some(is_trusted_builtin_geodata_host),
                         false,
                         1800,
                         "CDSE_POD_DOWNLOAD",
@@ -23162,7 +23338,7 @@ pub fn execute_open_geodata_query_with_progress(
                             data_url,
                             Some(bearer_tok.as_str()),
                             None,
-                            None,
+                            Some(is_trusted_builtin_geodata_host),
                             false,
                             1800,
                             "BHOONIDHI_SBAND",
@@ -23771,7 +23947,7 @@ fn execute_open_earth_env_dataset_query(
                 &dl_url,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 1800,
                 "OPEN_GEODATA",
@@ -23791,7 +23967,7 @@ fn execute_open_earth_env_dataset_query(
                         &surface_url,
                         None,
                         None,
-                        None,
+                        Some(is_trusted_builtin_geodata_host),
                         false,
                         1800,
                         "OPEN_GEODATA_SURFACE",
@@ -25607,7 +25783,7 @@ fn execute_aws_sentinel1_grd_query(
                 &dl_url,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 300,
                 "AWS_S1_GRD",
@@ -25886,7 +26062,7 @@ fn execute_noaa_aws_weather_query(
                 list_url.as_str(),
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 30,
                 "NOAA_GOES_LIST",
@@ -25989,7 +26165,7 @@ fn execute_noaa_aws_weather_query(
                     dl_url,
                     None,
                     None,
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     false,
                     180,
                     "NOAA_GOES",
@@ -26070,7 +26246,7 @@ fn execute_noaa_aws_weather_query(
             &idx_url,
             None,
             None,
-            None,
+            Some(is_trusted_builtin_geodata_host),
             false,
             20,
             "NOAA_GFS_IDX_SCAN",
@@ -26208,7 +26384,7 @@ fn execute_noaa_aws_weather_query(
                 grib_url,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 240,
                 "NOAA_GFS_FULL",
@@ -26239,7 +26415,7 @@ fn execute_noaa_aws_weather_query(
                     idx_url,
                     None,
                     None,
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     false,
                     60,
                     "NOAA_GFS_IDX",
@@ -26283,7 +26459,7 @@ fn execute_noaa_aws_weather_query(
                     grib_url,
                     None,
                     Some(range_hdr.as_str()),
-                    None,
+                    Some(is_trusted_builtin_geodata_host),
                     false,
                     120,
                     "NOAA_GFS_RANGE",
@@ -26796,7 +26972,7 @@ fn execute_overture_maps_query(
                 aws_href,
                 None,
                 None,
-                None,
+                Some(is_trusted_builtin_geodata_host),
                 false,
                 300,
                 "OVERTURE",
@@ -34923,9 +35099,25 @@ files = [\n\
         );
 
         let nxdomain = reqwest::Url::parse("https://nonexistent.invalid/raster.tif").unwrap();
+        let unallowlisted_proxy_err =
+            build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None).expect_err(
+                "manual proxy MUST fail closed on unallowlisted custom hostnames without local IP pinning",
+            );
         assert!(
-            build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None).is_ok(),
-            "manual proxy allows external HTTPS host when local DNS cannot resolve proxy-only hosts"
+            unallowlisted_proxy_err.contains("SSRF_REJECTED_PROXY_UNTRUSTED_HOST"),
+            "got: {unallowlisted_proxy_err}"
+        );
+        assert!(
+            build_ssrf_guarded_hop_client(
+                &root,
+                &valid_target,
+                Some(is_trusted_builtin_geodata_host),
+                false,
+                15,
+                None
+            )
+            .is_ok(),
+            "manual proxy allows explicitly allowlisted trusted built-in geodata hosts"
         );
 
         // 3. Direct mode (proxy_enabled=false) rejects unresolvable external DNS instead of tunneling
@@ -35805,7 +35997,12 @@ files = [\n\
             fs::create_dir_all(&mbt_sym_dir).unwrap();
             let real_target = dir.join("do_not_touch.bin");
             fs::write(&real_target, b"KEEP_ME").unwrap();
-            let sym_mbt = mbt_sym_dir.join("mosaic_custom_z10.mbtiles");
+            let canon_sym_tag = xyz_canonical_source_tag(
+                "custom",
+                &format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}"),
+                None,
+            );
+            let sym_mbt = mbt_sym_dir.join(format!("mosaic_{canon_sym_tag}_z10.mbtiles"));
             std::os::unix::fs::symlink(&real_target, &sym_mbt).unwrap();
             let sym_err = execute_open_geodata_query(
                 &dir,
@@ -37513,11 +37710,11 @@ files = [\n\
             dl_file.extension().and_then(|s| s.to_str()),
             Some("pmtiles")
         );
-        assert!(dl_file
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("mosaic_custom_z17_"));
+        let dl_name = dl_file.file_name().unwrap().to_string_lossy();
+        assert!(
+            dl_name.starts_with("mosaic_custom_") && dl_name.contains("_z17_"),
+            "unexpected pmtiles name: {dl_name}"
+        );
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
@@ -38374,5 +38571,262 @@ files = [\n\
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_base256_overflow_and_negative_sizes_are_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-tar-b256-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_tar_with_size_bytes = |sz: [u8; 12]| -> Vec<u8> {
+            let mut hdr = [0u8; 512];
+            hdr[..5].copy_from_slice(b"a.tif");
+            hdr[100..108].copy_from_slice(b"0000644\0");
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            hdr[124..136].copy_from_slice(&sz);
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].copy_from_slice(b"        ");
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
+            hdr[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            let mut tar = Vec::with_capacity(2048);
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(&[b'x'; 512]);
+            tar.extend_from_slice(&[0u8; 1024]);
+            tar
+        };
+
+        // 2^64 + 1 encoded in base-256: high bits nonzero -> MUST NOT truncate to 1 byte!
+        let ovf_tar = make_tar_with_size_bytes([0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let ovf_tar_path = dir.join("overflow.tar");
+        fs::write(&ovf_tar_path, &ovf_tar).unwrap();
+        let err_tar = validate_science_artifact_file(&ovf_tar_path)
+            .expect_err("TAR base-256 2^64+1 size must fail closed");
+        assert!(
+            err_tar.contains("INVALID_TAR_SIZE_OVERFLOW"),
+            "got: {err_tar}"
+        );
+
+        let ovf_tgz_path = dir.join("overflow.tgz");
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &ovf_tar).unwrap();
+        fs::write(&ovf_tgz_path, enc.finish().unwrap()).unwrap();
+        let err_tgz = validate_science_artifact_file(&ovf_tgz_path)
+            .expect_err("TGZ TAR base-256 2^64+1 size must fail closed");
+        assert!(
+            err_tgz.contains("INVALID_TAR_SIZE_OVERFLOW"),
+            "got: {err_tgz}"
+        );
+
+        // Negative base-256 (-1) MUST be rejected cleanly
+        let neg_tar = make_tar_with_size_bytes([0xFF; 12]);
+        let neg_path = dir.join("negative.tar");
+        fs::write(&neg_path, &neg_tar).unwrap();
+        let err_neg = validate_science_artifact_file(&neg_path)
+            .expect_err("negative TAR base-256 size must fail closed");
+        assert!(
+            err_neg.contains("INVALID_TAR_NEGATIVE_SIZE"),
+            "got: {err_neg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_xyz_pmtiles_distinct_services_and_headers_do_not_collide() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+            use flate2::{write::ZlibEncoder, Compression, Crc};
+            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            for _ in 0..256 {
+                raw_rows.push(0);
+                for _ in 0..256 {
+                    raw_rows.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw_rows).unwrap();
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let push_chunk = |dest: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+                dest.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                dest.extend_from_slice(tag);
+                dest.extend_from_slice(body);
+                let mut crc = Crc::new();
+                crc.update(tag);
+                crc.update(body);
+                dest.extend_from_slice(&crc.sum().to_be_bytes());
+            };
+            let mut ihdr = [0u8; 13];
+            ihdr[0..4].copy_from_slice(&256u32.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&256u32.to_be_bytes());
+            ihdr[8] = 8;
+            ihdr[9] = 6;
+            push_chunk(&mut out, b"IHDR", &ihdr);
+            push_chunk(&mut out, b"IDAT", &idat);
+            push_chunk(&mut out, b"IEND", &[]);
+            out
+        }
+        let png_a = make_solid_png(200, 30, 30);
+        let png_b = make_solid_png(30, 40, 220);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut stream) = stream_res {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    let body: &[u8] = if req_txt.contains("/svcB/")
+                        || req_txt.to_ascii_lowercase().contains("dataset-secret-beta")
+                    {
+                        &png_b
+                    } else {
+                        &png_a
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage-custom-xyz-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shared_out = root.join("shared_out");
+        fs::create_dir_all(&shared_out).unwrap();
+        fs::write(
+            root.join("network-settings.json"),
+            json!({
+                "proxy_enabled": false,
+                "proxy_url": "",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let res_a = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/svcA/{{z}}/{{x}}/{{y}}.png?token=alpha-tok:13:nomosaic:pmtiles"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(shared_out.to_string_lossy().to_string()),
+                custom_headers: Some(std::collections::BTreeMap::from([(
+                    "X-Dataset".to_owned(),
+                    "dataset-secret-alpha".to_owned(),
+                )])),
+                ..Default::default()
+            },
+        )
+        .expect("custom xyz A ok");
+        let path_a = PathBuf::from(res_a["pmtiles_path"].as_str().unwrap());
+        let item_id_a = res_a["target_item_id"].as_str().unwrap().to_owned();
+        assert!(path_a.is_file());
+
+        // Service B (different URL) in SAME output_path, bbox, zoom, format
+        let res_b = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/svcB/{{z}}/{{x}}/{{y}}.png:13:nomosaic:pmtiles"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(shared_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("custom xyz B ok");
+        let path_b = PathBuf::from(res_b["pmtiles_path"].as_str().unwrap());
+        let item_id_b = res_b["target_item_id"].as_str().unwrap().to_owned();
+        assert!(path_b.is_file());
+        assert_ne!(
+            path_a, path_b,
+            "distinct custom services must produce distinct PMTiles paths"
+        );
+        assert_ne!(
+            item_id_a, item_id_b,
+            "distinct custom services must produce distinct target_item_id"
+        );
+        assert!(
+            path_a.is_file(),
+            "service A PMTiles must not be overwritten by B"
+        );
+
+        // Same /svcA URL with DIFFERENT X-Dataset header value must NOT collide or reuse A's archive/item
+        let res_a2 = execute_open_geodata_query(
+            &root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                keyword: Some(format!(
+                    "custom:http://{addr}/svcA/{{z}}/{{x}}/{{y}}.png?token=alpha-tok:13:nomosaic:pmtiles"
+                )),
+                bbox: Some([117.26, 31.85, 117.27, 31.86]),
+                output_path: Some(shared_out.to_string_lossy().to_string()),
+                custom_headers: Some(std::collections::BTreeMap::from([(
+                    "X-Dataset".to_owned(),
+                    "dataset-secret-beta".to_owned(),
+                )])),
+                ..Default::default()
+            },
+        )
+        .expect("custom xyz A with different header value ok");
+        let path_a2 = PathBuf::from(res_a2["pmtiles_path"].as_str().unwrap());
+        let item_id_a2 = res_a2["target_item_id"].as_str().unwrap().to_owned();
+        assert_ne!(
+            path_a, path_a2,
+            "changing custom header value must not collide or reuse A"
+        );
+        assert_ne!(item_id_a, item_id_a2);
+
+        // Zero raw secret leakage in filenames, target_item_id, or tiles_manifest.json
+        let manifest_txt = fs::read_to_string(shared_out.join("tiles_manifest.json")).unwrap();
+        for forbidden in ["dataset-secret-alpha", "dataset-secret-beta", "alpha-tok"] {
+            assert!(!path_a.to_string_lossy().contains(forbidden));
+            assert!(!path_a2.to_string_lossy().contains(forbidden));
+            assert!(!item_id_a.contains(forbidden));
+            assert!(!item_id_a2.contains(forbidden));
+            assert!(!manifest_txt.contains(forbidden));
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }

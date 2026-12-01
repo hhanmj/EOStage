@@ -13336,3 +13336,300 @@ fn gis_local_process_and_external_execute_execute_after_propose_plan_and_approva
         "rejected GIS plan must never execute extension tools"
     );
 }
+
+#[test]
+fn geo_vector_write_tools_obey_approval_gates_and_persist_auto_approvals() {
+    let f = fixture("geo-vector-approval-gate", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        insar_agent_model::ToolDescription {
+            name: "geo_vector_prepare".into(),
+            description: "prepare raster".into(),
+            parameters: json!({"type": "object"}),
+        },
+        insar_agent_model::ToolDescription {
+            name: "geo_vector_inspect_tile".into(),
+            description: "read-only inspect tile".into(),
+            parameters: json!({"type": "object"}),
+        },
+        insar_agent_model::ToolDescription {
+            name: "geo_vector_vectorize".into(),
+            description: "vectorize annotations".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+
+    // 1. ConfirmChanges blocks geo_vector_prepare & geo_vector_vectorize, while allowing read-only inspect_tile
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::ConfirmChanges))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "gv-deny-prep",
+            "geo_vector_prepare",
+            json!({"gis_output_name": "scene.tif", "target_type": "buildings"}),
+        ),
+        tool_turn(
+            "gv-deny-vec",
+            "geo_vector_vectorize",
+            json!({
+                "job_id": "gv-job-1",
+                "annotations": [{"geometry_type": "bbox", "bbox": [10, 10, 50, 50]}]
+            }),
+        ),
+        tool_turn(
+            "gv-allow-inspect",
+            "geo_vector_inspect_tile",
+            json!({"job_id": "gv-job-1", "tile_id": "tile_0_0"}),
+        ),
+        text_turn(
+            json!({"text": "变更前确认模式下已拦截矢量化写入，只读查看可正常执行。", "claims": []}),
+        ),
+    ]);
+    f.host
+        .send(&f.session, "测试矢量化权限门禁", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let calls_confirm = f.fake.extension_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls_confirm.len(),
+        1,
+        "ConfirmChanges must only allow read-only inspect_tile: {calls_confirm:?}"
+    );
+    assert_eq!(calls_confirm[0].0, "geo_vector_inspect_tile");
+
+    let rounds = tool_rounds(&f);
+    for cid in ["gv-deny-prep", "gv-deny-vec"] {
+        let failed = rounds
+            .iter()
+            .find(|r| r["call_id"] == cid && r["status"] == "failed")
+            .unwrap_or_else(|| panic!("expected denied round for {cid}: {rounds:?}"));
+        let msg = failed["output_summary"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("requires_user_confirmation"),
+            "{cid}: {failed}"
+        );
+    }
+    let detail_confirm = f
+        .host
+        .run_open(&f.host.runs_list(&f.session).unwrap()[0].run_id)
+        .unwrap();
+    assert_eq!(
+        detail_confirm
+            .events
+            .iter()
+            .filter(|e| e.kind == "tool_denied" && e.payload["code"] == "AGENT_APPROVAL_REQUIRED")
+            .count(),
+        2,
+        "both ConfirmChanges denials must persist AGENT_APPROVAL_REQUIRED tool_denied trace events"
+    );
+
+    // 2. AutoApprove & FullAccess reject custom job_dir/invalid args BEFORE SQLite writes,
+    //    and persist auto_by_mode AgentPlanRow + AgentApprovalRow when valid.
+    for (idx, (mode, expected_mode_str)) in [
+        (PermissionMode::AutoApprove, "auto_approve"),
+        (PermissionMode::FullAccess, "full_access"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.fake.extension_calls.lock().unwrap().clear();
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        let bad_dir_id = format!("gv-custom-dir-{idx}");
+        let prep_id = format!("gv-auto-prep-{idx}");
+        let vec_id = format!("gv-auto-vec-{idx}");
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &bad_dir_id,
+                "geo_vector_prepare",
+                json!({"gis_output_name": "scene.tif", "job_dir": "/tmp/outside_job_dir"}),
+            ),
+            tool_turn(
+                &prep_id,
+                "geo_vector_prepare",
+                json!({"gis_output_name": "scene.tif", "target_type": "buildings"}),
+            ),
+            tool_turn(
+                &vec_id,
+                "geo_vector_vectorize",
+                json!({
+                    "job_id": "gv-job-1",
+                    "annotations": [{"geometry_type": "bbox", "bbox": [10, 10, 50, 50]}]
+                }),
+            ),
+            text_turn(json!({"text": "已完成矢量化写入与审批留痕。", "claims": []})),
+        ]);
+        let run_id = f
+            .host
+            .send(
+                &f.session,
+                &format!("自动批准矢量化 {expected_mode_str}"),
+                SendContext::default(),
+            )
+            .unwrap();
+        events_of(&f, "conclusion", idx + 2);
+        let calls = f.fake.extension_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "{expected_mode_str}: {calls:?}");
+        assert_eq!(calls[0].0, "geo_vector_prepare");
+        assert_eq!(calls[1].0, "geo_vector_vectorize");
+
+        let detail = f.host.run_open(&run_id).unwrap();
+        let approval_events: Vec<_> = detail
+            .events
+            .iter()
+            .filter(|e| e.kind == "approval")
+            .collect();
+        assert_eq!(
+            approval_events.len(),
+            2,
+            "both geo_vector_prepare and geo_vector_vectorize must persist approval records"
+        );
+        for ev in approval_events {
+            assert_eq!(ev.payload["approval"]["decision"], "auto_by_mode");
+            assert_eq!(ev.payload["approval"]["mode"], expected_mode_str);
+            let plan_id = ev.payload["plan_id"].as_str().unwrap().to_owned();
+            let row = f
+                .fake
+                .with_store(|s| s.agent_plan(&plan_id))
+                .unwrap()
+                .unwrap()
+                .expect("persisted AgentPlanRow in SQLite");
+            assert_eq!(row.status, "approved");
+        }
+    }
+
+    // 3. Fail-closed if SQLite approval persistence fails under FullAccess
+    f.fake.extension_calls.lock().unwrap().clear();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate_id = "gv-approval-store-down-gate";
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.to_owned(), (started_tx, release_rx));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "gv-setup-gate",
+            "geo_vector_inspect_tile",
+            json!({"job_id": "gv-job-1", "tile_id": "tile_0_0", "gate_id": gate_id}),
+        ),
+        tool_turn(
+            "gv-sqlite-fail",
+            "geo_vector_prepare",
+            json!({"gis_output_name": "scene.tif", "target_type": "buildings"}),
+        ),
+        text_turn(json!({"text": "审批持久化失败已阻止执行。", "claims": []})),
+    ]);
+    let fail_run_id = f
+        .host
+        .send(&f.session, "测试审批写库失败阻断", SendContext::default())
+        .unwrap();
+    started_rx.recv().unwrap();
+    let down_clone = Arc::clone(&f.fake.store_down);
+    *f.fake.on_store_down.lock().unwrap() = Some(Box::new(move || {
+        down_clone.store(false, Ordering::SeqCst);
+    }));
+    f.fake.store_down.store(true, Ordering::SeqCst);
+    release_tx.send(()).unwrap();
+    events_of(&f, "conclusion", 4);
+    let fail_calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert_eq!(
+        fail_calls.len(),
+        1,
+        "only read-only geo_vector_inspect_tile gate ran; geo_vector_prepare MUST be blocked on SQLite fail: {fail_calls:?}"
+    );
+    assert_eq!(fail_calls[0].0, "geo_vector_inspect_tile");
+    let fail_detail = f.host.run_open(&fail_run_id).unwrap();
+    assert!(
+        fail_detail.events.iter().any(
+            |e| e.kind == "tool_denied" && e.payload["code"] == "AGENT_APPROVAL_PERSIST_FAILED"
+        ),
+        "must record AGENT_APPROVAL_PERSIST_FAILED denial event: {:?}",
+        fail_detail.events
+    );
+}
+
+#[test]
+fn approved_gis_extension_business_failure_fails_plan_and_stops_remaining_steps() {
+    let f = fixture("gis-ext-biz-failure", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        insar_agent_model::ToolDescription {
+            name: "gis_local_process".into(),
+            description: "local gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+        insar_agent_model::ToolDescription {
+            name: "gis_external_execute".into(),
+            description: "external gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": false,
+        "code": "PLUGIN_DISABLED",
+        "error": "eostage-gdal-stream-plugin is disabled"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-propose-fail-step0",
+            "propose_plan",
+            json!({
+                "steps": [
+                    {
+                        "tool_id": "gis_local_process",
+                        "label_zh": "本地栅格裁剪",
+                        "input": {"domain": "raster", "operation": "clip", "output_filename": "clip.tif"}
+                    },
+                    {
+                        "tool_id": "gis_external_execute",
+                        "label_zh": "后续外部步骤",
+                        "input": {"toolchain": "qgis", "action": "run_algorithm", "algorithm": "native:buffer"}
+                    }
+                ]
+            }),
+        ),
+        text_turn(json!({"text": "第 1 步 GIS 执行返回业务失败，后续步骤已中止。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "执行两步 GIS 处理", SendContext::default())
+        .unwrap();
+    let confirm = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let plan_id = confirm["plan_id"].as_str().unwrap().to_owned();
+    let snapshot = confirm["snapshot"].clone();
+    f.host.plan_approve(&plan_id, snapshot, None).unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "step 1 ok:false business failure must halt step 2 execution: {calls:?}"
+    );
+    assert_eq!(calls[0].0, "gis_local_process");
+
+    // Verify the model's tool response for propose_plan reports failed status, NEVER done/completed
+    let seen = f.replay.seen.lock().unwrap().clone();
+    let plan_tool_msg = seen
+        .iter()
+        .flat_map(|turn| turn.iter())
+        .find(|m| m.role == "tool" && m.content.contains(&plan_id))
+        .expect("plan result passed back to model");
+    let plan_payload: Value = serde_json::from_str(&plan_tool_msg.content).unwrap();
+    let plan_result = &plan_payload["result"];
+    assert_eq!(
+        plan_result["status"], "failed",
+        "plan status must be failed when approved extension returns ok:false: {plan_result}"
+    );
+    let steps = plan_result["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["tool_id"], "gis_local_process");
+    assert_eq!(steps[0]["status"], "failed");
+
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(
+        detail.events.iter().any(|e| e.kind == "tool_denied"),
+        "business failure must emit tool_denied event in run trace"
+    );
+}

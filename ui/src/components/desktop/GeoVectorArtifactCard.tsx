@@ -57,10 +57,15 @@ export function GeoVectorArtifactCard({
     summary?.status === "confirm_required";
 
   useEffect(() => {
-    if (!jobId) return;
+    setArtifact(null);
+    setLoadError(null);
+    setPushedToMap(false);
+    if (!jobId) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     setLoading(true);
-    setLoadError(null);
     geoVectorArtifactGet(jobId)
       .then((rec) => {
         if (!cancelled) {

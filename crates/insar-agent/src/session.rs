@@ -3464,6 +3464,10 @@ fn is_side_effect_download_extension_tool(tool_id: &str, args: &Value) -> bool {
     }
 }
 
+fn is_side_effect_geo_vector_tool(tool_id: &str) -> bool {
+    matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize")
+}
+
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
     matches!(tool_id, "gis_external_execute" | "gis_local_process")
 }
@@ -4127,6 +4131,76 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                         "error": "ARIA_S1_GUNW_FRAME_UNSUPPORTED: ARIA S1 GUNW 仅支持 Track 筛选",
                     }));
                 }
+            }
+            None
+        }
+        "geo_vector_prepare" => {
+            if let Some(job_id) = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let valid_id = job_id.len() <= 64
+                    && job_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !valid_id {
+                    return Some(json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": "INVALID_JOB_ID: job_id 仅允许 1..=64 位字母、数字、下划线或连字符",
+                    }));
+                }
+            }
+            let has_source = ["gee_artifact_id", "gis_output_name", "job_id", "source_ref"]
+                .iter()
+                .any(|k| {
+                    args.get(*k)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+            if !has_source {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "MISSING_RASTER_SOURCE: geo_vector_prepare 需要提供 gee_artifact_id、gis_output_name、source_ref=\"message_file\" 或已有 job_id",
+                }));
+            }
+            None
+        }
+        "geo_vector_vectorize" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let valid_id = !job_id.is_empty()
+                && job_id.len() <= 64
+                && job_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !valid_id {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "INVALID_JOB_ID: geo_vector_vectorize 必须提供有效 job_id",
+                }));
+            }
+            let has_annotations = args
+                .get("annotations")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_annotations {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "EMPTY_ANNOTATIONS: geo_vector_vectorize 必须提供非空 annotations 数组",
+                }));
             }
             None
         }
@@ -6156,45 +6230,65 @@ where
             return Ok(result);
         }
         // Uniform side-effect authorization gate: extension download/task-creation
-        // tools MUST obey the session's PermissionMode (`ConfirmChanges` never auto-starts,
-        // model-suggested custom output directories are always blocked, invalid args are
-        // rejected before SQLite writes, and AutoApprove/FullAccess persist atomic auto_by_mode
-        // approval rows and fail closed if approval persistence fails).
-        if is_side_effect_download_extension_tool(&call.name, &call.arguments) {
+        // and GeoVector artifact write tools MUST obey the session's PermissionMode
+        // (`ConfirmChanges` never auto-starts, model-suggested custom output directories
+        // are always blocked, invalid args are rejected before SQLite writes, and
+        // AutoApprove/FullAccess persist atomic auto_by_mode approval rows and fail
+        // closed if approval persistence fails).
+        if is_side_effect_download_extension_tool(&call.name, &call.arguments)
+            || is_side_effect_geo_vector_tool(&call.name)
+        {
             let mode = self.host.effective_mode(&self.session_id);
+            let is_geo_vector_write = is_side_effect_geo_vector_tool(&call.name);
             let custom_dir_requested = ["output_root", "output_dir"].iter().any(|k| {
                 call.arguments
                     .get(*k)
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
-            }) || call.arguments.get("gee_params").is_some_and(|gp| {
-                ["output_path", "output_dir", "output_root"]
-                    .iter()
-                    .any(|k| {
-                        gp.get(*k)
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty())
-                    })
-            }) || (call.name == "open_geodata_query"
+            }) || (is_geo_vector_write
                 && call
                     .arguments
-                    .get("output_path")
+                    .get("job_dir")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .is_some_and(|s| {
-                        !s.is_empty() && (s.contains('/') || s.contains('\\') || s.contains(':'))
-                    }));
+                    .is_some_and(|s| !s.trim().is_empty()))
+                || call.arguments.get("gee_params").is_some_and(|gp| {
+                    ["output_path", "output_dir", "output_root"]
+                        .iter()
+                        .any(|k| {
+                            gp.get(*k)
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                        })
+                })
+                || (call.name == "open_geodata_query"
+                    && call
+                        .arguments
+                        .get("output_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| {
+                            !s.is_empty()
+                                && (s.contains('/') || s.contains('\\') || s.contains(':'))
+                        }));
             let block_reason = if mode == PermissionMode::ConfirmChanges {
-                Some((
-                    "requires_user_confirmation",
-                    "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
-                    "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
-                ))
+                if is_geo_vector_write {
+                    Some((
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接生成、覆盖或清理矢量提取任务目录及磁盘产物。",
+                        "请先向用户说明待矢量化的源影像、目标类型与预计输出操作，待用户明确批准或切换到自动批准模式后再调用。",
+                    ))
+                } else {
+                    Some((
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
+                        "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
+                    ))
+                }
             } else if custom_dir_requested {
                 Some((
                     "output_dir_unverified",
-                    "模型直接指定的输出目录未经用户确认，已拒绝自动启动下载。",
-                    "请省略 output_root / output_dir 以使用默认下载目录，或让用户在桌面确认卡上指定目录。",
+                    "模型直接指定的输出目录未经用户确认，已拒绝自动执行。",
+                    "请省略 output_root / output_dir / job_dir 以使用默认受控目录，或让用户在桌面确认卡上指定目录。",
                 ))
             } else {
                 None
@@ -11496,13 +11590,24 @@ where
                             .service
                             .application_call_extension_tool(tool_id, &exec_input)
                         {
-                            Some(Ok(val)) => parked.state.executor.record_extension_execution(
-                                tool_id,
-                                &event_id,
-                                &val,
-                                &mut parked.state.writer,
-                                &at,
-                            ),
+                            Some(Ok(val)) => {
+                                let rec = parked.state.executor.record_extension_execution(
+                                    tool_id,
+                                    &event_id,
+                                    &val,
+                                    &mut parked.state.writer,
+                                    &at,
+                                );
+                                match rec {
+                                    Ok(_)
+                                        if val.get("ok").and_then(Value::as_bool)
+                                            == Some(false) =>
+                                    {
+                                        Err(ExecutionError::Service(executor::ErrorClass::Business))
+                                    }
+                                    other => other,
+                                }
+                            }
                             Some(Err(_err)) => {
                                 Err(ExecutionError::Service(executor::ErrorClass::Business))
                             }

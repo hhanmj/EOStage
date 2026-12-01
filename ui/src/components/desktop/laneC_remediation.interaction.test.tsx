@@ -3,8 +3,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { registerHooks } from "node:module";
+import { transformSync } from "esbuild";
 import React, { act } from "react";
 import { render, fireEvent, cleanup } from "@/test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import { I18nProvider, setCurrentLocale } from "@/i18n";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "@/test-utils/workbenchDesktopBridge";
+import {
+  getGeeLayerStoreSnapshot,
+  resetGeeLayerStoreForTest,
+} from "@/lib/geeCloudSuiteClient";
+import { WaybackPanel } from "./WaybackPanel";
+import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 
 import {
   ManualConditionsPanel,
@@ -1614,6 +1629,475 @@ test("[REDLINE-4] DesktopWorkbench finishCurrentSearchBusy invokes finishSearchB
   assert.equal(finished, 1);
 });
 
+test("[REDLINE-4] WaybackPanel Cancel immediately invalidates in-flight waybackScanStart and blocks late polling or stale results", async () => {
+  const cancelledScanIds: string[] = [];
+  let statusPollCalls = 0;
+  let resolveScanStart: ((value: Record<string, unknown>) => void) | null = null;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        const ds = String(req.dataset || "");
+        if (ds === "esri_wayback_versions") {
+          return {
+            ok: true,
+            versions: [
+              {
+                release_num: "3692",
+                release_date: "2026-01-15",
+                label: "2026-01-15 (3692)",
+                item_url: "https://www.arcgis.com/home/item.html?id=3692",
+                tile_url_template:
+                  "https://wayback-a.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/3692/{z}/{y}/{x}",
+                metadata_layer_url:
+                  "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2026_r1/MapServer",
+              },
+            ],
+          };
+        }
+        if (ds === "esri_wayback_probe_zoom") {
+          return { ok: true, max_zoom: 18 };
+        }
+        if (ds === "esri_wayback_scan_start") {
+          return await new Promise<Record<string, unknown>>((resolve) => {
+            resolveScanStart = resolve;
+          });
+        }
+        if (ds === "esri_wayback_scan_status") {
+          statusPollCalls += 1;
+          return { ok: true, status: "running", completed: 1, total: 1 };
+        }
+        if (ds === "esri_wayback_scan_cancel") {
+          const gp = (req.gee_params || {}) as Record<string, unknown>;
+          if (typeof gp.scan_id === "string") cancelledScanIds.push(gp.scan_id);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    const view = render(
+      <I18nProvider>
+        <WaybackPanel
+          workingAoi={{ west: 117.1, south: 31.7, east: 117.3, north: 31.9 }}
+          selectedZooms={[18]}
+          activeVersionId="3692"
+          selectedPeriods={[]}
+          probedMaxZoom={18}
+          onChangeActiveVersionId={() => {}}
+          onChangeSelectedPeriods={() => {}}
+          onChangeProbedMaxZoom={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    const startBtn = await waitFor(() => view.getByTestId("wayback-start-scan"));
+    await act(async () => {
+      fireEvent.click(startBtn);
+    });
+    const cancelBtn = await waitFor(() => view.getByTestId("wayback-cancel-scan"));
+    assert.ok(resolveScanStart !== null, "waybackScanStart must be in flight");
+
+    // Cancel BEFORE waybackScanStart resolves
+    await act(async () => {
+      fireEvent.click(cancelBtn);
+    });
+
+    // Late arrival of pending waybackScanStart response (even with status:"completed" + result)
+    await act(async () => {
+      resolveScanStart?.({
+        ok: true,
+        scan_id: "late-scan-race-1",
+        status: "completed",
+        completed: 1,
+        total: 1,
+        result: {
+          scan_mode: "fast",
+          zoom: 18,
+          bbox: [117.1, 31.7, 117.3, 31.9],
+          effective_layer: 1,
+          used_fallback_layer: false,
+          total_releases_scanned: 1,
+          changed_releases_count: 1,
+          unique_captures_count: 1,
+          captures: [],
+          release_summaries: [],
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    assert.ok(
+      cancelledScanIds.includes("late-scan-race-1"),
+      "late scan_id returned after Cancel must be explicitly cancelled",
+    );
+    assert.ok(
+      view.queryByTestId("wayback-scan-results") === null,
+      "cancelled Wayback scan must discard late result and never render stale scan results",
+    );
+    assert.equal(statusPollCalls, 0, "cancelled scan must not schedule follow-up polling");
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("[REDLINE-4] GeoVectorArtifactCard clears previous job artifact and map-push state immediately on jobId change", async () => {
+  let resolveJobB: ((val: Record<string, unknown>) => void) | null = null;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        const kw = String(req.keyword || "");
+        if (kw === "job-a") {
+          return {
+            ok: true,
+            job_id: "job-a",
+            status: "candidate_unverified",
+            target_profile: "buildings",
+            recommended_geometry: "polygon",
+            crs: "EPSG:4326",
+            metric_crs: "EPSG:32650",
+            wgs84_bbox: [117.1, 31.7, 117.2, 31.8],
+            width: 256,
+            height: 256,
+            native_gsd_m: 10,
+            effective_preview_gsd_m: 10,
+            valid_pixel_fraction: 1,
+            tile_count: 1,
+            auto_tile_cap: 16,
+            confirm_required: false,
+            known_limitations: [],
+            feature_counts: { polygons: 3, lines: 0, points: 0, total: 3 },
+            features_geojson_4326: {
+              type: "FeatureCollection",
+              features: [
+                {
+                  type: "Feature",
+                  geometry: {
+                    type: "Polygon",
+                    coordinates: [[[117.1, 31.7], [117.15, 31.7], [117.15, 31.75], [117.1, 31.75], [117.1, 31.7]]],
+                  },
+                  properties: {},
+                },
+              ],
+            },
+          };
+        }
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          resolveJobB = resolve;
+        });
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    const view = render(
+      <I18nProvider>
+        <GeoVectorArtifactCard
+          toolId="geo_vector_vectorize"
+          summary={{ job_id: "job-a", status: "candidate_unverified" }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.ok((view.container.textContent || "").includes("EPSG:4326")));
+
+    // Switch to job-b while job-b fetch is still pending: stale job-a CRS/map button must vanish immediately
+    view.rerender(
+      <I18nProvider>
+        <GeoVectorArtifactCard
+          toolId="geo_vector_vectorize"
+          summary={{ job_id: "job-b", status: "prepared" }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.ok(resolveJobB !== null));
+    const pendingText = view.container.textContent || "";
+    assert.equal(
+      pendingText.includes("EPSG:4326"),
+      false,
+      "previous job-a CRS metadata must be cleared immediately when switching to job-b",
+    );
+
+    await act(async () => {
+      resolveJobB?.({
+        ok: true,
+        job_id: "job-b",
+        status: "prepared",
+        target_profile: "roads_rivers",
+        recommended_geometry: "line",
+        crs: "EPSG:32650",
+        metric_crs: "EPSG:32650",
+        wgs84_bbox: [117.1, 31.7, 117.2, 31.8],
+        width: 512,
+        height: 512,
+        native_gsd_m: 1,
+        effective_preview_gsd_m: 2,
+        valid_pixel_fraction: 1,
+        tile_count: 1,
+        auto_tile_cap: 16,
+        confirm_required: false,
+        known_limitations: [],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => assert.ok((view.container.textContent || "").includes("EPSG:32650")));
+  } finally {
+    cleanup();
+    resetGeeLayerStoreForTest();
+    clearTestDesktopShellBridge();
+  }
+});
+
+test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B races and mode switches", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const geeResourceId = "science.sentinel-2.l2a.v1";
+  const geeSource: SourceDescriptor = {
+    resource_id: geeResourceId,
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+    filter_schema_id: "search.optical.sentinel-2.l2a.v1",
+    filter_schema_revision: 1,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const sarSource: SourceDescriptor = {
+    ...geeSource,
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+  };
+  const geeBatchId = "gee-batch-race";
+  const geeItems = [
+    {
+      item_id: "gee-composite::COPERNICUS/S2_RACE_A",
+      provider_id: "gee",
+      display_name: "GEE S2 Race A",
+      acquisition_datetime: "2026-06-01T00:00:00Z",
+      footprint_geojson: null,
+      metadata: {
+        footprint_bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        start_date: "2026-06-01",
+        end_date: "2026-06-15",
+      },
+      payload: {},
+      asset_access: { expected_size_bytes: 0 },
+      execution_policy: null,
+    },
+    {
+      item_id: "gee-composite::USGS/LANDSAT_RACE_B",
+      provider_id: "gee",
+      display_name: "GEE Landsat Race B",
+      acquisition_datetime: "2026-06-05T00:00:00Z",
+      footprint_geojson: null,
+      metadata: {
+        footprint_bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        start_date: "2026-06-01",
+        end_date: "2026-06-15",
+      },
+      payload: {},
+      asset_access: { expected_size_bytes: 0 },
+      execution_policy: null,
+    },
+  ];
+  const pendingAnalyze = new Map<
+    string,
+    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+  >();
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sarSource, geeSource],
+        sourceViews: async () => [
+          {
+            resource_id: geeResourceId,
+            batch_id: geeBatchId,
+            revision: 1,
+            item_count: geeItems.length,
+            searched_at: "2026-06-20T00:00:00Z",
+            pending_request_id: null,
+            last_error: null,
+          },
+        ],
+        batchPage: async (requestedBatchId: string, requestedRevision: number, page: number, pageSize: number) => {
+          if (requestedBatchId !== geeBatchId) {
+            return {
+              batch_id: requestedBatchId,
+              revision: requestedRevision,
+              page,
+              page_size: pageSize,
+              total_count: 0,
+              items: [],
+              rows: [],
+            };
+          }
+          return {
+            batch_id: geeBatchId,
+            revision: 1,
+            page: 0,
+            page_size: 250,
+            total_count: geeItems.length,
+            items: geeItems,
+            rows: [],
+          };
+        },
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "gee_cloud_analyze") {
+          const gp = (req.gee_params || {}) as Record<string, unknown>;
+          const assetId = String(gp.asset_id || "");
+          return await new Promise<Record<string, unknown>>((resolve, reject) => {
+            pendingAnalyze.set(assetId, { resolve, reject });
+          });
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    resetGeeLayerStoreForTest();
+    window.location.hash = "#/workbench";
+    const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+
+    await waitFor(() => assert.ok(view.getByTestId("manual-workbench")));
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${geeResourceId}"])`);
+      assert.ok(el, "optical source select option must be mounted");
+      return el as HTMLSelectElement;
+    });
+    fireEvent.change(sourceSelect, { target: { value: geeResourceId } });
+
+    const { previewBtnA, previewBtnB } = await waitFor(() => {
+      const a = view.container.querySelector(
+        '[data-scene-id="gee-composite::COPERNICUS/S2_RACE_A"] [data-testid="row-gee-preview"]',
+      );
+      const b = view.container.querySelector(
+        '[data-scene-id="gee-composite::USGS/LANDSAT_RACE_B"] [data-testid="row-gee-preview"]',
+      );
+      assert.ok(a && b, "both GEE preview buttons A and B must be mounted");
+      return { previewBtnA: a as HTMLElement, previewBtnB: b as HTMLElement };
+    });
+
+    // 1. Click Preview A then Preview B before A finishes; resolve B first, then late A
+    await act(async () => {
+      fireEvent.click(previewBtnA);
+      fireEvent.click(previewBtnB);
+    });
+    await waitFor(() => {
+      assert.ok(pendingAnalyze.has("COPERNICUS/S2_RACE_A"));
+      assert.ok(pendingAnalyze.has("USGS/LANDSAT_RACE_B"));
+    });
+
+    await act(async () => {
+      pendingAnalyze.get("USGS/LANDSAT_RACE_B")?.resolve({
+        ok: true,
+        artifact_id: "art-race-b",
+        title: "Race B Layer",
+        tile_url_template: "https://earthengine.googleapis.com/b/{z}/{x}/{y}",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => {
+      const ids = getGeeLayerStoreSnapshot().layers.map((l) => l.id);
+      const notice = view.container.textContent?.match(/已将「[^」]+」在线图层叠加到地图|GEE 图层预览失败：[^\n]+/)?.[0];
+      assert.deepEqual(ids, ["art-race-b"], `expected art-race-b; notice=${notice ?? "none"}`);
+    });
+
+    await act(async () => {
+      pendingAnalyze.get("COPERNICUS/S2_RACE_A")?.resolve({
+        ok: true,
+        artifact_id: "art-race-a",
+        title: "Stale Race A Layer",
+        tile_url_template: "https://earthengine.googleapis.com/a/{z}/{x}/{y}",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.deepEqual(
+      getGeeLayerStoreSnapshot().layers.map((l) => l.id),
+      ["art-race-b"],
+      "late Preview A must NOT overwrite newer Preview B layer",
+    );
+
+    // 2. Start another Preview A, switch scientific mode to Convert before A resolves/rejects
+    pendingAnalyze.clear();
+    await act(async () => {
+      fireEvent.click(previewBtnA);
+    });
+    await waitFor(() => assert.ok(pendingAnalyze.has("COPERNICUS/S2_RACE_A")));
+
+    const modeCombo = view.getByTestId("scientific-mode-select");
+    await act(async () => {
+      fireEvent.click(modeCombo);
+    });
+    const convertOption = await waitFor(() => {
+      const opts = view.getAllByRole("option");
+      const found = opts.find((opt) => (opt.textContent || "").includes("格式") || (opt.textContent || "").includes("处理") || (opt.textContent || "").includes("转换"));
+      assert.ok(found, `must find convert option in SpSelect listbox; saw: ${opts.map((o) => o.textContent).join(", ")}`);
+      return found;
+    });
+    await act(async () => {
+      fireEvent.click(convertOption);
+    });
+
+    await act(async () => {
+      pendingAnalyze.get("COPERNICUS/S2_RACE_A")?.reject(new Error("late failure after mode switch"));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      (view.container.textContent || "").includes("late failure after mode switch"),
+      false,
+      "late GEE preview error after mode switch must be silently discarded",
+    );
+  } finally {
+    cleanup();
+    resetGeeLayerStoreForTest();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});
+
 test("[REDLINE-4] explicit download never bypasses searchToken in canUpdateActiveView and honors task_recorded=false on early return", () => {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const src = fs.readFileSync(path.resolve(__dirname, "./DesktopWorkbench.tsx"), "utf-8");
@@ -1633,15 +2117,6 @@ test("[REDLINE-4] explicit download never bypasses searchToken in canUpdateActiv
     /isExplicitDownload\s*\|\|\s*canUpdateActiveView\(\)/.test(isCurrentBody),
     `isCurrentSearch must allow explicit downloads to finish background task refresh: ${isCurrentBody}`,
   );
-
-  // Runtime check for concurrent active VV download during newer VH search on the same source
-  let currentSearchToken = 10;
-  const startSearchToken = 10;
-  currentSearchToken = 11; // newer VH search started while VV download is in flight
-  const canUpdateActiveView = () => startSearchToken === currentSearchToken;
-  const isCurrentSearch = () => true || canUpdateActiveView();
-  assert.equal(isCurrentSearch(), true);
-  assert.equal(canUpdateActiveView(), false, "old VV download must not mark newer VH search row as downloaded");
 
   // Early-return persistence failure check on both GEE and open-geodata download branches
   assert.equal(
