@@ -377,6 +377,41 @@ impl UnifiedApplication for Fake {
     fn application_extension_tools(&self) -> Vec<insar_agent_model::ToolDescription> {
         self.extension_tools.lock().unwrap().clone()
     }
+    fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
+        if tool_id == "geo_vector_prepare"
+            && input.get("job_id").and_then(Value::as_str) == Some("nonexistent-job")
+        {
+            return Some(json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "code": "TOOL_ARGS_INVALID",
+                "error": "RASTER_NOT_FOUND: nonexistent-job has no prepared source"
+            }));
+        }
+        if tool_id == "geo_vector_vectorize" {
+            let malformed = input
+                .get("annotations")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.get("geometry_type").and_then(Value::as_str) == Some("polygon")
+                            && item
+                                .get("vertices")
+                                .and_then(Value::as_array)
+                                .is_none_or(|vs| vs.len() < 3)
+                    })
+                });
+            if malformed {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "INVALID_ANNOTATIONS: malformed polygon vertices"
+                }));
+            }
+        }
+        None
+    }
     fn application_call_extension_tool(
         &self,
         tool_id: &str,
@@ -13632,4 +13667,78 @@ fn approved_gis_extension_business_failure_fails_plan_and_stops_remaining_steps(
         detail.events.iter().any(|e| e.kind == "tool_denied"),
         "business failure must emit tool_denied event in run trace"
     );
+}
+
+#[test]
+fn pre_approval_validation_hook_blocks_side_effects_and_persists_zero_plans_in_auto_and_full_access(
+) {
+    for mode in [PermissionMode::AutoApprove, PermissionMode::FullAccess] {
+        let f = fixture(&format!("preapproval-zero-db-{}", mode.as_str()), vec![]);
+        *f.fake.extension_tools.lock().unwrap() = vec![
+            insar_agent_model::ToolDescription {
+                name: "geo_vector_prepare".into(),
+                description: "prepare raster".into(),
+                parameters: json!({"type": "object"}),
+            },
+            insar_agent_model::ToolDescription {
+                name: "geo_vector_vectorize".into(),
+                description: "vectorize annotations".into(),
+                parameters: json!({"type": "object"}),
+            },
+        ];
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "c-bad-job",
+                "geo_vector_prepare",
+                json!({"job_id": "nonexistent-job", "_eostage_approval_plan_id": "spoofed-id"}),
+            ),
+            tool_turn(
+                "c-bad-ann",
+                "geo_vector_vectorize",
+                json!({
+                    "job_id": "valid-job-id",
+                    "annotations": [{"geometry_type": "polygon", "vertices": []}],
+                    "_eostage_approval_plan_id": "spoofed-id"
+                }),
+            ),
+            text_turn(json!({"text": "参数校验未通过，未写入任何审批记录。", "claims": []})),
+        ]);
+        let run_id = f
+            .host
+            .send(&f.session, "测试预检拦截", SendContext::default())
+            .unwrap();
+        events_of(&f, "conclusion", 1);
+
+        assert!(
+            f.fake.extension_calls.lock().unwrap().is_empty(),
+            "rejected calls in mode={} must never reach extension execution",
+            mode.as_str()
+        );
+        let detail = f.host.run_open(&run_id).unwrap();
+        assert!(
+            !detail.events.iter().any(|e| e.kind == "approval"),
+            "rejected calls must NOT persist any approval event in mode={}",
+            mode.as_str()
+        );
+        let count_rows = |table: &str| -> i64 {
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            rusqlite::Connection::open(f.root.join("store.db"))
+                .unwrap()
+                .query_row(&sql, [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count_rows("agent_plans"),
+            0,
+            "zero agent_plans rows must be written"
+        );
+        assert_eq!(
+            count_rows("agent_approvals"),
+            0,
+            "zero agent_approvals rows must be written"
+        );
+    }
 }

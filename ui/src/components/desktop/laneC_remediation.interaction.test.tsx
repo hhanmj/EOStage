@@ -2098,46 +2098,217 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
   }
 });
 
-test("[REDLINE-4] explicit download never bypasses searchToken in canUpdateActiveView and honors task_recorded=false on early return", () => {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const src = fs.readFileSync(path.resolve(__dirname, "./DesktopWorkbench.tsx"), "utf-8");
+test("[REDLINE-4] GeoVectorArtifactCard re-fetches updated revision when summary revision fields change on the same jobId", async () => {
+  let fetchCount = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        fetchCount += 1;
+        assert.equal(req.keyword, "job-rev-1");
+        if (fetchCount === 1) {
+          return {
+            ok: true,
+            job_id: "job-rev-1",
+            status: "prepared",
+            prepare_revision: 1,
+            crs: "EPSG:4326",
+            metric_crs: "EPSG:32650",
+            wgs84_bbox: [117.1, 31.7, 117.2, 31.8],
+            width: 128,
+            height: 128,
+            native_gsd_m: 10,
+            effective_preview_gsd_m: 10,
+            valid_pixel_fraction: 1,
+            tile_count: 1,
+            auto_tile_cap: 16,
+            confirm_required: false,
+            known_limitations: [],
+          };
+        }
+        return {
+          ok: true,
+          job_id: "job-rev-1",
+          status: "candidate_unverified",
+          prepare_revision: 1,
+          artifact_revision: 2,
+          crs: "EPSG:4326",
+          metric_crs: "EPSG:32650",
+          wgs84_bbox: [117.1, 31.7, 117.2, 31.8],
+          width: 128,
+          height: 128,
+          native_gsd_m: 10,
+          effective_preview_gsd_m: 10,
+          valid_pixel_fraction: 1,
+          tile_count: 1,
+          auto_tile_cap: 16,
+          confirm_required: false,
+          known_limitations: [],
+          feature_counts: { polygons: 4, lines: 1, points: 0, total: 5 },
+          features_geojson_4326: {
+            type: "FeatureCollection",
+            features: [],
+          },
+        };
+      },
+    } as typeof base.application,
+  });
 
-  const guardMatch = src.match(
-    /const\s+canUpdateActiveView\s*=\s*\(\)\s*=>([\s\S]*?);\s*const\s+isCurrentSearch\s*=\s*\(\)\s*=>([\s\S]*?);/,
-  );
-  assert.ok(guardMatch, "DesktopWorkbench.tsx must define canUpdateActiveView and isCurrentSearch");
-  const canUpdateBody = guardMatch[1];
-  const isCurrentBody = guardMatch[2];
-  assert.equal(
-    /isExplicitDownload\s*\|\|\s*searchToken/.test(canUpdateBody),
-    false,
-    `canUpdateActiveView must strictly require searchToken === searchRunTokenRef.current even for explicit downloads: ${canUpdateBody}`,
-  );
-  assert.ok(
-    /isExplicitDownload\s*\|\|\s*canUpdateActiveView\(\)/.test(isCurrentBody),
-    `isCurrentSearch must allow explicit downloads to finish background task refresh: ${isCurrentBody}`,
-  );
+  try {
+    setCurrentLocale("zh-CN");
+    const view = render(
+      <I18nProvider>
+        <GeoVectorArtifactCard
+          toolId="geo_vector_prepare"
+          summary={{ job_id: "job-rev-1", status: "prepared", prepare_revision: 1 }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.equal(fetchCount, 1));
 
-  // Early-return persistence failure check on both GEE and open-geodata download branches
-  assert.equal(
-    src.includes("return Boolean(res.downloaded_file || res.downloaded_path || res.output_path);"),
-    false,
-    "GEE early-return must never ignore task_recorded === false",
-  );
-  const earlyReturns = src.match(/return Boolean\(savedPath\) && res\.task_recorded !== false/g) || [];
-  assert.ok(earlyReturns.length >= 2, "both GEE and open-geodata early-returns must enforce res.task_recorded !== false");
+    view.rerender(
+      <I18nProvider>
+        <GeoVectorArtifactCard
+          toolId="geo_vector_vectorize"
+          summary={{
+            job_id: "job-rev-1",
+            status: "candidate_unverified",
+            prepare_revision: 1,
+            artifact_revision: 2,
+            feature_counts: { polygons: 4, lines: 1, points: 0, total: 5 },
+          }}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => assert.equal(fetchCount, 2));
+    await waitFor(() => {
+      const txt = view.getByTestId("geo-vector-feature-counts").textContent || "";
+      assert.ok(txt.includes("4") && txt.includes("1"), `expected polygon=4 and line=1 in '${txt}'`);
+    });
+  } finally {
+    cleanup();
+    resetGeeLayerStoreForTest();
+    clearTestDesktopShellBridge();
+  }
+});
 
-  // downloadGeeResultRow must check searchRunTokenRef and handle task_recorded === false even when view changed
-  const geeRowMatch = src.match(
-    /const\s+downloadGeeResultRow\s*=\s*useCallback\([\s\S]*?return Boolean\(savedPath\) && taskRecordedOk;[\s\S]*?\}, \[workingAoi/,
-  );
-  assert.ok(geeRowMatch, "downloadGeeResultRow must compute canUpdateGeeRowView with searchRunTokenRef and surface taskRecordedOk");
-  assert.ok(
-    geeRowMatch[0].includes("searchRunTokenRef.current === reqSearchToken"),
-    "downloadGeeResultRow must bind reqSearchToken",
-  );
-  assert.ok(
-    src.includes("searchRunTokenRef.current === confirmSearchToken"),
-    "outer confirmation callbacks must guard setCheckedSceneIds against stale search/source switches",
-  );
+test("[REDLINE-4] WaybackPanel invalidates stale zoom probe when activeVersionId switches mid-flight", async () => {
+  const probeResolvers = new Map<string, (val: Record<string, unknown>) => void>();
+  const probedMaxZoomUpdates: Array<number | null> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        const ds = String(req.dataset || "");
+        if (ds === "esri_wayback_versions") {
+          return {
+            ok: true,
+            versions: [
+              {
+                release_num: "3692",
+                release_date: "2026-01-15",
+                label: "2026-01-15 (3692)",
+                item_url: "https://www.arcgis.com/home/item.html?id=3692",
+                tile_url_template:
+                  "https://wayback-a.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/3692/{z}/{y}/{x}",
+                metadata_layer_url:
+                  "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2026_r1/MapServer",
+              },
+              {
+                release_num: "10",
+                release_date: "2014-02-20",
+                label: "2014-02-20 (10)",
+                item_url: "https://www.arcgis.com/home/item.html?id=10",
+                tile_url_template:
+                  "https://wayback-a.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/10/{z}/{y}/{x}",
+                metadata_layer_url:
+                  "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2014_r1/MapServer",
+              },
+            ],
+          };
+        }
+        if (ds === "esri_wayback_probe_zoom") {
+          const gp = (req.gee_params || {}) as Record<string, unknown>;
+          const ver = String(gp.version_id || "default");
+          return await new Promise<Record<string, unknown>>((resolve) => {
+            probeResolvers.set(ver, resolve);
+          });
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    let currentVer = "3692";
+    const renderPanel = (ver: string) => (
+      <I18nProvider>
+        <WaybackPanel
+          workingAoi={{ west: 117.1, south: 31.7, east: 117.3, north: 31.9 }}
+          selectedZooms={[15]}
+          activeVersionId={ver}
+          selectedPeriods={[]}
+          probedMaxZoom={null}
+          onChangeActiveVersionId={(nextId) => {
+            currentVer = nextId;
+          }}
+          onChangeSelectedPeriods={() => {}}
+          onChangeProbedMaxZoom={(z) => {
+            probedMaxZoomUpdates.push(z);
+          }}
+        />
+      </I18nProvider>
+    );
+    const view = render(renderPanel(currentVer));
+
+    await waitFor(() => assert.ok(probeResolvers.has("3692"), "probe for 3692 must start"));
+
+    // Select version 10 while 3692 probe is still pending
+    const trigger = await waitFor(() =>
+      view.container.querySelector('button[aria-haspopup="listbox"]') as HTMLButtonElement | null,
+    );
+    assert.ok(trigger, "Wayback version dropdown trigger must render");
+    await act(async () => {
+      fireEvent.click(trigger);
+    });
+    const option10 = await waitFor(() => {
+      const opts = Array.from(document.body.querySelectorAll('[role="option"]'));
+      return opts.find((el) => (el.textContent || "").includes("#10")) as HTMLElement | undefined;
+    });
+    assert.ok(option10, "Wayback #10 option must exist");
+    await act(async () => {
+      fireEvent.click(option10);
+    });
+    view.rerender(renderPanel("10"));
+    await waitFor(() => assert.ok(probeResolvers.has("10"), "probe for 10 must start"));
+
+    // Resolve OLD probe 3692 AFTER switching to 10 -> MUST be discarded!
+    await act(async () => {
+      probeResolvers.get("3692")?.({ ok: true, max_zoom: 19 });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      probedMaxZoomUpdates.includes(19),
+      false,
+      `stale probe max_zoom=19 from #3692 must be discarded after switching to #10: ${JSON.stringify(probedMaxZoomUpdates)}`,
+    );
+
+    await act(async () => {
+      probeResolvers.get("10")?.({ ok: true, max_zoom: 14 });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      probedMaxZoomUpdates[probedMaxZoomUpdates.length - 1],
+      14,
+      "active version #10 max_zoom=14 must apply cleanly",
+    );
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
 });

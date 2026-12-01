@@ -163,6 +163,38 @@ pub(crate) fn wayback_tile_url(version_id: &str, z: u32, x: u32, y: u32) -> Stri
     format!("{WAYBACK_TILE_BASE}/{version_id}/{z}/{y}/{x}")
 }
 
+fn is_trusted_wayback_config_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "s3-us-west-2.amazonaws.com"
+            | "wayback.maptiles.arcgis.com"
+            | "wayback-a.maptiles.arcgis.com"
+    )
+}
+
+fn is_trusted_wayback_tile_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "wayback.maptiles.arcgis.com"
+            | "wayback-a.maptiles.arcgis.com"
+            | "wayback-b.maptiles.arcgis.com"
+    )
+}
+
+fn is_trusted_wayback_metadata_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "metadata.maptiles.arcgis.com"
+            | "services.arcgisonline.com"
+            | "server.arcgisonline.com"
+            | "utility.arcgisonline.com"
+            | "tiles.arcgis.com"
+    )
+}
+
 /// Checks whether a URL authority strictly targets an ArcGIS Wayback tile host.
 #[cfg(test)]
 pub(crate) fn is_wayback_host(raw_url: &str) -> bool {
@@ -172,11 +204,7 @@ pub(crate) fn is_wayback_host(raw_url: &str) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let lower = host.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "wayback-a.maptiles.arcgis.com" | "wayback.maptiles.arcgis.com"
-    )
+    is_trusted_wayback_tile_host(host)
 }
 
 /// Validates ArcGIS Wayback metadata service URLs against SSRF before HTTP dispatch.
@@ -207,6 +235,9 @@ pub(crate) fn validate_metadata_layer_url(raw_url: &str) -> Result<Url, String> 
             parsed.scheme()
         ));
     }
+    if parsed.port_or_known_default() != Some(443) {
+        return Err("WAYBACK_INVALID_METADATA_URL: non-standard port is forbidden".to_owned());
+    }
 
     let raw_host = parsed
         .host_str()
@@ -222,10 +253,7 @@ pub(crate) fn validate_metadata_layer_url(raw_url: &str) -> Result<Url, String> 
             "WAYBACK_INVALID_METADATA_URL: local/IP host '{domain_lower}' is forbidden"
         ));
     }
-    let allowed = domain_lower == "metadata.maptiles.arcgis.com"
-        || domain_lower.ends_with(".arcgis.com")
-        || domain_lower.ends_with(".arcgisonline.com");
-    if !allowed {
+    if !is_trusted_wayback_metadata_host(&domain_lower) {
         return Err(format!(
             "WAYBACK_INVALID_METADATA_URL: host '{domain_lower}' is outside ArcGIS allowlist"
         ));
@@ -368,7 +396,7 @@ pub(crate) fn get_wayback_versions(
         WAYBACK_CONFIG_URL,
         None,
         None,
-        Some(crate::geodata_tools::is_trusted_builtin_geodata_host),
+        Some(is_trusted_wayback_config_host),
         false,
         25,
         "WAYBACK_VERSIONS",
@@ -646,7 +674,7 @@ pub(crate) fn probe_wayback_max_zoom(
             &url,
             None,
             None,
-            Some(crate::geodata_tools::is_trusted_builtin_geodata_host),
+            Some(is_trusted_wayback_tile_host),
             false,
             12,
             "WAYBACK_PROBE",
@@ -814,7 +842,7 @@ fn query_metadata_layer_once(
                 query_url.as_str(),
                 None,
                 None,
-                Some(crate::geodata_tools::is_trusted_builtin_geodata_host),
+                Some(is_trusted_wayback_metadata_host),
                 false,
                 METADATA_TIMEOUT_SECS,
                 "WAYBACK_META",
@@ -826,7 +854,7 @@ fn query_metadata_layer_once(
             query_url.as_str(),
             None,
             None,
-            Some(crate::geodata_tools::is_trusted_builtin_geodata_host),
+            Some(is_trusted_wayback_metadata_host),
             false,
             METADATA_TIMEOUT_SECS,
             "WAYBACK_META",
@@ -1554,6 +1582,14 @@ mod tests {
         assert!(
             validate_metadata_layer_url("http://metadata.maptiles.arcgis.com/insecure").is_err()
         );
+        assert!(validate_metadata_layer_url("https://untrusted-sub.arcgis.com/MapServer").is_err());
+        assert!(validate_metadata_layer_url(
+            "https://metadata.maptiles.arcgis.com:8443/arcgis/rest/services/MapServer"
+        )
+        .is_err());
+        assert!(!is_trusted_wayback_tile_host("evil.amazonaws.com"));
+        assert!(!is_trusted_wayback_metadata_host("evil.arcgisonline.com"));
+        assert!(is_trusted_wayback_config_host("s3-us-west-2.amazonaws.com"));
     }
 
     #[test]

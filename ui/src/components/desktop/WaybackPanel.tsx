@@ -196,25 +196,32 @@ export function WaybackPanel({
     }
   }, [workingAoi, activeVersionId, onChangeProbedMaxZoom]);
 
-  // Reset scan state and re-probe real maxZoom whenever workingAoi changes (Condition F2).
+  const prevProbeAoiKeyRef = useRef<string>("");
+
+  // Reset scan state on AOI changes and re-probe maxZoom on AOI or activeVersionId changes.
   useEffect(() => {
     let cancelled = false;
     const probeGen = ++probeGenRef.current;
-    scanGenRef.current += 1;
-    clearPollTimer();
-    const prevScanId = activeScanIdRef.current;
-    if (prevScanId) {
-      activeScanIdRef.current = null;
-      void cancelWaybackScan(prevScanId);
+    const aoiChanged = prevProbeAoiKeyRef.current !== aoiKey;
+    prevProbeAoiKeyRef.current = aoiKey;
+
+    if (aoiChanged) {
+      scanGenRef.current += 1;
+      clearPollTimer();
+      const prevScanId = activeScanIdRef.current;
+      if (prevScanId) {
+        activeScanIdRef.current = null;
+        void cancelWaybackScan(prevScanId);
+      }
+      setScanId(null);
+      setScanStatus("idle");
+      setScanCompleted(0);
+      setScanTotal(0);
+      setScanResult(null);
+      setScanError(null);
+      setScanFromCache(false);
+      setScanEffectiveLayer(null);
     }
-    setScanId(null);
-    setScanStatus("idle");
-    setScanCompleted(0);
-    setScanTotal(0);
-    setScanResult(null);
-    setScanError(null);
-    setScanFromCache(false);
-    setScanEffectiveLayer(null);
     onChangeProbedMaxZoom(null);
 
     if (!workingAoi) {
@@ -247,9 +254,9 @@ export function WaybackPanel({
     return () => {
       cancelled = true;
     };
-    // Triggered deliberately by AOI key changes.
+    // Triggered by AOI or selected Wayback version changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aoiKey]);
+  }, [aoiKey, activeVersionId]);
 
   // Keep map preview overlay synchronized with toggle & activeVersionId, and clean up on unmount.
   useEffect(() => {
@@ -333,6 +340,8 @@ export function WaybackPanel({
 
   const handleSelectDropdownVersion = useCallback(
     (nextId: string) => {
+      probeGenRef.current += 1;
+      onChangeProbedMaxZoom(null);
       onChangeActiveVersionId(nextId);
       if (!isValidWaybackVersionId(nextId)) return;
       const ver = versions.find((v) => v.release_num === nextId);
@@ -347,17 +356,26 @@ export function WaybackPanel({
         onChangeSelectedPeriods([nextPeriod, ...selectedPeriods]);
       }
     },
-    [versions, selectedPeriods, selectedPeriodIds, onChangeActiveVersionId, onChangeSelectedPeriods],
+    [
+      versions,
+      selectedPeriods,
+      selectedPeriodIds,
+      onChangeActiveVersionId,
+      onChangeProbedMaxZoom,
+      onChangeSelectedPeriods,
+    ],
   );
 
   const handleTimelineSelectVersion = useCallback(
     (nextId: string) => {
+      probeGenRef.current += 1;
+      onChangeProbedMaxZoom(null);
       onChangeActiveVersionId(nextId);
       if (isValidWaybackVersionId(nextId)) {
         setPreviewEnabled(true);
       }
     },
-    [onChangeActiveVersionId, setPreviewEnabled],
+    [onChangeActiveVersionId, onChangeProbedMaxZoom, setPreviewEnabled],
   );
 
   const handleTimelineTogglePeriod = useCallback(

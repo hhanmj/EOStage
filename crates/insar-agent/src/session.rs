@@ -3516,6 +3516,7 @@ fn is_supported_open_geodata_dataset(ds_lc: &str) -> bool {
             | "duckdb_sql"
             | "duckdb"
             | "xyz_satellite_tiles"
+            | "xyz_tiles"
             | "satellite_tiles"
             | "mpc_stac_science"
             | "esa_worldcover"
@@ -3785,6 +3786,7 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                     "datav_bound"
                     | "overpass_osm"
                     | "xyz_satellite_tiles"
+                    | "xyz_tiles"
                     | "satellite_tiles"
                     | "mpc_stac_science"
                     | "ionospheric_ionex"
@@ -5437,6 +5439,7 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
     let mut host_ext_args = ext_args.clone();
     if let Some(obj) = host_ext_args.as_object_mut() {
         obj.remove("_resolved_host_input_path");
+        obj.remove("_eostage_approval_plan_id");
     }
     if tool_name == "geo_vector_prepare" {
         let wants_message_file = host_ext_args
@@ -6026,7 +6029,12 @@ where
                 }
             };
         }
-        let persist_auto_extension_approval = |mode: PermissionMode| -> Option<Value> {
+        let mut ext_args = call.arguments.clone();
+        if let Some(obj) = ext_args.as_object_mut() {
+            obj.remove("_resolved_host_input_path");
+            obj.remove("_eostage_approval_plan_id");
+        }
+        let persist_auto_extension_approval = |mode: PermissionMode| -> Result<String, Value> {
             static EXT_AUTO_PLAN_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = EXT_AUTO_PLAN_SEQ.fetch_add(1, Ordering::Relaxed);
             let ext_plan_id = format!("ext-{}-{seq}", self.run_id);
@@ -6136,7 +6144,7 @@ where
                         "approval",
                         approval_payload,
                     );
-                    None
+                    Ok(plan_id)
                 }
                 Err(err) => {
                     self.note_failure();
@@ -6159,12 +6167,19 @@ where
                         }),
                     );
                     round("failed", true, Some(&result));
-                    Some(result)
+                    Err(result)
                 }
             }
         };
         let validate_ext_args_or_fail = || -> Option<Value> {
-            let invalid_err = validate_extension_tool_args_before_approval(&call.name, &ext_args)?;
+            let invalid_err = validate_extension_tool_args_before_approval(&call.name, &ext_args)
+                .or_else(|| {
+                let preflight_args =
+                    prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
+                self.host
+                    .service
+                    .application_validate_extension_tool(&call.name, &preflight_args)
+            })?;
             self.note_failure();
             let mut writer = lock(&self.writer);
             self.host.record_denial(
@@ -6178,6 +6193,7 @@ where
             round("failed", true, Some(&invalid_err));
             Some(invalid_err)
         };
+        let mut approved_plan_id: Option<String> = None;
         // Uniform side-effect authorization gate for local/external GIS execution tools
         // (`gis_local_process`, `gis_external_execute`): MUST always require desktop
         // `propose_plan` + `plan_approve` in ALL modes (`ConfirmChanges`, `AutoApprove`,
@@ -6322,17 +6338,27 @@ where
             if let Some(invalid_err) = validate_ext_args_or_fail() {
                 return Ok(invalid_err);
             }
-            if let Some(denied) = persist_auto_extension_approval(mode) {
-                return Ok(denied);
+            match persist_auto_extension_approval(mode) {
+                Ok(plan_id) => {
+                    approved_plan_id = Some(plan_id);
+                }
+                Err(denied) => {
+                    return Ok(denied);
+                }
             }
         } else if let Some(invalid_err) = validate_ext_args_or_fail() {
             return Ok(invalid_err);
         }
-        if let Some(obj) = ext_args.as_object_mut() {
-            obj.remove("_resolved_host_input_path");
-        }
-        let host_ext_args =
+        let mut host_ext_args =
             prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
+        if let Some(ref plan_id) = approved_plan_id {
+            if let Some(obj) = host_ext_args.as_object_mut() {
+                obj.insert(
+                    "_eostage_approval_plan_id".to_owned(),
+                    Value::String(plan_id.clone()),
+                );
+            }
+        }
         if let Some(ext_outcome) = self
             .host
             .service
@@ -10159,6 +10185,9 @@ where
                 .filter(|input| input.is_object())
                 .cloned()
                 .ok_or_else(|| refuse("input_invalid").detail("input must be an object"))?;
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove("_eostage_approval_plan_id");
+            }
             if is_ext_gis {
                 let encoded_len = serde_json::to_vec(&input)
                     .map(|bytes| bytes.len())
@@ -11585,6 +11614,10 @@ where
                         let mut exec_input = input.clone();
                         if let Some(obj) = exec_input.as_object_mut() {
                             obj.remove("event_id");
+                            obj.insert(
+                                "_eostage_approval_plan_id".to_owned(),
+                                Value::String(plan_id.clone()),
+                            );
                         }
                         match self
                             .service

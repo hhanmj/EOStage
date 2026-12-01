@@ -199,11 +199,24 @@ fn is_usgs_m2m_host(host: &str) -> bool {
     domain_equals_or_subdomain(&host.to_ascii_lowercase(), &["usgs.gov"])
 }
 
-fn is_usgs_declass_download_host(host: &str) -> bool {
-    domain_equals_or_subdomain(
-        &host.to_ascii_lowercase(),
-        &["usgs.gov", "amazonaws.com", "cloudfront.net"],
+fn is_usgs_s3_path_endpoint(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "s3.amazonaws.com"
+            | "s3.us-west-2.amazonaws.com"
+            | "s3-us-west-2.amazonaws.com"
+            | "s3.us-east-1.amazonaws.com"
     )
+}
+
+fn is_usgs_declass_download_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    domain_equals_or_subdomain(&lower, &["usgs.gov"])
+        || is_usgs_s3_path_endpoint(&lower)
+        || (lower.starts_with("usgs-")
+            && (lower.ends_with(".s3.amazonaws.com")
+                || lower.ends_with(".s3.us-west-2.amazonaws.com")
+                || lower.ends_with(".s3-us-west-2.amazonaws.com")))
 }
 
 fn validate_https_allowlisted_url(
@@ -267,11 +280,70 @@ pub(crate) fn validate_usgs_declass_browse_url(raw_url: &str) -> Result<Url, Str
 }
 
 pub(crate) fn validate_usgs_declass_download_url(raw_url: &str) -> Result<Url, String> {
-    validate_https_allowlisted_url(
-        raw_url,
-        &["usgs.gov", "amazonaws.com", "cloudfront.net"],
-        "USGS_DECLASS_INVALID_DOWNLOAD_URL",
-    )
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("USGS_DECLASS_INVALID_DOWNLOAD_URL: empty URL".to_owned());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| format!("USGS_DECLASS_INVALID_DOWNLOAD_URL: malformed URL ({e})"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "USGS_DECLASS_INVALID_DOWNLOAD_URL: credentials in URL are forbidden".to_owned(),
+        );
+    }
+
+    #[cfg(test)]
+    if parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    {
+        return Ok(parsed);
+    }
+
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "USGS_DECLASS_INVALID_DOWNLOAD_URL: scheme '{}' is not https",
+            parsed.scheme()
+        ));
+    }
+    if parsed.port_or_known_default() != Some(443) {
+        return Err("USGS_DECLASS_INVALID_DOWNLOAD_URL: non-standard port is forbidden".to_owned());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| "USGS_DECLASS_INVALID_DOWNLOAD_URL: missing host".to_owned())?;
+    let host_unbracketed = raw_host.trim_start_matches('[').trim_end_matches(']');
+    let domain_lower = host_unbracketed.to_ascii_lowercase();
+    if domain_lower.parse::<IpAddr>().is_ok()
+        || domain_lower == "localhost"
+        || domain_lower.ends_with(".localhost")
+        || domain_lower.ends_with(".local")
+        || domain_lower.ends_with(".internal")
+    {
+        return Err(format!(
+            "USGS_DECLASS_INVALID_DOWNLOAD_URL: local/IP host '{domain_lower}' is forbidden"
+        ));
+    }
+    if !is_usgs_declass_download_host(&domain_lower) {
+        return Err(format!(
+            "USGS_DECLASS_INVALID_DOWNLOAD_URL: host '{domain_lower}' is outside USGS allowlist"
+        ));
+    }
+    if is_usgs_s3_path_endpoint(&domain_lower) {
+        let first_seg = parsed
+            .path_segments()
+            .and_then(|mut it| it.find(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if first_seg != "usgs" && !first_seg.starts_with("usgs-") {
+            return Err(format!(
+                "USGS_DECLASS_INVALID_DOWNLOAD_URL: S3 bucket path '/{first_seg}' is outside USGS buckets"
+            ));
+        }
+    }
+    Ok(parsed)
 }
 
 fn normalize_and_validate_declass_browse_url(raw: &str) -> Option<String> {
@@ -905,39 +977,42 @@ fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
-fn bind_filename_to_entity(entity_id: &str, candidate: &str) -> String {
-    let clean_entity = sanitize_filename_component(entity_id);
-    let clean_cand = sanitize_filename_component(candidate);
-    let entity_lower = clean_entity.to_ascii_lowercase();
-    let cand_lower = clean_cand.to_ascii_lowercase();
-    if cand_lower == entity_lower
-        || cand_lower.starts_with(&format!("{entity_lower}_"))
-        || cand_lower.starts_with(&format!("{entity_lower}-"))
-        || cand_lower.starts_with(&format!("{entity_lower}."))
-    {
-        return clean_cand;
+fn declass_identity_hash8(alias: &str, entity_id: &str, product_code: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [alias.trim(), entity_id.trim(), product_code.trim()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
     }
-    let combined = format!("{clean_entity}_{clean_cand}");
-    if combined.len() <= 140 {
-        return combined;
-    }
-    let ext = Path::new(&clean_cand)
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && s.len() <= 12)
-        .map(|s| format!(".{s}"))
-        .unwrap_or_default();
-    let budget = 140usize.saturating_sub(ext.len());
-    let truncated: String = combined.chars().take(budget).collect();
-    format!("{truncated}{ext}")
+    let digest: [u8; 32] = h.finalize().into();
+    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn filename_from_headers_or_url(
-    headers: &reqwest::header::HeaderMap,
-    final_url: &Url,
-    entity_id: &str,
-    product_code: &str,
-) -> String {
+fn extract_safe_declass_extension(headers: &reqwest::header::HeaderMap, final_url: &Url) -> String {
+    let pick_ext = |candidate: &str| -> Option<String> {
+        let base = Path::new(candidate)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let lower = base.to_ascii_lowercase();
+        for double in [".tar.gz", ".tar.bz2"] {
+            if lower.ends_with(double) {
+                return Some(double.to_owned());
+            }
+        }
+        let ext = Path::new(base)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| {
+                matches!(
+                    s.as_str(),
+                    "tgz" | "tar" | "zip" | "tif" | "tiff" | "jpg" | "jpeg" | "png" | "gz"
+                )
+            });
+        ext.map(|e| format!(".{e}"))
+    };
+
     if let Some(cd) = headers
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
@@ -946,12 +1021,10 @@ fn filename_from_headers_or_url(
             let trimmed = part.trim();
             if let Some(rest) = trimmed.strip_prefix("filename=") {
                 let clean = rest.trim().trim_matches('"').trim_matches('\'');
-                let base = Path::new(clean)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
-                if !base.is_empty() && !base.contains("..") {
-                    return bind_filename_to_entity(entity_id, base);
+                if !clean.contains("..") {
+                    if let Some(ext) = pick_ext(clean) {
+                        return ext;
+                    }
                 }
             }
         }
@@ -960,16 +1033,45 @@ fn filename_from_headers_or_url(
         .path_segments()
         .and_then(|mut it| it.rfind(|s| !s.is_empty()))
     {
-        if seg.contains('.') && !seg.contains("..") {
-            return bind_filename_to_entity(entity_id, seg);
+        if !seg.contains("..") {
+            if let Some(ext) = pick_ext(seg) {
+                return ext;
+            }
         }
     }
-    let stem = if product_code.is_empty() {
-        sanitize_filename_component(entity_id)
+    ".tgz".to_owned()
+}
+
+fn canonical_declass_filename(
+    headers: &reqwest::header::HeaderMap,
+    final_url: &Url,
+    alias: &str,
+    entity_id: &str,
+    product_code: &str,
+) -> String {
+    let clean_alias = sanitize_filename_component(if alias.trim().is_empty() {
+        "usgs_declass"
     } else {
-        sanitize_filename_component(&format!("{entity_id}_{product_code}"))
-    };
-    format!("{stem}.tgz")
+        alias.trim()
+    })
+    .replace("__", "_");
+    let clean_entity: String = sanitize_filename_component(entity_id)
+        .replace("__", "_")
+        .chars()
+        .take(64)
+        .collect();
+    let clean_prod: String = sanitize_filename_component(if product_code.trim().is_empty() {
+        "default"
+    } else {
+        product_code.trim()
+    })
+    .replace("__", "_")
+    .chars()
+    .take(32)
+    .collect();
+    let hash8 = declass_identity_hash8(alias, entity_id, product_code);
+    let ext = extract_safe_declass_extension(headers, final_url);
+    format!("{clean_alias}__{clean_entity}__{clean_prod}__{hash8}{ext}")
 }
 
 fn build_verified_download_client_for_hop(
@@ -999,6 +1101,7 @@ fn download_declass_url_verified(
     app_data_dir: &Path,
     initial_url: &str,
     out_dir: &Path,
+    alias: &str,
     entity_id: &str,
     product_code: &str,
 ) -> Result<(PathBuf, u64), String> {
@@ -1045,7 +1148,7 @@ fn download_declass_url_verified(
     }
 
     let file_name =
-        filename_from_headers_or_url(resp.headers(), &current_url, entity_id, product_code);
+        canonical_declass_filename(resp.headers(), &current_url, alias, entity_id, product_code);
     let final_path = out_dir.join(&file_name);
     super::preflight_safe_output_file(
         &final_path,
@@ -1056,23 +1159,26 @@ fn download_declass_url_verified(
     }
 
     let staging_path = super::make_unique_tmp_path(out_dir, &file_name, "download.tmp");
-    let written = super::stream_http_to_file_verified(
+    let (mut open_file, written) = super::stream_http_to_verified_open_file(
         resp,
         &staging_path,
         super::MAX_SCIENCE_DOWNLOAD_BYTES,
         &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
     )?;
     let canonical_ext = super::canonical_science_artifact_ext(&final_path);
-    if let Err(err) = super::validate_science_artifact_file_with_ext(&staging_path, &canonical_ext)
-    {
+    if let Err(err) = super::validate_science_artifact_open_file(&mut open_file, &canonical_ext) {
+        drop(open_file);
         let _ = fs::remove_file(&staging_path);
         return Err(format!(
             "USGS_DECLASS_INVALID_ARTIFACT ({entity_id}): {err}"
         ));
     }
-    super::atomic_replace_file(
+    let expected_dev_ino = super::file_dev_ino(&open_file);
+    drop(open_file);
+    super::atomic_replace_verified_file(
         &staging_path,
         &final_path,
+        expected_dev_ino,
         &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
     )
     .map_err(|e| {
@@ -1082,25 +1188,26 @@ fn download_declass_url_verified(
     Ok((final_path, written))
 }
 
-fn find_existing_declass_file(out_dir: &Path, entity_id: &str) -> Option<(String, u64)> {
-    let clean = sanitize_filename_component(entity_id);
-    let clean_lower = clean.to_ascii_lowercase();
+fn find_existing_canonical_declass_file(
+    out_dir: &Path,
+    alias: &str,
+    entity_id: &str,
+) -> Option<(String, u64)> {
+    let clean_alias = sanitize_filename_component(alias).replace("__", "_");
+    let clean_entity: String = sanitize_filename_component(entity_id)
+        .replace("__", "_")
+        .chars()
+        .take(64)
+        .collect();
+    let expected_prefix = format!("{clean_alias}__{clean_entity}__").to_ascii_lowercase();
     let rd = fs::read_dir(out_dir).ok()?;
     for entry in rd.flatten() {
         let p = entry.path();
-        if super::existing_valid_science_file_bytes(&p).is_none() {
-            continue;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".download.tmp") {
+        if name.ends_with(".download.tmp") || name.ends_with(".part") {
             continue;
         }
-        let name_lower = name.to_ascii_lowercase();
-        let matches_entity = name_lower == clean_lower
-            || name_lower.starts_with(&format!("{clean_lower}_"))
-            || name_lower.starts_with(&format!("{clean_lower}-"))
-            || name_lower.starts_with(&format!("{clean_lower}."));
-        if !matches_entity {
+        if !name.to_ascii_lowercase().starts_with(&expected_prefix) {
             continue;
         }
         if let Some(bytes) = super::existing_valid_science_file_bytes(&p) {
@@ -1385,7 +1492,13 @@ pub(crate) fn execute_usgs_declass_query_with_origin(
             check_out_dir.as_ref(),
             item.get("entity_id").and_then(Value::as_str),
         ) {
-            if let Some((local_path, _bytes)) = find_existing_declass_file(dir, entity_id) {
+            let item_alias = item
+                .get("dataset_alias")
+                .and_then(Value::as_str)
+                .unwrap_or("usgs_declass");
+            if let Some((local_path, _bytes)) =
+                find_existing_canonical_declass_file(dir, item_alias, entity_id)
+            {
                 item["already_downloaded"] = json!(true);
                 item["local_file_path"] = json!(local_path);
             } else {
@@ -1447,21 +1560,6 @@ fn execute_usgs_declass_download_with_origin(
         .map(PathBuf::from)
         .unwrap_or_else(|| app_data_dir.join("geodata_downloads").join("usgs_declass"));
 
-    if let Some((existing_path, existing_bytes)) = find_existing_declass_file(&out_dir, &entity_id)
-    {
-        return Ok(json!({
-            "ok": true,
-            "dataset": "usgs_declass",
-            "resource_id": "science.usgs.declass.v1",
-            "already_exists": true,
-            "target_item_id": entity_id,
-            "downloaded_file": existing_path,
-            "downloaded_path": existing_path,
-            "downloaded_bytes": existing_bytes,
-            "items": [],
-        }));
-    }
-
     let mut session =
         UsgsM2mSessionGuard::login(app_data_dir, m2m_origin, username, application_token)?;
 
@@ -1519,7 +1617,7 @@ fn execute_usgs_declass_download_with_origin(
             "USGS_DECLASS_OPTIONS_UNAVAILABLE: 未在 USGS M2M 档案中查到景 {entity_id} 的可下载选项；如为未数字化胶片请前往 https://earthexplorer.usgs.gov/ 核实。"
         ));
     };
-    let _used_alias = resolved_alias.unwrap_or_else(|| "usgs_declass".to_owned());
+    let used_alias = resolved_alias.unwrap_or_else(|| "usgs_declass".to_owned());
 
     let unique_label = format!(
         "sp_declass_{}",
@@ -1598,6 +1696,7 @@ fn execute_usgs_declass_download_with_origin(
         app_data_dir,
         &final_dl_url,
         &out_dir,
+        &used_alias,
         &entity_id,
         &best_opt.product_code,
     )?;
@@ -1607,7 +1706,7 @@ fn execute_usgs_declass_download_with_origin(
         "ok": true,
         "dataset": "usgs_declass",
         "resource_id": "science.usgs.declass.v1",
-        "dataset_alias": _used_alias,
+        "dataset_alias": used_alias,
         "product_code": best_opt.product_code,
         "product_name": best_opt.product_name,
         "already_exists": false,
@@ -2119,15 +2218,31 @@ mod tests {
             "rejected download must leave zero directories on disk"
         );
 
-        // 3b. Canonical entity_id binding prevents cross-scene collision when upstream sends generic names
-        assert_eq!(
-            bind_filename_to_entity("DS1025-103310F035", "product.tgz"),
-            "DS1025-103310F035_product.tgz"
+        // 3b. Canonical alias+entity+product+hash8 binding prevents cross-scene collision & rejects arbitrary AWS/CloudFront
+        let empty_hdrs = reqwest::header::HeaderMap::new();
+        let u_std = Url::parse("https://dds.cr.usgs.gov/ee-data/product.tgz").unwrap();
+        let name_a =
+            canonical_declass_filename(&empty_hdrs, &u_std, "corona2", "DS1025-103310F035", "STD");
+        let name_b = canonical_declass_filename(
+            &empty_hdrs,
+            &u_std,
+            "declassii",
+            "DS1025-103310F035",
+            "STD",
         );
-        assert_eq!(
-            bind_filename_to_entity("DS1025-103310F035", "DS1025-103310F035_STD.tgz"),
-            "DS1025-103310F035_STD.tgz"
+        assert!(name_a.starts_with("corona2__DS1025-103310F035__STD__"));
+        assert!(name_a.ends_with(".tgz"));
+        assert_ne!(name_a, name_b);
+        assert!(
+            validate_usgs_declass_download_url("https://evil.amazonaws.com/DS1025.tgz").is_err()
         );
+        assert!(
+            validate_usgs_declass_download_url("https://d123.cloudfront.net/DS1025.tgz").is_err()
+        );
+        assert!(validate_usgs_declass_download_url(
+            "https://s3.us-west-2.amazonaws.com/evil-bucket/DS1025.tgz"
+        )
+        .is_err());
 
         // 4. Digitized scene prepares -> retrieves -> redirects -> verifies gzip -> never leaks X-Auth-Token
         let mut req_dl = super::super::OpenGeodataQueryRequest::default();
@@ -2515,6 +2630,32 @@ mod tests {
                 || gz_err.contains("TRUNCATED_TAR")
                 || gz_err.contains("INVALID_TGZ"),
             "unexpected .tar.gz err: {gz_err}"
+        );
+
+        // Verify canonical identity search/reuse NEVER confuses entity A with A_B.tgz or mismatched alias
+        let collision_dir = tmp_dir.join("collision_guard");
+        fs::create_dir_all(&collision_dir).unwrap();
+        let sibling_path = collision_dir.join("corona2__DS_A_B__PROD__deadbeef.tar.gz");
+        let mut tar_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar_buf = vec![0u8; 1536];
+        tar_buf[0..8].copy_from_slice(b"ok.txt\0\0");
+        tar_buf[124..136].copy_from_slice(b"00000000000\0");
+        tar_buf[148..156].copy_from_slice(b"        ");
+        let tsum: u32 = tar_buf[..512].iter().map(|&b| u32::from(b)).sum();
+        tar_buf[148..156].copy_from_slice(format!("{tsum:06o}\0 ").as_bytes());
+        std::io::Write::write_all(&mut tar_enc, &tar_buf).unwrap();
+        fs::write(&sibling_path, tar_enc.finish().unwrap()).unwrap();
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A").is_none(),
+            "entity DS_A must NEVER match sibling DS_A_B file"
+        );
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "declassii", "DS_A_B").is_none(),
+            "mismatched alias must NEVER match corona2 DS_A_B file"
+        );
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A_B").is_some(),
+            "exact canonical alias + entity must match valid archive"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

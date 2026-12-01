@@ -33,10 +33,94 @@ impl Drop for TempFileGuard {
 fn create_exclusive_writable_file(path: &Path, err_tag: &str) -> Result<fs::File, String> {
     crate::geodata_tools::preflight_safe_output_file(path, err_tag)?;
     fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{err_tag}: {e}"))
+}
+
+struct PmTilesTargetLockGuard {
+    in_proc_key: PathBuf,
+    lock_path: PathBuf,
+    _lock_file: fs::File,
+}
+
+impl PmTilesTargetLockGuard {
+    fn acquire(output_path: &Path) -> Result<Self, String> {
+        let canonical_dir = output_path
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .unwrap_or_else(|| {
+                output_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            });
+        let file_name = output_path.file_name().unwrap_or_default();
+        let in_proc_key = canonical_dir.join(file_name);
+        let active = active_pmtiles_target_set();
+        {
+            let mut set = active
+                .lock()
+                .map_err(|_| "PMTILES_LOCK_POISONED".to_owned())?;
+            if !set.insert(in_proc_key.clone()) {
+                return Err("PMTILES_CONCURRENT_WRITE_LOCKED: 同一 PMTiles 归档正在被另一任务写入，已拒绝并发覆盖".to_owned());
+            }
+        }
+        let lock_path = append_path_suffix(output_path, ".pmtiles.lock");
+        let open_res = (|| -> Result<fs::File, String> {
+            crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("PMTILES_LOCK_OPEN_FAILED: {e}"))?;
+            f.try_lock().map_err(|e| {
+                if matches!(e, fs::TryLockError::WouldBlock) {
+                    "PMTILES_CONCURRENT_WRITE_LOCKED: 同一 PMTiles 归档已被其他进程锁定，已拒绝并发覆盖".to_owned()
+                } else {
+                    format!("PMTILES_LOCK_FAILED: {e}")
+                }
+            })?;
+            Ok(f)
+        })();
+        match open_res {
+            Ok(lock_file) => Ok(Self {
+                in_proc_key,
+                lock_path,
+                _lock_file: lock_file,
+            }),
+            Err(err) => {
+                if let Ok(mut set) = active.lock() {
+                    set.remove(&in_proc_key);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for PmTilesTargetLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+        static_remove_active_pmtiles_target(&self.in_proc_key);
+    }
+}
+
+static PMTILES_ACTIVE_KEY_REMOVAL: OnceLock<Mutex<()>> = OnceLock::new();
+static PMTILES_ACTIVE_TARGET_SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn active_pmtiles_target_set() -> &'static Mutex<HashSet<PathBuf>> {
+    PMTILES_ACTIVE_TARGET_SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn static_remove_active_pmtiles_target(key: &Path) {
+    let _ = PMTILES_ACTIVE_KEY_REMOVAL.get_or_init(|| Mutex::new(()));
+    if let Ok(mut set) = active_pmtiles_target_set().lock() {
+        set.remove(key);
+    }
 }
 
 fn unique_tmp_suffix(tag: &str) -> String {
@@ -896,6 +980,8 @@ pub struct PmTilesStreamingSession {
     blob_writer: Option<BufWriter<fs::File>>,
     ckpt_writer: Option<BufWriter<fs::File>>,
     tile_data_len: u64,
+    ckpt_bytes: u64,
+    max_archive_bytes: u64,
     completed_tiles: HashSet<(u8, u32, u32)>,
     blob_map: HashMap<[u8; 32], (u64, u32)>,
     tile_records: Vec<(u64, u8, u64, u32)>,
@@ -905,7 +991,10 @@ pub struct PmTilesStreamingSession {
     resumed_count: usize,
     resumed_bytes: u64,
     pending_ckpt_flushes: usize,
+    _target_lock: PmTilesTargetLockGuard,
 }
+
+pub const PMTILES_DEFAULT_MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 impl PmTilesStreamingSession {
     pub fn open_or_resume(
@@ -913,10 +1002,25 @@ impl PmTilesStreamingSession {
         fingerprint: &str,
         resume: bool,
     ) -> Result<Self, String> {
+        Self::open_or_resume_with_quota(
+            output_path,
+            fingerprint,
+            resume,
+            PMTILES_DEFAULT_MAX_ARCHIVE_BYTES,
+        )
+    }
+
+    pub fn open_or_resume_with_quota(
+        output_path: &Path,
+        fingerprint: &str,
+        resume: bool,
+        max_archive_bytes: u64,
+    ) -> Result<Self, String> {
         crate::geodata_tools::preflight_safe_output_file(output_path, "PMTILES_OUTPUT")?;
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
         }
+        let target_lock = PmTilesTargetLockGuard::acquire(output_path)?;
         let blobs_path = append_path_suffix(output_path, ".blobs.tmp");
         let ckpt_path = append_path_suffix(output_path, ".ckpt.jsonl");
         crate::geodata_tools::preflight_safe_output_file(&blobs_path, "PMTILES_SCRATCH")?;
@@ -1101,7 +1205,7 @@ impl PmTilesStreamingSession {
             }
         }
 
-        if !recovered {
+        let (mut blob_file, ckpt_file, ckpt_bytes) = if !recovered {
             completed_tiles.clear();
             blob_map.clear();
             tile_records.clear();
@@ -1112,32 +1216,47 @@ impl PmTilesStreamingSession {
             detected_tile_type = None;
             let _ = fs::remove_file(&blobs_path);
             let _ = fs::remove_file(&ckpt_path);
-            let _ = create_exclusive_writable_file(&blobs_path, "PMTILES_SCRATCH_CREATE_FAILED")?;
+            let bf = create_exclusive_writable_file(&blobs_path, "PMTILES_SCRATCH_CREATE_FAILED")?;
             let mut cf = create_exclusive_writable_file(&ckpt_path, "PMTILES_CKPT_CREATE_FAILED")?;
-            let hdr_json = json!({ "v": 1, "fingerprint": fingerprint });
-            writeln!(cf, "{hdr_json}").map_err(|e| format!("PMTILES_CKPT_WRITE_FAILED: {e}"))?;
+            let hdr_line = format!("{}\n", json!({ "v": 1, "fingerprint": fingerprint }));
+            cf.write_all(hdr_line.as_bytes())
+                .map_err(|e| format!("PMTILES_CKPT_WRITE_FAILED: {e}"))?;
             cf.flush()
                 .map_err(|e| format!("PMTILES_CKPT_FLUSH_FAILED: {e}"))?;
-        }
-
-        crate::geodata_tools::preflight_safe_output_file(&blobs_path, "PMTILES_SCRATCH")?;
-        crate::geodata_tools::preflight_safe_output_file(&ckpt_path, "PMTILES_CKPT")?;
-
-        let mut blob_file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&blobs_path)
-            .map_err(|e| format!("PMTILES_SCRATCH_OPEN_FAILED: {e}"))?;
-        blob_file
-            .seek(SeekFrom::Start(valid_blobs_end))
-            .map_err(|e| format!("PMTILES_SCRATCH_SEEK_FAILED: {e}"))?;
-        let ckpt_file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&ckpt_path)
-            .map_err(|e| format!("PMTILES_CKPT_OPEN_FAILED: {e}"))?;
+            let hdr_len = hdr_line.len() as u64;
+            if hdr_len > max_archive_bytes {
+                return Err(format!(
+                    "PMTILES_QUOTA_EXCEEDED: 检查点超出配额 ({hdr_len} > {max_archive_bytes})"
+                ));
+            }
+            (bf, cf, hdr_len)
+        } else {
+            crate::geodata_tools::preflight_safe_output_file(&blobs_path, "PMTILES_SCRATCH")?;
+            crate::geodata_tools::preflight_safe_output_file(&ckpt_path, "PMTILES_CKPT")?;
+            let mut bf = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&blobs_path)
+                .map_err(|e| format!("PMTILES_SCRATCH_OPEN_FAILED: {e}"))?;
+            bf.seek(SeekFrom::Start(valid_blobs_end))
+                .map_err(|e| format!("PMTILES_SCRATCH_SEEK_FAILED: {e}"))?;
+            let cf = fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&ckpt_path)
+                .map_err(|e| format!("PMTILES_CKPT_OPEN_FAILED: {e}"))?;
+            let existing_ckpt_len = cf.metadata().map(|m| m.len()).unwrap_or(0);
+            let projected_peak = valid_blobs_end
+                .saturating_mul(2)
+                .saturating_add(existing_ckpt_len);
+            if projected_peak > max_archive_bytes {
+                return Err(format!(
+                    "PMTILES_QUOTA_EXCEEDED: 恢复的暂存与目标写入峰值 ({projected_peak} bytes) 超出上限 ({max_archive_bytes} bytes)"
+                ));
+            }
+            (bf, cf, existing_ckpt_len)
+        };
+        let _ = &mut blob_file;
 
         let resumed_count = completed_tiles.len();
         Ok(Self {
@@ -1147,6 +1266,8 @@ impl PmTilesStreamingSession {
             blob_writer: Some(BufWriter::with_capacity(256 * 1024, blob_file)),
             ckpt_writer: Some(BufWriter::with_capacity(64 * 1024, ckpt_file)),
             tile_data_len: valid_blobs_end,
+            ckpt_bytes,
+            max_archive_bytes,
             completed_tiles,
             blob_map,
             tile_records,
@@ -1156,6 +1277,7 @@ impl PmTilesStreamingSession {
             resumed_count,
             resumed_bytes,
             pending_ckpt_flushes: 0,
+            _target_lock: target_lock,
         })
     }
 
@@ -1189,10 +1311,35 @@ impl PmTilesStreamingSession {
             self.detected_tile_type = Some(detect_tile_type(bytes, ""));
         }
         let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let sha_hex = hex_encode_32(&hash);
+        let projected_blobs_len = if self.blob_map.contains_key(&hash) {
+            self.tile_data_len
+        } else {
+            self.tile_data_len
+                .checked_add(u64::from(len_u32))
+                .ok_or_else(|| "PMTILES_ARCHIVE_TOO_LARGE".to_owned())?
+        };
         let (offset, length) = if let Some(&existing) = self.blob_map.get(&hash) {
             existing
         } else {
-            let off = self.tile_data_len;
+            (self.tile_data_len, len_u32)
+        };
+        let ckpt_line = format!(
+            "{{\"z\":{z},\"x\":{x},\"y\":{y},\"off\":{offset},\"len\":{length},\"sha\":\"{sha_hex}\"}}\n"
+        );
+        let projected_ckpt_len = self.ckpt_bytes.saturating_add(ckpt_line.len() as u64);
+        // Reserve 2x headroom so finalize() temp archive copy + atomic replacement stay within cap
+        let projected_peak = projected_blobs_len
+            .saturating_mul(2)
+            .saturating_add(projected_ckpt_len);
+        if projected_peak > self.max_archive_bytes {
+            return Err(format!(
+                "PMTILES_QUOTA_EXCEEDED: 瓦片流式写入及打包峰值 ({projected_peak} bytes) 超出磁盘配额 ({} bytes)",
+                self.max_archive_bytes
+            ));
+        }
+
+        if !self.blob_map.contains_key(&hash) {
             let bw = self
                 .blob_writer
                 .as_mut()
@@ -1202,24 +1349,17 @@ impl PmTilesStreamingSession {
             // Flush blob writer before checkpoint record so checkpoint never references uncommitted bytes
             bw.flush()
                 .map_err(|e| format!("PMTILES_SCRATCH_FLUSH_FAILED: {e}"))?;
-            self.tile_data_len = self
-                .tile_data_len
-                .checked_add(u64::from(len_u32))
-                .ok_or_else(|| "PMTILES_ARCHIVE_TOO_LARGE".to_owned())?;
-            self.blob_map.insert(hash, (off, len_u32));
-            (off, len_u32)
-        };
+            self.tile_data_len = projected_blobs_len;
+            self.blob_map.insert(hash, (offset, length));
+        }
 
         let cw = self
             .ckpt_writer
             .as_mut()
             .ok_or_else(|| "PMTILES_CKPT_CLOSED".to_owned())?;
-        let sha_hex = hex_encode_32(&hash);
-        writeln!(
-            cw,
-            "{{\"z\":{z},\"x\":{x},\"y\":{y},\"off\":{offset},\"len\":{length},\"sha\":\"{sha_hex}\"}}"
-        )
-        .map_err(|e| format!("PMTILES_CKPT_WRITE_FAILED: {e}"))?;
+        cw.write_all(ckpt_line.as_bytes())
+            .map_err(|e| format!("PMTILES_CKPT_WRITE_FAILED: {e}"))?;
+        self.ckpt_bytes = projected_ckpt_len;
         self.pending_ckpt_flushes += 1;
         if self.pending_ckpt_flushes >= 64 {
             cw.flush()
@@ -1253,7 +1393,18 @@ impl PmTilesStreamingSession {
         max_root_bytes: usize,
     ) -> Result<PmTilesWriteSummary, String> {
         self.flush_checkpoint()?;
-        self.blob_writer = None;
+        let mut blob_file = self
+            .blob_writer
+            .take()
+            .ok_or_else(|| "PMTILES_STREAM_CLOSED".to_owned())?
+            .into_inner()
+            .map_err(|e| format!("PMTILES_SCRATCH_FLUSH_FAILED: {}", e.into_error()))?;
+        blob_file
+            .sync_data()
+            .map_err(|e| format!("PMTILES_SCRATCH_SYNC_FAILED: {e}"))?;
+        blob_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("PMTILES_SCRATCH_SEEK_FAILED: {e}"))?;
         self.ckpt_writer = None;
 
         if self.tile_records.is_empty() {
@@ -1378,13 +1529,8 @@ impl PmTilesStreamingSession {
         let mut part_guard = TempFileGuard(Some(part_path.clone()));
 
         {
-            let mut blob_reader = BufReader::with_capacity(
-                256 * 1024,
-                crate::geodata_tools::open_file_readonly_nofollow(
-                    &self.blobs_path,
-                    "PMTILES_SCRATCH_OPEN_FAILED",
-                )?,
-            );
+            let mut blob_reader =
+                BufReader::with_capacity(256 * 1024, (&mut blob_file).take(self.tile_data_len));
             let out_file = create_exclusive_writable_file(&part_path, "PMTILES_CREATE_FAILED")?;
             let mut out = BufWriter::with_capacity(256 * 1024, out_file);
             out.write_all(&header)
@@ -2186,6 +2332,44 @@ mod tests {
             .unwrap();
         assert_eq!(decoded, tile_b);
         invalidate_local_pmtiles_cache(&out);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pmtiles_concurrent_target_lock_and_aggregate_quota_fail_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("eostage-pmtiles-lock-quota-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("locked.pmtiles");
+        let tile = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+        // 1. Holding a live session blocks any concurrent writer targeting the same archive
+        let mut s1 = PmTilesStreamingSession::open_or_resume(&out, "fp-lock", false).unwrap();
+        s1.append_tile(3, 1, 1, &tile).unwrap();
+        let lock_err = match PmTilesStreamingSession::open_or_resume(&out, "fp-lock", true) {
+            Ok(_) => panic!("concurrent writer on same target must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            lock_err.contains("PMTILES_CONCURRENT_WRITE_LOCKED"),
+            "got: {lock_err}"
+        );
+        // Dropping s1 cleanly releases the lock so finalize/reopen works
+        drop(s1);
+
+        // 2. Aggregate disk quota rejects before writing past 2x peak cap
+        let quota_out = dir.join("quota.pmtiles");
+        let mut qs =
+            PmTilesStreamingSession::open_or_resume_with_quota(&quota_out, "fp-quota", false, 512)
+                .unwrap();
+        let big_tile = vec![0xAAu8; 300];
+        let q_err = qs
+            .append_tile(4, 1, 1, &big_tile)
+            .expect_err("2*300 > 512 must reject");
+        assert!(q_err.contains("PMTILES_QUOTA_EXCEEDED"), "got: {q_err}");
+        drop(qs);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

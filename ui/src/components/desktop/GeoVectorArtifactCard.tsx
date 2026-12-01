@@ -45,6 +45,16 @@ export function GeoVectorArtifactCard({
   const { t } = useI18n();
   const jobId = typeof summary?.job_id === "string" ? summary.job_id.trim() : "";
   const isPrepare = toolId === "geo_vector_prepare";
+  const summaryRevisionKey = JSON.stringify([
+    summary?.prepare_revision ?? null,
+    summary?.artifact_revision ?? null,
+    summary?.status ?? null,
+    summary?.overview_rel ?? null,
+    summary?.feature_counts?.total ?? null,
+    summary?.feature_counts?.polygons ?? null,
+    summary?.feature_counts?.lines ?? null,
+    summary?.feature_counts?.points ?? null,
+  ]);
 
   const [artifact, setArtifact] = useState<GeoVectorArtifactRecord | null>(null);
   const [loading, setLoading] = useState(false);
@@ -85,7 +95,7 @@ export function GeoVectorArtifactCard({
     return () => {
       cancelled = true;
     };
-  }, [jobId, toolId]);
+  }, [jobId, toolId, summaryRevisionKey]);
 
   const counts = readFeatureCounts(summary, artifact);
   const crs = String(artifact?.crs ?? summary?.crs ?? "").trim();

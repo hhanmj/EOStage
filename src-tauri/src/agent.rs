@@ -55,6 +55,49 @@ impl DesktopGeeAgentService {
         let val = self.inner.application_working_aoi().ok()?;
         extract_bbox_from_aoi_json(&val)
     }
+
+    fn verify_persisted_extension_approval(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Value, Value> {
+        let plan_id = input
+            .get("_eostage_approval_plan_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "AGENT_APPROVAL_REQUIRED",
+                    "error": "AGENT_APPROVAL_REQUIRED: 缺少已持久化的用户/模式审批凭据，已阻止执行副作用扩展工具",
+                }))
+            })?;
+        match self.with_store(|store| {
+            insar_agent::executor::verify_persisted_extension_approval(store, plan_id, tool_id)
+        }) {
+            Ok(Ok(())) => {
+                let mut clean = input.clone();
+                if let Some(obj) = clean.as_object_mut() {
+                    obj.remove("_eostage_approval_plan_id");
+                }
+                Ok(clean)
+            }
+            Ok(Err(reason)) => Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "error": format!("AGENT_APPROVAL_REQUIRED: 审批凭据无效或未批准 ({reason})"),
+            }))),
+            Err(_) => Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "error": "AGENT_APPROVAL_REQUIRED: 无法校验持久化审批凭据",
+            }))),
+        }
+    }
 }
 
 fn collect_lon_lat_points(val: &Value, pts: &mut Vec<(f64, f64)>) {
@@ -669,6 +712,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "required": ["job_id", "annotations"],
                     "properties": {
                         "job_id": { "type": "string", "description": "geo_vector_prepare 返回的 job_id" },
+                        "expected_prepare_revision": { "type": "string", "description": "可选：期望匹配的 prepare_revision，防止重准备并发后使用旧影像坐标" },
                         "tile_id": { "type": "string", "description": "可选：批量标注默认对应的 tile_id（省略时按 overview，或使用每条标注自带的 tile_id）" },
                         "coordinate_space": { "type": "string", "enum": ["pixel", "normalized", "normalized_1000_yx"], "description": "标注坐标空间：pixel（预览图 [x,y] 像素）、normalized（[0,1] 相对坐标）或 normalized_1000_yx（[y,x] / [ymin,xmin,ymax,xmax] 0..1000）" },
                         "annotations": {
@@ -943,6 +987,51 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         tools
     }
+    fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
+        let mut clean = input.clone();
+        if let Some(obj) = clean.as_object_mut() {
+            obj.remove("_eostage_approval_plan_id");
+        }
+        match tool_id {
+            "geo_vector_prepare" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) =
+                    crate::geodata_tools::geo_vector_agent::validate_geo_vector_prepare_input(
+                        &app_data_dir,
+                        configured_root.as_deref(),
+                        &clean,
+                    )
+                {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
+            "geo_vector_vectorize" => {
+                let app_data_dir = self.inner.data_root()?;
+                if let Err(err) =
+                    crate::geodata_tools::geo_vector_agent::validate_geo_vector_vectorize_input(
+                        &app_data_dir,
+                        &clean,
+                    )
+                {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
     fn application_call_extension_tool(
         &self,
         tool_id: &str,
@@ -981,10 +1070,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
             )));
         }
         if tool_id == "nisar_create_subset_task" {
+            let clean_input = match self.verify_persisted_extension_approval(tool_id, input) {
+                Ok(v) => v,
+                Err(denied) => return Some(Ok(denied)),
+            };
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
-            let result = self.execute_nisar_create_subset_task(&app_data_dir, input);
+            let result = self.execute_nisar_create_subset_task(&app_data_dir, &clean_input);
             return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
                 &result,
             )));
@@ -1009,6 +1102,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
         ) {
+            let clean_input = if matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize") {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(v) => v,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                input.clone()
+            };
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
@@ -1019,18 +1120,18 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_prepare(
                         &app_data_dir,
                         configured_root.as_deref(),
-                        input,
+                        &clean_input,
                     )
                 }
                 "geo_vector_inspect_tile" => {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_inspect_tile(
                         &app_data_dir,
-                        input,
+                        &clean_input,
                     )
                 }
                 _ => crate::geodata_tools::geo_vector_agent::handle_geo_vector_vectorize(
                     &app_data_dir,
-                    input,
+                    &clean_input,
                 ),
             };
             return Some(Ok(result));
@@ -1039,6 +1140,14 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "gis_toolchains_status" | "gis_local_process" | "gis_external_execute"
         ) {
+            let clean_input = if matches!(tool_id, "gis_local_process" | "gis_external_execute") {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(v) => v,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                input.clone()
+            };
             if tool_id == "gis_local_process" {
                 let app_data_dir = self.inner.data_root();
                 if !is_plugin_active(app_data_dir.as_deref(), "eostage-gdal-stream-plugin") {
@@ -1050,7 +1159,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     })));
                 }
             }
-            return Some(self.call_gis_extension_tool(tool_id, input));
+            return Some(self.call_gis_extension_tool(tool_id, &clean_input));
         }
         if !matches!(
             tool_id,
@@ -1078,9 +1187,17 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         let is_download_tool = matches!(tool_id, "gee_chunked_download" | "gee_download");
         let sanitized_input = if is_download_tool {
-            strip_agent_supplied_output_fields(input)
+            let approved_input = match self.verify_persisted_extension_approval(tool_id, input) {
+                Ok(v) => v,
+                Err(denied) => return Some(Ok(denied)),
+            };
+            strip_agent_supplied_output_fields(&approved_input)
         } else {
-            input.clone()
+            let mut clean = input.clone();
+            if let Some(obj) = clean.as_object_mut() {
+                obj.remove("_eostage_approval_plan_id");
+            }
+            clean
         };
         let host_output_path = if is_download_tool {
             let configured_root = self.inner.application_default_output_root().ok().flatten();
@@ -3084,6 +3201,7 @@ impl DesktopGeeAgentService {
                 | "esri_wayback_scan_cancel"
                 | "xyz_satellite_tiles"
                 | "xyz_tiles"
+                | "satellite_tiles"
         );
         if !allowlisted {
             return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -3093,7 +3211,7 @@ impl DesktopGeeAgentService {
                 "error": format!("UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET: `{}` 不在开放地学 Agent 白名单中", req.dataset),
             }));
         }
-        if dataset_norm == "xyz_tiles" {
+        if matches!(dataset_norm.as_str(), "xyz_tiles" | "satellite_tiles") {
             req.dataset = "xyz_satellite_tiles".to_owned();
         }
         let is_wayback_meta = matches!(
@@ -3104,7 +3222,10 @@ impl DesktopGeeAgentService {
                 | "esri_wayback_scan_status"
                 | "esri_wayback_scan_cancel"
         );
-        let is_xyz_tiles = matches!(dataset_norm.as_str(), "xyz_satellite_tiles" | "xyz_tiles");
+        let is_xyz_tiles = matches!(
+            dataset_norm.as_str(),
+            "xyz_satellite_tiles" | "xyz_tiles" | "satellite_tiles"
+        );
         if is_xyz_tiles {
             if let Err(err) = validate_agent_xyz_tile_request(&mut req) {
                 return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -3147,6 +3268,11 @@ impl DesktopGeeAgentService {
                     == Some(true)
         };
         if wants_download {
+            if let Err(denied) =
+                self.verify_persisted_extension_approval("open_geodata_query", input)
+            {
+                return denied;
+            }
             match confine_open_geodata_agent_output_path(
                 app_data_dir,
                 &req.dataset,
@@ -4855,6 +4981,58 @@ mod tests {
         }
     }
 
+    fn approve_test_extension_call(
+        svc: &DesktopGeeAgentService,
+        tool_id: &str,
+        mut input: Value,
+    ) -> Value {
+        static TEST_PLAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TEST_PLAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let plan_id = format!("test-ext-plan-{}-{seq}", std::process::id());
+        let intent = json!({
+            "steps": [{ "tool_id": tool_id, "input": input.clone() }],
+            "card_snapshot": { "source": tool_id, "range": "test", "estimated_bytes": 0, "output_dir": "default" }
+        });
+        let canonical = insar_agent::plan::canonical_json(&intent).expect("canonical intent");
+        let plan_hash = insar_agent::plan::plan_hash(&intent).expect("plan hash");
+        svc.with_store(|store| {
+            let rev = insar_agent::plan::plan_revision(store, &intent).expect("rev");
+            let now = "2026-12-01T00:00:00Z".to_owned();
+            let row = insar_agent::AgentPlanRow {
+                plan_id: plan_id.clone(),
+                session_id: "test-sess".into(),
+                run_id: "test-run".into(),
+                created_at: now.clone(),
+                model_route: "test".into(),
+                plan_json: canonical,
+                plan_hash: plan_hash.clone(),
+                max_tier: 2,
+                status: "proposed".into(),
+                expires_at: "2099-01-01T00:00:00Z".into(),
+                store_revision_seen: rev,
+            };
+            let approval = insar_agent::AgentApprovalRow {
+                approval_id: format!("appr-{plan_id}"),
+                plan_id: plan_id.clone(),
+                plan_hash_seen: plan_hash,
+                snapshot_json: "{}".into(),
+                decision: "approved".into(),
+                decided_at: now.clone(),
+                decided_via: "desktop_card".into(),
+                mode: Some("confirm_changes".into()),
+                rewritten_from_plan_hash: None,
+            };
+            store
+                .save_and_decide_agent_plan_atomic(&row, &approval, rev, &now)
+                .expect("save and decide");
+        })
+        .expect("store ok");
+        if let Some(obj) = input.as_object_mut() {
+            obj.insert("_eostage_approval_plan_id".into(), Value::String(plan_id));
+        }
+        input
+    }
+
     fn save(id: &str, reasoning_mode: Option<ReasoningMode>) -> AgentChannelSave {
         AgentChannelSave {
             id: id.into(),
@@ -5788,12 +5966,16 @@ data: [DONE]
         let forbidden_out = svc
             .application_call_extension_tool(
                 "gis_external_execute",
-                &json!({
-                    "toolchain": "qgis",
-                    "action": "run_algorithm",
-                    "algorithm": "native:filedownloader",
-                    "params": { "OUTPUT": "/tmp/arbitrary.bin" }
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_external_execute",
+                    json!({
+                        "toolchain": "qgis",
+                        "action": "run_algorithm",
+                        "algorithm": "native:filedownloader",
+                        "params": { "OUTPUT": "/tmp/arbitrary.bin" }
+                    }),
+                ),
             )
             .expect("gis_external_execute handled")
             .expect("gis_external_execute returns sanitized error");
@@ -5806,12 +5988,16 @@ data: [DONE]
         let forbidden_arcpy_out = svc
             .application_call_extension_tool(
                 "gis_external_execute",
-                &json!({
-                    "toolchain": "arcgis_pro",
-                    "action": "run_algorithm",
-                    "algorithm": "management.CopyRaster",
-                    "params": { "out_rasterdataset": "/tmp/arbitrary.tif" }
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_external_execute",
+                    json!({
+                        "toolchain": "arcgis_pro",
+                        "action": "run_algorithm",
+                        "algorithm": "management.CopyRaster",
+                        "params": { "out_rasterdataset": "/tmp/arbitrary.tif" }
+                    }),
+                ),
             )
             .expect("gis_external_execute handled")
             .expect("gis_external_execute returns sanitized error");
@@ -5824,13 +6010,17 @@ data: [DONE]
         let allowed_non_path_opt = svc
             .application_call_extension_tool(
                 "gis_external_execute",
-                &json!({
-                    "toolchain": "arcgis_pro",
-                    "action": "run_algorithm",
-                    "algorithm": "management.Project",
-                    "output_filename": "hefei_wgs84.shp",
-                    "params": { "out_coor_system": "EPSG:4326", "out_cell_size": 30 }
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_external_execute",
+                    json!({
+                        "toolchain": "arcgis_pro",
+                        "action": "run_algorithm",
+                        "algorithm": "management.Project",
+                        "output_filename": "hefei_wgs84.shp",
+                        "params": { "out_coor_system": "EPSG:4326", "out_cell_size": 30 }
+                    }),
+                ),
             )
             .expect("gis_external_execute handled")
             .expect("gis_external_execute returns structured result");
@@ -5851,13 +6041,17 @@ data: [DONE]
         let vec_res = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({
-                    "domain": "vector",
-                    "operation": "buffer",
-                    "input_path": src_geojson.to_string_lossy().to_string(),
-                    "output_filename": "../../escaped/hefei_buf.geojson",
-                    "distance_m": 500.0
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({
+                        "domain": "vector",
+                        "operation": "buffer",
+                        "input_path": src_geojson.to_string_lossy().to_string(),
+                        "output_filename": "../../escaped/hefei_buf.geojson",
+                        "distance_m": 500.0
+                    }),
+                ),
             )
             .expect("gis_local_process handled")
             .expect("gis_local_process ok");
@@ -5973,13 +6167,17 @@ data: [DONE]
         let vec_res = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({
-                    "domain": "vector",
-                    "operation": "buffer",
-                    "input_path": src_geojson.to_string_lossy().to_string(),
-                    "output_filename": "../../escaped/hefei_buf.geojson",
-                    "distance_m": 500.0
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({
+                        "domain": "vector",
+                        "operation": "buffer",
+                        "input_path": src_geojson.to_string_lossy().to_string(),
+                        "output_filename": "../../escaped/hefei_buf.geojson",
+                        "distance_m": 500.0
+                    }),
+                ),
             )
             .expect("gis_local_process handled")
             .expect("gis_local_process ok");
@@ -6071,12 +6269,16 @@ data: [DONE]
         let preflight = svc
             .application_call_extension_tool(
                 "gee_chunked_download",
-                &json!({
-                    "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-                    "index_name": "NDVI",
-                    "bbox": [117.10, 31.70, 117.31, 31.90],
-                    "scale_m": 10.0,
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gee_chunked_download",
+                    json!({
+                        "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                        "index_name": "NDVI",
+                        "bbox": [117.10, 31.70, 117.31, 31.90],
+                        "scale_m": 10.0,
+                    }),
+                ),
             )
             .expect("handled")
             .expect("preflight ok");
@@ -6165,12 +6367,16 @@ data: [DONE]
         let dl_res = svc
             .application_call_extension_tool(
                 "gee_chunked_download",
-                &json!({
-                    "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-                    "index_name": "NDVI",
-                    "bbox": [117.250, 31.820, 117.255, 31.825],
-                    "scale_m": 100.0,
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gee_chunked_download",
+                    json!({
+                        "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                        "index_name": "NDVI",
+                        "bbox": [117.250, 31.820, 117.255, 31.825],
+                        "scale_m": 100.0,
+                    }),
+                ),
             )
             .expect("handled")
             .expect("chunked download ok");
@@ -6414,14 +6620,18 @@ data: [DONE]
         let res_abs = svc
             .application_call_extension_tool(
                 "gee_chunked_download",
-                &json!({
-                    "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-                    "index_name": "NDVI",
-                    "bbox": [117.250, 31.820, 117.255, 31.825],
-                    "scale_m": 100.0,
-                    "output_path": evil_tmp_target.to_string_lossy(),
-                    "output_root": "/tmp",
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gee_chunked_download",
+                    json!({
+                        "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                        "index_name": "NDVI",
+                        "bbox": [117.250, 31.820, 117.255, 31.825],
+                        "scale_m": 100.0,
+                        "output_path": evil_tmp_target.to_string_lossy(),
+                        "output_root": "/tmp",
+                    }),
+                ),
             )
             .expect("handled")
             .expect("abs injection safely redirected");
@@ -6439,13 +6649,17 @@ data: [DONE]
         let res_rel = svc
             .application_call_extension_tool(
                 "gee_chunked_download",
-                &json!({
-                    "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-                    "index_name": "NDVI",
-                    "bbox": [117.250, 31.820, 117.255, 31.825],
-                    "scale_m": 100.0,
-                    "output_path": "../../evil.tif",
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gee_chunked_download",
+                    json!({
+                        "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                        "index_name": "NDVI",
+                        "bbox": [117.250, 31.820, 117.255, 31.825],
+                        "scale_m": 100.0,
+                        "output_path": "../../evil.tif",
+                    }),
+                ),
             )
             .expect("handled")
             .expect("traversal injection safely redirected");
@@ -6536,12 +6750,16 @@ data: [DONE]
             let res_symlink = svc
                 .application_call_extension_tool(
                     "gee_chunked_download",
-                    &json!({
-                        "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
-                        "index_name": "NDVI",
-                        "bbox": [117.250, 31.820, 117.255, 31.825],
-                        "scale_m": 100.0,
-                    }),
+                    &approve_test_extension_call(
+                        &svc,
+                        "gee_chunked_download",
+                        json!({
+                            "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                            "index_name": "NDVI",
+                            "bbox": [117.250, 31.820, 117.255, 31.825],
+                            "scale_m": 100.0,
+                        }),
+                    ),
                 )
                 .expect("handled")
                 .expect("trace json returned");
@@ -6945,7 +7163,11 @@ data: [DONE]
         let call_gated_gis = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({"domain": "vector", "operation": "buffer", "output_filename": "x.geojson"}),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({"domain": "vector", "operation": "buffer", "output_filename": "x.geojson"}),
+                ),
             )
             .expect("handled")
             .expect("ok envelope");
@@ -7139,12 +7361,16 @@ data: [DONE]
         let tum_crop_res = svc
             .application_call_extension_tool(
                 "open_geodata_query",
-                &json!({
-                    "dataset": "tum_eot20",
-                    "tool_name": "crop",
-                    "bbox": [117.0, 31.5, 117.5, 32.0],
-                    "output_path": "custom.tif"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "tum_eot20",
+                        "tool_name": "crop",
+                        "bbox": [117.0, 31.5, 117.5, 32.0],
+                        "output_path": "custom.tif"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok envelope");
@@ -7168,11 +7394,15 @@ data: [DONE]
         let bad_gis_res = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({
-                    "domain": "unsupported_domain",
-                    "operation": "clip",
-                    "output_filename": "bad.tif"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({
+                        "domain": "unsupported_domain",
+                        "operation": "clip",
+                        "output_filename": "bad.tif"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok envelope");
@@ -7185,13 +7415,17 @@ data: [DONE]
         let bad_bbox_gis = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({
-                    "domain": "raster",
-                    "operation": "clip",
-                    "sources": [root.join("in.tif").to_string_lossy()],
-                    "crop_bbox": "not_an_array",
-                    "output_filename": "bad_bbox.tif"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({
+                        "domain": "raster",
+                        "operation": "clip",
+                        "sources": [root.join("in.tif").to_string_lossy()],
+                        "crop_bbox": "not_an_array",
+                        "output_filename": "bad_bbox.tif"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok envelope");
@@ -7243,7 +7477,10 @@ data: [DONE]
             json!({"dataset": "xyz_satellite_tiles", "keyword": "unknown_provider:13", "bbox": [117.2, 31.8, 117.3, 31.9]}),
         ] {
             let res = svc
-                .application_call_extension_tool("open_geodata_query", &bad_xyz)
+                .application_call_extension_tool(
+                    "open_geodata_query",
+                    &approve_test_extension_call(&svc, "open_geodata_query", bad_xyz.clone()),
+                )
                 .expect("handled")
                 .expect("ok envelope");
             assert_eq!(res["ok"], false, "expected error for {bad_xyz}");
@@ -8234,13 +8471,17 @@ data: [DONE]
         let rejected_whu_yr = svc
             .application_call_extension_tool(
                 "open_geodata_query",
-                &json!({
-                    "dataset": "whu_clcd",
-                    "start_date": "1980-01-01",
-                    "end_date": "1990-12-31",
-                    "bbox": [117.1, 31.7, 117.4, 31.9],
-                    "tool_name": "download"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "whu_clcd",
+                        "start_date": "1980-01-01",
+                        "end_date": "1990-12-31",
+                        "bbox": [117.1, 31.7, 117.4, 31.9],
+                        "tool_name": "download"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok");
@@ -8256,14 +8497,18 @@ data: [DONE]
         let rejected_whu_crop = svc
             .application_call_extension_tool(
                 "open_geodata_query",
-                &json!({
-                    "dataset": "whu_clcd",
-                    "start_date": "2020-01-01",
-                    "end_date": "2022-12-31",
-                    "bbox": [117.1, 31.7, 117.4, 31.9],
-                    "tool_name": "crop",
-                    "output_path": "evil_crop.tif"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "whu_clcd",
+                        "start_date": "2020-01-01",
+                        "end_date": "2022-12-31",
+                        "bbox": [117.1, 31.7, 117.4, 31.9],
+                        "tool_name": "crop",
+                        "output_path": "evil_crop.tif"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok");
@@ -8283,11 +8528,15 @@ data: [DONE]
         let rejected_gis = svc
             .application_call_extension_tool(
                 "gis_local_process",
-                &json!({
-                    "domain": "bogus_domain",
-                    "operation": "buffer",
-                    "output_filename": "evil_out.geojson"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "gis_local_process",
+                    json!({
+                        "domain": "bogus_domain",
+                        "operation": "buffer",
+                        "output_filename": "evil_out.geojson"
+                    }),
+                ),
             )
             .expect("handled")
             .expect("ok");
@@ -8325,7 +8574,10 @@ data: [DONE]
             ),
         ] {
             let res = svc
-                .application_call_extension_tool("gis_external_execute", &payload)
+                .application_call_extension_tool(
+                    "gis_external_execute",
+                    &approve_test_extension_call(&svc, "gis_external_execute", payload),
+                )
                 .expect("handled")
                 .expect("ok json");
             assert_eq!(res["ok"], false, "{case_name}: {res}");
@@ -8339,6 +8591,7 @@ data: [DONE]
     }
 
     #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
     fn geo_vector_agent_end_to_end_pipeline_and_opaque_ui_artifact_query() {
         let uniq = format!(
             "{}-{}",
@@ -8388,10 +8641,14 @@ data: [DONE]
         let denied_input_path = svc
             .application_call_extension_tool(
                 "geo_vector_prepare",
-                &json!({
-                    "input_path": tif_path.to_string_lossy(),
-                    "target_type": "fields_water"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "geo_vector_prepare",
+                    json!({
+                        "input_path": tif_path.to_string_lossy(),
+                        "target_type": "fields_water"
+                    }),
+                ),
             )
             .expect("geo_vector_prepare handled")
             .expect("geo_vector_prepare ok envelope");
@@ -8405,11 +8662,15 @@ data: [DONE]
         let mut prep_res = svc
             .application_call_extension_tool(
                 "geo_vector_prepare",
-                &json!({
-                    "gis_output_name": tif_name,
-                    "target_type": "fields_water",
-                    "bbox": [0.0, 0.0, 1.0, 1.0]
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "geo_vector_prepare",
+                    json!({
+                        "gis_output_name": tif_name,
+                        "target_type": "fields_water",
+                        "bbox": [0.0, 0.0, 1.0, 1.0]
+                    }),
+                ),
             )
             .expect("geo_vector_prepare handled")
             .expect("geo_vector_prepare ok");
@@ -8458,21 +8719,26 @@ data: [DONE]
         let mut vec_res = svc
             .application_call_extension_tool(
                 "geo_vector_vectorize",
-                &json!({
-                    "job_id": job_id,
-                    "tile_id": "tile_0_0",
-                    "coordinate_space": "normalized_1000_yx",
-                    "annotations": [
-                        {
-                            "id": "pond-1",
-                            "geometry_type": "polygon",
-                            "label": "water",
-                            "confidence": 0.91,
-                            "vertices": [[200, 200], [200, 700], [700, 700], [700, 200]],
-                            "holes": [[[350, 350], [350, 500], [500, 500], [500, 350]]]
-                        }
-                    ]
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "geo_vector_vectorize",
+                    json!({
+                        "job_id": job_id,
+                        "tile_id": "tile_0_0",
+                        "expected_prepare_revision": prep_res["prepare_revision"],
+                        "coordinate_space": "normalized_1000_yx",
+                        "annotations": [
+                            {
+                                "id": "pond-1",
+                                "geometry_type": "polygon",
+                                "label": "water",
+                                "confidence": 0.91,
+                                "vertices": [[200, 200], [200, 700], [700, 700], [700, 200]],
+                                "holes": [[[350, 350], [350, 500], [500, 500], [500, 350]]]
+                            }
+                        ]
+                    }),
+                ),
             )
             .expect("geo_vector_vectorize handled")
             .expect("geo_vector_vectorize ok");
@@ -8535,11 +8801,15 @@ data: [DONE]
         let evil_res = svc
             .application_call_extension_tool(
                 "geo_vector_prepare",
-                &json!({
-                    "job_id": "gv-evil-vrt-test",
-                    "gis_output_name": "evil.vrt",
-                    "target_type": "buildings"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "geo_vector_prepare",
+                    json!({
+                        "job_id": "gv-evil-vrt-test",
+                        "gis_output_name": "evil.vrt",
+                        "target_type": "buildings"
+                    }),
+                ),
             )
             .expect("geo_vector_prepare handled")
             .expect("evil vrt envelope");
@@ -8560,11 +8830,15 @@ data: [DONE]
         let mut prep_b = svc
             .application_call_extension_tool(
                 "geo_vector_prepare",
-                &json!({
-                    "job_id": job_id,
-                    "gis_output_name": tif_b_name,
-                    "target_type": "buildings"
-                }),
+                &approve_test_extension_call(
+                    &svc,
+                    "geo_vector_prepare",
+                    json!({
+                        "job_id": job_id,
+                        "gis_output_name": tif_b_name,
+                        "target_type": "buildings"
+                    }),
+                ),
             )
             .expect("geo_vector_prepare B handled")
             .expect("geo_vector_prepare B ok");
@@ -8616,6 +8890,144 @@ data: [DONE]
         assert!(ui_art.get("downloaded_file").is_none());
         assert!(ui_art.get("downloaded_path").is_none());
         assert!(ui_art.get("source_raster_path").is_none());
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unapproved_extension_dispatch_fails_closed_with_zero_disk_side_effects() {
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-unapproved-ext-{uniq}"));
+        std::fs::create_dir_all(&root).unwrap();
+        for plugin_id in [
+            "eostage-gee-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-open-geodata-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#),
+            )
+            .unwrap();
+        }
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        // Direct outer dispatch without persisted approval MUST fail closed on every write tool,
+        // even when a caller forges `_eostage_approval_plan_id`.
+        for (tool_id, payload) in [
+            (
+                "geo_vector_prepare",
+                json!({
+                    "job_id": "unapproved-gv",
+                    "gis_output_name": "study.tif",
+                    "_eostage_approval_plan_id": "forged-plan-id"
+                }),
+            ),
+            (
+                "geo_vector_vectorize",
+                json!({
+                    "job_id": "unapproved-gv",
+                    "annotations": [{"geometry_type": "bbox", "bbox": [0, 0, 10, 10]}]
+                }),
+            ),
+            (
+                "gis_local_process",
+                json!({
+                    "domain": "vector",
+                    "operation": "buffer",
+                    "output_filename": "unapproved.geojson",
+                    "_eostage_approval_plan_id": "forged-plan-id"
+                }),
+            ),
+            (
+                "gis_external_execute",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "algorithm": "native:buffer",
+                    "output_filename": "unapproved.geojson"
+                }),
+            ),
+            (
+                "gee_chunked_download",
+                json!({
+                    "asset_id": "COPERNICUS/S2_SR_HARMONIZED",
+                    "bbox": [117.25, 31.82, 117.26, 31.83],
+                    "scale_m": 100.0
+                }),
+            ),
+            (
+                "open_geodata_query",
+                json!({
+                    "dataset": "whu_clcd",
+                    "bbox": [117.25, 31.82, 117.26, 31.83],
+                    "tool_name": "download",
+                    "_eostage_approval_plan_id": "forged-plan-id"
+                }),
+            ),
+            (
+                "open_geodata_query",
+                json!({
+                    "dataset": "xyz_satellite_tiles",
+                    "keyword": "arcgis_satellite:15",
+                    "bbox": [117.25, 31.82, 117.26, 31.83]
+                }),
+            ),
+        ] {
+            let res = svc
+                .application_call_extension_tool(tool_id, &payload)
+                .expect("tool handled")
+                .expect("ok json envelope");
+            assert_eq!(res["ok"], false, "expected rejection for {tool_id}: {res}");
+            let code_or_err = format!(
+                "{} {}",
+                res["code"].as_str().unwrap_or(""),
+                res["error"].as_str().unwrap_or("")
+            );
+            assert!(
+                code_or_err.contains("AGENT_APPROVAL_REQUIRED"),
+                "expected AGENT_APPROVAL_REQUIRED for {tool_id}, got: {res}"
+            );
+        }
+
+        // Cross-tool approval confusion: approving tool A must NOT authorize tool B
+        let approved_for_gis = approve_test_extension_call(
+            &svc,
+            "gis_local_process",
+            json!({ "job_id": "wrong-tool-gv", "gis_output_name": "study.tif" }),
+        );
+        let cross_res = svc
+            .application_call_extension_tool("geo_vector_prepare", &approved_for_gis)
+            .expect("handled")
+            .expect("envelope");
+        assert_eq!(cross_res["ok"], false);
+        assert!(cross_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AGENT_APPROVAL_REQUIRED"));
+
+        assert!(!root.join("geo_vector_jobs").exists());
+        assert!(!root.join("gis_outputs").exists());
+        assert!(!root.join("gee_downloads").exists());
+        assert!(!root.join("geodata_downloads").exists());
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);

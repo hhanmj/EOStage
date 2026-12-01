@@ -17,18 +17,21 @@ use super::{NativeGisError, NativeGisErrorCode};
 use geo::{Area, BooleanOps, Coord, Intersects, LineString, MultiPolygon, Polygon, Simplify};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static PREPARE_REV_SEQ: AtomicU64 = AtomicU64::new(1);
+static ARTIFACT_REV_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const AUTO_TILE_CAP: usize = 16;
+pub const MAX_TOTAL_TILES: usize = 1024;
 pub const MAX_TILE_PNG_BYTES: usize = 1_572_864; // 1.5 MiB
 pub const MAX_PREPARE_PREVIEW_DIM: u32 = 1024;
 const MIN_PREPARE_PREVIEW_DIM: u32 = 256;
@@ -386,6 +389,10 @@ pub struct GeoVectorJobMeta {
     pub auto_tile_cap: usize,
     pub confirm_required: bool,
     pub override_applied: bool,
+    #[serde(default)]
+    pub overview_rel: String,
+    #[serde(default)]
+    pub tiles_rel: String,
     pub tiles: Vec<GeoVectorTileMeta>,
 }
 
@@ -453,11 +460,13 @@ fn default_confidence() -> f64 {
     0.5
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeoVectorVectorizeRequest {
     pub job_dir: PathBuf,
     #[serde(default)]
     pub tile_id: Option<String>,
+    #[serde(default)]
+    pub expected_prepare_revision: Option<String>,
     /// `"pixel"` | `"normalized"` | `"normalized_1000_yx"`
     #[serde(default = "default_coordinate_space")]
     pub coordinate_space: String,
@@ -537,6 +546,222 @@ fn next_prepare_revision() -> String {
         .as_nanos();
     let seq = PREPARE_REV_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("rev-{}-{nanos}-{seq}", std::process::id())
+}
+
+fn next_artifact_revision() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = ARTIFACT_REV_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("art-{}-{nanos}-{seq}", std::process::id())
+}
+
+struct GeoVectorJobLockGuard {
+    _in_process_guard: std::sync::MutexGuard<'static, ()>,
+    _lock_file: fs::File,
+}
+
+fn acquire_geo_vector_job_lock(job_dir: &Path) -> Result<GeoVectorJobLockGuard, NativeGisError> {
+    if is_symlink_path(job_dir) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝锁定符号链接任务目录",
+        ));
+    }
+    let parent = job_dir.parent().ok_or_else(|| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 任务目录缺少有效父目录",
+        )
+    })?;
+    if is_symlink_path(parent) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝在符号链接父目录创建锁文件",
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("无法创建任务父目录: {e}"),
+        )
+    })?;
+    let job_name = job_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 无效任务目录名称",
+            )
+        })?;
+    let lock_path = parent.join(format!(".{job_name}.gv.lock"));
+    if is_symlink_path(&lock_path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝打开符号链接任务锁文件",
+        ));
+    }
+    let canonical_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let lock_key = canonical_parent.join(format!(".{job_name}.gv.lock"));
+    static IN_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> =
+        OnceLock::new();
+    let per_job_mtx: &'static Mutex<()> = {
+        let map_mtx = IN_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mtx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = map.get(&lock_key) {
+            existing
+        } else {
+            let leaked: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+            map.insert(lock_key, leaked);
+            leaked
+        }
+    };
+    let in_process_guard = per_job_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法打开任务排他锁文件: {e}"),
+            )
+        })?;
+    lock_file.lock().map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("无法获取任务排他锁: {e}"),
+        )
+    })?;
+    Ok(GeoVectorJobLockGuard {
+        _in_process_guard: in_process_guard,
+        _lock_file: lock_file,
+    })
+}
+
+fn validate_safe_rel_subpath(rel: &str) -> Result<&Path, NativeGisError> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty()
+        || p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 检测到非法相对产物路径",
+        ));
+    }
+    Ok(p)
+}
+
+pub fn validate_geo_vector_annotations_input(
+    coordinate_space: &str,
+    annotations: &[GeoVectorAnnotationInput],
+) -> Result<(), NativeGisError> {
+    let _ = CoordinateSpace::parse(coordinate_space)?;
+    if annotations.is_empty() || annotations.len() > 2000 {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "INVALID_ANNOTATIONS: annotations 数量须在 1..=2000 之间",
+        ));
+    }
+    for (idx, ann) in annotations.iter().enumerate() {
+        if !ann.confidence.is_finite() {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                format!("INVALID_ANNOTATIONS: 第 {idx} 条标注 confidence 为非有限数值"),
+            ));
+        }
+        let kind = ann.geometry_type.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "polygon" => {
+                if ann.vertices.len() < 3 {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条 polygon 顶点数少于 3"),
+                    ));
+                }
+                if ann
+                    .vertices
+                    .iter()
+                    .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条 polygon 坐标包含非有限数值"),
+                    ));
+                }
+                for hole in &ann.holes {
+                    if hole.len() < 3 || hole.iter().any(|p| !p[0].is_finite() || !p[1].is_finite())
+                    {
+                        return Err(NativeGisError::contract(
+                            NativeGisErrorCode::AoiGeometryInvalid,
+                            format!("INVALID_ANNOTATIONS: 第 {idx} 条 polygon 孔洞顶点无效"),
+                        ));
+                    }
+                }
+            }
+            "bbox" => {
+                let Some(b) = ann.bbox else {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条 bbox 缺少 bbox 数组"),
+                    ));
+                };
+                if b.iter().any(|v| !v.is_finite()) {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条 bbox 包含非有限数值"),
+                    ));
+                }
+            }
+            "line" | "polyline" | "linestring" => {
+                if ann.vertices.len() < 2
+                    || ann
+                        .vertices
+                        .iter()
+                        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条线要素顶点数不足或含无效数值"),
+                    ));
+                }
+            }
+            "point" => {
+                let pt = ann
+                    .point
+                    .or_else(|| ann.vertices.first().copied())
+                    .ok_or_else(|| {
+                        NativeGisError::contract(
+                            NativeGisErrorCode::AoiGeometryInvalid,
+                            format!("INVALID_ANNOTATIONS: 第 {idx} 条点要素缺少坐标"),
+                        )
+                    })?;
+                if !pt[0].is_finite() || !pt[1].is_finite() {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("INVALID_ANNOTATIONS: 第 {idx} 条点要素包含非有限数值"),
+                    ));
+                }
+            }
+            other => {
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    format!("INVALID_ANNOTATIONS: 不支持的几何类型 `{other}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
@@ -1023,6 +1248,30 @@ fn encode_bounded_png(
     Ok((cur_w, cur_h, png))
 }
 
+fn estimate_tile_grid_count(
+    src_w: u32,
+    src_h: u32,
+    tile_size: u32,
+    overlap: u32,
+) -> Result<usize, NativeGisError> {
+    let step = tile_size.saturating_sub(overlap).max(1);
+    let est_axis = |total: u32| -> usize {
+        if total <= tile_size {
+            1
+        } else {
+            1 + (total - tile_size).div_ceil(step) as usize
+        }
+    };
+    let nx = est_axis(src_w);
+    let ny = est_axis(src_h);
+    nx.checked_mul(ny).ok_or_else(|| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "瓦片网格数量溢出允许范围",
+        )
+    })
+}
+
 fn build_tile_grid(
     src_w: u32,
     src_h: u32,
@@ -1337,38 +1586,29 @@ pub fn prepare_geo_vector_job(
             }
         };
 
+        let estimated_tile_count =
+            estimate_tile_grid_count(src_w_u32, src_h_u32, tile_size, overlap)?;
+        if estimated_tile_count > MAX_TOTAL_TILES {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!(
+                    "TILE_GRID_LIMIT_EXCEEDED: 预计切片数 {estimated_tile_count} 超过安全上限 ({MAX_TOTAL_TILES})，已拒绝构建网格"
+                ),
+            ));
+        }
+        let confirm_required = estimated_tile_count > AUTO_TILE_CAP && !request.confirm_tiles;
+        if is_symlink_path(&request.job_dir) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录",
+            ));
+        }
+
         let ov_scale = ((max_preview_dim as f64) / (src_w_u32.max(src_h_u32) as f64)).min(1.0);
         let init_ov_w = ((f64::from(src_w_u32) * ov_scale).round() as u32).max(1);
         let init_ov_h = ((f64::from(src_h_u32) * ov_scale).round() as u32).max(1);
-        let (ov_channels, ov_valid) = read_window_bands_f64(
-            runtime,
-            guard.ds,
-            &selected_bands,
-            0,
-            0,
-            src_w,
-            src_h,
-            init_ov_w as c_int,
-            init_ov_h as c_int,
-        )?;
-        let valid_count = ov_valid.iter().filter(|&&ok| ok).count();
-        let valid_pixel_fraction = if ov_valid.is_empty() {
-            0.0
-        } else {
-            (valid_count as f64) / (ov_valid.len() as f64)
-        };
-        let global_stretch = compute_global_stretch(&ov_channels, &ov_valid);
-        let mut tiles = build_tile_grid(
-            src_w_u32,
-            src_h_u32,
-            tile_size,
-            overlap,
-            max_preview_dim,
-            &geotransform,
-            &to_wgs84,
-        )?;
-        let confirm_required = tiles.len() > AUTO_TILE_CAP && !request.confirm_tiles;
 
+        let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
         if is_symlink_path(&request.job_dir) {
             return Err(NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -1381,56 +1621,83 @@ pub fn prepare_geo_vector_job(
                 format!("无法创建任务目录: {e}"),
             )
         })?;
-        let outputs_dir_to_purge = request.job_dir.join("outputs");
-        if is_symlink_path(&outputs_dir_to_purge) {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "UNSAFE_JOB_DIR: 拒绝清理符号链接 outputs 目录",
-            ));
-        }
-        if outputs_dir_to_purge.exists() {
-            fs::remove_dir_all(&outputs_dir_to_purge).map_err(|e| {
-                NativeGisError::contract(
+        for guard_sub in ["outputs", "tiles", "overview.png"] {
+            if is_symlink_path(&request.job_dir.join(guard_sub)) {
+                return Err(NativeGisError::contract(
                     NativeGisErrorCode::DemInvalidRaster,
-                    format!("清理旧版 outputs 产物失败: {e}"),
-                )
-            })?;
-        }
-        let tiles_dir_to_purge = request.job_dir.join("tiles");
-        if is_symlink_path(&tiles_dir_to_purge) {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "UNSAFE_JOB_DIR: 拒绝访问符号链接 tiles 目录",
-            ));
-        }
-        if !confirm_required && tiles_dir_to_purge.exists() {
-            let _ = fs::remove_dir_all(&tiles_dir_to_purge);
-        } else if confirm_required {
-            let ov_path = request.job_dir.join("overview.png");
-            if !is_symlink_path(&ov_path) && ov_path.exists() {
-                let _ = fs::remove_file(&ov_path);
-            }
-            if tiles_dir_to_purge.exists() {
-                let _ = fs::remove_dir_all(&tiles_dir_to_purge);
+                    format!("UNSAFE_JOB_DIR: 拒绝访问符号链接 {guard_sub}"),
+                ));
             }
         }
 
-        let (overview_w, overview_h, overview_png) = if confirm_required {
-            (init_ov_w, init_ov_h, None)
+        let prepare_revision = next_prepare_revision();
+        let (
+            valid_pixel_fraction,
+            global_stretch,
+            tiles,
+            tile_count,
+            overview_w,
+            overview_h,
+            overview_png,
+            overview_rel,
+            tiles_rel,
+        ) = if confirm_required {
+            (
+                0.0,
+                Vec::new(),
+                Vec::new(),
+                estimated_tile_count,
+                init_ov_w,
+                init_ov_h,
+                None,
+                String::new(),
+                String::new(),
+            )
         } else {
-            let ov_rgba = render_channels_to_rgba(&ov_channels, &ov_valid, &global_stretch);
+            let (ov_channels, ov_valid) = read_window_bands_f64(
+                runtime,
+                guard.ds,
+                &selected_bands,
+                0,
+                0,
+                src_w,
+                src_h,
+                init_ov_w as c_int,
+                init_ov_h as c_int,
+            )?;
+            let valid_count = ov_valid.iter().filter(|&&ok| ok).count();
+            let valid_fraction = if ov_valid.is_empty() {
+                0.0
+            } else {
+                (valid_count as f64) / (ov_valid.len() as f64)
+            };
+            let stretch = compute_global_stretch(&ov_channels, &ov_valid);
+            let mut built_tiles = build_tile_grid(
+                src_w_u32,
+                src_h_u32,
+                tile_size,
+                overlap,
+                max_preview_dim,
+                &geotransform,
+                &to_wgs84,
+            )?;
+            let ov_rgba = render_channels_to_rgba(&ov_channels, &ov_valid, &stretch);
             let (final_ov_w, final_ov_h, ov_png) =
                 encode_bounded_png(init_ov_w, init_ov_h, &ov_rgba, MAX_TILE_PNG_BYTES)?;
-            write_file_atomic(&request.job_dir.join("overview.png"), &ov_png)?;
 
-            let tiles_dir = request.job_dir.join("tiles");
+            let rev_stage_rel = format!("prepare_{prepare_revision}");
+            let rev_stage_dir = request.job_dir.join(&rev_stage_rel);
+            let ov_rel = format!("{rev_stage_rel}/overview.png");
+            let t_rel = format!("{rev_stage_rel}/tiles");
+            let tiles_dir = request.job_dir.join(&t_rel);
             fs::create_dir_all(&tiles_dir).map_err(|e| {
                 NativeGisError::contract(
                     NativeGisErrorCode::DemInvalidRaster,
-                    format!("无法创建瓦片目录: {e}"),
+                    format!("无法创建瓦片暂存目录: {e}"),
                 )
             })?;
-            for tile in &mut tiles {
+            write_file_atomic(&rev_stage_dir.join("overview.png"), &ov_png)?;
+            for tile in &mut built_tiles {
                 let (t_chans, t_valid) = read_window_bands_f64(
                     runtime,
                     guard.ds,
@@ -1442,7 +1709,7 @@ pub fn prepare_geo_vector_job(
                     tile.preview_width as c_int,
                     tile.preview_height as c_int,
                 )?;
-                let t_rgba = render_channels_to_rgba(&t_chans, &t_valid, &global_stretch);
+                let t_rgba = render_channels_to_rgba(&t_chans, &t_valid, &stretch);
                 let (actual_w, actual_h, t_png) = encode_bounded_png(
                     tile.preview_width,
                     tile.preview_height,
@@ -1456,16 +1723,26 @@ pub fn prepare_geo_vector_job(
                 tile.png_rendered = true;
                 write_file_atomic(&tiles_dir.join(format!("{}.png", tile.tile_id)), &t_png)?;
             }
-            (final_ov_w, final_ov_h, Some(ov_png))
+            let built_count = built_tiles.len();
+            (
+                valid_fraction,
+                stretch,
+                built_tiles,
+                built_count,
+                final_ov_w,
+                final_ov_h,
+                Some(ov_png),
+                ov_rel,
+                t_rel,
+            )
         };
 
         let overview_sx = f64::from(src_w_u32) / f64::from(overview_w);
         let overview_sy = f64::from(src_h_u32) / f64::from(overview_h);
         let effective_preview_gsd_m = native_gsd_m * overview_sx.max(overview_sy);
-        let prepare_revision = next_prepare_revision();
         let meta = GeoVectorJobMeta {
             job_id: request.job_id.clone(),
-            prepare_revision,
+            prepare_revision: prepare_revision.clone(),
             source_raster_path: request.input_path.to_string_lossy().into_owned(),
             target_profile: profile,
             width: src_w_u32,
@@ -1489,10 +1766,12 @@ pub fn prepare_geo_vector_job(
             overview_sy,
             tile_size,
             overlap,
-            tile_count: tiles.len(),
+            tile_count,
             auto_tile_cap: AUTO_TILE_CAP,
             confirm_required,
             override_applied,
+            overview_rel,
+            tiles_rel,
             tiles,
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| {
@@ -1501,7 +1780,34 @@ pub fn prepare_geo_vector_job(
                 format!("序列化任务元数据失败: {e}"),
             )
         })?;
+        // Commit job_meta.json atomically BEFORE pruning prior outputs/tiles/revisions so a
+        // failed prepare never destroys previous valid artifacts.
         write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes)?;
+
+        let outputs_dir_to_purge = request.job_dir.join("outputs");
+        if outputs_dir_to_purge.exists() && !is_symlink_path(&outputs_dir_to_purge) {
+            let _ = fs::remove_dir_all(&outputs_dir_to_purge);
+        }
+        let legacy_ov = request.job_dir.join("overview.png");
+        if legacy_ov.exists() && !is_symlink_path(&legacy_ov) {
+            let _ = fs::remove_file(&legacy_ov);
+        }
+        let legacy_tiles = request.job_dir.join("tiles");
+        if legacy_tiles.exists() && !is_symlink_path(&legacy_tiles) {
+            let _ = fs::remove_dir_all(&legacy_tiles);
+        }
+        let current_stage_name = format!("prepare_{prepare_revision}");
+        if let Ok(rd) = fs::read_dir(&request.job_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("prepare_rev-") && name != current_stage_name {
+                    let p = entry.path();
+                    if !is_symlink_path(&p) && p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
         Ok(GeoVectorPrepareOutput { meta, overview_png })
     }
 }
@@ -1540,6 +1846,7 @@ pub fn read_geo_vector_tile_png(
     job_dir: &Path,
     tile_id: &str,
 ) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
+    let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
     let meta = load_geo_vector_job_meta(job_dir)?;
     if meta.confirm_required {
         return Err(NativeGisError::contract(
@@ -1549,7 +1856,18 @@ pub fn read_geo_vector_tile_png(
     }
     let trimmed = tile_id.trim();
     if trimmed.eq_ignore_ascii_case("overview") {
-        let bytes = fs::read(job_dir.join("overview.png")).map_err(|_| {
+        let ov_path = if meta.overview_rel.trim().is_empty() {
+            job_dir.join("overview.png")
+        } else {
+            job_dir.join(validate_safe_rel_subpath(&meta.overview_rel)?)
+        };
+        if is_symlink_path(&ov_path) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 拒绝读取符号链接概览图",
+            ));
+        }
+        let bytes = fs::read(&ov_path).map_err(|_| {
             NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, "概览图文件不存在")
         })?;
         if bytes.len() > MAX_TILE_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -1586,7 +1904,18 @@ pub fn read_geo_vector_tile_png(
                 format!("未找到瓦片编号: {trimmed}"),
             )
         })?;
-    let png_path = job_dir.join("tiles").join(format!("{}.png", tile.tile_id));
+    let tiles_dir = if meta.tiles_rel.trim().is_empty() {
+        job_dir.join("tiles")
+    } else {
+        job_dir.join(validate_safe_rel_subpath(&meta.tiles_rel)?)
+    };
+    let png_path = tiles_dir.join(format!("{}.png", tile.tile_id));
+    if is_symlink_path(&png_path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝读取符号链接瓦片图像",
+        ));
+    }
     let bytes = fs::read(&png_path).map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2128,7 +2457,24 @@ pub fn vectorize_geo_vector_annotations(
     runtime: &NativeGisRuntime,
     request: &GeoVectorVectorizeRequest,
 ) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+    let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
     let meta = load_geo_vector_job_meta(&request.job_dir)?;
+    if let Some(expected_rev) = request
+        .expected_prepare_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if meta.prepare_revision.trim() != expected_rev {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                format!(
+                    "PREPARE_REVISION_MISMATCH: 请求基于旧版 prepare_revision ({expected_rev})，但任务当前版本为 {}",
+                    meta.prepare_revision
+                ),
+            ));
+        }
+    }
     if meta.confirm_required {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2639,17 +2985,32 @@ pub fn vectorize_geo_vector_annotations(
         total: poly_features_4326.len() + line_features_4326.len() + point_features_4326.len(),
     };
 
-    let outputs_dir = request.job_dir.join("outputs");
-    if is_symlink_path(&outputs_dir) {
+    let outputs_root = request.job_dir.join("outputs");
+    if is_symlink_path(&outputs_root) {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "UNSAFE_JOB_DIR: 拒绝写入符号链接 outputs 目录",
         ));
     }
-    fs::create_dir_all(&outputs_dir).map_err(|e| {
+    fs::create_dir_all(&outputs_root).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             format!("无法创建 outputs 目录: {e}"),
+        )
+    })?;
+    let artifact_revision = next_artifact_revision();
+    let rev_dir_name = format!("rev_{artifact_revision}");
+    let outputs_dir = outputs_root.join(&rev_dir_name);
+    if is_symlink_path(&outputs_dir) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录",
+        ));
+    }
+    fs::create_dir_all(&outputs_dir).map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("无法创建 outputs 修订目录: {e}"),
         )
     })?;
 
@@ -2765,6 +3126,7 @@ pub fn vectorize_geo_vector_annotations(
         "schema_version": 1,
         "job_id": meta.job_id,
         "prepare_revision": meta.prepare_revision,
+        "artifact_revision": artifact_revision,
         "status": "candidate_unverified",
         "target_profile": meta.target_profile.profile,
         "crs": meta.crs_label,
@@ -2782,6 +3144,42 @@ pub fn vectorize_geo_vector_annotations(
         "review_notice_zh": "以上矢量要素为多模态视觉模型生成的候选初稿（candidate_unverified），已按源影像真实地理参考投影，请在叠加 QA 红线图后进行人工核验。",
     });
     write_json("manifest.json", &manifest)?;
+
+    // Single atomic publication pointer: readers see the complete revision set or the prior committed set.
+    let current_ptr = json!({
+        "schema_version": 1,
+        "job_id": meta.job_id,
+        "prepare_revision": meta.prepare_revision,
+        "artifact_revision": artifact_revision,
+        "rev_dir": rev_dir_name,
+    });
+    let current_bytes = serde_json::to_vec_pretty(&current_ptr).map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("序列化 current.json 失败: {e}"),
+        )
+    })?;
+    write_file_atomic(&outputs_root.join("current.json"), &current_bytes)?;
+
+    if let Ok(rd) = fs::read_dir(&outputs_root) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let p = entry.path();
+            if name.starts_with("rev_")
+                && name != rev_dir_name
+                && p.is_dir()
+                && !is_symlink_path(&p)
+            {
+                let _ = fs::remove_dir_all(&p);
+            } else if name != "current.json"
+                && name != rev_dir_name
+                && p.is_file()
+                && !is_symlink_path(&p)
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
 
     Ok(GeoVectorVectorizeOutput {
         job_id: meta.job_id,
@@ -2863,6 +3261,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
     fn prepare_fails_closed_on_unreferenced_raster_unless_explicit_override_supplied() {
         let engine = test_engine();
         let dir = temp_dir("unreferenced");
@@ -2968,6 +3367,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
     fn prepare_enforces_tile_cap_gate_and_global_stretch_across_tiles() {
         let engine = test_engine();
         let dir = temp_dir("tile_cap");
@@ -3030,6 +3430,7 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: None,
+                ..Default::default()
             })
             .is_err());
 
@@ -3090,6 +3491,7 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
+                ..Default::default()
             })
             .expect("projected metric vectorize succeeds");
         assert_eq!(utm_vec.metric_crs, "EPSG:32650");
@@ -3098,6 +3500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
     fn vectorize_supports_all_three_coord_spaces_holes_nms_stitching_utm_filter_and_qa_overlay() {
         let engine = test_engine();
         let dir = temp_dir("vectorize_e2e");
@@ -3284,6 +3687,7 @@ mod tests {
                 point_dedup_px: Some(12.0),
                 line_dedup_px: Some(10.0),
                 stitch_touching: Some(true),
+                ..Default::default()
             })
             .expect("vectorize pixel space succeeds");
 
@@ -3302,10 +3706,16 @@ mod tests {
         assert!(out_px.qa_overlay_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         // Verify interior hole survived tile offset & stitching into polygons_4326.geojson
-        let polys_4326: Value = serde_json::from_slice(
-            &fs::read(job_dir.join("outputs").join("polygons_4326.geojson")).unwrap(),
+        let cur_ptr_px: Value = serde_json::from_slice(
+            &fs::read(job_dir.join("outputs").join("current.json")).unwrap(),
         )
         .unwrap();
+        let rev_dir_px = job_dir
+            .join("outputs")
+            .join(cur_ptr_px["rev_dir"].as_str().unwrap());
+        let polys_4326: Value =
+            serde_json::from_slice(&fs::read(rev_dir_px.join("polygons_4326.geojson")).unwrap())
+                .unwrap();
         let feat = &polys_4326["features"][0];
         assert_eq!(feat["properties"]["hole_count"], 1);
         let area_m2 = feat["properties"]["area_m2"].as_f64().unwrap();
@@ -3315,10 +3725,9 @@ mod tests {
             "UTM metric area must reflect real meters even on EPSG:4326 raster: {area_m2}"
         );
         // Verify point used pixel center (+0.5, +0.5): 117.1000 + 50.5 * 0.00001 = 117.100505
-        let pts_4326: Value = serde_json::from_slice(
-            &fs::read(job_dir.join("outputs").join("points_4326.geojson")).unwrap(),
-        )
-        .unwrap();
+        let pts_4326: Value =
+            serde_json::from_slice(&fs::read(rev_dir_px.join("points_4326.geojson")).unwrap())
+                .unwrap();
         let pt_lon = pts_4326["features"][0]["geometry"]["coordinates"][0]
             .as_f64()
             .unwrap();
@@ -3350,6 +3759,7 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
+                ..Default::default()
             })
             .expect("normalized space succeeds");
         assert_eq!(out_norm.feature_counts.polygons, 1);
@@ -3381,19 +3791,30 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
+                ..Default::default()
             })
             .expect("normalized_1000_yx succeeds");
         assert_eq!(out_1000.feature_counts.polygons, 1);
-        // Re-vectorize with 0 lines / 0 points must remove stale class GeoJSONs from earlier run
-        assert!(!job_dir.join("outputs").join("lines.geojson").exists());
-        assert!(!job_dir.join("outputs").join("lines_4326.geojson").exists());
-        assert!(!job_dir.join("outputs").join("points.geojson").exists());
-        assert!(!job_dir.join("outputs").join("points_4326.geojson").exists());
-
-        let gemini_4326: Value = serde_json::from_slice(
-            &fs::read(job_dir.join("outputs").join("polygons_4326.geojson")).unwrap(),
+        // Re-vectorize with 0 lines / 0 points commits a clean revision pointer without stale class GeoJSONs
+        let cur_ptr_1000: Value = serde_json::from_slice(
+            &fs::read(job_dir.join("outputs").join("current.json")).unwrap(),
         )
         .unwrap();
+        let rev_dir_1000 = job_dir
+            .join("outputs")
+            .join(cur_ptr_1000["rev_dir"].as_str().unwrap());
+        assert!(!rev_dir_1000.join("lines.geojson").exists());
+        assert!(!rev_dir_1000.join("lines_4326.geojson").exists());
+        assert!(!rev_dir_1000.join("points.geojson").exists());
+        assert!(
+            !rev_dir_px.exists(),
+            "prior revision dir pruned after atomic commit"
+        );
+        assert!(!rev_dir_1000.join("points_4326.geojson").exists());
+
+        let gemini_4326: Value =
+            serde_json::from_slice(&fs::read(rev_dir_1000.join("polygons_4326.geojson")).unwrap())
+                .unwrap();
         let ring = gemini_4326["features"][0]["geometry"]["coordinates"][0]
             .as_array()
             .unwrap();
@@ -3497,6 +3918,7 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(true),
+                ..Default::default()
             })
             .expect("corner-touching cross-tile polygons succeed");
         assert_eq!(corner_out.feature_counts.polygons, 2);
@@ -3512,6 +3934,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
     fn geo_vector_blocks_vrt_vsicurl_symlink_tmp_and_reused_job_stale_outputs() {
         let engine = test_engine();
         let dir = temp_dir("gv-sec");
@@ -3633,9 +4056,16 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
+                expected_prepare_revision: Some(prep_a.meta.prepare_revision.clone()),
             })
             .expect("vectorize A ok");
-        assert!(sym_job.join("outputs/manifest.json").is_file());
+        let cur_a: Value =
+            serde_json::from_slice(&fs::read(sym_job.join("outputs/current.json")).unwrap())
+                .unwrap();
+        let rev_a_dir = sym_job
+            .join("outputs")
+            .join(cur_a["rev_dir"].as_str().unwrap());
+        assert!(rev_a_dir.join("manifest.json").is_file());
 
         let tif_b = dir.join("scene_b.tif");
         write_synthetic_geotiff(
@@ -3665,6 +4095,179 @@ mod tests {
         assert!(
             !sym_job.join("outputs").exists(),
             "stale outputs/ from source A must be purged on re-prepare"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn geo_vector_o1_tile_cap_revision_mismatch_and_atomic_failed_prepare_guard() {
+        let engine = test_engine();
+        let dir = temp_dir("gv-r2-guards");
+
+        // 1. O(1) tile cap pre-allocation check & MAX_TOTAL_TILES hard limit
+        let big_tif = dir.join("big.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &big_tif,
+            32650,
+            [500_000.0, 1.0, 0.0, 3_520_000.0, 0.0, -1.0],
+            1500,
+            1500,
+        );
+        let confirm_out = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: big_tif.clone(),
+                job_dir: dir.join("job_o1_cap"),
+                job_id: "job_o1_cap".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: Some(512),
+                tile_size: Some(256),
+                overlap: Some(32),
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect("confirm_required succeeds without allocating tile grid");
+        assert!(confirm_out.meta.confirm_required);
+        assert!(confirm_out.meta.tile_count > AUTO_TILE_CAP);
+        assert!(
+            confirm_out.meta.tiles.is_empty(),
+            "confirm_required must NOT allocate tile entries pre-confirmation"
+        );
+        assert!(confirm_out.meta.global_stretch.is_empty());
+
+        // Extreme tile grid > MAX_TOTAL_TILES fails BEFORE creating job directory
+        let huge_tif = dir.join("huge.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &huge_tif,
+            32650,
+            [500_000.0, 1.0, 0.0, 3_520_000.0, 0.0, -1.0],
+            4608,
+            4608,
+        );
+        let blocked_dir = dir.join("job_over_1024");
+        let huge_err = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: huge_tif,
+                job_dir: blocked_dir.clone(),
+                job_id: "job_over_1024".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: Some(256),
+                overlap: Some(128), // step=128 => 35x35 = 1225 > MAX_TOTAL_TILES (1024)
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect_err("grid > MAX_TOTAL_TILES must reject pre-allocation");
+        assert!(huge_err.to_string().contains("TILE_GRID_LIMIT_EXCEEDED"));
+        assert!(!blocked_dir.exists());
+
+        // 2. expected_prepare_revision mismatch & failed re-prepare preserving previous good outputs
+        let tif_a = dir.join("small_a.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif_a,
+            4326,
+            [117.0, 0.0001, 0.0, 31.8, 0.0, -0.0001],
+            256,
+            256,
+        );
+        let job_dir = dir.join("job_rev_guard");
+        let prep_a = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif_a,
+                job_dir: job_dir.clone(),
+                job_id: "job_rev_guard".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect("prepare A ok");
+        let wrong_rev_err = engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: job_dir.clone(),
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some("rev-stale-999".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b1".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                ..Default::default()
+            })
+            .expect_err("stale expected_prepare_revision must reject");
+        assert!(wrong_rev_err
+            .to_string()
+            .contains("PREPARE_REVISION_MISMATCH"));
+
+        engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: job_dir.clone(),
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some(prep_a.meta.prepare_revision.clone()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b1".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                simplify_m: Some(0.0),
+                stitch_touching: Some(false),
+                ..Default::default()
+            })
+            .expect("matching expected_prepare_revision succeeds");
+        assert!(job_dir.join("outputs/current.json").is_file());
+
+        // Failed re-prepare (corrupt source) MUST preserve job_meta.json and outputs/current.json from A
+        let corrupt_src = dir.join("corrupt.tif");
+        fs::write(&corrupt_src, b"NOT_A_VALID_TIFF").unwrap();
+        assert!(engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: corrupt_src,
+                job_dir: job_dir.clone(),
+                job_id: "job_rev_guard".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .is_err());
+        assert!(job_dir.join("outputs/current.json").is_file());
+        assert_eq!(
+            load_geo_vector_job_meta(&job_dir).unwrap().prepare_revision,
+            prep_a.meta.prepare_revision
         );
 
         let _ = fs::remove_dir_all(&dir);

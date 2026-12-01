@@ -457,18 +457,12 @@ fn test_credentials_corrupt_rsa_key_fails_gracefully_with_no_file_leaks() {
         },
     );
 
-    // Verify error is returned and no panic occurs
-    // Either openssl fails signature, or discovery ping fails on offline machine
-    assert!(res.is_err() || res.is_ok()); // if network reachable fallback discovery ping may return Err
-    if let Err(err) = res {
-        assert!(
-            err.contains("GEE_SA_TOKEN_EXCHANGE_FAILED")
-                || err.contains("GEE_PROXY_REQUIRED")
-                || err.contains("GEE_DISCOVERY_HTTP")
-                || err.contains("INVALID_SA_JSON"),
-            "Error must be handled gracefully, got: {err}"
-        );
-    }
+    // Verify error is returned strictly offline and no panic occurs
+    let err = res.expect_err("Corrupt RSA key must fail deterministically offline");
+    assert!(
+        err.contains("GEE_SA_TOKEN_EXCHANGE_FAILED") || err.contains("INVALID_SA_JSON"),
+        "Corrupt RSA key must fail with GEE_SA_TOKEN_EXCHANGE_FAILED/INVALID_SA_JSON, got: {err}"
+    );
 
     // Crucial: check that temporary signing files were cleaned up
     let entries = fs::read_dir(&dir).unwrap().flatten().collect::<Vec<_>>();
@@ -884,13 +878,13 @@ fn test_geotiff_magic_byte_rejection_of_html_and_corrupt_payloads() {
             "HTML 404 error",
             "text/html",
             b"<html><head><title>404 Not Found</title></head><body>Asset does not exist</body></html>".to_vec(),
-            "GEE_INVALID_TIFF_HEADER",
+            "UNEXPECTED_CONTENT_TYPE",
         ),
         (
             "HTML 500 error",
             "text/html",
             b"<html><body>500 Internal Server Error: GEE compute quota exceeded</body></html>".to_vec(),
-            "GEE_INVALID_TIFF_HEADER",
+            "UNEXPECTED_CONTENT_TYPE",
         ),
         (
             "Corrupt random binary",

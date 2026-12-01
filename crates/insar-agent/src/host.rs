@@ -120,6 +120,12 @@ pub trait UnifiedApplication: Send {
     fn application_extension_tools(&self) -> Vec<insar_agent_model::ToolDescription> {
         Vec::new()
     }
+    /// Validate arguments for a desktop-owned extension tool before any plan/approval
+    /// row is persisted or disk/state side effects occur. Returns `None` if valid or
+    /// unsupported for preflight; returns `Some(error_envelope)` (`ok: false`) to reject.
+    fn application_validate_extension_tool(&self, _tool_id: &str, _input: &Value) -> Option<Value> {
+        None
+    }
     /// Dispatch a desktop-owned extension tool. Returns `None` if `tool_id` is not an extension tool.
     fn application_call_extension_tool(
         &self,

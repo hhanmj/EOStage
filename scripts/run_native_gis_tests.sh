@@ -27,12 +27,16 @@ cargo test --locked -p insar-gis --lib raster::tests:: -- --ignored --test-threa
 echo "Running strict insar-gis concurrent initialization test..."
 cargo test --locked -p insar-gis --lib tests::concurrent_from_product_root_initialization_is_race_free -- --exact --ignored --test-threads=1
 
+echo "Running strict insar-gis geo_vector native GDAL/PROJ tests..."
+cargo test --locked -p insar-gis --lib geo_vector::tests:: -- --ignored --test-threads=1
+
 echo "Running strict insar-application-service optical_derived_delivery tests..."
 cargo test --locked -p insar-application-service --test optical_derived_delivery -- --ignored --test-threads=1
 
 echo "Running strict eostage-desktop native GIS tests..."
 for test_name in \
   agent::tests::gee_extension_gis_local_process_buffers_geojson_with_native_gis \
+  agent::tests::geo_vector_agent_end_to_end_pipeline_and_opaque_ui_artifact_query \
   external_gis_bridge::tests::deliver_project_builds_catalog_geojson_and_well_formed_qgs_xml \
   geodata_tools::tests::test_c4_super_zoom_z20_subtile_crop_and_upsample \
   geodata_tools::tests::test_lane_b_gee_verify_strict_auth_and_collection_mosaic_retry \
@@ -42,4 +46,4 @@ do
   cargo test --locked -p eostage-desktop --lib "$test_name" -- --exact --ignored --test-threads=1
 done
 
-echo "All 23 strict native GIS regression tests passed."
+echo "All 29 strict native GIS regression tests passed."

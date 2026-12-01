@@ -1746,6 +1746,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   type FrozenXyzSnapshot = {
     resourceId: string;
     aoi: Bbox;
+    aoiGeometry?: Json | null;
     endDate: string;
     zoomList: number[];
     isWayback: boolean;
@@ -3708,7 +3709,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         : frozenDem
           ? frozenDem.workingAoi
           : workingAoi;
-    const effectiveWorkingGeometry = frozenSnap ? frozenSnap.workingGeometry : workingGeometry;
+    const effectiveWorkingGeometry = frozenSnap
+      ? frozenSnap.workingGeometry
+      : frozenXyz && frozenXyz.aoiGeometry !== undefined
+        ? frozenXyz.aoiGeometry
+        : workingGeometry;
     const effectiveOrbitDirection = frozenSnap ? frozenSnap.orbitDirection : orbitDirection;
     const effectiveProductType = frozenSnap ? frozenSnap.productType : productType;
     const isExplicitDownload = Boolean(
@@ -4401,6 +4406,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   frozen_xyz_snapshot: {
                     resourceId: "auxiliary.xyz-tiles.v1",
                     aoi: { ...xyzAoi },
+                    aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
                     endDate: xyzEndDate,
                     zoomList: [...zoomList],
                     isWayback,
@@ -4495,6 +4501,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                 }
                 const zoomSuffix = zoomList.map((z) => `z${z}`).join("-");
+                const rowProvenance: FrozenXyzSnapshot = {
+                  resourceId: "auxiliary.xyz-tiles.v1",
+                  aoi: { ...xyzAoi },
+                  aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+                  endDate: xyzEndDate,
+                  zoomList: [...zoomList],
+                  isWayback,
+                  waybackPeriods: period ? [{ ...period }] : [],
+                  isCustom,
+                  customUrl,
+                  srcPart,
+                  modeFlag,
+                  pyrFlag,
+                  toolOptions: { ...toolOpts },
+                };
                 const mapped = mapOpenGeodataResponseToScenes(effectiveResourceId, res, xyzAoi, xyzEndDate).map((sc) => {
                   const uniqueId = `${sc.scene_id}_${zoomSuffix}${wbSuffix}`;
                   return {
@@ -4502,6 +4523,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     scene_id: uniqueId,
                     product_key: uniqueId,
                     product_id: uniqueId,
+                    native_metadata: {
+                      ...(sc.native_metadata && typeof sc.native_metadata === "object" ? sc.native_metadata : {}),
+                      xyz_row_provenance: rowProvenance,
+                    },
                   };
                 });
                 allMapped.push(...mapped);
@@ -4560,6 +4585,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     allTasksRecorded = false;
                     lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   }
+                  const rowProvenance: FrozenXyzSnapshot = {
+                    resourceId: "auxiliary.xyz-tiles.v1",
+                    aoi: { ...xyzAoi },
+                    aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+                    endDate: xyzEndDate,
+                    zoomList: [zoom],
+                    isWayback,
+                    waybackPeriods: period ? [{ ...period }] : [],
+                    isCustom,
+                    customUrl,
+                    srcPart,
+                    modeFlag,
+                    pyrFlag,
+                    toolOptions: { ...toolOpts },
+                  };
                   const mapped = mapOpenGeodataResponseToScenes(effectiveResourceId, res, xyzAoi, xyzEndDate).map((sc) => {
                     const uniqueId =
                       zoomList.length > 1 || period
@@ -4570,6 +4610,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       scene_id: uniqueId,
                       product_key: uniqueId,
                       product_id: uniqueId,
+                      native_metadata: {
+                        ...(sc.native_metadata && typeof sc.native_metadata === "object" ? sc.native_metadata : {}),
+                        xyz_row_provenance: rowProvenance,
+                      },
                     };
                   });
                   allMapped.push(...mapped);
@@ -5613,6 +5657,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               sourceBatchRevision: 0,
               selectionScope: "exact_item",
               selectedProductIds: [geeAsset],
+              frozenResourceId: effectiveResourceId,
+              frozenAoiBbox: { ...demAoi },
+              frozenAoiGeometry: effectiveWorkingGeometry ? structuredClone(effectiveWorkingGeometry) : bboxToGeoJsonPolygon(demAoi),
+              frozenSelectedScenes: [...scenesRef.current],
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -5881,6 +5929,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               sourceBatchRevision: 0,
               selectionScope: "exact_item",
               selectedProductIds: [`dem-${effectiveDemSource}-${tileCount}tiles`],
+              frozenResourceId: effectiveResourceId,
+              frozenAoiBbox: { ...demAoi },
+              frozenAoiGeometry: effectiveWorkingGeometry ? structuredClone(effectiveWorkingGeometry) : bboxToGeoJsonPolygon(demAoi),
+              frozenSelectedScenes: [...scenesRef.current],
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -6047,6 +6099,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               sourceBatchRevision: 0,
               selectionScope: targetScenes.length > 1 ? "checked" : "exact_item",
               selectedProductIds: targetScenes.map((s) => s.scene_id),
+              frozenResourceId: effectiveResourceId,
+              frozenAoiBbox: effectiveWorkingAoi ? { ...effectiveWorkingAoi } : null,
+              frozenAoiGeometry: effectiveWorkingGeometry ? structuredClone(effectiveWorkingGeometry) : null,
+              frozenSelectedScenes: [...targetScenes],
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -7634,12 +7690,47 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
         }
       }
+      const wbSingleArchive =
+        toolOpts.xyzTileExportFormat === "mbtiles" ||
+        toolOpts.xyzTileExportFormat === "pmtiles";
+      const wbModeFlag = wbSingleArchive || !toolOpts.xyzTileStitchMosaic ? "nomosaic" : "mosaic";
+      const wbPyrFlag = toolOpts.xyzTileBuildPyramids ? "pyramids" : "nopyramids";
+      const wbZoomList = normalizeXyzZooms(
+        Array.isArray(toolOpts.xyzTileZooms) ? toolOpts.xyzTileZooms : [toolOpts.xyzTileZoom],
+        Math.min(15, getXyzSourceMaxZoom("esri_wayback")),
+        getXyzSourceMaxZoom("esri_wayback"),
+      );
       const rows = buildWaybackSceneRows({
         versions: payload.versions,
         scanResult: payload.scanResult,
         workingAoi,
         workingGeometry,
         estimatedPerPeriodBytes: estPerPeriodBytes,
+      }).map((r) => {
+        const p = extractWaybackPeriodFromScene(r);
+        if (!workingAoi) return r;
+        const rowProvenance: FrozenXyzSnapshot = {
+          resourceId: "auxiliary.xyz-tiles.v1",
+          aoi: { ...workingAoi },
+          aoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
+          endDate: "",
+          zoomList: wbZoomList.length > 0 ? [...wbZoomList] : [toolOpts.xyzTileZoom],
+          isWayback: true,
+          waybackPeriods: p ? [{ ...p }] : [],
+          isCustom: false,
+          customUrl: toolOpts.xyzTileCustomUrl.trim(),
+          srcPart: "esri_wayback",
+          modeFlag: wbModeFlag,
+          pyrFlag: wbPyrFlag,
+          toolOptions: { ...toolOpts },
+        };
+        return {
+          ...r,
+          native_metadata: {
+            ...(r.native_metadata && typeof r.native_metadata === "object" ? r.native_metadata : {}),
+            xyz_row_provenance: rowProvenance,
+          },
+        };
       });
       const rowMap = new Map(rows.map((r) => [r.scene_id, r]));
       nonBatchScenesActiveRef.current = true;
@@ -8013,12 +8104,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             scenesRef.current.find((s) => s.scene_id === itemId || s.product_key === itemId) ??
             checkedScenesRef.current.get(itemId);
           const frozenPeriod = extractWaybackPeriodFromScene(rowScene);
+          const rowProvenance = (rowScene?.native_metadata as Record<string, any> | undefined)
+            ?.xyz_row_provenance as FrozenXyzSnapshot | undefined;
           setCreatingItemIds((prev) => withCreatePending(prev, itemId));
           try {
             await handleTriggerSearch({
               forceDownload: true,
               targetItemId: itemId,
               explicitWaybackPeriods: frozenPeriod ? [frozenPeriod] : undefined,
+              frozenXyzSnapshot: rowProvenance,
             });
             void taskOverviewSource.refreshNow().catch(() => {});
           } finally {
@@ -8063,6 +8157,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sourceBatchRevision: 0,
           selectionScope: "exact_item",
           selectedProductIds: [itemId],
+          frozenResourceId: activeResourceId,
+          frozenAoiBbox: workingAoi ? { ...workingAoi } : null,
+          frozenAoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
+          frozenSelectedScenes: rowScene ? [rowScene] : [],
           acquisition: {
             kind: "generic_sar",
             frozenParameters: {
@@ -8423,10 +8521,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (activeResourceId === "auxiliary.xyz-tiles.v1") {
         const checkedPeriods: WaybackPeriodSelection[] = [];
+        let firstProvenance: FrozenXyzSnapshot | undefined;
         for (const id of checkedSceneIds) {
           const sc =
             scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
             checkedScenesRef.current.get(id);
+          if (!firstProvenance) {
+            const prov = (sc?.native_metadata as Record<string, any> | undefined)?.xyz_row_provenance;
+            if (prov && typeof prov === "object") {
+              firstProvenance = prov as FrozenXyzSnapshot;
+            }
+          }
           const p = extractWaybackPeriodFromScene(sc);
           if (p) checkedPeriods.push(p);
         }
@@ -8435,6 +8540,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           await handleTriggerSearch({
             forceDownload: true,
             explicitWaybackPeriods: checkedPeriods.length > 0 ? checkedPeriods : undefined,
+            frozenXyzSnapshot: firstProvenance,
           });
         } finally {
           setDownloadBusy(false);
@@ -8471,16 +8577,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setStorageRequiredPrompt(true);
         return;
       }
-      const selectedSizeSum = selectedIds.reduce((sum, id) => {
+      const selectedSizeSum = downloadableIds.reduce((sum, id) => {
         const sc = scenes.find((s) => s.scene_id === id || s.product_key === id) ?? checkedScenesRef.current.get(id);
         const bytes = typeof sc?.file_size_remote === "number" && sc.file_size_remote > 0 ? sc.file_size_remote : 0;
         return sum + bytes;
       }, 0);
+      const frozenCheckedRows = downloadableIds
+        .map((id) => scenes.find((s) => s.scene_id === id || s.product_key === id) ?? checkedScenesRef.current.get(id))
+        .filter((s): s is SceneRow => Boolean(s));
       setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
         sourceBatchId: `geodata-direct-${activeResourceId}`,
         sourceBatchRevision: 0,
         selectionScope: "checked",
-        selectedProductIds: selectedIds,
+        selectedProductIds: downloadableIds,
+        frozenResourceId: activeResourceId,
+        frozenAoiBbox: workingAoi ? { ...workingAoi } : null,
+        frozenAoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
+        frozenSelectedScenes: frozenCheckedRows,
         acquisition: {
           kind: "generic_sar",
           frozenParameters: {
@@ -8511,7 +8624,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               datasetAliases: (() => {
                 const map: Record<string, string> = {};
                 for (const id of downloadableIds) {
-                  const sc = scenesRef.current.find((row) => row.scene_id === id);
+                  const sc =
+                    scenesRef.current.find((row) => row.scene_id === id || row.product_key === id) ??
+                    checkedScenesRef.current.get(id);
                   const rowMeta = sc?.native_metadata as Record<string, unknown> | undefined;
                   const alias = typeof rowMeta?.dataset_alias === "string" ? rowMeta.dataset_alias.trim() : "";
                   if (alias) map[id] = alias;
@@ -8521,7 +8636,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               rowGeeAssets: (() => {
                 const map: Record<string, string> = {};
                 for (const id of downloadableIds) {
-                  const sc = scenesRef.current.find((row) => row.scene_id === id);
+                  const sc =
+                    scenesRef.current.find((row) => row.scene_id === id || row.product_key === id) ??
+                    checkedScenesRef.current.get(id);
                   const rowMeta = sc?.native_metadata as Record<string, unknown> | undefined;
                   const rowAsset =
                     (typeof rowMeta?.gee_asset_id === "string" && rowMeta.gee_asset_id.trim()) ||

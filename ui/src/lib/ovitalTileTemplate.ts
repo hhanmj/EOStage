@@ -70,11 +70,17 @@ export function parseCustomTileHeadersText(raw: string | null | undefined): Cust
         error: `请求头 “${key}” 的值过长或包含非法字符`,
       };
     }
-    if (!(key in headers) && Object.keys(headers).length >= MAX_CUSTOM_HEADERS) {
+    const existingLowerKey = Object.keys(headers).find(
+      (existing) => existing.toLowerCase() === key.toLowerCase(),
+    );
+    if (!existingLowerKey && Object.keys(headers).length >= MAX_CUSTOM_HEADERS) {
       return {
         headers: {},
         error: `最多允许 ${MAX_CUSTOM_HEADERS} 项自定义请求头`,
       };
+    }
+    if (existingLowerKey) {
+      delete headers[existingLowerKey];
     }
     headers[key] = val;
   }

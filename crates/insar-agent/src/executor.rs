@@ -334,7 +334,45 @@ pub fn authorize_extension_step(
     Ok(())
 }
 
-/// Store-only half of an approved step: the plan must be approved (desktop
+/// Verifies at the outer service dispatch boundary that a side-effecting
+/// extension tool invocation carries a valid, non-expired Store approval plan
+/// authorizing `tool_id`.
+pub fn verify_persisted_extension_approval(
+    store: &TaskStore,
+    plan_id: &str,
+    tool_id: &str,
+) -> Result<(), &'static str> {
+    let trimmed = plan_id.trim();
+    if trimmed.is_empty() {
+        return Err("missing approval plan_id");
+    }
+    let row = store
+        .agent_plan(trimmed)
+        .map_err(|_| "store read failed")?
+        .ok_or("approval plan not found")?;
+    if row.status != "approved" {
+        return Err("approval plan status is not approved");
+    }
+    let approval = store
+        .agent_approval(trimmed)
+        .map_err(|_| "store read failed")?
+        .ok_or("approval row not found")?;
+    if approval.decision != "approved" || approval.plan_hash_seen != row.plan_hash {
+        return Err("approval row mismatch or not approved");
+    }
+    let intent: Value = serde_json::from_str(&row.plan_json).map_err(|_| "invalid plan json")?;
+    let steps = intent
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or("plan missing steps")?;
+    if !steps
+        .iter()
+        .any(|step| step.get("tool_id").and_then(Value::as_str) == Some(tool_id))
+    {
+        return Err("approved plan does not authorize tool_id");
+    }
+    Ok(())
+}
 /// card or permission mode), the step must be frozen in it verbatim, and every Store
 /// object the step names must still be at the revision the plan saw.
 pub fn authorize_step(

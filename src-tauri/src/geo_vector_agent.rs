@@ -14,8 +14,8 @@
 
 use base64::Engine as _;
 use insar_gis::{
-    load_geo_vector_job_meta, GeoVectorAnnotationInput, GeoVectorPrepareRequest,
-    GeoVectorVectorizeRequest, MAX_TILE_PNG_BYTES,
+    load_geo_vector_job_meta, validate_geo_vector_annotations_input, GeoVectorAnnotationInput,
+    GeoVectorPrepareRequest, GeoVectorVectorizeRequest, MAX_TILE_PNG_BYTES,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -226,6 +226,160 @@ fn attach_vision_image(safe_summary: &mut Value, png_bytes: &[u8], caption: Stri
     }
 }
 
+fn is_safe_rel_component(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    !p.is_absolute()
+        && !p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+fn same_canonical_raster(existing_path: &str, new_source_path: &Path) -> bool {
+    let existing = Path::new(existing_path);
+    match (
+        fs::canonicalize(existing),
+        fs::canonicalize(new_source_path),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => existing == new_source_path,
+    }
+}
+
+/// Strictly read-only preflight validator called before Agent approval/plan persistence.
+/// Guarantees zero directory creation or file writes on invalid inputs.
+pub(crate) fn validate_geo_vector_prepare_input(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    input: &Value,
+) -> Result<(), String> {
+    let requested_job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let existing_job_dir = match requested_job_id {
+        Some(id) => Some(resolve_contained_job_dir(app_data_dir, id)?),
+        None => None,
+    };
+    let source_path = resolve_prepare_source_path(
+        app_data_dir,
+        default_output_root,
+        input,
+        existing_job_dir.as_deref(),
+    )?;
+    // Reject disguised VRT XML header before persisting approval
+    if let Ok(mut f) = fs::File::open(&source_path) {
+        let mut head = [0u8; 512];
+        let n = f.read(&mut head).unwrap_or(0);
+        let sniff = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+        if sniff.contains("<vrtdataset") {
+            return Err("SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头".to_owned());
+        }
+    }
+    if let Some(ov_bounds_val) = input.get("override_bounds") {
+        let bounds = serde_json::from_value::<[f64; 4]>(ov_bounds_val.clone()).map_err(|_| {
+            "INVALID_OVERRIDE_BOUNDS: override_bounds 必须为 4 元数值数组".to_owned()
+        })?;
+        if bounds.iter().any(|v| !v.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
+        {
+            return Err(
+                "INVALID_OVERRIDE_BOUNDS: override_bounds 必须满足 finite 且 min < max".to_owned(),
+            );
+        }
+    }
+    if let Some(overlap_val) = input.get("overlap").and_then(Value::as_u64) {
+        let tile_sz = input
+            .get("tile_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(1024);
+        if overlap_val >= tile_sz.clamp(256, 2048) {
+            return Err("INVALID_TILE_OVERLAP: overlap 必须小于 tile_size".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Strictly read-only preflight validator for `geo_vector_vectorize` BEFORE Agent
+/// approval persistence. Rejects nonexistent jobs, unconfirmed jobs, stale
+/// `expected_prepare_revision`, unknown `tile_id`, and malformed annotations.
+pub(crate) fn validate_geo_vector_vectorize_input(
+    app_data_dir: &Path,
+    input: &Value,
+) -> Result<(), String> {
+    let job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let job_dir = resolve_contained_job_dir(app_data_dir, job_id)?;
+    let meta = load_geo_vector_job_meta(&job_dir).map_err(|e| e.to_string())?;
+    if meta.confirm_required {
+        return Err("GEO_VECTOR_CONFIRM_REQUIRED: 任务瓦片数超出自动上限尚未确认，请先 confirm_tiles=true 重新准备".to_owned());
+    }
+    if let Some(expected_rev) = input
+        .get("expected_prepare_revision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if meta.prepare_revision.trim() != expected_rev {
+            return Err(format!(
+                "PREPARE_REVISION_MISMATCH: 请求期望 prepare_revision={expected_rev}，当前任务为 {}",
+                meta.prepare_revision
+            ));
+        }
+    }
+    if let Some(tid) = input
+        .get("tile_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_opaque_id(tid) {
+            return Err("INVALID_TILE_ID: tile_id 格式无效".to_owned());
+        }
+        if !tid.eq_ignore_ascii_case("overview") && !meta.tiles.iter().any(|t| t.tile_id == tid) {
+            return Err(format!("INVALID_TILE_ID: 任务中不存在瓦片 {tid}"));
+        }
+    }
+    let coordinate_space = input
+        .get("coordinate_space")
+        .and_then(Value::as_str)
+        .unwrap_or("pixel");
+    let annotations: Vec<GeoVectorAnnotationInput> = input
+        .get("annotations")
+        .ok_or_else(|| "MISSING_ANNOTATIONS: 缺少必填参数 annotations".to_owned())
+        .and_then(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|e| format!("INVALID_ANNOTATIONS: annotations 解析失败: {e}"))
+        })?;
+    for ann in &annotations {
+        if let Some(ref tid) = ann.tile_id {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() {
+                if !is_valid_opaque_id(trimmed) {
+                    return Err("INVALID_TILE_ID: 标注中的 tile_id 格式无效".to_owned());
+                }
+                if !trimmed.eq_ignore_ascii_case("overview")
+                    && !meta.tiles.iter().any(|t| t.tile_id == trimmed)
+                {
+                    return Err(format!("INVALID_TILE_ID: 标注引用了不存在瓦片 {trimmed}"));
+                }
+            }
+        }
+    }
+    validate_geo_vector_annotations_input(coordinate_space, &annotations)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(crate) fn handle_geo_vector_prepare(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
@@ -277,7 +431,8 @@ pub(crate) fn handle_geo_vector_prepare(
 
     let existing_meta = is_existing_retry
         .then(|| load_geo_vector_job_meta(&job_dir).ok())
-        .flatten();
+        .flatten()
+        .filter(|m| same_canonical_raster(&m.source_raster_path, &source_path));
     let target_type = input
         .get("target_type")
         .and_then(Value::as_str)
@@ -390,6 +545,7 @@ pub(crate) fn handle_geo_vector_prepare(
             let raw_summary = json!({
                 "ok": true,
                 "job_id": meta.job_id,
+                "prepare_revision": meta.prepare_revision,
                 "status": if meta.confirm_required { "confirm_required" } else { "prepared" },
                 "target_profile": meta.target_profile.profile,
                 "recommended_geometry": meta.target_profile.recommended_geometry,
@@ -469,11 +625,16 @@ pub(crate) fn handle_geo_vector_inspect_tile(app_data_dir: &Path, input: &Value)
         }
     };
     let engine = crate::geodata_tools::discover_native_gis_engine();
+    let prepare_revision = load_geo_vector_job_meta(&job_dir)
+        .ok()
+        .map(|m| m.prepare_revision)
+        .unwrap_or_default();
     match engine.read_geo_vector_tile_png(&job_dir, tile_id) {
         Ok((tile, png_bytes)) => {
             let raw_summary = json!({
                 "ok": true,
                 "job_id": job_id,
+                "prepare_revision": prepare_revision,
                 "tile_id": tile.tile_id,
                 "row": tile.row,
                 "col": tile.col,
@@ -587,9 +748,24 @@ pub(crate) fn handle_geo_vector_vectorize(app_data_dir: &Path, input: &Value) ->
         }
     }
 
+    if let Err(err) = validate_geo_vector_annotations_input(&coordinate_space, &annotations) {
+        return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_vectorize",
+            "error": err.to_string(),
+        }));
+    }
+
+    let expected_prepare_revision = input
+        .get("expected_prepare_revision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let req = GeoVectorVectorizeRequest {
         job_dir,
         tile_id,
+        expected_prepare_revision,
         coordinate_space,
         annotations,
         min_area_m2: input.get("min_area_m2").and_then(Value::as_f64),
@@ -605,9 +781,21 @@ pub(crate) fn handle_geo_vector_vectorize(app_data_dir: &Path, input: &Value) ->
     let engine = crate::geodata_tools::discover_native_gis_engine();
     match engine.vectorize_geo_vector_annotations(&req) {
         Ok(out) => {
+            let prepare_revision = out
+                .manifest
+                .get("prepare_revision")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let artifact_revision = out
+                .manifest
+                .get("artifact_revision")
+                .cloned()
+                .unwrap_or(Value::Null);
             let raw_summary = json!({
                 "ok": true,
                 "job_id": out.job_id,
+                "prepare_revision": prepare_revision,
+                "artifact_revision": artifact_revision,
                 "status": out.status,
                 "crs": out.crs_label,
                 "metric_crs": out.metric_crs,
@@ -700,8 +888,43 @@ pub(crate) fn load_geo_vector_artifact_for_ui(
         return Err("INVALID_JOB_DIR: outputs 不允许为符号链接".to_owned());
     }
 
-    let overview_data_url = read_png_data_url_bounded(&job_dir.join("overview.png"));
-    let raw_manifest = read_json_bounded(&outputs_dir.join("manifest.json"), 1024 * 1024);
+    let ov_rel = meta.overview_rel.trim();
+    let overview_path = if ov_rel.is_empty() {
+        job_dir.join("overview.png")
+    } else if is_safe_rel_component(ov_rel) {
+        job_dir.join(ov_rel)
+    } else {
+        return Err("INVALID_JOB_DIR: 非法概览图相对路径".to_owned());
+    };
+    let overview_data_url = read_png_data_url_bounded(&overview_path);
+
+    let current_ptr = read_json_bounded(&outputs_dir.join("current.json"), 64 * 1024);
+    let committed_rev_dir = current_ptr.as_ref().and_then(|ptr| {
+        let ptr_prep = ptr
+            .get("prepare_revision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !meta.prepare_revision.trim().is_empty() && ptr_prep != meta.prepare_revision.trim() {
+            return None;
+        }
+        let rev_dir = ptr.get("rev_dir").and_then(Value::as_str).map(str::trim)?;
+        if !is_safe_rel_component(rev_dir) {
+            return None;
+        }
+        let d = outputs_dir.join(rev_dir);
+        if is_symlink_path(&d) || !d.is_dir() {
+            return None;
+        }
+        Some(d)
+    });
+    let active_outputs_dir = if let Some(ref rev_dir) = committed_rev_dir {
+        rev_dir.clone()
+    } else {
+        outputs_dir.clone()
+    };
+
+    let raw_manifest = read_json_bounded(&active_outputs_dir.join("manifest.json"), 1024 * 1024);
     let manifest_matches_revision = raw_manifest.as_ref().is_some_and(|m| {
         if meta.prepare_revision.trim().is_empty() {
             true
@@ -717,14 +940,22 @@ pub(crate) fn load_geo_vector_artifact_for_ui(
     } else {
         None
     };
+    let artifact_revision = manifest
+        .as_ref()
+        .and_then(|m| m.get("artifact_revision"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let (qa_overlay_data_url, boundaries_geojson, features_geojson_4326) = if manifest.is_some() {
         (
-            read_png_data_url_bounded(&outputs_dir.join("qa_overlay.png")),
+            read_png_data_url_bounded(&active_outputs_dir.join("qa_overlay.png")),
             read_json_bounded(
-                &outputs_dir.join("boundaries_4326.geojson"),
+                &active_outputs_dir.join("boundaries_4326.geojson"),
                 8 * 1024 * 1024,
             ),
-            read_json_bounded(&outputs_dir.join("features_4326.geojson"), 8 * 1024 * 1024),
+            read_json_bounded(
+                &active_outputs_dir.join("features_4326.geojson"),
+                8 * 1024 * 1024,
+            ),
         )
     } else {
         (None, None, None)
@@ -748,6 +979,8 @@ pub(crate) fn load_geo_vector_artifact_for_ui(
         "ok": true,
         "dataset": "geo_vector_artifact_get",
         "job_id": meta.job_id,
+        "prepare_revision": meta.prepare_revision,
+        "artifact_revision": artifact_revision,
         "status": status,
         "target_profile": meta.target_profile.profile,
         "recommended_geometry": meta.target_profile.recommended_geometry,
