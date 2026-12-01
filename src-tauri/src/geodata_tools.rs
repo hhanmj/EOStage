@@ -1525,11 +1525,198 @@ fn http_get_with_retry(
 
 pub const XYZ_MAX_TILES_MOSAIC: usize = 50_000;
 pub const XYZ_MAX_TILES_ARCHIVE: usize = 200_000;
-pub const XYZ_MAX_TOTAL_STAGED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
-pub const XYZ_MAX_INMEM_MBTILES_DB_BYTES: u64 = 384 * 1024 * 1024;
+pub const XYZ_MAX_EXPORT_STAGING_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+#[allow(dead_code)]
+pub const XYZ_MAX_TOTAL_STAGED_BYTES: u64 = XYZ_MAX_EXPORT_STAGING_BYTES;
+pub const XYZ_MAX_GLOBAL_STAGING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES: u64 = 128 * 1024 * 1024;
+pub const XYZ_MAX_INMEM_MBTILES_DB_BYTES: u64 = 128 * 1024 * 1024;
 pub const XYZ_JPEG_MAX_DIMENSION: u64 = 65_535;
 pub(crate) const EOSTAGE_TILE_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
+
+static GLOBAL_XYZ_STAGED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tracks aggregate disk staging usage (tiles, sidecars, VRT, stitched outputs, ZIP,
+/// MBTiles, manifest, and Phase-1 backups) per export AND globally across concurrent exports.
+pub(crate) struct XyzStagingQuotaGuard {
+    export_used: u64,
+    per_export_limit: u64,
+}
+
+impl XyzStagingQuotaGuard {
+    fn new(per_export_limit: u64) -> Self {
+        Self {
+            export_used: 0,
+            per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> Result<u64, String> {
+        if bytes == 0 {
+            return Ok(self.export_used);
+        }
+        let Some(next_export) = self.export_used.checked_add(bytes) else {
+            return Err("XYZ_STAGING_QUOTA_EXCEEDED: 暂存空间计数溢出".to_owned());
+        };
+        if next_export > self.per_export_limit {
+            return Err(format!(
+                "XYZ_STAGING_QUOTA_EXCEEDED: 单次导出累计暂存空间 ({next_export} 字节) 超出安全上限 ({} 字节)",
+                self.per_export_limit
+            ));
+        }
+        let mut cur = GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let Some(next_global) = cur.checked_add(bytes) else {
+                return Err("XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned());
+            };
+            if next_global > XYZ_MAX_GLOBAL_STAGING_BYTES {
+                return Err(format!(
+                    "XYZ_STAGING_QUOTA_EXCEEDED: 并发导出总暂存空间超出全局上限 ({XYZ_MAX_GLOBAL_STAGING_BYTES} 字节)"
+                ));
+            }
+            match GLOBAL_XYZ_STAGED_BYTES.compare_exchange_weak(
+                cur,
+                next_global,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.export_used = next_export;
+                    return Ok(self.export_used);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&mut self, bytes: u64) {
+        let dec = bytes.min(self.export_used);
+        if dec > 0 {
+            self.export_used -= dec;
+            GLOBAL_XYZ_STAGED_BYTES.fetch_sub(dec, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        let per_rem = self.per_export_limit.saturating_sub(self.export_used);
+        let global_rem = XYZ_MAX_GLOBAL_STAGING_BYTES
+            .saturating_sub(GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire));
+        per_rem.min(global_rem)
+    }
+
+    #[cfg(test)]
+    fn export_used(&self) -> u64 {
+        self.export_used
+    }
+
+    #[cfg(test)]
+    fn current_global_staged_bytes() -> u64 {
+        GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for XyzStagingQuotaGuard {
+    fn drop(&mut self) {
+        if self.export_used > 0 {
+            GLOBAL_XYZ_STAGED_BYTES
+                .fetch_sub(self.export_used, std::sync::atomic::Ordering::AcqRel);
+            self.export_used = 0;
+        }
+    }
+}
+
+struct QuotaCountingWriter<'a, W: std::io::Write> {
+    inner: W,
+    quota: &'a std::sync::Mutex<XyzStagingQuotaGuard>,
+    cur_pos: u64,
+    max_pos: u64,
+}
+
+impl<'a, W: std::io::Write> QuotaCountingWriter<'a, W> {
+    fn new(inner: W, quota: &'a std::sync::Mutex<XyzStagingQuotaGuard>) -> Self {
+        Self {
+            inner,
+            quota,
+            cur_pos: 0,
+            max_pos: 0,
+        }
+    }
+
+    fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for QuotaCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let intended_end = self.cur_pos.saturating_add(buf.len() as u64);
+        let prev_max = self.max_pos;
+        let pre_reserve = intended_end.saturating_sub(prev_max);
+        if pre_reserve > 0 {
+            let mut q = self
+                .quota
+                .lock()
+                .map_err(|_| std::io::Error::other("XYZ_STAGING_QUOTA_POISONED"))?;
+            q.reserve(pre_reserve).map_err(std::io::Error::other)?;
+        }
+        let write_res = self.inner.write(buf);
+        match write_res {
+            Ok(n) => {
+                let actual_end = self.cur_pos.saturating_add(n as u64);
+                let actual_growth = actual_end.saturating_sub(prev_max);
+                if actual_growth > 0 {
+                    self.max_pos = actual_end;
+                }
+                if pre_reserve > actual_growth {
+                    if let Ok(mut q) = self.quota.lock() {
+                        q.release(pre_reserve - actual_growth);
+                    }
+                }
+                self.cur_pos = actual_end;
+                Ok(n)
+            }
+            Err(err) => {
+                if pre_reserve > 0 {
+                    if let Ok(mut q) = self.quota.lock() {
+                        q.release(pre_reserve);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: std::io::Write + std::io::Seek> std::io::Seek for QuotaCountingWriter<'_, W> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let new_pos = self.inner.seek(pos)?;
+        self.cur_pos = new_pos;
+        Ok(new_pos)
+    }
+}
+
+pub(crate) fn is_gcj02_tile_source(source_key: &str, custom_url_template: &str) -> bool {
+    let src = source_key.trim().to_ascii_lowercase();
+    if src.contains("gaode") || src.contains("amap") || src.contains("autonavi") {
+        return true;
+    }
+    if matches!(src.as_str(), "custom" | "custom_xyz" | "custom_tms") {
+        if let Ok(parsed) = reqwest::Url::parse(custom_url_template.trim()) {
+            if let Some(host) = parsed.host_str() {
+                let norm = host.trim_end_matches('.').to_ascii_lowercase();
+                return norm == "autonavi.com"
+                    || norm.ends_with(".autonavi.com")
+                    || norm == "amap.com"
+                    || norm.ends_with(".amap.com");
+            }
+        }
+    }
+    false
+}
 
 fn wgs84_lonlat_to_web_mercator(lon: f64, lat: f64) -> [f64; 2] {
     const ORIGIN_SHIFT: f64 = 20037508.342789244_f64;
@@ -4996,7 +5183,10 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn move_anchored_atomic(
+    /// Move `src_name` (in `src_dir_fd`) to `dst_name` (in `dst_dir_fd`) atomically, NEVER replacing
+    /// an existing destination (`AlreadyExists` if `dst_name` exists). Falls back to staged same-FS
+    /// non-replacing link/rename on `EXDEV`.
+    pub(super) fn move_anchored_noreplace(
         src_dir_fd: RawFd,
         src_name: &OsStr,
         dst_dir_fd: RawFd,
@@ -5004,15 +5194,271 @@ mod unix_dir_io {
         context_tag: &str,
     ) -> Result<(), String> {
         check_target_not_symlink_or_dir_anchored(dst_dir_fd, dst_name, context_tag)?;
-        if let Some(st) = fstatat_nofollow(dst_dir_fd, dst_name)
+        if fstatat_nofollow(dst_dir_fd, dst_name)
             .map_err(|e| format!("{context_tag}: STAT_DEST_FAILED: {e}"))?
+            .is_some()
         {
-            if !is_reg_stat(&st) {
-                return Err(format!("{context_tag}: 目标路径不是常规文件，拒绝覆写"));
+            return Err(format!(
+                "{context_tag}: 目标文件已存在（并发写入），拒绝覆写"
+            ));
+        }
+        let csrc = cstr_from_os_io(src_name).map_err(|e| format!("{context_tag}: {e}"))?;
+        let cdst = cstr_from_os_io(dst_name).map_err(|e| format!("{context_tag}: {e}"))?;
+
+        let link_fallback = || -> io::Result<()> {
+            let lrc =
+                unsafe { libc::linkat(src_dir_fd, csrc.as_ptr(), dst_dir_fd, cdst.as_ptr(), 0) };
+            if lrc == 0 {
+                let _ = unlinkat_anchored(src_dir_fd, src_name);
+                return Ok(());
+            }
+            Err(io::Error::last_os_error())
+        };
+
+        let same_fs_res = {
+            #[cfg(target_os = "macos")]
+            {
+                let rc = unsafe {
+                    libc::renameatx_np(
+                        src_dir_fd,
+                        csrc.as_ptr(),
+                        dst_dir_fd,
+                        cdst.as_ptr(),
+                        libc::RENAME_EXCL,
+                    )
+                };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    let err = io::Error::last_os_error();
+                    if matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
+                        link_fallback()
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        src_dir_fd,
+                        csrc.as_ptr(),
+                        dst_dir_fd,
+                        cdst.as_ptr(),
+                        1 as libc::c_uint,
+                    )
+                };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOSYS) | Some(libc::ENOTSUP) | Some(libc::EINVAL)
+                    ) {
+                        link_fallback()
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                link_fallback()
+            }
+        };
+
+        match same_fs_res {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let mut src_file = openat_readonly_nofollow(src_dir_fd, src_name)
+                    .map_err(|err| format!("{context_tag}: XDEV_OPEN_SRC: {err}"))?;
+                let pid = std::process::id();
+                let mut tmp_name_os = None;
+                let mut tmp_file = None;
+                for _ in 0..16 {
+                    let seq = super::XYZ_TXN_STAGE_NONCE
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cand = format!(".eostage_xdev_{pid}_{seq}.tmp");
+                    match openat_exclusive_write(dst_dir_fd, OsStr::new(&cand)) {
+                        Ok(f) => {
+                            tmp_name_os = Some(OsString::from(cand));
+                            tmp_file = Some(f);
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(format!("{context_tag}: XDEV_TMP: {err}")),
+                    }
+                }
+                let tmp_name =
+                    tmp_name_os.ok_or_else(|| format!("{context_tag}: XDEV_TMP_EXHAUSTED"))?;
+                let mut dst_tmp =
+                    tmp_file.ok_or_else(|| format!("{context_tag}: XDEV_TMP_MISSING"))?;
+                if let Err(copy_err) =
+                    io::copy(&mut src_file, &mut dst_tmp).and_then(|_| dst_tmp.sync_all())
+                {
+                    drop(dst_tmp);
+                    let _ = unlinkat_anchored(dst_dir_fd, &tmp_name);
+                    return Err(format!("{context_tag}: XDEV_COPY: {copy_err}"));
+                }
+                drop(dst_tmp);
+                if let Err(rn_err) = move_anchored_noreplace(
+                    dst_dir_fd,
+                    &tmp_name,
+                    dst_dir_fd,
+                    dst_name,
+                    context_tag,
+                ) {
+                    let _ = unlinkat_anchored(dst_dir_fd, &tmp_name);
+                    return Err(rn_err);
+                }
+                let _ = unlinkat_anchored(src_dir_fd, src_name);
+                Ok(())
+            }
+            Err(e) => Err(format!("{context_tag}: RENAME_NOREPLACE_FAILED: {e}")),
+        }
+    }
+
+    pub(super) fn swap_anchored_atomic(
+        a_dir_fd: RawFd,
+        a_name: &OsStr,
+        b_dir_fd: RawFd,
+        b_name: &OsStr,
+    ) -> io::Result<()> {
+        let ca = cstr_from_os_io(a_name)?;
+        let cb = cstr_from_os_io(b_name)?;
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe {
+                libc::renameatx_np(
+                    a_dir_fd,
+                    ca.as_ptr(),
+                    b_dir_fd,
+                    cb.as_ptr(),
+                    libc::RENAME_SWAP,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "RENAME_SWAP unsupported",
+                ));
+            }
+            Err(err)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    a_dir_fd,
+                    ca.as_ptr(),
+                    b_dir_fd,
+                    cb.as_ptr(),
+                    2 as libc::c_uint,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS) | Some(libc::ENOTSUP) | Some(libc::EINVAL)
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "RENAME_EXCHANGE unsupported",
+                ));
+            }
+            Err(err)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (ca, cb);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic swap unsupported",
+            ))
+        }
+    }
+
+    pub(super) fn fchmod_fd(fd: RawFd, mode: libc::mode_t) -> io::Result<()> {
+        let rc = unsafe { libc::fchmod(fd, mode) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn hash_file_sha256(file: &mut fs::File) -> io::Result<(u64, [u8; 32])> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek};
+        file.seek(io::SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        Ok((total, digest))
+    }
+
+    pub(super) struct DirFlockGuard {
+        locked_fds: Vec<RawFd>,
+    }
+
+    impl DirFlockGuard {
+        pub(super) fn lock_exclusive(fds: &[RawFd]) -> io::Result<Self> {
+            let mut items: Vec<(u64, u64, RawFd)> = Vec::with_capacity(fds.len());
+            for &fd in fds {
+                let st = fstat_fd(fd)?;
+                items.push((st.st_dev as u64, st.st_ino as u64, fd));
+            }
+            items.sort_unstable_by_key(|x| (x.0, x.1));
+            items.dedup_by_key(|x| (x.0, x.1));
+            let mut guard = Self {
+                locked_fds: Vec::with_capacity(items.len()),
+            };
+            for (_, _, fd) in items {
+                loop {
+                    let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+                    if rc == 0 {
+                        guard.locked_fds.push(fd);
+                        break;
+                    }
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for DirFlockGuard {
+        fn drop(&mut self) {
+            for &fd in self.locked_fds.iter().rev() {
+                unsafe {
+                    libc::flock(fd, libc::LOCK_UN);
+                }
             }
         }
-        renameat_anchored(src_dir_fd, src_name, dst_dir_fd, dst_name)
-            .map_err(|e| format!("{context_tag}: RENAME_FAILED: {e}"))
     }
 
     enum StepOutcome {
@@ -5774,11 +6220,40 @@ enum XyzBatchTestFault {
         replace_idx: usize,
         fail_idx: usize,
     },
+    #[cfg(unix)]
+    FailPhase1AfterExternalCreate {
+        create_idx: usize,
+        fail_idx: usize,
+    },
+    #[cfg(unix)]
+    FailPhase2BeforeMoveExternalCreate(usize),
+    #[cfg(unix)]
+    FailCommitAfterInPlaceModify {
+        modify_idx: usize,
+        fail_idx: usize,
+    },
+}
+
+struct XyzCommittedEntry {
+    idx: usize,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    size: u64,
+    #[cfg(unix)]
+    sha256: [u8; 32],
+    #[cfg(unix)]
+    orig_mode: libc::mode_t,
+    #[cfg(unix)]
+    file: fs::File,
 }
 
 fn publish_xyz_staged_batch_atomically(
     staging: &mut XyzExportStagingGuard,
     filenames: &[std::ffi::OsString],
+    quota: Option<&std::sync::Mutex<XyzStagingQuotaGuard>>,
     #[cfg(test)] test_fault: Option<XyzBatchTestFault>,
 ) -> Result<(), String> {
     #[cfg(unix)]
@@ -5797,46 +6272,175 @@ fn publish_xyz_staged_batch_atomically(
         use std::os::unix::io::AsRawFd;
         (staging.stage_fd_raw()?, staging.out_dir_fd.as_raw_fd())
     };
+    #[cfg(unix)]
+    let _dir_lock = unix_dir_io::DirFlockGuard::lock_exclusive(&[dst_fd])
+        .map_err(|e| format!("XYZ_COMMIT: DIR_LOCK_FAILED: {e}"))?;
 
     let rollback_backups_and_committed = |staging: &mut XyzExportStagingGuard,
-                                          committed: &[(usize, Option<(u64, u64)>)],
+                                          committed: Vec<XyzCommittedEntry>,
                                           backups: &[(usize, std::ffi::OsString)],
                                           orig_err: &str|
      -> String {
         let mut any_restore_failed = false;
-        let mut concurrently_replaced = std::collections::HashSet::new();
+        let mut restored_indices = std::collections::HashSet::new();
+        let mut committed_indices = std::collections::HashSet::with_capacity(committed.len());
+        for ce in &committed {
+            committed_indices.insert(ce.idx);
+        }
         #[cfg(unix)]
         {
-            for &(idx, expected_dev_ino) in committed.iter().rev() {
-                let still_owns_committed = match (
-                    expected_dev_ino,
-                    unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]),
-                ) {
-                    (Some((exp_dev, exp_ino)), Ok(Some(cur_st))) => {
-                        (cur_st.st_dev as u64, cur_st.st_ino as u64) == (exp_dev, exp_ino)
+            use std::os::unix::io::AsRawFd;
+            for mut ce in committed.into_iter().rev() {
+                let idx = ce.idx;
+                let still_owns_committed =
+                    match unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]) {
+                        Ok(Some(cur_st)) => {
+                            (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
+                        }
+                        _ => false,
+                    } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                        .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                        .unwrap_or(false);
+
+                if let Some((_, bak_name)) = backups.iter().find(|(bi, _)| *bi == idx) {
+                    if !still_owns_committed {
+                        any_restore_failed = true;
+                        continue;
                     }
-                    _ => false,
-                };
-                if still_owns_committed {
-                    let _ = unix_dir_io::unlinkat_anchored(dst_fd, &unique_names[idx]);
-                } else {
-                    concurrently_replaced.insert(idx);
-                    any_restore_failed = true;
+                    match unix_dir_io::swap_anchored_atomic(
+                        src_fd,
+                        bak_name,
+                        dst_fd,
+                        &unique_names[idx],
+                    ) {
+                        Ok(()) => {
+                            let swapped_matches =
+                                match unix_dir_io::fstatat_nofollow(src_fd, bak_name) {
+                                    Ok(Some(st)) => {
+                                        (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                                    }
+                                    _ => false,
+                                } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                                    .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                                    .unwrap_or(false);
+                            if swapped_matches {
+                                let _ = unix_dir_io::unlinkat_anchored(src_fd, bak_name);
+                                restored_indices.insert(idx);
+                            } else {
+                                let _ = unix_dir_io::swap_anchored_atomic(
+                                    src_fd,
+                                    bak_name,
+                                    dst_fd,
+                                    &unique_names[idx],
+                                );
+                                any_restore_failed = true;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                            let seq = XYZ_TXN_STAGE_NONCE
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let probe_name =
+                                std::ffi::OsString::from(format!(".rb_probe_{idx}_{seq}"));
+                            if unix_dir_io::move_anchored_noreplace(
+                                dst_fd,
+                                &unique_names[idx],
+                                src_fd,
+                                &probe_name,
+                                "XYZ_ROLLBACK",
+                            )
+                            .is_ok()
+                            {
+                                let probe_matches =
+                                    match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
+                                        Ok(Some(st)) => {
+                                            (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                                        }
+                                        _ => false,
+                                    } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                                        .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                                        .unwrap_or(false);
+                                if probe_matches {
+                                    let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
+                                    if unix_dir_io::move_anchored_noreplace(
+                                        src_fd,
+                                        bak_name,
+                                        dst_fd,
+                                        &unique_names[idx],
+                                        "XYZ_ROLLBACK",
+                                    )
+                                    .is_ok()
+                                    {
+                                        restored_indices.insert(idx);
+                                    } else {
+                                        any_restore_failed = true;
+                                    }
+                                } else {
+                                    let _ = unix_dir_io::move_anchored_noreplace(
+                                        src_fd,
+                                        &probe_name,
+                                        dst_fd,
+                                        &unique_names[idx],
+                                        "XYZ_ROLLBACK",
+                                    );
+                                    any_restore_failed = true;
+                                }
+                            } else {
+                                any_restore_failed = true;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                            any_restore_failed = true;
+                        }
+                    }
+                } else if still_owns_committed {
+                    let seq =
+                        XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let probe_name = std::ffi::OsString::from(format!(".rb_probe_{idx}_{seq}"));
+                    if unix_dir_io::move_anchored_noreplace(
+                        dst_fd,
+                        &unique_names[idx],
+                        src_fd,
+                        &probe_name,
+                        "XYZ_ROLLBACK",
+                    )
+                    .is_ok()
+                    {
+                        let probe_matches = match unix_dir_io::fstatat_nofollow(src_fd, &probe_name)
+                        {
+                            Ok(Some(st)) => {
+                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                            }
+                            _ => false,
+                        } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                            .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                            .unwrap_or(false);
+                        if probe_matches {
+                            let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
+                        } else {
+                            let _ = unix_dir_io::move_anchored_noreplace(
+                                src_fd,
+                                &probe_name,
+                                dst_fd,
+                                &unique_names[idx],
+                                "XYZ_ROLLBACK",
+                            );
+                            any_restore_failed = true;
+                        }
+                    }
                 }
             }
             for (idx, bak_name) in backups.iter().rev() {
-                if concurrently_replaced.contains(idx) {
-                    any_restore_failed = true;
-                    continue;
-                }
-                if unix_dir_io::move_anchored_atomic(
-                    src_fd,
-                    bak_name,
-                    dst_fd,
-                    &unique_names[*idx],
-                    "XYZ_ROLLBACK",
-                )
-                .is_err()
+                if !committed_indices.contains(idx)
+                    && !restored_indices.contains(idx)
+                    && unix_dir_io::move_anchored_noreplace(
+                        src_fd,
+                        bak_name,
+                        dst_fd,
+                        &unique_names[*idx],
+                        "XYZ_ROLLBACK",
+                    )
+                    .is_err()
                 {
                     any_restore_failed = true;
                 }
@@ -5844,9 +6448,8 @@ fn publish_xyz_staged_batch_atomically(
         }
         #[cfg(not(unix))]
         {
-            let _ = &mut concurrently_replaced;
-            for &(idx, _) in committed.iter().rev() {
-                let _ = fs::remove_file(staging.out_dir.join(&unique_names[idx]));
+            for ce in committed.into_iter().rev() {
+                let _ = fs::remove_file(staging.out_dir.join(&unique_names[ce.idx]));
             }
             for (idx, bak_name) in backups.iter().rev() {
                 let bak_p = staging.stage_dir.join(bak_name);
@@ -5855,6 +6458,7 @@ fn publish_xyz_staged_batch_atomically(
                     any_restore_failed = true;
                 }
             }
+            let _ = &restored_indices;
         }
         if any_restore_failed {
             let preserved = staging.preserve_for_recovery();
@@ -5869,27 +6473,50 @@ fn publish_xyz_staged_batch_atomically(
     // Phase 1: Validate every target destination and move existing regular files into staging backup.
     let mut backups: Vec<(usize, std::ffi::OsString)> = Vec::new();
     for (idx, name) in unique_names.iter().enumerate() {
+        #[cfg(all(test, unix))]
+        if let Some(XyzBatchTestFault::FailPhase1AfterExternalCreate {
+            create_idx,
+            fail_idx,
+        }) = test_fault
+        {
+            if idx == fail_idx {
+                let _ = fs::write(
+                    staging.out_dir.join(&unique_names[create_idx]),
+                    b"CONCURRENT_PHASE1_EXTERNAL_FILE_MUST_SURVIVE",
+                );
+            }
+        }
         #[cfg(test)]
-        if matches!(test_fault, Some(XyzBatchTestFault::FailStageBeforeCommit(fi)) if fi == idx) {
+        let fail_stage_before_commit = match test_fault {
+            Some(XyzBatchTestFault::FailStageBeforeCommit(fi)) => fi == idx,
+            #[cfg(unix)]
+            Some(XyzBatchTestFault::FailPhase1AfterExternalCreate { fail_idx: fi, .. }) => {
+                fi == idx
+            }
+            _ => false,
+        };
+        #[cfg(not(test))]
+        let fail_stage_before_commit = false;
+        if fail_stage_before_commit {
             return Err(rollback_backups_and_committed(
                 staging,
-                &[],
+                Vec::new(),
                 &backups,
                 "XYZ_COMMIT: injected phase-1 fault",
             ));
         }
 
-        let exists_res: Result<bool, String> = {
+        let exists_size_res: Result<Option<u64>, String> = {
             #[cfg(unix)]
             {
                 unix_dir_io::check_target_not_symlink_or_dir_anchored(dst_fd, name, "XYZ_COMMIT")
                     .and_then(|()| match unix_dir_io::fstatat_nofollow(dst_fd, name) {
-                        Ok(None) => Ok(false),
+                        Ok(None) => Ok(None),
                         Ok(Some(st)) => {
                             if !unix_dir_io::is_reg_stat(&st) {
                                 Err("XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned())
                             } else {
-                                Ok(true)
+                                Ok(Some(st.st_size.max(0) as u64))
                             }
                         }
                         Err(e) => Err(format!("XYZ_COMMIT: STAT_DEST_FAILED: {e}")),
@@ -5904,30 +6531,54 @@ fn publish_xyz_staged_batch_atomically(
                             if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
                                 Err("XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned())
                             } else {
-                                Ok(true)
+                                Ok(Some(meta.len()))
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                         Err(e) => Err(format!("XYZ_COMMIT: STAT_DEST_FAILED: {e}")),
                     }
                 })
             }
         };
 
-        let exists = match exists_res {
+        let existing_bytes_opt = match exists_size_res {
             Ok(v) => v,
             Err(err) => {
-                return Err(rollback_backups_and_committed(staging, &[], &backups, &err));
+                return Err(rollback_backups_and_committed(
+                    staging,
+                    Vec::new(),
+                    &backups,
+                    &err,
+                ));
             }
         };
-        if exists {
+        if let Some(bak_bytes) = existing_bytes_opt {
+            if let Some(q_mutex) = quota {
+                let reserve_res = q_mutex
+                    .lock()
+                    .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())
+                    .and_then(|mut q| q.reserve(bak_bytes));
+                if let Err(err) = reserve_res {
+                    return Err(rollback_backups_and_committed(
+                        staging,
+                        Vec::new(),
+                        &backups,
+                        &err,
+                    ));
+                }
+            }
             let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let bak_name = std::ffi::OsString::from(format!(".bak_{idx}_{seq}"));
             let bak_res: Result<(), String> = {
                 #[cfg(unix)]
                 {
-                    unix_dir_io::renameat_anchored(dst_fd, name, src_fd, &bak_name)
-                        .map_err(|e| format!("XYZ_COMMIT: BACKUP_FAILED: {e}"))
+                    unix_dir_io::move_anchored_noreplace(
+                        dst_fd,
+                        name,
+                        src_fd,
+                        &bak_name,
+                        "XYZ_COMMIT_BACKUP",
+                    )
                 }
                 #[cfg(not(unix))]
                 {
@@ -5939,51 +6590,106 @@ fn publish_xyz_staged_batch_atomically(
                 }
             };
             if let Err(err) = bak_res {
-                return Err(rollback_backups_and_committed(staging, &[], &backups, &err));
+                return Err(rollback_backups_and_committed(
+                    staging,
+                    Vec::new(),
+                    &backups,
+                    &err,
+                ));
             }
             backups.push((idx, bak_name));
         }
     }
 
-    // Phase 2: Move all staged files into `out_dir`; record committed inode identity and
-    // verify before unlinking on rollback so concurrent external replacements are never deleted.
-    let mut committed: Vec<(usize, Option<(u64, u64)>)> = Vec::with_capacity(unique_names.len());
+    // Phase 2: Move all staged files into `out_dir` non-destructively (RENAME_EXCL / NOREPLACE);
+    // retain pinned RO fds + SHA-256 so rollback never touches externally created or modified files.
+    let mut committed: Vec<XyzCommittedEntry> = Vec::with_capacity(unique_names.len());
     for (idx, name) in unique_names.iter().enumerate() {
         #[cfg(all(test, unix))]
-        if let Some(XyzBatchTestFault::FailCommitAfterExternalReplace {
-            replace_idx,
-            fail_idx,
-        }) = test_fault
-        {
-            if idx == fail_idx {
+        match test_fault {
+            Some(XyzBatchTestFault::FailCommitAfterExternalReplace {
+                replace_idx,
+                fail_idx,
+            }) if idx == fail_idx => {
                 let target_p = staging.out_dir.join(&unique_names[replace_idx]);
                 let _ = fs::remove_file(&target_p);
                 let _ = fs::write(&target_p, b"CONCURRENT_EXTERNAL_FILE_MUST_SURVIVE");
             }
+            Some(XyzBatchTestFault::FailPhase2BeforeMoveExternalCreate(ei)) if idx == ei => {
+                let _ = fs::write(
+                    staging.out_dir.join(name),
+                    b"CONCURRENT_PHASE2_RACE_EXTERNAL_FILE",
+                );
+            }
+            Some(XyzBatchTestFault::FailCommitAfterInPlaceModify {
+                modify_idx,
+                fail_idx,
+            }) if idx == fail_idx => {
+                let target_p = staging.out_dir.join(&unique_names[modify_idx]);
+                if let Ok(mut perm) = fs::metadata(&target_p).map(|m| m.permissions()) {
+                    use std::os::unix::fs::PermissionsExt;
+                    perm.set_mode(0o600);
+                    let _ = fs::set_permissions(&target_p, perm);
+                }
+                if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&target_p) {
+                    use std::io::Write;
+                    let _ = f.write_all(b"INPLACE_MODIFIED");
+                    let _ = f.sync_all();
+                }
+            }
+            _ => {}
         }
         #[cfg(test)]
-        let forced_err = matches!(test_fault, Some(XyzBatchTestFault::FailCommitAt(fi)) if fi == idx)
-            || matches!(
-                test_fault,
-                Some(XyzBatchTestFault::FailCommitAfterExternalReplace { fail_idx: fi, .. }) if fi == idx
-            );
+        let forced_err = match test_fault {
+            Some(XyzBatchTestFault::FailCommitAt(fi)) => fi == idx,
+            #[cfg(unix)]
+            Some(XyzBatchTestFault::FailCommitAfterExternalReplace { fail_idx: fi, .. })
+            | Some(XyzBatchTestFault::FailCommitAfterInPlaceModify { fail_idx: fi, .. }) => {
+                fi == idx
+            }
+            _ => false,
+        };
         #[cfg(not(test))]
         let forced_err = false;
 
         #[cfg(unix)]
-        let staged_dev_ino = unix_dir_io::fstatat_nofollow(src_fd, name)
-            .ok()
-            .flatten()
-            .map(|st| (st.st_dev as u64, st.st_ino as u64));
-        #[cfg(not(unix))]
-        let staged_dev_ino: Option<(u64, u64)> = None;
-
+        let mut entry_opt: Option<XyzCommittedEntry> = None;
         let move_res: Result<(), String> = if forced_err {
             Err("XYZ_COMMIT: injected phase-2 fault".to_owned())
         } else {
             #[cfg(unix)]
             {
-                unix_dir_io::move_anchored_atomic(src_fd, name, dst_fd, name, "XYZ_COMMIT")
+                (|| -> Result<(), String> {
+                    use std::os::unix::io::AsRawFd;
+                    let mut staged_file = unix_dir_io::openat_readonly_nofollow(src_fd, name)
+                        .map_err(|e| format!("XYZ_COMMIT: OPEN_STAGED_FAILED: {e}"))?;
+                    let st = unix_dir_io::fstat_fd(staged_file.as_raw_fd())
+                        .map_err(|e| format!("XYZ_COMMIT: STAT_STAGED_FAILED: {e}"))?;
+                    let orig_mode = (st.st_mode as libc::mode_t) & 0o7777;
+                    let (size, sha256) = unix_dir_io::hash_file_sha256(&mut staged_file)
+                        .map_err(|e| format!("XYZ_COMMIT: HASH_STAGED_FAILED: {e}"))?;
+                    let _ = unix_dir_io::fchmod_fd(staged_file.as_raw_fd(), orig_mode & !0o222);
+                    if let Err(err) = unix_dir_io::move_anchored_noreplace(
+                        src_fd,
+                        name,
+                        dst_fd,
+                        name,
+                        "XYZ_COMMIT",
+                    ) {
+                        let _ = unix_dir_io::fchmod_fd(staged_file.as_raw_fd(), orig_mode);
+                        return Err(err);
+                    }
+                    entry_opt = Some(XyzCommittedEntry {
+                        idx,
+                        dev: st.st_dev as u64,
+                        ino: st.st_ino as u64,
+                        size,
+                        sha256,
+                        orig_mode,
+                        file: staged_file,
+                    });
+                    Ok(())
+                })()
             }
             #[cfg(not(unix))]
             {
@@ -5996,10 +6702,29 @@ fn publish_xyz_staged_batch_atomically(
         };
         if let Err(err) = move_res {
             return Err(rollback_backups_and_committed(
-                staging, &committed, &backups, &err,
+                staging, committed, &backups, &err,
             ));
         }
-        committed.push((idx, staged_dev_ino));
+        #[cfg(unix)]
+        committed.push(entry_opt.expect("xyz committed entry initialized"));
+        #[cfg(not(unix))]
+        committed.push(XyzCommittedEntry { idx });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        for ce in &committed {
+            let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+        }
+    }
+    drop(committed);
+
+    for (_, bak_name) in backups {
+        #[cfg(unix)]
+        let _ = unix_dir_io::unlinkat_anchored(src_fd, &bak_name);
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(staging.stage_dir.join(bak_name));
     }
 
     Ok(())
@@ -11467,39 +12192,15 @@ pub fn execute_open_geodata_query_with_progress(
             } else if coord_sys_flag == "wgs84" {
                 false
             } else {
-                source_key.contains("gaode")
-                    || source_key.contains("amap")
-                    || (matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms")
-                        && (custom_url_template.contains("autonavi.com")
-                            || custom_url_template.contains("amap.com")))
+                is_gcj02_tile_source(&source_key, &custom_url_template)
             };
-            let query_bbox = if is_gcj02 {
-                if let Ok(transformed) = transform_lbs_coordinates(
-                    "wgs84",
-                    "gcj02",
-                    &[[bbox[0], bbox[1]], [bbox[2], bbox[3]]],
-                ) {
-                    let w = transformed["results"][0]["target_lng"].as_f64().unwrap_or(bbox[0]);
-                    let s = transformed["results"][0]["target_lat"].as_f64().unwrap_or(bbox[1]);
-                    let e = transformed["results"][1]["target_lng"].as_f64().unwrap_or(bbox[2]);
-                    let n = transformed["results"][1]["target_lat"].as_f64().unwrap_or(bbox[3]);
-                    [w.min(e), s.min(n), w.max(e), s.max(n)]
-                } else {
-                    [
-                        bbox[0].min(bbox[2]),
-                        bbox[1].min(bbox[3]),
-                        bbox[0].max(bbox[2]),
-                        bbox[1].max(bbox[3]),
-                    ]
-                }
-            } else {
-                [
-                    bbox[0].min(bbox[2]),
-                    bbox[1].min(bbox[3]),
-                    bbox[0].max(bbox[2]),
-                    bbox[1].max(bbox[3]),
-                ]
-            };
+            let wgs_bbox = [
+                bbox[0].min(bbox[2]),
+                bbox[1].min(bbox[3]),
+                bbox[0].max(bbox[2]),
+                bbox[1].max(bbox[3]),
+            ];
+            let query_bbox = wgs_bbox;
 
             let lon_to_tile_x = |lon: f64, z: u32| -> u32 {
                 let n = (1u64 << z) as f64;
@@ -11566,10 +12267,10 @@ pub fn execute_open_geodata_query_with_progress(
             let mut zoom_grids: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(target_zooms.len());
             let mut total_planned_tiles_u64: u64 = 0;
             for &z in &target_zooms {
-                let zx_min = lon_to_tile_x(query_bbox[0], z);
-                let zx_max = lon_to_tile_x(query_bbox[2], z);
-                let zy_min = lat_to_tile_y(query_bbox[3], z);
-                let zy_max = lat_to_tile_y(query_bbox[1], z);
+                let zx_min = lon_to_tile_x(wgs_bbox[0], z);
+                let zx_max = lon_to_tile_x(wgs_bbox[2], z);
+                let zy_min = lat_to_tile_y(wgs_bbox[3], z);
+                let zy_max = lat_to_tile_y(wgs_bbox[1], z);
                 let nx = u64::from(zx_max.saturating_sub(zx_min)).saturating_add(1);
                 let ny = u64::from(zy_max.saturating_sub(zy_min)).saturating_add(1);
                 if will_stitch_raster && (export_format == "jpg" || export_format == "jpeg") {
@@ -11590,14 +12291,73 @@ pub fn execute_open_geodata_query_with_progress(
                 ));
             }
             let tiles_clamped = false;
-            let mut tile_jobs: Vec<(u32, u32, u32)> = Vec::with_capacity(total_planned_tiles_u64 as usize);
-            for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
-                for x in zx_min..=zx_max {
-                    for y in zy_min..=zy_max {
-                        tile_jobs.push((z, x, y));
+            let tile_jobs: Vec<(u32, u32, u32)> = if !is_gcj02 {
+                let mut jobs = Vec::with_capacity(total_planned_tiles_u64 as usize);
+                for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
+                    for x in zx_min..=zx_max {
+                        for y in zy_min..=zy_max {
+                            jobs.push((z, x, y));
+                        }
                     }
                 }
-            }
+                jobs
+            } else {
+                let mut src_set = std::collections::BTreeSet::new();
+                for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
+                    let n_tiles = (1u64 << z) as f64;
+                    let max_idx = (1i64 << z) - 1;
+                    let mut gx_min = u32::MAX;
+                    let mut gx_max = 0u32;
+                    let mut gy_min = u32::MAX;
+                    let mut gy_max = 0u32;
+                    for tx_step in (zx_min * 2)..=((zx_max + 1) * 2) {
+                        let tx_f = f64::from(tx_step) * 0.5;
+                        let wgs_lon = tx_f / n_tiles * 360.0 - 180.0;
+                        for ty_step in (zy_min * 2)..=((zy_max + 1) * 2) {
+                            let ty_f = f64::from(ty_step) * 0.5;
+                            let wgs_lat = (std::f64::consts::PI * (1.0 - 2.0 * ty_f / n_tiles))
+                                .sinh()
+                                .atan()
+                                .to_degrees();
+                            let (gcj_lon, gcj_lat) = insar_gis::transform_coord_pair(
+                                wgs_lon,
+                                wgs_lat,
+                                insar_gis::LbsCoordSys::Wgs84,
+                                insar_gis::LbsCoordSys::Gcj02,
+                            );
+                            let gx_f = ((gcj_lon + 180.0) / 360.0 * n_tiles).clamp(0.0, n_tiles - 1e-9);
+                            let gcj_lat_rad = gcj_lat.clamp(-85.05112878, 85.05112878).to_radians();
+                            let gy_f = ((1.0
+                                - (gcj_lat_rad.tan() + 1.0 / gcj_lat_rad.cos()).ln()
+                                    / std::f64::consts::PI)
+                                / 2.0
+                                * n_tiles)
+                                .clamp(0.0, n_tiles - 1e-9);
+                            let gx_lo = ((gx_f - 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                            let gx_hi = ((gx_f + 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                            let gy_lo = ((gy_f - 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                            let gy_hi = ((gy_f + 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                            gx_min = gx_min.min(gx_lo);
+                            gx_max = gx_max.max(gx_hi);
+                            gy_min = gy_min.min(gy_lo);
+                            gy_max = gy_max.max(gy_hi);
+                        }
+                    }
+                    let src_nx = u64::from(gx_max.saturating_sub(gx_min)).saturating_add(1);
+                    let src_ny = u64::from(gy_max.saturating_sub(gy_min)).saturating_add(1);
+                    if src_set.len() as u64 + src_nx.saturating_mul(src_ny) > max_tiles_limit as u64 {
+                        return Err(format!(
+                            "XYZ_TILES_LIMIT_EXCEEDED: GCJ-02 像素重投影纠偏所需源瓦片数超出上限 {max_tiles_limit} 张，请缩小导出范围。"
+                        ));
+                    }
+                    for gx in gx_min..=gx_max {
+                        for gy in gy_min..=gy_max {
+                            src_set.insert((z, gx, gy));
+                        }
+                    }
+                }
+                src_set.into_iter().collect()
+            };
             let (_, x_min, x_max, y_min, y_max) = zoom_grids
                 .iter()
                 .copied()
@@ -11617,8 +12377,12 @@ pub fn execute_open_geodata_query_with_progress(
                     "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 网络与代理」中填写后重试。".to_owned(),
                 );
             }
+            let (sample_z, sample_x, sample_y) = tile_jobs
+                .first()
+                .copied()
+                .unwrap_or((primary_zoom, x_min, y_min));
             let sample_tile_url =
-                build_xyz_tile_url(&source_key, &custom_url_template, primary_zoom, x_min, y_min, &tianditu_token);
+                build_xyz_tile_url(&source_key, &custom_url_template, sample_z, sample_x, sample_y, &tianditu_token);
             let sample_parsed = reqwest::Url::parse(&sample_tile_url).map_err(|e| {
                 format!(
                     "XYZ_INVALID_URL_TEMPLATE ({}): {e}",
@@ -11673,6 +12437,12 @@ pub fn execute_open_geodata_query_with_progress(
             }
 
             let shared_native_engine = discover_native_gis_engine();
+            if is_gcj02 && !shared_native_engine.is_discovered() {
+                return Err(
+                    "GCJ02_RECTIFICATION_UNAVAILABLE: GCJ-02 瓦片真像素重投影纠偏需要原生 GIS 运行时，当前不可用，已拒绝导出未经纠偏的偏移底图。"
+                        .to_owned(),
+                );
+            }
             if will_stitch_raster && !shared_native_engine.is_discovered() {
                 return Err(
                     "XYZ_STITCH_UNAVAILABLE: 原生 GIS 运行时不可用，无法执行瓦片镶嵌或裁剪导出。"
@@ -11889,6 +12659,8 @@ pub fn execute_open_geodata_query_with_progress(
                 std::sync::Mutex::new(Vec::new());
             let staging_guard_mutex: std::sync::Mutex<Option<XyzExportStagingGuard>> =
                 std::sync::Mutex::new(None);
+            let staging_quota_mutex: std::sync::Mutex<XyzStagingQuotaGuard> =
+                std::sync::Mutex::new(XyzStagingQuotaGuard::new(XYZ_MAX_EXPORT_STAGING_BYTES));
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
             let abort_reason: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -12192,6 +12964,11 @@ pub fn execute_open_geodata_query_with_progress(
 
                         let final_tile_ext = final_tile_ext.to_ascii_lowercase();
                         let img_name = format!("{stem}.{final_tile_ext}");
+                        let staged_file_name = if is_gcj02 {
+                            format!(".gcj_raw_z{z}_x{x}_y{y}.{final_tile_ext}")
+                        } else {
+                            img_name.clone()
+                        };
                         let img_path = out_dir.join(&img_name);
                         let final_world_ext = match final_tile_ext.as_str() {
                             "png" => "pgw",
@@ -12203,13 +12980,26 @@ pub fn execute_open_geodata_query_with_progress(
                         let world_path = out_dir.join(&world_name);
                         let prj_name = format!("{stem}.prj");
                         let ([min_x, min_y, max_x, max_y], _tile_wgs84) =
-                            tile_grid_mercator_and_wgs84_bounds(x, x, y, y, z, is_gcj02);
+                            tile_grid_mercator_and_wgs84_bounds(x, x, y, y, z, false);
                         let incoming_bytes = tile_payload_bytes.len() as u64;
-                        let staged_tile_bytes_limit = if export_format == "mbtiles" {
-                            XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES
+                        let write_tile_sidecars = write_sidecars && !is_gcj02;
+                        let sidecar_bytes_opt = if write_tile_sidecars {
+                            let tile_px_w = f64::from(header_info.width.max(1));
+                            let tile_px_h = f64::from(header_info.height.max(1));
+                            let pixel_size_x = (max_x - min_x) / tile_px_w;
+                            let pixel_size_y = -((max_y - min_y) / tile_px_h);
+                            let upper_left_x = min_x + pixel_size_x * 0.5;
+                            let upper_left_y = max_y + pixel_size_y * 0.5;
+                            Some(format!(
+                                "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
+                            ))
                         } else {
-                            XYZ_MAX_TOTAL_STAGED_BYTES
+                            None
                         };
+                        let total_incoming_with_sidecars = incoming_bytes
+                            .saturating_add(sidecar_bytes_opt.as_ref().map_or(0, |w| {
+                                (w.len() + epsg3857_prj.len()) as u64
+                            }));
 
                         // Hold `write_error` mutex across quota gate + lazy staging initialization +
                         // final abort check + tile/sidecar staged writes; files are atomically published
@@ -12222,17 +13012,29 @@ pub fn execute_open_geodata_query_with_progress(
                             {
                                 break;
                             }
-                            let cur_staged_bytes =
-                                total_bytes_atomic.load(std::sync::atomic::Ordering::Acquire);
-                            if cur_staged_bytes
-                                .checked_add(incoming_bytes)
-                                .is_none_or(|n| n > staged_tile_bytes_limit)
+                            if export_format == "mbtiles" && !is_gcj02 {
+                                let cur_mbt_raw = total_bytes_atomic
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                if cur_mbt_raw
+                                    .checked_add(incoming_bytes)
+                                    .is_none_or(|n| n > XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES)
+                                {
+                                    *fatal_guard = Some(format!(
+                                        "XYZ_STAGING_QUOTA_EXCEEDED: MBTiles 累计瓦片载荷超过安全上限 ({XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES} 字节)"
+                                    ));
+                                    abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
+                            }
                             {
-                                *fatal_guard = Some(format!(
-                                    "XYZ_STAGING_QUOTA_EXCEEDED: 累计瓦片载荷超过安全上限 ({staged_tile_bytes_limit} 字节)"
-                                ));
-                                abort_flag.store(true, std::sync::atomic::Ordering::Release);
-                                break;
+                                let mut q_guard = staging_quota_mutex
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if let Err(err) = q_guard.reserve(total_incoming_with_sidecars) {
+                                    *fatal_guard = Some(err);
+                                    abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                                    break;
+                                }
                             }
                             let mut sg_guard = staging_guard_mutex
                                 .lock()
@@ -12250,7 +13052,7 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                             let sg = sg_guard.as_ref().expect("xyz staging guard");
                             let stage_dir_ref = sg.stage_dir().to_path_buf();
-                            let stage_img_path = stage_dir_ref.join(&img_name);
+                            let stage_img_path = stage_dir_ref.join(&staged_file_name);
 
                             let write_staged_in_guard = |file_name: &str,
                                                          bytes: &[u8],
@@ -12277,9 +13079,11 @@ pub fn execute_open_geodata_query_with_progress(
                                 }
                             };
 
-                            if let Err(err) =
-                                write_staged_in_guard(&img_name, &tile_payload_bytes, "XYZ_TILE")
-                            {
+                            if let Err(err) = write_staged_in_guard(
+                                &staged_file_name,
+                                &tile_payload_bytes,
+                                "XYZ_TILE",
+                            ) {
                                 *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
                                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
                                 break;
@@ -12287,19 +13091,12 @@ pub fn execute_open_geodata_query_with_progress(
                             let new_total_bytes = total_bytes_atomic
                                 .fetch_add(incoming_bytes, std::sync::atomic::Ordering::AcqRel)
                                 + incoming_bytes;
-                            if let Ok(mut sf) = staged_filenames_mutex.lock() {
-                                sf.push(std::ffi::OsString::from(&img_name));
+                            if !is_gcj02 {
+                                if let Ok(mut sf) = staged_filenames_mutex.lock() {
+                                    sf.push(std::ffi::OsString::from(&img_name));
+                                }
                             }
-                            if write_sidecars {
-                                let tile_px_w = f64::from(header_info.width.max(1));
-                                let tile_px_h = f64::from(header_info.height.max(1));
-                                let pixel_size_x = (max_x - min_x) / tile_px_w;
-                                let pixel_size_y = -((max_y - min_y) / tile_px_h);
-                                let upper_left_x = min_x + pixel_size_x * 0.5;
-                                let upper_left_y = max_y + pixel_size_y * 0.5;
-                                let world_content = format!(
-                                    "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
-                                );
+                            if let Some(ref world_content) = sidecar_bytes_opt {
                                 match write_staged_in_guard(
                                     &world_name,
                                     world_content.as_bytes(),
@@ -12371,12 +13168,12 @@ pub fn execute_open_geodata_query_with_progress(
                             "subtile_quadrant": sub_quadrant_info,
                             "subtile_cropped": subtile_cropped,
                             "file_path": img_path.to_string_lossy(),
-                            "world_file": if write_sidecars {
+                            "world_file": if write_tile_sidecars {
                                 json!(world_path.to_string_lossy())
                             } else {
                                 Value::Null
                             },
-                            "prj_file": if write_sidecars {
+                            "prj_file": if write_tile_sidecars {
                                 json!(prj_path.to_string_lossy())
                             } else {
                                 Value::Null
@@ -12436,6 +13233,309 @@ pub fn execute_open_geodata_query_with_progress(
             }
             tiles_sorted.sort_by_key(|t| t.idx);
 
+            if is_gcj02 {
+                let rectify_res: Result<Vec<DownloadedXyzTile>, String> = (|| {
+                    let sg = staging_guard_opt
+                        .as_ref()
+                        .ok_or_else(|| "XYZ_STAGE: MISSING_STAGING_GUARD".to_owned())?;
+                    #[cfg(unix)]
+                    sg.verify_pinned()?;
+                    let stage_dir_ref = sg.stage_dir().to_path_buf();
+                    #[cfg(unix)]
+                    let stage_fd = sg.stage_fd_raw()?;
+
+                    on_progress(json!({
+                        "phase": "rectifying",
+                        "source": source_key,
+                        "zooms": target_zooms,
+                        "total_tiles": total_planned_tiles,
+                    }));
+
+                    let mut raw_tile_map: std::collections::HashMap<(u32, u32, u32), (PathBuf, String)> =
+                        std::collections::HashMap::with_capacity(tiles_sorted.len());
+                    let mut raw_files_to_unlink: Vec<(PathBuf, u64)> = Vec::with_capacity(tiles_sorted.len());
+                    for raw_item in tiles_sorted {
+                        let url_s = raw_item.manifest_entry["url"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        raw_files_to_unlink.push((raw_item.staged_img_path.clone(), raw_item.bytes));
+                        raw_tile_map.insert(
+                            (raw_item.z, raw_item.x, raw_item.y),
+                            (raw_item.staged_img_path, url_s),
+                        );
+                    }
+
+                    const MAX_LRU_DECODED_GCJ_TILES: usize = 16;
+                    let mut lru_order: std::collections::VecDeque<(u32, u32, u32)> =
+                        std::collections::VecDeque::with_capacity(MAX_LRU_DECODED_GCJ_TILES);
+                    let mut lru_map: std::collections::HashMap<
+                        (u32, u32, u32),
+                        std::sync::Arc<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+                    > = std::collections::HashMap::with_capacity(MAX_LRU_DECODED_GCJ_TILES);
+                    let mut decode_fatal_err: Option<String> = None;
+
+                    let mut rectified_tiles: Vec<DownloadedXyzTile> = Vec::new();
+                    let mut rect_idx: usize = 0;
+
+                    for &(z, tx_min, tx_max, ty_min, ty_max) in &zoom_grids {
+                        for tx in tx_min..=tx_max {
+                            for ty in ty_min..=ty_max {
+                                if let Some(ref derr) = decode_fatal_err {
+                                    return Err(derr.clone());
+                                }
+                                let warped_opt = insar_gis::warp_gcj02_tiles_to_wgs84_tile_rgba(
+                                    z,
+                                    tx,
+                                    ty,
+                                    256,
+                                    |gx, gy| {
+                                        let key = (z, gx, gy);
+                                        if let Some(cached) = lru_map.get(&key).cloned() {
+                                            lru_order.retain(|k| k != &key);
+                                            lru_order.push_back(key);
+                                            return Some((cached.0, cached.1, cached.2.clone()));
+                                        }
+                                        let (raw_path, _) = raw_tile_map.get(&key)?;
+                                        let raw_bytes_res: Result<Vec<u8>, String> = {
+                                            #[cfg(unix)]
+                                            {
+                                                raw_path
+                                                    .file_name()
+                                                    .ok_or_else(|| {
+                                                        "GCJ02_RAW_READ_FAILED: invalid filename"
+                                                            .to_owned()
+                                                    })
+                                                    .and_then(|fname| {
+                                                        read_bytes_in_dir_fd_nofollow(
+                                                            stage_fd,
+                                                            fname,
+                                                            "GCJ02_RAW_READ",
+                                                        )
+                                                    })
+                                            }
+                                            #[cfg(not(unix))]
+                                            {
+                                                open_file_readonly_nofollow(raw_path, "GCJ02_RAW_READ")
+                                                    .and_then(|f| {
+                                                        read_regular_file_bytes(f, "GCJ02_RAW_READ")
+                                                    })
+                                            }
+                                        };
+                                        let raw_bytes = match raw_bytes_res {
+                                            Ok(b) => b,
+                                            Err(err) => {
+                                                if decode_fatal_err.is_none() {
+                                                    decode_fatal_err = Some(err);
+                                                }
+                                                return None;
+                                            }
+                                        };
+                                        match shared_native_engine.decode_xyz_tile_rgba_bytes(&raw_bytes) {
+                                            Ok((tw, th, rgba_vec)) => {
+                                                let entry = std::sync::Arc::new((
+                                                    tw,
+                                                    th,
+                                                    std::sync::Arc::new(rgba_vec),
+                                                ));
+                                                if lru_map.len() >= MAX_LRU_DECODED_GCJ_TILES {
+                                                    if let Some(evicted) = lru_order.pop_front() {
+                                                        lru_map.remove(&evicted);
+                                                    }
+                                                }
+                                                lru_order.push_back(key);
+                                                lru_map.insert(key, entry.clone());
+                                                Some((entry.0, entry.1, entry.2.clone()))
+                                            }
+                                            Err(err) => {
+                                                if decode_fatal_err.is_none() {
+                                                    decode_fatal_err = Some(format!(
+                                                        "GCJ02_DECODE_FAILED: {}: {err}",
+                                                        err.code().as_str()
+                                                    ));
+                                                }
+                                                None
+                                            }
+                                        }
+                                    },
+                                );
+                                if let Some(ref derr) = decode_fatal_err {
+                                    return Err(derr.clone());
+                                }
+                                let Some((rgba, tile_has_alpha)) = warped_opt else {
+                                    continue;
+                                };
+                                let png_bytes =
+                                    insar_gis::encode_rgba_png_bytes(256, 256, &rgba, tile_has_alpha)
+                                        .map_err(|e| format!("GCJ02_PNG_ENCODE_FAILED: {e}"))?;
+
+                                let stem = format!("tile_z{z}_x{tx}_y{ty}");
+                                let img_name = format!("{stem}.png");
+                                let world_name = format!("{stem}.pgw");
+                                let prj_name = format!("{stem}.prj");
+                                let img_path = out_dir.join(&img_name);
+                                let world_path = out_dir.join(&world_name);
+                                let prj_path = out_dir.join(&prj_name);
+                                let staged_img_path = stage_dir_ref.join(&img_name);
+                                let ([min_x, min_y, max_x, max_y], _) =
+                                    tile_grid_mercator_and_wgs84_bounds(tx, tx, ty, ty, z, false);
+                                let world_content = if write_sidecars {
+                                    let px_x = (max_x - min_x) / 256.0;
+                                    let px_y = -((max_y - min_y) / 256.0);
+                                    let ul_x = min_x + px_x * 0.5;
+                                    let ul_y = max_y + px_y * 0.5;
+                                    Some(format!(
+                                        "{px_x:.8}\n0.00000000\n0.00000000\n{px_y:.8}\n{ul_x:.6}\n{ul_y:.6}\n"
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let add_bytes = (png_bytes.len() as u64).saturating_add(
+                                    world_content
+                                        .as_ref()
+                                        .map_or(0, |w| (w.len() + epsg3857_prj.len()) as u64),
+                                );
+                                {
+                                    let mut q = staging_quota_mutex
+                                        .lock()
+                                        .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                                    q.reserve(add_bytes)?;
+                                }
+
+                                let write_rect_staged = |fname: &str, body: &[u8], tag: &str| -> Result<(), String> {
+                                    #[cfg(unix)]
+                                    {
+                                        atomic_write_bytes_in_dir_fd(
+                                            stage_fd,
+                                            &stage_dir_ref,
+                                            std::ffi::OsStr::new(fname),
+                                            body,
+                                            tag,
+                                        )
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        atomic_write_bytes_exclusive(
+                                            &stage_dir_ref.join(fname),
+                                            body,
+                                            tag,
+                                        )
+                                    }
+                                };
+                                write_rect_staged(&img_name, &png_bytes, "XYZ_RECT_TILE")?;
+                                staged_filenames.push(std::ffi::OsString::from(&img_name));
+                                if let Some(ref wc) = world_content {
+                                    write_rect_staged(&world_name, wc.as_bytes(), "XYZ_RECT_WORLD")?;
+                                    staged_filenames.push(std::ffi::OsString::from(&world_name));
+                                    write_rect_staged(
+                                        &prj_name,
+                                        epsg3857_prj.as_bytes(),
+                                        "XYZ_RECT_PRJ",
+                                    )?;
+                                    staged_filenames.push(std::ffi::OsString::from(&prj_name));
+                                }
+
+                                let sample_src_url = raw_tile_map
+                                    .get(&(z, tx, ty))
+                                    .map(|(_, u)| u.clone())
+                                    .unwrap_or_else(|| {
+                                        redact_tile_url_secrets(&build_tile_url(tx, ty, z))
+                                    });
+                                let layout = if tile_has_alpha {
+                                    XyzTilePixelLayout::Rgba
+                                } else {
+                                    XyzTilePixelLayout::Rgb { has_trns: false }
+                                };
+                                let png_len = png_bytes.len() as u64;
+                                let entry = json!({
+                                    "z": z,
+                                    "x": tx,
+                                    "y": ty,
+                                    "url": sample_src_url,
+                                    "fallback_zoom": Value::Null,
+                                    "subtile_quadrant": Value::Null,
+                                    "subtile_cropped": false,
+                                    "gcj02_pixel_rectified": true,
+                                    "file_path": img_path.to_string_lossy(),
+                                    "world_file": if write_sidecars {
+                                        json!(world_path.to_string_lossy())
+                                    } else {
+                                        Value::Null
+                                    },
+                                    "prj_file": if write_sidecars {
+                                        json!(prj_path.to_string_lossy())
+                                    } else {
+                                        Value::Null
+                                    },
+                                    "bytes": png_len,
+                                    "has_alpha": tile_has_alpha,
+                                    "mercator_bounds": [min_x, min_y, max_x, max_y],
+                                });
+                                rectified_tiles.push(DownloadedXyzTile {
+                                    idx: rect_idx,
+                                    z,
+                                    x: tx,
+                                    y: ty,
+                                    staged_img_path,
+                                    img_path,
+                                    tile_ext: "png".to_owned(),
+                                    pixel_layout: layout,
+                                    tile_w: 256,
+                                    tile_h: 256,
+                                    src_rect: None,
+                                    bytes: png_len,
+                                    manifest_entry: entry,
+                                });
+                                rect_idx += 1;
+                            }
+                        }
+                    }
+
+                    // Immediately unlink all `.gcj_raw_*` temporary source tiles and refund quota.
+                    let mut released_raw_bytes: u64 = 0;
+                    for (raw_path, raw_b) in raw_files_to_unlink {
+                        let unlinked = {
+                            #[cfg(unix)]
+                            {
+                                raw_path
+                                    .file_name()
+                                    .is_some_and(|fn_os| unix_dir_io::unlinkat_anchored(stage_fd, fn_os).is_ok())
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                fs::remove_file(&raw_path).is_ok()
+                            }
+                        };
+                        if unlinked {
+                            released_raw_bytes = released_raw_bytes.saturating_add(raw_b);
+                        }
+                    }
+                    if released_raw_bytes > 0 {
+                        if let Ok(mut q) = staging_quota_mutex.lock() {
+                            q.release(released_raw_bytes);
+                        }
+                    }
+
+                    Ok(rectified_tiles)
+                })();
+                tiles_sorted = match rectify_res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        cleanup_xyz_uncommitted_export(
+                            &mut staging_guard_opt,
+                            &created_out_ancestors,
+                        );
+                        return Err(err);
+                    }
+                };
+                if tiles_sorted.is_empty() {
+                    cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
+                    return Err(format!(
+                        "XYZ_TILES_ALL_FAILED: GCJ-02 像素重投影后无有效输出瓦片（{source_key}）"
+                    ));
+                }
+            }
+
             let stitch_zoom = tiles_sorted
                 .iter()
                 .map(|t| t.z)
@@ -12482,11 +13582,12 @@ pub fn execute_open_geodata_query_with_progress(
             }
 
             let failed_tiles_count = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
+            let completed_tiles_count = downloaded_tiles.len();
             on_progress(json!({
-                "phase": "done",
+                "phase": "packaging",
                 "source": source_key,
                 "zooms": target_zooms,
-                "completed_tiles": downloaded_tiles.len(),
+                "completed_tiles": completed_tiles_count,
                 "failed_tiles": failed_tiles_count,
                 "total_tiles": total_planned_tiles,
                 "total_bytes": total_bytes,
@@ -12532,7 +13633,7 @@ pub fn execute_open_geodata_query_with_progress(
                         actual_y_min,
                         actual_y_max,
                         stitch_zoom,
-                        is_gcj02,
+                        false,
                     );
                     computed_grid_wgs84_bbox = Some(grid_wgs84);
 
@@ -12564,6 +13665,12 @@ pub fn execute_open_geodata_query_with_progress(
                             &tile_vrt_entries,
                             None,
                         );
+                        {
+                            let mut q = staging_quota_mutex
+                                .lock()
+                                .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                            q.reserve(vrt_xml.len() as u64)?;
+                        }
                         #[cfg(unix)]
                         atomic_write_bytes_in_dir_fd(
                             stage_fd,
@@ -12610,8 +13717,12 @@ pub fn execute_open_geodata_query_with_progress(
                         };
                         #[cfg(not(unix))]
                         let exp_parent_dev_ino: Option<(u64, u64)> = None;
+                        let remaining_staging_quota = staging_quota_mutex
+                            .lock()
+                            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?
+                            .remaining();
                         let stitch_res = shared_native_engine
-                            .stitch_xyz_tiles_to_geotiff_anchored(
+                            .stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 &tile_files_for_stitch,
                                 actual_x_min,
                                 actual_x_max,
@@ -12624,10 +13735,17 @@ pub fn execute_open_geodata_query_with_progress(
                                 build_pyramids,
                                 stitch_fmt,
                                 exp_parent_dev_ino,
+                                Some(remaining_staging_quota),
                             )
                             .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
                         #[cfg(unix)]
                         staging.verify_pinned()?;
+                        if let Some(stitched_bytes) = stitch_res["staged_output_bytes"].as_u64() {
+                            let mut q = staging_quota_mutex
+                                .lock()
+                                .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                            q.reserve(stitched_bytes)?;
+                        }
 
                         if let Some(comp_str) = stitch_res["compression"].as_str() {
                             effective_compression_out = comp_str.to_owned();
@@ -12753,8 +13871,13 @@ pub fn execute_open_geodata_query_with_progress(
 
                     let conn = rusqlite::Connection::open_in_memory()
                         .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                    // Enforce page_size, max_page_count (128 MiB), and bounded SQLite cache BEFORE
+                    // creating tables or inserting rows so oversize DBs fail proactively.
                     conn.execute_batch(
-                        "PRAGMA journal_mode = MEMORY;
+                        "PRAGMA page_size = 4096;
+                         PRAGMA max_page_count = 32768;
+                         PRAGMA cache_size = -4096;
+                         PRAGMA journal_mode = MEMORY;
                          PRAGMA temp_store = MEMORY;
                          CREATE TABLE metadata (name text, value text);
                          CREATE UNIQUE INDEX name ON metadata (name);
@@ -12762,6 +13885,11 @@ pub fn execute_open_geodata_query_with_progress(
                          CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
                     )
                     .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
+                    let mut mbt_mem_guard = insar_gis::GlobalMemoryBudgetReservation::try_reserve(
+                        4 * 1024 * 1024,
+                        insar_gis::SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+                    )
+                    .map_err(|e| format!("MBTILES_MEM_BUDGET_EXCEEDED: {e}"))?;
 
                     let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
                     let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
@@ -12849,6 +13977,12 @@ pub fn execute_open_geodata_query_with_progress(
                                 "MBTILES_SIZE_LIMIT_EXCEEDED: accumulated tile payload exceeds {XYZ_MAX_INMEM_MBTILES_PAYLOAD_BYTES} bytes"
                             ));
                         }
+                        mbt_mem_guard
+                            .try_grow(
+                                (tile_bytes.len() as u64).saturating_add(4096),
+                                insar_gis::SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+                            )
+                            .map_err(|e| format!("MBTILES_MEM_BUDGET_EXCEEDED: {e}"))?;
                         // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
                         let max_y_idx = (1u32 << tile_z) - 1;
                         let tms_row = max_y_idx - *tile_y;
@@ -12874,6 +14008,15 @@ pub fn execute_open_geodata_query_with_progress(
                             "MBTILES_DB_SIZE_LIMIT_EXCEEDED: in-memory SQLite size ({db_bytes} bytes) exceeds {XYZ_MAX_INMEM_MBTILES_DB_BYTES} bytes"
                         ));
                     }
+                    mbt_mem_guard
+                        .try_grow(db_bytes, insar_gis::SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)
+                        .map_err(|e| format!("MBTILES_MEM_BUDGET_EXCEEDED: {e}"))?;
+                    {
+                        let mut q = staging_quota_mutex
+                            .lock()
+                            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                        q.reserve(db_bytes)?;
+                    }
                     {
                         let mbt_data = conn
                             .serialize(rusqlite::MAIN_DB)
@@ -12893,6 +14036,7 @@ pub fn execute_open_geodata_query_with_progress(
                         atomic_write_bytes_exclusive(&mbt_stage_path, &mbt_data, "XYZ_MBTILES")?;
                     }
                     drop(conn);
+                    drop(mbt_mem_guard);
                     let _ = mbt_stage_path;
                     staged_filenames.push(std::ffi::OsString::from(&mbt_name));
                     let mbt_str = mbt_final_path.to_string_lossy().to_string();
@@ -12920,10 +14064,6 @@ pub fn execute_open_geodata_query_with_progress(
                             .and_then(|t| t["file_path"].as_str().map(str::to_owned))
                     });
 
-                let gcj02_georef_corrected = is_gcj02
-                    && (write_sidecars
-                        || mosaic_tif_path_str.is_some()
-                        || mosaic_vrt_path_str.is_some());
                 let manifest_path = out_dir.join("tiles_manifest.json");
                 let mut manifest = json!({
                     "ok": !downloaded_tiles.is_empty(),
@@ -12943,11 +14083,9 @@ pub fn execute_open_geodata_query_with_progress(
                     "max_tiles_limit": max_tiles_limit,
                     "crs": "EPSG:3857",
                     "gcj02_tile_source": is_gcj02,
-                    "gcj02_offset_corrected": gcj02_georef_corrected,
-                    "gcj02_correction_mode": if gcj02_georef_corrected {
-                        Some("affine_geotransform_gcj02_to_wgs84")
-                    } else if is_gcj02 {
-                        Some("tile_selection_only_unwarped_pyramid")
+                    "gcj02_offset_corrected": is_gcj02,
+                    "gcj02_correction_mode": if is_gcj02 {
+                        Some("pixel_rectified_gcj02_to_wgs84")
                     } else {
                         None
                     },
@@ -13023,7 +14161,10 @@ pub fn execute_open_geodata_query_with_progress(
                         .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
                     let _ = &zip_stage_path;
 
-                    let mut zwriter = zip::ZipWriter::new(zfile_initial);
+                    let mut zwriter = zip::ZipWriter::new(QuotaCountingWriter::new(
+                        zfile_initial,
+                        &staging_quota_mutex,
+                    ));
                     let zopts = zip::write::SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated);
 
@@ -13126,13 +14267,21 @@ pub fn execute_open_geodata_query_with_progress(
                     zwriter
                         .write_all(manifest_pretty.as_bytes())
                         .map_err(|e| format!("ZIP_MANIFEST_WRITE_FAILED: {e}"))?;
-                    let finished_file = zwriter
+                    let finished_writer = zwriter
                         .finish()
                         .map_err(|e| format!("ZIP_FINISH_FAILED: {e}"))?;
+                    let finished_file = finished_writer.into_inner();
                     finished_file
                         .sync_all()
                         .map_err(|e| format!("ZIP_SYNC_FAILED: {e}"))?;
                     staged_filenames.push(std::ffi::OsString::from(zip_name));
+                }
+
+                {
+                    let mut q = staging_quota_mutex
+                        .lock()
+                        .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                    q.reserve(manifest_pretty.len() as u64)?;
                 }
 
                 #[cfg(unix)]
@@ -13158,6 +14307,7 @@ pub fn execute_open_geodata_query_with_progress(
                 publish_xyz_staged_batch_atomically(
                     staging,
                     &staged_filenames,
+                    Some(&staging_quota_mutex),
                     #[cfg(test)]
                     None,
                 )?;
@@ -13177,6 +14327,16 @@ pub fn execute_open_geodata_query_with_progress(
             match post_export_res {
                 Ok(m) => {
                     drop(staging_guard_opt.take());
+                    drop(staging_quota_mutex);
+                    on_progress(json!({
+                        "phase": "done",
+                        "source": source_key,
+                        "zooms": target_zooms,
+                        "completed_tiles": completed_tiles_count,
+                        "failed_tiles": failed_tiles_count,
+                        "total_tiles": total_planned_tiles,
+                        "total_bytes": total_bytes,
+                    }));
                     Ok(m)
                 }
                 Err(err) => {
@@ -30995,6 +32155,7 @@ files = [\n\
             let err = publish_xyz_staged_batch_atomically(
                 &mut sg,
                 &filenames,
+                None,
                 Some(XyzBatchTestFault::FailStageBeforeCommit(1)),
             )
             .expect_err("Phase 1 failure must fail");
@@ -31016,6 +32177,7 @@ files = [\n\
             let err = publish_xyz_staged_batch_atomically(
                 &mut sg,
                 &filenames,
+                None,
                 Some(XyzBatchTestFault::FailCommitAt(1)),
             )
             .expect_err("Phase 2 failure must roll back");
@@ -31059,6 +32221,7 @@ files = [\n\
                 let err = publish_xyz_staged_batch_atomically(
                     &mut sg,
                     &filenames,
+                    None,
                     Some(XyzBatchTestFault::FailCommitAfterExternalReplace {
                         replace_idx: 0,
                         fail_idx: 1,
@@ -31085,6 +32248,97 @@ files = [\n\
                 .map(|e| fs::read(e.path()).unwrap())
                 .collect();
             assert_eq!(kept_bak, vec![b"ORIG_EXISTING_A".to_vec()]);
+
+            // 5. Phase-1 external file creation after backup_0 must NOT be clobbered on Phase-1 rollback.
+            fs::write(&existing_a, b"ORIG_EXISTING_A_5").unwrap();
+            let sp5 = {
+                let mut sg = XyzExportStagingGuard::create_in(&out_dir).unwrap();
+                let sp = sg.stage_dir().to_path_buf();
+                fs::write(sp.join("existing_a.png"), b"NEW_A_5").unwrap();
+                fs::write(sp.join("existing_b.png"), b"NEW_B_5").unwrap();
+                fs::write(sp.join("new_c.png"), b"NEW_C_5").unwrap();
+                let err = publish_xyz_staged_batch_atomically(
+                    &mut sg,
+                    &filenames,
+                    None,
+                    Some(XyzBatchTestFault::FailPhase1AfterExternalCreate {
+                        create_idx: 0,
+                        fail_idx: 1,
+                    }),
+                )
+                .expect_err("Phase 1 rollback collision must preserve backup");
+                assert!(err.contains("保留"), "got: {err}");
+                sp
+            };
+            assert_eq!(
+                fs::read(&existing_a).unwrap(),
+                b"CONCURRENT_PHASE1_EXTERNAL_FILE_MUST_SURVIVE"
+            );
+            assert!(sp5.is_dir());
+
+            // 6. Phase-2 external creation right before move_anchored_noreplace aborts with EEXIST without overwriting.
+            fs::write(&existing_a, b"ORIG_EXISTING_A_6").unwrap();
+            fs::write(&existing_b, b"ORIG_EXISTING_B_6").unwrap();
+            let _ = fs::remove_file(&new_c);
+            let filenames_ac = vec![
+                std::ffi::OsString::from("existing_a.png"),
+                std::ffi::OsString::from("new_c.png"),
+            ];
+            {
+                let mut sg = XyzExportStagingGuard::create_in(&out_dir).unwrap();
+                let sp = sg.stage_dir().to_path_buf();
+                fs::write(sp.join("existing_a.png"), b"NEW_A_6").unwrap();
+                fs::write(sp.join("new_c.png"), b"NEW_C_6").unwrap();
+                let err = publish_xyz_staged_batch_atomically(
+                    &mut sg,
+                    &filenames_ac,
+                    None,
+                    Some(XyzBatchTestFault::FailPhase2BeforeMoveExternalCreate(1)),
+                )
+                .expect_err("Phase-2 non-replacing rename must reject external file");
+                assert!(
+                    err.contains("并发写入") || err.contains("目标文件已存在"),
+                    "got: {err}"
+                );
+            }
+            assert_eq!(fs::read(&existing_a).unwrap(), b"ORIG_EXISTING_A_6");
+            assert_eq!(
+                fs::read(&new_c).unwrap(),
+                b"CONCURRENT_PHASE2_RACE_EXTERNAL_FILE"
+            );
+
+            // 7. Phase-2 in-place same-inode modification is detected by SHA-256 and leaves modified file untouched.
+            fs::write(&existing_a, b"ORIG_EXISTING_A_7").unwrap();
+            let _ = fs::remove_file(&new_c);
+            let sp7 = {
+                let mut sg = XyzExportStagingGuard::create_in(&out_dir).unwrap();
+                let sp = sg.stage_dir().to_path_buf();
+                fs::write(sp.join("existing_a.png"), b"NEW_A_7_LONG_ORIGINAL_PAYLOAD").unwrap();
+                fs::write(sp.join("existing_b.png"), b"NEW_B_7").unwrap();
+                fs::write(sp.join("new_c.png"), b"NEW_C_7").unwrap();
+                let err = publish_xyz_staged_batch_atomically(
+                    &mut sg,
+                    &filenames,
+                    None,
+                    Some(XyzBatchTestFault::FailCommitAfterInPlaceModify {
+                        modify_idx: 0,
+                        fail_idx: 1,
+                    }),
+                )
+                .expect_err("In-place modify of committed entry must preserve backup");
+                assert!(err.contains("保留"), "got: {err}");
+                sp
+            };
+            assert!(fs::read(&existing_a)
+                .unwrap()
+                .starts_with(b"INPLACE_MODIFIED"));
+            let kept7: Vec<Vec<u8>> = fs::read_dir(&sp7)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".bak_0_"))
+                .map(|e| fs::read(e.path()).unwrap())
+                .collect();
+            assert_eq!(kept7, vec![b"ORIG_EXISTING_A_7".to_vec()]);
         }
 
         let _ = fs::remove_dir_all(&out_dir);
@@ -31096,24 +32350,26 @@ files = [\n\
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
-        // 1. GCJ-02 inverse correction shifts Hefei tile Mercator & WGS-84 bounds vs unshifted WGS-84.
-        let (wgs_merc, wgs_deg) =
-            tile_grid_mercator_and_wgs84_bounds(845, 845, 416, 416, 10, false);
-        let (gcj_merc, gcj_deg) = tile_grid_mercator_and_wgs84_bounds(845, 845, 416, 416, 10, true);
-        let dx_m = (wgs_merc[0] - gcj_merc[0]).abs();
-        let dy_m = (wgs_merc[1] - gcj_merc[1]).abs();
-        assert!(
-            dx_m > 100.0 && dx_m < 1500.0,
-            "expected ~500m longitude offset in China, got {dx_m}"
-        );
-        assert!(
-            dy_m > 50.0 && dy_m < 1500.0,
-            "expected ~200m latitude offset in China, got {dy_m}"
-        );
-        assert!((wgs_deg[0] - gcj_deg[0]).abs() > 0.001);
+        // 1. AutoNavi alias & host-parsed GCJ-02 auto-detection checks.
+        assert!(is_gcj02_tile_source("autonavi_satellite", ""));
+        assert!(is_gcj02_tile_source("autonavi_vector", ""));
+        assert!(is_gcj02_tile_source("gaode_satellite", ""));
+        assert!(is_gcj02_tile_source("amap_vector", ""));
+        assert!(is_gcj02_tile_source(
+            "custom",
+            "https://webst01.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}"
+        ));
+        assert!(is_gcj02_tile_source(
+            "custom_xyz",
+            "https://webrd02.amap.com/appmaptile?x={x}&y={y}&z={z}"
+        ));
+        assert!(!is_gcj02_tile_source("arcgis_satellite", ""));
+        assert!(!is_gcj02_tile_source(
+            "custom",
+            "https://tiles.example.org/?hint=autonavi.com&x={x}&y={y}&z={z}"
+        ));
 
-        // 2. A 512x512 Retina PNG tile must produce a `.pgw` dividing span by 512.0 (not 256.0),
-        //    and GCJ-02 export must record `gcj02_offset_corrected == true` with shifted bounds.
+        // 2. 512x512 Retina WGS-84 PNG tile must produce a `.pgw` dividing span by 512.0 (not 256.0).
         let dir = std::env::temp_dir().join(format!(
             "eostage-xyz-512px-gcj02-{}-{}",
             std::process::id(),
@@ -31147,6 +32403,7 @@ files = [\n\
         .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let png_512_srv = png_512.clone();
         let handle = std::thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -31154,13 +32411,67 @@ files = [\n\
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
-                        let _ = stream.read(&mut buf);
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_head = String::from_utf8_lossy(&buf[..n]);
+                        let path_part = req_head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        // If `/gcj/` path, dynamically stamp a white marker at `wgs84_to_gcj02(117.28, 31.86)` at Z14!
+                        let body = if path_part.starts_with("/gcj/") {
+                            let segs: Vec<&str> =
+                                path_part.trim_start_matches("/gcj/").split('/').collect();
+                            let z = segs
+                                .first()
+                                .and_then(|s| s.parse::<u32>().ok())
+                                .unwrap_or(14);
+                            let gy = segs.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                            let gx = segs
+                                .get(2)
+                                .and_then(|s| s.trim_end_matches(".png").parse::<u32>().ok())
+                                .unwrap_or(0);
+                            let n_tiles = (1u64 << z) as f64;
+                            let (glon, glat) = insar_gis::transform_coord_pair(
+                                117.28,
+                                31.86,
+                                insar_gis::LbsCoordSys::Wgs84,
+                                insar_gis::LbsCoordSys::Gcj02,
+                            );
+                            let gx_f = (glon + 180.0) / 360.0 * n_tiles;
+                            let glat_rad = glat.to_radians();
+                            let gy_f = (1.0
+                                - (glat_rad.tan() + 1.0 / glat_rad.cos()).ln()
+                                    / std::f64::consts::PI)
+                                / 2.0
+                                * n_tiles;
+                            let mut rgba = vec![0u8; 256 * 256 * 4];
+                            for p in rgba.chunks_exact_mut(4) {
+                                p[0] = 15;
+                                p[1] = 25;
+                                p[2] = 35;
+                                p[3] = 255;
+                            }
+                            if gx == gx_f.floor() as u32 && gy == gy_f.floor() as u32 {
+                                let mx =
+                                    (((gx_f - gx_f.floor()) * 256.0).floor() as usize).min(255);
+                                let my =
+                                    (((gy_f - gy_f.floor()) * 256.0).floor() as usize).min(255);
+                                let i = (my * 256 + mx) * 4;
+                                rgba[i] = 255;
+                                rgba[i + 1] = 255;
+                                rgba[i + 2] = 255;
+                            }
+                            insar_gis::encode_rgba_png_bytes(256, 256, &rgba, false).unwrap()
+                        } else {
+                            png_512_srv.clone()
+                        };
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            png_512.len()
+                            body.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes());
-                        let _ = stream.write_all(&png_512);
+                        let _ = stream.write_all(&body);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -31170,13 +32481,13 @@ files = [\n\
             }
         });
 
-        let out_dir_gcj = dir.join("out_512_gcj02");
-        let res = execute_open_geodata_query(
+        let out_dir_512 = dir.join("out_512_wgs84");
+        let res_512 = execute_open_geodata_query(
             &dir,
             &OpenGeodataQueryRequest {
                 dataset: "xyz_satellite_tiles".to_owned(),
                 code: Some(format!("http://{addr}/tile/{{z}}/{{y}}/{{x}}.png")),
-                keyword: Some("custom:10:raw:vrt:DEFLATE:nopyramids:gcj02".to_owned()),
+                keyword: Some("custom:10:raw:vrt:DEFLATE:nopyramids:wgs84".to_owned()),
                 bbox: Some([117.25, 31.83, 117.28, 31.86]),
                 lat: None,
                 lng: None,
@@ -31186,7 +32497,7 @@ files = [\n\
                 dem_product: None,
                 iso3: None,
                 year: None,
-                output_path: Some(out_dir_gcj.to_string_lossy().to_string()),
+                output_path: Some(out_dir_512.to_string_lossy().to_string()),
                 full_children: None,
                 tool_name: None,
                 tool_args: None,
@@ -31196,17 +32507,10 @@ files = [\n\
                 zooms: None,
             },
         )
-        .expect("512px GCJ-02 export");
-        stop.store(true, Ordering::Relaxed);
-        let _ = handle.join();
-
-        assert_eq!(res["gcj02_tile_source"], true);
-        assert_eq!(res["gcj02_offset_corrected"], true);
-        assert_eq!(
-            res["gcj02_correction_mode"],
-            "affine_geotransform_gcj02_to_wgs84"
-        );
-        let tile0 = &res["tiles"][0];
+        .expect("512px WGS-84 export");
+        assert_eq!(res_512["gcj02_tile_source"], false);
+        assert_eq!(res_512["gcj02_offset_corrected"], false);
+        let tile0 = &res_512["tiles"][0];
         let mb = tile0["mercator_bounds"].as_array().unwrap();
         let min_x = mb[0].as_f64().unwrap();
         let max_x = mb[2].as_f64().unwrap();
@@ -31224,6 +32528,272 @@ files = [\n\
             expected_px_x
         );
 
+        // 3. True GCJ-02 pixel rectification end-to-end into WGS-84 MBTiles (or fail-closed when runtime missing).
+        let out_dir_gcj_mbt = dir.join("out_gcj02_mbtiles");
+        let gcj_req = OpenGeodataQueryRequest {
+            dataset: "xyz_satellite_tiles".to_owned(),
+            code: Some(format!("http://{addr}/gcj/{{z}}/{{y}}/{{x}}.png")),
+            keyword: Some("custom:14:mosaic:mbtiles:DEFLATE:nopyramids:gcj02".to_owned()),
+            bbox: Some([117.279, 31.859, 117.281, 31.861]),
+            lat: None,
+            lng: None,
+            start_date: None,
+            end_date: None,
+            osm_tag: None,
+            dem_product: None,
+            iso3: None,
+            year: None,
+            output_path: Some(out_dir_gcj_mbt.to_string_lossy().to_string()),
+            full_children: None,
+            tool_name: None,
+            tool_args: None,
+            sql: None,
+            gee_params: None,
+            aoi_geojson: None,
+            zooms: None,
+        };
+        let engine = discover_native_gis_engine();
+        if engine.is_discovered() {
+            let gcj_res = execute_open_geodata_query(&dir, &gcj_req)
+                .expect("GCJ-02 pixel-rectified MBTiles export");
+            assert_eq!(gcj_res["gcj02_tile_source"], true);
+            assert_eq!(gcj_res["gcj02_offset_corrected"], true);
+            assert_eq!(
+                gcj_res["gcj02_correction_mode"],
+                "pixel_rectified_gcj02_to_wgs84"
+            );
+            let mbt_path = PathBuf::from(gcj_res["mbtiles_path"].as_str().unwrap());
+            assert!(mbt_path.is_file());
+            let conn = rusqlite::Connection::open(&mbt_path).unwrap();
+            let blob: Vec<u8> = conn
+                .query_row("SELECT tile_data FROM tiles LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let (tw, th, rgba) = engine.decode_xyz_tile_rgba_bytes(&blob).unwrap();
+            assert_eq!((tw, th), (256, 256));
+            let n_tiles = (1u64 << 14) as f64;
+            let wgs_tx_f = (117.28_f64 + 180.0) / 360.0 * n_tiles;
+            let lat_r = 31.86_f64.to_radians();
+            let wgs_ty_f = (1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI)
+                / 2.0
+                * n_tiles;
+            let exp_px = (wgs_tx_f - wgs_tx_f.floor()) * 256.0;
+            let exp_py = (wgs_ty_f - wgs_ty_f.floor()) * 256.0;
+            let mut best_lum = 0u16;
+            let mut bx = 0usize;
+            let mut by = 0usize;
+            for py in 0..256usize {
+                for px in 0..256usize {
+                    let i = (py * 256 + px) * 4;
+                    let l = u16::from(rgba[i]) + u16::from(rgba[i + 1]) + u16::from(rgba[i + 2]);
+                    if l > best_lum {
+                        best_lum = l;
+                        bx = px;
+                        by = py;
+                    }
+                }
+            }
+            let err_px = (((bx as f64 + 0.5) - exp_px).powi(2)
+                + ((by as f64 + 0.5) - exp_py).powi(2))
+            .sqrt();
+            assert!(
+                err_px <= 1.2,
+                "rectified MBTiles PNG landmark must match true WGS-84 within <=1.2px, got {err_px:.2}px"
+            );
+        } else {
+            let err = execute_open_geodata_query(&dir, &gcj_req)
+                .expect_err("GCJ-02 without native GIS runtime must fail closed");
+            assert!(
+                err.contains("GCJ02_RECTIFICATION_UNAVAILABLE"),
+                "got: {err}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_xyz_staging_quota_mbtiles_cap_and_done_phase_ordering() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1. Aggregate staging quota tracks per-export limit, global limit across concurrent guards,
+        //    QuotaCountingWriter streaming, release, and Drop cleanup.
+        let mut q1 = XyzStagingQuotaGuard::new(1024);
+        assert_eq!(q1.reserve(600).unwrap(), 600);
+        assert_eq!(q1.remaining(), 424);
+        assert!(q1.reserve(500).is_err());
+        q1.release(200);
+        assert_eq!(q1.export_used(), 400);
+        drop(q1);
+        assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 0);
+
+        let q_mutex = std::sync::Mutex::new(XyzStagingQuotaGuard::new(10));
+        let mut counting_sink = QuotaCountingWriter::new(Vec::<u8>::new(), &q_mutex);
+        counting_sink.write_all(b"123456").unwrap();
+        assert!(counting_sink.write_all(b"abcdef").is_err());
+        let inner = counting_sink.into_inner();
+        assert_eq!(inner.as_slice(), b"123456");
+
+        // 2. Proactive MBTiles `PRAGMA max_page_count` rejects oversize DB BEFORE commit/serialize.
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA max_page_count = 16;
+             CREATE TABLE t (b blob);",
+        )
+        .unwrap();
+        let huge_blob = vec![7u8; 128 * 1024];
+        let sql_err = conn
+            .execute(
+                "INSERT INTO t (b) VALUES (?1)",
+                rusqlite::params![huge_blob],
+            )
+            .expect_err("SQLite max_page_count must fail proactively before oversize insert");
+        assert!(
+            sql_err.to_string().contains("full") || sql_err.to_string().contains("database"),
+            "got: {sql_err}"
+        );
+
+        // 3. `phase: "done"` must emit AFTER publish succeeds, and NEVER emit if post-download publish fails.
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-done-phase-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let png_tile = encode_test_png_stored(2, 2, 2, None, None, &[55u8; 2 * 2 * 3]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_tile.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&png_tile);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let out_ok = dir.join("out_ok");
+        let phases_ok: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let ok_res = execute_open_geodata_query_with_progress(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!("http://{addr}/t/{{z}}/{{y}}/{{x}}.png")),
+                keyword: Some("custom:10:raw:zip:DEFLATE:nopyramids:wgs84".to_owned()),
+                bbox: Some([117.25, 31.83, 117.26, 31.84]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(out_ok.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: None,
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+            &|ev| {
+                if let Some(p) = ev["phase"].as_str() {
+                    phases_ok.lock().unwrap().push(p.to_owned());
+                }
+            },
+        )
+        .expect("zip export succeeds");
+        assert!(ok_res["zip_archive_path"].as_str().is_some());
+        let ok_phases_vec = phases_ok.into_inner().unwrap();
+        let pkg_pos = ok_phases_vec.iter().position(|p| p == "packaging").unwrap();
+        let done_pos = ok_phases_vec.iter().position(|p| p == "done").unwrap();
+        assert!(
+            done_pos > pkg_pos,
+            "phase 'done' must emit strictly after 'packaging': {ok_phases_vec:?}"
+        );
+
+        // Now force publish failure during packaging by converting `out_fail/tiles_manifest.json`
+        // into a directory as soon as `phase: "packaging"` fires -> `"done"` must NEVER be emitted!
+        let out_fail = dir.join("out_fail");
+        let phases_fail: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let fail_res = execute_open_geodata_query_with_progress(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!("http://{addr}/t/{{z}}/{{y}}/{{x}}.png")),
+                keyword: Some("custom:10:raw:zip:DEFLATE:nopyramids:wgs84".to_owned()),
+                bbox: Some([117.25, 31.83, 117.26, 31.84]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(out_fail.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: None,
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+            &|ev| {
+                if let Some(p) = ev["phase"].as_str() {
+                    phases_fail.lock().unwrap().push(p.to_owned());
+                    if p == "packaging" {
+                        let _ = fs::create_dir_all(out_fail.join("tiles_manifest.json"));
+                    }
+                }
+            },
+        );
+        assert!(fail_res.is_err(), "publish collision must fail");
+        let fail_phases_vec = phases_fail.into_inner().unwrap();
+        assert!(
+            !fail_phases_vec.iter().any(|p| p == "done"),
+            "phase 'done' must NEVER emit when publish fails: {fail_phases_vec:?}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 }

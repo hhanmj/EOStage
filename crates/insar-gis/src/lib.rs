@@ -35,8 +35,10 @@ pub use optical_clip::{
     OPTICAL_MOSAIC_MAX_SCENES,
 };
 pub use stream_ops::{
-    authorize_loopback_bridge_prefix, normalize_gdal_source_string, AuthorizedLoopbackBridgeGuard,
-    RasterPixelProbeRequest, RasterProcessRequest,
+    authorize_loopback_bridge_prefix, encode_rgba_png_bytes, normalize_gdal_source_string,
+    warp_gcj02_tiles_to_wgs84_tile_rgba, AuthorizedLoopbackBridgeGuard,
+    GlobalMemoryBudgetReservation, RasterPixelProbeRequest, RasterProcessRequest,
+    GLOBAL_PEAK_MEMORY_BUDGET_BYTES, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
 };
 pub use vector_ops::VectorProcessRequest;
 
@@ -403,10 +405,44 @@ impl NativeGisEngine {
         export_format: &str,
         expected_parent_dev_ino: Option<(u64, u64)>,
     ) -> Result<Value, NativeGisError> {
+        self.stitch_xyz_tiles_to_geotiff_anchored_with_quota(
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            expected_parent_dev_ino,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        expected_parent_dev_ino: Option<(u64, u64)>,
+        max_output_bytes: Option<u64>,
+    ) -> Result<Value, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
-        stream_ops::stitch_xyz_tiles_to_geotiff_anchored(
+        stream_ops::stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             runtime,
             tiles,
             x_min,
@@ -420,6 +456,7 @@ impl NativeGisEngine {
             build_pyramids,
             export_format,
             expected_parent_dev_ino,
+            max_output_bytes,
         )
     }
 
@@ -469,6 +506,16 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::transcode_xyz_tile_to_png_bytes(runtime, bytes)
+    }
+
+    pub fn decode_xyz_tile_rgba_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::decode_xyz_tile_rgba_bytes(runtime, bytes)
     }
 
     #[doc(hidden)]
@@ -784,6 +831,41 @@ impl LazyNativeGisEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        expected_parent_dev_ino: Option<(u64, u64)>,
+        max_output_bytes: Option<u64>,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?
+            .stitch_xyz_tiles_to_geotiff_anchored_with_quota(
+                tiles,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+                geotransform,
+                projection_wkt,
+                output_path,
+                compression,
+                build_pyramids,
+                export_format,
+                expected_parent_dev_ino,
+                max_output_bytes,
+            )
+    }
+
     pub fn crop_and_upsample_subtile(
         &self,
         tile_path: &Path,
@@ -817,6 +899,13 @@ impl LazyNativeGisEngine {
 
     pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
         self.engine()?.transcode_xyz_tile_to_png_bytes(bytes)
+    }
+
+    pub fn decode_xyz_tile_rgba_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
+        self.engine()?.decode_xyz_tile_rgba_bytes(bytes)
     }
 
     pub fn render_raster_preview_png(
