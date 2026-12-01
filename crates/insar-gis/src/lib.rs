@@ -508,16 +508,6 @@ impl NativeGisEngine {
         stream_ops::transcode_xyz_tile_to_png_bytes(runtime, bytes)
     }
 
-    pub fn decode_xyz_tile_rgba_bytes(
-        &self,
-        bytes: &[u8],
-    ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
-        let runtime = self.runtime.as_deref().ok_or_else(|| {
-            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
-        })?;
-        stream_ops::decode_xyz_tile_rgba_bytes(runtime, bytes)
-    }
-
     pub fn decode_xyz_tile_rgba_bytes_reserved(
         &self,
         bytes: &[u8],
@@ -909,13 +899,6 @@ impl LazyNativeGisEngine {
 
     pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
         self.engine()?.transcode_xyz_tile_to_png_bytes(bytes)
-    }
-
-    pub fn decode_xyz_tile_rgba_bytes(
-        &self,
-        bytes: &[u8],
-    ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
-        self.engine()?.decode_xyz_tile_rgba_bytes(bytes)
     }
 
     pub fn decode_xyz_tile_rgba_bytes_reserved(

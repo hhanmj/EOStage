@@ -1535,37 +1535,199 @@ pub const XYZ_JPEG_MAX_DIMENSION: u64 = 65_535;
 pub(crate) const EOSTAGE_TILE_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 
 static GLOBAL_XYZ_STAGED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GLOBAL_XYZ_RETAINED_RECOVERY_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_XYZ_STAGING_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static RETAINED_XYZ_RECOVERY_DIRS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn measure_recovery_dir_bytes_bounded(dir: &Path, depth: usize) -> u64 {
+    if depth > 8 {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(em) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse_or_symlink_meta(&em) {
+            continue;
+        }
+        if em.file_type().is_file() {
+            total = total.saturating_add(em.len());
+        } else if em.is_dir() {
+            total = total.saturating_add(measure_recovery_dir_bytes_bounded(&p, depth + 1));
+        }
+    }
+    total
+}
+
+fn persist_xyz_recovery_registry(registry_path: &Path, dirs: &std::collections::HashSet<PathBuf>) {
+    let mut items: Vec<String> = dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    items.sort();
+    if let Ok(payload) = serde_json::to_vec(&items) {
+        let _ = atomic_write_bytes_exclusive(registry_path, &payload, "XYZ_REC_REG");
+    }
+}
+
+fn register_xyz_recovery_dir(dir: &Path, registry_path: Option<&Path>) -> u64 {
+    if let Ok(mut dirs) = RETAINED_XYZ_RECOVERY_DIRS.lock() {
+        if let Some(rp) = registry_path {
+            if let Ok(rm) = fs::symlink_metadata(rp) {
+                if !is_reparse_or_symlink_meta(&rm) && rm.file_type().is_file() {
+                    if let Ok(bytes) = fs::read(rp) {
+                        if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                            for item in list {
+                                if !item.trim().is_empty() {
+                                    dirs.insert(PathBuf::from(item));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dirs.insert(dir.to_path_buf());
+        dirs.retain(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
+        });
+        let total = dirs
+            .iter()
+            .map(|p| measure_recovery_dir_bytes_bounded(p, 0))
+            .fold(0u64, u64::saturating_add);
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.store(total, std::sync::atomic::Ordering::Release);
+        if let Some(rp) = registry_path {
+            persist_xyz_recovery_registry(rp, &dirs);
+        }
+        total
+    } else {
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn is_xyz_or_gis_recovery_dir_name(name: &str) -> bool {
+    name.starts_with(".eostage_xyz_txn_")
+        || name.starts_with(".eostage_mosaic_stage_")
+        || name.starts_with(".eostage_subtile_stage_")
+}
+
+fn has_inner_stitch_recovery_dir(stage_dir: &Path, err_msg: &str) -> bool {
+    err_msg.contains(".eostage_mosaic_stage_")
+        || err_msg.contains(".eostage_subtile_stage_")
+        || fs::read_dir(stage_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name().to_str().is_some_and(|s| {
+                    s.starts_with(".eostage_mosaic_stage_")
+                        || s.starts_with(".eostage_subtile_stage_")
+                })
+            })
+}
+
+fn reconcile_xyz_recovery_quota(registry_path: Option<&Path>, scan_out_dir: Option<&Path>) -> u64 {
+    if let Ok(mut dirs) = RETAINED_XYZ_RECOVERY_DIRS.lock() {
+        if let Some(rp) = registry_path {
+            if let Ok(rm) = fs::symlink_metadata(rp) {
+                if !is_reparse_or_symlink_meta(&rm) && rm.file_type().is_file() {
+                    if let Ok(bytes) = fs::read(rp) {
+                        if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                            for item in list {
+                                if !item.trim().is_empty() {
+                                    dirs.insert(PathBuf::from(item));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(out_dir) = scan_out_dir {
+            if let Ok(om) = fs::symlink_metadata(out_dir) {
+                if !is_reparse_or_symlink_meta(&om) && om.is_dir() {
+                    let active_snapshot: std::collections::HashSet<PathBuf> =
+                        ACTIVE_XYZ_STAGING_DIRS
+                            .lock()
+                            .map(|s| s.clone())
+                            .unwrap_or_default();
+                    if let Ok(rd) = fs::read_dir(out_dir) {
+                        for entry in rd.flatten() {
+                            let name = entry.file_name();
+                            let name_s = name.to_string_lossy();
+                            if is_xyz_or_gis_recovery_dir_name(&name_s) {
+                                let p = entry.path();
+                                if !active_snapshot.contains(&p)
+                                    && fs::symlink_metadata(&p).is_ok_and(|m| {
+                                        !is_reparse_or_symlink_meta(&m) && m.is_dir()
+                                    })
+                                {
+                                    dirs.insert(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        dirs.retain(|p| {
+            fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
+        });
+        let total = dirs
+            .iter()
+            .map(|p| measure_recovery_dir_bytes_bounded(p, 0))
+            .fold(0u64, u64::saturating_add);
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.store(total, std::sync::atomic::Ordering::Release);
+        if let Some(rp) = registry_path {
+            persist_xyz_recovery_registry(rp, &dirs);
+        }
+        total
+    } else {
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 
 /// Tracks aggregate disk staging usage (tiles, sidecars, VRT, stitched outputs, ZIP,
-/// MBTiles, manifest, and Phase-1 backups) per export AND globally across concurrent exports.
+/// MBTiles, manifest, and Phase-1 backups) per export AND globally across concurrent exports
+/// plus durable preserved recovery directories.
 pub(crate) struct XyzStagingQuotaGuard {
     export_used: u64,
     per_export_limit: u64,
-    retained_on_disk: bool,
+    recovery_registry_path: Option<PathBuf>,
 }
 
 impl XyzStagingQuotaGuard {
+    #[cfg(test)]
     fn new(per_export_limit: u64) -> Self {
         Self {
             export_used: 0,
             per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
-            retained_on_disk: false,
+            recovery_registry_path: None,
         }
     }
 
-    fn retain_on_recovery(&mut self) {
-        self.retained_on_disk = true;
-    }
-
-    #[cfg(test)]
-    fn is_retained_on_recovery(&self) -> bool {
-        self.retained_on_disk
-    }
-
-    #[cfg(test)]
-    fn release_retained_for_test(bytes: u64) {
-        if bytes > 0 {
-            GLOBAL_XYZ_STAGED_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+    fn new_with_registry(per_export_limit: u64, recovery_registry_path: PathBuf) -> Self {
+        Self {
+            export_used: 0,
+            per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
+            recovery_registry_path: Some(recovery_registry_path),
         }
     }
 
@@ -1582,19 +1744,31 @@ impl XyzStagingQuotaGuard {
                 self.per_export_limit
             ));
         }
+        let mut reconciled_once = false;
+        let mut retained =
+            GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.load(std::sync::atomic::Ordering::Acquire);
         let mut cur = GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let Some(next_global) = cur.checked_add(bytes) else {
+            let Some(next_global) = cur.checked_add(bytes).and_then(|v| v.checked_add(retained))
+            else {
                 return Err("XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned());
             };
             if next_global > XYZ_MAX_GLOBAL_STAGING_BYTES {
+                if retained > 0 && !reconciled_once {
+                    reconciled_once = true;
+                    retained =
+                        reconcile_xyz_recovery_quota(self.recovery_registry_path.as_deref(), None);
+                    cur = GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire);
+                    continue;
+                }
                 return Err(format!(
                     "XYZ_STAGING_QUOTA_EXCEEDED: 并发导出总暂存空间超出全局上限 ({XYZ_MAX_GLOBAL_STAGING_BYTES} 字节)"
                 ));
             }
+            let next_active = cur + bytes;
             match GLOBAL_XYZ_STAGED_BYTES.compare_exchange_weak(
                 cur,
-                next_global,
+                next_active,
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             ) {
@@ -1602,7 +1776,11 @@ impl XyzStagingQuotaGuard {
                     self.export_used = next_export;
                     return Ok(self.export_used);
                 }
-                Err(actual) => cur = actual,
+                Err(actual) => {
+                    cur = actual;
+                    retained = GLOBAL_XYZ_RETAINED_RECOVERY_BYTES
+                        .load(std::sync::atomic::Ordering::Acquire);
+                }
             }
         }
     }
@@ -1618,8 +1796,12 @@ impl XyzStagingQuotaGuard {
     #[cfg(test)]
     fn remaining(&self) -> u64 {
         let per_rem = self.per_export_limit.saturating_sub(self.export_used);
-        let global_rem = XYZ_MAX_GLOBAL_STAGING_BYTES
-            .saturating_sub(GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire));
+        let used_global = GLOBAL_XYZ_STAGED_BYTES
+            .load(std::sync::atomic::Ordering::Acquire)
+            .saturating_add(
+                GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.load(std::sync::atomic::Ordering::Acquire),
+            );
+        let global_rem = XYZ_MAX_GLOBAL_STAGING_BYTES.saturating_sub(used_global);
         per_rem.min(global_rem)
     }
 
@@ -1632,11 +1814,16 @@ impl XyzStagingQuotaGuard {
     fn current_global_staged_bytes() -> u64 {
         GLOBAL_XYZ_STAGED_BYTES.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    fn current_retained_recovery_bytes() -> u64 {
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl Drop for XyzStagingQuotaGuard {
     fn drop(&mut self) {
-        if self.export_used > 0 && !self.retained_on_disk {
+        if self.export_used > 0 {
             GLOBAL_XYZ_STAGED_BYTES
                 .fetch_sub(self.export_used, std::sync::atomic::Ordering::AcqRel);
             self.export_used = 0;
@@ -5403,6 +5590,15 @@ mod unix_dir_io {
         }
     }
 
+    pub(super) fn restore_readonly_if_unchanged(fd: RawFd, orig_mode: libc::mode_t) {
+        if let Ok(st) = fstat_fd(fd) {
+            let cur_mode = (st.st_mode as libc::mode_t) & 0o7777;
+            if cur_mode == (orig_mode & !0o222) {
+                let _ = fchmod_fd(fd, orig_mode);
+            }
+        }
+    }
+
     pub(super) fn hash_file_sha256(file: &mut fs::File) -> io::Result<(u64, [u8; 32])> {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Seek};
@@ -5656,7 +5852,6 @@ fn is_macos_os_root_symlink_path(path: &Path) -> bool {
     cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
 }
 
-#[cfg(not(unix))]
 fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -6075,6 +6270,83 @@ pub(crate) fn atomic_write_bytes_exclusive(
     }
 }
 
+#[cfg(not(unix))]
+fn hash_file_sha256_path(path: &Path) -> Result<(u64, [u8; 32]), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("XYZ_HASH_STAT_FAILED: {e}"))?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
+        return Err("XYZ_HASH_NOT_REGULAR_FILE".to_owned());
+    }
+    let mut f = fs::File::open(path).map_err(|e| format!("XYZ_HASH_OPEN_FAILED: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("XYZ_HASH_READ_FAILED: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hasher.finalize().into()))
+}
+
+#[cfg(not(unix))]
+fn move_file_noreplace_non_unix(src: &Path, dst: &Path, context_tag: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
+            return Err(format!("{context_tag}: TARGET_SYMLINK_OR_DIR"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if rc != 0 {
+            return Ok(());
+        }
+        return Err(format!(
+            "{context_tag}: MOVE_NOREPLACE_FAILED: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::symlink_metadata(dst).is_ok() {
+            return Err(format!("{context_tag}: DESTINATION_ALREADY_EXISTS"));
+        }
+        fs::hard_link(src, dst)
+            .map_err(|e| format!("{context_tag}: LINK_NOREPLACE_FAILED: {e}"))?;
+        if let Err(err) = fs::remove_file(src) {
+            let _ = fs::remove_file(dst);
+            return Err(format!("{context_tag}: UNLINK_SRC_FAILED: {err}"));
+        }
+        Ok(())
+    }
+}
+
 static XYZ_TXN_STAGE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct XyzExportStagingGuard {
@@ -6083,6 +6355,7 @@ struct XyzExportStagingGuard {
     #[cfg(unix)]
     stage_name: std::ffi::OsString,
     preserve: bool,
+    recovery_registry_path: Option<PathBuf>,
     #[cfg(unix)]
     out_dir_fd: std::os::unix::io::OwnedFd,
     #[cfg(unix)]
@@ -6090,6 +6363,22 @@ struct XyzExportStagingGuard {
 }
 
 impl XyzExportStagingGuard {
+    fn register_active_stage(stage_dir: &Path) {
+        if let Ok(mut active) = ACTIVE_XYZ_STAGING_DIRS.lock() {
+            active.insert(stage_dir.to_path_buf());
+        }
+    }
+
+    fn unregister_active_stage(stage_dir: &Path) {
+        if let Ok(mut active) = ACTIVE_XYZ_STAGING_DIRS.lock() {
+            active.remove(stage_dir);
+        }
+    }
+
+    fn set_recovery_registry(&mut self, registry_path: PathBuf) {
+        self.recovery_registry_path = Some(registry_path);
+    }
+
     fn create_in(out_dir: &Path) -> Result<Self, String> {
         let pid = std::process::id();
         #[cfg(unix)]
@@ -6105,11 +6394,14 @@ impl XyzExportStagingGuard {
                         let stage_dir_fd =
                             unix_dir_io::openat_dir_nofollow(out_dir_fd.as_raw_fd(), cand_os)
                                 .map_err(|e| format!("XYZ_STAGE: OPEN_STAGE_DIR_FAILED: {e}"))?;
+                        let stage_dir = out_dir.join(&cand);
+                        Self::register_active_stage(&stage_dir);
                         return Ok(Self {
                             out_dir: out_dir.to_path_buf(),
-                            stage_dir: out_dir.join(&cand),
+                            stage_dir,
                             stage_name: cand_os.to_os_string(),
                             preserve: false,
+                            recovery_registry_path: None,
                             out_dir_fd,
                             stage_dir_fd: Some(stage_dir_fd),
                         });
@@ -6131,10 +6423,12 @@ impl XyzExportStagingGuard {
                 let stage_dir = out_dir.join(&cand);
                 match fs::create_dir(&stage_dir) {
                     Ok(()) => {
+                        Self::register_active_stage(&stage_dir);
                         return Ok(Self {
                             out_dir: out_dir.to_path_buf(),
                             stage_dir,
                             preserve: false,
+                            recovery_registry_path: None,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -6187,6 +6481,8 @@ impl XyzExportStagingGuard {
 
     fn preserve_for_recovery(&mut self) -> &Path {
         self.preserve = true;
+        Self::unregister_active_stage(&self.stage_dir);
+        register_xyz_recovery_dir(&self.stage_dir, self.recovery_registry_path.as_deref());
         &self.stage_dir
     }
 
@@ -6197,7 +6493,10 @@ impl XyzExportStagingGuard {
 
 impl Drop for XyzExportStagingGuard {
     fn drop(&mut self) {
-        if !self.preserve {
+        Self::unregister_active_stage(&self.stage_dir);
+        if self.preserve {
+            register_xyz_recovery_dir(&self.stage_dir, self.recovery_registry_path.as_deref());
+        } else {
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
@@ -6245,14 +6544,12 @@ enum XyzBatchTestFault {
 
 struct XyzCommittedEntry {
     idx: usize,
+    size: u64,
+    sha256: [u8; 32],
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(unix)]
-    size: u64,
-    #[cfg(unix)]
-    sha256: [u8; 32],
     #[cfg(unix)]
     orig_mode: libc::mode_t,
     #[cfg(unix)]
@@ -6299,20 +6596,28 @@ fn publish_xyz_staged_batch_atomically(
         }
         #[cfg(unix)]
         {
+            use std::os::unix::io::AsRawFd;
             for mut ce in committed.into_iter().rev() {
                 let idx = ce.idx;
-                let still_owns_committed =
-                    match unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]) {
-                        Ok(Some(cur_st)) => {
-                            (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
-                        }
-                        _ => false,
-                    } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                let stat_matches = match unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]) {
+                    Ok(Some(cur_st)) => {
+                        (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
+                    }
+                    _ => false,
+                };
+                let still_owns_committed = stat_matches
+                    && unix_dir_io::hash_file_sha256(&mut ce.file)
                         .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
                         .unwrap_or(false);
 
                 if let Some((_, bak_name)) = backups.iter().find(|(bi, _)| *bi == idx) {
                     if !still_owns_committed {
+                        if stat_matches {
+                            unix_dir_io::restore_readonly_if_unchanged(
+                                ce.file.as_raw_fd(),
+                                ce.orig_mode,
+                            );
+                        }
                         any_restore_failed = true;
                         continue;
                     }
@@ -6328,15 +6633,17 @@ fn publish_xyz_staged_batch_atomically(
                     )
                     .is_ok()
                     {
-                        let probe_matches = match unix_dir_io::fstatat_nofollow(src_fd, &probe_name)
-                        {
-                            Ok(Some(st)) => {
-                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                            }
-                            _ => false,
-                        } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                            .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                            .unwrap_or(false);
+                        let probe_stat_matches =
+                            match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
+                                Ok(Some(st)) => {
+                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                                }
+                                _ => false,
+                            };
+                        let probe_matches = probe_stat_matches
+                            && unix_dir_io::hash_file_sha256(&mut ce.file)
+                                .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                                .unwrap_or(false);
                         if probe_matches {
                             let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
                             if unix_dir_io::move_anchored_noreplace(
@@ -6353,6 +6660,12 @@ fn publish_xyz_staged_batch_atomically(
                                 any_restore_failed = true;
                             }
                         } else {
+                            if probe_stat_matches {
+                                unix_dir_io::restore_readonly_if_unchanged(
+                                    ce.file.as_raw_fd(),
+                                    ce.orig_mode,
+                                );
+                            }
                             let _ = unix_dir_io::move_anchored_noreplace(
                                 src_fd,
                                 &probe_name,
@@ -6363,8 +6676,12 @@ fn publish_xyz_staged_batch_atomically(
                             any_restore_failed = true;
                         }
                     } else {
-                        use std::os::unix::io::AsRawFd;
-                        let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                        if stat_matches {
+                            unix_dir_io::restore_readonly_if_unchanged(
+                                ce.file.as_raw_fd(),
+                                ce.orig_mode,
+                            );
+                        }
                         any_restore_failed = true;
                     }
                 } else if still_owns_committed {
@@ -6380,18 +6697,26 @@ fn publish_xyz_staged_batch_atomically(
                     )
                     .is_ok()
                     {
-                        let probe_matches = match unix_dir_io::fstatat_nofollow(src_fd, &probe_name)
-                        {
-                            Ok(Some(st)) => {
-                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                            }
-                            _ => false,
-                        } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                            .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                            .unwrap_or(false);
+                        let probe_stat_matches =
+                            match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
+                                Ok(Some(st)) => {
+                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                                }
+                                _ => false,
+                            };
+                        let probe_matches = probe_stat_matches
+                            && unix_dir_io::hash_file_sha256(&mut ce.file)
+                                .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                                .unwrap_or(false);
                         if probe_matches {
                             let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
                         } else {
+                            if probe_stat_matches {
+                                unix_dir_io::restore_readonly_if_unchanged(
+                                    ce.file.as_raw_fd(),
+                                    ce.orig_mode,
+                                );
+                            }
                             let _ = unix_dir_io::move_anchored_noreplace(
                                 src_fd,
                                 &probe_name,
@@ -6401,7 +6726,14 @@ fn publish_xyz_staged_batch_atomically(
                             );
                             any_restore_failed = true;
                         }
+                    } else if stat_matches {
+                        unix_dir_io::restore_readonly_if_unchanged(
+                            ce.file.as_raw_fd(),
+                            ce.orig_mode,
+                        );
                     }
+                } else if stat_matches {
+                    unix_dir_io::restore_readonly_if_unchanged(ce.file.as_raw_fd(), ce.orig_mode);
                 }
             }
             for (idx, bak_name) in backups.iter().rev() {
@@ -6423,24 +6755,68 @@ fn publish_xyz_staged_batch_atomically(
         #[cfg(not(unix))]
         {
             for ce in committed.into_iter().rev() {
-                let _ = fs::remove_file(staging.out_dir.join(&unique_names[ce.idx]));
-            }
-            for (idx, bak_name) in backups.iter().rev() {
-                let bak_p = staging.stage_dir.join(bak_name);
-                let dst_p = staging.out_dir.join(&unique_names[*idx]);
-                if fs::rename(&bak_p, &dst_p).is_err() {
-                    any_restore_failed = true;
+                let idx = ce.idx;
+                let dst_p = staging.out_dir.join(&unique_names[idx]);
+                let still_owns_committed = hash_file_sha256_path(&dst_p)
+                    .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+
+                if let Some((_, bak_name)) = backups.iter().find(|(bi, _)| *bi == idx) {
+                    if !still_owns_committed {
+                        any_restore_failed = true;
+                        continue;
+                    }
+                    let seq =
+                        XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let probe_p = staging.stage_dir.join(format!(".rb_probe_{idx}_{seq}"));
+                    if move_file_noreplace_non_unix(&dst_p, &probe_p, "XYZ_ROLLBACK").is_ok() {
+                        let probe_matches = hash_file_sha256_path(&probe_p)
+                            .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+                        if probe_matches {
+                            let _ = fs::remove_file(&probe_p);
+                            let bak_p = staging.stage_dir.join(bak_name);
+                            if move_file_noreplace_non_unix(&bak_p, &dst_p, "XYZ_ROLLBACK").is_ok()
+                            {
+                                restored_indices.insert(idx);
+                            } else {
+                                any_restore_failed = true;
+                            }
+                        } else {
+                            let _ = move_file_noreplace_non_unix(&probe_p, &dst_p, "XYZ_ROLLBACK");
+                            any_restore_failed = true;
+                        }
+                    } else {
+                        any_restore_failed = true;
+                    }
+                } else if still_owns_committed {
+                    let seq =
+                        XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let probe_p = staging.stage_dir.join(format!(".rb_probe_{idx}_{seq}"));
+                    if move_file_noreplace_non_unix(&dst_p, &probe_p, "XYZ_ROLLBACK").is_ok() {
+                        let probe_matches = hash_file_sha256_path(&probe_p)
+                            .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+                        if probe_matches {
+                            let _ = fs::remove_file(&probe_p);
+                        } else {
+                            let _ = move_file_noreplace_non_unix(&probe_p, &dst_p, "XYZ_ROLLBACK");
+                            any_restore_failed = true;
+                        }
+                    } else {
+                        any_restore_failed = true;
+                    }
                 }
             }
-            let _ = &restored_indices;
+            for (idx, bak_name) in backups.iter().rev() {
+                if !committed_indices.contains(idx) && !restored_indices.contains(idx) {
+                    let bak_p = staging.stage_dir.join(bak_name);
+                    let dst_p = staging.out_dir.join(&unique_names[*idx]);
+                    if move_file_noreplace_non_unix(&bak_p, &dst_p, "XYZ_ROLLBACK").is_err() {
+                        any_restore_failed = true;
+                    }
+                }
+            }
         }
         if any_restore_failed {
             let preserved = staging.preserve_for_recovery();
-            if let Some(q_mutex) = quota {
-                if let Ok(mut q) = q_mutex.lock() {
-                    q.retain_on_recovery();
-                }
-            }
             return format!(
                 "{orig_err}；回滚恢复原文件失败（或检测到并发替换），原文件备份已保留于 {}",
                 preserved.display()
@@ -6561,14 +6937,19 @@ fn publish_xyz_staged_batch_atomically(
                 }
                 #[cfg(not(unix))]
                 {
-                    fs::rename(
-                        staging.out_dir.join(name),
-                        staging.stage_dir.join(&bak_name),
+                    move_file_noreplace_non_unix(
+                        &staging.out_dir.join(name),
+                        &staging.stage_dir.join(&bak_name),
+                        "XYZ_COMMIT_BACKUP",
                     )
-                    .map_err(|e| format!("XYZ_COMMIT: BACKUP_FAILED: {e}"))
                 }
             };
             if let Err(err) = bak_res {
+                if let Some(q_mutex) = quota {
+                    if let Ok(mut q) = q_mutex.lock() {
+                        q.release(bak_bytes);
+                    }
+                }
                 return Err(rollback_backups_and_committed(
                     staging,
                     Vec::new(),
@@ -6576,7 +6957,57 @@ fn publish_xyz_staged_batch_atomically(
                     &err,
                 ));
             }
-            backups.push((idx, bak_name));
+            backups.push((idx, bak_name.clone()));
+            if let Some(q_mutex) = quota {
+                let actual_bak_bytes_res: Result<u64, String> = {
+                    #[cfg(unix)]
+                    {
+                        unix_dir_io::fstatat_nofollow(src_fd, &bak_name)
+                            .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))
+                            .and_then(|st_opt| {
+                                st_opt
+                                    .map(|st| st.st_size.max(0) as u64)
+                                    .ok_or_else(|| "XYZ_COMMIT_BACKUP: BACKUP_MISSING".to_owned())
+                            })
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::symlink_metadata(staging.stage_dir.join(&bak_name))
+                            .map(|m| m.len())
+                            .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))
+                    }
+                };
+                match actual_bak_bytes_res {
+                    Ok(actual_bak_bytes) => {
+                        if actual_bak_bytes > bak_bytes {
+                            let extra_res = q_mutex
+                                .lock()
+                                .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())
+                                .and_then(|mut q| q.reserve(actual_bak_bytes - bak_bytes));
+                            if let Err(err) = extra_res {
+                                return Err(rollback_backups_and_committed(
+                                    staging,
+                                    Vec::new(),
+                                    &backups,
+                                    &err,
+                                ));
+                            }
+                        } else if actual_bak_bytes < bak_bytes {
+                            if let Ok(mut q) = q_mutex.lock() {
+                                q.release(bak_bytes - actual_bak_bytes);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Err(rollback_backups_and_committed(
+                            staging,
+                            Vec::new(),
+                            &backups,
+                            &err,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -6633,6 +7064,8 @@ fn publish_xyz_staged_batch_atomically(
 
         #[cfg(unix)]
         let mut entry_opt: Option<XyzCommittedEntry> = None;
+        #[cfg(not(unix))]
+        let mut non_unix_entry_opt: Option<XyzCommittedEntry> = None;
         let move_res: Result<(), String> = if forced_err {
             Err("XYZ_COMMIT: injected phase-2 fault".to_owned())
         } else {
@@ -6672,11 +7105,13 @@ fn publish_xyz_staged_batch_atomically(
             }
             #[cfg(not(unix))]
             {
-                atomic_rename_no_symlink(
-                    &staging.stage_dir.join(name),
-                    &staging.out_dir.join(name),
-                    "XYZ_COMMIT",
-                )
+                let staged_p = staging.stage_dir.join(name);
+                let dst_p = staging.out_dir.join(name);
+                hash_file_sha256_path(&staged_p).and_then(|(size, sha256)| {
+                    move_file_noreplace_non_unix(&staged_p, &dst_p, "XYZ_COMMIT")?;
+                    non_unix_entry_opt = Some(XyzCommittedEntry { idx, size, sha256 });
+                    Ok(())
+                })
             }
         };
         if let Err(err) = move_res {
@@ -6687,7 +7122,7 @@ fn publish_xyz_staged_batch_atomically(
         #[cfg(unix)]
         committed.push(entry_opt.expect("xyz committed entry initialized"));
         #[cfg(not(unix))]
-        committed.push(XyzCommittedEntry { idx });
+        committed.push(non_unix_entry_opt.expect("xyz committed entry initialized"));
     }
 
     #[cfg(unix)]
@@ -12056,6 +12491,25 @@ pub fn execute_open_geodata_query_with_progress(
             let bbox = req
                 .bbox
                 .ok_or_else(|| "MISSING_BBOX: xyz_satellite_tiles 需要 bbox=[west, south, east, north]".to_owned())?;
+            if bbox.iter().any(|v| !v.is_finite())
+                || bbox[0] < -180.0
+                || bbox[0] > 180.0
+                || bbox[2] < -180.0
+                || bbox[2] > 180.0
+                || bbox[1] < -90.0
+                || bbox[1] > 90.0
+                || bbox[3] < -90.0
+                || bbox[3] > 90.0
+            {
+                return Err(
+                    "XYZ_INVALID_BBOX: bbox 坐标无效或超出经纬度范围 [-180..180, -90..90]".to_owned(),
+                );
+            }
+            if bbox[0] > bbox[2] {
+                return Err(
+                    "XYZ_ANTIMERIDIAN_BBOX_UNSUPPORTED: 不支持直接导出跨越国际日期变更线（west > east）的矩形范围，请拆分为东/西半球两段边界后分别导出。".to_owned(),
+                );
+            }
             let raw_spec = req
                 .keyword
                 .as_deref()
@@ -12173,12 +12627,7 @@ pub fn execute_open_geodata_query_with_progress(
             } else {
                 is_gcj02_tile_source(&source_key, &custom_url_template)
             };
-            let wgs_bbox = [
-                bbox[0].min(bbox[2]),
-                bbox[1].min(bbox[3]),
-                bbox[0].max(bbox[2]),
-                bbox[1].max(bbox[3]),
-            ];
+            let wgs_bbox = [bbox[0], bbox[1].min(bbox[3]), bbox[2], bbox[1].max(bbox[3])];
             let query_bbox = wgs_bbox;
 
             let lon_to_tile_x = |lon: f64, z: u32| -> u32 {
@@ -12584,8 +13033,14 @@ pub fn execute_open_geodata_query_with_progress(
                 std::sync::Mutex::new(Vec::new());
             let staging_guard_mutex: std::sync::Mutex<Option<XyzExportStagingGuard>> =
                 std::sync::Mutex::new(None);
-            let staging_quota_mutex: std::sync::Mutex<XyzStagingQuotaGuard> =
-                std::sync::Mutex::new(XyzStagingQuotaGuard::new(XYZ_MAX_EXPORT_STAGING_BYTES));
+            let recovery_registry_path = app_data_dir.join("xyz_recovery_registry.json");
+            let _ = reconcile_xyz_recovery_quota(Some(&recovery_registry_path), Some(&out_dir));
+            let staging_quota_mutex: std::sync::Mutex<XyzStagingQuotaGuard> = std::sync::Mutex::new(
+                XyzStagingQuotaGuard::new_with_registry(
+                    XYZ_MAX_EXPORT_STAGING_BYTES,
+                    recovery_registry_path.clone(),
+                ),
+            );
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
             let abort_reason: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -12966,7 +13421,10 @@ pub fn execute_open_geodata_query_with_progress(
                                 .unwrap_or_else(|e| e.into_inner());
                             if sg_guard.is_none() {
                                 match XyzExportStagingGuard::create_in(&out_dir) {
-                                    Ok(sg) => *sg_guard = Some(sg),
+                                    Ok(mut sg) => {
+                                        sg.set_recovery_registry(recovery_registry_path.clone());
+                                        *sg_guard = Some(sg);
+                                    }
                                     Err(err) => {
                                         *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
                                         abort_flag
@@ -13731,7 +14189,7 @@ pub fn execute_open_geodata_query_with_progress(
                                     }
                                 })
                             };
-                        let stitch_res = shared_native_engine
+                        let stitch_res = match shared_native_engine
                             .stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 &tile_files_for_stitch,
                                 actual_x_min,
@@ -13746,8 +14204,16 @@ pub fn execute_open_geodata_query_with_progress(
                                 stitch_fmt,
                                 exp_parent_dev_ino,
                                 Some(&reserve_stitch_disk_bytes),
-                            )
-                            .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
+                            ) {
+                            Ok(res) => res,
+                            Err(err) => {
+                                let err_msg = format!("{}: {err}", err.code().as_str());
+                                if has_inner_stitch_recovery_dir(&stage_dir, &err_msg) {
+                                    staging.preserve_for_recovery();
+                                }
+                                return Err(err_msg);
+                            }
+                        };
                         #[cfg(unix)]
                         staging.verify_pinned()?;
 
@@ -14344,12 +14810,12 @@ pub fn execute_open_geodata_query_with_progress(
                     Ok(m)
                 }
                 Err(err) => {
-                    if staging_guard_opt
-                        .as_ref()
-                        .is_some_and(|sg| sg.is_preserved())
-                    {
-                        if let Ok(mut q) = staging_quota_mutex.lock() {
-                            q.retain_on_recovery();
+                    if let Some(sg) = staging_guard_opt.as_ref() {
+                        if sg.is_preserved() {
+                            register_xyz_recovery_dir(
+                                sg.stage_dir(),
+                                Some(&recovery_registry_path),
+                            );
                         }
                     }
                     cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
@@ -32580,7 +33046,8 @@ files = [\n\
             let blob: Vec<u8> = conn
                 .query_row("SELECT tile_data FROM tiles LIMIT 1", [], |r| r.get(0))
                 .unwrap();
-            let (tw, th, rgba) = engine.decode_xyz_tile_rgba_bytes(&blob).unwrap();
+            let (tw, th, rgba, _mem_guard) =
+                engine.decode_xyz_tile_rgba_bytes_reserved(&blob).unwrap();
             assert_eq!((tw, th), (256, 256));
             let n_tiles = (1u64 << 14) as f64;
             let wgs_tx_f = (117.28_f64 + 180.0) / 360.0 * n_tiles;
@@ -32642,15 +33109,106 @@ files = [\n\
         drop(q1);
         assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 0);
 
-        // Retained recovery guard keeps global quota accounted for after Drop until cleanup.
-        let mut q_retained = XyzStagingQuotaGuard::new(1024);
-        assert_eq!(q_retained.reserve(512).unwrap(), 512);
-        q_retained.retain_on_recovery();
-        assert!(q_retained.is_retained_on_recovery());
-        drop(q_retained);
-        assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 512);
-        XyzStagingQuotaGuard::release_retained_for_test(512);
-        assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 0);
+        // Durable & reclaimable recovery quota persists across restart simulation and reclaims on cleanup.
+        let rec_root = std::env::temp_dir().join(format!(
+            "eostage-xyz-rec-quota-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&rec_root);
+        let rec_dir = rec_root.join(".eostage_xyz_txn_rec_test");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::write(rec_dir.join("bak.bin"), vec![9u8; 512]).unwrap();
+        let reg_path = rec_root.join("xyz_recovery_registry.json");
+        let _ = reconcile_xyz_recovery_quota(None, None);
+        assert!(register_xyz_recovery_dir(&rec_dir, Some(&reg_path)) >= 512);
+        assert!(XyzStagingQuotaGuard::current_retained_recovery_bytes() >= 512);
+        assert!(reg_path.is_file());
+        // Simulate process restart by clearing in-memory registry/counter, then reconcile from disk.
+        if let Ok(mut dirs) = RETAINED_XYZ_RECOVERY_DIRS.lock() {
+            dirs.clear();
+        }
+        GLOBAL_XYZ_RETAINED_RECOVERY_BYTES.store(0, std::sync::atomic::Ordering::Release);
+        assert!(reconcile_xyz_recovery_quota(Some(&reg_path), None) >= 512);
+        assert!(XyzStagingQuotaGuard::current_retained_recovery_bytes() >= 512);
+        // Deleting preserved recovery dir must reclaim global quota and prune persisted registry.
+        fs::remove_dir_all(&rec_dir).unwrap();
+        assert_eq!(reconcile_xyz_recovery_quota(Some(&reg_path), None), 0);
+        assert_eq!(XyzStagingQuotaGuard::current_retained_recovery_bytes(), 0);
+        assert_eq!(fs::read_to_string(&reg_path).unwrap().trim(), "[]");
+        let _ = fs::remove_dir_all(&rec_root);
+
+        // Inner `.eostage_mosaic_stage_*` recovery dir inside outer `XyzExportStagingGuard`
+        // triggers `preserve_for_recovery()` and survives outer cleanup.
+        {
+            let outer_root = std::env::temp_dir().join(format!(
+                "eostage-xyz-inner-stitch-rec-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&outer_root);
+            fs::create_dir_all(&outer_root).unwrap();
+            let mut sg_outer = XyzExportStagingGuard::create_in(&outer_root).unwrap();
+            let inner_stitch = sg_outer.stage_dir().join(".eostage_mosaic_stage_1_2");
+            fs::create_dir_all(&inner_stitch).unwrap();
+            fs::write(inner_stitch.join("bak.tif"), b"INNER_BAK").unwrap();
+            assert!(has_inner_stitch_recovery_dir(
+                sg_outer.stage_dir(),
+                "DEM_REPROJECTION_FAILED: inner restore failed"
+            ));
+            sg_outer.preserve_for_recovery();
+            let preserved_stage = sg_outer.stage_dir().to_path_buf();
+            let mut sg_opt = Some(sg_outer);
+            cleanup_xyz_uncommitted_export(&mut sg_opt, &[]);
+            assert!(
+                inner_stitch.join("bak.tif").is_file(),
+                "inner .eostage_mosaic_stage_* recovery dir must survive outer cleanup"
+            );
+            assert!(preserved_stage.is_dir());
+            let _ = fs::remove_dir_all(&outer_root);
+            let _ = reconcile_xyz_recovery_quota(None, None);
+        }
+
+        // Antimeridian-crossing bbox (`west > east`) must be rejected with zero side effects.
+        let anti_out = std::env::temp_dir().join(format!(
+            "eostage-xyz-antimeridian-reject-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&anti_out);
+        let anti_err = execute_open_geodata_query_with_progress(
+            std::env::temp_dir().as_path(),
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: None,
+                keyword: Some("arcgis_satellite:10".to_owned()),
+                bbox: Some([179.0, 10.0, -179.0, 12.0]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(anti_out.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: Some("download".to_owned()),
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+            &|_| {},
+        )
+        .expect_err("antimeridian west > east bbox must be rejected");
+        assert!(
+            anti_err.contains("XYZ_ANTIMERIDIAN_BBOX_UNSUPPORTED"),
+            "got: {anti_err}"
+        );
+        assert!(!anti_out.exists(), "rejected export must create zero dirs");
 
         // Antimeridian GCJ-02 planning wraps horizontally across 0 and 2^z - 1 without exploding.
         let anti_tiles =
