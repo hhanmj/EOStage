@@ -3694,15 +3694,61 @@ fn validate_gis_external_execute_agent_input(
     if tc_norm == "conda" && act_norm == "deliver_project" {
         return Err("GIS_EXTERNAL_INVALID_ARGS: conda 工具链不支持 deliver_project".to_owned());
     }
+    if let Some(raw_params) = input.get("params") {
+        if !raw_params.is_null() && !raw_params.is_object() {
+            return Err("GIS_EXTERNAL_INVALID_ARGS: params 必须是 JSON 对象".to_owned());
+        }
+    }
+    let mut params_map = std::collections::BTreeMap::new();
     if let Some(obj) = input.get("params").and_then(Value::as_object) {
-        for k in obj.keys() {
+        for (k, v) in obj {
             let lower_key = k.trim().to_ascii_lowercase();
             if is_forbidden_gis_external_output_param(&lower_key) {
                 return Err(format!(
                     "GIS_EXTERNAL_OUTPUT_PARAM_FORBIDDEN: 参数 '{k}' 不允许直接指定输出路径"
                 ));
             }
+            params_map.insert(k.clone(), v.clone());
         }
+    }
+    if act_norm == "run_algorithm" {
+        let alg_opt = input.get("algorithm").and_then(Value::as_str);
+        if tc_norm == "conda" {
+            let alg = alg_opt.map(str::trim).unwrap_or("");
+            if !matches!(
+                alg,
+                "package_probe"
+                    | "raster_inspect"
+                    | "raster_band_stats"
+                    | "vector_inspect"
+                    | "hdf5_inspect"
+            ) {
+                return Err(format!(
+                    "GIS_EXTERNAL_INVALID_ARGS: 不支持的 Conda 受控算子 '{alg}'"
+                ));
+            }
+        } else {
+            let _ = crate::external_gis_bridge::validate_algorithm_symbol(&tc_norm, alg_opt)?;
+        }
+        let _ = crate::external_gis_bridge::validate_param_entries(
+            &params_map,
+            matches!(tc_norm.as_str(), "qgis" | "geolibre"),
+        )?;
+    } else if act_norm == "deliver_project" {
+        let has_valid_input = input
+            .get("input_paths")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            });
+        if !has_valid_input {
+            return Err(
+                "GIS_EXTERNAL_INVALID_ARGS: deliver_project 必须提供至少一条有效的 input_paths"
+                    .to_owned(),
+            );
+        }
+        let _ = crate::external_gis_bridge::validate_param_entries(&params_map, false)?;
     }
     if let Some(raw_name) = input
         .get("output_filename")
@@ -10157,6 +10203,246 @@ data: [DONE]
         assert_eq!(
             approvals_after, 1,
             "approved geo_vector_prepare plan must persist AgentApprovalRow"
+        );
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r7_agent_rejects_missing_algorithm_and_truncated_png_zero_db() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage_r7_agent_neg_sqlite_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for plugin_id in [
+            "eostage-open-geodata-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-external-gis-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            )
+            .unwrap();
+        }
+
+        // Truncated PNG (signature + IHDR only, missing IDAT/IEND)
+        let truncated_png = root.join("truncated_source.png");
+        let mut trunc_bytes = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        trunc_bytes.extend_from_slice(&13u32.to_be_bytes());
+        trunc_bytes.extend_from_slice(b"IHDR");
+        trunc_bytes.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]);
+        trunc_bytes.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&truncated_png, &trunc_bytes).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+
+        let bad_cases: Vec<(&str, Value)> = vec![
+            (
+                "gis_external_execute",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "output_filename": "missing_alg.geojson"
+                }),
+            ),
+            (
+                "geo_vector_prepare",
+                json!({
+                    "source_path": truncated_png.to_string_lossy().to_string(),
+                    "aoi": { "north": 32.0, "south": 31.8, "east": 117.4, "west": 117.2 }
+                }),
+            ),
+        ];
+
+        for mode in [PermissionMode::ConfirmChanges, PermissionMode::AutoApprove] {
+            let session_id = host
+                .session_create(Some("r7-zero-db".to_owned()))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&session_id, Some(mode))
+                .unwrap();
+
+            for (idx, (tool_name, args)) in bad_cases.iter().enumerate() {
+                queue.lock().unwrap().push_back(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: format!("r7-direct-{idx}"),
+                        name: (*tool_name).to_owned(),
+                        arguments: args.clone(),
+                    }],
+                    ..Completion::default()
+                });
+                queue.lock().unwrap().push_back(Completion {
+                    text: r#"{"text":"rejected","claims":[]}"#.to_owned(),
+                    ..Completion::default()
+                });
+                let run_id = host
+                    .send(
+                        &session_id,
+                        "r7 invalid direct call",
+                        SendContext::default(),
+                    )
+                    .unwrap();
+                let mut completed = false;
+                for _ in 0..300 {
+                    if let Ok(detail) = host.run_open(&run_id) {
+                        if matches!(
+                            detail.run.status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted"
+                        ) {
+                            assert!(
+                                !detail
+                                    .events
+                                    .iter()
+                                    .any(|e| e.payload.to_string().contains("unknown tool")),
+                                "case {idx} hit unknown tool: {:?}",
+                                detail.events
+                            );
+                            completed = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completed, "direct bad case {idx} timed out");
+
+                queue.lock().unwrap().push_back(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: format!("r7-propose-{idx}"),
+                        name: "propose_plan".to_owned(),
+                        arguments: json!({
+                            "steps": [{
+                                "tool_id": tool_name,
+                                "label_zh": "R7非法校验用例",
+                                "input": args,
+                            }]
+                        }),
+                    }],
+                    ..Completion::default()
+                });
+                queue.lock().unwrap().push_back(Completion {
+                    text: r#"{"text":"propose rejected","claims":[]}"#.to_owned(),
+                    ..Completion::default()
+                });
+                let run_id2 = host
+                    .send(
+                        &session_id,
+                        "r7 invalid propose_plan",
+                        SendContext::default(),
+                    )
+                    .unwrap();
+                let mut completed2 = false;
+                for _ in 0..300 {
+                    if let Ok(detail) = host.run_open(&run_id2) {
+                        if matches!(
+                            detail.run.status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted"
+                        ) {
+                            assert!(
+                                !detail
+                                    .events
+                                    .iter()
+                                    .any(|e| e.payload.to_string().contains("unknown tool")),
+                                "propose case {idx} hit unknown tool: {:?}",
+                                detail.events
+                            );
+                            completed2 = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completed2, "propose bad case {idx} timed out");
+            }
+        }
+
+        assert!(queue.lock().unwrap().is_empty());
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let plans_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        let approvals_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            plans_cnt, 0,
+            "rejected inputs must persist 0 agent_plans rows"
+        );
+        assert_eq!(
+            approvals_cnt, 0,
+            "rejected inputs must persist 0 agent_approvals rows"
         );
 
         let _ = app.0.shutdown();

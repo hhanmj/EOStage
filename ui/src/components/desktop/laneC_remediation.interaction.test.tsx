@@ -3142,3 +3142,212 @@ test("[REDLINE-4] DesktopWorkbench GEE chunked download suppresses top toasts af
     window.location.hash = "";
   }
 });
+
+test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice instead of recorded task", async () => {
+  const __dir = path.dirname(fileURLToPath(import.meta.url));
+  const uiSrcDir = path.resolve(__dir, "../..");
+  const scopedSource = (modUrl: string) =>
+    fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
+      "@/lib/bridge",
+      path.resolve(uiSrcDir, "lib/bridge.ts"),
+    );
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const nisarSource: SourceDescriptor = {
+    resource_id: nisarResourceId,
+    group_id: "nisar",
+    display_name_zh: "NISAR L-Band",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+        },
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "AOI-EmptyId",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/nisar_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [nisarSource],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        const ds = String(req.dataset || "");
+        const isDownload =
+          String(req.tool_name || "") === "download" ||
+          String(req.keyword || "").includes("|download");
+        if (ds === "nisar_products" && !isDownload) {
+          return {
+            ok: true,
+            dataset: "nisar_products",
+            count: 1,
+            items: [
+              {
+                id: "NISAR_L2_PR_EMPTY_ID_001",
+                title: "NISAR_L2_PR_EMPTY_ID_001",
+                datetime: "2026-06-15T00:00:00Z",
+                product_level: "GCOV",
+                product_type: "NISAR_GCOV",
+                href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_PR_EMPTY_ID_001.h5",
+                size_bytes: 1024,
+                bbox: [117.1, 31.7, 117.3, 31.9],
+              },
+            ],
+          };
+        }
+        if (isDownload) {
+          return {
+            ok: true,
+            dataset: req.dataset,
+            target_item_id: req.osm_tag || "NISAR_L2_PR_EMPTY_ID_001",
+            downloaded_file: "/opt/eostage_test/nisar_out/NISAR_L2_PR_EMPTY_ID_001.h5",
+            downloaded_bytes: 1024,
+            task_recorded: true,
+            task_id: "   ",
+            items: [],
+          };
+        }
+        return { ok: true, items: [] };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  if (typeof HTMLElement.prototype.scrollIntoView !== "function") {
+    HTMLElement.prototype.scrollIntoView = () => {};
+  }
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+      nisarProductLevel: "GCOV",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${nisarResourceId}"])`);
+      assert.ok(el, "NISAR source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: nisarResourceId } });
+    });
+
+    await waitFor(() => {
+      assert.ok(
+        view.container.textContent?.includes("AOI-EmptyId"),
+        "AOI-EmptyId must finish loading before Search",
+      );
+    });
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false, "btn-start-search should be enabled before click");
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+
+    const rowDlBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        '[data-scene-id="NISAR_L2_PR_EMPTY_ID_001"] button[aria-label="下载"]',
+      );
+      assert.ok(btn, "NISAR row download button must mount");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(rowDlBtn);
+    });
+
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "Confirm download button must exist");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+
+    await waitFor(() => {
+      const text = view.getByTestId("manual-workbench").textContent || "";
+      assert.ok(
+        text.includes("任务记录未能保存") && text.includes("下载记录写入失败"),
+        `empty task_id with task_recorded=true must show task-record failure warning, got: ${text}`,
+      );
+    });
+    const completedBadge = view
+      .getByTestId("manual-workbench")
+      .querySelector('[data-scene-id="NISAR_L2_PR_EMPTY_ID_001"] .workbench-row-status--completed');
+    assert.ok(
+      completedBadge === null,
+      "empty task_id must NOT promote row into recorded completed state",
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});

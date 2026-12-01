@@ -177,7 +177,10 @@ pub fn rewrite_output_dir(intent: &Value, dir: &str) -> Result<Value, PlanError>
         .into_iter()
         .flatten()
         .filter_map(|step| step.get("tool_id").and_then(Value::as_str))
-        .find(|id| catalog::resolve(id).is_ok_and(|tool| tool.confirmation == "plan_confirm"));
+        .find(|id| {
+            crate::permission::is_plannable_extension_side_effect_tool(id)
+                || catalog::resolve(id).is_ok_and(|tool| tool.confirmation == "plan_confirm")
+        });
     if card_step != Some("create_task") || intent.get("card_snapshot").is_none() {
         return Err(PlanError::Invalid(
             "the card does not describe a create_task",
@@ -289,4 +292,37 @@ pub fn require_approved(
         return Err(PlanError::Expired);
     }
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_output_dir;
+    use serde_json::json;
+
+    #[test]
+    fn rewrite_output_dir_rejects_mixed_plan_owned_by_extension_tool() {
+        let mixed = json!({
+            "steps": [
+                {
+                    "tool_id": "geo_vector_prepare",
+                    "label_zh": "准备切片",
+                    "input": { "source_path": "/opt/eostage_test/in.png" }
+                },
+                {
+                    "tool_id": "create_task",
+                    "label_zh": "创建任务",
+                    "input": { "options": { "output_root": "" } }
+                }
+            ],
+            "card_snapshot": {
+                "title": "扩展方案",
+                "output_dir": "/opt/eostage_test/old",
+                "output_dir_source": "default"
+            }
+        });
+        assert!(
+            rewrite_output_dir(&mixed, "/opt/eostage_test/new").is_err(),
+            "mixed plan whose first Tier-2 owner is geo_vector_prepare must refuse create_task dir rewrite"
+        );
+    }
 }

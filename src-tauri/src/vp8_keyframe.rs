@@ -381,8 +381,9 @@ const VP8_KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
     ],
 ];
 
-pub(crate) fn validate_vp8_keyframe_payload(payload: &[u8]) -> bool {
-    let inner = || -> Option<()> {
+pub(crate) fn validate_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
+    let mut dims: Option<(u32, u32)> = None;
+    let mut inner = || -> Option<()> {
         if payload.len() <= 10 || (payload[0] & 1) != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
             return None;
         }
@@ -403,6 +404,7 @@ pub(crate) fn validate_vp8_keyframe_payload(payload: &[u8]) -> bool {
         if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
             return None;
         }
+        dims = Some((u32::from(w), u32::from(h)));
 
         let part0 = &payload[10..part0_end];
         let mut dec0 = Vp8BoolDecoder::new(part0)?;
@@ -627,7 +629,13 @@ pub(crate) fn validate_vp8_keyframe_payload(payload: &[u8]) -> bool {
 
         Some(())
     };
-    inner().is_some()
+    inner()?;
+    dims
+}
+
+#[cfg(test)]
+pub(crate) fn validate_vp8_keyframe_payload(payload: &[u8]) -> bool {
+    validate_vp8_keyframe_dimensions(payload).is_some()
 }
 
 #[cfg(test)]

@@ -3280,7 +3280,7 @@ pub(crate) fn process_raster_window(
 }
 
 #[cfg(unix)]
-mod unix_dir_io {
+pub(crate) mod unix_dir_io {
     use super::*;
     use std::io;
     use std::path::Component;
@@ -3299,7 +3299,7 @@ mod unix_dir_io {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
     }
 
-    pub(super) fn fstatat_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
+    pub(crate) fn fstatat_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
         let cname = cstr_from_os_io(name)?;
         let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
         let rc =
@@ -3322,7 +3322,7 @@ mod unix_dir_io {
         (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
     }
 
-    pub(super) fn is_reg_stat(st: &libc::stat) -> bool {
+    pub(crate) fn is_reg_stat(st: &libc::stat) -> bool {
         (st.st_mode & libc::S_IFMT) == libc::S_IFREG
     }
 
@@ -3356,7 +3356,7 @@ mod unix_dir_io {
     }
 
     #[allow(dead_code)]
-    pub(super) fn renameat_anchored(
+    pub(crate) fn renameat_anchored(
         src_dir_fd: RawFd,
         src_name: &OsStr,
         dst_dir_fd: RawFd,
@@ -3372,7 +3372,24 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn unlinkat_anchored_flags(
+    #[allow(dead_code)]
+    pub(crate) fn linkat_anchored(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+    ) -> io::Result<()> {
+        let csrc = cstr_from_os_io(src_name)?;
+        let cdst = cstr_from_os_io(dst_name)?;
+        let rc = unsafe { libc::linkat(src_dir_fd, csrc.as_ptr(), dst_dir_fd, cdst.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn unlinkat_anchored_flags(
         dir_fd: RawFd,
         name: &OsStr,
         flags: libc::c_int,
@@ -3386,7 +3403,7 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+    pub(crate) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
         unlinkat_anchored_flags(dir_fd, name, 0)
     }
 
@@ -3452,7 +3469,7 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+    pub(crate) fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
         let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
         let rc = unsafe { libc::fstat(fd, &mut st) };
         if rc == 0 {
@@ -3462,7 +3479,7 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+    pub(crate) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
             libc::openat(
@@ -3480,7 +3497,7 @@ mod unix_dir_io {
 
     /// Open a regular file non-blockingly (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`) and confirm via
     /// `fstat` that it is a regular file so FIFOs / device nodes never block or pass.
-    pub(super) fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+    pub(crate) fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
             libc::openat(
@@ -3673,7 +3690,7 @@ mod unix_dir_io {
         Ok(Some(cur_fd))
     }
 
-    pub(super) fn open_dir_anchored_nofollow(
+    pub(crate) fn open_dir_anchored_nofollow(
         dir: &Path,
         create_missing: bool,
         created_tracker: Option<&mut Vec<PathBuf>>,
@@ -3686,7 +3703,7 @@ mod unix_dir_io {
         })
     }
 
-    pub(super) fn check_target_not_symlink_or_dir_anchored(
+    pub(crate) fn check_target_not_symlink_or_dir_anchored(
         dir_fd: RawFd,
         name: &OsStr,
     ) -> Result<bool, NativeGisError> {

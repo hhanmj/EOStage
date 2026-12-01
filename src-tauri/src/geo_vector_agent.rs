@@ -319,129 +319,222 @@ pub(crate) fn validate_geo_vector_prepare_input(
         input,
         existing_job_dir.as_deref(),
     )?;
-    // Reject disguised VRT XML header before persisting approval (using O_NOFOLLOW)
-    {
-        let mut f =
-            crate::geodata_tools::open_file_readonly_nofollow(&source_path, "GEO_VECTOR_PREPARE")?;
-        let mut head = [0u8; 512];
-        let n = f.read(&mut head).unwrap_or(0);
-        let sniff = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
-        if sniff.contains("<vrtdataset") {
-            return Err("SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头".to_owned());
-        }
+    // Reject disguised VRT XML header and validate full structural integrity + band count BEFORE persisting approval
+    validate_raster_source_for_preflight(&source_path, &requested_bands)?;
+    Ok(())
+}
+
+fn validate_raster_source_for_preflight(
+    source_path: &Path,
+    requested_bands: &[u64],
+) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    const MAX_RASTER_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
+
+    let mut f =
+        crate::geodata_tools::open_file_readonly_nofollow(source_path, "GEO_VECTOR_PREPARE")?;
+    let file_len = f
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    if file_len < 8 {
+        return Err("INVALID_RASTER_SOURCE: 影像文件过小或为空".to_owned());
     }
-    if !requested_bands.is_empty() {
-        if let Some(band_count) = inspect_raster_band_count_for_preflight(&source_path)? {
-            for b in &requested_bands {
-                if *b > u64::from(band_count) {
-                    return Err(format!(
-                        "INVALID_BANDS: 波段编号 {b} 超出影像真实波段数 ({band_count})"
-                    ));
+    let mut head = [0u8; 512];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    let head_slice = &head[..n];
+    let sniff = String::from_utf8_lossy(head_slice).to_ascii_lowercase();
+    if sniff.contains("<vrtdataset") {
+        return Err("SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头".to_owned());
+    }
+
+    let ext = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let read_bounded_all = |file: &mut fs::File, cap: u64| -> Result<Vec<u8>, String> {
+        if file_len > cap {
+            return Err(format!(
+                "INVALID_RASTER_SOURCE: 文件大小 ({file_len} bytes) 超出校验上限 ({cap} bytes)"
+            ));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.take(cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+        if (buf.len() as u64) > cap {
+            return Err("INVALID_RASTER_SOURCE: 文件大小超出校验上限".to_owned());
+        }
+        Ok(buf)
+    };
+
+    let detected_bands: Option<u32> =
+        if ext == "png" || head_slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let buf = read_bounded_all(&mut f, MAX_RASTER_PREFLIGHT_BYTES)?;
+            validate_png_bytes_strict(&buf).map_err(|e| format!("INVALID_RASTER_SOURCE: {e}"))?;
+            let bands = match buf.get(25).copied().unwrap_or(255) {
+                0 | 3 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                _ => {
+                    return Err("INVALID_RASTER_SOURCE: PNG IHDR 色彩类型无效".to_owned());
                 }
+            };
+            Some(bands)
+        } else if ext == "jpg"
+            || ext == "jpeg"
+            || (head_slice.len() >= 3
+                && head_slice[0] == 0xFF
+                && head_slice[1] == 0xD8
+                && head_slice[2] == 0xFF)
+        {
+            let buf = read_bounded_all(&mut f, MAX_RASTER_PREFLIGHT_BYTES)?;
+            if !crate::geodata_tools::validate_jpeg_tile_structure(&buf) {
+                return Err("INVALID_RASTER_SOURCE: JPEG 结构损坏或被截断".to_owned());
+            }
+            let bands = inspect_jpeg_sof_bands(&buf)
+                .ok_or_else(|| "INVALID_RASTER_SOURCE: JPEG 缺少有效 SOF 帧通道信息".to_owned())?;
+            Some(bands)
+        } else if ext == "tif"
+            || ext == "tiff"
+            || head_slice.starts_with(b"II")
+            || head_slice.starts_with(b"MM")
+        {
+            f.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+            crate::geodata_tools::validate_tiff_ifd_structure_from_file(&mut f)
+                .map_err(|e| format!("INVALID_RASTER_SOURCE: {e}"))?;
+            let engine = crate::geodata_tools::discover_native_gis_engine();
+            if engine.is_discovered() {
+                let info = engine
+                    .inspect_raster_source(&source_path.to_string_lossy())
+                    .map_err(|e| format!("INVALID_RASTER_SOURCE: {e}"))?;
+                let cnt = info["metadata"]["count"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "INVALID_RASTER_SOURCE: TIFF 元数据缺少有效波段数".to_owned())?;
+                Some(cnt)
+            } else {
+                f.seek(SeekFrom::Start(0))
+                    .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+                let mut tiff_head = [0u8; 32];
+                let hn = f
+                    .read(&mut tiff_head)
+                    .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+                let cnt = inspect_tiff_samples_per_pixel(&mut f, &tiff_head[..hn], file_len)?
+                    .ok_or_else(|| "INVALID_RASTER_SOURCE: 无法解析 TIFF 波段数".to_owned())?;
+                Some(cnt)
+            }
+        } else if ext == "img" {
+            if file_len < 64 || !head_slice.starts_with(b"EHFA_HEADER_TAG") {
+                return Err("INVALID_RASTER_SOURCE: IMG 文件缺少有效 EHFA 文件头".to_owned());
+            }
+            let engine = crate::geodata_tools::discover_native_gis_engine();
+            if engine.is_discovered() {
+                let info = engine
+                    .inspect_raster_source(&source_path.to_string_lossy())
+                    .map_err(|e| format!("INVALID_RASTER_SOURCE: {e}"))?;
+                let cnt = info["metadata"]["count"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "INVALID_RASTER_SOURCE: IMG 元数据缺少有效波段数".to_owned())?;
+                Some(cnt)
+            } else {
+                None
+            }
+        } else {
+            let engine = crate::geodata_tools::discover_native_gis_engine();
+            if !engine.is_discovered() {
+                return Err("INVALID_RASTER_SOURCE: 不支持的栅格文件格式或结构损坏".to_owned());
+            }
+            let info = engine
+                .inspect_raster_source(&source_path.to_string_lossy())
+                .map_err(|e| format!("INVALID_RASTER_SOURCE: {e}"))?;
+            let cnt = info["metadata"]["count"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "INVALID_RASTER_SOURCE: 栅格元数据缺少有效波段数".to_owned())?;
+            Some(cnt)
+        };
+
+    if !requested_bands.is_empty() {
+        let band_count = detected_bands.ok_or_else(|| {
+            "INVALID_RASTER_SOURCE: 无法确认影像真实波段数，拒绝带 bands 列表的预处理".to_owned()
+        })?;
+        for b in requested_bands {
+            if *b > u64::from(band_count) {
+                return Err(format!(
+                    "INVALID_BANDS: 波段编号 {b} 超出影像真实波段数 ({band_count})"
+                ));
             }
         }
     }
     Ok(())
 }
 
-fn inspect_raster_band_count_for_preflight(source_path: &Path) -> Result<Option<u32>, String> {
-    let engine = crate::geodata_tools::discover_native_gis_engine();
-    if engine.is_discovered() {
-        if let Ok(info) = engine.inspect_raster_source(&source_path.to_string_lossy()) {
-            if let Some(cnt) = info["metadata"]["count"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0)
-            {
-                return Ok(Some(cnt));
-            }
-        }
+fn inspect_jpeg_sof_bands(jpg: &[u8]) -> Option<u32> {
+    if jpg.len() < 3 || jpg[0] != 0xFF || jpg[1] != 0xD8 || jpg[2] != 0xFF {
+        return None;
     }
-    inspect_raster_band_count_header(source_path)
+    let mut pos = 2usize;
+    while pos + 4 <= jpg.len() {
+        if jpg[pos] != 0xFF {
+            break;
+        }
+        while pos < jpg.len() && jpg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpg.len() {
+            break;
+        }
+        let marker = jpg[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            continue;
+        }
+        if pos + 2 > jpg.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([jpg[pos], jpg[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > jpg.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if seg_len >= 8 {
+                let comps = u32::from(jpg[pos + 7]);
+                if comps > 0 {
+                    return Some(comps);
+                }
+            }
+            break;
+        }
+        pos += seg_len;
+    }
+    None
 }
 
-fn inspect_raster_band_count_header(source_path: &Path) -> Result<Option<u32>, String> {
+fn inspect_tiff_samples_per_pixel(
+    f: &mut fs::File,
+    slice: &[u8],
+    file_len: u64,
+) -> Result<Option<u32>, String> {
     use std::io::{Seek, SeekFrom};
-    let mut f =
-        crate::geodata_tools::open_file_readonly_nofollow(source_path, "GEO_VECTOR_PREPARE")?;
-    let mut head = [0u8; 32];
-    let n = f
-        .read(&mut head)
-        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
-    let slice = &head[..n];
-
-    // 1. PNG IHDR color_type at byte offset 25
-    if slice.len() >= 26 && slice.starts_with(b"\x89PNG\r\n\x1a\n") && &slice[12..16] == b"IHDR" {
-        let bands = match slice[25] {
-            0 | 3 => 1,
-            2 => 3,
-            4 => 2,
-            6 => 4,
-            _ => return Ok(None),
-        };
-        return Ok(Some(bands));
-    }
-
-    // 2. JPEG SOF0/SOF2 marker num_components (bounded 256 KiB scan)
-    if slice.len() >= 3 && slice[0] == 0xFF && slice[1] == 0xD8 && slice[2] == 0xFF {
-        f.seek(SeekFrom::Start(0))
-            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut read_total = 0usize;
-        while read_total < buf.len() {
-            let chunk = f
-                .read(&mut buf[read_total..])
-                .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
-            if chunk == 0 {
-                break;
-            }
-            read_total += chunk;
-        }
-        let jpg = &buf[..read_total];
-        let mut pos = 2usize;
-        while pos + 4 <= jpg.len() {
-            if jpg[pos] != 0xFF {
-                break;
-            }
-            while pos < jpg.len() && jpg[pos] == 0xFF {
-                pos += 1;
-            }
-            if pos >= jpg.len() {
-                break;
-            }
-            let marker = jpg[pos];
-            pos += 1;
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if matches!(marker, 0xD0..=0xD8 | 0x01) {
-                continue;
-            }
-            if pos + 2 > jpg.len() {
-                break;
-            }
-            let seg_len = u16::from_be_bytes([jpg[pos], jpg[pos + 1]]) as usize;
-            if seg_len < 2 || pos + seg_len > jpg.len() {
-                break;
-            }
-            if matches!(
-                marker,
-                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-            ) {
-                if seg_len >= 8 {
-                    let comps = u32::from(jpg[pos + 7]);
-                    if comps > 0 {
-                        return Ok(Some(comps));
-                    }
-                }
-                break;
-            }
-            pos += seg_len;
-        }
-        return Ok(None);
-    }
-
-    // 3. Classic TIFF / BigTIFF SamplesPerPixel tag (0x0115), defaulting to 1 if omitted
     if slice.len() >= 8 {
         let le = match &slice[0..2] {
             b"II" => true,
@@ -470,7 +563,6 @@ fn inspect_raster_band_count_header(source_path: &Path) -> Result<Option<u32>, S
             }
         };
         let ver = r_u16(&slice[2..4]);
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if ver == 42 {
             let ifd_off = u64::from(r_u32(&slice[4..8]));
             if ifd_off >= 8 && ifd_off + 2 <= file_len {

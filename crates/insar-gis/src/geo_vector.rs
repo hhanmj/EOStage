@@ -718,9 +718,11 @@ pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
                 b"PLTE" => {
                     if saw_plte
                         || saw_idat
+                        || matches!(color_type, 0 | 4)
                         || cdata.is_empty()
                         || cdata.len() > 768
                         || cdata.len() % 3 != 0
+                        || (color_type == 3 && (cdata.len() / 3) > (1usize << bit_depth))
                     {
                         return Err("INVALID_PNG: 非法 PLTE 调色板块".to_owned());
                     }
@@ -1161,68 +1163,297 @@ pub fn validate_geo_vector_annotations_input(
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
-    reject_symlink_ancestors(path, "UNSAFE_JOB_DIR: 拒绝覆盖或经过符号链接路径写入产物")?;
-    let Some(parent) = path.parent() else {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "目标产物路径非法，拒绝写入",
+        ));
+    }
+    let Some(dst_name) = path.file_name() else {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "目标产物缺少有效文件名",
+        ));
+    };
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "目标产物缺少有效父目录",
         ));
     };
-    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 拒绝写入符号链接父目录")?;
-    fs::create_dir_all(parent).map_err(|e| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("无法创建输出目录: {e}"),
-        )
-    })?;
-    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 输出父目录包含符号链接，已拒绝写入")?;
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("artifact");
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = parent.join(format!(
-        ".{file_name}.{}.{nanos}.{seq}.tmp",
-        std::process::id()
-    ));
-    let mut handle = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| {
+
+    #[cfg(unix)]
+    {
+        use crate::stream_ops::unix_dir_io;
+        use std::ffi::OsString;
+        use std::os::unix::io::AsRawFd;
+
+        let dst_dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, None)?;
+        let dst_existed = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+        )?;
+        let file_name = dst_name.to_str().unwrap_or("artifact");
+        let pid = std::process::id();
+        let mut tmp_name: Option<OsString> = None;
+        let mut handle_opt: Option<fs::File> = None;
+        for _ in 0..16 {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let cand = OsString::from(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+            match unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), &cand) {
+                Ok(f) => {
+                    tmp_name = Some(cand);
+                    handle_opt = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        format!("独占创建临时产物失败: {e}"),
+                    ));
+                }
+            }
+        }
+        let tmp_name = tmp_name.ok_or_else(|| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                format!("独占创建临时产物失败: {e}"),
+                "独占创建临时产物重试耗尽",
             )
         })?;
-    if let Err(e) = handle.write_all(bytes).and_then(|_| handle.sync_all()) {
+        let mut handle = handle_opt.ok_or_else(|| {
+            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, "临时产物句柄缺失")
+        })?;
+
+        if let Err(e) = handle
+            .write_all(bytes)
+            .and_then(|_| handle.flush())
+            .and_then(|_| handle.sync_all())
+        {
+            drop(handle);
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("写入临时产物失败: {e}"),
+            ));
+        }
+
+        let st_handle = unix_dir_io::fstat_fd(handle.as_raw_fd()).map_err(|e| {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("读取临时产物 inode 失败: {e}"),
+            )
+        })?;
+        let exp_dev = st_handle.st_dev as u64;
+        let exp_ino = st_handle.st_ino as u64;
+
+        let backup_name: Option<OsString> = if dst_existed {
+            let mut chosen: Option<OsString> = None;
+            for _ in 0..16 {
+                let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let cand = OsString::from(format!(".{file_name}.{pid}.{seq}.bak.tmp"));
+                match unix_dir_io::linkat_anchored(
+                    dst_dir_fd.as_raw_fd(),
+                    dst_name,
+                    dst_dir_fd.as_raw_fd(),
+                    &cand,
+                ) {
+                    Ok(()) => {
+                        chosen = Some(cand);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EPERM)
+                        ) =>
+                    {
+                        let mut orig = match unix_dir_io::openat_readonly_nofollow(
+                            dst_dir_fd.as_raw_fd(),
+                            dst_name,
+                        ) {
+                            Ok(f) => f,
+                            Err(open_err) => {
+                                drop(handle);
+                                let _ = unix_dir_io::unlinkat_anchored(
+                                    dst_dir_fd.as_raw_fd(),
+                                    &tmp_name,
+                                );
+                                return Err(NativeGisError::contract(
+                                    NativeGisErrorCode::DemInvalidRaster,
+                                    format!("备份原目标产物失败: {open_err}"),
+                                ));
+                            }
+                        };
+                        let mut bak_f = match unix_dir_io::openat_exclusive_write(
+                            dst_dir_fd.as_raw_fd(),
+                            &cand,
+                        ) {
+                            Ok(f) => f,
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(ce) => {
+                                drop(handle);
+                                let _ = unix_dir_io::unlinkat_anchored(
+                                    dst_dir_fd.as_raw_fd(),
+                                    &tmp_name,
+                                );
+                                return Err(NativeGisError::contract(
+                                    NativeGisErrorCode::DemInvalidRaster,
+                                    format!("创建原目标产物备份失败: {ce}"),
+                                ));
+                            }
+                        };
+                        if let Err(cp_err) =
+                            std::io::copy(&mut orig, &mut bak_f).and_then(|_| bak_f.sync_all())
+                        {
+                            drop(bak_f);
+                            drop(handle);
+                            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &cand);
+                            let _ =
+                                unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+                            return Err(NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("写入原目标产物备份失败: {cp_err}"),
+                            ));
+                        }
+                        chosen = Some(cand);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        drop(handle);
+                        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+                        return Err(NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            format!("硬链接备份原目标产物失败: {e}"),
+                        ));
+                    }
+                }
+            }
+            chosen
+        } else {
+            None
+        };
+
+        let restore_backup = |bak: &Option<OsString>| {
+            if let Some(ref b) = bak {
+                let _ = unix_dir_io::renameat_anchored(
+                    dst_dir_fd.as_raw_fd(),
+                    b,
+                    dst_dir_fd.as_raw_fd(),
+                    dst_name,
+                );
+            } else {
+                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
+            }
+        };
+
+        if let Err(e) = unix_dir_io::renameat_anchored(
+            dst_dir_fd.as_raw_fd(),
+            &tmp_name,
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+        ) {
+            drop(handle);
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            if let Some(ref b) = backup_name {
+                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
+            }
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("原子落盘产物失败: {e}"),
+            ));
+        }
+
+        match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
+            Ok(Some(st))
+                if unix_dir_io::is_reg_stat(&st)
+                    && st.st_dev as u64 == exp_dev
+                    && st.st_ino as u64 == exp_ino => {}
+            _ => {
+                restore_backup(&backup_name);
+                drop(handle);
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "原子替换后检测到目标文件 inode 不一致",
+                ));
+            }
+        }
+
+        if let Some(ref b) = backup_name {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
+        }
         drop(handle);
-        let _ = fs::remove_file(&tmp);
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("写入临时产物失败: {e}"),
-        ));
+        let _ = unsafe { libc::fsync(dst_dir_fd.as_raw_fd()) };
+        Ok(())
     }
-    drop(handle);
-    if is_symlink_path(path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "原子替换前检测到目标路径已变为符号链接",
+
+    #[cfg(not(unix))]
+    {
+        reject_symlink_ancestors(path, "UNSAFE_JOB_DIR: 拒绝覆盖或经过符号链接路径写入产物")?;
+        reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 拒绝写入符号链接父目录")?;
+        fs::create_dir_all(parent).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法创建输出目录: {e}"),
+            )
+        })?;
+        reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 输出父目录包含符号链接，已拒绝写入")?;
+        let file_name = dst_name.to_str().unwrap_or("artifact");
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = parent.join(format!(
+            ".{file_name}.{}.{nanos}.{seq}.tmp",
+            std::process::id()
         ));
+        let mut handle = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| {
+                NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("独占创建临时产物失败: {e}"),
+                )
+            })?;
+        if let Err(e) = handle
+            .write_all(bytes)
+            .and_then(|_| handle.flush())
+            .and_then(|_| handle.sync_all())
+        {
+            drop(handle);
+            let _ = fs::remove_file(&tmp);
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("写入临时产物失败: {e}"),
+            ));
+        }
+        drop(handle);
+        if is_symlink_path(path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "原子替换前检测到目标路径已变为符号链接",
+            ));
+        }
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("原子落盘产物失败: {e}"),
+            )
+        })?;
+        Ok(())
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("原子落盘产物失败: {e}"),
-        )
-    })?;
-    Ok(())
 }
 
 fn c_path(path: &Path) -> Result<CString, NativeGisError> {
@@ -5449,6 +5680,54 @@ mod tests {
             assert!(!real_base.join("nested").exists());
             assert!(load_geo_vector_job_meta(&nested_job).is_err());
         }
+
+        // 6. R7 Major 1: anchored write_file_atomic replaces cleanly with zero temp remnants and rejects grayscale PLTE PNG
+        let overwrite_p = clean_job.join("anchored_replace.txt");
+        write_file_atomic(&overwrite_p, b"first_v1").unwrap();
+        write_file_atomic(&overwrite_p, b"second_v2").unwrap();
+        assert_eq!(fs::read(&overwrite_p).unwrap(), b"second_v2");
+        let left_tmps: Vec<_> = fs::read_dir(&clean_job)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("anchored_replace.txt."))
+            .collect();
+        assert!(
+            left_tmps.is_empty(),
+            "leftover tmp/bak files: {left_tmps:?}"
+        );
+
+        let make_png_chunk = |ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            use flate2::Crc;
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(payload);
+            let mut crc = Crc::new();
+            crc.update(ctype);
+            crc.update(payload);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+            out
+        };
+        let zlib_1x1_gray = {
+            use flate2::{write::ZlibEncoder, Compression};
+            use std::io::Write;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&[0, 128]).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut gray_plte_png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        gray_plte_png.extend_from_slice(&make_png_chunk(
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0],
+        ));
+        gray_plte_png.extend_from_slice(&make_png_chunk(b"PLTE", &[1, 2, 3]));
+        gray_plte_png.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_gray));
+        gray_plte_png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert!(
+            validate_png_bytes_strict(&gray_plte_png).is_err(),
+            "grayscale color_type=0 with PLTE chunk must be rejected"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

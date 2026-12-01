@@ -1,10 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+#[cfg(test)]
+use std::fs;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static GEOTIFF_PART_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const CHUNK_TILE_MAX_PX: u32 = 512;
 pub const AUTO_CHUNK_CONFIRM_THRESHOLD: u32 = 9;
@@ -534,90 +531,21 @@ pub fn write_geotiff_f32_epsg4326(
             "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝包含路径穿越(..)或缺少文件名的目标路径".to_owned(),
         );
     }
-    crate::geodata_tools::preflight_safe_output_file(out_path, "UNSAFE_GEOTIFF_OUTPUT_PATH")?;
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("CREATE_GEOTIFF_DIR_FAILED: {e}"))?;
-        }
-    }
-    let part_seq = GEOTIFF_PART_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let part_path = out_path.with_extension(format!("tif.part-{}-{part_seq}", std::process::id()));
-    let mut part_opts = OpenOptions::new();
-    part_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        part_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut part_file = part_opts
-        .open(&part_path)
-        .map_err(|e| format!("WRITE_GEOTIFF_PART_FAILED: {e}"))?;
-    if let Err(e) = part_file.write_all(&out).and_then(|_| part_file.sync_all()) {
-        drop(part_file);
-        let _ = fs::remove_file(&part_path);
-        return Err(format!("WRITE_GEOTIFF_PART_FAILED: {e}"));
-    }
-    let expected_dev_ino = crate::geodata_tools::file_dev_ino(&part_file);
-    #[cfg(not(unix))]
-    drop(part_file);
-
-    match fs::hard_link(&part_path, out_path) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                let check_res =
-                    crate::geodata_tools::open_file_readonly_nofollow(out_path, "PROMOTE_GEOTIFF")
-                        .map(|f| crate::geodata_tools::file_dev_ino(&f));
-                match check_res {
-                    Ok(actual_dev_ino) if actual_dev_ino == expected_dev_ino => {}
-                    _ => {
-                        let _ = fs::remove_file(out_path);
-                        let _ = fs::remove_file(&part_path);
-                        return Err(
-                            "PROMOTE_GEOTIFF_INODE_MISMATCH: 目标文件在硬链接校验期间被替换"
-                                .to_owned(),
-                        );
-                    }
-                }
-            }
-            let _ = fs::remove_file(&part_path);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
+    crate::geodata_tools::write_bytes_exclusive_anchored_no_overwrite(
+        out_path,
+        &out,
+        "UNSAFE_GEOTIFF_OUTPUT_PATH",
+    )
+    .map_err(|e| {
+        if e.contains("TARGET_ALREADY_EXISTS") || e.contains("目标文件已存在") {
+            format!(
                 "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
                 out_path.display()
-            ));
+            )
+        } else {
+            e
         }
-        Err(_) => {
-            let _ = fs::remove_file(&part_path);
-            let mut excl_opts = OpenOptions::new();
-            excl_opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                excl_opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut excl_file = excl_opts.open(out_path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
-                        out_path.display()
-                    )
-                } else {
-                    format!("PROMOTE_GEOTIFF_FAILED: {e}")
-                }
-            })?;
-            excl_file.write_all(&out).map_err(|e| {
-                let _ = fs::remove_file(out_path);
-                format!("PROMOTE_GEOTIFF_FAILED: {e}")
-            })?;
-            excl_file.sync_all().map_err(|e| {
-                let _ = fs::remove_file(out_path);
-                format!("PROMOTE_GEOTIFF_FAILED: {e}")
-            })?;
-        }
-    }
+    })?;
 
     Ok(out.len() as u64)
 }
@@ -729,6 +657,22 @@ mod tests {
             !real_dir.join("nested").exists(),
             "rejected write must create zero nested dirs on disk"
         );
+
+        let existing = real_dir.join("existing.tif");
+        fs::write(&existing, b"EXISTING_GEOTIFF_SENTINEL").unwrap();
+        let exist_err =
+            write_geotiff_f32_epsg4326(&existing, 1, 1, 1, [0.0, 0.0, 1.0, 1.0], &[1.0])
+                .expect_err("existing GeoTIFF must not be overwritten");
+        assert!(
+            exist_err.contains("GEOTIFF_TARGET_ALREADY_EXISTS"),
+            "unexpected overwrite error: {exist_err}"
+        );
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            b"EXISTING_GEOTIFF_SENTINEL",
+            "existing GeoTIFF bytes must remain intact"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -4006,7 +4006,10 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
     };
 
     let mut offset = 8usize;
+    let mut saw_ihdr = false;
     let mut saw_plte = false;
+    let mut saw_idat = false;
+    let mut idat_closed = false;
     let mut saw_iend = false;
     let mut idat_spans: Vec<(usize, usize)> = Vec::new();
     let mut total_idat_bytes: usize = 0;
@@ -4043,12 +4046,27 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
         if crc.sum() != expected_crc {
             return false;
         }
-        if ctype == b"PLTE" {
+        if ctype == b"IHDR" {
+            if saw_ihdr || offset != 8 || chunk_len != 13 {
+                return false;
+            }
+            saw_ihdr = true;
+        } else if ctype == b"PLTE" {
+            if !saw_ihdr || saw_plte || saw_idat || matches!(color_type, 0 | 4) {
+                return false;
+            }
             if chunk_len < 3 || chunk_len > 768 || chunk_len % 3 != 0 {
+                return false;
+            }
+            if color_type == 3 && (chunk_len / 3) > (1usize << bit_depth) {
                 return false;
             }
             saw_plte = true;
         } else if ctype == b"IDAT" {
+            if !saw_ihdr || idat_closed || (color_type == 3 && !saw_plte) {
+                return false;
+            }
+            saw_idat = true;
             total_idat_bytes = total_idat_bytes.saturating_add(chunk_len);
             if total_idat_bytes > 16 * 1024 * 1024 {
                 return false;
@@ -4057,16 +4075,29 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
                 idat_spans.push((len_end, data_end));
             }
         } else if ctype == b"IEND" {
-            if chunk_len != 0 {
+            if !saw_ihdr || !saw_idat || chunk_len != 0 || next_off != bytes.len() {
                 return false;
             }
             saw_iend = true;
+            offset = next_off;
             break;
+        } else {
+            if !saw_ihdr {
+                return false;
+            }
+            if saw_idat {
+                idat_closed = true;
+            }
         }
         offset = next_off;
     }
 
-    if !saw_iend || total_idat_bytes == 0 || idat_spans.is_empty() || (color_type == 3 && !saw_plte)
+    if !saw_ihdr
+        || !saw_iend
+        || offset != bytes.len()
+        || total_idat_bytes == 0
+        || idat_spans.is_empty()
+        || (color_type == 3 && !saw_plte)
     {
         return false;
     }
@@ -4248,7 +4279,7 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
         && pass_idx + 1 == passes.len()
 }
 
-fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
+pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
     if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
         return false;
     }
@@ -4397,18 +4428,19 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         return false;
     }
 
-    let validate_vp8_payload =
-        |payload: &[u8]| -> bool { crate::vp8_keyframe::validate_vp8_keyframe_payload(payload) };
-    let validate_vp8l_payload = |payload: &[u8]| -> bool {
+    let validate_vp8_payload = |payload: &[u8]| -> Option<(u32, u32)> {
+        crate::vp8_keyframe::validate_vp8_keyframe_dimensions(payload)
+    };
+    let validate_vp8l_payload = |payload: &[u8]| -> Option<(u32, u32)> {
         if payload.len() <= 5 || payload[0] != 0x2F {
-            return false;
+            return None;
         }
         let packed = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
         let w = (packed & 0x3FFF) + 1;
         let h = ((packed >> 14) & 0x3FFF) + 1;
         let version = (packed >> 29) & 0x07;
         if version != 0 || w > 16_384 || h > 16_384 {
-            return false;
+            return None;
         }
 
         struct BitReader<'a> {
@@ -4935,11 +4967,22 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             byte_pos: 0,
             bit_pos: 0,
         };
-        validate_vp8l_image_stream(&mut br, w as usize, h as usize, true, false, 0).is_some()
+        validate_vp8l_image_stream(&mut br, w as usize, h as usize, true, false, 0).map(|_| (w, h))
     };
 
     let mut offset = 12usize;
     let mut first_chunk = true;
+    let mut is_extended_vp8x = false;
+    let mut expected_canvas: Option<(u32, u32)> = None;
+    let mut has_alpha_flag = false;
+    let mut has_icc_flag = false;
+    let mut has_exif_flag = false;
+    let mut has_xmp_flag = false;
+    let mut saw_alpha = false;
+    let mut saw_iccp = false;
+    let mut saw_exif = false;
+    let mut saw_xmp = false;
+    let mut saw_vp8l = false;
     let mut saw_image_bitstream = false;
     while let Some(hdr_end) = offset.checked_add(8) {
         if hdr_end > riff_end {
@@ -4958,21 +5001,33 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         if data_end > riff_end {
             return false;
         }
+        let pad = chunk_len & 1;
+        let Some(next_off) = data_end.checked_add(pad) else {
+            return false;
+        };
+        if next_off > riff_end {
+            return false;
+        }
         let payload = &bytes[hdr_end..data_end];
         if first_chunk {
             first_chunk = false;
             if tag == b"VP8 " {
-                if !validate_vp8_payload(payload) {
+                if validate_vp8_payload(payload).is_none() || next_off != riff_end {
                     return false;
                 }
-                saw_image_bitstream = true;
+                return true;
             } else if tag == b"VP8L" {
-                if !validate_vp8l_payload(payload) {
+                if validate_vp8l_payload(payload).is_none() || next_off != riff_end {
                     return false;
                 }
-                saw_image_bitstream = true;
+                return true;
             } else if tag == b"VP8X" {
                 if chunk_len != 10 {
+                    return false;
+                }
+                let flags = payload[0];
+                // Reject reserved bits (0xC1) and Animation flag (0x02) since static tiles do not allow ANIM/ANMF.
+                if (flags & 0b1100_0011) != 0 || payload[1..4] != [0, 0, 0] {
                     return false;
                 }
                 let canvas_w = (u32::from_le_bytes([payload[4], payload[5], payload[6], 0])) + 1;
@@ -4980,23 +5035,75 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 if canvas_w == 0 || canvas_h == 0 || canvas_w > 16_384 || canvas_h > 16_384 {
                     return false;
                 }
+                is_extended_vp8x = true;
+                expected_canvas = Some((canvas_w, canvas_h));
+                has_icc_flag = (flags & 0x20) != 0;
+                has_alpha_flag = (flags & 0x10) != 0;
+                has_exif_flag = (flags & 0x08) != 0;
+                has_xmp_flag = (flags & 0x04) != 0;
             } else {
                 return false;
             }
-        } else if tag == b"VP8 " {
-            if !validate_vp8_payload(payload) {
+        } else {
+            if !is_extended_vp8x {
                 return false;
             }
-            saw_image_bitstream = true;
-        } else if tag == b"VP8L" {
-            if !validate_vp8l_payload(payload) {
+            if tag == b"VP8X" {
+                return false;
+            } else if tag == b"ICCP" {
+                if !has_icc_flag || saw_iccp || saw_image_bitstream || saw_alpha || chunk_len == 0 {
+                    return false;
+                }
+                saw_iccp = true;
+            } else if tag == b"ALPH" {
+                if !has_alpha_flag || saw_alpha || saw_image_bitstream || chunk_len == 0 {
+                    return false;
+                }
+                saw_alpha = true;
+            } else if tag == b"VP8 " {
+                if saw_image_bitstream {
+                    return false;
+                }
+                let Some(dims) = validate_vp8_payload(payload) else {
+                    return false;
+                };
+                if expected_canvas != Some(dims) {
+                    return false;
+                }
+                saw_image_bitstream = true;
+            } else if tag == b"VP8L" {
+                if saw_image_bitstream || saw_alpha {
+                    return false;
+                }
+                let Some(dims) = validate_vp8l_payload(payload) else {
+                    return false;
+                };
+                if expected_canvas != Some(dims) {
+                    return false;
+                }
+                saw_vp8l = true;
+                saw_image_bitstream = true;
+            } else if tag == b"EXIF" {
+                if !has_exif_flag || saw_exif || !saw_image_bitstream || chunk_len == 0 {
+                    return false;
+                }
+                saw_exif = true;
+            } else if tag == b"XMP " {
+                if !has_xmp_flag || saw_xmp || !saw_image_bitstream || chunk_len == 0 {
+                    return false;
+                }
+                saw_xmp = true;
+            } else {
                 return false;
             }
-            saw_image_bitstream = true;
         }
-        let next_off = data_end.saturating_add(chunk_len & 1);
-        if next_off >= riff_end {
-            return saw_image_bitstream && (next_off == riff_end || data_end == riff_end);
+        if next_off == riff_end {
+            return saw_image_bitstream
+                && (!is_extended_vp8x
+                    || ((!has_alpha_flag || saw_alpha || saw_vp8l)
+                        && (!has_icc_flag || saw_iccp)
+                        && (!has_exif_flag || saw_exif)
+                        && (!has_xmp_flag || saw_xmp)));
         }
         offset = next_off;
     }
@@ -7921,6 +8028,22 @@ mod unix_dir_io {
         }
     }
 
+    pub(super) fn linkat_anchored(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+    ) -> io::Result<()> {
+        let csrc = cstr_from_os_io(src_name)?;
+        let cdst = cstr_from_os_io(dst_name)?;
+        let rc = unsafe { libc::linkat(src_dir_fd, csrc.as_ptr(), dst_dir_fd, cdst.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::fstat(fd, &mut st) };
@@ -8634,22 +8757,26 @@ pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
     }
 }
 
-pub(crate) fn atomic_replace_file(
-    tmp: &Path,
-    dest: &Path,
-    context_tag: &str,
-) -> Result<(), String> {
-    atomic_replace_verified_file(tmp, dest, None, context_tag)
-}
-
 pub(crate) fn atomic_replace_verified_file(
     tmp: &Path,
     dest: &Path,
     expected_dev_ino: Option<(u64, u64)>,
     context_tag: &str,
 ) -> Result<(), String> {
+    atomic_replace_verified_file_inner(tmp, dest, expected_dev_ino, context_tag, None)
+}
+
+fn atomic_replace_verified_file_inner(
+    tmp: &Path,
+    dest: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    context_tag: &str,
+    before_rename_hook: Option<&mut dyn FnMut() -> Result<(), String>>,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
+        use std::ffi::OsString;
+        use std::io;
         use std::os::unix::io::AsRawFd;
         let src_name = match tmp.file_name() {
             Some(n) => n,
@@ -8692,7 +8819,7 @@ pub(crate) fn atomic_replace_verified_file(
         if let Some((exp_dev, exp_ino)) = expected_dev_ino {
             match unix_dir_io::fstatat_nofollow(src_dir_fd.as_raw_fd(), src_name) {
                 Ok(Some(st)) => {
-                    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                    let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
                     let actual_ino = st.st_ino as u64;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
@@ -8714,38 +8841,326 @@ pub(crate) fn atomic_replace_verified_file(
             let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
             return Err(err);
         }
+
+        let backup_name: Option<OsString> =
+            match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
+                Ok(None) => None,
+                Ok(Some(st)) => {
+                    if !unix_dir_io::is_reg_stat(&st) {
+                        let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+                        return Err(format!("{context_tag}: DEST_NOT_REGULAR_FILE"));
+                    }
+                    let pid = std::process::id();
+                    let mut chosen: Option<OsString> = None;
+                    for _ in 0..16 {
+                        let seq =
+                            XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let cand = OsString::from(format!(".eostage_bak_{pid}_{seq}.tmp"));
+                        match unix_dir_io::linkat_anchored(
+                            dst_dir_fd.as_raw_fd(),
+                            dst_name,
+                            dst_dir_fd.as_raw_fd(),
+                            &cand,
+                        ) {
+                            Ok(()) => {
+                                chosen = Some(cand);
+                                break;
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(err)
+                                if matches!(
+                                    err.raw_os_error(),
+                                    Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EPERM)
+                                ) =>
+                            {
+                                let mut orig = match unix_dir_io::openat_readonly_nofollow(
+                                    dst_dir_fd.as_raw_fd(),
+                                    dst_name,
+                                ) {
+                                    Ok(f) => f,
+                                    Err(open_err) => {
+                                        let _ = unix_dir_io::unlinkat_anchored(
+                                            src_dir_fd.as_raw_fd(),
+                                            src_name,
+                                        );
+                                        return Err(format!(
+                                            "{context_tag}: BACKUP_OPEN_DEST_FAILED: {open_err}"
+                                        ));
+                                    }
+                                };
+                                let mut bak_f = match unix_dir_io::openat_exclusive_write(
+                                    dst_dir_fd.as_raw_fd(),
+                                    &cand,
+                                ) {
+                                    Ok(f) => f,
+                                    Err(create_err)
+                                        if create_err.kind() == io::ErrorKind::AlreadyExists =>
+                                    {
+                                        continue
+                                    }
+                                    Err(create_err) => {
+                                        let _ = unix_dir_io::unlinkat_anchored(
+                                            src_dir_fd.as_raw_fd(),
+                                            src_name,
+                                        );
+                                        return Err(format!(
+                                            "{context_tag}: BACKUP_CREATE_FAILED: {create_err}"
+                                        ));
+                                    }
+                                };
+                                if let Err(cp_err) =
+                                    io::copy(&mut orig, &mut bak_f).and_then(|_| bak_f.sync_all())
+                                {
+                                    drop(bak_f);
+                                    let _ = unix_dir_io::unlinkat_anchored(
+                                        dst_dir_fd.as_raw_fd(),
+                                        &cand,
+                                    );
+                                    let _ = unix_dir_io::unlinkat_anchored(
+                                        src_dir_fd.as_raw_fd(),
+                                        src_name,
+                                    );
+                                    return Err(format!(
+                                        "{context_tag}: BACKUP_COPY_FAILED: {cp_err}"
+                                    ));
+                                }
+                                chosen = Some(cand);
+                                break;
+                            }
+                            Err(err) => {
+                                let _ = unix_dir_io::unlinkat_anchored(
+                                    src_dir_fd.as_raw_fd(),
+                                    src_name,
+                                );
+                                return Err(format!("{context_tag}: BACKUP_LINK_FAILED: {err}"));
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+                        return Err(format!("{context_tag}: BACKUP_NAME_EXHAUSTED"));
+                    }
+                    chosen
+                }
+                Err(e) => {
+                    let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+                    return Err(format!("{context_tag}: STAT_DEST_FAILED: {e}"));
+                }
+            };
+
+        if let Some(hook) = before_rename_hook {
+            if let Err(err) = hook() {
+                if let Some(ref bak) = backup_name {
+                    let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
+                }
+                let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+                return Err(err);
+            }
+        }
+
         if let Err(e) = unix_dir_io::renameat_anchored(
             src_dir_fd.as_raw_fd(),
             src_name,
             dst_dir_fd.as_raw_fd(),
             dst_name,
         ) {
+            if let Some(ref bak) = backup_name {
+                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
+            }
             let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
             return Err(format!("{context_tag}: RENAME_FAILED: {e}"));
         }
+
+        let restore_or_unlink_on_mismatch = || {
+            if let Some(ref bak) = backup_name {
+                if unix_dir_io::renameat_anchored(
+                    dst_dir_fd.as_raw_fd(),
+                    bak,
+                    dst_dir_fd.as_raw_fd(),
+                    dst_name,
+                )
+                .is_err()
+                {
+                    let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
+                }
+            } else {
+                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
+            }
+        };
+
         if let Some((exp_dev, exp_ino)) = expected_dev_ino {
             match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
                 Ok(Some(st)) => {
-                    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                    let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
                     let actual_ino = st.st_ino as u64;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
-                        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
+                        restore_or_unlink_on_mismatch();
                         return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
                     }
                 }
                 Ok(None) | Err(_) => {
-                    let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
+                    restore_or_unlink_on_mismatch();
                     return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
                 }
             }
+        }
+
+        if let Some(ref bak) = backup_name {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
         }
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        let _ = expected_dev_ino;
+        let _ = (expected_dev_ino, before_rename_hook);
         atomic_rename_no_symlink(tmp, dest, context_tag)
+    }
+}
+
+pub(crate) fn write_bytes_exclusive_anchored_no_overwrite(
+    out_path: &Path,
+    bytes: &[u8],
+    context_tag: &str,
+) -> Result<u64, String> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::io::{self, Write};
+        use std::os::unix::io::AsRawFd;
+
+        let dst_name = out_path
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_DEST_FILENAME"))?;
+        let dst_parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_dir_fd = unix_dir_io::open_dir_anchored_nofollow(dst_parent, true, context_tag)?;
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+            context_tag,
+        )?;
+        if unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name)
+            .map_err(|e| format!("{context_tag}: STAT_DEST_FAILED: {e}"))?
+            .is_some()
+        {
+            return Err(format!(
+                "{context_tag}: TARGET_ALREADY_EXISTS: {}",
+                out_path.display()
+            ));
+        }
+
+        let pid = std::process::id();
+        let mut tmp_name: Option<OsString> = None;
+        let mut tmp_file: Option<fs::File> = None;
+        for _ in 0..16 {
+            let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cand = OsString::from(format!(".eostage_write_{pid}_{seq}.tmp"));
+            match unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), &cand) {
+                Ok(f) => {
+                    tmp_name = Some(cand);
+                    tmp_file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{context_tag}: CREATE_STAGE_TMP_FAILED: {e}")),
+            }
+        }
+        let tmp_name = tmp_name.ok_or_else(|| format!("{context_tag}: STAGE_TMP_EXHAUSTED"))?;
+        let mut file = tmp_file.ok_or_else(|| format!("{context_tag}: STAGE_TMP_MISSING"))?;
+        if let Err(e) = file
+            .write_all(bytes)
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            return Err(format!("{context_tag}: WRITE_STAGE_TMP_FAILED: {e}"));
+        }
+        let expected_dev_ino = file_dev_ino(&file);
+        if let Err(e) = unix_dir_io::move_anchored_noreplace(
+            dst_dir_fd.as_raw_fd(),
+            &tmp_name,
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+            context_tag,
+        ) {
+            drop(file);
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            return Err(e);
+        }
+        if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+            match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
+                Ok(Some(st))
+                    if unix_dir_io::is_reg_stat(&st)
+                        && st.st_dev as u64 == exp_dev
+                        && st.st_ino as u64 == exp_ino => {}
+                _ => {
+                    drop(file);
+                    return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
+                }
+            }
+        }
+        drop(file);
+        let _ = unsafe { libc::fsync(dst_dir_fd.as_raw_fd()) };
+        Ok(bytes.len() as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("{context_tag}: CREATE_PARENT_FAILED: {e}"))?;
+        }
+        if fs::symlink_metadata(out_path).is_ok() {
+            return Err(format!(
+                "{context_tag}: TARGET_ALREADY_EXISTS: {}",
+                out_path.display()
+            ));
+        }
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        let mut stage_path = None;
+        let mut stage_file = None;
+        for _ in 0..16 {
+            let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cand = parent.join(format!(".eostage_write_{pid}_{seq}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+            {
+                Ok(f) => {
+                    stage_path = Some(cand);
+                    stage_file = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{context_tag}: CREATE_STAGE_TMP_FAILED: {e}")),
+            }
+        }
+        let stage_path = stage_path.ok_or_else(|| format!("{context_tag}: STAGE_TMP_EXHAUSTED"))?;
+        let mut file = stage_file.ok_or_else(|| format!("{context_tag}: STAGE_TMP_MISSING"))?;
+        if let Err(e) = file
+            .write_all(bytes)
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+        {
+            drop(file);
+            let _ = fs::remove_file(&stage_path);
+            return Err(format!("{context_tag}: WRITE_STAGE_TMP_FAILED: {e}"));
+        }
+        let link_res = fs::hard_link(&stage_path, out_path);
+        drop(file);
+        let _ = fs::remove_file(&stage_path);
+        link_res
+            .map_err(|e| format!("{context_tag}: TARGET_ALREADY_EXISTS_OR_LINK_FAILED: {e}"))?;
+        Ok(bytes.len() as u64)
     }
 }
 
@@ -12129,7 +12544,9 @@ fn science_tiff_field_elem_size(field_type: u16) -> Option<u64> {
     }
 }
 
-fn validate_tiff_ifd_structure_from_file(mut file: &mut fs::File) -> Result<u64, String> {
+pub(crate) fn validate_tiff_ifd_structure_from_file(
+    mut file: &mut fs::File,
+) -> Result<u64, String> {
     let file_len = file
         .metadata()
         .map(|m| m.len())
@@ -18939,20 +19356,10 @@ pub fn execute_open_geodata_query_with_progress(
                     .into_inner()
                     .map_err(|_| "PMTILES_SESSION_POISONED".to_owned())?
                     .ok_or_else(|| "PMTILES_SESSION_MISSING".to_owned())?;
-                {
-                    let mut q = staging_quota_mutex
-                        .lock()
-                        .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-                    if let Err(err) =
-                        q.reserve(crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES as u64 + 4096)
-                    {
-                        sess.abort_and_cleanup_scratch();
-                        return Err(err);
-                    }
-                }
                 let pmt_name = format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase());
                 let pmt_desc = format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}");
-                let summary = sess.finalize(
+                let mut reserved_overhead = 0u64;
+                let summary = match sess.finalize_with_quota_reserve(
                     &crate::pmtiles_writer::PmTilesWriteMetadata {
                         name: &pmt_name,
                         description: &pmt_desc,
@@ -18961,7 +19368,34 @@ pub fn execute_open_geodata_query_with_progress(
                         fallback_ext: ext,
                     },
                     crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES,
-                )?;
+                    |overhead_bytes| {
+                        let mut q = staging_quota_mutex
+                            .lock()
+                            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+                        q.reserve(overhead_bytes)?;
+                        reserved_overhead = overhead_bytes;
+                        Ok(())
+                    },
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if reserved_overhead > 0 {
+                            if let Ok(mut q) = staging_quota_mutex.lock() {
+                                q.release(reserved_overhead);
+                            }
+                        }
+                        drop(staging_quota_mutex);
+                        let _ = reconcile_xyz_recovery_quota(
+                            Some(&recovery_registry_path),
+                            Some(&out_dir),
+                        );
+                        cleanup_xyz_uncommitted_export(
+                            &mut staging_guard_opt,
+                            &created_out_ancestors,
+                        );
+                        return Err(err);
+                    }
+                };
                 let pmtiles_path_str = summary.output_path.clone();
                 let inline_tiles = inline_pmt_mtx.into_inner().unwrap_or_default();
                 let manifest_path = out_dir.join(&manifest_filename);
@@ -20071,96 +20505,125 @@ pub fn execute_open_geodata_query_with_progress(
                         .map(|(z, ..)| *z)
                         .max()
                         .unwrap_or(primary_zoom);
-                    let pack_res = (|| -> Result<crate::pmtiles_writer::PmTilesWriteSummary, String> {
-                        const MAX_PMTILES_TILE_READ_BYTES: u64 = 8 * 1024 * 1024;
-                        for (tile_z, tile_x, tile_y, staged_img_path, _, _) in &all_tile_files {
-                            #[cfg(unix)]
-                            let tile_bytes = {
-                                let fname = staged_img_path.file_name().ok_or_else(|| {
-                                    "PMTILES_READ_TILE_FAILED: invalid filename".to_owned()
-                                })?;
-                                read_bytes_in_dir_fd_nofollow_reserved(
+                    const MAX_PMTILES_TILE_READ_BYTES: u64 = 8 * 1024 * 1024;
+                    let mut pack_err: Option<String> = None;
+                    for (tile_z, tile_x, tile_y, staged_img_path, _, _) in &all_tile_files {
+                        #[cfg(unix)]
+                        let tile_bytes_res = {
+                            match staged_img_path.file_name() {
+                                Some(fname) => read_bytes_in_dir_fd_nofollow_reserved(
                                     stage_fd,
                                     fname,
                                     MAX_PMTILES_TILE_READ_BYTES,
                                     "PMTILES_READ_TILE_FAILED",
-                                )?
-                            };
-                            #[cfg(not(unix))]
-                            let tile_bytes = {
-                                let f = open_file_readonly_nofollow(
-                                    staged_img_path,
-                                    "PMTILES_READ_TILE_FAILED",
-                                )?;
-                                read_regular_file_bytes_reserved(
-                                    f,
-                                    MAX_PMTILES_TILE_READ_BYTES,
-                                    "PMTILES_READ_TILE_FAILED",
-                                )?
-                            };
-                            let inc_reserve =
-                                (tile_bytes.len() as u64).saturating_mul(2).saturating_add(256);
-                            {
-                                let mut q = staging_quota_mutex
-                                    .lock()
-                                    .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-                                q.reserve(inc_reserve)?;
+                                ),
+                                None => Err("PMTILES_READ_TILE_FAILED: invalid filename".to_owned()),
                             }
-                            let before_blob = pmt_sess.tile_data_len();
-                            let before_ckpt = pmt_sess.ckpt_bytes();
-                            match pmt_sess.append_tile(*tile_z as u8, *tile_x, *tile_y, &tile_bytes) {
-                                Ok(wrote) => {
-                                    let used = pmt_sess
-                                        .tile_data_len()
-                                        .saturating_sub(before_blob)
-                                        .saturating_mul(2)
-                                        .saturating_add(
-                                            pmt_sess.ckpt_bytes().saturating_sub(before_ckpt),
-                                        );
-                                    if wrote && inc_reserve > used {
-                                        if let Ok(mut q) = staging_quota_mutex.lock() {
-                                            q.release(inc_reserve - used);
-                                        }
-                                    } else if !wrote {
-                                        if let Ok(mut q) = staging_quota_mutex.lock() {
-                                            q.release(inc_reserve);
-                                        }
-                                    }
+                        };
+                        #[cfg(not(unix))]
+                        let tile_bytes_res = open_file_readonly_nofollow(
+                            staged_img_path,
+                            "PMTILES_READ_TILE_FAILED",
+                        )
+                        .and_then(|f| {
+                            read_regular_file_bytes_reserved(
+                                f,
+                                MAX_PMTILES_TILE_READ_BYTES,
+                                "PMTILES_READ_TILE_FAILED",
+                            )
+                        });
+                        let tile_bytes = match tile_bytes_res {
+                            Ok(b) => b,
+                            Err(err) => {
+                                pack_err = Some(err);
+                                break;
+                            }
+                        };
+                        let inc_reserve =
+                            (tile_bytes.len() as u64).saturating_mul(2).saturating_add(256);
+                        {
+                            let mut q = match staging_quota_mutex.lock() {
+                                Ok(guard) => guard,
+                                Err(_) => {
+                                    pack_err = Some("XYZ_STAGING_QUOTA_POISONED".to_owned());
+                                    break;
                                 }
-                                Err(err) => {
+                            };
+                            if let Err(err) = q.reserve(inc_reserve) {
+                                pack_err = Some(err);
+                                break;
+                            }
+                        }
+                        let before_blob = pmt_sess.tile_data_len();
+                        let before_ckpt = pmt_sess.ckpt_bytes();
+                        match pmt_sess.append_tile(*tile_z as u8, *tile_x, *tile_y, &tile_bytes) {
+                            Ok(wrote) => {
+                                let used = pmt_sess
+                                    .tile_data_len()
+                                    .saturating_sub(before_blob)
+                                    .saturating_mul(2)
+                                    .saturating_add(
+                                        pmt_sess.ckpt_bytes().saturating_sub(before_ckpt),
+                                    );
+                                if wrote && inc_reserve > used {
+                                    if let Ok(mut q) = staging_quota_mutex.lock() {
+                                        q.release(inc_reserve - used);
+                                    }
+                                } else if !wrote {
                                     if let Ok(mut q) = staging_quota_mutex.lock() {
                                         q.release(inc_reserve);
                                     }
-                                    return Err(err);
                                 }
                             }
+                            Err(err) => {
+                                if let Ok(mut q) = staging_quota_mutex.lock() {
+                                    q.release(inc_reserve);
+                                }
+                                pack_err = Some(err);
+                                break;
+                            }
                         }
-                        {
+                    }
+                    if let Some(err) = pack_err {
+                        pmt_sess.abort_and_cleanup_scratch();
+                        return Err(err);
+                    }
+                    let _ = min_zoom;
+                    let pmt_name_meta =
+                        format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase());
+                    let pmt_desc_meta = format!(
+                        "XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"
+                    );
+                    let mut reserved_overhead = 0u64;
+                    let summary = match pmt_sess.finalize_with_quota_reserve(
+                        &crate::pmtiles_writer::PmTilesWriteMetadata {
+                            name: &pmt_name_meta,
+                            description: &pmt_desc_meta,
+                            bounds_wgs84: grid_wgs84,
+                            center_zoom: max_zoom as u8,
+                            fallback_ext: ext,
+                        },
+                        crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES,
+                        |overhead_bytes| {
                             let mut q = staging_quota_mutex
                                 .lock()
                                 .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-                            q.reserve(crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES as u64 + 4096)?;
-                        }
-                        let _ = min_zoom;
-                        let pmt_name_meta =
-                            format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase());
-                        let pmt_desc_meta = format!(
-                            "XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"
-                        );
-                        pmt_sess.finalize(
-                            &crate::pmtiles_writer::PmTilesWriteMetadata {
-                                name: &pmt_name_meta,
-                                description: &pmt_desc_meta,
-                                bounds_wgs84: grid_wgs84,
-                                center_zoom: max_zoom as u8,
-                                fallback_ext: ext,
-                            },
-                            crate::pmtiles_writer::PMTILES_MAX_ROOT_DIR_BYTES,
-                        )
-                    })();
-                    let summary = match pack_res {
+                            q.reserve(overhead_bytes)?;
+                            reserved_overhead = overhead_bytes;
+                            Ok(())
+                        },
+                    ) {
                         Ok(s) => s,
                         Err(err) => {
+                            if reserved_overhead > 0 {
+                                if let Ok(mut q) = staging_quota_mutex.lock() {
+                                    q.release(reserved_overhead);
+                                }
+                            }
+                            let _ = reconcile_xyz_recovery_quota(
+                                Some(&recovery_registry_path),
+                                Some(&out_dir),
+                            );
                             return Err(err);
                         }
                     };
@@ -43034,6 +43497,181 @@ files = [\n\
                 "unexpected overture symlink err: {ov_dl_err}"
             );
             assert!(!nested.exists(), "must not create dirs before rejection");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r7_remediation_png_webp_and_atomic_restore_guards() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_r7_png_webp_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let make_png_chunk = |ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            use flate2::Crc;
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(payload);
+            let mut crc = Crc::new();
+            crc.update(ctype);
+            crc.update(payload);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+            out
+        };
+        let zlib_1x1_rgb = {
+            use flate2::{write::ZlibEncoder, Compression};
+            use std::io::Write;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&[0, 10, 20, 30]).unwrap();
+            enc.finish().unwrap()
+        };
+        let ihdr_rgb = [
+            0, 0, 0, 1, // w=1
+            0, 0, 0, 1, // h=1
+            8, 2, 0, 0, 0, // 8-bit RGB
+        ];
+        // 1. Duplicate IHDR PNG must fail.
+        let mut png_dup_ihdr = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png_dup_ihdr.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_dup_ihdr.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_dup_ihdr.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb));
+        png_dup_ihdr.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert!(
+            !validate_png_tile_structure(&png_dup_ihdr),
+            "duplicate IHDR PNG must be rejected"
+        );
+
+        // 2. Non-contiguous IDAT (IDAT -> tEXt -> IDAT) must fail.
+        let split_at = zlib_1x1_rgb.len() / 2;
+        let mut png_split_idat = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png_split_idat.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_split_idat.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb[..split_at]));
+        png_split_idat.extend_from_slice(&make_png_chunk(b"tEXt", b"k\0v"));
+        png_split_idat.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb[split_at..]));
+        png_split_idat.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert!(
+            !validate_png_tile_structure(&png_split_idat),
+            "non-contiguous IDAT PNG must be rejected"
+        );
+
+        // 3. Trailing bytes after IEND must fail.
+        let mut png_trailing = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png_trailing.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_trailing.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb));
+        png_trailing.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        png_trailing.extend_from_slice(b"EXTRA");
+        assert!(
+            !validate_png_tile_structure(&png_trailing),
+            "PNG with trailing bytes after IEND must be rejected"
+        );
+
+        // Valid baseline WebP VP8L payload extracted from a canonical 18x27 frame or 1x1 VP8L.
+        // Construct minimal valid 18x27 VP8X container cases using exact bitstreams from r6 test.
+        let codex_18x27_webp: Vec<u8> = vec![
+            0x52, 0x49, 0x46, 0x46, 0xe2, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0xd6, 0x00, 0x00, 0x00, 0x10, 0x06, 0x00, 0x9d, 0x01, 0x2a, 0x12, 0x00,
+            0x1b, 0x00, 0x3e, 0xd1, 0x12, 0x24, 0x93, 0x62, 0x22, 0x92, 0x21, 0x14, 0x28, 0x70,
+            0x0c, 0x9f, 0xff, 0xf2, 0xb9, 0xe8, 0x2f, 0x87, 0xeb, 0x62, 0x80, 0xfe, 0x38, 0xd8,
+            0x1c, 0x00, 0x00, 0x07, 0xfa, 0x1e, 0x61, 0xec, 0xbb, 0x57, 0x55, 0xb9, 0xf7, 0xf7,
+            0xbb, 0xbc, 0x96, 0xb7, 0x84, 0x7d, 0xf3, 0xa8, 0xf3, 0xd6, 0xc9, 0xd1, 0x54, 0x4b,
+            0xb3, 0xba, 0x02, 0x23, 0x55, 0x56, 0x51, 0x80, 0x26, 0xf1, 0xe7, 0x3d, 0xe1, 0xbd,
+            0x71, 0xfd, 0xf0, 0xe4, 0x5a, 0x20, 0x97, 0x44, 0x94, 0x67, 0xa0, 0xee, 0xeb, 0xd5,
+            0x01, 0xbb, 0x9c, 0x0e, 0xef, 0xd4, 0xeb, 0xfb, 0xa0, 0x9a, 0x25, 0xdd, 0xbd, 0xbd,
+            0x4f, 0x5e, 0xd4, 0xf9, 0x6b, 0xee, 0xda, 0xe2, 0x25, 0xa4, 0xb1, 0xab, 0x43, 0x63,
+            0x7e, 0xe0, 0x19, 0xa1, 0xb7, 0xa9, 0xfe, 0x14, 0x85, 0x76, 0xbf, 0xc3, 0x28, 0x80,
+            0xe0, 0x25, 0x45, 0x52, 0x5c, 0x72, 0xc6, 0xbd, 0xfb, 0x40, 0x9e, 0xd9, 0x38, 0xc4,
+            0xa8, 0xf4, 0x78, 0x91, 0xe5, 0xd6, 0x8d, 0xa8, 0xf8, 0xea, 0xb7, 0x8c, 0x3c, 0xc0,
+            0xd0, 0xa2, 0xee, 0x4b, 0x89, 0x6a, 0x77, 0x67, 0xbd, 0xe1, 0xc7, 0xfd, 0xec, 0x3b,
+            0x91, 0x2b, 0x2b, 0xeb, 0x92, 0xb7, 0xe5, 0xbf, 0xe4, 0x9a, 0xfa, 0x8e, 0x4f, 0x98,
+            0xe2, 0xdd, 0xd8, 0xd5, 0x99, 0x96, 0xe9, 0xba, 0x07, 0x38, 0xb6, 0xfe, 0xc8, 0x2e,
+            0xa7, 0xd1, 0xa4, 0xc4, 0xb1, 0x5e, 0xdc, 0xee, 0x00, 0x00,
+        ];
+        let vp8_chunk = &codex_18x27_webp[12..];
+
+        let wrap_webp_chunks = |chunks: &[u8]| -> Vec<u8> {
+            let mut out = Vec::from(&b"RIFF"[..]);
+            out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+            out.extend_from_slice(b"WEBP");
+            out.extend_from_slice(chunks);
+            out
+        };
+
+        // 4. VP8X canvas dimension mismatch (19x27 vs 18x27 VP8 frame) must be rejected.
+        let mut vp8x_mismatch_chunks = Vec::new();
+        vp8x_mismatch_chunks.extend_from_slice(b"VP8X");
+        vp8x_mismatch_chunks.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_mismatch_chunks.extend_from_slice(&[0, 0, 0, 0]);
+        let w_m1: u32 = 18; // 19px != 18px
+        let h_m1: u32 = 26; // 27px
+        vp8x_mismatch_chunks.extend_from_slice(&w_m1.to_le_bytes()[..3]);
+        vp8x_mismatch_chunks.extend_from_slice(&h_m1.to_le_bytes()[..3]);
+        vp8x_mismatch_chunks.extend_from_slice(vp8_chunk);
+        assert!(
+            !validate_webp_tile_structure(&wrap_webp_chunks(&vp8x_mismatch_chunks)),
+            "VP8X canvas mismatch must be rejected"
+        );
+
+        // 5. Duplicate VP8 bitstream chunk in VP8X container must be rejected.
+        let mut vp8x_dup_vp8 = Vec::new();
+        vp8x_dup_vp8.extend_from_slice(b"VP8X");
+        vp8x_dup_vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8x_dup_vp8.extend_from_slice(&[0, 0, 0, 0]);
+        vp8x_dup_vp8.extend_from_slice(&17u32.to_le_bytes()[..3]); // 18px
+        vp8x_dup_vp8.extend_from_slice(&26u32.to_le_bytes()[..3]); // 27px
+        vp8x_dup_vp8.extend_from_slice(vp8_chunk);
+        vp8x_dup_vp8.extend_from_slice(vp8_chunk);
+        assert!(
+            !validate_webp_tile_structure(&wrap_webp_chunks(&vp8x_dup_vp8)),
+            "duplicate VP8 bitstream chunk must be rejected"
+        );
+
+        // 6. atomic_replace_verified_file_inner preserves pre-existing dest on post-rename inode swap.
+        #[cfg(unix)]
+        {
+            let restore_dir = root.join("restore_guard");
+            fs::create_dir_all(&restore_dir).unwrap();
+            let tmp_f = restore_dir.join("staged.tmp");
+            let dest_f = restore_dir.join("final.bin");
+            fs::write(&dest_f, b"VALUABLE_ORIGINAL").unwrap();
+            fs::write(&tmp_f, b"EXPECTED_GOOD").unwrap();
+            let good_file = fs::File::open(&tmp_f).unwrap();
+            let good_dev_ino = file_dev_ino(&good_file);
+            drop(good_file);
+
+            let evil_f = restore_dir.join("evil.tmp");
+            fs::write(&evil_f, b"EVIL_SWAPPED").unwrap();
+            let mut hook =
+                || -> Result<(), String> { fs::rename(&evil_f, &tmp_f).map_err(|e| e.to_string()) };
+            let swap_err = atomic_replace_verified_file_inner(
+                &tmp_f,
+                &dest_f,
+                good_dev_ino,
+                "TEST_RESTORE_ON_SWAP",
+                Some(&mut hook),
+            )
+            .expect_err("mid-rename inode swap must fail closed");
+            assert!(
+                swap_err.contains("DEST_INODE_MISMATCH_AFTER_PROMOTE"),
+                "unexpected restore swap err: {swap_err}"
+            );
+            assert_eq!(
+                fs::read(&dest_f).unwrap(),
+                b"VALUABLE_ORIGINAL",
+                "pre-existing destination MUST be restored intact on post-rename mismatch"
+            );
+            let remaining: Vec<_> = fs::read_dir(&restore_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(
+                remaining,
+                vec!["final.bin".to_owned()],
+                "no leftover backup or tmp files allowed: {remaining:?}"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);

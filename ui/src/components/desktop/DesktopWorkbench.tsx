@@ -4516,7 +4516,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 lastOkRes = res;
                 totalTileCount += typeof res.tile_count === "number" ? res.tile_count : 0;
                 if (res.task_already_recorded !== true) allAlreadyRecorded = false;
-                if (res.task_recorded !== true) {
+                const realTaskId =
+                  res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
+                    ? res.task_id.trim()
+                    : null;
+                if (!realTaskId) {
                   allTasksRecorded = false;
                   lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                 }
@@ -4550,11 +4554,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   };
                 });
                 allMapped.push(...mapped);
-                const realTaskId =
-                  res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
-                    ? res.task_id.trim()
-                    : null;
-                if (res.task_recorded === true && realTaskId) {
+                if (realTaskId) {
                   for (const sc of mapped) {
                     nextRows.set(sc.scene_id, {
                       item_id: sc.scene_id,
@@ -4601,7 +4601,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   lastOkRes = res;
                   totalTileCount += typeof res.tile_count === "number" ? res.tile_count : 0;
                   if (res.task_already_recorded !== true) allAlreadyRecorded = false;
-                  if (res.task_recorded !== true) {
+                  const realTaskId =
+                    res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
+                      ? res.task_id.trim()
+                      : null;
+                  if (!realTaskId) {
                     allTasksRecorded = false;
                     lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   }
@@ -4637,11 +4641,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     };
                   });
                   allMapped.push(...mapped);
-                  const realTaskId =
-                    res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
-                      ? res.task_id.trim()
-                      : null;
-                  if (res.task_recorded === true && realTaskId) {
+                  if (realTaskId) {
                     for (const sc of mapped) {
                       nextRows.set(sc.scene_id, {
                         item_id: sc.scene_id,
@@ -4882,14 +4882,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
               );
-              const taskRecorded = res.task_recorded === true;
+              const realTaskId =
+                res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
+                  ? res.task_id.trim()
+                  : null;
+              const taskRecorded = realTaskId !== null;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
               if (!hasFrozenDownload && !activeCtx) {
                 finishCurrentSearchBusy();
                 return false;
               }
               if (!canUpdateActiveView()) {
-                if (res.task_recorded !== true) {
+                if (!taskRecorded) {
                   const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   const warnMsg = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
                     base: savedPath || "",
@@ -4899,7 +4903,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
-                return Boolean(savedPath) && res.task_recorded === true;
+                return Boolean(savedPath) && taskRecorded;
               }
               const completedId = String(
                 res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
@@ -4911,10 +4915,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     .filter(Boolean),
                 ),
               );
-              const realTaskId =
-                taskRecorded && typeof res.task_id === "string" && res.task_id.trim()
-                  ? res.task_id.trim()
-                  : null;
               if (activeCtx) {
                 if (scenesRef.current.length > 0 && affectedRowIds.length > 0) {
                   setScenes((prev) =>
@@ -5378,14 +5378,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
               );
-              const taskRecorded = res.task_recorded === true;
+              const realTaskId =
+                res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
+                  ? res.task_id.trim()
+                  : null;
+              const taskRecorded = realTaskId !== null;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
               if (!hasFrozenDownload && !activeCtx) {
                 finishCurrentSearchBusy();
                 return false;
               }
               if (!canUpdateActiveView()) {
-                if (res.task_recorded !== true) {
+                if (!taskRecorded) {
                   const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   const warnMsg = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
                     base: savedPath || "",
@@ -5395,7 +5399,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
-                return Boolean(savedPath) && res.task_recorded === true;
+                return Boolean(savedPath) && taskRecorded;
               }
               const completedId = String(
                 res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
@@ -5407,10 +5411,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     .filter(Boolean),
                 ),
               );
-              const realTaskId =
-                taskRecorded && typeof res.task_id === "string" && res.task_id.trim()
-                  ? res.task_id.trim()
-                  : null;
               if (activeCtx) {
                 if (scenesRef.current.length > 0 && affectedRowIds.length > 0) {
                   setScenes((prev) =>
@@ -5739,11 +5739,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const savedPath = String(
               res.downloaded_file || res.downloaded_path || res.output_path || res.output_dir || "",
             );
-            const taskRecorded = res.task_recorded === true;
             const realTaskId =
-              taskRecorded && typeof res.task_id === "string" && res.task_id.trim()
+              res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
                 ? res.task_id.trim()
                 : null;
+            const taskRecorded = realTaskId !== null;
             if (activeCtx) {
               activateNonBatchSceneList(mapped);
               const nextRows = new Map<string, RowTaskState>();
@@ -5797,7 +5797,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           }
           finishSearchBusy();
-          return Boolean(res?.ok) && res?.task_recorded === true;
+          return Boolean(res?.ok) && Boolean(res?.task_recorded === true && typeof res?.task_id === "string" && res.task_id.trim());
         }
 
         const toolOpts = getWorkbenchToolOptions();

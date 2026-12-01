@@ -749,7 +749,7 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     header[119..123].copy_from_slice(&coord_to_e7(center_lon).to_le_bytes());
     header[123..127].copy_from_slice(&coord_to_e7(center_lat).to_le_bytes());
 
-    {
+    let part_dev_ino = {
         let mut blob_reader = BufReader::with_capacity(
             256 * 1024,
             crate::geodata_tools::open_file_readonly_nofollow(
@@ -772,12 +772,27 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
         inner
             .sync_all()
             .map_err(|e| format!("PMTILES_SYNC_FAILED: {e}"))?;
-    }
+        let dev_ino = crate::geodata_tools::file_dev_ino(&inner);
+        (inner, dev_ino)
+    };
     if let Some(p) = blob_guard.0.take() {
         let _ = fs::remove_file(p);
     }
     invalidate_local_pmtiles_cache(output_path);
-    crate::geodata_tools::atomic_replace_file(&part_path, output_path, "PMTILES_RENAME")?;
+    #[cfg(not(unix))]
+    let (part_handle, expected_dev_ino) = part_dev_ino;
+    #[cfg(not(unix))]
+    drop(part_handle);
+    #[cfg(unix)]
+    let (_part_handle, expected_dev_ino) = part_dev_ino;
+    crate::geodata_tools::atomic_replace_verified_file(
+        &part_path,
+        output_path,
+        expected_dev_ino,
+        "PMTILES_RENAME",
+    )?;
+    #[cfg(unix)]
+    drop(_part_handle);
     part_guard.0 = None;
 
     let final_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
@@ -1546,10 +1561,40 @@ impl PmTilesStreamingSession {
     }
 
     pub fn finalize(
-        mut self,
+        self,
         meta: &PmTilesWriteMetadata<'_>,
         max_root_bytes: usize,
     ) -> Result<PmTilesWriteSummary, String> {
+        self.finalize_with_quota_reserve(meta, max_root_bytes, |_| Ok(()))
+    }
+
+    pub fn finalize_with_quota_reserve<F>(
+        mut self,
+        meta: &PmTilesWriteMetadata<'_>,
+        max_root_bytes: usize,
+        reserve_overhead: F,
+    ) -> Result<PmTilesWriteSummary, String>
+    where
+        F: FnMut(u64) -> Result<(), String>,
+    {
+        match self.finalize_inner(meta, max_root_bytes, reserve_overhead) {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                self.abort_and_cleanup_scratch();
+                Err(err)
+            }
+        }
+    }
+
+    fn finalize_inner<F>(
+        &mut self,
+        meta: &PmTilesWriteMetadata<'_>,
+        max_root_bytes: usize,
+        mut reserve_overhead: F,
+    ) -> Result<PmTilesWriteSummary, String>
+    where
+        F: FnMut(u64) -> Result<(), String>,
+    {
         self.flush_checkpoint()?;
         let mut blob_file = self
             .blob_writer
@@ -1653,6 +1698,18 @@ impl PmTilesStreamingSession {
         let leaf_dirs_offset = metadata_offset + metadata_len;
         let leaf_dirs_len = leaf_dirs_bytes.len() as u64;
         let tile_data_offset = leaf_dirs_offset + leaf_dirs_len;
+
+        let projected_peak_total = tile_data_offset
+            .checked_add(self.tile_data_len.saturating_mul(2))
+            .and_then(|v| v.checked_add(self.ckpt_bytes))
+            .unwrap_or(u64::MAX);
+        if projected_peak_total > self.max_archive_bytes {
+            return Err(format!(
+                "PMTILES_QUOTA_EXCEEDED: 归档打包总峰值 ({projected_peak_total} bytes, 含头/目录/元数据 {tile_data_offset} bytes) 超出磁盘配额 ({} bytes)",
+                self.max_archive_bytes
+            ));
+        }
+        reserve_overhead(tile_data_offset)?;
 
         let mut header = [0u8; PMTILES_HEADER_LEN];
         header[0..7].copy_from_slice(b"PMTiles");
@@ -2887,6 +2944,178 @@ mod tests {
             assert!(read_pmtiles_metadata(&sym_read).is_err());
             assert!(read_pmtiles_tile(&sym_read, 3, 1, 1).is_err());
         }
+
+        // 7. R7 Major 5: finalize() enforces max_archive_bytes including header+root+metadata+leaf_dirs and cleans scratch on error.
+        let overflow_dir = dir.join("pmt_leaf_overflow");
+        fs::create_dir_all(&overflow_dir).unwrap();
+        let tiny_tile = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        // Add enough distinct tiles/entries so with max_root_bytes = 64 leaf dirs push tile_data_offset above tight archive budget.
+        let mut meas_s = PmTilesStreamingSession::open_or_resume_with_quota(
+            &overflow_dir.join("probe.pmtiles"),
+            "fp-probe",
+            false,
+            1024 * 1024,
+        )
+        .unwrap();
+        for x in 0..40u32 {
+            meas_s
+                .append_tile(
+                    10,
+                    x * 2,
+                    10,
+                    &[
+                        0x89,
+                        b'P',
+                        b'N',
+                        b'G',
+                        0x0D,
+                        0x0A,
+                        0x1A,
+                        0x0A,
+                        (x as u8).wrapping_add(1),
+                    ],
+                )
+                .unwrap();
+        }
+        let mut seen_overhead = 0u64;
+        let meas_sum = meas_s
+            .finalize_with_quota_reserve(
+                &PmTilesWriteMetadata {
+                    name: "LeafProbe",
+                    description: "Measure header+root+metadata+leaf_dirs overhead",
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 10,
+                    fallback_ext: "png",
+                },
+                64,
+                |oh| {
+                    seen_overhead = oh;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(meas_sum.leaf_dirs_len > 0);
+        let expected_overhead = PMTILES_HEADER_LEN as u64
+            + meas_sum.root_dir_len
+            + meas_sum.leaf_dirs_len
+            + (meas_sum.bytes
+                - (PMTILES_HEADER_LEN as u64
+                    + meas_sum.root_dir_len
+                    + meas_sum.leaf_dirs_len
+                    + (40 * 9)));
+        assert_eq!(seen_overhead, expected_overhead);
+
+        // Compute tight quota: large enough for append_tile (blobs*2 + ckpt) + small slack, smaller than total + tile_data_offset.
+        let mut s_over = PmTilesStreamingSession::open_or_resume_with_quota(
+            &overflow_dir.join("over.pmtiles"),
+            "fp-over",
+            false,
+            1024 * 1024,
+        )
+        .unwrap();
+        for x in 0..40u32 {
+            s_over
+                .append_tile(
+                    10,
+                    x * 2,
+                    10,
+                    &[
+                        0x89,
+                        b'P',
+                        b'N',
+                        b'G',
+                        0x0D,
+                        0x0A,
+                        0x1A,
+                        0x0A,
+                        (x as u8).wrapping_add(1),
+                    ],
+                )
+                .unwrap();
+        }
+        let append_peak = s_over.tile_data_len() * 2 + s_over.ckpt_bytes();
+        drop(s_over);
+        let _ = fs::remove_file(overflow_dir.join("over.pmtiles.blobs.tmp"));
+        let _ = fs::remove_file(overflow_dir.join("over.pmtiles.ckpt.jsonl"));
+        let _ = fs::remove_file(overflow_dir.join("over.pmtiles.pmtiles.lock"));
+
+        let tight_cap = append_peak + (seen_overhead / 2);
+        let over_pmt = overflow_dir.join("over_reject.pmtiles");
+        let mut s_tight = PmTilesStreamingSession::open_or_resume_with_quota(
+            &over_pmt, "fp-tight", false, tight_cap,
+        )
+        .unwrap();
+        for x in 0..40u32 {
+            s_tight
+                .append_tile(
+                    10,
+                    x * 2,
+                    10,
+                    &[
+                        0x89,
+                        b'P',
+                        b'N',
+                        b'G',
+                        0x0D,
+                        0x0A,
+                        0x1A,
+                        0x0A,
+                        (x as u8).wrapping_add(1),
+                    ],
+                )
+                .unwrap();
+        }
+        let tight_err = s_tight
+            .finalize(
+                &PmTilesWriteMetadata {
+                    name: "TightOverflow",
+                    description: "Must fail max_archive_bytes check",
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 10,
+                    fallback_ext: "png",
+                },
+                64,
+            )
+            .expect_err(
+                "finalize must reject when header+dirs+meta pushes peak above max_archive_bytes",
+            );
+        assert!(tight_err.contains("PMTILES_QUOTA_EXCEEDED"), "{tight_err}");
+        assert!(!over_pmt.exists(), "rejected archive must not exist");
+        assert!(
+            !append_path_suffix(&over_pmt, ".blobs.tmp").exists(),
+            "failed finalize must clean .blobs.tmp scratch"
+        );
+        assert!(
+            !append_path_suffix(&over_pmt, ".ckpt.jsonl").exists(),
+            "failed finalize must clean .ckpt.jsonl scratch"
+        );
+
+        let cb_pmt = overflow_dir.join("cb_reject.pmtiles");
+        let mut s_cb = PmTilesStreamingSession::open_or_resume_with_quota(
+            &cb_pmt,
+            "fp-cb",
+            false,
+            1024 * 1024,
+        )
+        .unwrap();
+        s_cb.append_tile(3, 1, 1, &tiny_tile).unwrap();
+        let cb_err = s_cb
+            .finalize_with_quota_reserve(
+                &PmTilesWriteMetadata {
+                    name: "CbReject",
+                    description: "Callback rejection cleans scratch",
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 3,
+                    fallback_ext: "png",
+                },
+                PMTILES_MAX_ROOT_DIR_BYTES,
+                |_| Err("CALLER_OVERHEAD_REJECT".to_owned()),
+            )
+            .expect_err("callback rejection must abort finalize");
+        assert!(cb_err.contains("CALLER_OVERHEAD_REJECT"), "{cb_err}");
+        assert!(!cb_pmt.exists());
+        assert!(!append_path_suffix(&cb_pmt, ".blobs.tmp").exists());
+        assert!(!append_path_suffix(&cb_pmt, ".ckpt.jsonl").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

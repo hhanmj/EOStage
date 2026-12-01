@@ -2164,7 +2164,10 @@ pub fn inspect_external_gis_toolchains(
     })
 }
 
-fn validate_algorithm_symbol(toolchain: &str, raw: Option<&str>) -> Result<String, String> {
+pub(crate) fn validate_algorithm_symbol(
+    toolchain: &str,
+    raw: Option<&str>,
+) -> Result<String, String> {
     let trimmed = raw.map(str::trim).unwrap_or("");
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("算法名称不能为空且长度不能超过 128 个字符".to_string());
@@ -2198,7 +2201,7 @@ fn validate_algorithm_symbol(toolchain: &str, raw: Option<&str>) -> Result<Strin
     Ok(trimmed.to_string())
 }
 
-fn validate_param_entries(
+pub(crate) fn validate_param_entries(
     params: &BTreeMap<String, Value>,
     allow_raw_cli_render: bool,
 ) -> Result<Vec<(String, String)>, String> {
