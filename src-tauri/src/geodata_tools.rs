@@ -1534,12 +1534,24 @@ pub const XYZ_MAX_INMEM_MBTILES_DB_BYTES: u64 = 128 * 1024 * 1024;
 pub const XYZ_JPEG_MAX_DIMENSION: u64 = 65_535;
 pub(crate) const EOSTAGE_TILE_USER_AGENT: &str = concat!("EOStage/", env!("CARGO_PKG_VERSION"));
 
+const XYZ_QUOTA_LEASE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+struct XyzActiveLeaseEntry {
+    pid: u32,
+    active_bytes: u64,
+    #[serde(default)]
+    active_dirs: Vec<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct XyzRecoveryRegistryFile {
     #[serde(default)]
     recovery_dirs: Vec<String>,
     #[serde(default)]
     known_out_dirs: Vec<String>,
+    #[serde(default)]
+    active_leases: Vec<XyzActiveLeaseEntry>,
 }
 
 struct XyzGlobalQuotaState {
@@ -1561,24 +1573,281 @@ static XYZ_GLOBAL_QUOTA_STATE: std::sync::LazyLock<std::sync::Mutex<XyzGlobalQuo
         })
     });
 
-fn measure_recovery_dir_bytes_bounded(dir: &Path, depth: usize) -> u64 {
-    if depth > 8 {
-        return 0;
+struct XyzRegistryFileLock {
+    #[cfg(unix)]
+    fd: std::os::unix::io::OwnedFd,
+    #[cfg(not(unix))]
+    file: fs::File,
+}
+
+impl XyzRegistryFileLock {
+    fn acquire(registry_path: &Path) -> Result<Self, String> {
+        let mut lock_os = registry_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let parent = lock_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| "XYZ_REC_LOCK: INVALID_PARENT".to_owned())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+            let name = lock_path
+                .file_name()
+                .ok_or_else(|| "XYZ_REC_LOCK: INVALID_FILENAME".to_owned())?;
+            let parent_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, "XYZ_REC_LOCK")?;
+            let c_name = std::ffi::CString::new(name.as_bytes())
+                .map_err(|_| "XYZ_REC_LOCK: INVALID_NUL_FILENAME".to_owned())?;
+            let raw_fd = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw_fd < 0 {
+                return Err(format!(
+                    "XYZ_REC_LOCK: OPEN_FAILED: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let st = unix_dir_io::fstat_fd(owned.as_raw_fd())
+                .map_err(|e| format!("XYZ_REC_LOCK: STAT_FAILED: {e}"))?;
+            if !unix_dir_io::is_reg_stat(&st) {
+                return Err("XYZ_REC_LOCK: NON_REGULAR_LOCK_FILE".to_owned());
+            }
+            loop {
+                let rc = unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("XYZ_REC_LOCK: FLOCK_FAILED: {err}"));
+            }
+            Ok(Self { fd: owned })
+        }
+        #[cfg(not(unix))]
+        {
+            preflight_safe_output_file(&lock_path, "XYZ_REC_LOCK")?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("XYZ_REC_LOCK: CREATE_PARENT_FAILED: {e}"))?;
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|e| format!("XYZ_REC_LOCK: OPEN_FAILED: {e}"))?;
+            let sym_meta = fs::symlink_metadata(&lock_path)
+                .map_err(|e| format!("XYZ_REC_LOCK: STAT_FAILED: {e}"))?;
+            if is_reparse_or_symlink_meta(&sym_meta) || !sym_meta.file_type().is_file() {
+                return Err("XYZ_REC_LOCK: NON_REGULAR_LOCK_FILE".to_owned());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                #[repr(C)]
+                struct Overlapped {
+                    internal: usize,
+                    internal_high: usize,
+                    offset: u32,
+                    offset_high: u32,
+                    h_event: *mut std::ffi::c_void,
+                }
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn LockFileEx(
+                        h_file: *mut std::ffi::c_void,
+                        dw_flags: u32,
+                        dw_reserved: u32,
+                        n_number_of_bytes_to_lock_low: u32,
+                        n_number_of_bytes_to_lock_high: u32,
+                        lp_overlapped: *mut Overlapped,
+                    ) -> i32;
+                }
+                const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+                let mut ov: Overlapped = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    LockFileEx(
+                        file.as_raw_handle(),
+                        LOCKFILE_EXCLUSIVE_LOCK,
+                        0,
+                        1,
+                        0,
+                        &mut ov,
+                    )
+                };
+                if ok == 0 {
+                    return Err(format!(
+                        "XYZ_REC_LOCK: LOCKFILEEX_FAILED: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+            Ok(Self { file })
+        }
     }
-    let Ok(meta) = fs::symlink_metadata(dir) else {
-        return 0;
+}
+
+impl Drop for XyzRegistryFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(all(not(unix), windows))]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut std::ffi::c_void,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn UnlockFileEx(
+                    h_file: *mut std::ffi::c_void,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_unlock_low: u32,
+                    n_number_of_bytes_to_unlock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut ov: Overlapped = unsafe { std::mem::zeroed() };
+            unsafe {
+                let _ = UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov);
+            }
+        }
+    }
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if pid_t <= 0 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut exit_code: u32 = 0;
+        let rc = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        rc != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        true
+    }
+}
+
+fn classify_dir_presence(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(!is_reparse_or_symlink_meta(&m) && m.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "XYZ_REC_REG: DIR_STAT_FAILED ({}): {e}",
+            path.display()
+        )),
+    }
+}
+
+fn measure_recovery_dir_bytes_bounded(dir: &Path, depth: usize) -> Result<u64, String> {
+    if depth > 8 {
+        return Err(format!(
+            "XYZ_REC_REG: RECOVERY_DIR_DEPTH_EXCEEDED ({})",
+            dir.display()
+        ));
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "XYZ_REC_REG: RECOVERY_DIR_STAT_FAILED ({}): {e}",
+                dir.display()
+            ));
+        }
     };
     if is_reparse_or_symlink_meta(&meta) || !meta.is_dir() {
-        return 0;
+        return Err(format!(
+            "XYZ_REC_REG: INVALID_RECOVERY_DIR ({})",
+            dir.display()
+        ));
     }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return 0;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(format!(
+                "XYZ_REC_REG: RECOVERY_DIR_READ_FAILED ({}): {e}",
+                dir.display()
+            ));
+        }
     };
     let mut total: u64 = 0;
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "XYZ_REC_REG: RECOVERY_ENTRY_READ_FAILED ({}): {e}",
+                dir.display()
+            )
+        })?;
         let p = entry.path();
-        let Ok(em) = fs::symlink_metadata(&p) else {
-            continue;
+        let em = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "XYZ_REC_REG: RECOVERY_ENTRY_STAT_FAILED ({}): {e}",
+                    p.display()
+                ));
+            }
         };
         if is_reparse_or_symlink_meta(&em) {
             continue;
@@ -1586,20 +1855,18 @@ fn measure_recovery_dir_bytes_bounded(dir: &Path, depth: usize) -> u64 {
         if em.file_type().is_file() {
             total = total.saturating_add(em.len());
         } else if em.is_dir() {
-            total = total.saturating_add(measure_recovery_dir_bytes_bounded(&p, depth + 1));
+            total = total.saturating_add(measure_recovery_dir_bytes_bounded(&p, depth + 1)?);
         }
     }
-    total
+    Ok(total)
 }
 
-fn load_xyz_recovery_registry_into(
-    registry_path: &Path,
-    dirs: &mut std::collections::HashSet<PathBuf>,
-    known_out_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Result<(), String> {
+fn load_xyz_recovery_registry_raw(registry_path: &Path) -> Result<XyzRecoveryRegistryFile, String> {
     let rm = match fs::symlink_metadata(registry_path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(XyzRecoveryRegistryFile::default());
+        }
         Err(e) => return Err(format!("XYZ_REC_REG: STAT_FAILED: {e}")),
     };
     if is_reparse_or_symlink_meta(&rm) || !rm.file_type().is_file() {
@@ -1607,28 +1874,17 @@ fn load_xyz_recovery_registry_into(
     }
     let bytes = fs::read(registry_path).map_err(|e| format!("XYZ_REC_REG: READ_FAILED: {e}"))?;
     if bytes.is_empty() {
-        return Ok(());
+        return Ok(XyzRecoveryRegistryFile::default());
     }
     if let Ok(parsed) = serde_json::from_slice::<XyzRecoveryRegistryFile>(&bytes) {
-        for item in parsed.recovery_dirs {
-            if !item.trim().is_empty() {
-                dirs.insert(PathBuf::from(item));
-            }
-        }
-        for out in parsed.known_out_dirs {
-            if !out.trim().is_empty() {
-                known_out_dirs.insert(PathBuf::from(out));
-            }
-        }
-        return Ok(());
+        return Ok(parsed);
     }
     if let Ok(legacy_list) = serde_json::from_slice::<Vec<String>>(&bytes) {
-        for item in legacy_list {
-            if !item.trim().is_empty() {
-                dirs.insert(PathBuf::from(item));
-            }
-        }
-        return Ok(());
+        return Ok(XyzRecoveryRegistryFile {
+            recovery_dirs: legacy_list,
+            known_out_dirs: Vec::new(),
+            active_leases: Vec::new(),
+        });
     }
     Err("XYZ_REC_REG: CORRUPT_REGISTRY_JSON".to_owned())
 }
@@ -1637,6 +1893,7 @@ fn persist_xyz_recovery_registry(
     registry_path: &Path,
     dirs: &std::collections::HashSet<PathBuf>,
     known_out_dirs: &std::collections::HashSet<PathBuf>,
+    active_leases: &[XyzActiveLeaseEntry],
 ) -> Result<(), String> {
     let mut recovery_dirs: Vec<String> = dirs
         .iter()
@@ -1648,9 +1905,12 @@ fn persist_xyz_recovery_registry(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     out_dirs.sort();
+    let mut sorted_leases = active_leases.to_vec();
+    sorted_leases.sort_by_key(|l| l.pid);
     let payload = serde_json::to_vec(&XyzRecoveryRegistryFile {
         recovery_dirs,
         known_out_dirs: out_dirs,
+        active_leases: sorted_leases,
     })
     .map_err(|e| format!("XYZ_REC_REG: SERIALIZE_FAILED: {e}"))?;
     atomic_write_bytes_exclusive(registry_path, &payload, "XYZ_REC_REG")
@@ -1660,29 +1920,200 @@ fn scan_out_dir_for_recovery_dirs(
     out_dir: &Path,
     active_dirs: &std::collections::HashSet<PathBuf>,
     retained_dirs: &mut std::collections::HashSet<PathBuf>,
-) {
-    let Ok(om) = fs::symlink_metadata(out_dir) else {
-        return;
+) -> Result<(), String> {
+    let om = match fs::symlink_metadata(out_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "XYZ_REC_REG: OUT_DIR_STAT_FAILED ({}): {e}",
+                out_dir.display()
+            ));
+        }
     };
     if is_reparse_or_symlink_meta(&om) || !om.is_dir() {
-        return;
+        return Ok(());
     }
-    let Ok(rd) = fs::read_dir(out_dir) else {
-        return;
+    let rd = match fs::read_dir(out_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "XYZ_REC_REG: OUT_DIR_READ_FAILED ({}): {e}",
+                out_dir.display()
+            ));
+        }
     };
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "XYZ_REC_REG: OUT_DIR_ENTRY_READ_FAILED ({}): {e}",
+                out_dir.display()
+            )
+        })?;
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
         if is_xyz_or_gis_recovery_dir_name(&name_s) {
             let p = entry.path();
-            if !active_dirs.contains(&p)
-                && fs::symlink_metadata(&p)
-                    .is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
-            {
+            if !active_dirs.contains(&p) && classify_dir_presence(&p)? {
                 retained_dirs.insert(p);
             }
         }
     }
+    Ok(())
+}
+
+fn sync_registry_state_with_lock(
+    state: &mut XyzGlobalQuotaState,
+    registry_path: &Path,
+    scan_out_dir: Option<&Path>,
+    do_scan: bool,
+    _file_lock: &XyzRegistryFileLock,
+) -> Result<(u64, u64), String> {
+    let disk = load_xyz_recovery_registry_raw(registry_path)?;
+
+    let mut next_retained = state.retained_dirs.clone();
+    let mut next_known_out = state.known_out_dirs.clone();
+    for item in disk.recovery_dirs {
+        if !item.trim().is_empty() {
+            next_retained.insert(PathBuf::from(item));
+        }
+    }
+    for out in disk.known_out_dirs {
+        if !out.trim().is_empty() {
+            next_known_out.insert(PathBuf::from(out));
+        }
+    }
+    if let Some(out_dir) = scan_out_dir {
+        next_known_out.insert(out_dir.to_path_buf());
+    }
+
+    let cur_pid = std::process::id();
+    let mut live_other_leases: Vec<XyzActiveLeaseEntry> = Vec::new();
+    let mut live_all_active_dirs = state.active_dirs.clone();
+    let mut other_active_bytes: u64 = 0;
+
+    for lease in disk.active_leases {
+        if lease.pid == cur_pid {
+            continue;
+        }
+        if is_process_alive(lease.pid) {
+            other_active_bytes = other_active_bytes.saturating_add(lease.active_bytes);
+            for ad in &lease.active_dirs {
+                if !ad.trim().is_empty() {
+                    live_all_active_dirs.insert(PathBuf::from(ad));
+                }
+            }
+            live_other_leases.push(lease);
+        } else {
+            for ad in lease.active_dirs {
+                if !ad.trim().is_empty() {
+                    let ad_path = PathBuf::from(ad);
+                    if let Some(parent) = ad_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        next_known_out.insert(parent.to_path_buf());
+                    }
+                    next_retained.insert(ad_path);
+                }
+            }
+        }
+    }
+
+    if do_scan {
+        let dirs_to_scan: Vec<PathBuf> = next_known_out.iter().cloned().collect();
+        for out_dir in dirs_to_scan {
+            scan_out_dir_for_recovery_dirs(&out_dir, &live_all_active_dirs, &mut next_retained)?;
+        }
+    }
+
+    let mut pruned_retained = std::collections::HashSet::with_capacity(next_retained.len());
+    for p in next_retained {
+        if !live_all_active_dirs.contains(&p) && classify_dir_presence(&p)? {
+            pruned_retained.insert(p);
+        }
+    }
+    let mut pruned_known_out = std::collections::HashSet::with_capacity(next_known_out.len());
+    for p in next_known_out {
+        if scan_out_dir.is_some_and(|cur| cur == p.as_path()) || classify_dir_presence(&p)? {
+            pruned_known_out.insert(p);
+        }
+    }
+
+    let mut total_retained: u64 = 0;
+    for p in &pruned_retained {
+        total_retained = total_retained.saturating_add(measure_recovery_dir_bytes_bounded(p, 0)?);
+    }
+
+    let mut next_leases = live_other_leases;
+    if state.active_bytes > 0 || !state.active_dirs.is_empty() {
+        let mut own_dirs: Vec<String> = state
+            .active_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        own_dirs.sort();
+        next_leases.push(XyzActiveLeaseEntry {
+            pid: cur_pid,
+            active_bytes: state.active_bytes,
+            active_dirs: own_dirs,
+        });
+    }
+
+    persist_xyz_recovery_registry(
+        registry_path,
+        &pruned_retained,
+        &pruned_known_out,
+        &next_leases,
+    )?;
+
+    state.retained_dirs = pruned_retained;
+    state.known_out_dirs = pruned_known_out;
+    state.retained_bytes = total_retained;
+    Ok((other_active_bytes, total_retained))
+}
+
+fn sync_registry_state_locked(
+    state: &mut XyzGlobalQuotaState,
+    registry_path: &Path,
+    scan_out_dir: Option<&Path>,
+    do_scan: bool,
+) -> Result<(u64, u64), String> {
+    let file_lock = XyzRegistryFileLock::acquire(registry_path)?;
+    sync_registry_state_with_lock(state, registry_path, scan_out_dir, do_scan, &file_lock)
+}
+
+fn reconcile_in_memory_only_locked(
+    state: &mut XyzGlobalQuotaState,
+    scan_out_dir: Option<&Path>,
+) -> Result<u64, String> {
+    let mut next_retained = state.retained_dirs.clone();
+    let mut next_known_out = state.known_out_dirs.clone();
+    if let Some(out_dir) = scan_out_dir {
+        next_known_out.insert(out_dir.to_path_buf());
+    }
+    let dirs_to_scan: Vec<PathBuf> = next_known_out.iter().cloned().collect();
+    for out_dir in dirs_to_scan {
+        scan_out_dir_for_recovery_dirs(&out_dir, &state.active_dirs, &mut next_retained)?;
+    }
+    let mut pruned_retained = std::collections::HashSet::with_capacity(next_retained.len());
+    for p in next_retained {
+        if !state.active_dirs.contains(&p) && classify_dir_presence(&p)? {
+            pruned_retained.insert(p);
+        }
+    }
+    let mut pruned_known_out = std::collections::HashSet::with_capacity(next_known_out.len());
+    for p in next_known_out {
+        if scan_out_dir.is_some_and(|cur| cur == p.as_path()) || classify_dir_presence(&p)? {
+            pruned_known_out.insert(p);
+        }
+    }
+    let mut total_retained: u64 = 0;
+    for p in &pruned_retained {
+        total_retained = total_retained.saturating_add(measure_recovery_dir_bytes_bounded(p, 0)?);
+    }
+    state.retained_dirs = pruned_retained;
+    state.known_out_dirs = pruned_known_out;
+    state.retained_bytes = total_retained;
+    Ok(total_retained)
 }
 
 fn register_xyz_recovery_dir(dir: &Path, registry_path: Option<&Path>) -> Result<u64, String> {
@@ -1690,32 +2121,17 @@ fn register_xyz_recovery_dir(dir: &Path, registry_path: Option<&Path>) -> Result
         .lock()
         .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
     let state = &mut *state;
-    if let Some(rp) = registry_path {
-        load_xyz_recovery_registry_into(rp, &mut state.retained_dirs, &mut state.known_out_dirs)?;
-    }
     state.active_dirs.remove(dir);
     state.retained_dirs.insert(dir.to_path_buf());
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         state.known_out_dirs.insert(parent.to_path_buf());
     }
-    let active_snapshot = &state.active_dirs;
-    state.retained_dirs.retain(|p| {
-        !active_snapshot.contains(p)
-            && fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
-    });
-    state.known_out_dirs.retain(|p| {
-        fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
-    });
-    let total = state
-        .retained_dirs
-        .iter()
-        .map(|p| measure_recovery_dir_bytes_bounded(p, 0))
-        .fold(0u64, u64::saturating_add);
-    state.retained_bytes = total;
     if let Some(rp) = registry_path {
-        persist_xyz_recovery_registry(rp, &state.retained_dirs, &state.known_out_dirs)?;
+        let (_, total) = sync_registry_state_locked(state, rp, None, false)?;
+        Ok(total)
+    } else {
+        reconcile_in_memory_only_locked(state, None)
     }
-    Ok(total)
 }
 
 fn is_xyz_or_gis_recovery_dir_name(name: &str) -> bool {
@@ -1740,42 +2156,6 @@ fn has_inner_stitch_recovery_dir(stage_dir: &Path, err_msg: &str) -> bool {
             })
 }
 
-fn reconcile_xyz_recovery_quota_locked(
-    state: &mut XyzGlobalQuotaState,
-    registry_path: Option<&Path>,
-    scan_out_dir: Option<&Path>,
-) -> Result<u64, String> {
-    if let Some(rp) = registry_path {
-        load_xyz_recovery_registry_into(rp, &mut state.retained_dirs, &mut state.known_out_dirs)?;
-    }
-    if let Some(out_dir) = scan_out_dir {
-        state.known_out_dirs.insert(out_dir.to_path_buf());
-    }
-    let dirs_to_scan: Vec<PathBuf> = state.known_out_dirs.iter().cloned().collect();
-    for out_dir in dirs_to_scan {
-        scan_out_dir_for_recovery_dirs(&out_dir, &state.active_dirs, &mut state.retained_dirs);
-    }
-    let active_snapshot = &state.active_dirs;
-    state.retained_dirs.retain(|p| {
-        !active_snapshot.contains(p)
-            && fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
-    });
-    state.known_out_dirs.retain(|p| {
-        scan_out_dir.is_some_and(|cur| cur == p.as_path())
-            || fs::symlink_metadata(p).is_ok_and(|m| !is_reparse_or_symlink_meta(&m) && m.is_dir())
-    });
-    let total = state
-        .retained_dirs
-        .iter()
-        .map(|p| measure_recovery_dir_bytes_bounded(p, 0))
-        .fold(0u64, u64::saturating_add);
-    state.retained_bytes = total;
-    if let Some(rp) = registry_path {
-        persist_xyz_recovery_registry(rp, &state.retained_dirs, &state.known_out_dirs)?;
-    }
-    Ok(total)
-}
-
 fn reconcile_xyz_recovery_quota(
     registry_path: Option<&Path>,
     scan_out_dir: Option<&Path>,
@@ -1783,14 +2163,20 @@ fn reconcile_xyz_recovery_quota(
     let mut state = XYZ_GLOBAL_QUOTA_STATE
         .lock()
         .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-    reconcile_xyz_recovery_quota_locked(&mut state, registry_path, scan_out_dir)
+    if let Some(rp) = registry_path {
+        let (_, total) = sync_registry_state_locked(&mut state, rp, scan_out_dir, true)?;
+        Ok(total)
+    } else {
+        reconcile_in_memory_only_locked(&mut state, scan_out_dir)
+    }
 }
 
 /// Tracks aggregate disk staging usage (tiles, sidecars, VRT, stitched outputs, ZIP,
 /// MBTiles, manifest, and Phase-1 backups) per export AND globally across concurrent exports
-/// plus durable preserved recovery directories.
+/// and cooperating OS processes plus durable preserved recovery directories.
 pub(crate) struct XyzStagingQuotaGuard {
     export_used: u64,
+    export_leased: u64,
     per_export_limit: u64,
     recovery_registry_path: Option<PathBuf>,
 }
@@ -1800,6 +2186,7 @@ impl XyzStagingQuotaGuard {
     fn new(per_export_limit: u64) -> Self {
         Self {
             export_used: 0,
+            export_leased: 0,
             per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
             recovery_registry_path: None,
         }
@@ -1808,6 +2195,7 @@ impl XyzStagingQuotaGuard {
     fn new_with_registry(per_export_limit: u64, recovery_registry_path: PathBuf) -> Self {
         Self {
             export_used: 0,
+            export_leased: 0,
             per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
             recovery_registry_path: Some(recovery_registry_path),
         }
@@ -1826,56 +2214,115 @@ impl XyzStagingQuotaGuard {
                 self.per_export_limit
             ));
         }
+        if next_export <= self.export_leased {
+            self.export_used = next_export;
+            return Ok(self.export_used);
+        }
+        let need = next_export - self.export_leased;
         let mut state = XYZ_GLOBAL_QUOTA_STATE
             .lock()
             .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-        let exceeds_global = state
-            .active_bytes
-            .checked_add(bytes)
-            .and_then(|v| v.checked_add(state.retained_bytes))
-            .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?
-            > XYZ_MAX_GLOBAL_STAGING_BYTES;
-        if exceeds_global && state.retained_bytes > 0 {
-            reconcile_xyz_recovery_quota_locked(
-                &mut state,
-                self.recovery_registry_path.as_deref(),
-                None,
-            )?;
+        if let Some(rp) = self.recovery_registry_path.clone() {
+            let file_lock = XyzRegistryFileLock::acquire(&rp)?;
+            let (mut other_active, mut retained) =
+                sync_registry_state_with_lock(&mut state, &rp, None, false, &file_lock)?;
+            let exceeds_needed = state
+                .active_bytes
+                .checked_add(other_active)
+                .and_then(|v| v.checked_add(need))
+                .and_then(|v| v.checked_add(retained))
+                .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?
+                > XYZ_MAX_GLOBAL_STAGING_BYTES;
+            if exceeds_needed && retained > 0 {
+                let (o2, r2) =
+                    sync_registry_state_with_lock(&mut state, &rp, None, true, &file_lock)?;
+                other_active = o2;
+                retained = r2;
+            }
+            let used_global = other_active
+                .checked_add(state.active_bytes)
+                .and_then(|v| v.checked_add(retained))
+                .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?;
+            let available_global = XYZ_MAX_GLOBAL_STAGING_BYTES.saturating_sub(used_global);
+            if need > available_global {
+                return Err(format!(
+                    "XYZ_STAGING_QUOTA_EXCEEDED: 并发导出总暂存空间超出全局上限 ({XYZ_MAX_GLOBAL_STAGING_BYTES} 字节)"
+                ));
+            }
+            let per_rem = self.per_export_limit.saturating_sub(self.export_leased);
+            let grant = need
+                .max(XYZ_QUOTA_LEASE_CHUNK_BYTES.min(per_rem))
+                .min(available_global)
+                .max(need);
+            state.active_bytes = state
+                .active_bytes
+                .checked_add(grant)
+                .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?;
+            if let Err(err) =
+                sync_registry_state_with_lock(&mut state, &rp, None, false, &file_lock)
+            {
+                state.active_bytes = state.active_bytes.saturating_sub(grant);
+                return Err(err);
+            }
+            self.export_leased += grant;
+            self.export_used = next_export;
+            Ok(self.export_used)
+        } else {
+            let exceeds_global = state
+                .active_bytes
+                .checked_add(need)
+                .and_then(|v| v.checked_add(state.retained_bytes))
+                .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?
+                > XYZ_MAX_GLOBAL_STAGING_BYTES;
+            if exceeds_global && state.retained_bytes > 0 {
+                reconcile_in_memory_only_locked(&mut state, None)?;
+            }
+            let next_global = state
+                .active_bytes
+                .checked_add(need)
+                .and_then(|v| v.checked_add(state.retained_bytes))
+                .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?;
+            if next_global > XYZ_MAX_GLOBAL_STAGING_BYTES {
+                return Err(format!(
+                    "XYZ_STAGING_QUOTA_EXCEEDED: 并发导出总暂存空间超出全局上限 ({XYZ_MAX_GLOBAL_STAGING_BYTES} 字节)"
+                ));
+            }
+            state.active_bytes += need;
+            self.export_leased += need;
+            self.export_used = next_export;
+            Ok(self.export_used)
         }
-        let next_global = state
-            .active_bytes
-            .checked_add(bytes)
-            .and_then(|v| v.checked_add(state.retained_bytes))
-            .ok_or_else(|| "XYZ_STAGING_QUOTA_EXCEEDED: 全局暂存空间计数溢出".to_owned())?;
-        if next_global > XYZ_MAX_GLOBAL_STAGING_BYTES {
-            return Err(format!(
-                "XYZ_STAGING_QUOTA_EXCEEDED: 并发导出总暂存空间超出全局上限 ({XYZ_MAX_GLOBAL_STAGING_BYTES} 字节)"
-            ));
-        }
-        state.active_bytes += bytes;
-        self.export_used = next_export;
-        Ok(self.export_used)
     }
 
     fn release(&mut self, bytes: u64) {
         let dec = bytes.min(self.export_used);
         if dec > 0 {
-            if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
-                state.active_bytes = state.active_bytes.saturating_sub(dec);
-            }
             self.export_used -= dec;
+            let surplus = self.export_leased.saturating_sub(self.export_used);
+            if surplus > 0 {
+                if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
+                    state.active_bytes = state.active_bytes.saturating_sub(surplus);
+                    self.export_leased -= surplus;
+                    if let Some(ref rp) = self.recovery_registry_path {
+                        let _ = sync_registry_state_locked(&mut state, rp, None, false);
+                    }
+                }
+            }
         }
     }
 
     #[cfg(test)]
     fn remaining(&self) -> u64 {
         let per_rem = self.per_export_limit.saturating_sub(self.export_used);
-        let used_global = XYZ_GLOBAL_QUOTA_STATE
+        let unleased_global = XYZ_GLOBAL_QUOTA_STATE
             .lock()
-            .map(|s| s.active_bytes.saturating_add(s.retained_bytes))
-            .unwrap_or(XYZ_MAX_GLOBAL_STAGING_BYTES);
-        let global_rem = XYZ_MAX_GLOBAL_STAGING_BYTES.saturating_sub(used_global);
-        per_rem.min(global_rem)
+            .map(|s| {
+                XYZ_MAX_GLOBAL_STAGING_BYTES
+                    .saturating_sub(s.active_bytes.saturating_add(s.retained_bytes))
+            })
+            .unwrap_or(0);
+        let unconsumed_lease = self.export_leased.saturating_sub(self.export_used);
+        per_rem.min(unleased_global.saturating_add(unconsumed_lease))
     }
 
     #[cfg(test)]
@@ -1902,12 +2349,18 @@ impl XyzStagingQuotaGuard {
 
 impl Drop for XyzStagingQuotaGuard {
     fn drop(&mut self) {
-        if self.export_used > 0 {
+        if self.export_leased > 0 {
             if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
-                state.active_bytes = state.active_bytes.saturating_sub(self.export_used);
+                state.active_bytes = state.active_bytes.saturating_sub(self.export_leased);
+                self.export_leased = 0;
+                self.export_used = 0;
+                if let Some(ref rp) = self.recovery_registry_path {
+                    let _ = sync_registry_state_locked(&mut state, rp, None, false);
+                }
             }
-            self.export_used = 0;
         }
+        self.export_used = 0;
+        self.export_leased = 0;
     }
 }
 
@@ -6489,23 +6942,42 @@ struct XyzExportStagingGuard {
 }
 
 impl XyzExportStagingGuard {
-    fn register_active_stage(stage_dir: &Path) {
-        if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
-            state.active_dirs.insert(stage_dir.to_path_buf());
+    fn register_active_stage(
+        stage_dir: &Path,
+        out_dir: Option<&Path>,
+        registry_path: Option<&Path>,
+    ) -> Result<(), String> {
+        let mut state = XYZ_GLOBAL_QUOTA_STATE
+            .lock()
+            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+        state.active_dirs.insert(stage_dir.to_path_buf());
+        if let Some(rp) = registry_path {
+            if let Err(err) = sync_registry_state_locked(&mut state, rp, out_dir, false) {
+                state.active_dirs.remove(stage_dir);
+                return Err(err);
+            }
         }
+        Ok(())
     }
 
-    fn unregister_active_stage(stage_dir: &Path) {
+    fn unregister_active_stage(stage_dir: &Path, registry_path: Option<&Path>) {
         if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
             state.active_dirs.remove(stage_dir);
+            if let Some(rp) = registry_path {
+                let _ = sync_registry_state_locked(&mut state, rp, None, false);
+            }
         }
     }
 
-    fn set_recovery_registry(&mut self, registry_path: PathBuf) {
-        self.recovery_registry_path = Some(registry_path);
+    #[cfg(test)]
+    fn create_in(out_dir: &Path) -> Result<Self, String> {
+        Self::create_in_with_registry(out_dir, None)
     }
 
-    fn create_in(out_dir: &Path) -> Result<Self, String> {
+    fn create_in_with_registry(
+        out_dir: &Path,
+        registry_path: Option<&Path>,
+    ) -> Result<Self, String> {
         let pid = std::process::id();
         #[cfg(unix)]
         {
@@ -6516,7 +6988,7 @@ impl XyzExportStagingGuard {
                 let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
                 let cand_os = std::ffi::OsStr::new(&cand);
                 let stage_dir = out_dir.join(&cand);
-                Self::register_active_stage(&stage_dir);
+                Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)?;
                 match unix_dir_io::mkdirat_anchored(out_dir_fd.as_raw_fd(), cand_os, 0o700) {
                     Ok(()) => {
                         match unix_dir_io::openat_dir_nofollow(out_dir_fd.as_raw_fd(), cand_os) {
@@ -6526,7 +6998,7 @@ impl XyzExportStagingGuard {
                                     stage_dir,
                                     stage_name: cand_os.to_os_string(),
                                     preserve: false,
-                                    recovery_registry_path: None,
+                                    recovery_registry_path: registry_path.map(Path::to_path_buf),
                                     out_dir_fd,
                                     stage_dir_fd: Some(stage_dir_fd),
                                 });
@@ -6537,17 +7009,17 @@ impl XyzExportStagingGuard {
                                     cand_os,
                                     libc::AT_REMOVEDIR,
                                 );
-                                Self::unregister_active_stage(&stage_dir);
+                                Self::unregister_active_stage(&stage_dir, registry_path);
                                 return Err(format!("XYZ_STAGE: OPEN_STAGE_DIR_FAILED: {e}"));
                             }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Self::unregister_active_stage(&stage_dir);
+                        Self::unregister_active_stage(&stage_dir, registry_path);
                         continue;
                     }
                     Err(e) => {
-                        Self::unregister_active_stage(&stage_dir);
+                        Self::unregister_active_stage(&stage_dir, registry_path);
                         return Err(format!("XYZ_STAGE: MKDIR_STAGE_FAILED: {e}"));
                     }
                 }
@@ -6563,22 +7035,22 @@ impl XyzExportStagingGuard {
                 let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
                 let stage_dir = out_dir.join(&cand);
-                Self::register_active_stage(&stage_dir);
+                Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)?;
                 match fs::create_dir(&stage_dir) {
                     Ok(()) => {
                         return Ok(Self {
                             out_dir: out_dir.to_path_buf(),
                             stage_dir,
                             preserve: false,
-                            recovery_registry_path: None,
+                            recovery_registry_path: registry_path.map(Path::to_path_buf),
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Self::unregister_active_stage(&stage_dir);
+                        Self::unregister_active_stage(&stage_dir, registry_path);
                         continue;
                     }
                     Err(e) => {
-                        Self::unregister_active_stage(&stage_dir);
+                        Self::unregister_active_stage(&stage_dir, registry_path);
                         return Err(format!("XYZ_STAGE: MKDIR_STAGE_FAILED: {e}"));
                     }
                 }
@@ -6646,7 +7118,7 @@ impl Drop for XyzExportStagingGuard {
             let _ =
                 register_xyz_recovery_dir(&self.stage_dir, self.recovery_registry_path.as_deref());
         } else {
-            Self::unregister_active_stage(&self.stage_dir);
+            Self::unregister_active_stage(&self.stage_dir, self.recovery_registry_path.as_deref());
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
@@ -6989,7 +7461,12 @@ fn publish_xyz_staged_batch_atomically(
             ));
         }
 
-        let exists_size_res: Result<Option<(u64, u64, u64)>, String> = {
+        #[cfg(unix)]
+        type XyzBackupFileId = (u64, u64);
+        #[cfg(not(unix))]
+        type XyzBackupFileId = NonUnixFileId;
+
+        let exists_size_res: Result<Option<(u64, XyzBackupFileId)>, String> = {
             #[cfg(unix)]
             {
                 use std::os::unix::io::AsRawFd;
@@ -7004,8 +7481,7 @@ fn publish_xyz_staged_batch_atomically(
                                 } else {
                                     Ok(Some((
                                         st.st_size.max(0) as u64,
-                                        st.st_dev as u64,
-                                        st.st_ino as u64,
+                                        (st.st_dev as u64, st.st_ino as u64),
                                     )))
                                 }
                             }
@@ -7026,7 +7502,19 @@ fn publish_xyz_staged_batch_atomically(
                             if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
                                 Err("XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned())
                             } else {
-                                Ok(Some((meta.len(), 0, 0)))
+                                let orig_file = fs::File::open(&dst_p)
+                                    .map_err(|e| format!("XYZ_COMMIT: OPEN_DEST_FAILED: {e}"))?;
+                                let fmeta = orig_file
+                                    .metadata()
+                                    .map_err(|e| format!("XYZ_COMMIT: STAT_DEST_FAILED: {e}"))?;
+                                if !fmeta.file_type().is_file() {
+                                    return Err(
+                                        "XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned()
+                                    );
+                                }
+                                let orig_id = read_non_unix_file_id(&orig_file)?;
+                                drop(orig_file);
+                                Ok(Some((fmeta.len(), orig_id)))
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -7047,7 +7535,7 @@ fn publish_xyz_staged_batch_atomically(
                 ));
             }
         };
-        if let Some((bak_bytes, orig_dev, orig_ino)) = existing_info_opt {
+        if let Some((bak_bytes, orig_id)) = existing_info_opt {
             if let Some(q_mutex) = quota {
                 let reserve_res = q_mutex
                     .lock()
@@ -7098,7 +7586,7 @@ fn publish_xyz_staged_batch_atomically(
                 ));
             }
             backups.push((idx, bak_name.clone()));
-            let actual_bak_info_res: Result<(u64, u64, u64), String> = {
+            let actual_bak_info_res: Result<(u64, XyzBackupFileId), String> = {
                 #[cfg(unix)]
                 {
                     unix_dir_io::fstatat_nofollow(src_fd, &bak_name)
@@ -7106,21 +7594,36 @@ fn publish_xyz_staged_batch_atomically(
                         .and_then(|st_opt| {
                             st_opt
                                 .map(|st| {
-                                    (st.st_size.max(0) as u64, st.st_dev as u64, st.st_ino as u64)
+                                    (
+                                        st.st_size.max(0) as u64,
+                                        (st.st_dev as u64, st.st_ino as u64),
+                                    )
                                 })
                                 .ok_or_else(|| "XYZ_COMMIT_BACKUP: BACKUP_MISSING".to_owned())
                         })
                 }
                 #[cfg(not(unix))]
                 {
-                    fs::symlink_metadata(staging.stage_dir.join(&bak_name))
-                        .map(|m| (m.len(), orig_dev, orig_ino))
-                        .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))
+                    let bak_p = staging.stage_dir.join(&bak_name);
+                    (|| -> Result<(u64, XyzBackupFileId), String> {
+                        let sym = fs::symlink_metadata(&bak_p)
+                            .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))?;
+                        if is_reparse_or_symlink_meta(&sym) || !sym.file_type().is_file() {
+                            return Err("XYZ_COMMIT_BACKUP: INVALID_BACKUP_TYPE".to_owned());
+                        }
+                        let bak_f = fs::File::open(&bak_p)
+                            .map_err(|e| format!("XYZ_COMMIT_BACKUP: OPEN_BACKUP_FAILED: {e}"))?;
+                        let fmeta = bak_f
+                            .metadata()
+                            .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))?;
+                        let bak_id = read_non_unix_file_id(&bak_f)?;
+                        Ok((fmeta.len(), bak_id))
+                    })()
                 }
             };
             match actual_bak_info_res {
-                Ok((actual_bak_bytes, actual_dev, actual_ino)) => {
-                    if cfg!(unix) && (actual_dev != orig_dev || actual_ino != orig_ino) {
+                Ok((actual_bak_bytes, actual_id)) => {
+                    if actual_id != orig_id {
                         return Err(rollback_backups_and_committed(
                             staging,
                             Vec::new(),
@@ -13566,9 +14069,11 @@ pub fn execute_open_geodata_query_with_progress(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             if sg_guard.is_none() {
-                                match XyzExportStagingGuard::create_in(&out_dir) {
-                                    Ok(mut sg) => {
-                                        sg.set_recovery_registry(recovery_registry_path.clone());
+                                match XyzExportStagingGuard::create_in_with_registry(
+                                    &out_dir,
+                                    Some(&recovery_registry_path),
+                                ) {
+                                    Ok(sg) => {
                                         *sg_guard = Some(sg);
                                     }
                                     Err(err) => {
@@ -13921,7 +14426,7 @@ pub fn execute_open_geodata_query_with_progress(
                                         drop(raw_bytes);
                                         match decode_res {
                                             Ok((tw, th, rgba_reserved)) => {
-                                                let entry_bytes = rgba_reserved.len() as u64;
+                                                let entry_bytes = rgba_reserved.reserved_bytes();
                                                 let entry = std::sync::Arc::new(CachedGcjTile {
                                                     w: tw,
                                                     h: th,
@@ -15003,7 +15508,9 @@ pub fn execute_open_geodata_query_with_progress(
                                 sg.stage_dir(),
                                 Some(&recovery_registry_path),
                             ) {
-                                out_err = format!("{out_err}（恢复目录登记失败: {reg_err}）");
+                                if !out_err.contains("恢复目录登记失败:") {
+                                    out_err = format!("{out_err}（恢复目录登记失败: {reg_err}）");
+                                }
                             }
                         }
                     }
@@ -33344,6 +33851,122 @@ files = [\n\
             .known_out_dirs
             .contains(&prev_out_dir.to_string_lossy().into_owned()));
         let _ = fs::remove_dir_all(&rec_root);
+
+        // Cross-process active_leases limit enforcement + dead-PID lease pruning + unreadable-dir error propagation.
+        {
+            let ipc_root = std::env::temp_dir().join(format!(
+                "eostage-xyz-ipc-lease-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&ipc_root);
+            fs::create_dir_all(&ipc_root).unwrap();
+            let ipc_reg = ipc_root.join("xyz_recovery_registry.json");
+            let dead_rec_dir = ipc_root.join("dead_rec_dir");
+            fs::create_dir_all(&dead_rec_dir).unwrap();
+            fs::write(dead_rec_dir.join("part.bin"), vec![1u8; 256]).unwrap();
+
+            #[cfg(unix)]
+            let live_external_pid = unsafe { libc::getppid() } as u32;
+            #[cfg(not(unix))]
+            let live_external_pid = std::process::id().saturating_add(1);
+
+            let seed_reg = XyzRecoveryRegistryFile {
+                recovery_dirs: Vec::new(),
+                known_out_dirs: vec![ipc_root.to_string_lossy().into_owned()],
+                active_leases: vec![
+                    XyzActiveLeaseEntry {
+                        pid: live_external_pid,
+                        active_bytes: XYZ_MAX_GLOBAL_STAGING_BYTES - 100,
+                        active_dirs: Vec::new(),
+                    },
+                    XyzActiveLeaseEntry {
+                        pid: 999_999_999,
+                        active_bytes: 512 * 1024 * 1024,
+                        active_dirs: vec![dead_rec_dir.to_string_lossy().into_owned()],
+                    },
+                ],
+            };
+            fs::write(&ipc_reg, serde_json::to_vec(&seed_reg).unwrap()).unwrap();
+            if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
+                state.retained_dirs.clear();
+                state.known_out_dirs.clear();
+                state.retained_bytes = 0;
+            }
+            let _ = reconcile_xyz_recovery_quota(Some(&ipc_reg), None).unwrap();
+            let after_dead_prune: XyzRecoveryRegistryFile =
+                serde_json::from_str(&fs::read_to_string(&ipc_reg).unwrap()).unwrap();
+            #[cfg(unix)]
+            {
+                assert!(
+                    after_dead_prune
+                        .active_leases
+                        .iter()
+                        .any(|l| l.pid == live_external_pid),
+                    "live external PID lease must be preserved across reconcile"
+                );
+                assert!(
+                    !after_dead_prune
+                        .active_leases
+                        .iter()
+                        .any(|l| l.pid == 999_999_999),
+                    "dead PID lease must be pruned"
+                );
+                assert!(
+                    after_dead_prune
+                        .recovery_dirs
+                        .contains(&dead_rec_dir.to_string_lossy().into_owned()),
+                    "dead PID active_dir must promote into retained recovery_dirs"
+                );
+
+                // Even though process-local active_bytes == 0, global reserve(200) must fail
+                // because live_external_pid already leases `XYZ_MAX_GLOBAL_STAGING_BYTES - 100`.
+                // Note `dead_rec_dir` has 256 retained bytes, exceeding remaining 100 bytes;
+                // remove `dead_rec_dir` first so exact boundary 100 bytes remains available.
+                fs::remove_dir_all(&dead_rec_dir).unwrap();
+                assert_eq!(
+                    reconcile_xyz_recovery_quota(Some(&ipc_reg), None).unwrap(),
+                    0
+                );
+                let mut q_ext = XyzStagingQuotaGuard::new_with_registry(4096, ipc_reg.clone());
+                assert!(q_ext.reserve(200).is_err());
+                assert_eq!(q_ext.reserve(50).unwrap(), 50);
+                drop(q_ext);
+            }
+
+            #[cfg(unix)]
+            if unsafe { libc::geteuid() } != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let unrec_dir = ipc_root.join(".eostage_xyz_txn_unreadable");
+                fs::create_dir_all(&unrec_dir).unwrap();
+                fs::write(unrec_dir.join("bak.bin"), vec![4u8; 64]).unwrap();
+                register_xyz_recovery_dir(&unrec_dir, Some(&ipc_reg)).unwrap();
+                let reg_snapshot = fs::read(&ipc_reg).unwrap();
+                fs::set_permissions(&unrec_dir, fs::Permissions::from_mode(0o000)).unwrap();
+                let err_res = reconcile_xyz_recovery_quota(Some(&ipc_reg), None);
+                fs::set_permissions(&unrec_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(
+                    err_res.is_err(),
+                    "inaccessible recovery dir must propagate error rather than undercounting or pruning"
+                );
+                assert_eq!(
+                    fs::read(&ipc_reg).unwrap(),
+                    reg_snapshot,
+                    "registry must remain untouched on scan/measurement error"
+                );
+            }
+
+            if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
+                state.retained_dirs.clear();
+                state.known_out_dirs.clear();
+                state.retained_bytes = 0;
+            }
+            let _ = fs::remove_dir_all(&ipc_root);
+            let _ = reconcile_xyz_recovery_quota(None, None);
+        }
 
         // Inner `.eostage_mosaic_stage_*` recovery dir inside outer `XyzExportStagingGuard`
         // triggers `preserve_for_recovery()` and survives outer cleanup.

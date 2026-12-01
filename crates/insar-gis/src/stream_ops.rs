@@ -166,6 +166,123 @@ impl Drop for GlobalMemoryBudgetReservation {
     }
 }
 
+enum BoundedReadError {
+    Budget(NativeGisError),
+    OverLimit,
+    Io(std::io::Error),
+    Alloc,
+}
+
+impl BoundedReadError {
+    fn into_native_error(self, max_bytes: u64) -> NativeGisError {
+        match self {
+            Self::Budget(e) => e,
+            Self::OverLimit => error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("文件体积超出安全上限 ({max_bytes} 字节)"),
+            ),
+            Self::Io(e) => error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("读取数据失败: {e}"),
+            ),
+            Self::Alloc => error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "读取数据内存分配失败",
+            ),
+        }
+    }
+}
+
+fn sync_reservation_to_capacity(
+    reservation: &mut GlobalMemoryBudgetReservation,
+    cap: usize,
+    per_op_cap: u64,
+) -> Result<(), NativeGisError> {
+    let target = cap as u64;
+    let cur = reservation.reserved_bytes();
+    if cur > target {
+        reservation.release_partial(cur - target);
+        Ok(())
+    } else if cur < target {
+        reservation.try_grow(target - cur, per_op_cap)
+    } else {
+        Ok(())
+    }
+}
+
+fn read_bounded_vec_with_budget<R: std::io::Read>(
+    mut reader: R,
+    initial_hint: u64,
+    max_bytes: u64,
+    per_op_cap: u64,
+) -> Result<(Vec<u8>, GlobalMemoryBudgetReservation), BoundedReadError> {
+    let clamped_cap = per_op_cap.min(GLOBAL_PEAK_MEMORY_BUDGET_BYTES);
+    let effective_max = max_bytes.min(clamped_cap);
+    let mut reservation = GlobalMemoryBudgetReservation::try_reserve(0, per_op_cap)
+        .map_err(BoundedReadError::Budget)?;
+    let mut data = Vec::new();
+    if initial_hint > 0 && initial_hint <= effective_max {
+        reservation
+            .try_grow(initial_hint, per_op_cap)
+            .map_err(BoundedReadError::Budget)?;
+        data.try_reserve_exact(initial_hint as usize)
+            .map_err(|_| BoundedReadError::Alloc)?;
+        sync_reservation_to_capacity(&mut reservation, data.capacity(), per_op_cap)
+            .map_err(BoundedReadError::Budget)?;
+    }
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(BoundedReadError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let next_len = data
+            .len()
+            .checked_add(n)
+            .ok_or(BoundedReadError::OverLimit)?;
+        if (next_len as u64) > max_bytes {
+            return Err(BoundedReadError::OverLimit);
+        }
+        if (next_len as u64) > effective_max {
+            let need = (next_len as u64).saturating_sub(reservation.reserved_bytes());
+            reservation
+                .try_grow(need, per_op_cap)
+                .map_err(BoundedReadError::Budget)?;
+            return Err(BoundedReadError::OverLimit);
+        }
+        if next_len > data.capacity() {
+            let desired_cap = data
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(effective_max as usize);
+            let cur_res = reservation.reserved_bytes();
+            let need_desired = (desired_cap as u64).saturating_sub(cur_res);
+            let target_cap =
+                if need_desired == 0 || reservation.try_grow(need_desired, per_op_cap).is_ok() {
+                    desired_cap
+                } else {
+                    let need_exact = (next_len as u64).saturating_sub(cur_res);
+                    reservation
+                        .try_grow(need_exact, per_op_cap)
+                        .map_err(BoundedReadError::Budget)?;
+                    next_len
+                };
+            data.try_reserve_exact(target_cap - data.len())
+                .map_err(|_| BoundedReadError::Alloc)?;
+            sync_reservation_to_capacity(&mut reservation, data.capacity(), per_op_cap)
+                .map_err(BoundedReadError::Budget)?;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    if data.capacity() > data.len() {
+        data.shrink_to_fit();
+    }
+    sync_reservation_to_capacity(&mut reservation, data.capacity(), per_op_cap)
+        .map_err(BoundedReadError::Budget)?;
+    Ok((data, reservation))
+}
+
 /// Heap byte buffer coupled atomically to a `GlobalMemoryBudgetReservation` so callers cannot
 /// drop the memory reservation while retaining the decoded or cropped buffer.
 #[derive(Debug)]
@@ -175,60 +292,44 @@ pub struct ReservedByteBuffer {
 }
 
 impl ReservedByteBuffer {
-    pub fn try_from_vec(data: Vec<u8>) -> Result<Self, NativeGisError> {
+    pub fn try_from_vec(mut data: Vec<u8>) -> Result<Self, NativeGisError> {
+        if data.capacity() > data.len() {
+            data.shrink_to_fit();
+        }
         let reservation = GlobalMemoryBudgetReservation::try_reserve(
-            data.len() as u64,
+            data.capacity() as u64,
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
         )?;
         Ok(Self { data, reservation })
     }
 
     pub(crate) fn from_reserved(
-        data: Vec<u8>,
+        mut data: Vec<u8>,
         mut reservation: GlobalMemoryBudgetReservation,
-    ) -> Self {
-        let target = data.len() as u64;
-        let cur = reservation.reserved_bytes();
-        if cur > target {
-            reservation.release_partial(cur - target);
+    ) -> Result<Self, NativeGisError> {
+        if data.capacity() > data.len() {
+            data.shrink_to_fit();
         }
-        Self { data, reservation }
+        sync_reservation_to_capacity(
+            &mut reservation,
+            data.capacity(),
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
+        Ok(Self { data, reservation })
     }
 
     pub fn read_bounded_with_budget<R: std::io::Read>(
-        mut reader: R,
+        reader: R,
         max_bytes: u64,
         per_op_cap: u64,
     ) -> Result<Self, NativeGisError> {
-        let mut reservation = GlobalMemoryBudgetReservation::try_reserve(0, per_op_cap)?;
-        let mut data = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut chunk).map_err(|e| {
-                error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    format!("读取数据失败: {e}"),
-                )
-            })?;
-            if n == 0 {
-                break;
-            }
-            let next_len = (data.len() as u64).checked_add(n as u64).ok_or_else(|| {
-                error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    "读取数据大小溢出",
-                )
-            })?;
-            if next_len > max_bytes {
-                return Err(error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    format!("文件体积超出安全上限 ({max_bytes} 字节)"),
-                ));
-            }
-            reservation.try_grow(n as u64, per_op_cap)?;
-            data.extend_from_slice(&chunk[..n]);
-        }
+        let (data, reservation) = read_bounded_vec_with_budget(reader, 0, max_bytes, per_op_cap)
+            .map_err(|e| e.into_native_error(max_bytes))?;
         Ok(Self { data, reservation })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
     }
 
     pub fn reserved_bytes(&self) -> u64 {
@@ -3877,20 +3978,9 @@ struct NonUnixFileId {
 }
 
 #[cfg(not(unix))]
-fn hash_and_id_file_non_unix(
-    path: &Path,
-) -> Result<(NonUnixFileId, u64, [u8; 32]), std::io::Error> {
-    use std::io::Read;
-    let meta = fs::symlink_metadata(path)?;
-    if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target is not a regular file",
-        ));
-    }
-    let mut f = fs::File::open(path)?;
+fn read_non_unix_file_id(f: &fs::File) -> Result<NonUnixFileId, std::io::Error> {
     #[cfg(windows)]
-    let file_id = {
+    {
         use std::os::windows::io::AsRawHandle;
         #[repr(C)]
         struct ByHandleFileInformation {
@@ -3917,15 +4007,33 @@ fn hash_and_id_file_non_unix(
         if rc == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        NonUnixFileId {
+        Ok(NonUnixFileId {
             vol_serial: info.dw_volume_serial_number,
             file_index_high: info.n_file_index_high,
             file_index_low: info.n_file_index_low,
-        }
-    };
+        })
+    }
     #[cfg(not(windows))]
-    let file_id = NonUnixFileId {};
+    {
+        let _ = f;
+        Ok(NonUnixFileId {})
+    }
+}
 
+#[cfg(not(unix))]
+fn hash_and_id_file_non_unix(
+    path: &Path,
+) -> Result<(NonUnixFileId, u64, [u8; 32]), std::io::Error> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    let mut f = fs::File::open(path)?;
+    let file_id = read_non_unix_file_id(&f)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     let mut total: u64 = 0;
@@ -4449,46 +4557,109 @@ fn publish_file_batch_atomically_impl(
         #[cfg(not(test))]
         let injected_phase1_fail = false;
 
-        let target_exists_res: Result<bool, NativeGisError> = if injected_phase1_fail {
-            Err(error(
-                NativeGisErrorCode::DemReprojectionFailed,
-                "injected phase-1 target verification failure",
-            ))
-        } else {
-            #[cfg(unix)]
-            {
-                let pe = &pinned_entries[idx];
-                unix_dir_io::check_target_not_symlink_or_dir_anchored(pe.dst_fd, &pe.dst_name)
-            }
-            #[cfg(not(unix))]
-            {
-                match fs::symlink_metadata(_target_dst) {
-                    Ok(meta) => {
-                        if is_reparse_or_symlink_meta(&meta) {
-                            Err(error(
-                                NativeGisErrorCode::DemReprojectionFailed,
-                                "目标输出文件为符号链接，拒绝覆盖",
-                            ))
-                        } else if meta.is_dir() {
-                            Err(error(
-                                NativeGisErrorCode::DemReprojectionFailed,
-                                "目标输出路径为目录，拒绝覆盖",
-                            ))
-                        } else {
-                            Ok(true)
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                    Err(_) => Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        "无法检查目标输出文件状态",
-                    )),
-                }
-            }
-        };
+        #[cfg(unix)]
+        type BatchBackupFileId = (u64, u64);
+        #[cfg(not(unix))]
+        type BatchBackupFileId = NonUnixFileId;
 
-        let target_exists = match target_exists_res {
-            Ok(exists) => exists,
+        let target_id_res: Result<Option<BatchBackupFileId>, NativeGisError> =
+            if injected_phase1_fail {
+                Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "injected phase-1 target verification failure",
+                ))
+            } else {
+                #[cfg(unix)]
+                {
+                    let pe = &pinned_entries[idx];
+                    unix_dir_io::check_target_not_symlink_or_dir_anchored(pe.dst_fd, &pe.dst_name)
+                        .and_then(|_| {
+                            match unix_dir_io::openat_readonly_nofollow(pe.dst_fd, &pe.dst_name) {
+                                Ok(orig_f) => {
+                                    let st = unix_dir_io::fstat_fd(orig_f.as_raw_fd()).map_err(
+                                        |_| {
+                                            error(
+                                                NativeGisErrorCode::DemReprojectionFailed,
+                                                "无法读取待备份输出文件元数据",
+                                            )
+                                        },
+                                    )?;
+                                    if !unix_dir_io::is_reg_stat(&st) {
+                                        Err(error(
+                                            NativeGisErrorCode::DemReprojectionFailed,
+                                            "目标输出路径不是常规文件，拒绝覆盖",
+                                        ))
+                                    } else {
+                                        Ok(Some((st.st_dev as u64, st.st_ino as u64)))
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "目标输出文件为符号链接，拒绝覆盖",
+                                )),
+                                Err(_) => Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "无法打开目标输出文件以校验状态",
+                                )),
+                            }
+                        })
+                }
+                #[cfg(not(unix))]
+                {
+                    match fs::symlink_metadata(_target_dst) {
+                        Ok(meta) => {
+                            if is_reparse_or_symlink_meta(&meta) {
+                                Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "目标输出文件为符号链接，拒绝覆盖",
+                                ))
+                            } else if meta.is_dir() {
+                                Err(error(
+                                    NativeGisErrorCode::DemReprojectionFailed,
+                                    "目标输出路径为目录，拒绝覆盖",
+                                ))
+                            } else {
+                                let orig_f = fs::File::open(_target_dst).map_err(|_| {
+                                    error(
+                                        NativeGisErrorCode::DemReprojectionFailed,
+                                        "无法打开目标输出文件以读取文件标识",
+                                    )
+                                })?;
+                                let fmeta = orig_f.metadata().map_err(|_| {
+                                    error(
+                                        NativeGisErrorCode::DemReprojectionFailed,
+                                        "无法校验目标输出文件类型",
+                                    )
+                                })?;
+                                if !fmeta.file_type().is_file() {
+                                    Err(error(
+                                        NativeGisErrorCode::DemReprojectionFailed,
+                                        "目标输出路径不是常规文件，拒绝覆盖",
+                                    ))
+                                } else {
+                                    let orig_id = read_non_unix_file_id(&orig_f).map_err(|_| {
+                                        error(
+                                            NativeGisErrorCode::DemReprojectionFailed,
+                                            "无法读取目标输出文件标识",
+                                        )
+                                    })?;
+                                    drop(orig_f);
+                                    Ok(Some(orig_id))
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(_) => Err(error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "无法检查目标输出文件状态",
+                        )),
+                    }
+                }
+            };
+
+        let orig_backup_id_opt = match target_id_res {
+            Ok(id_opt) => id_opt,
             Err(check_err) => {
                 if backups.is_empty() {
                     return Err(check_err);
@@ -4508,7 +4679,7 @@ fn publish_file_batch_atomically_impl(
             }
         };
 
-        if target_exists {
+        if let Some(orig_id) = orig_backup_id_opt {
             let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
             let bak_name = format!("batch_bak_{idx}_{seq}");
             let bak_name_os = std::ffi::OsString::from(&bak_name);
@@ -4543,7 +4714,39 @@ fn publish_file_batch_atomically_impl(
                     "无法备份已有输出文件且回滚恢复失败，原文件备份已保留于",
                 ));
             }
-            backups.push((idx, bak_path, bak_name_os));
+            backups.push((idx, bak_path.clone(), bak_name_os.clone()));
+            let backup_id_matches: bool = {
+                #[cfg(unix)]
+                {
+                    unix_dir_io::fstatat_nofollow(staging_dir.dir_fd_raw(), &bak_name_os)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|st| (st.st_dev as u64, st.st_ino as u64) == orig_id)
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::symlink_metadata(&bak_path)
+                        .ok()
+                        .filter(|m| !is_reparse_or_symlink_meta(m) && m.file_type().is_file())
+                        .and_then(|_| fs::File::open(&bak_path).ok())
+                        .and_then(|f| read_non_unix_file_id(&f).ok())
+                        .is_some_and(|actual_id| actual_id == orig_id)
+                }
+            };
+            if !backup_id_matches {
+                return Err(rollback_batch_after_error(
+                    entries,
+                    &backups,
+                    Vec::new(),
+                    staging_dir,
+                    #[cfg(unix)]
+                    &pinned_entries,
+                    #[cfg(test)]
+                    test_fault,
+                    "检测到输出文件在备份前被并发替换，已中止覆盖",
+                    "检测到并发替换且回滚恢复失败，原文件备份已保留于",
+                ));
+            }
         }
     }
 
@@ -6173,37 +6376,29 @@ fn open_tile_file_readonly_nofollow(tile_path: &Path) -> Option<fs::File> {
 fn read_tile_bytes_nofollow_parts(
     tile_path: &Path,
 ) -> Result<Option<(Vec<u8>, GlobalMemoryBudgetReservation)>, NativeGisError> {
-    use std::io::Read;
-    let Some(mut file) = open_tile_file_readonly_nofollow(tile_path) else {
+    let Some(file) = open_tile_file_readonly_nofollow(tile_path) else {
         return Ok(None);
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if file_len == 0 || file_len > MAX_VERIFY_TILE_BYTES {
         return Ok(None);
     }
-    let mut mem_guard =
-        GlobalMemoryBudgetReservation::try_reserve(file_len, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)?;
-    let mut buf = Vec::with_capacity(file_len as usize);
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let next_len = (buf.len() as u64).saturating_add(n as u64);
-                if next_len > MAX_VERIFY_TILE_BYTES {
-                    return Ok(None);
-                }
-                if next_len > mem_guard.reserved_bytes() {
-                    mem_guard.reserve_additional(
-                        next_len - mem_guard.reserved_bytes(),
-                        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
-                    )?;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Err(_) => return Ok(None),
+    let (buf, mem_guard) = match read_bounded_vec_with_budget(
+        file,
+        file_len,
+        MAX_VERIFY_TILE_BYTES,
+        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    ) {
+        Ok(ok) => ok,
+        Err(BoundedReadError::Budget(e)) => return Err(e),
+        Err(BoundedReadError::Alloc) => {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "读取瓦片文件内存分配失败",
+            ));
         }
-    }
+        Err(BoundedReadError::OverLimit | BoundedReadError::Io(_)) => return Ok(None),
+    };
     if buf.is_empty() {
         return Ok(None);
     }
@@ -6216,7 +6411,7 @@ fn read_tile_bytes_nofollow_reserved(
     let Some((buf, mem_guard)) = read_tile_bytes_nofollow_parts(tile_path)? else {
         return Ok(None);
     };
-    Ok(Some(ReservedByteBuffer::from_reserved(buf, mem_guard)))
+    Ok(Some(ReservedByteBuffer::from_reserved(buf, mem_guard)?))
 }
 
 /// Field drop order ensures `GDALClose` runs BEFORE `VsiMemBufferGuard` unlinks `/vsimem/`
@@ -6654,7 +6849,9 @@ pub(crate) fn crop_and_upsample_subtile_bytes(
         drop(out_vsi_guard);
         Some(out_bytes)
     };
-    Ok(out_bytes_opt.map(|bytes_vec| ReservedByteBuffer::from_reserved(bytes_vec, crop_mem)))
+    out_bytes_opt
+        .map(|bytes_vec| ReservedByteBuffer::from_reserved(bytes_vec, crop_mem))
+        .transpose()
 }
 
 /// Crop a parent tile at `tile_path` to the child quadrant `(sub_ix, sub_iy)` at zoom
@@ -7163,7 +7360,7 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
         }
         out_bytes
     };
-    Ok(ReservedByteBuffer::from_reserved(out_bytes, transcode_mem))
+    ReservedByteBuffer::from_reserved(out_bytes, transcode_mem)
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
@@ -7371,7 +7568,7 @@ pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
         Ok((
             w as u32,
             h as u32,
-            ReservedByteBuffer::from_reserved(rgba, mem_budget),
+            ReservedByteBuffer::from_reserved(rgba, mem_budget)?,
         ))
     }
 }
@@ -7550,7 +7747,7 @@ where
 
     if any_valid_px {
         Ok(Some((
-            ReservedByteBuffer::from_reserved(out, mem_budget),
+            ReservedByteBuffer::from_reserved(out, mem_budget)?,
             has_alpha,
         )))
     } else {
@@ -10558,6 +10755,36 @@ mod tests {
             .is_err());
         assert_eq!(r3.reserved_bytes(), 3072);
         drop(r3);
+        assert_eq!(
+            GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
+            0
+        );
+
+        let mut oversized_cap = Vec::with_capacity(65_536);
+        oversized_cap.extend_from_slice(&[42u8; 128]);
+        let rb_vec = ReservedByteBuffer::try_from_vec(oversized_cap).unwrap();
+        assert_eq!(rb_vec.len(), 128);
+        assert_eq!(rb_vec.reserved_bytes(), rb_vec.capacity() as u64);
+        assert!(rb_vec.capacity() < 4096);
+        drop(rb_vec);
+
+        let payload = vec![7u8; 150 * 1024];
+        let rb_read = ReservedByteBuffer::read_bounded_with_budget(
+            std::io::Cursor::new(&payload),
+            256 * 1024,
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )
+        .unwrap();
+        assert_eq!(rb_read.len(), payload.len());
+        assert_eq!(rb_read.reserved_bytes(), rb_read.capacity() as u64);
+        drop(rb_read);
+
+        assert!(ReservedByteBuffer::read_bounded_with_budget(
+            std::io::Cursor::new(&payload),
+            100 * 1024,
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )
+        .is_err());
         assert_eq!(
             GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
             0
