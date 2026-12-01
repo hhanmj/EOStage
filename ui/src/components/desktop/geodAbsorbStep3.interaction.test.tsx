@@ -273,6 +273,7 @@ test("4. DesktopWorkbench finishSearchBusy 必须调用 setSearching(false) 且�
     "activeSearchOwnerRef",
     "searchToken",
     "searchingRef",
+    "isMountedRef",
     `const finishSearchBusy = () => { ${body} }; finishSearchBusy();`,
   ) as (
     isExplicitDownload: boolean,
@@ -280,20 +281,31 @@ test("4. DesktopWorkbench finishSearchBusy 必须调用 setSearching(false) 且�
     activeSearchOwnerRef: { current: number },
     searchToken: number,
     searchingRef: { current: boolean },
+    isMountedRef: { current: boolean },
   ) => void;
 
   const ownerRef = { current: 7 };
   const sRef = { current: true };
   const calls: boolean[] = [];
-  runner(false, (value) => calls.push(value), ownerRef, 7, sRef);
+  runner(false, (value) => calls.push(value), ownerRef, 7, sRef, { current: true });
   assert.deepEqual(calls, [false]);
   assert.equal(ownerRef.current, 0);
   assert.equal(sRef.current, false);
 
+  const unmountedCalls: boolean[] = [];
+  const unmountedOwnerRef = { current: 7 };
+  const unmountedSRef = { current: true };
+  runner(false, (value) => unmountedCalls.push(value), unmountedOwnerRef, 7, unmountedSRef, {
+    current: false,
+  });
+  assert.deepEqual(unmountedCalls, []);
+  assert.equal(unmountedOwnerRef.current, 0);
+  assert.equal(unmountedSRef.current, false);
+
   const staleOwner = { current: 8 };
   const staleSRef = { current: true };
   const staleCalls: boolean[] = [];
-  runner(false, (value) => staleCalls.push(value), staleOwner, 7, staleSRef);
+  runner(false, (value) => staleCalls.push(value), staleOwner, 7, staleSRef, { current: true });
   assert.deepEqual(staleCalls, []);
   assert.equal(staleOwner.current, 8);
   assert.equal(staleSRef.current, true);

@@ -14,11 +14,12 @@
 
 use base64::Engine as _;
 use insar_gis::{
-    load_geo_vector_job_meta, validate_geo_vector_annotations_input, GeoVectorAnnotationInput,
-    GeoVectorPrepareRequest, GeoVectorVectorizeRequest, MAX_TILE_PNG_BYTES,
+    load_geo_vector_job_meta, validate_geo_vector_annotations_input, validate_png_bytes_strict,
+    GeoVectorAnnotationInput, GeoVectorPrepareRequest, GeoVectorVectorizeRequest,
+    MAX_TILE_PNG_BYTES,
 };
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,14 +56,17 @@ fn resolve_contained_job_dir(app_data_dir: &Path, job_id: &str) -> Result<PathBu
     if !is_valid_opaque_id(job_id) {
         return Err("INVALID_JOB_ID: job_id 仅允许 1..=64 位字母、数字、下划线或连字符".to_owned());
     }
+    crate::geodata_tools::check_no_symlink_ancestors_io(app_data_dir, "UNSAFE_JOB_DIR")?;
     if is_symlink_path(app_data_dir) {
         return Err("UNSAFE_JOB_DIR: 拒绝访问符号链接应用数据目录".to_owned());
     }
     let jobs_root = app_data_dir.join("geo_vector_jobs");
+    crate::geodata_tools::check_no_symlink_ancestors_io(&jobs_root, "UNSAFE_JOB_DIR")?;
     if is_symlink_path(&jobs_root) {
         return Err("UNSAFE_JOB_DIR: 拒绝访问符号链接 geo_vector_jobs 目录".to_owned());
     }
     let job_dir = jobs_root.join(job_id.trim());
+    crate::geodata_tools::check_no_symlink_ancestors_io(&job_dir, "UNSAFE_JOB_DIR")?;
     if is_symlink_path(&job_dir)
         || is_symlink_path(&job_dir.join("job_meta.json"))
         || is_symlink_path(&job_dir.join("tiles"))
@@ -84,6 +88,7 @@ fn validate_raster_file_path(path: &Path) -> Result<PathBuf, String> {
     {
         return Err("SSRF_REJECTED_VRT_SOURCE: 禁止传递远程或 /vsi* 虚拟文件系统路径".to_owned());
     }
+    crate::geodata_tools::check_no_symlink_ancestors_io(path, "UNSAFE_RASTER_PATH")?;
     if is_symlink_path(path) {
         return Err("UNSAFE_RASTER_PATH: 拒绝通过符号链接读取源栅格".to_owned());
     }
@@ -855,13 +860,27 @@ pub(crate) fn handle_geo_vector_vectorize(app_data_dir: &Path, input: &Value) ->
     }
 }
 
-fn read_png_data_url_bounded(path: &Path) -> Option<String> {
+fn open_regular_file_nofollow(path: &Path) -> Option<fs::File> {
+    if crate::geodata_tools::check_no_symlink_ancestors_io(path, "UNSAFE_JOB_DIR").is_err() {
+        return None;
+    }
     if is_symlink_path(path) || !path.is_file() {
         return None;
     }
-    let file = fs::File::open(path).ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).ok()
+}
+
+fn read_png_data_url_bounded(path: &Path) -> Option<String> {
+    let file = open_regular_file_nofollow(path)?;
     let meta = file.metadata().ok()?;
-    if meta.len() == 0 || meta.len() > MAX_TILE_PNG_BYTES as u64 {
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_TILE_PNG_BYTES as u64 {
         return None;
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_TILE_PNG_BYTES));
@@ -870,7 +889,7 @@ fn read_png_data_url_bounded(path: &Path) -> Option<String> {
         .ok()?;
     if bytes.is_empty()
         || bytes.len() > MAX_TILE_PNG_BYTES
-        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || validate_png_bytes_strict(&bytes).is_err()
     {
         return None;
     }
@@ -881,12 +900,9 @@ fn read_png_data_url_bounded(path: &Path) -> Option<String> {
 }
 
 fn read_json_bounded(path: &Path, max_bytes: usize) -> Option<Value> {
-    if is_symlink_path(path) || !path.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
+    let file = open_regular_file_nofollow(path)?;
     let meta = file.metadata().ok()?;
-    if meta.len() > max_bytes as u64 {
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return None;
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
@@ -1041,4 +1057,58 @@ pub(crate) fn load_geo_vector_artifact_for_ui_with_revision(
         "manifest": manifest,
         "output_files": output_files,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geo_vector_agent_png_data_url_rejects_magic_only_and_symlink_ancestors() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_gv_agent_png_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 8-byte PNG magic signature only -> MUST be rejected (None)
+        let magic_only = root.join("magic_only.png");
+        fs::write(&magic_only, b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(
+            read_png_data_url_bounded(&magic_only).is_none(),
+            "8-byte PNG signature without structural IDAT/IEND must reject"
+        );
+
+        // Real valid encoded PNG -> MUST be accepted
+        let real_png = insar_gis::encode_rgba_png_bytes(4, 4, &[200u8; 4 * 4 * 4], true).unwrap();
+        let valid_path = root.join("valid.png");
+        fs::write(&valid_path, &real_png).unwrap();
+        let url = read_png_data_url_bounded(&valid_path).expect("valid PNG must produce data URL");
+        assert!(url.starts_with("data:image/png;base64,"));
+
+        // Symlinked ancestor directory -> MUST reject both PNG read and job dir resolution
+        #[cfg(unix)]
+        {
+            let target_dir = root.join("real_target");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(target_dir.join("valid.png"), &real_png).unwrap();
+            let sym_ancestor = root.join("sym_ancestor");
+            std::os::unix::fs::symlink(&target_dir, &sym_ancestor).unwrap();
+            assert!(
+                read_png_data_url_bounded(&sym_ancestor.join("valid.png")).is_none(),
+                "PNG under symlinked ancestor directory must reject"
+            );
+
+            let app_data = root.join("app_data");
+            fs::create_dir_all(&app_data).unwrap();
+            let sym_jobs = app_data.join("geo_vector_jobs");
+            std::os::unix::fs::symlink(&target_dir, &sym_jobs).unwrap();
+            let err = resolve_contained_job_dir(&app_data, "job-1").unwrap_err();
+            assert!(
+                err.contains("UNSAFE_JOB_DIR") || err.contains("符号链接"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

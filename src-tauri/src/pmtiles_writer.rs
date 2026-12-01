@@ -1654,6 +1654,13 @@ impl PmTilesStreamingSession {
             leaf_dirs_len,
         })
     }
+
+    pub fn abort_and_cleanup_scratch(mut self) {
+        self.blob_writer = None;
+        self.ckpt_writer = None;
+        let _ = fs::remove_file(&self.blobs_path);
+        let _ = fs::remove_file(&self.ckpt_path);
+    }
 }
 
 impl Drop for PmTilesStreamingSession {

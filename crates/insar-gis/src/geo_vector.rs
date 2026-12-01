@@ -11,7 +11,8 @@
 
 use super::runtime::{NativeGisRuntime, ProjContextGuard};
 use super::stream_ops::{
-    configure_gdal_runtime_for_source, encode_rgba_png, is_wgs84_geographic_crs,
+    check_no_symlink_ancestors, configure_gdal_runtime_for_source, encode_rgba_png,
+    is_wgs84_geographic_crs,
 };
 use super::{NativeGisError, NativeGisErrorCode};
 use geo::{Area, BooleanOps, Coord, Intersects, LineString, MultiPolygon, Polygon, Simplify};
@@ -34,6 +35,8 @@ static ARTIFACT_REV_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const AUTO_TILE_CAP: usize = 16;
 pub const MAX_TOTAL_TILES: usize = 1024;
 pub const MAX_TILE_PNG_BYTES: usize = 1_572_864; // 1.5 MiB
+pub const MAX_JOB_META_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
+const MAX_PNG_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024; // 128 MiB
 pub const MAX_PREPARE_PREVIEW_DIM: u32 = 1024;
 const MIN_PREPARE_PREVIEW_DIM: u32 = 256;
 const MIN_TILE_SIZE: u32 = 256;
@@ -542,6 +545,321 @@ fn is_symlink_path(path: &Path) -> bool {
         .is_some_and(|m| m.file_type().is_symlink())
 }
 
+fn reject_symlink_ancestors(path: &Path, msg: &str) -> Result<(), NativeGisError> {
+    if path.as_os_str().is_empty() {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            msg,
+        ));
+    }
+    check_no_symlink_ancestors(path, msg).map_err(|_| {
+        NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, msg.to_owned())
+    })?;
+    if is_symlink_path(path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            msg,
+        ));
+    }
+    Ok(())
+}
+
+fn read_regular_file_bounded_nofollow(
+    path: &Path,
+    max_bytes: usize,
+    missing_or_err_msg: &str,
+) -> Result<Vec<u8>, NativeGisError> {
+    reject_symlink_ancestors(
+        path,
+        &format!(
+            "UNSAFE_JOB_DIR: 拒绝读取包含符号链接路径的文件 ({})",
+            path.display()
+        ),
+    )?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            missing_or_err_msg.to_owned(),
+        )
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            missing_or_err_msg.to_owned(),
+        )
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("文件体积越界或非普通文件（上限 {max_bytes} 字节）"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("读取文件失败: {e}"),
+            )
+        })?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("文件体积越界或为空（上限 {max_bytes} 字节）"),
+        ));
+    }
+    Ok(bytes)
+}
+
+struct IdatSlicesReader<'a> {
+    slices: &'a [&'a [u8]],
+    idx: usize,
+    off: usize,
+}
+
+impl<'a> Read for IdatSlicesReader<'a> {
+    fn read(&mut self, mut dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut total = 0usize;
+        while !dst.is_empty() && self.idx < self.slices.len() {
+            let cur = self.slices[self.idx];
+            if self.off >= cur.len() {
+                self.idx += 1;
+                self.off = 0;
+                continue;
+            }
+            let avail = &cur[self.off..];
+            let n = avail.len().min(dst.len());
+            dst[..n].copy_from_slice(&avail[..n]);
+            self.off += n;
+            total += n;
+            dst = &mut dst[n..];
+        }
+        Ok(total)
+    }
+}
+
+/// Strictly validates PNG container signature, chunk lengths/CRCs, `IHDR` geometry,
+/// and streaming zlib-compressed `IDAT` scanline payload & filter bytes.
+pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || !bytes.starts_with(PNG_SIG) {
+        return Err("INVALID_PNG: 缺少完整 PNG 文件头与结构块".to_owned());
+    }
+    let mut offset = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u32;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut saw_ihdr = false;
+    let mut saw_plte = false;
+    let mut saw_idat = false;
+    let mut idat_finished = false;
+    let mut saw_iend = false;
+    let mut idat_slices: Vec<&[u8]> = Vec::new();
+
+    while offset < bytes.len() {
+        if saw_iend {
+            return Err("INVALID_PNG: IEND 后存在多余数据".to_owned());
+        }
+        if offset + 12 > bytes.len() {
+            return Err("INVALID_PNG: 块头不完整或被截断".to_owned());
+        }
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        if chunk_len > MAX_TILE_PNG_BYTES {
+            return Err("INVALID_PNG: 单块体积超出安全上限".to_owned());
+        }
+        let data_start = offset + 8;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| "INVALID_PNG: 块长度溢出".to_owned())?;
+        let chunk_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| "INVALID_PNG: 块尾溢出".to_owned())?;
+        if chunk_end > bytes.len() {
+            return Err("INVALID_PNG: 块载荷或 CRC 被截断".to_owned());
+        }
+        let ctype = &bytes[offset + 4..offset + 8];
+        let cdata = &bytes[data_start..data_end];
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let mut crc = flate2::Crc::new();
+        crc.update(ctype);
+        crc.update(cdata);
+        if crc.sum() != expected_crc {
+            return Err("INVALID_PNG: 块 CRC-32 校验失败".to_owned());
+        }
+
+        if !saw_ihdr {
+            if ctype != b"IHDR" || cdata.len() != 13 {
+                return Err("INVALID_PNG: 首块必须为合法 13 字节 IHDR".to_owned());
+            }
+            width = u32::from_be_bytes([cdata[0], cdata[1], cdata[2], cdata[3]]);
+            height = u32::from_be_bytes([cdata[4], cdata[5], cdata[6], cdata[7]]);
+            bit_depth = u32::from(cdata[8]);
+            color_type = cdata[9];
+            let comp = cdata[10];
+            let filt = cdata[11];
+            interlace = cdata[12];
+            if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+                return Err("INVALID_PNG: 图像宽高越界".to_owned());
+            }
+            if comp != 0 || filt != 0 || interlace > 1 {
+                return Err("INVALID_PNG: 不支持的压缩/滤波/隔行模式".to_owned());
+            }
+            let valid_combo = match color_type {
+                0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+                2 => matches!(bit_depth, 8 | 16),
+                3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+                4 => matches!(bit_depth, 8 | 16),
+                6 => matches!(bit_depth, 8 | 16),
+                _ => false,
+            };
+            if !valid_combo {
+                return Err("INVALID_PNG: 色彩类型与位深组合非法".to_owned());
+            }
+            saw_ihdr = true;
+        } else {
+            if saw_idat && ctype != b"IDAT" {
+                idat_finished = true;
+            }
+            match ctype {
+                b"IHDR" => return Err("INVALID_PNG: 存在重复 IHDR 块".to_owned()),
+                b"PLTE" => {
+                    if saw_plte
+                        || saw_idat
+                        || cdata.is_empty()
+                        || cdata.len() > 768
+                        || cdata.len() % 3 != 0
+                    {
+                        return Err("INVALID_PNG: 非法 PLTE 调色板块".to_owned());
+                    }
+                    saw_plte = true;
+                }
+                b"IDAT" => {
+                    if idat_finished {
+                        return Err("INVALID_PNG: 非连续 IDAT 块".to_owned());
+                    }
+                    if color_type == 3 && !saw_plte {
+                        return Err("INVALID_PNG: 索引色图像在 IDAT 前缺少 PLTE 块".to_owned());
+                    }
+                    saw_idat = true;
+                    if !cdata.is_empty() {
+                        idat_slices.push(cdata);
+                    }
+                }
+                b"IEND" => {
+                    if !cdata.is_empty() {
+                        return Err("INVALID_PNG: IEND 块长度必须为 0".to_owned());
+                    }
+                    saw_iend = true;
+                }
+                _ => {}
+            }
+        }
+        offset = chunk_end;
+    }
+
+    if !saw_ihdr || !saw_idat || !saw_iend || idat_slices.is_empty() {
+        return Err("INVALID_PNG: 缺少 IHDR、非空 IDAT 或 IEND 结束块".to_owned());
+    }
+
+    let spp: u64 = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err("INVALID_PNG: 非法色彩通道".to_owned()),
+    };
+    let bpp = u64::from(bit_depth) * spp;
+    let w64 = u64::from(width);
+    let h64 = u64::from(height);
+    let passes: &[(u64, u64, u64, u64)] = if interlace == 0 {
+        &[(0, 1, 0, 1)]
+    } else {
+        &[
+            (0, 8, 0, 8),
+            (4, 8, 0, 8),
+            (0, 4, 4, 8),
+            (2, 4, 0, 4),
+            (0, 2, 2, 4),
+            (1, 2, 0, 2),
+            (0, 1, 1, 2),
+        ]
+    };
+
+    let mut pass_dims: Vec<(u64, usize)> = Vec::new();
+    let mut expected_raw: u64 = 0;
+    let mut max_row_stride = 0usize;
+    for &(sx, dx, sy, dy) in passes {
+        if w64 <= sx || h64 <= sy {
+            continue;
+        }
+        let pw = (w64 - 1 - sx) / dx + 1;
+        let ph = (h64 - 1 - sy) / dy + 1;
+        let payload_bytes = pw
+            .checked_mul(bpp)
+            .and_then(|bits| bits.checked_add(7))
+            .map(|bits| bits / 8)
+            .ok_or_else(|| "INVALID_PNG: 扫描行宽度溢出".to_owned())?;
+        let stride = usize::try_from(payload_bytes + 1)
+            .map_err(|_| "INVALID_PNG: 扫描行缓冲超限".to_owned())?;
+        expected_raw = expected_raw
+            .checked_add(
+                ph.checked_mul(payload_bytes + 1)
+                    .ok_or_else(|| "INVALID_PNG: 像素总字节数溢出".to_owned())?,
+            )
+            .ok_or_else(|| "INVALID_PNG: 像素总字节数溢出".to_owned())?;
+        if expected_raw > MAX_PNG_DECOMPRESSED_BYTES as u64 {
+            return Err("INVALID_PNG: 解压后像素字节数超出安全上限".to_owned());
+        }
+        max_row_stride = max_row_stride.max(stride);
+        pass_dims.push((ph, stride));
+    }
+
+    let reader = IdatSlicesReader {
+        slices: &idat_slices,
+        idx: 0,
+        off: 0,
+    };
+    let mut decoder = flate2::read::ZlibDecoder::new(reader);
+    let mut row_buf = vec![0u8; max_row_stride];
+    for (ph, stride) in pass_dims {
+        let slice = &mut row_buf[..stride];
+        for _ in 0..ph {
+            decoder
+                .read_exact(slice)
+                .map_err(|e| format!("INVALID_PNG: IDAT 压缩流截断或损坏: {e}"))?;
+            if slice[0] > 4 {
+                return Err(format!("INVALID_PNG: 非法扫描行滤波字节 {}", slice[0]));
+            }
+        }
+    }
+    let mut extra = [0u8; 1];
+    match decoder.read(&mut extra) {
+        Ok(0) => Ok((width, height)),
+        Ok(_) => Err("INVALID_PNG: IDAT 解压流包含多余字节".to_owned()),
+        Err(e) => Err(format!("INVALID_PNG: IDAT zlib 校验尾无效: {e}")),
+    }
+}
+
 fn next_prepare_revision() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -566,30 +884,21 @@ struct GeoVectorJobLockGuard {
 }
 
 fn acquire_geo_vector_job_lock(job_dir: &Path) -> Result<GeoVectorJobLockGuard, NativeGisError> {
-    if is_symlink_path(job_dir) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "UNSAFE_JOB_DIR: 拒绝锁定符号链接任务目录",
-        ));
-    }
+    reject_symlink_ancestors(job_dir, "UNSAFE_JOB_DIR: 拒绝锁定符号链接路径下的任务目录")?;
     let parent = job_dir.parent().ok_or_else(|| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "UNSAFE_JOB_DIR: 任务目录缺少有效父目录",
         )
     })?;
-    if is_symlink_path(parent) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "UNSAFE_JOB_DIR: 拒绝在符号链接父目录创建锁文件",
-        ));
-    }
+    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 拒绝在符号链接父目录创建锁文件")?;
     fs::create_dir_all(parent).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             format!("无法创建任务父目录: {e}"),
         )
     })?;
+    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 父目录出现符号链接")?;
     let job_name = job_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -623,17 +932,19 @@ fn acquire_geo_vector_job_lock(job_dir: &Path) -> Result<GeoVectorJobLockGuard, 
         }
     };
     let in_process_guard = per_job_mtx.lock().unwrap_or_else(|e| e.into_inner());
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("无法打开任务排他锁文件: {e}"),
-            )
-        })?;
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_file = lock_opts.open(&lock_path).map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("无法打开任务排他锁文件: {e}"),
+        )
+    })?;
     lock_file.lock().map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -768,36 +1079,21 @@ pub fn validate_geo_vector_annotations_input(
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
-    if is_symlink_path(path) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拒绝覆盖符号链接目标产物",
-        ));
-    }
+    reject_symlink_ancestors(path, "UNSAFE_JOB_DIR: 拒绝覆盖或经过符号链接路径写入产物")?;
     let Some(parent) = path.parent() else {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "目标产物缺少有效父目录",
         ));
     };
-    if is_symlink_path(parent) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拒绝写入符号链接父目录",
-        ));
-    }
+    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 拒绝写入符号链接父目录")?;
     fs::create_dir_all(parent).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             format!("无法创建输出目录: {e}"),
         )
     })?;
-    if is_symlink_path(parent) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "输出父目录为符号链接，已拒绝写入",
-        ));
-    }
+    reject_symlink_ancestors(parent, "UNSAFE_JOB_DIR: 输出父目录包含符号链接，已拒绝写入")?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1413,12 +1709,10 @@ fn open_safe_geo_vector_source_dataset(
     runtime: &NativeGisRuntime,
     input_path: &Path,
 ) -> Result<DatasetGuard, NativeGisError> {
-    if is_symlink_path(input_path) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
-        ));
-    }
+    reject_symlink_ancestors(
+        input_path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接或符号链接祖先目录读取源栅格",
+    )?;
     let raw_input_str = input_path.to_string_lossy();
     let lower_input = raw_input_str.trim().to_ascii_lowercase();
     if lower_input.starts_with("/vsi")
@@ -1442,7 +1736,14 @@ fn open_safe_geo_vector_source_dataset(
     }
     {
         let mut head_buf = [0u8; 512];
-        let mut f = fs::File::open(input_path).map_err(|_| {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(input_path).map_err(|_| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 "无法读取待矢量化栅格文件头",
@@ -1533,6 +1834,14 @@ pub fn prepare_geo_vector_job(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
 ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+    reject_symlink_ancestors(
+        &request.input_path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+    )?;
+    reject_symlink_ancestors(
+        &request.job_dir,
+        "UNSAFE_JOB_DIR: 拒绝写入符号链接路径下的任务目录",
+    )?;
     let profile = resolve_target_profile(&request.target_type);
     let max_preview_dim = request
         .max_preview_dim
@@ -1676,24 +1985,14 @@ pub fn prepare_geo_vector_job(
             ));
         }
         let confirm_required = estimated_tile_count > AUTO_TILE_CAP && !request.confirm_tiles;
-        if is_symlink_path(&request.job_dir) {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录",
-            ));
-        }
+        reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
 
         let ov_scale = ((max_preview_dim as f64) / (src_w_u32.max(src_h_u32) as f64)).min(1.0);
         let init_ov_w = ((f64::from(src_w_u32) * ov_scale).round() as u32).max(1);
         let init_ov_h = ((f64::from(src_h_u32) * ov_scale).round() as u32).max(1);
 
         let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
-        if is_symlink_path(&request.job_dir) {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录",
-            ));
-        }
+        reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -1899,22 +2198,13 @@ pub fn prepare_geo_vector_job(
 }
 
 pub fn load_geo_vector_job_meta(job_dir: &Path) -> Result<GeoVectorJobMeta, NativeGisError> {
+    reject_symlink_ancestors(job_dir, "UNSAFE_JOB_DIR: 拒绝读取符号链接路径下的任务目录")?;
     let meta_path = job_dir.join("job_meta.json");
-    if fs::symlink_metadata(&meta_path)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拒绝读取符号链接 job_meta.json",
-        ));
-    }
-    let bytes = fs::read(&meta_path).map_err(|_| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "未找到该矢量化任务的 job_meta.json，请先执行 geo_vector_prepare",
-        )
-    })?;
+    let bytes = read_regular_file_bounded_nofollow(
+        &meta_path,
+        MAX_JOB_META_BYTES,
+        "未找到该矢量化任务的 job_meta.json，请先执行 geo_vector_prepare",
+    )?;
     let mut meta: GeoVectorJobMeta = serde_json::from_slice(&bytes).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -1928,6 +2218,7 @@ pub fn load_geo_vector_job_meta(job_dir: &Path) -> Result<GeoVectorJobMeta, Nati
 }
 
 fn ensure_existing_geo_vector_job_dir(job_dir: &Path) -> Result<(), NativeGisError> {
+    reject_symlink_ancestors(job_dir, "UNSAFE_JOB_DIR: 拒绝访问符号链接路径下的任务目录")?;
     if is_symlink_path(job_dir) || !job_dir.is_dir() {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::AoiGeometryInvalid,
@@ -1935,6 +2226,7 @@ fn ensure_existing_geo_vector_job_dir(job_dir: &Path) -> Result<(), NativeGisErr
         ));
     }
     let meta_path = job_dir.join("job_meta.json");
+    reject_symlink_ancestors(&meta_path, "UNSAFE_JOB_DIR: 拒绝访问符号链接 job_meta.json")?;
     if is_symlink_path(&meta_path) || !meta_path.is_file() {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::AoiGeometryInvalid,
@@ -1953,42 +2245,69 @@ pub fn read_geo_vector_tile_png(
     Ok((tile, bytes))
 }
 
-/// Lock-consistent read of a prepared tile PNG along with the job's `prepare_revision`.
-pub fn read_geo_vector_tile_png_with_revision(
-    job_dir: &Path,
-    tile_id: &str,
-) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
-    ensure_existing_geo_vector_job_dir(job_dir)?;
-    let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
-    let meta = load_geo_vector_job_meta(job_dir)?;
+fn preflight_tile_png_target<'a>(
+    meta: &'a GeoVectorJobMeta,
+    trimmed_tile_id: &str,
+) -> Result<(), NativeGisError> {
     if meta.confirm_required {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "该任务瓦片数量超出自动上限尚未确认，请先确认 confirm_tiles=true 重新准备瓦片",
         ));
     }
+    if trimmed_tile_id.eq_ignore_ascii_case("overview") {
+        if !meta.overview_rel.trim().is_empty() {
+            let _ = validate_safe_rel_subpath(&meta.overview_rel)?;
+        }
+        return Ok(());
+    }
+    if !meta.tiles.iter().any(|t| t.tile_id == trimmed_tile_id) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!("未找到瓦片编号: {trimmed_tile_id}"),
+        ));
+    }
+    if !meta.tiles_rel.trim().is_empty() {
+        let _ = validate_safe_rel_subpath(&meta.tiles_rel)?;
+    }
+    Ok(())
+}
+
+/// Lock-consistent read of a prepared tile PNG along with the job's `prepare_revision`.
+pub fn read_geo_vector_tile_png_with_revision(
+    job_dir: &Path,
+    tile_id: &str,
+) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
     let trimmed = tile_id.trim();
+    if trimmed.is_empty() {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "tile_id 不能为空",
+        ));
+    }
+    ensure_existing_geo_vector_job_dir(job_dir)?;
+    // Preflight metadata & tile_id BEFORE acquiring lock / mutating IN_PROCESS_LOCKS.
+    let preflight_meta = load_geo_vector_job_meta(job_dir)?;
+    preflight_tile_png_target(&preflight_meta, trimmed)?;
+
+    let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
+    let meta = load_geo_vector_job_meta(job_dir)?;
+    preflight_tile_png_target(&meta, trimmed)?;
+
     if trimmed.eq_ignore_ascii_case("overview") {
         let ov_path = if meta.overview_rel.trim().is_empty() {
             job_dir.join("overview.png")
         } else {
             job_dir.join(validate_safe_rel_subpath(&meta.overview_rel)?)
         };
-        if is_symlink_path(&ov_path) {
-            return Err(NativeGisError::contract(
+        let bytes =
+            read_regular_file_bounded_nofollow(&ov_path, MAX_TILE_PNG_BYTES, "概览图文件不存在")?;
+        validate_png_bytes_strict(&bytes).map_err(|reason| {
+            NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                "UNSAFE_JOB_DIR: 拒绝读取符号链接概览图",
-            ));
-        }
-        let bytes = fs::read(&ov_path).map_err(|_| {
-            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, "概览图文件不存在")
+                format!("概览图文件结构校验失败: {reason}"),
+            )
         })?;
-        if bytes.len() > MAX_TILE_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "概览图文件损坏或超出体积上限",
-            ));
-        }
         let overview_tile = GeoVectorTileMeta {
             tile_id: "overview".to_owned(),
             row: 0,
@@ -2023,28 +2342,21 @@ pub fn read_geo_vector_tile_png_with_revision(
         job_dir.join(validate_safe_rel_subpath(&meta.tiles_rel)?)
     };
     let png_path = tiles_dir.join(format!("{}.png", tile.tile_id));
-    if is_symlink_path(&png_path) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "UNSAFE_JOB_DIR: 拒绝读取符号链接瓦片图像",
-        ));
-    }
-    let bytes = fs::read(&png_path).map_err(|_| {
+    let bytes = read_regular_file_bounded_nofollow(
+        &png_path,
+        MAX_TILE_PNG_BYTES,
+        &format!("瓦片图像不存在: {}", tile.tile_id),
+    )?;
+    validate_png_bytes_strict(&bytes).map_err(|reason| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
-            format!("瓦片图像不存在: {}", tile.tile_id),
+            format!("瓦片图像结构校验失败 ({}): {reason}", tile.tile_id),
         )
     })?;
-    if bytes.len() > MAX_TILE_PNG_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("瓦片图像损坏或超过 1.5 MiB 上限: {}", tile.tile_id),
-        ));
-    }
     Ok((tile, bytes, meta.prepare_revision))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CoordinateSpace {
     Pixel,
     Normalized,
@@ -2575,15 +2887,10 @@ fn render_qa_overlay_png(
     Ok(png)
 }
 
-/// Vectorize multimodal vision model annotations into native-CRS & WGS84 GeoJSONs,
-/// metric-filtered attributes, non-filled boundary overlays, manifest, and QA PNG.
-pub fn vectorize_geo_vector_annotations(
-    runtime: &NativeGisRuntime,
+fn validate_vectorize_preflight(
     request: &GeoVectorVectorizeRequest,
-) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
-    ensure_existing_geo_vector_job_dir(&request.job_dir)?;
-    let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
-    let meta = load_geo_vector_job_meta(&request.job_dir)?;
+    meta: &GeoVectorJobMeta,
+) -> Result<(String, CoordinateSpace), NativeGisError> {
     let expected_rev = request
         .expected_prepare_revision
         .as_deref()
@@ -2611,6 +2918,40 @@ pub fn vectorize_geo_vector_annotations(
         ));
     }
     let space = CoordinateSpace::parse(&request.coordinate_space)?;
+    for ann in &request.annotations {
+        let effective_tile = ann.tile_id.as_deref().or(request.tile_id.as_deref());
+        let _ = FrameTransform::from_meta_and_tile(meta, effective_tile)?;
+    }
+    Ok((expected_rev.to_owned(), space))
+}
+
+/// Vectorize multimodal vision model annotations into native-CRS & WGS84 GeoJSONs,
+/// metric-filtered attributes, non-filled boundary overlays, manifest, and QA PNG.
+pub fn vectorize_geo_vector_annotations(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorVectorizeRequest,
+) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+    let _ = CoordinateSpace::parse(&request.coordinate_space)?;
+    if request
+        .expected_prepare_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision 以防止旧影像坐标错配",
+        ));
+    }
+    ensure_existing_geo_vector_job_dir(&request.job_dir)?;
+    // Preflight revision, confirm gate, and tile_ids BEFORE acquiring lock / mutating IN_PROCESS_LOCKS.
+    let preflight_meta = load_geo_vector_job_meta(&request.job_dir)?;
+    let _ = validate_vectorize_preflight(request, &preflight_meta)?;
+
+    let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
+    let meta = load_geo_vector_job_meta(&request.job_dir)?;
+    let (_expected_rev, space) = validate_vectorize_preflight(request, &meta)?;
     let min_area_m2 = request
         .min_area_m2
         .unwrap_or(meta.target_profile.default_min_area_m2)
@@ -3115,12 +3456,10 @@ pub fn vectorize_geo_vector_annotations(
     };
 
     let outputs_root = request.job_dir.join("outputs");
-    if is_symlink_path(&outputs_root) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "UNSAFE_JOB_DIR: 拒绝写入符号链接 outputs 目录",
-        ));
-    }
+    reject_symlink_ancestors(
+        &outputs_root,
+        "UNSAFE_JOB_DIR: 拒绝写入符号链接 outputs 目录",
+    )?;
     fs::create_dir_all(&outputs_root).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -3130,12 +3469,7 @@ pub fn vectorize_geo_vector_annotations(
     let artifact_revision = next_artifact_revision();
     let rev_dir_name = format!("rev_{artifact_revision}");
     let outputs_dir = outputs_root.join(&rev_dir_name);
-    if is_symlink_path(&outputs_dir) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录",
-        ));
-    }
+    reject_symlink_ancestors(&outputs_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录")?;
     fs::create_dir_all(&outputs_dir).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -4552,6 +4886,296 @@ mod tests {
             })
             .expect_err("disguised VRT replacement must fail QA reopen");
         assert!(vrt_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
+
+        // Symlinked ancestor source raster & symlinked ancestor job_dir MUST fail prepare_geo_vector_job
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("real_anc_dir");
+            fs::create_dir_all(real_dir.join("nested")).unwrap();
+            let real_tif = real_dir.join("nested").join("src.tif");
+            write_synthetic_geotiff(
+                &engine,
+                &real_tif,
+                4326,
+                [118.0, 0.0002, 0.0, 32.8, 0.0, -0.0002],
+                256,
+                256,
+            );
+            let sym_anc = dir.join("sym_anc_dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_anc).unwrap();
+            let err_src_anc = engine
+                .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                    input_path: sym_anc.join("nested").join("src.tif"),
+                    job_dir: dir.join("clean_job_dir"),
+                    job_id: "clean_job".into(),
+                    target_type: "buildings".into(),
+                    bands: None,
+                    max_preview_dim: None,
+                    tile_size: None,
+                    overlap: None,
+                    confirm_tiles: false,
+                    override_crs: None,
+                    override_bounds: None,
+                })
+                .expect_err("symlinked ancestor on source raster must fail");
+            assert!(
+                err_src_anc
+                    .to_string()
+                    .contains("SSRF_REJECTED_RASTER_SYMLINK"),
+                "unexpected: {err_src_anc}"
+            );
+            assert!(!dir.join("clean_job_dir").exists());
+
+            let err_job_anc = engine
+                .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                    input_path: real_tif.clone(),
+                    job_dir: sym_anc.join("nested").join("nested_job"),
+                    job_id: "nested_job".into(),
+                    target_type: "buildings".into(),
+                    bands: None,
+                    max_preview_dim: None,
+                    tile_size: None,
+                    overlap: None,
+                    confirm_tiles: false,
+                    override_crs: None,
+                    override_bounds: None,
+                })
+                .expect_err("symlinked ancestor on job_dir must fail");
+            assert!(
+                err_job_anc.to_string().contains("UNSAFE_JOB_DIR"),
+                "unexpected: {err_job_anc}"
+            );
+            assert!(!real_dir.join("nested").join("nested_job").exists());
+
+            // Minor 1 under public API: stale revision & unknown tile_id in vectorize_geo_vector_annotations
+            // must create ZERO .gv.lock files on disk.
+            let lock_probe_dir = dir.join("job_lock_probe");
+            let prep_probe = engine
+                .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                    input_path: real_tif,
+                    job_dir: lock_probe_dir.clone(),
+                    job_id: "job_lock_probe".into(),
+                    target_type: "buildings".into(),
+                    bands: None,
+                    max_preview_dim: None,
+                    tile_size: None,
+                    overlap: None,
+                    confirm_tiles: false,
+                    override_crs: None,
+                    override_bounds: None,
+                })
+                .unwrap();
+            let probe_lock = dir.join(".job_lock_probe.gv.lock");
+            let _ = fs::remove_file(&probe_lock);
+            let stale_vec_err = engine
+                .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                    job_dir: lock_probe_dir.clone(),
+                    tile_id: None,
+                    expected_prepare_revision: Some("rev-stale-999".into()),
+                    coordinate_space: "pixel".into(),
+                    annotations: vec![GeoVectorAnnotationInput {
+                        id: Some("a1".into()),
+                        tile_id: None,
+                        geometry_type: "bbox".into(),
+                        label: "building".into(),
+                        confidence: 0.9,
+                        vertices: vec![],
+                        holes: vec![],
+                        bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                        point: None,
+                        notes: None,
+                    }],
+                    ..Default::default()
+                })
+                .expect_err("stale revision must fail");
+            assert!(stale_vec_err
+                .to_string()
+                .contains("PREPARE_REVISION_MISMATCH"));
+            assert!(
+                !probe_lock.exists(),
+                "stale revision must fail BEFORE creating .gv.lock"
+            );
+            let bad_tile_err = engine
+                .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                    job_dir: lock_probe_dir,
+                    tile_id: Some("tile_does_not_exist".into()),
+                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision),
+                    coordinate_space: "pixel".into(),
+                    annotations: vec![GeoVectorAnnotationInput {
+                        id: Some("a1".into()),
+                        tile_id: None,
+                        geometry_type: "bbox".into(),
+                        label: "building".into(),
+                        confidence: 0.9,
+                        vertices: vec![],
+                        holes: vec![],
+                        bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                        point: None,
+                        notes: None,
+                    }],
+                    ..Default::default()
+                })
+                .expect_err("unknown tile_id must fail");
+            assert!(bad_tile_err.to_string().contains("tile_id"));
+            assert!(
+                !probe_lock.exists(),
+                "unknown tile_id must fail BEFORE creating .gv.lock"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_vector_r5_path_size_png_and_lock_preflight_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_gv_r5_guards_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Strict PNG validation rejects 8-byte magic-only, bad CRC, and truncated IDAT
+        assert!(validate_png_bytes_strict(b"\x89PNG\r\n\x1a\n").is_err());
+        let valid_png = encode_rgba_png(4, 4, &[128u8; 4 * 4 * 4]).unwrap();
+        assert_eq!(validate_png_bytes_strict(&valid_png), Ok((4, 4)));
+
+        let mut bad_crc = valid_png.clone();
+        let mid = bad_crc.len() / 2;
+        bad_crc[mid] ^= 0xFF;
+        assert!(validate_png_bytes_strict(&bad_crc).is_err());
+        assert!(validate_png_bytes_strict(&valid_png[..valid_png.len() - 4]).is_err());
+
+        // 2. Build a synthetic job dir with valid job_meta.json and valid overview.png
+        let job_dir = dir.join("job_ok");
+        fs::create_dir_all(&job_dir).unwrap();
+        let meta = GeoVectorJobMeta {
+            job_id: "job_ok".into(),
+            prepare_revision: "rev-ok-1".into(),
+            source_raster_path: dir.join("missing.tif").to_string_lossy().into_owned(),
+            source_fingerprint: "fp-1".into(),
+            target_profile: resolve_target_profile("buildings"),
+            width: 4,
+            height: 4,
+            band_count: 3,
+            selected_bands: vec![1, 2, 3],
+            crs: "EPSG:4326".into(),
+            crs_label: "EPSG:4326".into(),
+            metric_crs: "EPSG:32650".into(),
+            metric_crs_label: "EPSG:32650".into(),
+            geotransform: [118.0, 0.0001, 0.0, 32.0, 0.0, -0.0001],
+            native_bounds: [118.0, 31.9996, 118.0004, 32.0],
+            wgs84_bbox: [118.0, 31.9996, 118.0004, 32.0],
+            native_gsd_m: 10.0,
+            effective_preview_gsd_m: 10.0,
+            valid_pixel_fraction: 1.0,
+            global_stretch: vec![],
+            overview_width: 4,
+            overview_height: 4,
+            overview_sx: 1.0,
+            overview_sy: 1.0,
+            tile_size: 256,
+            overlap: 0,
+            tile_count: 0,
+            auto_tile_cap: AUTO_TILE_CAP,
+            confirm_required: false,
+            override_applied: false,
+            overview_rel: "overview.png".into(),
+            tiles_rel: "tiles".into(),
+            tiles: vec![],
+        };
+        fs::write(
+            job_dir.join("job_meta.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(job_dir.join("overview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        // 8-byte magic PNG must fail strict structural check inside read_geo_vector_tile_png_with_revision
+        assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
+
+        // Oversized overview.png (> MAX_TILE_PNG_BYTES) rejected safely
+        {
+            let big = fs::File::create(job_dir.join("overview.png")).unwrap();
+            big.set_len(MAX_TILE_PNG_BYTES as u64 + 1).unwrap();
+        }
+        assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
+
+        // Valid PNG succeeds
+        fs::write(job_dir.join("overview.png"), &valid_png).unwrap();
+        let (ov_tile, ov_bytes, rev) =
+            read_geo_vector_tile_png_with_revision(&job_dir, "overview").unwrap();
+        assert_eq!(ov_tile.tile_id, "overview");
+        assert_eq!(ov_bytes, valid_png);
+        assert_eq!(rev, "rev-ok-1");
+
+        // 3. Minor 1: Unknown tile_id & stale expected_prepare_revision must create ZERO .gv.lock files
+        let lock_file = dir.join(".job_clean_lock.gv.lock");
+        let clean_job = dir.join("job_clean_lock");
+        fs::create_dir_all(&clean_job).unwrap();
+        fs::write(
+            clean_job.join("job_meta.json"),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        assert!(read_geo_vector_tile_png_with_revision(&clean_job, "tile_missing").is_err());
+        assert!(
+            !lock_file.exists(),
+            "unknown tile_id must fail preflight BEFORE creating .gv.lock"
+        );
+
+        let req_stale = GeoVectorVectorizeRequest {
+            job_dir: clean_job.clone(),
+            tile_id: None,
+            expected_prepare_revision: Some("rev-stale-old".into()),
+            coordinate_space: "pixel".into(),
+            annotations: vec![GeoVectorAnnotationInput {
+                id: Some("a1".into()),
+                tile_id: None,
+                geometry_type: "bbox".into(),
+                label: "building".into(),
+                confidence: 0.9,
+                vertices: vec![],
+                holes: vec![],
+                bbox: Some([0.0, 0.0, 2.0, 2.0]),
+                point: None,
+                notes: None,
+            }],
+            ..Default::default()
+        };
+        let err_stale = validate_vectorize_preflight(&req_stale, &meta)
+            .expect_err("stale revision must fail preflight");
+        assert!(err_stale.to_string().contains("PREPARE_REVISION_MISMATCH"));
+        assert!(
+            !lock_file.exists(),
+            "stale expected_prepare_revision must create zero .gv.lock files"
+        );
+
+        // 4. Oversized job_meta.json (> MAX_JOB_META_BYTES) rejected cleanly before allocation
+        {
+            let big_meta = fs::File::create(clean_job.join("job_meta.json")).unwrap();
+            big_meta.set_len(MAX_JOB_META_BYTES as u64 + 1).unwrap();
+        }
+        assert!(load_geo_vector_job_meta(&clean_job).is_err());
+
+        // 5. Symlinked ancestor path rejected by lock/write/meta helpers
+        #[cfg(unix)]
+        {
+            let real_base = dir.join("real_base");
+            fs::create_dir_all(&real_base).unwrap();
+            let sym_link = dir.join("sym_base");
+            std::os::unix::fs::symlink(&real_base, &sym_link).unwrap();
+            let nested_job = sym_link.join("nested").join("job_sym");
+            assert!(acquire_geo_vector_job_lock(&nested_job).is_err());
+            assert!(!real_base.join("nested").exists());
+            assert!(write_file_atomic(&nested_job.join("a.txt"), b"x").is_err());
+            assert!(!real_base.join("nested").exists());
+            assert!(load_geo_vector_job_meta(&nested_job).is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

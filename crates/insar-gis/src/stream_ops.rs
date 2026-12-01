@@ -4211,7 +4211,10 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg_attr(unix, allow(dead_code))]
-fn check_no_symlink_ancestors(target: &Path, err_msg: &str) -> Result<(), NativeGisError> {
+pub(crate) fn check_no_symlink_ancestors(
+    target: &Path,
+    err_msg: &str,
+) -> Result<(), NativeGisError> {
     #[cfg(unix)]
     {
         let parent = target

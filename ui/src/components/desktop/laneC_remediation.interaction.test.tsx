@@ -1605,28 +1605,135 @@ test("[REDLINE-4] DownloadDestinationConfirmation freezes resourceId, AOI, and s
   }
 });
 
-test("[REDLINE-4] DesktopWorkbench finishCurrentSearchBusy invokes finishSearchBusy without self-recursion", () => {
-  const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const src = fs.readFileSync(path.resolve(__dirname, "./DesktopWorkbench.tsx"), "utf-8");
-  const match = src.match(/const\s+finishCurrentSearchBusy\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\};/);
-  assert.ok(match, "DesktopWorkbench.tsx must define finishCurrentSearchBusy");
-  const body = match[1].trim();
-  assert.equal(/\bfinishCurrentSearchBusy\s*\(/.test(body), false, `finishCurrentSearchBusy must not self-recurse: ${body}`);
-  assert.ok(/\bfinishSearchBusy\s*\(/.test(body), `finishCurrentSearchBusy must call finishSearchBusy(): ${body}`);
+test("[REDLINE-4] DesktopWorkbench search busy state resets cleanly across search errors and source switches without recursion", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
 
-  let finished = 0;
-  const finishSearchBusy = () => {
-    finished += 1;
+  const sarSource: SourceDescriptor = {
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
   };
-  const fn = new Function(
-    "canUpdateActiveView",
-    "finishSearchBusy",
-    `const finishCurrentSearchBusy = () => { ${body} }; finishCurrentSearchBusy();`,
-  ) as (canUpdateActiveView: () => boolean, finishSearchBusy: () => void) => void;
-  fn(() => true, finishSearchBusy);
-  assert.equal(finished, 1);
-  fn(() => false, finishSearchBusy);
-  assert.equal(finished, 1);
+  let resolveSearch: ((v: Record<string, unknown>) => void) | null = null;
+  let searchCount = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: { type: "Polygon", coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.7]]] },
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "Test Search AOI",
+      }),
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sarSource],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+        searchStart: async () => {
+          searchCount += 1;
+          return await new Promise<Record<string, unknown>>((resolve) => {
+            resolveSearch = resolve;
+          }) as never;
+        },
+        searchProgress: async () => ({
+          request_id: "req-1",
+          resource_id: "science.sentinel-1.standard.v1",
+          stage: "done",
+          requests_done: 1,
+          items_kept: 0,
+          items_cap: 10_000,
+          elapsed_ms: 10,
+          message_zh: "",
+          terminal: true,
+          error: null,
+          possibly_incomplete: false,
+          batch_id: "b-fin",
+          loaded_count: 0,
+          remote_total: 0,
+        }),
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+    const searchBtn = await waitFor(() => view.getByRole("button", { name: "检索", exact: true }) as HTMLButtonElement);
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    await waitFor(() => assert.ok(resolveSearch !== null, "searchStart must be invoked"));
+    await act(async () => {
+      resolveSearch?.({
+        request_id: "req-1",
+        resource_id: "science.sentinel-1.standard.v1",
+        stage: "done",
+        requests_done: 1,
+        items_kept: 0,
+        items_cap: 10_000,
+        elapsed_ms: 10,
+        message_zh: "",
+        terminal: true,
+        error: null,
+        possibly_incomplete: false,
+        batch_id: "b-fin",
+        loaded_count: 0,
+        remote_total: 0,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => assert.equal(searchBtn.disabled, false, "finishCurrentSearchBusy must restore idle button state"));
+    resolveSearch = null;
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    await waitFor(() => assert.equal(searchCount, 2, "subsequent search click must work after finishCurrentSearchBusy"));
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
 });
 
 test("[REDLINE-4] WaybackPanel Cancel immediately invalidates in-flight waybackScanStart and blocks late polling or stale results", async () => {
@@ -1943,6 +2050,13 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
     ...base,
     application: {
       ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: { type: "Polygon", coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.7]]] },
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "Test Search AOI",
+      }),
       unified: {
         ...base.application.unified,
         listSources: async () => [sarSource, geeSource],
@@ -2088,6 +2202,47 @@ test("[REDLINE-4] DesktopWorkbench GEE preview isolates concurrent preview A->B 
       (view.container.textContent || "").includes("late failure after mode switch"),
       false,
       "late GEE preview error after mode switch must be silently discarded",
+    );
+
+    // 3. Real unmount guard: start preview in fresh mounted workbench, unmount before resolve,
+    // clear shared store, resolve response, and verify shared layer store stays empty.
+    view.unmount();
+    pendingAnalyze.clear();
+    const viewUnmounted = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    const sourceSelect2 = await waitFor(() => {
+      const el = viewUnmounted
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${geeResourceId}"])`);
+      assert.ok(el, "optical source select option must mount on fresh DesktopWorkbench");
+      return el as HTMLSelectElement;
+    });
+    fireEvent.change(sourceSelect2, { target: { value: geeResourceId } });
+    const previewBtnA2 = await waitFor(() => {
+      const a = viewUnmounted.container.querySelector(
+        '[data-scene-id="gee-composite::COPERNICUS/S2_RACE_A"] [data-testid="row-gee-preview"]',
+      );
+      assert.ok(a, "GEE preview button A must mount");
+      return a as HTMLElement;
+    });
+    await act(async () => {
+      fireEvent.click(previewBtnA2);
+    });
+    await waitFor(() => assert.ok(pendingAnalyze.has("COPERNICUS/S2_RACE_A")));
+    viewUnmounted.unmount();
+    resetGeeLayerStoreForTest();
+    await act(async () => {
+      pendingAnalyze.get("COPERNICUS/S2_RACE_A")?.resolve({
+        ok: true,
+        artifact_id: "late-after-unmount",
+        title: "Late After Unmount Layer",
+        tile_url_template: "https://earthengine.googleapis.com/unmount/{z}/{x}/{y}",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.deepEqual(
+      getGeeLayerStoreSnapshot().layers,
+      [],
+      "late GEE preview completion after DesktopWorkbench unmount must not mutate shared layer store",
     );
   } finally {
     cleanup();

@@ -25,10 +25,10 @@ mod vertical;
 
 pub use geo_vector::{
     load_geo_vector_job_meta, resolve_target_profile, validate_geo_vector_annotations_input,
-    GeoVectorAnnotationInput, GeoVectorDroppedCounts, GeoVectorFeatureCounts, GeoVectorJobMeta,
-    GeoVectorPrepareOutput, GeoVectorPrepareRequest, GeoVectorTileMeta, GeoVectorVectorizeOutput,
-    GeoVectorVectorizeRequest, TargetProfileSpec, AUTO_TILE_CAP, MAX_PREPARE_PREVIEW_DIM,
-    MAX_TILE_PNG_BYTES, MAX_TOTAL_TILES,
+    validate_png_bytes_strict, GeoVectorAnnotationInput, GeoVectorDroppedCounts,
+    GeoVectorFeatureCounts, GeoVectorJobMeta, GeoVectorPrepareOutput, GeoVectorPrepareRequest,
+    GeoVectorTileMeta, GeoVectorVectorizeOutput, GeoVectorVectorizeRequest, TargetProfileSpec,
+    AUTO_TILE_CAP, MAX_PREPARE_PREVIEW_DIM, MAX_TILE_PNG_BYTES, MAX_TOTAL_TILES,
 };
 
 pub use lbs::{transform_coord_pair, transform_lbs_coordinates, LbsCoordSys};

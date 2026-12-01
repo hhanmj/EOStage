@@ -1032,6 +1032,52 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
                 None
             }
+            "open_geodata_query" => {
+                let app_data_dir = self.inner.data_root()?;
+                if let Err(err) = validate_open_geodata_agent_input(&app_data_dir, &clean) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
+            "gis_local_process" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) = validate_gis_local_process_agent_input(
+                    &app_data_dir,
+                    configured_root.as_deref(),
+                    &clean,
+                ) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
+            "gis_external_execute" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) = validate_gis_external_execute_agent_input(
+                    &app_data_dir,
+                    configured_root.as_deref(),
+                    &clean,
+                ) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -3024,49 +3070,7 @@ impl DesktopGeeAgentService {
                 if let Some(obj) = input.get("params").and_then(Value::as_object) {
                     for (k, v) in obj {
                         let lower_key = k.trim().to_ascii_lowercase();
-                        let is_output_override = matches!(
-                            lower_key.as_str(),
-                            "output"
-                                | "output_path"
-                                | "output_dir"
-                                | "output_root"
-                                | "output_file"
-                                | "output_folder"
-                                | "output_raster"
-                                | "output_rasterdataset"
-                                | "output_vector"
-                                | "output_layer"
-                                | "output_table"
-                                | "output_dataset"
-                                | "output_feature_class"
-                                | "output_workspace"
-                                | "output_location"
-                                | "output_name"
-                                | "out_feature_class"
-                                | "out_raster"
-                                | "out_rasterdataset"
-                                | "out_raster_dataset"
-                                | "out_dataset"
-                                | "out_table"
-                                | "out_file"
-                                | "out_folder"
-                                | "out_workspace"
-                                | "out_path"
-                                | "out_name"
-                                | "out_dir"
-                                | "out_location"
-                                | "raster_dataset_name_with_extension"
-                                | "out_layer"
-                                | "out_polygon_features"
-                                | "out_point_features"
-                                | "out_polyline_features"
-                                | "out_fc"
-                                | "out_shp"
-                                | "out_tif"
-                                | "out_tiff"
-                                | "out_geojson"
-                        );
-                        if is_output_override {
+                        if is_forbidden_gis_external_output_param(&lower_key) {
                             return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                                 "ok": false,
                                 "tool_id": "gis_external_execute",
@@ -3182,31 +3186,7 @@ impl DesktopGeeAgentService {
                 }
             };
         let dataset_norm = req.dataset.trim().to_ascii_lowercase();
-        let allowlisted = matches!(
-            dataset_norm.as_str(),
-            "aws_sentinel1_grd"
-                | "sentinel1_grd_aws"
-                | "noaa_aws_weather"
-                | "noaa_gfs"
-                | "noaa_goes"
-                | "overture_maps"
-                | "overture"
-                | "open_dem_tiles"
-                | "dem_tiles"
-                | "whu_clcd"
-                | "tum_eot20"
-                | "gebco_2026"
-                | "noaa_etopo_2022"
-                | "esri_wayback_versions"
-                | "esri_wayback_probe_zoom"
-                | "esri_wayback_scan_start"
-                | "esri_wayback_scan_status"
-                | "esri_wayback_scan_cancel"
-                | "xyz_satellite_tiles"
-                | "xyz_tiles"
-                | "satellite_tiles"
-        );
-        if !allowlisted {
+        if !is_agent_allowlisted_open_geodata_dataset(&dataset_norm) {
             return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                 "ok": false,
                 "tool_id": "open_geodata_query",
@@ -3331,6 +3311,355 @@ impl DesktopGeeAgentService {
             })),
         }
     }
+}
+
+fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
+    matches!(
+        dataset_norm,
+        "aws_sentinel1_grd"
+            | "sentinel1_grd_aws"
+            | "noaa_aws_weather"
+            | "noaa_gfs"
+            | "noaa_goes"
+            | "overture_maps"
+            | "overture"
+            | "open_dem_tiles"
+            | "dem_tiles"
+            | "whu_clcd"
+            | "tum_eot20"
+            | "gebco_2026"
+            | "noaa_etopo_2022"
+            | "esri_wayback_versions"
+            | "esri_wayback_probe_zoom"
+            | "esri_wayback_scan_start"
+            | "esri_wayback_scan_status"
+            | "esri_wayback_scan_cancel"
+            | "xyz_satellite_tiles"
+            | "xyz_tiles"
+            | "satellite_tiles"
+    )
+}
+
+fn is_forbidden_gis_external_output_param(lower_key: &str) -> bool {
+    matches!(
+        lower_key,
+        "output"
+            | "output_path"
+            | "output_dir"
+            | "output_root"
+            | "output_file"
+            | "output_folder"
+            | "output_raster"
+            | "output_rasterdataset"
+            | "output_vector"
+            | "output_layer"
+            | "output_table"
+            | "output_dataset"
+            | "output_feature_class"
+            | "output_workspace"
+            | "output_location"
+            | "output_name"
+            | "out_feature_class"
+            | "out_raster"
+            | "out_rasterdataset"
+            | "out_raster_dataset"
+            | "out_dataset"
+            | "out_table"
+            | "out_file"
+            | "out_folder"
+            | "out_workspace"
+            | "out_path"
+            | "out_name"
+            | "out_dir"
+            | "out_location"
+            | "raster_dataset_name_with_extension"
+            | "out_layer"
+            | "out_polygon_features"
+            | "out_point_features"
+            | "out_polyline_features"
+            | "out_fc"
+            | "out_shp"
+            | "out_tif"
+            | "out_tiff"
+            | "out_geojson"
+    )
+}
+
+fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Result<(), String> {
+    let mut req: crate::geodata_tools::OpenGeodataQueryRequest =
+        serde_json::from_value(input.clone())
+            .map_err(|err| format!("INVALID_OPEN_GEODATA_ARGS: {err}"))?;
+    let dataset_norm = req.dataset.trim().to_ascii_lowercase();
+    if !is_agent_allowlisted_open_geodata_dataset(&dataset_norm) {
+        return Err(format!(
+            "UNSUPPORTED_AGENT_OPEN_GEODATA_DATASET: `{}` 不在开放地学 Agent 白名单中",
+            req.dataset
+        ));
+    }
+    if matches!(dataset_norm.as_str(), "xyz_tiles" | "satellite_tiles") {
+        req.dataset = "xyz_satellite_tiles".to_owned();
+    }
+    let is_wayback_meta = matches!(
+        dataset_norm.as_str(),
+        "esri_wayback_versions"
+            | "esri_wayback_probe_zoom"
+            | "esri_wayback_scan_start"
+            | "esri_wayback_scan_status"
+            | "esri_wayback_scan_cancel"
+    );
+    let is_xyz_tiles = matches!(
+        dataset_norm.as_str(),
+        "xyz_satellite_tiles" | "xyz_tiles" | "satellite_tiles"
+    );
+    if is_xyz_tiles {
+        validate_agent_xyz_tile_request(&mut req)?;
+    }
+    crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
+    let keyword_has_download = req.keyword.as_deref().is_some_and(|kw| {
+        kw.split(['|', ',', ';'])
+            .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
+    });
+    let wants_download = if is_wayback_meta {
+        false
+    } else if is_xyz_tiles {
+        true
+    } else {
+        req.output_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || req.tool_name.as_deref().map(str::trim).is_some_and(|t| {
+                !t.is_empty()
+                    && !t.eq_ignore_ascii_case("search")
+                    && !t.eq_ignore_ascii_case("preview")
+            })
+            || keyword_has_download
+            || req
+                .gee_params
+                .as_ref()
+                .and_then(|v| v.get("download"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+    };
+    if wants_download {
+        let _ = confine_open_geodata_agent_output_path(
+            app_data_dir,
+            &req.dataset,
+            req.output_path.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_gis_local_process_agent_input(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+    input: &Value,
+) -> Result<(), String> {
+    let domain = input
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let operation = input
+        .get("operation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if operation.is_empty() {
+        return Err("GIS_LOCAL_INVALID_OPERATION: 缺少 operation 参数".to_owned());
+    }
+    let op_lc = operation.to_ascii_lowercase();
+    let default_ext = match domain {
+        "raster" => {
+            let has_sources = input
+                .get("sources")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| !s.trim().is_empty())
+                });
+            if !has_sources {
+                return Err(
+                    "GIS_LOCAL_INVALID_SOURCES: raster 处理至少需要一个有效输入影像路径".to_owned(),
+                );
+            }
+            if !matches!(
+                op_lc.as_str(),
+                "clip"
+                    | "translate"
+                    | "reproject"
+                    | "mosaic"
+                    | "slope"
+                    | "aspect"
+                    | "hillshade"
+                    | "tpi"
+                    | "tri"
+                    | "roughness"
+                    | "ndvi"
+                    | "ndwi"
+                    | "nbr"
+                    | "band_math"
+            ) {
+                return Err(format!(
+                    "GIS_LOCAL_INVALID_OPERATION: 不支持的栅格操作 '{operation}'"
+                ));
+            }
+            if let Some(crop_val) = input.get("crop_bbox").filter(|v| !v.is_null()) {
+                let bbox = serde_json::from_value::<[f64; 4]>(crop_val.clone()).map_err(|_| {
+                    "INVALID_CROP_BBOX: crop_bbox 必须为包含 4 个有限数值的数组".to_owned()
+                })?;
+                if !bbox.iter().all(|v| v.is_finite())
+                    || !(-180.0..=180.0).contains(&bbox[0])
+                    || !(-180.0..=180.0).contains(&bbox[2])
+                    || !(-90.0..=90.0).contains(&bbox[1])
+                    || !(-90.0..=90.0).contains(&bbox[3])
+                    || bbox[0] >= bbox[2]
+                    || bbox[1] >= bbox[3]
+                {
+                    return Err("INVALID_CROP_BBOX: crop_bbox 范围无效".to_owned());
+                }
+            } else if op_lc == "clip" {
+                let has_geojson = input
+                    .get("clip_geojson")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                if !has_geojson {
+                    return Err(
+                        "INVALID_CROP_BBOX: clip 操作需要 crop_bbox 或 clip_geojson".to_owned()
+                    );
+                }
+            }
+            if op_lc == "reproject"
+                && !input
+                    .get("target_crs")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return Err("GIS_LOCAL_INVALID_ARGS: reproject 缺少 target_crs".to_owned());
+            }
+            if input
+                .get("output_format")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.eq_ignore_ascii_case("ENVI"))
+            {
+                "dat"
+            } else {
+                "tif"
+            }
+        }
+        "vector" => {
+            let has_input = input
+                .get("input_path")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_input {
+                return Err(
+                    "GIS_LOCAL_INVALID_INPUT_PATH: vector 处理需要有效的 input_path 参数"
+                        .to_owned(),
+                );
+            }
+            match op_lc.as_str() {
+                "buffer" => {
+                    let dist = input.get("distance_m").and_then(Value::as_f64);
+                    if !dist.is_some_and(|d| d.is_finite() && d > 0.0 && d <= 1_000_000.0) {
+                        return Err(
+                            "GIS_LOCAL_INVALID_ARGS: vector buffer 需要 distance_m 在 (0, 1000000] 米范围内"
+                                .to_owned(),
+                        );
+                    }
+                }
+                "convert" => {
+                    let has_fmt_or_name = input
+                        .get("output_format")
+                        .or_else(|| input.get("output_filename"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_fmt_or_name {
+                        return Err(
+                            "GIS_LOCAL_INVALID_ARGS: vector convert 需要 output_format 或 output_filename"
+                                .to_owned(),
+                        );
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "GIS_LOCAL_INVALID_OPERATION: 不支持的矢量操作 '{operation}'"
+                    ));
+                }
+            }
+            "geojson"
+        }
+        _ => {
+            return Err(format!(
+                "不支持的 domain '{domain}'，仅支持 raster 或 vector"
+            ));
+        }
+    };
+    let requested_name = input
+        .get("output_filename")
+        .and_then(Value::as_str)
+        .unwrap_or("output");
+    let _ = allocate_safe_gis_agent_output_path(
+        configured_root,
+        app_data_dir,
+        requested_name,
+        default_ext,
+        false,
+    )?;
+    Ok(())
+}
+
+fn validate_gis_external_execute_agent_input(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+    input: &Value,
+) -> Result<(), String> {
+    let toolchain = input
+        .get("toolchain")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let tc_norm = crate::external_gis_bridge::validate_execution_toolchain_id(toolchain)?;
+    let act_norm = crate::external_gis_bridge::validate_action_name(action)?;
+    if tc_norm == "conda" && act_norm == "deliver_project" {
+        return Err("GIS_EXTERNAL_INVALID_ARGS: conda 工具链不支持 deliver_project".to_owned());
+    }
+    if let Some(obj) = input.get("params").and_then(Value::as_object) {
+        for k in obj.keys() {
+            let lower_key = k.trim().to_ascii_lowercase();
+            if is_forbidden_gis_external_output_param(&lower_key) {
+                return Err(format!(
+                    "GIS_EXTERNAL_OUTPUT_PARAM_FORBIDDEN: 参数 '{k}' 不允许直接指定输出路径"
+                ));
+            }
+        }
+    }
+    if let Some(raw_name) = input
+        .get("output_filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ext = if act_norm == "deliver_project" {
+            "qgs"
+        } else {
+            "geojson"
+        };
+        let _ = allocate_safe_gis_agent_output_path(
+            configured_root,
+            app_data_dir,
+            raw_name,
+            ext,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_agent_xyz_tile_request(
@@ -9119,6 +9448,296 @@ data: [DONE]
         assert!(!root.join("geodata_downloads").exists());
 
         let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r5_rejected_extension_tools_persist_zero_plans_and_approvals() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-r5-zero-plans-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for plugin_id in [
+            "eostage-open-geodata-plugin",
+            "eostage-gdal-stream-plugin",
+            "eostage-external-gis-plugin",
+        ] {
+            let p_dir = root.join("plugins").join(plugin_id);
+            std::fs::create_dir_all(&p_dir).unwrap();
+            std::fs::write(
+                p_dir.join("plugin.json"),
+                format!(
+                    r#"{{"id":"{plugin_id}","name":"{plugin_id}","version":"1.0.0","enabled":true}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+
+        let bad_cases: Vec<(&str, Value)> = vec![
+            (
+                "open_geodata_query",
+                json!({
+                    "dataset": "noaa_goes",
+                    "bbox": [-100.0, 30.0, -99.0, 31.0],
+                    "start_date": "not-a-date",
+                    "tool_name": "download",
+                    "output_path": "goes.nc"
+                }),
+            ),
+            (
+                "open_geodata_query",
+                json!({
+                    "dataset": "usgs_declass",
+                    "bbox": [117.1, 31.8, 117.2, 31.9],
+                    "tool_name": "download"
+                }),
+            ),
+            (
+                "open_geodata_query",
+                json!({
+                    "dataset": "xyz_satellite_tiles",
+                    "keyword": "arcgis_satellite:14",
+                    "bbox": [117.1, 31.8, 117.2, 31.9],
+                    "custom_headers": {"X-Evil": "1"}
+                }),
+            ),
+            (
+                "gis_local_process",
+                json!({
+                    "domain": "vector",
+                    "operation": "buffer",
+                    "input_path": "/tmp/in.geojson",
+                    "distance": 100.0,
+                    "output_filename": "buf.geojson"
+                }),
+            ),
+            (
+                "gis_local_process",
+                json!({
+                    "domain": "vector",
+                    "operation": "buffer",
+                    "input_path": "/tmp/in.geojson",
+                    "distance_m": 5_000_000.0,
+                    "output_filename": "buf_huge.geojson"
+                }),
+            ),
+            (
+                "gis_local_process",
+                json!({
+                    "domain": "raster",
+                    "operation": "mosaic",
+                    "sources": ["/tmp/a.tif"],
+                    "crop_bbox": [10.0, 10.0, 5.0, 5.0],
+                    "output_filename": "mosaic_bad.tif"
+                }),
+            ),
+            (
+                "gis_external_execute",
+                json!({
+                    "toolchain": "bogus_toolchain",
+                    "action": "run_algorithm",
+                    "output_filename": "ext.geojson"
+                }),
+            ),
+        ];
+
+        for mode in [PermissionMode::AutoApprove, PermissionMode::FullAccess] {
+            let session_id = host
+                .session_create(Some("r5-zero-db".to_owned()))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&session_id, Some(mode))
+                .unwrap();
+
+            // 1. Direct invalid extension tool calls in AutoApprove / FullAccess
+            for (idx, (tool_name, args)) in bad_cases.iter().enumerate() {
+                queue.lock().unwrap().push_back(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: format!("direct-{idx}"),
+                        name: (*tool_name).to_owned(),
+                        arguments: args.clone(),
+                    }],
+                    ..Completion::default()
+                });
+                queue.lock().unwrap().push_back(Completion {
+                    text: r#"{"text":"rejected","claims":[]}"#.to_owned(),
+                    ..Completion::default()
+                });
+                let run_id = host
+                    .send(
+                        &session_id,
+                        "test invalid direct call",
+                        SendContext::default(),
+                    )
+                    .unwrap();
+                let mut completed = false;
+                for _ in 0..300 {
+                    if let Ok(detail) = host.run_open(&run_id) {
+                        if matches!(
+                            detail.run.status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted"
+                        ) {
+                            assert!(
+                                !detail
+                                    .events
+                                    .iter()
+                                    .any(|e| { e.payload.to_string().contains("unknown tool") }),
+                                "case {idx} hit unknown tool instead of validation: {:?}",
+                                detail.events
+                            );
+                            completed = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completed, "direct bad case {idx} did not finish within 3s");
+            }
+
+            // 2. propose_plan wrapping the exact same invalid extension calls
+            for (idx, (tool_name, args)) in bad_cases.iter().enumerate() {
+                queue.lock().unwrap().push_back(Completion {
+                    tool_calls: vec![ToolCall {
+                        id: format!("propose-{idx}"),
+                        name: "propose_plan".to_owned(),
+                        arguments: json!({
+                            "steps": [{
+                                "tool_id": tool_name,
+                                "label_zh": "非法测试步骤",
+                                "input": args,
+                            }]
+                        }),
+                    }],
+                    ..Completion::default()
+                });
+                queue.lock().unwrap().push_back(Completion {
+                    text: r#"{"text":"propose rejected","claims":[]}"#.to_owned(),
+                    ..Completion::default()
+                });
+                let run_id = host
+                    .send(
+                        &session_id,
+                        "test invalid propose_plan",
+                        SendContext::default(),
+                    )
+                    .unwrap();
+                let mut completed = false;
+                for _ in 0..300 {
+                    if let Ok(detail) = host.run_open(&run_id) {
+                        if matches!(
+                            detail.run.status.as_str(),
+                            "completed" | "failed" | "cancelled" | "interrupted"
+                        ) {
+                            assert!(
+                                !detail
+                                    .events
+                                    .iter()
+                                    .any(|e| { e.payload.to_string().contains("unknown tool") }),
+                                "propose case {idx} hit unknown tool: {:?}",
+                                detail.events
+                            );
+                            completed = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completed, "propose bad case {idx} did not finish within 3s");
+            }
+        }
+        assert!(
+            queue.lock().unwrap().is_empty(),
+            "all scripted turns must be consumed by the agent host"
+        );
+
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let plans_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        let approvals_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            plans_cnt, 0,
+            "rejected calls must persist 0 agent_plans rows"
+        );
+        assert_eq!(
+            approvals_cnt, 0,
+            "rejected calls must persist 0 agent_approvals rows"
+        );
+        assert!(!root.join("geodata_downloads").exists());
+        assert!(!root.join("gis_outputs").exists());
+
+        let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

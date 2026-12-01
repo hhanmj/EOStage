@@ -41,7 +41,8 @@ for test_name in \
   geodata_tools::tests::test_c4_super_zoom_z20_subtile_crop_and_upsample \
   geodata_tools::tests::test_lane_b_gee_verify_strict_auth_and_collection_mosaic_retry \
   geodata_tools::tests::test_lane_b_satellite_tiles_port_parser_mbtiles_zip_cog_webp_and_preview \
-  geodata_tools::tests::test_gee_v1_expression_dag_route2_search_download_and_scutil_proxy
+  geodata_tools::tests::test_gee_v1_expression_dag_route2_search_download_and_scutil_proxy \
+  geodata_tools::tests::r5_remediation_gcj02_pmtiles_rectifies_to_wgs84
 do
   cargo test --locked -p eostage-desktop --lib "$test_name" -- --exact --ignored --test-threads=1
 done

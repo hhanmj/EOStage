@@ -22,6 +22,7 @@ mod oauth_login;
 pub mod pmtiles_writer;
 mod transfer_engine_commands;
 pub mod ui_smoke;
+pub(crate) mod vp8_keyframe;
 
 use tauri::{Emitter, Manager};
 

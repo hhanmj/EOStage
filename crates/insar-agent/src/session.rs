@@ -3645,22 +3645,30 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                             | "nbr"
                             | "band_math"
                     );
-                    let op_args_ok = match op.as_str() {
-                        "reproject" => args
-                            .get("target_crs")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty()),
-                        "clip" => {
-                            let has_bbox = args
-                                .get("crop_bbox")
-                                .and_then(Value::as_array)
-                                .is_some_and(|a| is_valid_geo_bbox_array(a));
-                            let has_geojson = args
-                                .get("clip_geojson")
-                                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-                            has_bbox || has_geojson
+                    let has_invalid_crop_bbox = args
+                        .get("crop_bbox")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.as_array().is_some_and(|a| is_valid_geo_bbox_array(a)));
+                    let op_args_ok = if has_invalid_crop_bbox {
+                        false
+                    } else {
+                        match op.as_str() {
+                            "reproject" => args
+                                .get("target_crs")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty()),
+                            "clip" => {
+                                let has_bbox = args
+                                    .get("crop_bbox")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| is_valid_geo_bbox_array(a));
+                                let has_geojson = args
+                                    .get("clip_geojson")
+                                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+                                has_bbox || has_geojson
+                            }
+                            _ => true,
                         }
-                        _ => true,
                     };
                     has_sources && op_supported && op_args_ok
                 }
@@ -3672,11 +3680,9 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                     let op_supported = matches!(op.as_str(), "buffer" | "convert");
                     let op_args_ok = match op.as_str() {
                         "buffer" => args
-                            .get("distance")
-                            .or_else(|| args.get("buffer_distance_m"))
-                            .or_else(|| args.get("distance_m"))
+                            .get("distance_m")
                             .and_then(Value::as_f64)
-                            .is_some_and(|d| d.is_finite() && d > 0.0),
+                            .is_some_and(|d| d.is_finite() && d > 0.0 && d <= 1_000_000.0),
                         "convert" => args
                             .get("output_format")
                             .or_else(|| args.get("output_filename"))

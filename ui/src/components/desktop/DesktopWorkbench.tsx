@@ -1732,6 +1732,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const activeSearchOwnerRef = useRef(0);
   const geodataResultVersionRef = useRef(0);
   const geePreviewGenerationRef = useRef(0);
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      geePreviewGenerationRef.current += 1;
+      modeSwitchGenerationRef.current += 1;
+      sourceSwitchGenerationRef.current += 1;
+      geodataResultVersionRef.current += 1;
+    };
+  }, []);
   const lastTriggerErrorRef = useRef<string | null>(null);
   type FrozenGeodataSnapshot = {
     resourceId: string;
@@ -3761,20 +3772,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       isExplicitDownload && (frozenSnap || frozenXyz || frozenDem || frozenOrbit),
     );
     const isCurrentResultContext = () =>
+      isMountedRef.current &&
       capturedSourceGen === sourceSwitchGenerationRef.current &&
       capturedModeGen === modeSwitchGenerationRef.current &&
       capturedResultVer === geodataResultVersionRef.current;
     const canUpdateActiveView = () =>
+      isMountedRef.current &&
       capturedSourceGen === sourceSwitchGenerationRef.current &&
       capturedModeGen === modeSwitchGenerationRef.current &&
       activeResourceIdRef.current === effectiveResourceId &&
       searchToken === searchRunTokenRef.current;
-    const isCurrentSearch = () => isExplicitDownload || canUpdateActiveView();
+    const isCurrentSearch = () => (isExplicitDownload && isMountedRef.current) || canUpdateActiveView();
     const finishSearchBusy = () => {
       if (!isExplicitDownload && activeSearchOwnerRef.current === searchToken) {
         activeSearchOwnerRef.current = 0;
         searchingRef.current = false;
-        setSearching(false);
+        if (isMountedRef.current) {
+          setSearching(false);
+        }
       }
     };
     const finishCurrentSearchBusy = () => {
@@ -7814,6 +7829,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedSourceGen = sourceSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
     const isCurrentPreviewRequest = () =>
+      isMountedRef.current &&
       reqPreviewGen === geePreviewGenerationRef.current &&
       capturedModeGen === modeSwitchGenerationRef.current &&
       capturedSourceGen === sourceSwitchGenerationRef.current &&
@@ -7900,6 +7916,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const capturedModeGen = modeSwitchGenerationRef.current;
     const capturedResultVer = geodataResultVersionRef.current;
     const canUpdateGeeRowView = () =>
+      isMountedRef.current &&
       searchRunTokenRef.current === reqSearchToken &&
       capturedSourceGen === sourceSwitchGenerationRef.current &&
       capturedModeGen === modeSwitchGenerationRef.current &&
