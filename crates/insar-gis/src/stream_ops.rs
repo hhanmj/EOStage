@@ -210,6 +210,35 @@ fn sync_reservation_to_capacity(
     }
 }
 
+fn compact_vec_within_budget(
+    data: Vec<u8>,
+    reservation: &mut GlobalMemoryBudgetReservation,
+    per_op_cap: u64,
+) -> Vec<u8> {
+    if data.capacity() <= data.len() {
+        return data;
+    }
+    if data.is_empty() {
+        drop(data);
+        let empty = Vec::new();
+        let _ = sync_reservation_to_capacity(reservation, 0, per_op_cap);
+        return empty;
+    }
+    let exact_len = data.len();
+    if reservation.try_grow(exact_len as u64, per_op_cap).is_err() {
+        return data;
+    }
+    let mut compact = Vec::new();
+    if compact.try_reserve_exact(exact_len).is_err() {
+        let _ = sync_reservation_to_capacity(reservation, data.capacity(), per_op_cap);
+        return data;
+    }
+    compact.extend_from_slice(&data);
+    drop(data);
+    let _ = sync_reservation_to_capacity(reservation, compact.capacity(), per_op_cap);
+    compact
+}
+
 fn read_bounded_vec_with_budget<R: std::io::Read>(
     mut reader: R,
     initial_hint: u64,
@@ -256,30 +285,29 @@ fn read_bounded_vec_with_budget<R: std::io::Read>(
                 .saturating_mul(2)
                 .max(next_len)
                 .min(effective_max as usize);
-            let cur_res = reservation.reserved_bytes();
-            let need_desired = (desired_cap as u64).saturating_sub(cur_res);
-            let target_cap =
-                if need_desired == 0 || reservation.try_grow(need_desired, per_op_cap).is_ok() {
-                    desired_cap
-                } else {
-                    let need_exact = (next_len as u64).saturating_sub(cur_res);
-                    reservation
-                        .try_grow(need_exact, per_op_cap)
-                        .map_err(BoundedReadError::Budget)?;
-                    next_len
-                };
-            data.try_reserve_exact(target_cap - data.len())
+            // Reserve the full new buffer alongside the live old buffer before reallocating/copying
+            // so transient `old_cap + new_cap` peak usage never exceeds the shared memory budget.
+            let target_cap = if reservation.try_grow(desired_cap as u64, per_op_cap).is_ok() {
+                desired_cap
+            } else {
+                reservation
+                    .try_grow(next_len as u64, per_op_cap)
+                    .map_err(BoundedReadError::Budget)?;
+                next_len
+            };
+            let mut new_data = Vec::new();
+            new_data
+                .try_reserve_exact(target_cap)
                 .map_err(|_| BoundedReadError::Alloc)?;
+            new_data.extend_from_slice(&data);
+            drop(data);
+            data = new_data;
             sync_reservation_to_capacity(&mut reservation, data.capacity(), per_op_cap)
                 .map_err(BoundedReadError::Budget)?;
         }
         data.extend_from_slice(&chunk[..n]);
     }
-    if data.capacity() > data.len() {
-        data.shrink_to_fit();
-    }
-    sync_reservation_to_capacity(&mut reservation, data.capacity(), per_op_cap)
-        .map_err(BoundedReadError::Budget)?;
+    data = compact_vec_within_budget(data, &mut reservation, per_op_cap);
     Ok((data, reservation))
 }
 
@@ -292,29 +320,25 @@ pub struct ReservedByteBuffer {
 }
 
 impl ReservedByteBuffer {
-    pub fn try_from_vec(mut data: Vec<u8>) -> Result<Self, NativeGisError> {
-        if data.capacity() > data.len() {
-            data.shrink_to_fit();
-        }
+    pub fn try_from_vec(data: Vec<u8>) -> Result<Self, NativeGisError> {
         let reservation = GlobalMemoryBudgetReservation::try_reserve(
             data.capacity() as u64,
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
         )?;
-        Ok(Self { data, reservation })
+        Self::from_reserved(data, reservation)
     }
 
     pub(crate) fn from_reserved(
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         mut reservation: GlobalMemoryBudgetReservation,
     ) -> Result<Self, NativeGisError> {
-        if data.capacity() > data.len() {
-            data.shrink_to_fit();
-        }
         sync_reservation_to_capacity(
             &mut reservation,
             data.capacity(),
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
         )?;
+        let data =
+            compact_vec_within_budget(data, &mut reservation, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES);
         Ok(Self { data, reservation })
     }
 
@@ -3544,13 +3568,15 @@ fn dir_publish_lock_key_for_path(dir: &Path) -> Result<String, NativeGisError> {
     }
     let digest: [u8; 32] = Sha256::digest(normalized.as_bytes()).into();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("Local\\EOStage_DirPublishLock_{hex}"))
+    Ok(hex)
 }
 
+/// Cross-process output-directory publish serialization guard for cooperating same-user instances
+/// across all Windows logon sessions and elevation levels (`LockFileEx` on `LOCALAPPDATA\EOStage\dir_locks\`).
 #[cfg(not(unix))]
 pub struct NonUnixDirPublishLockGuard {
     #[cfg(windows)]
-    handles: Vec<*mut c_void>,
+    locked_files: Vec<fs::File>,
     #[cfg(not(windows))]
     guards: Vec<std::sync::MutexGuard<'static, ()>>,
 }
@@ -3558,14 +3584,21 @@ pub struct NonUnixDirPublishLockGuard {
 #[cfg(all(not(unix), windows))]
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateMutexW(
-        lp_mutex_attributes: *mut c_void,
-        b_initial_owner: i32,
-        lp_name: *const u16,
-    ) -> *mut c_void;
-    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-    fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
-    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn LockFileEx(
+        h_file: *mut c_void,
+        dw_flags: u32,
+        dw_reserved: u32,
+        n_number_of_bytes_to_lock_low: u32,
+        n_number_of_bytes_to_lock_high: u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
+    fn UnlockFileEx(
+        h_file: *mut c_void,
+        dw_reserved: u32,
+        n_number_of_bytes_to_unlock_low: u32,
+        n_number_of_bytes_to_unlock_high: u32,
+        lp_overlapped: *mut c_void,
+    ) -> i32;
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -3582,32 +3615,83 @@ impl NonUnixDirPublishLockGuard {
         }
         #[cfg(windows)]
         {
-            const INFINITE: u32 = 0xFFFF_FFFF;
-            const WAIT_OBJECT_0: u32 = 0x0000_0000;
-            const WAIT_ABANDONED: u32 = 0x0000_0080;
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut c_void,
+            }
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+            let lock_root = std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("EOStage").join("dir_locks"))
+                .unwrap_or_else(|| std::env::temp_dir().join("eostage_dir_locks"));
+            check_no_symlink_ancestors(&lock_root.join("probe.lock"), "无法验证发布锁目录安全性")?;
+            fs::create_dir_all(&lock_root).map_err(|e| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("无法创建目标输出目录发布锁目录: {e}"),
+                )
+            })?;
+
             let mut guard = Self {
-                handles: Vec::with_capacity(keys.len()),
+                locked_files: Vec::with_capacity(keys.len()),
             };
-            for key in keys {
-                let wide: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
-                let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
-                if handle.is_null() {
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        "无法创建目标输出目录互斥锁",
-                    ));
-                }
-                let wait_rc = unsafe { WaitForSingleObject(handle, INFINITE) };
-                if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
-                    unsafe {
-                        let _ = CloseHandle(handle);
+            for key_hex in keys {
+                let lock_path = lock_root.join(format!("{key_hex}.lock"));
+                if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                    if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
+                        return Err(error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "目标输出目录发布锁路径异常，拒绝使用",
+                        ));
                     }
+                }
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            format!("无法打开目标输出目录发布锁文件: {e}"),
+                        )
+                    })?;
+                let meta = fs::symlink_metadata(&lock_path).map_err(|e| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        format!("无法校验目标输出目录发布锁文件: {e}"),
+                    )
+                })?;
+                if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
                     return Err(error(
                         NativeGisErrorCode::DemReprojectionFailed,
-                        "等待目标输出目录发布锁失败",
+                        "目标输出目录发布锁不是常规文件，拒绝锁定",
                     ));
                 }
-                guard.handles.push(handle);
+                let mut ov: Overlapped = unsafe { std::mem::zeroed() };
+                let ok = unsafe {
+                    LockFileEx(
+                        file.as_raw_handle() as *mut c_void,
+                        LOCKFILE_EXCLUSIVE_LOCK,
+                        0,
+                        1,
+                        0,
+                        (&mut ov as *mut Overlapped).cast::<c_void>(),
+                    )
+                };
+                if ok == 0 {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        format!("无法锁定目标输出目录: {}", std::io::Error::last_os_error()),
+                    ));
+                }
+                guard.locked_files.push(file);
             }
             Ok(guard)
         }
@@ -3647,10 +3731,25 @@ impl Drop for NonUnixDirPublishLockGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         {
-            for handle in self.handles.drain(..).rev() {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut c_void,
+            }
+            for file in self.locked_files.drain(..).rev() {
+                let mut ov: Overlapped = unsafe { std::mem::zeroed() };
                 unsafe {
-                    let _ = ReleaseMutex(handle);
-                    let _ = CloseHandle(handle);
+                    let _ = UnlockFileEx(
+                        file.as_raw_handle() as *mut c_void,
+                        0,
+                        1,
+                        0,
+                        (&mut ov as *mut Overlapped).cast::<c_void>(),
+                    );
                 }
             }
         }
@@ -10915,6 +11014,18 @@ mod tests {
         drop(rb_vec);
 
         let payload = vec![7u8; 150 * 1024];
+        // Tight peak budget (200 KiB) must reject 128 KiB -> 150 KiB simultaneous realloc peak cleanly.
+        assert!(ReservedByteBuffer::read_bounded_with_budget(
+            std::io::Cursor::new(&payload),
+            256 * 1024,
+            200 * 1024,
+        )
+        .is_err());
+        assert_eq!(
+            GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
+            0
+        );
+
         let rb_read = ReservedByteBuffer::read_bounded_with_budget(
             std::io::Cursor::new(&payload),
             256 * 1024,
@@ -10923,6 +11034,7 @@ mod tests {
         .unwrap();
         assert_eq!(rb_read.len(), payload.len());
         assert_eq!(rb_read.reserved_bytes(), rb_read.capacity() as u64);
+        assert_eq!(rb_read.capacity(), payload.len());
         drop(rb_read);
 
         assert!(ReservedByteBuffer::read_bounded_with_budget(

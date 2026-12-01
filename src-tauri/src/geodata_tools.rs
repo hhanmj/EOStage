@@ -3830,9 +3830,9 @@ pub(crate) fn inspect_xyz_tile_header(bytes: &[u8]) -> XyzTileHeaderInfo {
     default_info
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum XyzTileFetchOutcome {
-    Ok(Vec<u8>),
+    Ok(insar_gis::ReservedByteBuffer),
     NotFoundOrEmpty,
     RateLimited(u16),
     Forbidden(u16),
@@ -3844,7 +3844,6 @@ fn read_xyz_tile_response_bounded(
     url: &str,
     max_bytes: u64,
 ) -> XyzTileFetchOutcome {
-    use std::io::Read;
     let code = resp.status().as_u16();
     if code == 429 {
         return XyzTileFetchOutcome::RateLimited(code);
@@ -3869,19 +3868,15 @@ fn read_xyz_tile_response_bounded(
             return XyzTileFetchOutcome::TransientError;
         }
     }
-    let mut bytes = Vec::with_capacity(65_536);
-    if resp
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+    let Ok(bytes) = insar_gis::ReservedByteBuffer::read_bounded_with_budget(
+        resp,
+        max_bytes,
+        insar_gis::SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    ) else {
         return XyzTileFetchOutcome::TransientError;
-    }
+    };
     if bytes.is_empty() {
         return XyzTileFetchOutcome::NotFoundOrEmpty;
-    }
-    if (bytes.len() as u64) > max_bytes {
-        return XyzTileFetchOutcome::TransientError;
     }
     if is_valid_tile_image_bytes(&bytes) {
         return XyzTileFetchOutcome::Ok(bytes);
@@ -13700,12 +13695,15 @@ pub fn execute_open_geodata_query_with_progress(
             let progress_step = (total_planned_tiles / 50).max(1);
             struct BoundedFallbackParentCache {
                 order: std::collections::VecDeque<(u32, u32, u32)>,
-                map: std::collections::HashMap<(u32, u32, u32), (String, Vec<u8>)>,
-                total_bytes: usize,
+                map: std::collections::HashMap<
+                    (u32, u32, u32),
+                    (String, std::sync::Arc<insar_gis::ReservedByteBuffer>),
+                >,
+                total_bytes: u64,
             }
             impl BoundedFallbackParentCache {
                 const MAX_ENTRIES: usize = 64;
-                const MAX_BYTES: usize = 64 * 1024 * 1024;
+                const MAX_BYTES: u64 = 64 * 1024 * 1024;
                 fn new() -> Self {
                     Self {
                         order: std::collections::VecDeque::new(),
@@ -13713,16 +13711,23 @@ pub fn execute_open_geodata_query_with_progress(
                         total_bytes: 0,
                     }
                 }
-                fn get(&self, key: &(u32, u32, u32)) -> Option<&(String, Vec<u8>)> {
+                fn get(
+                    &self,
+                    key: &(u32, u32, u32),
+                ) -> Option<&(String, std::sync::Arc<insar_gis::ReservedByteBuffer>)> {
                     self.map.get(key)
                 }
-                fn insert(&mut self, key: (u32, u32, u32), val: (String, Vec<u8>)) {
-                    let entry_bytes = val.1.len();
+                fn insert(
+                    &mut self,
+                    key: (u32, u32, u32),
+                    val: (String, std::sync::Arc<insar_gis::ReservedByteBuffer>),
+                ) {
+                    let entry_bytes = val.1.reserved_bytes();
                     if entry_bytes > Self::MAX_BYTES {
                         return;
                     }
                     if let Some((_, old_bytes)) = self.map.remove(&key) {
-                        self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+                        self.total_bytes = self.total_bytes.saturating_sub(old_bytes.reserved_bytes());
                         self.order.retain(|k| k != &key);
                     }
                     while self.map.len() >= Self::MAX_ENTRIES
@@ -13730,7 +13735,8 @@ pub fn execute_open_geodata_query_with_progress(
                     {
                         if let Some(oldest) = self.order.pop_front() {
                             if let Some((_, evicted)) = self.map.remove(&oldest) {
-                                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                                self.total_bytes =
+                                    self.total_bytes.saturating_sub(evicted.reserved_bytes());
                             }
                         } else {
                             break;
@@ -13793,12 +13799,13 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                         let (z, x, y) = tile_jobs[idx];
                         let mut final_url = build_tile_url(x, y, z);
-                        let mut final_bytes: Option<Vec<u8>> = None;
+                        let mut final_bytes: Option<std::sync::Arc<insar_gis::ReservedByteBuffer>> =
+                            None;
                         let mut fallback_zoom_used: Option<u32> = None;
 
                         match fetch_xyz_tile_bytes_guarded(app_data_dir, &final_url, &abort_flag) {
                             XyzTileFetchOutcome::Ok(bytes) => {
-                                final_bytes = Some(bytes);
+                                final_bytes = Some(std::sync::Arc::new(bytes));
                             }
                             XyzTileFetchOutcome::RateLimited(code) => {
                                 record_abort(format!(
@@ -13844,10 +13851,11 @@ pub fn execute_open_geodata_query_with_progress(
                                 let fb_url = build_tile_url(fb_x, fb_y, fb_z);
                                 match fetch_xyz_tile_bytes_guarded(app_data_dir, &fb_url, &abort_flag) {
                                     XyzTileFetchOutcome::Ok(vec_b) => {
+                                        let vec_b_arc = std::sync::Arc::new(vec_b);
                                         let parent_ok = if shared_native_engine.is_discovered() {
                                             match handle_xyz_tile_verify_outcome(
                                                 shared_native_engine
-                                                    .verify_xyz_tile_decodable_bytes(&vec_b),
+                                                    .verify_xyz_tile_decodable_bytes(&vec_b_arc),
                                                 None,
                                             ) {
                                                 Ok(valid) => valid,
@@ -13863,11 +13871,11 @@ pub fn execute_open_geodata_query_with_progress(
                                             if let Ok(mut cache) = fallback_parent_cache.lock() {
                                                 cache.insert(
                                                     (fb_z, fb_x, fb_y),
-                                                    (fb_url.clone(), vec_b.clone()),
+                                                    (fb_url.clone(), std::sync::Arc::clone(&vec_b_arc)),
                                                 );
                                             }
                                             final_url = fb_url;
-                                            final_bytes = Some(vec_b);
+                                            final_bytes = Some(vec_b_arc);
                                             fallback_zoom_used = Some(fb_z);
                                             break;
                                         }
@@ -13993,24 +14001,11 @@ pub fn execute_open_geodata_query_with_progress(
                             break;
                         }
 
-                        enum XyzTilePayload {
-                            Raw(Vec<u8>),
-                            Reserved(insar_gis::ReservedByteBuffer),
-                        }
-                        impl std::ops::Deref for XyzTilePayload {
-                            type Target = [u8];
-                            fn deref(&self) -> &[u8] {
-                                match self {
-                                    Self::Raw(v) => v.as_slice(),
-                                    Self::Reserved(r) => r.as_ref(),
-                                }
-                            }
-                        }
-
                         let mut subtile_cropped = false;
                         let mut sub_quadrant_info = None;
                         let src_rect = None;
-                        let mut tile_payload_bytes = XyzTilePayload::Raw(bytes);
+                        let mut tile_payload_bytes: std::sync::Arc<insar_gis::ReservedByteBuffer> =
+                            bytes;
 
                         if let Some(fb_z) = fallback_zoom_used {
                             let shift = z - fb_z;
@@ -14042,8 +14037,7 @@ pub fn execute_open_geodata_query_with_progress(
                                             if let Some(post_ext) = header_info.detected_ext {
                                                 final_tile_ext = post_ext.to_owned();
                                             }
-                                            tile_payload_bytes =
-                                                XyzTilePayload::Reserved(cropped);
+                                            tile_payload_bytes = std::sync::Arc::new(cropped);
                                         }
                                         Ok(false) => {
                                             if record_decode_failure_or_abort() {
