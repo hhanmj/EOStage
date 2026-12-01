@@ -43,6 +43,10 @@ test("parseOvitalTileTemplate supports raw TMS {$inv_y} URLs and fails closed on
 
   const missingZ = parseOvitalTileTemplate("https://tiles.example.org/{x}/{y}.png");
   assert.equal(missingZ.ok, false);
+
+  const plainHttp = parseOvitalTileTemplate("http://example.org/{z}/{x}/{y}.png");
+  assert.equal(plainHttp.ok, false);
+  assert.ok(!plainHttp.ok && plainHttp.error.includes("https://"));
 });
 
 test("parseCustomTileHeadersText validates HTTP headers strictly", () => {

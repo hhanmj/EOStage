@@ -96,8 +96,11 @@ export function formatCustomTileHeadersText(headers: Record<string, string>): st
 
 function normalizeOvitalPlaceholders(rawUrl: string): { url: string; error?: string } {
   let out = rawUrl.trim();
-  if (!/^https?:\/\//i.test(out)) {
-    return { url: "", error: "模板 URL 必须以 http:// 或 https:// 开头" };
+  if (/^http:\/\//i.test(out)) {
+    return { url: "", error: "模板 URL 必须使用 https://（后端安全策略拒绝明文 http://）" };
+  }
+  if (!/^https:\/\//i.test(out)) {
+    return { url: "", error: "模板 URL 必须以 https:// 开头" };
   }
   if (/\{\$?q\}/i.test(out)) {
     return { url: "", error: "暂不支持 Bing QuadKey（{$q}）占位符，请使用含 {z}/{x}/{y} 的标准 XYZ/TMS 模板" };

@@ -920,6 +920,9 @@ fn is_forbidden_gdal_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || ((segs[0] & 0xfe00) == 0xfc00)
                 || ((segs[0] & 0xffc0) == 0xfe80)
+                || ((segs[0] & 0xffc0) == 0xfec0)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         }
     }
@@ -5858,25 +5861,35 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
                 || !by0.is_finite()
                 || !bx1.is_finite()
                 || !by1.is_finite()
-                || geotransform[1] <= 0.0
-                || geotransform[5] >= 0.0
+                || bx0 >= bx1
+                || by0 >= by1
             {
-                (0, full_w_i64, 0, full_h_i64)
-            } else {
-                let min_x = bx0.min(bx1);
-                let max_x = bx0.max(bx1);
-                let min_y = by0.min(by1);
-                let max_y = by0.max(by1);
-                let cs = (((min_x - geotransform[0]) / geotransform[1]).floor() as i64)
-                    .clamp(0, full_w_i64 - 1);
-                let ce = (((max_x - geotransform[0]) / geotransform[1]).ceil() as i64)
-                    .clamp(cs + 1, full_w_i64);
-                let rs = (((max_y - geotransform[3]) / geotransform[5]).floor() as i64)
-                    .clamp(0, full_h_i64 - 1);
-                let re = (((min_y - geotransform[3]) / geotransform[5]).ceil() as i64)
-                    .clamp(rs + 1, full_h_i64);
-                (cs, ce, rs, re)
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "INVALID_CLIP_BBOX: 裁剪边界必须为有限数值且满足 min < max",
+                ));
             }
+            if geotransform[1] <= 0.0 || geotransform[5] >= 0.0 {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "INVALID_GEOTRANSFORM: 瓦片网格地理变换步长方向无效",
+                ));
+            }
+            let raw_cs = ((bx0 - geotransform[0]) / geotransform[1]).floor() as i64;
+            let raw_ce = ((bx1 - geotransform[0]) / geotransform[1]).ceil() as i64;
+            let raw_rs = ((by1 - geotransform[3]) / geotransform[5]).floor() as i64;
+            let raw_re = ((by0 - geotransform[3]) / geotransform[5]).ceil() as i64;
+            let cs = raw_cs.max(0);
+            let ce = raw_ce.min(full_w_i64);
+            let rs = raw_rs.max(0);
+            let re = raw_re.min(full_h_i64);
+            if cs >= ce || rs >= re {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "DISJOINT_CLIP_BBOX: 裁剪边界与目标瓦片网格无有效交集",
+                ));
+            }
+            (cs, ce, rs, re)
         } else {
             (0, full_w_i64, 0, full_h_i64)
         };
@@ -12001,6 +12014,8 @@ mod tests {
             "https://127.1/secret.tif",
             "https://[::127.0.0.1]/secret.tif",
             "https://[64:ff9b::169.254.169.254]/secret.tif",
+            "https://[2001:2::1]/secret.tif",
+            "https://[100:0:0:0:1::1]/secret.tif",
             "https://[fe80::1%25eth0]/a.tif",
             "/vsizip//vsicurl/https://example.com/a.zip/b.tif",
         ] {
@@ -12009,5 +12024,74 @@ mod tests {
                 "must reject {bad}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn stitch_xyz_tiles_rejects_non_finite_inverted_and_disjoint_clip_bbox() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "insar_xyz_clip_reject_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tx = 6763u32;
+        let ty = 3356u32;
+        let mut rgba = vec![0u8; 256 * 256 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 64;
+            px[1] = 128;
+            px[2] = 192;
+            px[3] = 255;
+        }
+        let tile_path = dir.join("tile.png");
+        fs::write(&tile_path, encode_rgba_png(256, 256, &rgba).unwrap()).unwrap();
+        let epsg3857_wkt = "PROJCS[\"WGS 84 / Pseudo-Mercator\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Mercator_1SP\"],PARAMETER[\"central_meridian\",0],PARAMETER[\"scale_factor\",1],PARAMETER[\"false_easting\",0],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],AUTHORITY[\"EPSG\",\"3857\"]]";
+        let origin_x = 13040000.0;
+        let origin_y = 3740000.0;
+        let res = 19.109257;
+        let gt = [origin_x, res, 0.0, origin_y, 0.0, -res];
+        let tile_specs = vec![(tx, ty, tile_path)];
+
+        for bad_clip in [
+            [f64::NAN, 3735108.0, 13044892.0, 3740000.0],
+            [13044000.0, 3735108.0, 13040000.0, 3740000.0], // inverted X
+            [13040000.0, 3738000.0, 13044892.0, 3738000.0], // zero height
+            [13100000.0, 3735108.0, 13110000.0, 3740000.0], // wholly disjoint East
+        ] {
+            let out_path = dir.join("bad_clip.tif");
+            let err = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+                &runtime,
+                &tile_specs,
+                tx,
+                tx,
+                ty,
+                ty,
+                gt,
+                epsg3857_wkt,
+                &out_path,
+                "DEFLATE",
+                true,
+                "gtiff",
+                None,
+                Some(bad_clip),
+                None,
+            )
+            .expect_err("invalid or disjoint clip_bbox must error");
+            assert!(
+                err.to_string().contains("INVALID_CLIP_BBOX")
+                    || err.to_string().contains("DISJOINT_CLIP_BBOX"),
+                "unexpected clip error: {err}"
+            );
+            assert!(
+                !out_path.exists(),
+                "rejected clip_bbox must not create output file"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

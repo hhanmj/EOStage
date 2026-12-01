@@ -45,9 +45,13 @@ export function GeoVectorArtifactCard({
   const { t } = useI18n();
   const jobId = typeof summary?.job_id === "string" ? summary.job_id.trim() : "";
   const isPrepare = toolId === "geo_vector_prepare";
+  const expectedPrepareRevision =
+    typeof summary?.prepare_revision === "string" ? summary.prepare_revision.trim() : "";
+  const expectedArtifactRevision =
+    typeof summary?.artifact_revision === "string" ? summary.artifact_revision.trim() : "";
   const summaryRevisionKey = JSON.stringify([
-    summary?.prepare_revision ?? null,
-    summary?.artifact_revision ?? null,
+    expectedPrepareRevision || null,
+    expectedArtifactRevision || null,
     summary?.status ?? null,
     summary?.overview_rel ?? null,
     summary?.feature_counts?.total ?? null,
@@ -76,11 +80,31 @@ export function GeoVectorArtifactCard({
     }
     let cancelled = false;
     setLoading(true);
-    geoVectorArtifactGet(jobId)
+    geoVectorArtifactGet(jobId, expectedPrepareRevision || null)
       .then((rec) => {
-        if (!cancelled) {
-          setArtifact(rec);
+        if (cancelled) return;
+        const recJobId = typeof rec.job_id === "string" ? rec.job_id.trim() : "";
+        if (recJobId !== jobId) {
+          setLoadError(`JOB_ID_MISMATCH: expected ${jobId}`);
+          return;
         }
+        const recPrepareRev =
+          typeof rec.prepare_revision === "string" ? rec.prepare_revision.trim() : "";
+        if (expectedPrepareRevision && recPrepareRev !== expectedPrepareRevision) {
+          setLoadError(
+            `PREPARE_REVISION_MISMATCH: expected ${expectedPrepareRevision}, got ${recPrepareRev || "none"}`,
+          );
+          return;
+        }
+        const recArtifactRev =
+          typeof rec.artifact_revision === "string" ? rec.artifact_revision.trim() : "";
+        if (!isPrepare && expectedArtifactRevision && recArtifactRev !== expectedArtifactRevision) {
+          setLoadError(
+            `ARTIFACT_REVISION_MISMATCH: expected ${expectedArtifactRevision}, got ${recArtifactRev || "none"}`,
+          );
+          return;
+        }
+        setArtifact(rec);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -95,7 +119,7 @@ export function GeoVectorArtifactCard({
     return () => {
       cancelled = true;
     };
-  }, [jobId, toolId, summaryRevisionKey]);
+  }, [jobId, toolId, summaryRevisionKey, expectedPrepareRevision, expectedArtifactRevision, isPrepare]);
 
   const counts = readFeatureCounts(summary, artifact);
   const crs = String(artifact?.crs ?? summary?.crs ?? "").trim();

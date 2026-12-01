@@ -13284,7 +13284,13 @@ fn gis_local_process_and_external_execute_execute_after_propose_plan_and_approva
                     {
                         "tool_id": "gis_local_process",
                         "label_zh": "裁剪本地栅格",
-                        "input": {"domain": "raster", "operation": "clip", "output_filename": "clip.tif"}
+                        "input": {
+                            "domain": "raster",
+                            "operation": "clip",
+                            "sources": ["/tmp/in.tif"],
+                            "crop_bbox": [117.1, 31.8, 117.2, 31.9],
+                            "output_filename": "clip.tif"
+                        }
                     },
                     {
                         "tool_id": "gis_external_execute",
@@ -13353,7 +13359,13 @@ fn gis_local_process_and_external_execute_execute_after_propose_plan_and_approva
             json!({
                 "steps": [{
                     "tool_id": "gis_local_process",
-                    "input": {"domain": "raster", "operation": "clip", "output_name": "rej.tif"}
+                    "input": {
+                        "domain": "raster",
+                        "operation": "clip",
+                        "sources": ["/tmp/in.tif"],
+                        "crop_bbox": [117.1, 31.8, 117.2, 31.9],
+                        "output_filename": "rej.tif"
+                    }
                 }]
             }),
         ),
@@ -13408,6 +13420,7 @@ fn geo_vector_write_tools_obey_approval_gates_and_persist_auto_approvals() {
             "geo_vector_vectorize",
             json!({
                 "job_id": "gv-job-1",
+                "expected_prepare_revision": "prep-rev-1",
                 "annotations": [{"geometry_type": "bbox", "bbox": [10, 10, 50, 50]}]
             }),
         ),
@@ -13490,6 +13503,7 @@ fn geo_vector_write_tools_obey_approval_gates_and_persist_auto_approvals() {
                 "geo_vector_vectorize",
                 json!({
                     "job_id": "gv-job-1",
+                    "expected_prepare_revision": "prep-rev-1",
                     "annotations": [{"geometry_type": "bbox", "bbox": [10, 10, 50, 50]}]
                 }),
             ),
@@ -13614,7 +13628,13 @@ fn approved_gis_extension_business_failure_fails_plan_and_stops_remaining_steps(
                     {
                         "tool_id": "gis_local_process",
                         "label_zh": "本地栅格裁剪",
-                        "input": {"domain": "raster", "operation": "clip", "output_filename": "clip.tif"}
+                        "input": {
+                            "domain": "raster",
+                            "operation": "clip",
+                            "sources": ["/tmp/in.tif"],
+                            "crop_bbox": [117.1, 31.8, 117.2, 31.9],
+                            "output_filename": "clip.tif"
+                        }
                     },
                     {
                         "tool_id": "gis_external_execute",
@@ -13700,6 +13720,7 @@ fn pre_approval_validation_hook_blocks_side_effects_and_persists_zero_plans_in_a
                 "geo_vector_vectorize",
                 json!({
                     "job_id": "valid-job-id",
+                    "expected_prepare_revision": "prep-rev-1",
                     "annotations": [{"geometry_type": "polygon", "vertices": []}],
                     "_eostage_approval_plan_id": "spoofed-id"
                 }),
@@ -13741,4 +13762,40 @@ fn pre_approval_validation_hook_blocks_side_effects_and_persists_zero_plans_in_a
             "zero agent_approvals rows must be written"
         );
     }
+
+    // propose_plan with invalid extension GIS domain/operation (e.g. domain:"banana", operation:"bogus")
+    // must fail BEFORE persisting any plan row in all modes (Major 4).
+    let f = fixture("propose-invalid-ext-gis", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "bad-ext-propose",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "gis_local_process",
+                    "label_zh": "非法领域操作",
+                    "input": {
+                        "domain": "banana",
+                        "operation": "bogus"
+                    }
+                }]
+            }),
+        ),
+        text_turn(json!({"text": "非法计划参数已在提交阶段拦截，未入库。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "测试非法扩展计划拦截", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let plan_count: i64 = rusqlite::Connection::open(f.root.join("store.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        plan_count, 0,
+        "invalid gis_local_process propose_plan must persist zero rows in agent_plans"
+    );
 }

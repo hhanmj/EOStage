@@ -981,15 +981,28 @@ fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
+fn declass_entity_hash6(alias: &str, entity_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [alias.trim(), entity_id.trim()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    let digest: [u8; 32] = h.finalize().into();
+    digest[..3].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn declass_identity_hash8(alias: &str, entity_id: &str, product_code: &str) -> String {
     use sha2::{Digest, Sha256};
+    let entity_h6 = declass_entity_hash6(alias, entity_id);
     let mut h = Sha256::new();
     for part in [alias.trim(), entity_id.trim(), product_code.trim()] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
     let digest: [u8; 32] = h.finalize().into();
-    digest[..4].iter().map(|b| format!("{b:02x}")).collect()
+    let prod_h6: String = digest[..3].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{entity_h6}{prod_h6}")
 }
 
 fn extract_safe_declass_extension(headers: &reqwest::header::HeaderMap, final_url: &Url) -> String {
@@ -1191,18 +1204,49 @@ fn download_declass_url_verified(
     Ok((final_path, written, false))
 }
 
+fn strip_declass_filename_ext(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    for ext in [
+        ".tar.gz", ".tar.bz2", ".tgz", ".tar", ".zip", ".tiff", ".tif", ".jpeg", ".jpg", ".png",
+        ".gz",
+    ] {
+        if lower.ends_with(ext) {
+            return Some(&name[..name.len() - ext.len()]);
+        }
+    }
+    None
+}
+
 fn find_existing_canonical_declass_file(
     out_dir: &Path,
     alias: &str,
     entity_id: &str,
+    product_code_opt: Option<&str>,
 ) -> Option<(String, u64)> {
-    let clean_alias = sanitize_filename_component(alias).replace("__", "_");
+    let clean_alias = sanitize_filename_component(if alias.trim().is_empty() {
+        "usgs_declass"
+    } else {
+        alias.trim()
+    })
+    .replace("__", "_");
     let clean_entity: String = sanitize_filename_component(entity_id)
         .replace("__", "_")
         .chars()
         .take(64)
         .collect();
-    let expected_prefix = format!("{clean_alias}__{clean_entity}__").to_ascii_lowercase();
+    let expected_entity_h6 = declass_entity_hash6(alias, entity_id);
+    let expected_prod_info = product_code_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|prod| {
+            let clean_prod: String = sanitize_filename_component(prod)
+                .replace("__", "_")
+                .chars()
+                .take(32)
+                .collect();
+            let full_hash = declass_identity_hash8(alias, entity_id, prod);
+            (clean_prod, full_hash)
+        });
     let rd = fs::read_dir(out_dir).ok()?;
     for entry in rd.flatten() {
         let p = entry.path();
@@ -1210,8 +1254,25 @@ fn find_existing_canonical_declass_file(
         if name.ends_with(".download.tmp") || name.ends_with(".part") {
             continue;
         }
-        if !name.to_ascii_lowercase().starts_with(&expected_prefix) {
+        let Some(stem) = strip_declass_filename_ext(&name) else {
             continue;
+        };
+        let parts: Vec<&str> = stem.split("__").collect();
+        if parts.len() != 4 {
+            continue;
+        }
+        let (f_alias, f_entity, f_prod, f_hash) = (parts[0], parts[1], parts[2], parts[3]);
+        if !f_alias.eq_ignore_ascii_case(&clean_alias)
+            || !f_entity.eq_ignore_ascii_case(&clean_entity)
+            || f_hash.len() < 12
+            || !f_hash[..6].eq_ignore_ascii_case(&expected_entity_h6)
+        {
+            continue;
+        }
+        if let Some((ref exp_prod, ref exp_hash)) = expected_prod_info {
+            if !f_prod.eq_ignore_ascii_case(exp_prod) || !f_hash.eq_ignore_ascii_case(exp_hash) {
+                continue;
+            }
         }
         if let Some(bytes) = super::existing_valid_science_file_bytes(&p) {
             return Some((p.to_string_lossy().to_string(), bytes));
@@ -1220,10 +1281,51 @@ fn find_existing_canonical_declass_file(
     None
 }
 
+fn preflight_validate_usgs_declass_request(
+    req: &super::OpenGeodataQueryRequest,
+) -> Result<ParsedDeclassKeyword, String> {
+    super::validate_supported_tool_name(req, &["search", "preview", "download"], "usgs_declass")?;
+    super::validate_optional_absolute_output_path(req.output_path.as_deref(), "USGS_DECLASS")?;
+    let parsed_kw = parse_usgs_declass_keyword(req);
+    if parsed_kw.action == "download" {
+        let (_, target_entity_opt) =
+            split_target_entity_and_alias(req.osm_tag.as_deref(), req.code.as_deref());
+        if target_entity_opt.is_none() {
+            return Err(
+                "USGS_DECLASS_ENTITY_REQUIRED: 请指定需要下载的锁眼历史卫星景编号（entityId）"
+                    .to_owned(),
+            );
+        }
+    } else {
+        let bbox = req.bbox.ok_or_else(|| {
+            "MISSING_BBOX: 检索 USGS 解密历史卫星档案需要空间范围 [west, south, east, north]"
+                .to_owned()
+        })?;
+        let [west, south, east, north] = bbox;
+        if !west.is_finite()
+            || !south.is_finite()
+            || !east.is_finite()
+            || !north.is_finite()
+            || !(-180.0..=180.0).contains(&west)
+            || !(-180.0..=180.0).contains(&east)
+            || !(-90.0..=90.0).contains(&south)
+            || !(-90.0..=90.0).contains(&north)
+            || west >= east
+            || south >= north
+        {
+            return Err(
+                "INVALID_BBOX: 空间范围 [west, south, east, north] 坐标越界或无效".to_owned(),
+            );
+        }
+    }
+    Ok(parsed_kw)
+}
+
 pub(crate) fn execute_usgs_declass_query(
     app_data_dir: &Path,
     req: &super::OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
+    let _ = preflight_validate_usgs_declass_request(req)?;
     let (username, application_token) =
         resolve_desktop_usgs_login().map_err(|_| USGS_DECLASS_AUTH_ERROR.to_owned())?;
     execute_usgs_declass_query_with_origin(
@@ -1244,8 +1346,7 @@ pub(crate) fn execute_usgs_declass_query_with_origin(
     application_token: &str,
     poll_sleep: Duration,
 ) -> Result<Value, String> {
-    super::validate_optional_absolute_output_path(req.output_path.as_deref(), "USGS_DECLASS")?;
-    let parsed_kw = parse_usgs_declass_keyword(req);
+    let parsed_kw = preflight_validate_usgs_declass_request(req)?;
     let is_download = parsed_kw.action == "download";
 
     if is_download {
@@ -1263,20 +1364,6 @@ pub(crate) fn execute_usgs_declass_query_with_origin(
     let bbox = req.bbox.ok_or_else(|| {
         "MISSING_BBOX: 检索 USGS 解密历史卫星档案需要空间范围 [west, south, east, north]".to_owned()
     })?;
-    let [west, south, east, north] = bbox;
-    if !west.is_finite()
-        || !south.is_finite()
-        || !east.is_finite()
-        || !north.is_finite()
-        || !(-180.0..=180.0).contains(&west)
-        || !(-180.0..=180.0).contains(&east)
-        || !(-90.0..=90.0).contains(&south)
-        || !(-90.0..=90.0).contains(&north)
-        || west >= east
-        || south >= north
-    {
-        return Err("INVALID_BBOX: 空间范围 [west, south, east, north] 坐标越界或无效".to_owned());
-    }
 
     let mut session =
         UsgsM2mSessionGuard::login(app_data_dir, m2m_origin, username, application_token)?;
@@ -1500,7 +1587,7 @@ pub(crate) fn execute_usgs_declass_query_with_origin(
                 .and_then(Value::as_str)
                 .unwrap_or("usgs_declass");
             if let Some((local_path, _bytes)) =
-                find_existing_canonical_declass_file(dir, item_alias, entity_id)
+                find_existing_canonical_declass_file(dir, item_alias, entity_id, None)
             {
                 item["already_downloaded"] = json!(true);
                 item["local_file_path"] = json!(local_path);
@@ -2635,10 +2722,12 @@ mod tests {
             "unexpected .tar.gz err: {gz_err}"
         );
 
-        // Verify canonical identity search/reuse NEVER confuses entity A with A_B.tgz or mismatched alias
+        // Verify canonical identity search/reuse NEVER confuses entity A with A_B.tgz, raw punctuation twins, or product mismatch
         let collision_dir = tmp_dir.join("collision_guard");
         fs::create_dir_all(&collision_dir).unwrap();
-        let sibling_path = collision_dir.join("corona2__DS_A_B__PROD__deadbeef.tar.gz");
+        let valid_hash = declass_identity_hash8("corona2", "DS_A_B", "PROD");
+        let sibling_path =
+            collision_dir.join(format!("corona2__DS_A_B__PROD__{valid_hash}.tar.gz"));
         let mut tar_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut tar_buf = vec![0u8; 1536];
         tar_buf[0..8].copy_from_slice(b"ok.txt\0\0");
@@ -2649,16 +2738,48 @@ mod tests {
         std::io::Write::write_all(&mut tar_enc, &tar_buf).unwrap();
         fs::write(&sibling_path, tar_enc.finish().unwrap()).unwrap();
         assert!(
-            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A").is_none(),
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A", None).is_none(),
             "entity DS_A must NEVER match sibling DS_A_B file"
         );
         assert!(
-            find_existing_canonical_declass_file(&collision_dir, "declassii", "DS_A_B").is_none(),
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS/A/B", None)
+                .is_none(),
+            "distinct raw punctuation entity DS/A/B must NEVER collide with sanitized DS_A_B"
+        );
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "declassii", "DS_A_B", None)
+                .is_none(),
             "mismatched alias must NEVER match corona2 DS_A_B file"
         );
         assert!(
-            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A_B").is_some(),
-            "exact canonical alias + entity must match valid archive"
+            find_existing_canonical_declass_file(
+                &collision_dir,
+                "corona2",
+                "DS_A_B",
+                Some("OTHER_PROD")
+            )
+            .is_none(),
+            "mismatched product code must NEVER reuse PROD archive"
+        );
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS_A_B", Some("PROD"))
+                .is_some(),
+            "exact canonical alias + entity + product + hash must match valid archive"
+        );
+        // Unsupported tool_name (e.g. crop) fails BEFORE keyring auth lookup
+        let bad_tool_err = execute_usgs_declass_query(
+            &tmp_dir,
+            &super::super::OpenGeodataQueryRequest {
+                dataset: "usgs_declass".to_owned(),
+                tool_name: Some("crop".to_owned()),
+                bbox: Some([117.1, 31.8, 117.2, 31.9]),
+                ..Default::default()
+            },
+        )
+        .expect_err("unsupported crop action must fail closed before auth");
+        assert!(
+            bad_tool_err.contains("UNSUPPORTED") || bad_tool_err.contains("crop"),
+            "unexpected tool rejection error: {bad_tool_err}"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

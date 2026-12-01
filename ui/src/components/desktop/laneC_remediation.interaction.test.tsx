@@ -2445,3 +2445,74 @@ test("[REDLINE-4] WorkbenchMap invalidates late inspectLocalPmTiles callback aft
     clearTestDesktopShellBridge();
   }
 });
+
+test("[REDLINE-4] GeoVectorArtifactCard rejects mismatched prepare_revision response and refuses map push", async () => {
+  resetGeeLayerStoreForTest();
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "geo_vector_artifact_get") {
+          return {
+            ok: true,
+            job_id: "gv-rev-iso",
+            prepare_revision: "rev-B",
+            artifact_revision: "art-B",
+            status: "candidate_unverified",
+            target_profile: "buildings",
+            crs: "EPSG:4326",
+            metric_crs: "EPSG:32650",
+            wgs84_bbox: [117.1, 31.8, 117.12, 31.82],
+            manifest: {
+              feature_counts: { polygons: 0, lines: 0, points: 99, total: 99 },
+            },
+            features_geojson_4326: {
+              type: "FeatureCollection",
+              features: [
+                {
+                  type: "Feature",
+                  geometry: { type: "Point", coordinates: [117.11, 31.81] },
+                  properties: { id: "p99", label: "target" },
+                },
+              ],
+            },
+          };
+        }
+        return base.application.openGeodataQuery(req as never);
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    const view = render(
+      <I18nProvider>
+        <GeoVectorArtifactCard
+          toolId="geo_vector_vectorize"
+          summary={{
+            job_id: "gv-rev-iso",
+            prepare_revision: "rev-A",
+            artifact_revision: "art-A",
+            status: "candidate_unverified",
+            feature_counts: { polygons: 1, lines: 0, points: 0, total: 1 },
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("PREPARE_REVISION_MISMATCH"));
+    });
+    const countsText = view.getByTestId("geo-vector-feature-counts").textContent ?? "";
+    assert.ok(!countsText.includes("99"), `must not display mismatched rev-B counts: ${countsText}`);
+    const pushBtn = view.getByTestId("geo-vector-push-map-btn") as HTMLButtonElement;
+    assert.equal(pushBtn.disabled, true, "mismatched revision must keep map push disabled");
+    assert.equal(getGeeLayerStoreSnapshot().layers.length, 0);
+  } finally {
+    resetGeeLayerStoreForTest();
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});

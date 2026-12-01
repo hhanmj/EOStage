@@ -142,6 +142,9 @@ const MAX_PMTILES_UNCOMPRESSED_META_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOCAL_PMTILES_ARCHIVES: usize = 16;
 const MAX_LOCAL_PMTILES_LEAF_CACHE: usize = 32;
 const MAX_LOCAL_PMTILES_LEAF_CACHE_ENTRIES: usize = 262_144;
+const MAX_PMTILES_CKPT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PMTILES_CKPT_LINE_BYTES: usize = 4096;
+const MAX_PMTILES_CKPT_RECORDS: usize = 2_000_000;
 
 pub const TILE_TYPE_UNKNOWN: u8 = 0;
 pub const TILE_TYPE_MVT: u8 = 1;
@@ -305,7 +308,7 @@ fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64, String> {
         }
         let byte = bytes[*cursor];
         *cursor += 1;
-        if shift >= 64 {
+        if shift >= 64 || (shift == 63 && byte > 1) {
             return Err("PMTILES_VARINT_OVERFLOW".to_owned());
         }
         result |= u64::from(byte & 0x7f) << shift;
@@ -532,7 +535,6 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
         let mut blob_writer = BufWriter::with_capacity(256 * 1024, blob_file);
 
         for (tile_id, z_u8, path) in &indexed {
-            const MAX_PMTILES_TILE_BYTES: u64 = 64 * 1024 * 1024;
             let tf = crate::geodata_tools::open_file_readonly_nofollow(
                 path,
                 "PMTILES_READ_TILE_FAILED",
@@ -776,6 +778,11 @@ fn validate_header_bounds(hdr: &PmTilesHeader, file_len: u64) -> Result<(), Stri
                     return Err(format!("PMTILES_{label}_TOO_LARGE: {len} > {cap}"));
                 }
             }
+            if len > 0 && off < PMTILES_HEADER_LEN as u64 {
+                return Err(format!(
+                    "PMTILES_{label}_OUT_OF_BOUNDS: {off} < {PMTILES_HEADER_LEN}"
+                ));
+            }
             let end = off
                 .checked_add(len)
                 .ok_or_else(|| format!("PMTILES_{label}_OFFSET_OVERFLOW"))?;
@@ -876,6 +883,16 @@ fn read_tile_payload_from_file(
             "PMTILES_TILE_TOO_LARGE: {tile_len} > {MAX_PMTILES_TILE_BYTES}"
         ));
     }
+    let tile_section_end = entry
+        .offset
+        .checked_add(tile_len)
+        .ok_or_else(|| "PMTILES_TILE_OFFSET_OVERFLOW".to_owned())?;
+    if tile_section_end > hdr.tile_data_len {
+        return Err(format!(
+            "PMTILES_TILE_OUT_OF_SECTION: {tile_section_end} > {}",
+            hdr.tile_data_len
+        ));
+    }
     let tile_off = hdr
         .tile_data_offset
         .checked_add(entry.offset)
@@ -936,6 +953,16 @@ pub fn read_pmtiles_tile(path: &Path, z: u8, x: u32, y: u32) -> Result<Option<Ve
             return Ok(None);
         };
         if entry.run_length == 0 {
+            let leaf_section_end = entry
+                .offset
+                .checked_add(u64::from(entry.length))
+                .ok_or_else(|| "PMTILES_LEAF_OFFSET_OVERFLOW".to_owned())?;
+            if leaf_section_end > hdr.leaf_dirs_len {
+                return Err(format!(
+                    "PMTILES_LEAF_OUT_OF_SECTION: {leaf_section_end} > {}",
+                    hdr.leaf_dirs_len
+                ));
+            }
             dir_offset = hdr
                 .leaf_dirs_offset
                 .checked_add(entry.offset)
@@ -1002,6 +1029,28 @@ pub struct PmTilesStreamingSession {
 
 pub const PMTILES_DEFAULT_MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+fn read_bounded_ckpt_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut raw = Vec::new();
+    let n = reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut raw)
+        .map_err(|e| format!("PMTILES_CKPT_READ_FAILED: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "PMTILES_CKPT_OVERSIZED: 检查点单行长度超过上限 ({max_bytes} bytes)"
+        ));
+    }
+    let line = String::from_utf8(raw)
+        .map_err(|_| "PMTILES_CKPT_INVALID_UTF8: 检查点包含非法 UTF-8".to_owned())?;
+    Ok(Some(line))
+}
+
 impl PmTilesStreamingSession {
     pub fn open_or_resume(
         output_path: &Path,
@@ -1022,6 +1071,13 @@ impl PmTilesStreamingSession {
         resume: bool,
         max_archive_bytes: u64,
     ) -> Result<Self, String> {
+        let hdr_line = format!("{}\n", json!({ "v": 1, "fingerprint": fingerprint }));
+        let hdr_len = hdr_line.len() as u64;
+        if hdr_len > max_archive_bytes {
+            return Err(format!(
+                "PMTILES_QUOTA_EXCEEDED: 检查点超出配额 ({hdr_len} > {max_archive_bytes})"
+            ));
+        }
         crate::geodata_tools::preflight_safe_output_file(output_path, "PMTILES_OUTPUT")?;
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
@@ -1044,7 +1100,12 @@ impl PmTilesStreamingSession {
 
         if resume && blobs_path.is_file() && ckpt_path.is_file() {
             let blobs_meta = fs::symlink_metadata(&blobs_path);
+            let ckpt_meta = fs::symlink_metadata(&ckpt_path);
             let blobs_not_symlink = blobs_meta
+                .as_ref()
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file());
+            let ckpt_not_symlink = ckpt_meta
                 .as_ref()
                 .ok()
                 .is_some_and(|m| !m.file_type().is_symlink() && m.is_file());
@@ -1054,102 +1115,126 @@ impl PmTilesStreamingSession {
             } else {
                 None
             };
-            if let (Ok(blobs_meta), Ok(ckpt_file), Some(ref mut blobs_verify_f)) = (
-                blobs_meta,
-                fs::File::open(&ckpt_path),
-                blobs_reader.as_mut(),
-            ) {
+            let ckpt_reader = if ckpt_not_symlink {
+                crate::geodata_tools::open_file_readonly_nofollow(&ckpt_path, "PMTILES_CKPT").ok()
+            } else {
+                None
+            };
+            if let (Ok(blobs_meta), Ok(ckpt_meta), Some(ckpt_file), Some(ref mut blobs_verify_f)) =
+                (blobs_meta, ckpt_meta, ckpt_reader, blobs_reader.as_mut())
+            {
+                if ckpt_meta.len() > MAX_PMTILES_CKPT_FILE_BYTES {
+                    return Err(format!(
+                        "PMTILES_CKPT_OVERSIZED: 检查点文件过大 ({} > {MAX_PMTILES_CKPT_FILE_BYTES})",
+                        ckpt_meta.len()
+                    ));
+                }
                 let blobs_file_len = blobs_meta.len();
                 let mut reader = BufReader::new(ckpt_file);
-                let mut header_line = String::new();
                 let mut verify_buf = Vec::new();
-                if reader.read_line(&mut header_line).is_ok() {
+                if let Some(header_line) =
+                    read_bounded_ckpt_line(&mut reader, MAX_PMTILES_CKPT_LINE_BYTES)?
+                {
                     if let Ok(hdr_val) = serde_json::from_str::<Value>(header_line.trim()) {
                         let version_ok = hdr_val.get("v").and_then(Value::as_u64) == Some(1);
                         let fp_ok =
                             hdr_val.get("fingerprint").and_then(Value::as_str) == Some(fingerprint);
                         if version_ok && fp_ok {
                             let mut valid_lines: Vec<String> = Vec::new();
-                            let mut line = String::new();
+                            let mut valid_ckpt_bytes: u64 = hdr_len;
                             loop {
-                                line.clear();
-                                match reader.read_line(&mut line) {
-                                    Ok(0) => break,
-                                    Ok(_) => {
-                                        let trimmed = line.trim();
-                                        if trimmed.is_empty() {
-                                            continue;
-                                        }
-                                        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
-                                            break;
-                                        };
-                                        let (
-                                            Some(z),
-                                            Some(x),
-                                            Some(y),
-                                            Some(off),
-                                            Some(len),
-                                            Some(sha_str),
-                                        ) = (
-                                            rec.get("z")
-                                                .and_then(Value::as_u64)
-                                                .and_then(|v| u8::try_from(v).ok()),
-                                            rec.get("x")
-                                                .and_then(Value::as_u64)
-                                                .and_then(|v| u32::try_from(v).ok()),
-                                            rec.get("y")
-                                                .and_then(Value::as_u64)
-                                                .and_then(|v| u32::try_from(v).ok()),
-                                            rec.get("off").and_then(Value::as_u64),
-                                            rec.get("len")
-                                                .and_then(Value::as_u64)
-                                                .and_then(|v| u32::try_from(v).ok()),
-                                            rec.get("sha").and_then(Value::as_str),
-                                        )
-                                        else {
-                                            break;
-                                        };
-                                        let Some(end) = off.checked_add(u64::from(len)) else {
-                                            break;
-                                        };
-                                        if len == 0
-                                            || len > 64 * 1024 * 1024
-                                            || end > blobs_file_len
-                                        {
-                                            break;
-                                        }
-                                        let Some(hash) = hex_decode_32(sha_str) else {
-                                            break;
-                                        };
-                                        let Ok(tile_id) = zxy_to_tile_id(z, x, y) else {
-                                            break;
-                                        };
-                                        verify_buf.resize(len as usize, 0);
-                                        if blobs_verify_f.seek(SeekFrom::Start(off)).is_err()
-                                            || blobs_verify_f.read_exact(&mut verify_buf).is_err()
-                                        {
-                                            break;
-                                        }
-                                        let actual_hash: [u8; 32] =
-                                            Sha256::digest(&verify_buf).into();
-                                        if actual_hash != hash {
-                                            break;
-                                        }
-                                        if completed_tiles.insert((z, x, y)) {
-                                            blob_map.entry(hash).or_insert((off, len));
-                                            tile_records.push((tile_id, z, off, len));
-                                            valid_blobs_end = valid_blobs_end.max(end);
-                                            min_zoom = min_zoom.min(z);
-                                            max_zoom = max_zoom.max(z);
-                                            resumed_bytes =
-                                                resumed_bytes.saturating_add(u64::from(len));
-                                            valid_lines.push(trimmed.to_owned());
-                                        }
-                                    }
-                                    Err(_) => break,
+                                if valid_lines.len() >= MAX_PMTILES_CKPT_RECORDS {
+                                    return Err(format!(
+                                        "PMTILES_CKPT_OVERSIZED: 检查点记录数超过上限 ({MAX_PMTILES_CKPT_RECORDS})"
+                                    ));
+                                }
+                                let Some(line) = read_bounded_ckpt_line(
+                                    &mut reader,
+                                    MAX_PMTILES_CKPT_LINE_BYTES,
+                                )?
+                                else {
+                                    break;
+                                };
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                let Ok(rec) = serde_json::from_str::<Value>(trimmed) else {
+                                    break;
+                                };
+                                let (
+                                    Some(z),
+                                    Some(x),
+                                    Some(y),
+                                    Some(off),
+                                    Some(len),
+                                    Some(sha_str),
+                                ) = (
+                                    rec.get("z")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|v| u8::try_from(v).ok()),
+                                    rec.get("x")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    rec.get("y")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    rec.get("off").and_then(Value::as_u64),
+                                    rec.get("len")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    rec.get("sha").and_then(Value::as_str),
+                                )
+                                else {
+                                    break;
+                                };
+                                let Some(end) = off.checked_add(u64::from(len)) else {
+                                    break;
+                                };
+                                if len == 0
+                                    || u64::from(len) > MAX_PMTILES_TILE_BYTES
+                                    || end > blobs_file_len
+                                {
+                                    break;
+                                }
+                                let Some(hash) = hex_decode_32(sha_str) else {
+                                    break;
+                                };
+                                let Ok(tile_id) = zxy_to_tile_id(z, x, y) else {
+                                    break;
+                                };
+                                verify_buf.resize(len as usize, 0);
+                                if blobs_verify_f.seek(SeekFrom::Start(off)).is_err()
+                                    || blobs_verify_f.read_exact(&mut verify_buf).is_err()
+                                {
+                                    break;
+                                }
+                                let actual_hash: [u8; 32] = Sha256::digest(&verify_buf).into();
+                                if actual_hash != hash {
+                                    break;
+                                }
+                                if completed_tiles.insert((z, x, y)) {
+                                    blob_map.entry(hash).or_insert((off, len));
+                                    tile_records.push((tile_id, z, off, len));
+                                    valid_blobs_end = valid_blobs_end.max(end);
+                                    min_zoom = min_zoom.min(z);
+                                    max_zoom = max_zoom.max(z);
+                                    resumed_bytes = resumed_bytes.saturating_add(u64::from(len));
+                                    valid_ckpt_bytes = valid_ckpt_bytes
+                                        .saturating_add(trimmed.len() as u64)
+                                        .saturating_add(1);
+                                    valid_lines.push(trimmed.to_owned());
                                 }
                             }
                             if !tile_records.is_empty() {
+                                let projected_peak = valid_blobs_end
+                                    .saturating_mul(2)
+                                    .saturating_add(valid_ckpt_bytes);
+                                if projected_peak > max_archive_bytes {
+                                    return Err(format!(
+                                        "PMTILES_QUOTA_EXCEEDED: 恢复的暂存与目标写入峰值 ({projected_peak} bytes) 超出上限 ({max_archive_bytes} bytes)"
+                                    ));
+                                }
                                 if let Ok(mut bf) = fs::OpenOptions::new()
                                     .read(true)
                                     .write(true)
@@ -1224,17 +1309,10 @@ impl PmTilesStreamingSession {
             let _ = fs::remove_file(&ckpt_path);
             let bf = create_exclusive_writable_file(&blobs_path, "PMTILES_SCRATCH_CREATE_FAILED")?;
             let mut cf = create_exclusive_writable_file(&ckpt_path, "PMTILES_CKPT_CREATE_FAILED")?;
-            let hdr_line = format!("{}\n", json!({ "v": 1, "fingerprint": fingerprint }));
             cf.write_all(hdr_line.as_bytes())
                 .map_err(|e| format!("PMTILES_CKPT_WRITE_FAILED: {e}"))?;
             cf.flush()
                 .map_err(|e| format!("PMTILES_CKPT_FLUSH_FAILED: {e}"))?;
-            let hdr_len = hdr_line.len() as u64;
-            if hdr_len > max_archive_bytes {
-                return Err(format!(
-                    "PMTILES_QUOTA_EXCEEDED: 检查点超出配额 ({hdr_len} > {max_archive_bytes})"
-                ));
-            }
             (bf, cf, hdr_len)
         } else {
             crate::geodata_tools::preflight_safe_output_file(&blobs_path, "PMTILES_SCRATCH")?;
@@ -1642,10 +1720,32 @@ struct CachedPmTilesArchive {
     canonical_path: PathBuf,
     file_len: u64,
     mtime_nanos: u128,
+    file_dev_ino: Option<(u64, u64)>,
     header: PmTilesHeader,
     info: LocalPmTilesInfo,
     root_entries: Arc<Vec<PmTilesDirEntry>>,
     leaf_cache: LeafDirCache,
+}
+
+fn meta_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn meta_mtime_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -1734,26 +1834,29 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
     if file_len < PMTILES_HEADER_LEN as u64 {
         return Err("PMTILES_INVALID_HEADER: 文件长度不足 PMTiles v3 头字节数".to_owned());
     }
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let mtime_nanos = meta_mtime_nanos(&meta);
+    let actual_dev_ino = meta_dev_ino(&meta);
 
     if let Ok(reg) = local_pmtiles_registry().lock() {
         if let Some(existing_id) = reg.path_to_id.get(&canonical) {
             if let Some(cached) = reg.entries.get(existing_id) {
-                if cached.file_len == file_len && cached.mtime_nanos == mtime_nanos {
+                if cached.file_len == file_len
+                    && cached.mtime_nanos == mtime_nanos
+                    && cached.file_dev_ino == actual_dev_ino
+                {
                     return Ok(cached.info.clone());
                 }
             }
         }
     }
 
-    let (hdr, metadata_val, root_entries) = {
+    let (hdr, metadata_val, root_entries, file_dev_ino) = {
         let mut file =
             crate::geodata_tools::open_file_readonly_nofollow(&canonical, "PMTILES_OPEN_FAILED")?;
+        let open_meta = file
+            .metadata()
+            .map_err(|e| format!("PMTILES_STAT_FAILED: {e}"))?;
+        let f_dev_ino = meta_dev_ino(&open_meta);
         let mut buf = [0u8; PMTILES_HEADER_LEN];
         file.read_exact(&mut buf)
             .map_err(|e| format!("PMTILES_READ_HEADER_FAILED: {e}"))?;
@@ -1778,7 +1881,7 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
             .map_err(|e| format!("PMTILES_READ_DIR_FAILED: {e}"))?;
         let root_entries =
             deserialize_directory_with_compression(&root_buf, hdr.internal_compression)?;
-        (hdr, metadata_val, root_entries)
+        (hdr, metadata_val, root_entries, f_dev_ino)
     };
 
     static ARCHIVE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -1834,6 +1937,7 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
         canonical_path: canonical.clone(),
         file_len,
         mtime_nanos,
+        file_dev_ino,
         header: hdr,
         info: info.clone(),
         root_entries: Arc::new(root_entries),
@@ -1889,14 +1993,63 @@ pub fn read_registered_local_pmtiles_tile(
     }
     let target_id = zxy_to_tile_id(z, x, y)?;
 
+    // Open and verify on-disk archive identity against cached metadata BEFORE consulting
+    // cached root/leaf directories so external file replacement can never mix stale directories with new bytes.
+    let mut file = crate::geodata_tools::open_file_readonly_nofollow(
+        &cached.canonical_path,
+        "PMTILES_OPEN_FAILED",
+    )?;
+    let actual_meta = file
+        .metadata()
+        .map_err(|e| format!("PMTILES_STAT_FAILED: {e}"))?;
+    let actual_len = actual_meta.len();
+    let actual_mtime = meta_mtime_nanos(&actual_meta);
+    let actual_dev_ino = meta_dev_ino(&actual_meta);
+    if actual_len != cached.file_len
+        || actual_mtime != cached.mtime_nanos
+        || (cached.file_dev_ino.is_some() && actual_dev_ino != cached.file_dev_ino)
+    {
+        if let Ok(mut reg) = local_pmtiles_registry().lock() {
+            if reg
+                .entries
+                .get(archive_id)
+                .is_some_and(|e| Arc::ptr_eq(e, &cached))
+            {
+                reg.entries.remove(archive_id);
+                reg.order.retain(|id| id != archive_id);
+                if reg
+                    .path_to_id
+                    .get(&cached.canonical_path)
+                    .map(String::as_str)
+                    == Some(archive_id)
+                {
+                    reg.path_to_id.remove(&cached.canonical_path);
+                }
+            }
+        }
+        return Err(
+            "PMTILES_ARCHIVE_CHANGED: 本地 PMTiles 文件已在磁盘上发生变更或替换，请重新加载"
+                .to_owned(),
+        );
+    }
+
     let mut current_entries = Arc::clone(&cached.root_entries);
-    let mut file_opt: Option<(fs::File, u64)> = None;
 
     for _depth in 0..4 {
         let Some(entry) = find_entry(&current_entries, target_id) else {
             return Ok(None);
         };
         if entry.run_length == 0 {
+            let leaf_section_end = entry
+                .offset
+                .checked_add(u64::from(entry.length))
+                .ok_or_else(|| "PMTILES_LEAF_OFFSET_OVERFLOW".to_owned())?;
+            if leaf_section_end > hdr.leaf_dirs_len {
+                return Err(format!(
+                    "PMTILES_LEAF_OUT_OF_SECTION: {leaf_section_end} > {}",
+                    hdr.leaf_dirs_len
+                ));
+            }
             let leaf_key = (entry.offset, entry.length);
             let cached_leaf = cached.leaf_cache.lock().ok().and_then(|c| c.get(&leaf_key));
             if let Some(leaf) = cached_leaf {
@@ -1906,20 +2059,6 @@ pub fn read_registered_local_pmtiles_tile(
             if u64::from(entry.length) > MAX_PMTILES_LEAF_DIR_BYTES {
                 return Err("PMTILES_LEAF_DIR_TOO_LARGE".to_owned());
             }
-            let (file, file_len) = match file_opt.as_mut() {
-                Some(pair) => pair,
-                None => {
-                    let f = crate::geodata_tools::open_file_readonly_nofollow(
-                        &cached.canonical_path,
-                        "PMTILES_OPEN_FAILED",
-                    )?;
-                    let fl = f
-                        .metadata()
-                        .map_err(|e| format!("PMTILES_STAT_FAILED: {e}"))?
-                        .len();
-                    file_opt.insert((f, fl))
-                }
-            };
             let leaf_off = hdr
                 .leaf_dirs_offset
                 .checked_add(entry.offset)
@@ -1927,7 +2066,7 @@ pub fn read_registered_local_pmtiles_tile(
             let leaf_end = leaf_off
                 .checked_add(u64::from(entry.length))
                 .ok_or_else(|| "PMTILES_LEAF_END_OVERFLOW".to_owned())?;
-            if leaf_end > *file_len {
+            if leaf_end > actual_len {
                 return Err("PMTILES_LEAF_OUT_OF_BOUNDS".to_owned());
             }
             file.seek(SeekFrom::Start(leaf_off))
@@ -1952,21 +2091,7 @@ pub fn read_registered_local_pmtiles_tile(
         if target_id >= run_end {
             return Ok(None);
         }
-        let (file, file_len) = match file_opt.as_mut() {
-            Some(pair) => pair,
-            None => {
-                let f = crate::geodata_tools::open_file_readonly_nofollow(
-                    &cached.canonical_path,
-                    "PMTILES_OPEN_FAILED",
-                )?;
-                let fl = f
-                    .metadata()
-                    .map_err(|e| format!("PMTILES_STAT_FAILED: {e}"))?
-                    .len();
-                file_opt.insert((f, fl))
-            }
-        };
-        let bytes = read_tile_payload_from_file(file, *file_len, hdr, entry)?;
+        let bytes = read_tile_payload_from_file(&mut file, actual_len, hdr, entry)?;
         let content_type = infer_tile_bytes_content_type(hdr.tile_type, &bytes).to_owned();
         let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(Some(LocalPmTilesTileResponse {
@@ -2489,6 +2614,126 @@ mod tests {
         assert!(
             meta_err.contains("PMTILES_INVALID_METADATA"),
             "got: {meta_err}"
+        );
+
+        // 7. 10-byte overflowing varint ([0x80; 9] + 0x02) must fail closed (Major 8)
+        let mut ovf_cur = 0usize;
+        let ovf_bytes = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let ovf_err = read_varint(&ovf_bytes, &mut ovf_cur).expect_err("varint >64b must overflow");
+        assert!(
+            ovf_err.contains("PMTILES_VARINT_OVERFLOW"),
+            "got: {ovf_err}"
+        );
+
+        // 8. 135-byte forged PMTiles with tile_data_len=0 and 1 trailing byte must NOT read trailing byte (Major 8)
+        let forged_sec_pmt = dir.join("forged_section.pmtiles");
+        let mut forged = vec![0u8; 135];
+        forged[0..7].copy_from_slice(b"PMTiles");
+        forged[7] = 3;
+        forged[8..16].copy_from_slice(&127u64.to_le_bytes()); // root_dir_offset = 127
+        forged[16..24].copy_from_slice(&5u64.to_le_bytes()); // root_dir_len = 5
+        forged[24..32].copy_from_slice(&132u64.to_le_bytes()); // metadata_offset = 132
+        forged[32..40].copy_from_slice(&2u64.to_le_bytes()); // metadata_len = 2 ("{}")
+        forged[40..48].copy_from_slice(&134u64.to_le_bytes()); // leaf_dirs_offset = 134
+        forged[48..56].copy_from_slice(&0u64.to_le_bytes()); // leaf_dirs_len = 0
+        forged[56..64].copy_from_slice(&134u64.to_le_bytes()); // tile_data_offset = 134
+        forged[64..72].copy_from_slice(&0u64.to_le_bytes()); // tile_data_len = 0
+        forged[97] = COMPRESSION_NONE;
+        forged[98] = COMPRESSION_NONE;
+        forged[99] = TILE_TYPE_PNG;
+        forged[100] = 0;
+        forged[101] = 0;
+        forged[127..132].copy_from_slice(&[1, 0, 1, 1, 0]); // count=1, tile_id=0, run_length=1, length=1, offset=0
+        forged[132..134].copy_from_slice(b"{}");
+        forged[134] = 0xAA;
+        fs::write(&forged_sec_pmt, &forged).unwrap();
+        let forged_info = inspect_and_register_local_pmtiles(&forged_sec_pmt).unwrap();
+        let forged_tile_err = read_registered_local_pmtiles_tile(&forged_info.archive_id, 0, 0, 0)
+            .expect_err("tile entry outside tile_data_len must fail closed");
+        assert!(
+            forged_tile_err.contains("PMTILES_TILE_OUT_OF_SECTION"),
+            "got: {forged_tile_err}"
+        );
+
+        // 9. Replacing registered archive on disk causes read_registered_local_pmtiles_tile to reject & evict (Major 9)
+        let swap_pmt = dir.join("swap_target.pmtiles");
+        write_pmtiles_v3(
+            &[(3, 1, 1, &valid_tile)],
+            &swap_pmt,
+            &PmTilesWriteMetadata {
+                name: "ArchiveA",
+                description: "A",
+                bounds_wgs84: [110.0, 25.0, 120.0, 35.0],
+                center_zoom: 3,
+                fallback_ext: "png",
+            },
+        )
+        .unwrap();
+        let swap_info = inspect_and_register_local_pmtiles(&swap_pmt).unwrap();
+        assert!(
+            read_registered_local_pmtiles_tile(&swap_info.archive_id, 3, 1, 1)
+                .unwrap()
+                .is_some()
+        );
+        let mut tile_b = tile.clone();
+        tile_b.extend_from_slice(b"EXTRA_B");
+        let valid_tile_b = dir.join("ok_meta_b.png");
+        fs::write(&valid_tile_b, &tile_b).unwrap();
+        let tmp_b_pmt = dir.join("archive_b.pmtiles");
+        write_pmtiles_v3(
+            &[(3, 1, 1, &valid_tile_b)],
+            &tmp_b_pmt,
+            &PmTilesWriteMetadata {
+                name: "ArchiveB",
+                description: "B",
+                bounds_wgs84: [110.0, 25.0, 120.0, 35.0],
+                center_zoom: 3,
+                fallback_ext: "png",
+            },
+        )
+        .unwrap();
+        fs::rename(&tmp_b_pmt, &swap_pmt).unwrap();
+        let swap_err = read_registered_local_pmtiles_tile(&swap_info.archive_id, 3, 1, 1)
+            .expect_err("replaced archive must reject stale cached read");
+        assert!(
+            swap_err.contains("PMTILES_ARCHIVE_CHANGED"),
+            "got: {swap_err}"
+        );
+
+        // 10. Streaming quota < hdr_len creates zero dir/scratch files, and oversized ckpt line rejects before allocation (Major 10 & MIN-1)
+        let zero_side_dir = dir.join("pmt_quota_zero_side_effect");
+        let q_err = PmTilesStreamingSession::open_or_resume_with_quota(
+            &zero_side_dir.join("q.pmtiles"),
+            "fp-q",
+            false,
+            10,
+        )
+        .err()
+        .expect("hdr exceeding quota must fail");
+        assert!(q_err.contains("PMTILES_QUOTA_EXCEEDED"), "got: {q_err}");
+        assert!(
+            !zero_side_dir.exists(),
+            "rejected initial quota must create zero parent directories"
+        );
+
+        let ckpt_bad_out = dir.join("oversized_ckpt.pmtiles");
+        fs::write(append_path_suffix(&ckpt_bad_out, ".blobs.tmp"), b"1234").unwrap();
+        fs::write(
+            append_path_suffix(&ckpt_bad_out, ".ckpt.jsonl"),
+            vec![b'a'; MAX_PMTILES_CKPT_LINE_BYTES + 256],
+        )
+        .unwrap();
+        let ckpt_err = PmTilesStreamingSession::open_or_resume_with_quota(
+            &ckpt_bad_out,
+            "fp-ckpt",
+            true,
+            1024 * 1024,
+        )
+        .err()
+        .expect("oversized checkpoint line must reject");
+        assert!(
+            ckpt_err.contains("PMTILES_CKPT_OVERSIZED"),
+            "got: {ckpt_err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

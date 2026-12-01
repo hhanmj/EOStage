@@ -259,6 +259,44 @@ pub(crate) fn validate_geo_vector_prepare_input(
     default_output_root: Option<&str>,
     input: &Value,
 ) -> Result<(), String> {
+    if let Some(ov_bounds_val) = input.get("override_bounds") {
+        let bounds = serde_json::from_value::<[f64; 4]>(ov_bounds_val.clone()).map_err(|_| {
+            "INVALID_OVERRIDE_BOUNDS: override_bounds 必须为 4 元数值数组".to_owned()
+        })?;
+        if bounds.iter().any(|v| !v.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
+        {
+            return Err(
+                "INVALID_OVERRIDE_BOUNDS: override_bounds 必须满足 finite 且 min < max".to_owned(),
+            );
+        }
+    }
+    if let Some(bands_val) = input.get("bands").filter(|v| !v.is_null()) {
+        let arr = bands_val.as_array().ok_or_else(|| {
+            "INVALID_BANDS: bands 必须为仅含 1 个（灰度）或 3 个（RGB）正整数的波段数组".to_owned()
+        })?;
+        if !arr.is_empty() && !matches!(arr.len(), 1 | 3) {
+            return Err(
+                "INVALID_BANDS: bands 参数必须指定 1 个（灰度）或 3 个（RGB）波段编号".to_owned(),
+            );
+        }
+        for item in arr {
+            let Some(b) = item.as_u64() else {
+                return Err("INVALID_BANDS: bands 数组元素必须为 >= 1 的整数波段编号".to_owned());
+            };
+            if b == 0 {
+                return Err("INVALID_BANDS: 波段编号必须 >= 1（GDAL 波段索引从 1 开始）".to_owned());
+            }
+        }
+    }
+    if let Some(overlap_val) = input.get("overlap").and_then(Value::as_u64) {
+        let tile_sz = input
+            .get("tile_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(1024);
+        if overlap_val >= tile_sz.clamp(256, 2048) {
+            return Err("INVALID_TILE_OVERLAP: overlap 必须小于 tile_size".to_owned());
+        }
+    }
     let requested_job_id = input
         .get("job_id")
         .and_then(Value::as_str)
@@ -283,26 +321,6 @@ pub(crate) fn validate_geo_vector_prepare_input(
             return Err("SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头".to_owned());
         }
     }
-    if let Some(ov_bounds_val) = input.get("override_bounds") {
-        let bounds = serde_json::from_value::<[f64; 4]>(ov_bounds_val.clone()).map_err(|_| {
-            "INVALID_OVERRIDE_BOUNDS: override_bounds 必须为 4 元数值数组".to_owned()
-        })?;
-        if bounds.iter().any(|v| !v.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3]
-        {
-            return Err(
-                "INVALID_OVERRIDE_BOUNDS: override_bounds 必须满足 finite 且 min < max".to_owned(),
-            );
-        }
-    }
-    if let Some(overlap_val) = input.get("overlap").and_then(Value::as_u64) {
-        let tile_sz = input
-            .get("tile_size")
-            .and_then(Value::as_u64)
-            .unwrap_or(1024);
-        if overlap_val >= tile_sz.clamp(256, 2048) {
-            return Err("INVALID_TILE_OVERLAP: overlap 必须小于 tile_size".to_owned());
-        }
-    }
     Ok(())
 }
 
@@ -323,18 +341,19 @@ pub(crate) fn validate_geo_vector_vectorize_input(
     if meta.confirm_required {
         return Err("GEO_VECTOR_CONFIRM_REQUIRED: 任务瓦片数超出自动上限尚未确认，请先 confirm_tiles=true 重新准备".to_owned());
     }
-    if let Some(expected_rev) = input
+    let expected_rev = input
         .get("expected_prepare_revision")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if meta.prepare_revision.trim() != expected_rev {
-            return Err(format!(
-                "PREPARE_REVISION_MISMATCH: 请求期望 prepare_revision={expected_rev}，当前任务为 {}",
-                meta.prepare_revision
-            ));
-        }
+        .ok_or_else(|| {
+            "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision 以防旧影像坐标错配".to_owned()
+        })?;
+    if meta.prepare_revision.trim() != expected_rev {
+        return Err(format!(
+            "PREPARE_REVISION_MISMATCH: 请求期望 prepare_revision={expected_rev}，当前任务为 {}",
+            meta.prepare_revision
+        ));
     }
     if let Some(tid) = input
         .get("tile_id")
@@ -752,12 +771,22 @@ pub(crate) fn handle_geo_vector_vectorize(app_data_dir: &Path, input: &Value) ->
         }));
     }
 
-    let expected_prepare_revision = input
+    let expected_prepare_revision = match input
         .get("expected_prepare_revision")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    {
+        Some(rev) => Some(rev.to_owned()),
+        None => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_vectorize",
+                "error_code": "MISSING_PREPARE_REVISION",
+                "error": "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision 以防旧影像坐标错配",
+            }));
+        }
+    };
     let req = GeoVectorVectorizeRequest {
         job_dir,
         tile_id,
@@ -873,12 +902,24 @@ fn read_json_bounded(path: &Path, max_bytes: usize) -> Option<Value> {
 /// Opaque read-only artifact query for the Desktop UI (`geo_vector_artifact_get`).
 /// Deliberately omits `output_path` / `downloaded_file` / `downloaded_path` so
 /// read queries never record download tasks or expose host paths.
-pub(crate) fn load_geo_vector_artifact_for_ui(
+pub(crate) fn load_geo_vector_artifact_for_ui_with_revision(
     app_data_dir: &Path,
     job_id: &str,
+    expected_prepare_revision: Option<&str>,
 ) -> Result<Value, String> {
     let job_dir = resolve_contained_job_dir(app_data_dir, job_id)?;
     let meta = load_geo_vector_job_meta(&job_dir).map_err(|e| e.to_string())?;
+    if let Some(expected_rev) = expected_prepare_revision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if meta.prepare_revision.trim() != expected_rev {
+            return Err(format!(
+                "PREPARE_REVISION_MISMATCH: 卡片绑定版本为 {expected_rev}，但任务当前 prepare_revision 已更新为 {}",
+                meta.prepare_revision
+            ));
+        }
+    }
     let outputs_dir = job_dir.join("outputs");
     if is_symlink_path(&outputs_dir) {
         return Err("INVALID_JOB_DIR: outputs 不允许为符号链接".to_owned());

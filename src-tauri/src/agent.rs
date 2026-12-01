@@ -712,10 +712,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["job_id", "annotations"],
+                    "required": ["job_id", "expected_prepare_revision", "annotations"],
                     "properties": {
                         "job_id": { "type": "string", "description": "geo_vector_prepare 返回的 job_id" },
-                        "expected_prepare_revision": { "type": "string", "description": "可选：期望匹配的 prepare_revision，防止重准备并发后使用旧影像坐标" },
+                        "expected_prepare_revision": { "type": "string", "description": "必填：geo_vector_prepare 返回的 prepare_revision，防止重准备并发后使用旧影像坐标" },
                         "tile_id": { "type": "string", "description": "可选：批量标注默认对应的 tile_id（省略时按 overview，或使用每条标注自带的 tile_id）" },
                         "coordinate_space": { "type": "string", "enum": ["pixel", "normalized", "normalized_1000_yx"], "description": "标注坐标空间：pixel（预览图 [x,y] 像素）、normalized（[0,1] 相对坐标）或 normalized_1000_yx（[y,x] / [ymin,xmin,ymax,xmax] 0..1000）" },
                         "annotations": {
@@ -8970,6 +8970,7 @@ data: [DONE]
                 "geo_vector_vectorize",
                 json!({
                     "job_id": "unapproved-gv",
+                    "expected_prepare_revision": "prep-rev-1",
                     "annotations": [{"geometry_type": "bbox", "bbox": [0, 0, 10, 10]}]
                 }),
             ),
@@ -9092,6 +9093,25 @@ data: [DONE]
             .expect("row ok")
             .expect("plan present");
         assert_eq!(stored_after.status, "expired");
+
+        // Invalid bands ([0] and [1, 2]) MUST be rejected by application_validate_extension_tool BEFORE plan/approval persistence
+        for bad_bands in [json!([0]), json!([1, 2])] {
+            let err = svc
+                .application_validate_extension_tool(
+                    "geo_vector_prepare",
+                    &json!({
+                        "job_id": "gv-bad-bands",
+                        "gis_output_name": "study.tif",
+                        "bands": bad_bands,
+                    }),
+                )
+                .expect("invalid bands must be rejected at preflight");
+            assert_eq!(err["ok"], false);
+            assert!(err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("INVALID_BANDS"));
+        }
 
         assert!(!root.join("geo_vector_jobs").exists());
         assert!(!root.join("gis_outputs").exists());

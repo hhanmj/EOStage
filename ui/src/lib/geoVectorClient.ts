@@ -49,6 +49,8 @@ export interface GeoVectorGeoJsonCollection {
 export interface GeoVectorArtifactRecord {
   ok: boolean;
   job_id: string;
+  prepare_revision?: string | null;
+  artifact_revision?: string | null;
   status: "prepared" | "confirm_required" | "candidate_unverified" | string;
   target_profile?: string;
   recommended_geometry?: string;
@@ -248,16 +250,25 @@ export function convertGeoJsonToLeafletPrimitives(
   return result;
 }
 
-export async function geoVectorArtifactGet(jobId: string): Promise<GeoVectorArtifactRecord> {
+export async function geoVectorArtifactGet(
+  jobId: string,
+  expectedPrepareRevision?: string | null
+): Promise<GeoVectorArtifactRecord> {
   const bridge = getDesktopShellBridge();
   const fn = bridge?.application?.openGeodataQuery;
   if (typeof fn !== "function") {
     throw new Error("DESKTOP_BRIDGE_UNAVAILABLE");
   }
+  const geeParams: Record<string, unknown> = { job_id: jobId };
+  const expectedRev =
+    typeof expectedPrepareRevision === "string" ? expectedPrepareRevision.trim() : "";
+  if (expectedRev) {
+    geeParams.expected_prepare_revision = expectedRev;
+  }
   const resp = await fn({
     dataset: "geo_vector_artifact_get",
     keyword: jobId,
-    gee_params: { job_id: jobId },
+    gee_params: geeParams,
   });
   if (!resp || typeof resp !== "object") {
     throw new Error("GEO_VECTOR_ARTIFACT_EMPTY_RESPONSE");

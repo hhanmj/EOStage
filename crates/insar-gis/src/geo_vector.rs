@@ -17,10 +17,11 @@ use super::{NativeGisError, NativeGisErrorCode};
 use geo::{Area, BooleanOps, Coord, Intersects, LineString, MultiPolygon, Polygon, Simplify};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -362,6 +363,8 @@ pub struct GeoVectorJobMeta {
     #[serde(default)]
     pub prepare_revision: String,
     pub source_raster_path: String,
+    #[serde(default)]
+    pub source_fingerprint: String,
     pub target_profile: TargetProfileSpec,
     pub width: u32,
     pub height: u32,
@@ -1339,30 +1342,89 @@ fn build_tile_grid(
     Ok(tiles)
 }
 
-/// Prepare a georeferenced raster for multimodal VLM vector extraction.
-///
-/// - Enforces CRS + non-identity GeoTransform fail-closed (only accepts
-///   explicit `override_crs` + `override_bounds`).
-/// - Computes a single global 2%–98% stretch shared across `overview.png` and
-///   every overlapping tile PNG (eliminating per-tile radiometric drift).
-/// - Enforces `AUTO_TILE_CAP = 16` unless `confirm_tiles == true`.
-pub fn prepare_geo_vector_job(
-    runtime: &NativeGisRuntime,
-    request: &GeoVectorPrepareRequest,
-) -> Result<GeoVectorPrepareOutput, NativeGisError> {
-    if is_symlink_path(&request.input_path) {
+fn compute_raster_source_fingerprint(
+    path: &Path,
+    width: u32,
+    height: u32,
+    band_count: u32,
+) -> Result<String, NativeGisError> {
+    if is_symlink_path(path) {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
         ));
     }
-    let raw_input_str = request.input_path.to_string_lossy();
+    let mut f = fs::File::open(path).map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取源栅格文件校验指纹",
+        )
+    })?;
+    let meta = f.metadata().map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取源栅格文件元数据",
+        )
+    })?;
+    let len = meta.len();
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(band_count.to_le_bytes());
+    let mut buf = vec![0u8; (len.min(65_536)) as usize];
+    if !buf.is_empty() {
+        f.read_exact(&mut buf).map_err(|_| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "读取源栅格头部校验数据失败",
+            )
+        })?;
+        hasher.update(&buf);
+    }
+    if len > 65_536 {
+        let tail_len = (len - 65_536).min(65_536) as usize;
+        let tail_off = len - tail_len as u64;
+        f.seek(SeekFrom::Start(tail_off)).map_err(|_| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "定位源栅格尾部校验数据失败",
+            )
+        })?;
+        let mut tail = vec![0u8; tail_len];
+        f.read_exact(&mut tail).map_err(|_| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "读取源栅格尾部校验数据失败",
+            )
+        })?;
+        hasher.update(&tail);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn open_safe_geo_vector_source_dataset(
+    runtime: &NativeGisRuntime,
+    input_path: &Path,
+) -> Result<DatasetGuard, NativeGisError> {
+    if is_symlink_path(input_path) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+        ));
+    }
+    let raw_input_str = input_path.to_string_lossy();
     let lower_input = raw_input_str.trim().to_ascii_lowercase();
     if lower_input.starts_with("/vsi")
         || lower_input.starts_with("http://")
         || lower_input.starts_with("https://")
-        || request
-            .input_path
+        || input_path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("vrt"))
@@ -1372,7 +1434,7 @@ pub fn prepare_geo_vector_job(
             "SSRF_REJECTED_VRT_SOURCE: 禁止加载 VRT 或 GDAL /vsi* 虚拟路径",
         ));
     }
-    if !request.input_path.is_file() {
+    if !input_path.is_file() {
         return Err(NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "待矢量化栅格文件不存在或不可读",
@@ -1380,7 +1442,7 @@ pub fn prepare_geo_vector_job(
     }
     {
         let mut head_buf = [0u8; 512];
-        let mut f = fs::File::open(&request.input_path).map_err(|_| {
+        let mut f = fs::File::open(input_path).map_err(|_| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 "无法读取待矢量化栅格文件头",
@@ -1395,21 +1457,7 @@ pub fn prepare_geo_vector_job(
             ));
         }
     }
-    let profile = resolve_target_profile(&request.target_type);
-    let max_preview_dim = request
-        .max_preview_dim
-        .unwrap_or(profile.default_max_preview_dim)
-        .clamp(MIN_PREPARE_PREVIEW_DIM, MAX_PREPARE_PREVIEW_DIM);
-    let tile_size = request
-        .tile_size
-        .unwrap_or(profile.default_tile_size)
-        .clamp(MIN_TILE_SIZE, MAX_TILE_SIZE);
-    let overlap = request
-        .overlap
-        .unwrap_or(profile.default_overlap)
-        .min(tile_size / 2);
-
-    let raster_c = c_path(&request.input_path)?;
+    let raster_c = c_path(input_path)?;
     let allowed_driver_names = [
         CString::new("GTiff").expect("static GDAL driver"),
         CString::new("PNG").expect("static GDAL driver"),
@@ -1433,11 +1481,6 @@ pub fn prepare_geo_vector_job(
         configure_gdal_runtime_for_source(runtime, false)?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
-        let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
-        let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
-        let get_cnt = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
-        let get_proj = *runtime.gdal_symbol::<GdalGetProjectionRef>(b"GDALGetProjectionRef\0")?;
-        let get_tf = *runtime.gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?;
         let get_driver = *runtime.gdal_symbol::<GdalGetDatasetDriver>(b"GDALGetDatasetDriver\0")?;
         let get_desc = *runtime.gdal_symbol::<GdalGetDescription>(b"GDALGetDescription\0")?;
 
@@ -1475,6 +1518,42 @@ pub fn prepare_geo_vector_job(
                 format!("SSRF_REJECTED_DRIVER: 禁止使用受限 GDAL 驱动 '{drv_name}'"),
             ));
         }
+        Ok(guard)
+    }
+}
+
+/// Prepare a georeferenced raster for multimodal VLM vector extraction.
+///
+/// - Enforces CRS + non-identity GeoTransform fail-closed (only accepts
+///   explicit `override_crs` + `override_bounds`).
+/// - Computes a single global 2%–98% stretch shared across `overview.png` and
+///   every overlapping tile PNG (eliminating per-tile radiometric drift).
+/// - Enforces `AUTO_TILE_CAP = 16` unless `confirm_tiles == true`.
+pub fn prepare_geo_vector_job(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorPrepareRequest,
+) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+    let profile = resolve_target_profile(&request.target_type);
+    let max_preview_dim = request
+        .max_preview_dim
+        .unwrap_or(profile.default_max_preview_dim)
+        .clamp(MIN_PREPARE_PREVIEW_DIM, MAX_PREPARE_PREVIEW_DIM);
+    let tile_size = request
+        .tile_size
+        .unwrap_or(profile.default_tile_size)
+        .clamp(MIN_TILE_SIZE, MAX_TILE_SIZE);
+    let overlap = request
+        .overlap
+        .unwrap_or(profile.default_overlap)
+        .min(tile_size / 2);
+
+    let guard = open_safe_geo_vector_source_dataset(runtime, &request.input_path)?;
+    unsafe {
+        let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+        let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+        let get_cnt = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
+        let get_proj = *runtime.gdal_symbol::<GdalGetProjectionRef>(b"GDALGetProjectionRef\0")?;
+        let get_tf = *runtime.gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?;
         let src_w = get_w(guard.ds);
         let src_h = get_h(guard.ds);
         let band_cnt = get_cnt(guard.ds);
@@ -1737,6 +1816,12 @@ pub fn prepare_geo_vector_job(
             )
         };
 
+        let source_fingerprint = compute_raster_source_fingerprint(
+            &request.input_path,
+            src_w_u32,
+            src_h_u32,
+            band_cnt as u32,
+        )?;
         let overview_sx = f64::from(src_w_u32) / f64::from(overview_w);
         let overview_sy = f64::from(src_h_u32) / f64::from(overview_h);
         let effective_preview_gsd_m = native_gsd_m * overview_sx.max(overview_sy);
@@ -1744,6 +1829,7 @@ pub fn prepare_geo_vector_job(
             job_id: request.job_id.clone(),
             prepare_revision: prepare_revision.clone(),
             source_raster_path: request.input_path.to_string_lossy().into_owned(),
+            source_fingerprint,
             target_profile: profile,
             width: src_w_u32,
             height: src_h_u32,
@@ -2385,25 +2471,36 @@ fn render_qa_overlay_rgba(
     native_lines: &[LineString<f64>],
     native_points: &[(f64, f64)],
 ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
-    let raster_c = c_path(Path::new(&meta.source_raster_path))?;
+    let source_path = Path::new(&meta.source_raster_path);
+    let guard = open_safe_geo_vector_source_dataset(runtime, source_path)?;
     let (mut rgba, ov_w, ov_h) = unsafe {
-        configure_gdal_runtime_for_source(runtime, false)?;
-        let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
-        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
-        let ds = open(
-            raster_c.as_ptr(),
-            GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-        );
-        if ds.is_null() {
+        let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+        let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+        let get_cnt = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
+        let actual_w = get_w(guard.ds);
+        let actual_h = get_h(guard.ds);
+        let actual_cnt = get_cnt(guard.ds);
+        if actual_w != meta.width as c_int
+            || actual_h != meta.height as c_int
+            || actual_cnt != meta.band_count as c_int
+        {
             return Err(NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                "生成 QA 叠加图时无法重新打开源栅格",
+                "SOURCE_RASTER_MUTATED: 源栅格尺寸或波段数在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
             ));
         }
-        let guard = DatasetGuard { ds, close };
+        let actual_fp = compute_raster_source_fingerprint(
+            source_path,
+            meta.width,
+            meta.height,
+            meta.band_count,
+        )?;
+        if meta.source_fingerprint.trim().is_empty() || actual_fp != meta.source_fingerprint {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "SOURCE_RASTER_MUTATED: 源栅格文件在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
+            ));
+        }
         let (chans, valid) = read_window_bands_f64(
             runtime,
             guard.ds,
@@ -2487,21 +2584,25 @@ pub fn vectorize_geo_vector_annotations(
     ensure_existing_geo_vector_job_dir(&request.job_dir)?;
     let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
     let meta = load_geo_vector_job_meta(&request.job_dir)?;
-    if let Some(expected_rev) = request
+    let expected_rev = request
         .expected_prepare_revision
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        if meta.prepare_revision.trim() != expected_rev {
-            return Err(NativeGisError::contract(
+        .ok_or_else(|| {
+            NativeGisError::contract(
                 NativeGisErrorCode::AoiGeometryInvalid,
-                format!(
-                    "PREPARE_REVISION_MISMATCH: 请求基于旧版 prepare_revision ({expected_rev})，但任务当前版本为 {}",
-                    meta.prepare_revision
-                ),
-            ));
-        }
+                "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision 以防止旧影像坐标错配",
+            )
+        })?;
+    if meta.prepare_revision.trim() != expected_rev {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!(
+                "PREPARE_REVISION_MISMATCH: 请求基于旧版 prepare_revision ({expected_rev})，但任务当前版本为 {}",
+                meta.prepare_revision
+            ),
+        ));
     }
     if meta.confirm_required {
         return Err(NativeGisError::contract(
@@ -3525,6 +3626,7 @@ mod tests {
             .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
                 job_dir: dir.join("job_ok"),
                 tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some(confirmed.meta.prepare_revision.clone()),
                 coordinate_space: "pixel".into(),
                 annotations: vec![GeoVectorAnnotationInput {
                     id: Some("utm_box".into()),
@@ -3609,6 +3711,7 @@ mod tests {
             .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
                 job_dir: job_dir.clone(),
                 tile_id: None,
+                expected_prepare_revision: Some(prep.meta.prepare_revision.clone()),
                 coordinate_space: "pixel".into(),
                 annotations: vec![
                     // Left half of a waterbody in tile_0_0 with an interior island hole
@@ -3793,6 +3896,7 @@ mod tests {
             .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
                 job_dir: job_dir.clone(),
                 tile_id: Some("overview".into()),
+                expected_prepare_revision: Some(prep.meta.prepare_revision.clone()),
                 coordinate_space: "normalized".into(),
                 annotations: vec![GeoVectorAnnotationInput {
                     id: Some("norm_box".into()),
@@ -3824,6 +3928,7 @@ mod tests {
             .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
                 job_dir: job_dir.clone(),
                 tile_id: Some("overview".into()),
+                expected_prepare_revision: Some(prep.meta.prepare_revision.clone()),
                 coordinate_space: "normalized_1000_yx".into(),
                 annotations: vec![GeoVectorAnnotationInput {
                     id: Some("gemini_box".into()),
@@ -3928,6 +4033,7 @@ mod tests {
             .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
                 job_dir: job_dir.clone(),
                 tile_id: None,
+                expected_prepare_revision: Some(prep.meta.prepare_revision.clone()),
                 coordinate_space: "pixel".into(),
                 annotations: vec![
                     GeoVectorAnnotationInput {
@@ -4324,6 +4430,128 @@ mod tests {
             load_geo_vector_job_meta(&job_dir).unwrap().prepare_revision,
             prep_a.meta.prepare_revision
         );
+
+        // Missing expected_prepare_revision must fail closed (Major 5)
+        let missing_rev_err = engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: job_dir.clone(),
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: None,
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b_missing".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                ..Default::default()
+            })
+            .expect_err("missing expected_prepare_revision must reject");
+        assert!(missing_rev_err
+            .to_string()
+            .contains("MISSING_PREPARE_REVISION"));
+
+        // Post-prepare tampering/replacement of source_raster_path with VRT XML or swapped raster must fail closed in QA reopen (Major 1)
+        let tif_c = dir.join("small_c.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif_c,
+            4326,
+            [117.0, 0.0001, 0.0, 31.8, 0.0, -0.0001],
+            256,
+            256,
+        );
+        let tif_d = dir.join("small_d.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif_d,
+            4326,
+            [118.0, 0.0002, 0.0, 32.8, 0.0, -0.0002],
+            256,
+            256,
+        );
+        let qa_job_dir = dir.join("job_qa_tamper");
+        let prep_c = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif_c.clone(),
+                job_dir: qa_job_dir.clone(),
+                job_id: "job_qa_tamper".into(),
+                target_type: "buildings".into(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+            })
+            .expect("prepare C ok");
+        // Overwrite tif_c with valid raster tif_d (same dimensions, different pixels/fingerprint)
+        fs::copy(&tif_d, &tif_c).unwrap();
+        let swapped_err = engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: qa_job_dir.clone(),
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some(prep_c.meta.prepare_revision.clone()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b_swap".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                simplify_m: Some(0.0),
+                stitch_touching: Some(false),
+                ..Default::default()
+            })
+            .expect_err("swapped raster after prepare must fail QA reopen");
+        assert!(swapped_err.to_string().contains("SOURCE_RASTER_MUTATED"));
+
+        // Overwrite tif_c with disguised VRT XML referencing loopback HTTP
+        fs::write(
+            &tif_c,
+            br#"<VRTDataset rasterXSize="256" rasterYSize="256"><VRTRasterBand dataType="Byte" band="1"><SimpleSource><SourceFilename relativeToVRT="0">/vsicurl/http://127.0.0.1:9/evil.tif</SourceFilename></SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )
+        .unwrap();
+        let vrt_err = engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: qa_job_dir,
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some(prep_c.meta.prepare_revision),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b_vrt".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                simplify_m: Some(0.0),
+                stitch_touching: Some(false),
+                ..Default::default()
+            })
+            .expect_err("disguised VRT replacement must fail QA reopen");
+        assert!(vrt_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
 
         let _ = fs::remove_dir_all(&dir);
     }

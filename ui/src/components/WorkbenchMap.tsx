@@ -2774,6 +2774,12 @@ function WorkbenchMapComponent({
     pmTilesInspectGenRef.current += 1;
   }, [localPmTiles]);
 
+  useEffect(() => {
+    return () => {
+      pmTilesInspectGenRef.current += 1;
+    };
+  }, []);
+
   const hasLocalPmTilesSupport = useMemo(() => {
     try {
       return typeof getDesktopShellBridge()?.application?.inspectLocalPmTiles === "function";

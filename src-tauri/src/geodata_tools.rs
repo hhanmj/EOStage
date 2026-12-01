@@ -2927,6 +2927,7 @@ pub(crate) fn transform_rings_wgs84_to_gcj02(rings: &[Vec<[f64; 2]>]) -> Vec<Vec
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn box_wgs84_to_gcj02(bbox: [f64; 4]) -> [f64; 4] {
     let w = bbox[0].min(bbox[2]);
     let s = bbox[1].min(bbox[3]);
@@ -3531,6 +3532,7 @@ pub(crate) fn resolve_tianditu_tokens(app_data_dir: &Path) -> Vec<String> {
     tokens
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_tianditu_token(app_data_dir: &Path) -> String {
     resolve_tianditu_tokens(app_data_dir)
         .into_iter()
@@ -3954,7 +3956,8 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
     let mut offset = 8usize;
     let mut saw_plte = false;
     let mut saw_iend = false;
-    let mut idat = Vec::new();
+    let mut idat_spans: Vec<(usize, usize)> = Vec::new();
+    let mut total_idat_bytes: usize = 0;
     while let Some(len_end) = offset.checked_add(8) {
         if len_end > bytes.len() {
             return false;
@@ -3994,9 +3997,12 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
             }
             saw_plte = true;
         } else if ctype == b"IDAT" {
-            idat.extend_from_slice(payload);
-            if idat.len() > 16 * 1024 * 1024 {
+            total_idat_bytes = total_idat_bytes.saturating_add(chunk_len);
+            if total_idat_bytes > 16 * 1024 * 1024 {
                 return false;
+            }
+            if chunk_len > 0 {
+                idat_spans.push((len_end, data_end));
             }
         } else if ctype == b"IEND" {
             if chunk_len != 0 {
@@ -4008,7 +4014,8 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
         offset = next_off;
     }
 
-    if !saw_iend || idat.is_empty() || (color_type == 3 && !saw_plte) {
+    if !saw_iend || total_idat_bytes == 0 || idat_spans.is_empty() || (color_type == 3 && !saw_plte)
+    {
         return false;
     }
 
@@ -4060,34 +4067,99 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
     if expected_len == 0 || expected_len > MAX_PNG_DECOMPRESSED {
         return false;
     }
-    let read_cap = expected_len.saturating_add(1);
-    let mut decoder = ZlibDecoder::new(std::io::Cursor::new(idat)).take(read_cap);
-    let mut decoded = Vec::new();
-    if decoder.read_to_end(&mut decoded).is_err() {
-        return false;
+
+    // Zero-copy IDAT slice reader + streaming 8 KiB stack-buffered scanline filter validator:
+    // eliminates up to 64 MiB per-worker heap allocation during concurrent tile validation.
+    struct PngIdatSliceReader<'a> {
+        data: &'a [u8],
+        spans: &'a [(usize, usize)],
+        idx: usize,
+        pos: usize,
     }
-    if decoded.len() as u64 != expected_len {
-        return false;
-    }
-    let mut pos = 0usize;
-    for (pass_h, row_bytes) in passes {
-        let Ok(row_stride) = usize::try_from(row_bytes) else {
-            return false;
-        };
-        for _ in 0..pass_h {
-            let Some(&filter_byte) = decoded.get(pos) else {
-                return false;
-            };
-            if filter_byte > 4 {
-                return false;
+    impl<'a> std::io::Read for PngIdatSliceReader<'a> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            while self.idx < self.spans.len() {
+                let (_s, e) = self.spans[self.idx];
+                if self.pos >= e {
+                    self.idx += 1;
+                    self.pos = self.spans.get(self.idx).map_or(0, |p| p.0);
+                    continue;
+                }
+                let avail = e - self.pos;
+                let n = avail.min(dst.len());
+                dst[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
             }
-            pos = match pos.checked_add(row_stride) {
-                Some(next) if next <= decoded.len() => next,
-                _ => return false,
-            };
+            Ok(0)
         }
     }
-    pos == decoded.len()
+
+    let first_start = idat_spans[0].0;
+    let idat_reader = PngIdatSliceReader {
+        data: bytes,
+        spans: &idat_spans,
+        idx: 0,
+        pos: first_start,
+    };
+    let mut decoder = ZlibDecoder::new(idat_reader).take(expected_len.saturating_add(1));
+    let mut buf = [0u8; 8192];
+    let mut total_decoded: u64 = 0;
+    let mut pass_idx: usize = 0;
+    let mut rows_left: u32 = passes.first().map_or(0, |p| p.0);
+    let mut row_bytes_cur: u64 = passes.first().map_or(0, |p| p.1);
+    let mut row_pos: u64 = 0;
+
+    loop {
+        let Ok(n) = decoder.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        total_decoded = total_decoded.saturating_add(n as u64);
+        if total_decoded > expected_len {
+            return false;
+        }
+        let mut cursor = 0usize;
+        while cursor < n {
+            while rows_left == 0 {
+                pass_idx += 1;
+                let Some(&(next_h, next_rb)) = passes.get(pass_idx) else {
+                    return false;
+                };
+                rows_left = next_h;
+                row_bytes_cur = next_rb;
+                row_pos = 0;
+            }
+            if row_pos == 0 {
+                if buf[cursor] > 4 {
+                    return false;
+                }
+                row_pos = 1;
+                cursor += 1;
+                if row_pos >= row_bytes_cur {
+                    rows_left -= 1;
+                    row_pos = 0;
+                }
+            } else {
+                let remaining_in_row = (row_bytes_cur - row_pos) as usize;
+                let step = remaining_in_row.min(n - cursor);
+                row_pos += step as u64;
+                cursor += step;
+                if row_pos >= row_bytes_cur {
+                    rows_left -= 1;
+                    row_pos = 0;
+                }
+            }
+        }
+    }
+
+    while rows_left == 0 && pass_idx + 1 < passes.len() {
+        pass_idx += 1;
+        rows_left = passes[pass_idx].0;
+    }
+    total_decoded == expected_len && rows_left == 0 && row_pos == 0 && pass_idx + 1 == passes.len()
 }
 
 fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
@@ -4240,22 +4312,171 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
     }
 
     let validate_vp8_payload = |payload: &[u8]| -> bool {
-        if payload.len() <= 10 || (payload[0] & 1) != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
-            return false;
-        }
-        let first_part_size =
-            ((u32::from(payload[0]) | (u32::from(payload[1]) << 8) | (u32::from(payload[2]) << 16))
-                >> 5) as usize;
-        if first_part_size == 0
-            || 10usize
-                .checked_add(first_part_size)
-                .is_none_or(|end| end > payload.len())
-        {
-            return false;
-        }
-        let w = u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF;
-        let h = u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF;
-        w > 0 && h > 0
+        let inner = || -> Option<()> {
+            if payload.len() <= 10 || (payload[0] & 1) != 0 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let frame_tag = u32::from(payload[0])
+                | (u32::from(payload[1]) << 8)
+                | (u32::from(payload[2]) << 16);
+            let version = (frame_tag >> 1) & 0x07;
+            let show_frame = (frame_tag >> 4) & 1;
+            let first_part_size = (frame_tag >> 5) as usize;
+            if version > 3 || show_frame != 1 {
+                return None;
+            }
+            let part0_end = 10usize.checked_add(first_part_size)?;
+            if first_part_size < 4 || part0_end >= payload.len() {
+                return None;
+            }
+            let w = u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF;
+            let h = u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF;
+            if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+                return None;
+            }
+
+            // RFC 6386 §7.3 & §9: verify partition-0 bool-decoder keyframe header and DCT token partition table bounds
+            struct Vp8BoolDecoder<'a> {
+                data: &'a [u8],
+                pos: usize,
+                range: u32,
+                value: u32,
+                bit_count: i32,
+            }
+            impl<'a> Vp8BoolDecoder<'a> {
+                fn new(data: &'a [u8]) -> Option<Self> {
+                    if data.len() < 2 {
+                        return None;
+                    }
+                    let value = (u32::from(data[0]) << 8) | u32::from(data[1]);
+                    Some(Self {
+                        data,
+                        pos: 2,
+                        range: 255,
+                        value,
+                        bit_count: 0,
+                    })
+                }
+                fn read_bool(&mut self, prob: u8) -> Option<u32> {
+                    let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+                    let bigsplit = split << 8;
+                    let bit = if self.value >= bigsplit {
+                        self.range -= split;
+                        self.value -= bigsplit;
+                        1
+                    } else {
+                        self.range = split;
+                        0
+                    };
+                    while self.range < 128 {
+                        self.value <<= 1;
+                        self.range <<= 1;
+                        self.bit_count += 1;
+                        if self.bit_count == 8 {
+                            self.bit_count = 0;
+                            if self.pos >= self.data.len() {
+                                return None;
+                            }
+                            self.value |= u32::from(self.data[self.pos]);
+                            self.pos += 1;
+                        }
+                    }
+                    Some(bit)
+                }
+                fn read_bit(&mut self) -> Option<u32> {
+                    self.read_bool(128)
+                }
+                fn read_lit(&mut self, n: u8) -> Option<u32> {
+                    let mut v = 0u32;
+                    for _ in 0..n {
+                        v = (v << 1) | self.read_bit()?;
+                    }
+                    Some(v)
+                }
+            }
+
+            let part0 = &payload[10..part0_end];
+            let mut dec = Vp8BoolDecoder::new(part0)?;
+            let color_space = dec.read_bit()?;
+            if color_space != 0 {
+                return None;
+            }
+            let _clamping_type = dec.read_bit()?;
+            let seg_enabled = dec.read_bit()?;
+            if seg_enabled != 0 {
+                let update_map = dec.read_bit()?;
+                let update_data = dec.read_bit()?;
+                if update_data != 0 {
+                    let _seg_feature_mode = dec.read_bit()?;
+                    for _ in 0..4 {
+                        if dec.read_bit()? != 0 {
+                            dec.read_lit(7)?;
+                            dec.read_bit()?;
+                        }
+                    }
+                    for _ in 0..4 {
+                        if dec.read_bit()? != 0 {
+                            dec.read_lit(6)?;
+                            dec.read_bit()?;
+                        }
+                    }
+                }
+                if update_map != 0 {
+                    for _ in 0..3 {
+                        if dec.read_bit()? != 0 {
+                            dec.read_lit(8)?;
+                        }
+                    }
+                }
+            }
+            dec.read_bit()?;
+            dec.read_lit(6)?;
+            dec.read_lit(3)?;
+            if dec.read_bit()? != 0 && dec.read_bit()? != 0 {
+                for _ in 0..8 {
+                    if dec.read_bit()? != 0 {
+                        dec.read_lit(6)?;
+                        dec.read_bit()?;
+                    }
+                }
+            }
+            let log2_parts = dec.read_lit(2)?;
+            let num_parts = 1usize << log2_parts;
+            let token_tail = &payload[part0_end..];
+            if num_parts > 1 {
+                let sz_bytes = 3 * (num_parts - 1);
+                if token_tail.len() <= sz_bytes {
+                    return None;
+                }
+                let mut sum_sizes: usize = 0;
+                for i in 0..(num_parts - 1) {
+                    let off = i * 3;
+                    let psz = (u32::from(token_tail[off])
+                        | (u32::from(token_tail[off + 1]) << 8)
+                        | (u32::from(token_tail[off + 2]) << 16))
+                        as usize;
+                    if psz == 0 {
+                        return None;
+                    }
+                    sum_sizes = sum_sizes.saturating_add(psz);
+                }
+                if sz_bytes.saturating_add(sum_sizes) >= token_tail.len() {
+                    return None;
+                }
+            } else if token_tail.is_empty() {
+                return None;
+            }
+            dec.read_lit(7)?;
+            for _ in 0..5 {
+                if dec.read_bit()? != 0 {
+                    dec.read_lit(4)?;
+                    dec.read_bit()?;
+                }
+            }
+            dec.read_bit()?;
+            Some(())
+        };
+        inner().is_some()
     };
     let validate_vp8l_payload = |payload: &[u8]| -> bool {
         if payload.len() <= 5 || payload[0] != 0x2F {
@@ -5583,6 +5804,7 @@ fn read_xyz_tile_response_bounded(
     XyzTileFetchOutcome::TransientError
 }
 
+#[cfg(test)]
 fn fetch_xyz_tile_bytes(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -6718,6 +6940,7 @@ fn compute_gee_route2_scope_id_with_filters(
     (scoped_id, scoped_filename)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_gee_route2_scope_id(
     gee_asset_id: &str,
@@ -7717,7 +7940,7 @@ mod unix_dir_io {
             libc::openat(
                 dir_fd,
                 cname.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 0o666 as libc::c_uint,
             )
         };
@@ -10101,6 +10324,82 @@ pub(crate) fn stream_http_to_verified_open_file(
     }
 }
 
+pub(crate) fn stream_http_to_validated_dest<F>(
+    resp: reqwest::blocking::Response,
+    dest: &Path,
+    max_bytes: u64,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
+    let stem = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let staging_path = make_unique_tmp_path(parent, stem, "download.tmp");
+    let (mut open_file, written) =
+        stream_http_to_verified_open_file(resp, &staging_path, max_bytes, context_tag)?;
+    if let Err(err) = validator(&mut open_file) {
+        drop(open_file);
+        let _ = fs::remove_file(&staging_path);
+        return Err(err);
+    }
+    let expected_dev_ino = file_dev_ino(&open_file);
+    drop(open_file);
+    atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).map_err(
+        |e| {
+            let _ = fs::remove_file(&staging_path);
+            e
+        },
+    )?;
+    Ok(written)
+}
+
+pub(crate) fn validate_and_promote_temp_file<F>(
+    tmp_path: &Path,
+    dest: &Path,
+    context_tag: &str,
+    validator: F,
+) -> Result<u64, String>
+where
+    F: FnOnce(&mut fs::File) -> Result<(), String>,
+{
+    let mut open_file = match open_file_readonly_nofollow(tmp_path, context_tag) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(e);
+        }
+    };
+    let file_len = match open_file.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => {
+            drop(open_file);
+            let _ = fs::remove_file(tmp_path);
+            return Err(format!("{context_tag}: STAT_TMP_FAILED ({e})"));
+        }
+    };
+    if let Err(err) = validator(&mut open_file) {
+        drop(open_file);
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    let expected_dev_ino = file_dev_ino(&open_file);
+    drop(open_file);
+    atomic_replace_verified_file(tmp_path, dest, expected_dev_ino, context_tag).map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        e
+    })?;
+    Ok(file_len)
+}
+
+#[cfg(test)]
 fn stream_http_to_file_verified(
     mut resp: reqwest::blocking::Response,
     out_file: &Path,
@@ -10848,20 +11147,18 @@ fn execute_gem15_public_gcs_query(
                     out_dir.to_string_lossy()
                 )
             })?;
-            let tmp_path = make_unique_tmp_path(&out_dir, &safe_fname, "tif");
-            let written = stream_http_to_file_verified(
-                resp,
-                &tmp_path,
-                2 * 1024 * 1024 * 1024,
-                &format!("GEM15_DOWNLOAD ({item_id})"),
-            )?;
-            if validate_tiff_ifd_structure(&tmp_path).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "GEM15_INVALID_TIFF: 下载的 {item_id} 非有效 GeoTIFF 文件"
-                ));
-            }
-            atomic_rename_no_symlink(&tmp_path, &dest, &format!("GEM15_DOWNLOAD ({item_id})"))?;
+            let written =
+                stream_http_to_validated_dest(
+                    resp,
+                    &dest,
+                    2 * 1024 * 1024 * 1024,
+                    &format!("GEM15_DOWNLOAD ({item_id})"),
+                    |f| {
+                        validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
+                        format!("GEM15_INVALID_TIFF: 下载的 {item_id} 非有效 GeoTIFF 文件 ({err})")
+                    })
+                    },
+                )?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         }
@@ -10920,7 +11217,6 @@ fn map_canonical_gee_asset(
 
 fn resolve_mpc_tilejson_template(
     app_data_dir: &Path,
-    client: &reqwest::blocking::Client,
     collection: &str,
     preferred_asset: &str,
     bbox_opt: Option<[f64; 4]>,
@@ -10942,17 +11238,29 @@ fn resolve_mpc_tilejson_template(
     let mut stac_resp_opt: Option<Value> = None;
     let mut last_stac_err = String::new();
     for attempt in 0..3 {
-        match client.post(&search_url).json(&search_body).send() {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>() {
-                Ok(v) => {
-                    stac_resp_opt = Some(v);
-                    break;
+        match execute_ssrf_guarded_post_json(
+            app_data_dir,
+            &search_url,
+            &search_body,
+            None,
+            Some(is_trusted_builtin_geodata_host),
+            true,
+            30,
+            "MPC_STAC_TILEJSON_SEARCH",
+        ) {
+            Ok(resp) if resp.status().is_success() => {
+                match read_json_response_bounded(resp, 8 * 1024 * 1024, "MPC_STAC_TILEJSON_SEARCH")
+                {
+                    Ok(v) => {
+                        stac_resp_opt = Some(v);
+                        break;
+                    }
+                    Err(e) => {
+                        last_stac_err =
+                            format!("MPC_STAC_TILEJSON_SEARCH_PARSE_FAILED ({collection}): {e}")
+                    }
                 }
-                Err(e) => {
-                    last_stac_err =
-                        format!("MPC_STAC_TILEJSON_SEARCH_PARSE_FAILED ({collection}): {e}")
-                }
-            },
+            }
             Ok(resp) => {
                 last_stac_err = format!(
                     "MPC_STAC_TILEJSON_SEARCH_HTTP_ERROR ({collection}): HTTP {}",
@@ -10963,6 +11271,9 @@ fn resolve_mpc_tilejson_template(
                 }
             }
             Err(e) => {
+                if e.contains("SSRF_REJECTED_") {
+                    return Err(e);
+                }
                 last_stac_err = format!("MPC_STAC_TILEJSON_SEARCH_FAILED ({collection}): {e}")
             }
         }
@@ -11016,12 +11327,18 @@ fn resolve_mpc_tilejson_template(
         )
     };
 
-    let tj_resp = client
-        .get(&tilejson_url)
-        .send()
-        .map_err(|e| format!("MPC_TILEJSON_FETCH_FAILED ({tilejson_url}): {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("MPC_TILEJSON_HTTP_ERROR ({tilejson_url}): {e}"))?;
+    let tj_resp = execute_ssrf_guarded_get(
+        app_data_dir,
+        &tilejson_url,
+        None,
+        None,
+        Some(is_trusted_builtin_geodata_host),
+        true,
+        30,
+        "MPC_TILEJSON",
+    )?
+    .error_for_status()
+    .map_err(|e| format!("MPC_TILEJSON_HTTP_ERROR ({tilejson_url}): {e}"))?;
     let tj_json: Value =
         read_json_response_bounded(tj_resp, MAX_JSON_METADATA_BYTES, "MPC_TILEJSON")
             .map_err(|e| format!("MPC_TILEJSON_PARSE_FAILED ({tilejson_url}): {e}"))?;
@@ -12050,6 +12367,7 @@ fn hdf5_undef_addr(off_sz: usize) -> u64 {
     }
 }
 
+#[cfg(test)]
 fn validate_tiff_ifd_structure(path: &Path) -> Result<u64, String> {
     let mut file = open_file_readonly_nofollow(path, "INVALID_TIFF_STRUCTURE")?;
     validate_tiff_ifd_structure_from_file(&mut file)
@@ -12422,6 +12740,7 @@ fn validate_hdf5_superblock_from_file(mut f: &mut fs::File) -> Result<u64, Strin
     Ok(file_len)
 }
 
+#[cfg(test)]
 fn validate_hdf5_superblock(path: &Path) -> Result<u64, String> {
     let mut f = open_file_readonly_nofollow(path, "INVALID_HDF5_STRUCTURE")?;
     validate_hdf5_superblock_from_file(&mut f)
@@ -12668,6 +12987,7 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
     Ok(file_len)
 }
 
+#[cfg(test)]
 fn validate_netcdf_or_hdf5_structure(path: &Path) -> Result<u64, String> {
     let mut f = open_file_readonly_nofollow(path, "INVALID_NETCDF_STRUCTURE")?;
     validate_netcdf_or_hdf5_structure_from_file(&mut f)
@@ -12892,6 +13212,7 @@ fn validate_zip_eocd_structure_from_file(mut f: &mut fs::File) -> Result<u64, St
     Err("INVALID_ZIP_STRUCTURE: missing End of Central Directory record".to_owned())
 }
 
+#[cfg(test)]
 fn validate_zip_eocd_structure(path: &Path) -> Result<u64, String> {
     let mut f = open_file_readonly_nofollow(path, "INVALID_ZIP_STRUCTURE")?;
     validate_zip_eocd_structure_from_file(&mut f)
@@ -13197,6 +13518,7 @@ fn validate_xml_artifact_structure_from_file(f: &mut fs::File) -> Result<u64, St
     Ok(file_len)
 }
 
+#[cfg(test)]
 fn validate_xml_artifact_structure(path: &Path) -> Result<u64, String> {
     let mut f = open_file_readonly_nofollow(path, "INVALID_XML_ARTIFACT")?;
     validate_xml_artifact_structure_from_file(&mut f)
@@ -13663,7 +13985,8 @@ fn is_forbidden_preview_ip(ip: std::net::IpAddr) -> bool {
                 || (segs[0] & 0xfe00) == 0xfc00
                 || (segs[0] & 0xffc0) == 0xfe80
                 || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x0100 && segs[1..6] == [0; 5])
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
         }
     }
@@ -15149,7 +15472,16 @@ pub fn execute_open_geodata_query_with_progress(
                     .filter(|s| !s.is_empty())
             })
             .ok_or_else(|| "GEO_VECTOR_JOB_ID_MISSING: 缺少 job_id 参数".to_owned())?;
-        return geo_vector_agent::load_geo_vector_artifact_for_ui(app_data_dir, job_id);
+        let expected_rev = req
+            .gee_params
+            .as_ref()
+            .and_then(|gp| gp.get("expected_prepare_revision"))
+            .and_then(Value::as_str);
+        return geo_vector_agent::load_geo_vector_artifact_for_ui_with_revision(
+            app_data_dir,
+            job_id,
+            expected_rev,
+        );
     }
 
     if is_cloud_suite_dispatch {
@@ -16076,6 +16408,11 @@ pub fn execute_open_geodata_query_with_progress(
             if bbox[0] > bbox[2] {
                 return Err(
                     "XYZ_ANTIMERIDIAN_BBOX_UNSUPPORTED: 不支持直接导出跨越国际日期变更线（west > east）的矩形范围，请拆分为东/西半球两段边界后分别导出。".to_owned(),
+                );
+            }
+            if bbox[0] == bbox[2] || bbox[1] >= bbox[3] {
+                return Err(
+                    "XYZ_INVALID_BBOX: bbox 空间范围不能为空或南北颠倒（要求 west < east 且 south < north）".to_owned(),
                 );
             }
             let raw_spec = req
@@ -19981,26 +20318,34 @@ pub fn execute_open_geodata_query_with_progress(
                                 },
                             );
                             match bridge_res {
-                                Ok(clip_res)
-                                    if clip_res["ok"] == true
-                                        && validate_tiff_ifd_structure(&clip_tmp).is_ok() =>
-                                {
-                                    let len = fs::metadata(&clip_tmp).map(|m| m.len()).unwrap_or(0);
-                                    if len > 100 {
-                                        atomic_rename_no_symlink(
-                                            &clip_tmp,
-                                            &out_file_crop,
-                                            "MPC_STAC_CLIP",
-                                        )?;
-                                        target_item_id_out =
-                                            Some(format!("{item_id}_crop_{mpc_crop_tag}"));
-                                        downloaded_bytes = len;
-                                        downloaded_file =
-                                            Some(out_file_crop.to_string_lossy().to_string());
-                                        clipped_ok = true;
-                                        break;
+                                Ok(clip_res) if clip_res["ok"] == true => {
+                                    match validate_and_promote_temp_file(
+                                        &clip_tmp,
+                                        &out_file_crop,
+                                        "MPC_STAC_CLIP",
+                                        |f| {
+                                            let len = validate_tiff_ifd_structure_from_file(f)?;
+                                            if len <= 100 {
+                                                return Err("MPC_STAC_CLIP_EMPTY".to_owned());
+                                            }
+                                            Ok(())
+                                        },
+                                    ) {
+                                        Ok(len) => {
+                                            target_item_id_out =
+                                                Some(format!("{item_id}_crop_{mpc_crop_tag}"));
+                                            downloaded_bytes = len;
+                                            downloaded_file =
+                                                Some(out_file_crop.to_string_lossy().to_string());
+                                            clipped_ok = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            clip_err_detail = format!(
+                                                "GDAL clip failed structural TIFF validation ({e})"
+                                            );
+                                        }
                                     }
-                                    let _ = fs::remove_file(&clip_tmp);
                                 }
                                 Ok(_) => {
                                     let _ = fs::remove_file(&clip_tmp);
@@ -20042,21 +20387,20 @@ pub fn execute_open_geodata_query_with_progress(
                             "MPC_STAC_HTTP_ERROR ({collection}/{item_id}): {e}; clip={clip_err_detail}"
                         )
                     })?;
-                    let tmp_path = make_unique_tmp_path(&out_dir, &safe_item_stem, ext);
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_validated_dest(
                         resp,
-                        &tmp_path,
+                        &out_file_full,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("MPC_STAC_DOWNLOAD ({collection}/{item_id})"),
-                    )?;
-                    if let Err(err) = validate_science_artifact_file_with_ext(&tmp_path, ext) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("MPC_STAC_INVALID_ARTIFACT ({collection}/{item_id}): {err}"));
-                    }
-                    atomic_rename_no_symlink(
-                        &tmp_path,
-                        &out_file_full,
-                        &format!("MPC_STAC_DOWNLOAD ({item_id})"),
+                        |f| {
+                            validate_science_artifact_open_file(f, ext)
+                                .map(|_| ())
+                                .map_err(|err| {
+                                    format!(
+                                        "MPC_STAC_INVALID_ARTIFACT ({collection}/{item_id}): {err}"
+                                    )
+                                })
+                        },
                     )?;
                     target_item_id_out = Some(item_id.to_owned());
                     downloaded_bytes = written;
@@ -20655,24 +20999,25 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
                     let resp = execute_edl_manual_get(app_data_dir, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let tmp_path = make_unique_tmp_path(&out_dir, &file_stem, ext);
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_validated_dest(
                         resp,
-                        &tmp_path,
+                        &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("EARTHDATA_SCIENCE_DOWNLOAD ({short_name}/{item_id})"),
+                        |f| {
+                            validate_science_artifact_open_file(f, ext)
+                                .map(|_| ())
+                                .map_err(|err| {
+                                    if err.contains("HTML payload") {
+                                        AUTH_ERR_MSG.to_owned()
+                                    } else {
+                                        format!(
+                                            "EARTHDATA_INVALID_SCIENCE_STRUCTURE: 下载的 {item_id} 未通过二进制结构完整性校验 ({err})"
+                                        )
+                                    }
+                                })
+                        },
                     )?;
-
-                    if let Err(err) = validate_science_artifact_file_with_ext(&tmp_path, ext) {
-                        let _ = fs::remove_file(&tmp_path);
-                        if err.contains("HTML payload") {
-                            return Err(AUTH_ERR_MSG.to_owned());
-                        }
-                        return Err(format!(
-                            "EARTHDATA_INVALID_SCIENCE_STRUCTURE: 下载的 {item_id} 未通过二进制结构完整性校验 ({err})"
-                        ));
-                    }
-                    atomic_rename_no_symlink(&tmp_path, &fpath, "SCIENCE_DOWNLOAD")?;
 
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
@@ -20847,33 +21192,25 @@ pub fn execute_open_geodata_query_with_progress(
                     let auth = resolve_earthdata_auth_materials(auth_err)?;
                     let resp = execute_edl_manual_get(app_data_dir, &data_url, &auth, auth_err)?;
                     fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                    let tmp_path = make_unique_tmp_path(&out_dir, &safe_id, ext);
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_validated_dest(
                         resp,
-                        &tmp_path,
+                        &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("EARTHDATA_OPEN_EO_DOWNLOAD ({}/{item_id})", spec.code),
+                        |f| {
+                            use std::io::{Read, Seek, SeekFrom};
+                            f.seek(SeekFrom::Start(0))
+                                .map_err(|e| format!("READ_DOWNLOADED_GRANULE_FAILED: {e}"))?;
+                            let mut b = [0u8; 64];
+                            let n = f.read(&mut b).unwrap_or(0);
+                            insar_provider::open_eo_catalog::validate_science_binary_magic(
+                                &b[..n], &item_id, auth_err,
+                            )?;
+                            validate_science_artifact_open_file(f, ext)
+                                .map(|_| ())
+                                .map_err(|struct_err| format!("OPEN_EO_INVALID_STRUCTURE: {struct_err}"))
+                        },
                     )?;
-
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&tmp_path)
-                            .map_err(|e| format!("READ_DOWNLOADED_GRANULE_FAILED: {e}"))?;
-                        let mut b = [0u8; 64];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        b[..n].to_vec()
-                    };
-                    if let Err(magic_err) = insar_provider::open_eo_catalog::validate_science_binary_magic(
-                        &head, &item_id, auth_err,
-                    ) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(magic_err);
-                    }
-                    if let Err(struct_err) = validate_science_artifact_file_with_ext(&tmp_path, ext) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!("OPEN_EO_INVALID_STRUCTURE: {struct_err}"));
-                    }
-                    atomic_rename_no_symlink(&tmp_path, &fpath, "SCIENCE_DOWNLOAD")?;
 
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
@@ -21285,7 +21622,6 @@ pub fn execute_open_geodata_query_with_progress(
                             format!("https://geodesy.unr.edu/gps_timeseries/tenv3/IGS14/{sta}.tenv3"),
                         ];
                         let mut last_err = String::from("所有 .tenv3 镜像均不可达");
-                        let tmp_tenv = make_unique_tmp_path(&out_dir, &sta_stem, "tenv3");
                         for url in &candidate_urls {
                             match execute_ssrf_guarded_get(
                                 app_data_dir,
@@ -21298,27 +21634,31 @@ pub fn execute_open_geodata_query_with_progress(
                                 "NGL_TENV3_DOWNLOAD",
                             ) {
                                 Ok(resp) if resp.status().is_success() => {
-                                    match stream_http_to_file_verified(
+                                    match stream_http_to_validated_dest(
                                         resp,
-                                        &tmp_tenv,
+                                        &fpath,
                                         MAX_SCIENCE_DOWNLOAD_BYTES,
                                         "NGL_TENV3_DOWNLOAD",
-                                    ) {
-                                        Ok(written) => {
-                                            let head = read_prefix_bytes(&tmp_tenv, 256).unwrap_or_default();
-                                            let sample = String::from_utf8_lossy(&head)
+                                        |f| {
+                                            use std::io::{Read, Seek, SeekFrom};
+                                            f.seek(SeekFrom::Start(0))
+                                                .map_err(|e| format!("READ_TENV3_FAILED: {e}"))?;
+                                            let meta_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                                            let mut buf = [0_u8; 256];
+                                            let n = f.read(&mut buf).unwrap_or(0);
+                                            let sample = String::from_utf8_lossy(&buf[..n])
                                                 .trim_start()
                                                 .to_ascii_lowercase();
-                                            if sample.contains("<!doctype") || sample.contains("<html") || written <= 64 {
-                                                let _ = fs::remove_file(&tmp_tenv);
-                                                last_err = format!("{url} 返回无效或 HTML 错误页面");
-                                                continue;
+                                            if sample.contains("<!doctype")
+                                                || sample.contains("<html")
+                                                || meta_len <= 64
+                                            {
+                                                return Err(format!("{url} 返回无效或 HTML 错误页面"));
                                             }
-                                            atomic_rename_no_symlink(
-                                                &tmp_tenv,
-                                                &fpath,
-                                                "NGL_GNSS",
-                                            )?;
+                                            Ok(())
+                                        },
+                                    ) {
+                                        Ok(written) => {
                                             downloaded_bytes = written;
                                             downloaded_file = Some(fpath.to_string_lossy().to_string());
                                             break;
@@ -21865,7 +22205,7 @@ pub fn execute_open_geodata_query_with_progress(
                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                     } else {
                         let raw_dl_file = make_unique_tmp_path(&out_dir, &safe_frame, "tif");
-                        let mut saved_ok = false;
+                        let mut raw_open_opt: Option<(fs::File, u64)> = None;
                         let mut last_dl_err = String::new();
                         for attempt in 0..3 {
                             match execute_ssrf_guarded_get(
@@ -21881,15 +22221,15 @@ pub fn execute_open_geodata_query_with_progress(
                                 Ok(resp) if resp.status().is_success() => {
                                     fs::create_dir_all(&out_dir)
                                         .map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                                    match stream_http_to_file_verified(
+                                    match stream_http_to_verified_open_file(
                                         resp,
                                         &raw_dl_file,
                                         MAX_SCIENCE_DOWNLOAD_BYTES,
                                         "LICSAR_GEOTIFF_DOWNLOAD",
                                     ) {
-                                        Ok(written) => {
+                                        Ok((f, written)) => {
                                             downloaded_bytes = written;
-                                            saved_ok = true;
+                                            raw_open_opt = Some((f, written));
                                             break;
                                         }
                                         Err(e) => last_dl_err = e,
@@ -21902,19 +22242,22 @@ pub fn execute_open_geodata_query_with_progress(
                                 std::thread::sleep(Duration::from_millis(600));
                             }
                         }
-                        if !saved_ok {
+                        let Some((mut raw_file, _)) = raw_open_opt else {
                             let _ = fs::remove_file(&raw_dl_file);
                             return Err(format!(
                                 "LICSAR_GEOTIFF_DOWNLOAD_FAILED: 无法从 JASMIN 下载真实 GeoTIFF ({}): {last_dl_err}",
                                 chosen_vs.tif_url
                             ));
-                        }
-                        if let Err(err) = validate_tiff_ifd_structure(&raw_dl_file) {
+                        };
+                        if let Err(err) = validate_tiff_ifd_structure_from_file(&mut raw_file) {
+                            drop(raw_file);
                             let _ = fs::remove_file(&raw_dl_file);
                             return Err(format!(
                                 "LICSAR_INVALID_TIFF_STRUCTURE: 下载的 LiCSAR 文件未通过 GeoTIFF IFD 结构校验 ({err})"
                             ));
                         }
+                        let raw_dev_ino = file_dev_ino(&raw_file);
+                        drop(raw_file);
 
                         let engine = discover_native_gis_engine();
                         let mut clipped_local = false;
@@ -21929,15 +22272,15 @@ pub fn execute_open_geodata_query_with_progress(
                                 ..Default::default()
                             };
                             if let Ok(proc_res) = engine.process_raster_window(&proc_req) {
-                                if proc_res["ok"] == true
-                                    && clip_tmp.is_file()
-                                    && validate_tiff_ifd_structure(&clip_tmp).is_ok()
-                                {
-                                    if let Ok(written) = fs::metadata(&clip_tmp).map(|m| m.len()) {
-                                        if atomic_rename_no_symlink(&clip_tmp, &out_file, "LICSAR_CLIP").is_ok() {
-                                            downloaded_bytes = written;
-                                            clipped_local = true;
-                                        }
+                                if proc_res["ok"] == true && clip_tmp.is_file() {
+                                    if let Ok(written) = validate_and_promote_temp_file(
+                                        &clip_tmp,
+                                        &out_file,
+                                        "LICSAR_CLIP",
+                                        |f| validate_tiff_ifd_structure_from_file(f).map(|_| ()),
+                                    ) {
+                                        downloaded_bytes = written;
+                                        clipped_local = true;
                                     }
                                 }
                             }
@@ -21948,13 +22291,12 @@ pub fn execute_open_geodata_query_with_progress(
                         if clipped_local {
                             let _ = fs::remove_file(&raw_dl_file);
                         } else {
-                            atomic_rename_no_symlink(&raw_dl_file, &out_file, "LICSAR_DOWNLOAD")?;
-                        }
-                        if let Err(err) = validate_tiff_ifd_structure(&out_file) {
-                            let _ = fs::remove_file(&out_file);
-                            return Err(format!(
-                                "LICSAR_INVALID_TIFF_STRUCTURE: {err}"
-                            ));
+                            atomic_replace_verified_file(
+                                &raw_dl_file,
+                                &out_file,
+                                raw_dev_ino,
+                                "LICSAR_DOWNLOAD",
+                            )?;
                         }
                         downloaded_file = Some(out_file.to_string_lossy().to_string());
                     }
@@ -22355,6 +22697,7 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 let tmp = make_unique_tmp_path(&out_dir, stem, ext);
                 let mut f = fs::OpenOptions::new()
+                    .read(true)
                     .write(true)
                     .create_new(true)
                     .open(&tmp)
@@ -22364,8 +22707,9 @@ pub fn execute_open_geodata_query_with_progress(
                     let _ = fs::remove_file(&tmp);
                     return Err(format!("WRITE_TMP_FAILED: {e}"));
                 }
+                let expected_dev_ino = file_dev_ino(&f);
                 drop(f);
-                atomic_rename_no_symlink(&tmp, dest_path, "IONOSPHERIC_IONEX")?;
+                atomic_replace_verified_file(&tmp, dest_path, expected_dev_ino, "IONOSPHERIC_IONEX")?;
                 Ok(())
             };
 
@@ -22517,37 +22861,35 @@ pub fn execute_open_geodata_query_with_progress(
                     let auth = resolve_earthdata_auth_materials(AUTH_ERR_MSG)?;
                     let dl_resp =
                         execute_edl_manual_get(app_data_dir, &data_url, &auth, AUTH_ERR_MSG)?;
-                    let tmp_path = make_unique_tmp_path(&out_dir, &file_stem, "xml");
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_validated_dest(
                         dl_resp,
-                        &tmp_path,
+                        &fpath,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("NISAR_OE_DOWNLOAD ({item_id})"),
+                        |f| {
+                            use std::io::{Read, Seek, SeekFrom};
+                            f.seek(SeekFrom::Start(0))
+                                .map_err(|e| format!("READ_ORBIT_XML_FAILED: {e}"))?;
+                            let mut b = [0u8; 256];
+                            let n = f.read(&mut b).unwrap_or(0);
+                            let head = String::from_utf8_lossy(&b[..n])
+                                .trim_start()
+                                .to_ascii_lowercase();
+                            if head.starts_with("<!doctype")
+                                || head.starts_with("<html")
+                                || head.contains("earthdata login")
+                            {
+                                return Err(AUTH_ERR_MSG.to_owned());
+                            }
+                            validate_xml_artifact_structure_from_file(f).map(|_| ()).map_err(
+                                |xml_err| {
+                                    format!(
+                                        "NISAR_OE_INVALID_XML: 下载的 {item_id} 非合法轨道 XML 文件 ({xml_err})"
+                                    )
+                                },
+                            )
+                        },
                     )?;
-                    let head = {
-                        use std::io::Read;
-                        let mut f = fs::File::open(&tmp_path)
-                            .map_err(|e| format!("READ_ORBIT_XML_FAILED: {e}"))?;
-                        let mut b = [0u8; 256];
-                        let n = f.read(&mut b).unwrap_or(0);
-                        String::from_utf8_lossy(&b[..n])
-                            .trim_start()
-                            .to_ascii_lowercase()
-                    };
-                    if head.starts_with("<!doctype")
-                        || head.starts_with("<html")
-                        || head.contains("earthdata login")
-                    {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(AUTH_ERR_MSG.to_owned());
-                    }
-                    if let Err(xml_err) = validate_xml_artifact_structure(&tmp_path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!(
-                            "NISAR_OE_INVALID_XML: 下载的 {item_id} 非合法轨道 XML 文件 ({xml_err})"
-                        ));
-                    }
-                    atomic_rename_no_symlink(&tmp_path, &fpath, "SCIENCE_DOWNLOAD")?;
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -22707,35 +23049,55 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                     fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
                     let tmp_path = make_unique_tmp_path(&out_dir, &stem, "pod");
-                    let written = stream_http_to_file_verified(
+                    let (mut open_file, written) = stream_http_to_verified_open_file(
                         dl_resp,
                         &tmp_path,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         &format!("CDSE_POD_DOWNLOAD ({item_id})"),
                     )?;
-                    let head_bytes = read_prefix_bytes(&tmp_path, 96)?;
+                    let head_bytes = {
+                        use std::io::{Read, Seek, SeekFrom};
+                        open_file
+                            .seek(SeekFrom::Start(0))
+                            .map_err(|e| format!("CDSE_POD_SEEK_FAILED: {e}"))?;
+                        let mut buf = [0u8; 96];
+                        let n = open_file.read(&mut buf).unwrap_or(0);
+                        open_file
+                            .seek(SeekFrom::Start(0))
+                            .map_err(|e| format!("CDSE_POD_SEEK_FAILED: {e}"))?;
+                        buf[..n].to_vec()
+                    };
                     let head_lower = String::from_utf8_lossy(&head_bytes)
                         .trim_start()
                         .to_ascii_lowercase();
                     if head_lower.starts_with("<!doctype") || head_lower.starts_with("<html") {
+                        drop(open_file);
                         let _ = fs::remove_file(&tmp_path);
                         return Err(CDSE_AUTH_ERR.to_owned());
                     }
                     let is_zip = head_bytes.starts_with(b"PK\x03\x04") || !raw_filename.ends_with(".EOF");
                     let final_path = if is_zip {
-                        validate_zip_eocd_structure(&tmp_path).map_err(|err| {
+                        if let Err(err) = validate_zip_eocd_structure_from_file(&mut open_file) {
+                            drop(open_file);
                             let _ = fs::remove_file(&tmp_path);
-                            format!("CDSE_POD_INVALID_ZIP ({item_id}): {err}")
-                        })?;
+                            return Err(format!("CDSE_POD_INVALID_ZIP ({item_id}): {err}"));
+                        }
                         out_dir.join(format!("{stem}.zip"))
                     } else {
-                        validate_science_artifact_file_with_ext(&tmp_path, "eof").map_err(|err| {
+                        if let Err(err) = validate_science_artifact_open_file(&mut open_file, "eof") {
+                            drop(open_file);
                             let _ = fs::remove_file(&tmp_path);
-                            format!("CDSE_POD_INVALID_EOF ({item_id}): {err}")
-                        })?;
+                            return Err(format!("CDSE_POD_INVALID_EOF ({item_id}): {err}"));
+                        }
                         out_dir.join(format!("{stem}.EOF"))
                     };
-                    atomic_rename_no_symlink(&tmp_path, &final_path, "CDSE_POD")?;
+                    let expected_dev_ino = file_dev_ino(&open_file);
+                    drop(open_file);
+                    atomic_replace_verified_file(&tmp_path, &final_path, expected_dev_ino, "CDSE_POD")
+                        .map_err(|e| {
+                            let _ = fs::remove_file(&tmp_path);
+                            e
+                        })?;
                     downloaded_bytes = written;
                     downloaded_file = Some(final_path.to_string_lossy().to_string());
                 }
@@ -23565,17 +23927,14 @@ pub fn execute_open_geodata_query_with_progress(
                     res["gee_asset_id"] = json!(gee_asset_id);
                     res["route_mode"] = json!("cloud_native_direct");
                     if delegated_ds != "open_meteo_era5" {
-                        if let Ok(client) = build_http_client(app_data_dir) {
-                            if let Ok((tile_tpl, _)) = resolve_mpc_tilejson_template(
-                                app_data_dir,
-                                &client,
-                                collection,
-                                explicit_band,
-                                Some(bbox),
-                            ) {
-                                res["tile_url_template"] = json!(tile_tpl);
-                                res["url_format"] = json!(tile_tpl);
-                            }
+                        if let Ok((tile_tpl, _)) = resolve_mpc_tilejson_template(
+                            app_data_dir,
+                            collection,
+                            explicit_band,
+                            Some(bbox),
+                        ) {
+                            res["tile_url_template"] = json!(tile_tpl);
+                            res["url_format"] = json!(tile_tpl);
                         }
                     }
                     return Ok(res);
@@ -23954,7 +24313,7 @@ pub fn execute_open_geodata_query_with_progress(
 
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
             let tmp_tiff = make_unique_tmp_path(&out_dir, &scoped_item_id, "tif");
-            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<u64, (u16, String)>, String> {
+            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<(fs::File, u64), (u16, String)>, String> {
                 let r = execute_ssrf_guarded_gee_post_json(
                     app_data_dir,
                     &compute_url,
@@ -23965,13 +24324,13 @@ pub fn execute_open_geodata_query_with_progress(
                 )
                 .map_err(|e| format!("{err_tag}: 无法连接 GEE 像素导出接口 ({e})"))?;
                 if r.status().is_success() {
-                    let written = stream_http_to_file_verified(
+                    let (f, written) = stream_http_to_verified_open_file(
                         r,
                         &tmp_tiff,
                         MAX_SCIENCE_DOWNLOAD_BYTES,
                         "GEE_COMPUTE_PIXELS",
                     )?;
-                    Ok(Ok(written))
+                    Ok(Ok((f, written)))
                 } else {
                     let code = r.status().as_u16();
                     let txt = read_text_response_bounded(r, 1024 * 1024, "GEE_COMPUTE_PIXELS_ERROR")
@@ -24061,8 +24420,8 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let written_bytes = match pixel_outcome {
-                Ok(n) => n,
+            let (mut open_tiff, written_bytes) = match pixel_outcome {
+                Ok(pair) => pair,
                 Err((code, err_txt)) => {
                     let _ = fs::remove_file(&tmp_tiff);
                     let detail = extract_gee_http_error_summary(&err_txt);
@@ -24071,17 +24430,18 @@ pub fn execute_open_geodata_query_with_progress(
                     ));
                 }
             };
-            if let Err(tiff_err) = validate_tiff_ifd_structure(&tmp_tiff) {
+            if let Err(tiff_err) = validate_tiff_ifd_structure_from_file(&mut open_tiff) {
+                drop(open_tiff);
                 let _ = fs::remove_file(&tmp_tiff);
                 return Err(format!(
                     "GEE_INVALID_TIFF_HEADER: computePixels 响应结构校验失败 ({tiff_err})"
                 ));
             }
             let magic = {
-                use std::io::Read;
+                use std::io::{Read, Seek, SeekFrom};
                 let mut hdr = [0_u8; 4];
-                if let Ok(mut f) = fs::File::open(&tmp_tiff) {
-                    let _ = f.read(&mut hdr);
+                if open_tiff.seek(SeekFrom::Start(0)).is_ok() {
+                    let _ = open_tiff.read(&mut hdr);
                 }
                 if &hdr == b"II*\0" {
                     "49492a00"
@@ -24091,7 +24451,9 @@ pub fn execute_open_geodata_query_with_progress(
                     "bigtiff"
                 }
             };
-            atomic_rename_no_symlink(&tmp_tiff, &out_file, "GEE_WRITE_TIFF")?;
+            let expected_dev_ino = file_dev_ino(&open_tiff);
+            drop(open_tiff);
+            atomic_replace_verified_file(&tmp_tiff, &out_file, expected_dev_ino, "GEE_WRITE_TIFF")?;
             let out_file_str = out_file.to_string_lossy().to_string();
             let mut out_json = json!({
                 "ok": true,
@@ -24397,7 +24759,7 @@ pub fn execute_open_geodata_query_with_progress(
             if let Some((delegated_ds, collection, default_band)) = map_canonical_gee_asset(gee_asset_id) {
                 if delegated_ds != "open_meteo_era5" {
                     let (tile_tpl, item_id) =
-                        resolve_mpc_tilejson_template(app_data_dir, &client, collection, default_band, req.bbox)?;
+                        resolve_mpc_tilejson_template(app_data_dir, collection, default_band, req.bbox)?;
                     return Ok(json!({
                         "ok": true,
                         "dataset": "gee_map_tiles",
@@ -24773,20 +25135,19 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                     let resp = dl_resp.ok_or_else(|| format!("BHOONIDHI_DOWNLOAD_RATE_LIMITED ({item_id})"))?;
                     fs::create_dir_all(&out_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                    let tmp_path = make_unique_tmp_path(&out_dir, &safe_stem, "h5");
-                    let written = stream_http_to_file_verified(
+                    let written = stream_http_to_validated_dest(
                         resp,
-                        &tmp_path,
+                        &fpath,
                         8 * 1024 * 1024 * 1024,
                         &format!("BHOONIDHI_SBAND_DOWNLOAD ({item_id})"),
+                        |f| {
+                            validate_hdf5_superblock_from_file(f).map(|_| ()).map_err(|err| {
+                                format!(
+                                    "BHOONIDHI_INVALID_HDF5_STRUCTURE: 下载的 {item_id} 未通过 HDF5 结构校验 ({err})"
+                                )
+                            })
+                        },
                     )?;
-                    if let Err(err) = validate_hdf5_superblock(&tmp_path) {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(format!(
-                            "BHOONIDHI_INVALID_HDF5_STRUCTURE: 下载的 {item_id} 未通过 HDF5 结构校验 ({err})"
-                        ));
-                    }
-                    atomic_rename_no_symlink(&tmp_path, &fpath, "SCIENCE_DOWNLOAD")?;
                     downloaded_bytes = written;
                     downloaded_file = Some(fpath.to_string_lossy().to_string());
                 }
@@ -25386,23 +25747,18 @@ fn execute_open_earth_env_dataset_query(
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("bin");
-            let tmp_path = make_unique_tmp_path(&out_dir, &safe_fname, ext_str);
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_validated_dest(
                 resp,
-                &tmp_path,
+                &dest,
                 4 * 1024 * 1024 * 1024,
                 &format!("OPEN_GEODATA_DOWNLOAD ({item_id})"),
-            )?;
-            if let Err(struct_err) = validate_science_artifact_file_with_ext(&tmp_path, ext_str) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "OPEN_GEODATA_INVALID_PAYLOAD ({dl_url}): {struct_err}"
-                ));
-            }
-            atomic_rename_no_symlink(
-                &tmp_path,
-                &dest,
-                &format!("OPEN_GEODATA_DOWNLOAD ({item_id})"),
+                |f| {
+                    validate_science_artifact_open_file(f, ext_str)
+                        .map(|_| ())
+                        .map_err(|struct_err| {
+                            format!("OPEN_GEODATA_INVALID_PAYLOAD ({dl_url}): {struct_err}")
+                        })
+                },
             )?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
@@ -26242,17 +26598,7 @@ fn aws_resolve_download_dest(
     Ok(dest)
 }
 
-fn read_prefix_bytes(path: &Path, len: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).map_err(|e| format!("READ_FILE_FAILED: {e}"))?;
-    let mut buf = vec![0u8; len];
-    let n = f
-        .read(&mut buf)
-        .map_err(|e| format!("READ_MAGIC_FAILED: {e}"))?;
-    buf.truncate(n);
-    Ok(buf)
-}
-
+#[cfg(test)]
 pub(crate) fn is_valid_tiff_magic(head: &[u8]) -> bool {
     head.starts_with(&[0x49, 0x49, 0x2A, 0x00])
         || head.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
@@ -26260,10 +26606,12 @@ pub(crate) fn is_valid_tiff_magic(head: &[u8]) -> bool {
         || head.starts_with(&[0x4D, 0x4D, 0x00, 0x2B])
 }
 
+#[cfg(test)]
 pub(crate) fn is_valid_grib_magic(head: &[u8]) -> bool {
     head.starts_with(b"GRIB")
 }
 
+#[cfg(test)]
 pub(crate) fn is_valid_netcdf_or_hdf5_magic(head: &[u8]) -> bool {
     head.starts_with(b"CDF") || head.starts_with(&[0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a])
 }
@@ -27174,18 +27522,19 @@ fn execute_aws_sentinel1_grd_query(
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
             }
-            if let Err(err) = validate_tiff_ifd_structure(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "AWS_S1_GRD_INVALID_TIFF: 裁剪输出非有效 GeoTIFF ({err})"
-                ));
-            }
-            atomic_rename_no_symlink(
+            let written = validate_and_promote_temp_file(
                 &tmp_path,
                 &dest,
                 &format!("AWS_S1_GRD_CROP ({canonical_pol_id})"),
+                |f| {
+                    validate_tiff_ifd_structure_from_file(f)
+                        .map(|_| ())
+                        .map_err(|err| {
+                            format!("AWS_S1_GRD_INVALID_TIFF: 裁剪输出非有效 GeoTIFF ({err})")
+                        })
+                },
             )?;
-            downloaded_bytes = dest.metadata().map(|m| m.len()).unwrap_or(0);
+            downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
             let resp = execute_ssrf_guarded_get(
@@ -27200,24 +27549,18 @@ fn execute_aws_sentinel1_grd_query(
             )?
             .error_for_status()
             .map_err(|e| format!("AWS_S1_GRD_HTTP_ERROR ({dl_url}): {e}"))?;
-            let parent_dir = dest.parent().unwrap_or(app_data_dir);
-            let tmp_path = make_unique_tmp_path(parent_dir, &canonical_pol_id, "tif");
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_validated_dest(
                 resp,
-                &tmp_path,
+                &dest,
                 2 * 1024 * 1024 * 1024,
                 &format!("AWS_S1_GRD ({canonical_pol_id})"),
-            )?;
-            if let Err(err) = validate_tiff_ifd_structure(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!(
-                    "AWS_S1_GRD_INVALID_TIFF: {canonical_pol_id} 未通过 GeoTIFF IFD 结构校验 ({err})"
-                ));
-            }
-            atomic_rename_no_symlink(
-                &tmp_path,
-                &dest,
-                &format!("AWS_S1_GRD ({canonical_pol_id})"),
+                |f| {
+                    validate_tiff_ifd_structure_from_file(f).map(|_| ()).map_err(|err| {
+                        format!(
+                            "AWS_S1_GRD_INVALID_TIFF: {canonical_pol_id} 未通过 GeoTIFF IFD 结构校验 ({err})"
+                        )
+                    })
+                },
             )?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
@@ -27584,20 +27927,21 @@ fn execute_noaa_aws_weather_query(
                 .map_err(|e| format!("NOAA_GOES_HTTP_ERROR: {e}"))?;
                 let parent_dir = dest.parent().unwrap_or(app_data_dir);
                 fs::create_dir_all(parent_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                let tmp_path = make_unique_tmp_path(parent_dir, &item_id, "nc");
-                let written = stream_http_to_file_verified(
+                let written = stream_http_to_validated_dest(
                     resp,
-                    &tmp_path,
+                    &dest,
                     512 * 1024 * 1024,
                     &format!("NOAA_GOES ({item_id})"),
+                    |f| {
+                        validate_netcdf_or_hdf5_structure_from_file(f)
+                            .map(|_| ())
+                            .map_err(|err| {
+                                format!(
+                                    "NOAA_GOES_INVALID_NETCDF: {item_id} 响应非有效 NetCDF/HDF5 文件 ({err})"
+                                )
+                            })
+                    },
                 )?;
-                if let Err(err) = validate_netcdf_or_hdf5_structure(&tmp_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!(
-                        "NOAA_GOES_INVALID_NETCDF: {item_id} 响应非有效 NetCDF/HDF5 文件 ({err})"
-                    ));
-                }
-                atomic_rename_no_symlink(&tmp_path, &dest, &format!("NOAA_GOES ({item_id})"))?;
                 downloaded_bytes = written;
                 downloaded_file = Some(dest.to_string_lossy().to_string());
             }
@@ -27801,19 +28145,17 @@ fn execute_noaa_aws_weather_query(
             )?
             .error_for_status()
             .map_err(|e| format!("NOAA_GFS_HTTP_ERROR: {e}"))?;
-            let parent_dir = dest.parent().unwrap_or(app_data_dir);
-            let tmp_path = make_unique_tmp_path(parent_dir, &item_id, "grib2");
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_validated_dest(
                 resp,
-                &tmp_path,
+                &dest,
                 1024 * 1024 * 1024,
                 &format!("NOAA_GFS ({item_id})"),
+                |f| {
+                    validate_grib2_file_from_file(f)
+                        .map(|_| ())
+                        .map_err(|err| format!("NOAA_GFS_INVALID_GRIB2: {item_id} ({err})"))
+                },
             )?;
-            if let Err(err) = validate_grib2_file(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("NOAA_GFS_INVALID_GRIB2: {item_id} ({err})"));
-            }
-            atomic_rename_no_symlink(&tmp_path, &dest, &format!("NOAA_GFS ({item_id})"))?;
             downloaded_bytes = written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         } else {
@@ -27919,6 +28261,7 @@ fn execute_noaa_aws_weather_query(
                     fs::create_dir_all(parent_dir)
                         .map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
                     let f = fs::OpenOptions::new()
+                        .read(true)
                         .write(true)
                         .create_new(true)
                         .open(&tmp_path)
@@ -27974,20 +28317,37 @@ fn execute_noaa_aws_weather_query(
                     }
                 }
             }
+            let mut expected_dev_ino = None;
             if let Some(mut out_f) = out_f_opt {
                 use std::io::Write;
                 out_f.flush().and_then(|_| out_f.sync_all()).map_err(|e| {
                     let _ = fs::remove_file(&tmp_path);
                     format!("NOAA_GFS_FLUSH_FAILED: {e}")
                 })?;
-            }
-            if let Err(err) = validate_grib2_file(&tmp_path) {
+                if let Err(err) = validate_grib2_file_from_file(&mut out_f) {
+                    drop(out_f);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "NOAA_GFS_INVALID_GRIB2: {item_id} Range 子集未通过 GRIB2 结构校验 ({err})"
+                    ));
+                }
+                expected_dev_ino = file_dev_ino(&out_f);
+            } else if let Err(err) = validate_grib2_file(&tmp_path) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
                     "NOAA_GFS_INVALID_GRIB2: {item_id} Range 子集未通过 GRIB2 结构校验 ({err})"
                 ));
             }
-            atomic_rename_no_symlink(&tmp_path, &dest, &format!("NOAA_GFS ({item_id})"))?;
+            atomic_replace_verified_file(
+                &tmp_path,
+                &dest,
+                expected_dev_ino,
+                &format!("NOAA_GFS ({item_id})"),
+            )
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                e
+            })?;
             downloaded_bytes = total_written;
             downloaded_file = Some(dest.to_string_lossy().to_string());
         }
@@ -28389,19 +28749,13 @@ fn execute_overture_maps_query(
             )?
             .error_for_status()
             .map_err(|e| format!("OVERTURE_HTTP_ERROR: {e}"))?;
-            let parent_dir = dest_parquet.parent().unwrap_or(app_data_dir);
-            let tmp_path = make_unique_tmp_path(parent_dir, &item_id, "parquet");
-            let written = stream_http_to_file_verified(
+            let written = stream_http_to_validated_dest(
                 resp,
-                &tmp_path,
+                &dest_parquet,
                 2 * 1024 * 1024 * 1024,
                 &format!("OVERTURE ({item_id})"),
+                validate_parquet_file_magic_from_file,
             )?;
-            if let Err(err) = validate_parquet_file_magic(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-            atomic_rename_no_symlink(&tmp_path, &dest_parquet, &format!("OVERTURE ({item_id})"))?;
             downloaded_bytes = written;
         } else {
             already_exists = true;
@@ -40789,6 +41143,276 @@ files = [\n\
             !connect_wire.contains("wayback.maptiles.arcgis.com"),
             "upstream proxy must never receive unpinned destination hostname, got: {connect_wire}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r4_remediation_redlines_and_negative_guards() {
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!("eostage-r4-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Major 6: Codex 32-byte version-7 VP8 WebP counterexample & truncated version-0 VP8 MUST be rejected
+        let codex_v7_vp8: Vec<u8> = [
+            0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x0b, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x00,
+        ]
+        .to_vec();
+        assert!(
+            !is_valid_tile_image_bytes(&codex_v7_vp8),
+            "VP8 version 7 with invalid partition 0 must fail validation"
+        );
+        // Version 0 keyframe with show_frame=1, first_part_size=2, 0 token tail bytes -> MUST fail
+        let trunc_v0_vp8 = [
+            b"RIFF".as_slice(),
+            &18u32.to_le_bytes(),
+            b"WEBP",
+            b"VP8 ",
+            &12u32.to_le_bytes(),
+            &[0x50, 0x00, 0x00, 0x9D, 0x01, 0x2A, 1, 0, 1, 0, 0x00, 0x00],
+        ]
+        .concat();
+        assert!(
+            !is_valid_tile_image_bytes(&trunc_v0_vp8),
+            "truncated VP8 partition 0 with zero token tail must fail"
+        );
+        // Real 62-byte libwebp lossy VP8 8x8 frame MUST pass RFC 6386 BoolDecoder check
+        let real_vp8_webp: Vec<u8> = vec![
+            0x52, 0x49, 0x46, 0x46, 0x36, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0x2a, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x08, 0x00,
+            0x08, 0x00, 0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03,
+            0xb0, 0x00, 0xfe, 0xdf, 0x80, 0x3f, 0xf1, 0xbb, 0x71, 0x86, 0xfc, 0x17, 0x7f, 0xe1,
+            0x57, 0xc6, 0xe4, 0x2c, 0x28, 0x00,
+        ];
+        assert!(
+            is_valid_tile_image_bytes(&real_vp8_webp),
+            "real libwebp lossy VP8 frame must pass validation"
+        );
+
+        // 2. Major 7: Streaming zero-copy PNG validation accepts compressed RGBA8 and rejects bad filter / extra bytes
+        let png_4096_row = {
+            use flate2::{write::ZlibEncoder, Compression};
+            let w = 256u32;
+            let h = 256u32;
+            let mut raw = vec![0u8; ((w * 4 + 1) * h) as usize];
+            for row in 0..h as usize {
+                raw[row * ((w * 4 + 1) as usize)] = 1; // Sub filter
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw).unwrap();
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let push_chunk = |dst: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                dst.extend_from_slice(tag);
+                dst.extend_from_slice(data);
+                let mut c = flate2::Crc::new();
+                c.update(tag);
+                c.update(data);
+                dst.extend_from_slice(&c.sum().to_be_bytes());
+            };
+            push_chunk(&mut out, b"IHDR", &ihdr);
+            // Split IDAT across two chunks to test multi-chunk slice reader
+            let mid = idat.len() / 2;
+            push_chunk(&mut out, b"IDAT", &idat[..mid]);
+            push_chunk(&mut out, b"IDAT", &idat[mid..]);
+            push_chunk(&mut out, b"IEND", &[]);
+            out
+        };
+        assert!(
+            is_valid_tile_image_bytes(&png_4096_row),
+            "multi-IDAT valid PNG must pass zero-copy streaming validation"
+        );
+        // Corrupt scanline filter byte = 9 inside multi-IDAT PNG -> MUST reject
+        let bad_filter_png = {
+            use flate2::{write::ZlibEncoder, Compression};
+            let mut raw = vec![0u8; (8 * 4 + 1) * 4];
+            raw[8 * 4 + 1] = 9; // invalid filter byte on row 1
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&raw).unwrap();
+            let idat = enc.finish().unwrap();
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&8u32.to_be_bytes());
+            ihdr.extend_from_slice(&4u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            let push_chunk = |dst: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                dst.extend_from_slice(tag);
+                dst.extend_from_slice(data);
+                let mut c = flate2::Crc::new();
+                c.update(tag);
+                c.update(data);
+                dst.extend_from_slice(&c.sum().to_be_bytes());
+            };
+            push_chunk(&mut out, b"IHDR", &ihdr);
+            push_chunk(&mut out, b"IDAT", &idat);
+            push_chunk(&mut out, b"IEND", &[]);
+            out
+        };
+        assert!(
+            !is_valid_tile_image_bytes(&bad_filter_png),
+            "PNG with invalid scanline filter byte on row 1 must reject"
+        );
+
+        // 3. Minor 3: Full IPv6 RFC 6666 (100::/64) and RFC 5180 (2001:2::/48) ranges MUST be forbidden
+        assert!(is_forbidden_preview_ip("2001:2::1".parse().unwrap()));
+        assert!(is_forbidden_preview_ip("100:0:0:0:1::1".parse().unwrap()));
+
+        // 4. Major 11: XYZ zero-area or south >= north bbox rejects with zero disk side effects
+        for (idx, bad_bbox) in [
+            [117.1, 31.8, 117.1, 31.9], // zero lon width
+            [117.1, 31.9, 117.2, 31.9], // zero lat height
+            [117.1, 32.0, 117.2, 31.0], // south > north
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let xyz_out = root.join(format!("xyz_bad_bbox_{idx}"));
+            let err = execute_open_geodata_query(
+                &root,
+                &OpenGeodataQueryRequest {
+                    dataset: "xyz_satellite_tiles".to_owned(),
+                    bbox: Some(bad_bbox),
+                    output_path: Some(xyz_out.to_string_lossy().to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("zero-area or inverted lat XYZ bbox must reject");
+            assert!(err.contains("XYZ_INVALID_BBOX"), "got: {err}");
+            assert!(!xyz_out.exists(), "rejected XYZ bbox must create zero dirs");
+        }
+
+        // 5. Major 2: resolve_mpc_tilejson_template rejects SSRF tilejson.href pointing to unapproved loopback port
+        let tj_evil_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tj_evil_addr = tj_evil_srv.local_addr().unwrap();
+        let tj_evil_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tj_evil_hit_srv = std::sync::Arc::clone(&tj_evil_hit);
+        let stac_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stac_addr = stac_srv.local_addr().unwrap();
+        let stac_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut s, _)) = stac_srv.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let body = format!(
+                    r#"{{"features":[{{"id":"evil-1","assets":{{"tilejson":{{"href":"http://{tj_evil_addr}/secret-tj.json"}}}}}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        tj_evil_srv.set_nonblocking(true).unwrap();
+        let mpc_ssrf_root = root.join("mpc_tj_ssrf");
+        fs::create_dir_all(&mpc_ssrf_root).unwrap();
+        fs::write(
+            mpc_ssrf_root.join("network-settings.json"),
+            format!(
+                r#"{{"mode":"direct","test_loopback":true,"mpc_test_base_url":"http://{stac_addr}"}}"#
+            ),
+        )
+        .unwrap();
+        let tj_err = resolve_mpc_tilejson_template(
+            &mpc_ssrf_root,
+            "sentinel-2-l2a",
+            "visual",
+            Some([117.1, 31.8, 117.2, 31.9]),
+        )
+        .expect_err("evil loopback tilejson.href MUST fail closed with SSRF guard");
+        assert!(
+            tj_err.contains("SSRF_REJECTED_"),
+            "unexpected tilejson SSRF error: {tj_err}"
+        );
+        if tj_evil_srv.accept().is_ok() {
+            tj_evil_hit_srv.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        assert!(
+            !tj_evil_hit.load(std::sync::atomic::Ordering::Relaxed),
+            "forbidden tilejson target must NEVER receive a TCP connection"
+        );
+        let _ = stac_handle.join();
+
+        // 6. Major 3: stream_http_to_validated_dest cleans up corrupt TIFF & atomic_replace_verified_file rejects inode swap
+        let stream_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream_addr = stream_srv.local_addr().unwrap();
+        let stream_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut s, _)) = stream_srv.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = b"NOT_A_TIFF_MAGIC_GARBAGE";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/tiff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        let dl_client = reqwest::blocking::Client::new();
+        let corrupt_resp = dl_client
+            .get(format!("http://{stream_addr}/bad.tif"))
+            .send()
+            .unwrap();
+        let dl_dest = root.join("validated_dl").join("bad.tif");
+        fs::create_dir_all(dl_dest.parent().unwrap()).unwrap();
+        let dl_err = stream_http_to_validated_dest(
+            corrupt_resp,
+            &dl_dest,
+            1024 * 1024,
+            "TEST_CORRUPT_TIFF",
+            |f| validate_tiff_ifd_structure_from_file(f).map(|_| ()),
+        )
+        .expect_err("corrupt streamed TIFF must fail open-handle validation");
+        assert!(!dl_err.is_empty());
+        assert!(
+            !dl_dest.exists(),
+            "failed validation must publish zero dest file"
+        );
+        assert!(
+            fs::read_dir(dl_dest.parent().unwrap())
+                .unwrap()
+                .next()
+                .is_none(),
+            "failed validation must leave zero staging files on disk"
+        );
+        let _ = stream_handle.join();
+
+        #[cfg(unix)]
+        {
+            let swap_dir = root.join("inode_swap_guard");
+            fs::create_dir_all(&swap_dir).unwrap();
+            let tmp_f = swap_dir.join("staged.tmp");
+            let dest_f = swap_dir.join("final.tif");
+            fs::write(&tmp_f, b"original").unwrap();
+            let orig_file = fs::File::open(&tmp_f).unwrap();
+            let orig_dev_ino = file_dev_ino(&orig_file);
+            drop(orig_file);
+            // Replace tmp_f with a different inode before promotion
+            let repl_f = swap_dir.join("replacement.tmp");
+            fs::write(&repl_f, b"evil").unwrap();
+            fs::rename(&repl_f, &tmp_f).unwrap();
+            let swap_err =
+                atomic_replace_verified_file(&tmp_f, &dest_f, orig_dev_ino, "TEST_INODE_SWAP")
+                    .expect_err("inode swap before promotion MUST fail closed");
+            assert!(
+                swap_err.contains("TMP_INODE_MISMATCH"),
+                "unexpected inode swap error: {swap_err}"
+            );
+            assert!(!dest_f.exists(), "inode-swapped tmp must never reach dest");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

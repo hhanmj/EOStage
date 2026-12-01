@@ -4192,6 +4192,19 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                     "error": "INVALID_JOB_ID: geo_vector_vectorize 必须提供有效 job_id",
                 }));
             }
+            let expected_rev_ok = args
+                .get("expected_prepare_revision")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !expected_rev_ok {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision",
+                }));
+            }
             let has_annotations = args
                 .get("annotations")
                 .and_then(Value::as_array)
@@ -10381,7 +10394,24 @@ where
             } else {
                 None
             };
-            if !is_ext_gis && tool_id != "search_start" && tool_id != "working_aoi_set" {
+            if is_ext_gis {
+                if local_execution_has_unverified_output_override(&input) {
+                    return Err(refuse("input_invalid")
+                        .detail("unverified local output override keys are forbidden"));
+                }
+                if let Some(err) = validate_extension_tool_args_before_approval(tool_id, &input)
+                    .or_else(|| {
+                        self.service
+                            .application_validate_extension_tool(tool_id, &input)
+                    })
+                {
+                    let detail = err
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("extension tool input invalid");
+                    return Err(refuse("input_invalid").detail(detail));
+                }
+            } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
                 if let Some(problem) = host::input_problem(tool_id, &input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
