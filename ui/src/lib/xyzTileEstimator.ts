@@ -205,11 +205,14 @@ export function getXyzSourceMaxZoom(source?: string | null): number {
 
 export function getXyzMaxTilesLimit(exportFormat?: string | null, stitchMosaic = true): number {
   const fmt = (exportFormat || "gtiff").trim().toLowerCase();
-  if (fmt === "mbtiles" || fmt === "pmtiles") {
+  if (fmt === "pmtiles") {
     return XYZ_MAX_TILES_SINGLE_ARCHIVE;
   }
   const requiresRasterStitchOrVrt = stitchMosaic || fmt === "vrt";
-  return requiresRasterStitchOrVrt ? XYZ_MAX_TILES_MOSAIC : XYZ_MAX_TILES_ARCHIVE;
+  if (fmt !== "mbtiles" && requiresRasterStitchOrVrt) {
+    return XYZ_MAX_TILES_MOSAIC;
+  }
+  return XYZ_MAX_TILES_ARCHIVE;
 }
 
 export function normalizeXyzZooms(

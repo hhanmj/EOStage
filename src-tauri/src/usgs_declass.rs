@@ -383,11 +383,11 @@ fn build_no_redirect_client(
     origin_url: &str,
     timeout_secs: u64,
     is_loopback_test: bool,
-) -> Result<Client, String> {
+) -> Result<super::GuardedHopClient, String> {
     if is_loopback_test {
         #[cfg(test)]
         {
-            return Client::builder()
+            let c = Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(timeout_secs))
                 .redirect(Policy::none())
@@ -395,7 +395,12 @@ fn build_no_redirect_client(
                 .no_proxy()
                 .user_agent("EOStage-GeoDataTools/1.0")
                 .build()
-                .map_err(|e| format!("USGS_DECLASS_CLIENT_INIT_FAILED: {e}"));
+                .map_err(|e| format!("USGS_DECLASS_CLIENT_INIT_FAILED: {e}"))?;
+            return Ok(super::GuardedHopClient::from_direct(
+                c,
+                "127.0.0.1".to_owned(),
+                true,
+            ));
         }
     }
     let parsed_origin = Url::parse(origin_url.trim()).map_err(|e| {
@@ -404,15 +409,14 @@ fn build_no_redirect_client(
             sanitize_error_text(&e.to_string())
         )
     })?;
-    let (client, _, _) = super::build_ssrf_guarded_hop_client(
+    super::build_ssrf_guarded_hop_client(
         app_data_dir,
         &parsed_origin,
         Some(is_usgs_m2m_host),
         false,
         timeout_secs,
         None,
-    )?;
-    Ok(client)
+    )
 }
 
 fn read_bounded_response_text(
@@ -525,7 +529,7 @@ fn m2m_post_json(
 }
 
 struct UsgsM2mSessionGuard {
-    client: Client,
+    client: super::GuardedHopClient,
     origin: String,
     api_key: Zeroizing<String>,
     logged_out: bool,
@@ -1078,14 +1082,14 @@ fn build_verified_download_client_for_hop(
     app_data_dir: &Path,
     url: &Url,
     is_loopback_test: bool,
-) -> Result<Client, String> {
+) -> Result<super::GuardedHopClient, String> {
     if is_loopback_test {
         #[cfg(test)]
         {
             return build_no_redirect_client(app_data_dir, url.as_str(), 1800, true);
         }
     }
-    let (client, _, _) = super::build_ssrf_guarded_hop_client(
+    super::build_ssrf_guarded_hop_client(
         app_data_dir,
         url,
         Some(is_usgs_declass_download_host),
@@ -1093,8 +1097,7 @@ fn build_verified_download_client_for_hop(
         1800,
         None,
     )
-    .map_err(|e| format!("USGS_DECLASS_SSRF_GUARD: {e}"))?;
-    Ok(client)
+    .map_err(|e| format!("USGS_DECLASS_SSRF_GUARD: {e}"))
 }
 
 fn download_declass_url_verified(
@@ -1104,7 +1107,7 @@ fn download_declass_url_verified(
     alias: &str,
     entity_id: &str,
     product_code: &str,
-) -> Result<(PathBuf, u64), String> {
+) -> Result<(PathBuf, u64, bool), String> {
     let mut current_url = validate_usgs_declass_download_url(initial_url)?;
     let mut final_resp = None;
     for _hop in 0..=MAX_DECLASS_REDIRECT_HOPS {
@@ -1155,7 +1158,7 @@ fn download_declass_url_verified(
         &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
     )?;
     if let Some(existing_bytes) = super::existing_valid_science_file_bytes(&final_path) {
-        return Ok((final_path, existing_bytes));
+        return Ok((final_path, existing_bytes, true));
     }
 
     let staging_path = super::make_unique_tmp_path(out_dir, &file_name, "download.tmp");
@@ -1185,7 +1188,7 @@ fn download_declass_url_verified(
         let _ = fs::remove_file(&staging_path);
         e
     })?;
-    Ok((final_path, written))
+    Ok((final_path, written, false))
 }
 
 fn find_existing_canonical_declass_file(
@@ -1692,7 +1695,7 @@ fn execute_usgs_declass_download_with_origin(
         )
     })?;
 
-    let (saved_path, bytes_written) = download_declass_url_verified(
+    let (saved_path, bytes_written, already_exists) = download_declass_url_verified(
         app_data_dir,
         &final_dl_url,
         &out_dir,
@@ -1709,7 +1712,7 @@ fn execute_usgs_declass_download_with_origin(
         "dataset_alias": used_alias,
         "product_code": best_opt.product_code,
         "product_name": best_opt.product_name,
-        "already_exists": false,
+        "already_exists": already_exists,
         "target_item_id": entity_id,
         "downloaded_file": saved_str,
         "downloaded_path": saved_str,

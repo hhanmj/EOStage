@@ -2312,3 +2312,136 @@ test("[REDLINE-4] WaybackPanel invalidates stale zoom probe when activeVersionId
     clearTestDesktopShellBridge();
   }
 });
+
+test("[REDLINE-4] WorkbenchMap invalidates late inspectLocalPmTiles callback after replacement or close", async () => {
+  const inspectResolvers = new Map<string, (val: Record<string, unknown>) => void>();
+  let pickQueue = ["/tmp/archive_a.pmtiles", "/tmp/archive_b.pmtiles"];
+  const reportedLayers: Array<string | null> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    dialog: {
+      ...base.dialog,
+      pickOpenFile: async () => {
+        const nextPath = pickQueue.shift();
+        return nextPath ? { ok: true, path: nextPath } : { ok: false };
+      },
+    } as typeof base.dialog,
+    application: {
+      ...base.application,
+      inspectLocalPmTiles: async (filePath: string) => {
+        return await new Promise<Record<string, unknown>>((resolve) => {
+          inspectResolvers.set(filePath, resolve);
+        });
+      },
+    } as typeof base.application,
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    const view = render(
+      <I18nProvider>
+        <div style={{ width: 640, height: 480 }}>
+          <WorkbenchMap
+            declutter
+            chrome="panel"
+            bbox={{ west: 117.1, south: 31.7, east: 117.4, north: 31.9 }}
+            aoiBbox={{ west: 117.1, south: 31.7, east: 117.4, north: 31.9 }}
+            layerKey="arcgisWorldImagery"
+            drawMode="rect"
+            drawActive={false}
+            onLayerChange={() => {}}
+            onDrawModeChange={() => {}}
+            onDrawActiveChange={() => {}}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            onLocalPmTilesChange={(next) => {
+              reportedLayers.push(next?.archive_id ?? null);
+            }}
+          />
+        </div>
+      </I18nProvider>,
+    );
+
+    const openLayersAndPickPmTiles = async () => {
+      const layerBtn = await waitFor(() =>
+        view.container.querySelector('button[aria-label="切换底图"]') as HTMLButtonElement | null,
+      );
+      assert.ok(layerBtn, "layers toggle button must exist");
+      await act(async () => {
+        fireEvent.click(layerBtn);
+      });
+      const pickBtn = await waitFor(() =>
+        view.container.querySelector('[data-testid="map-load-local-pmtiles-btn"]') as HTMLButtonElement | null,
+      );
+      assert.ok(pickBtn, "load local PMTiles button must exist");
+      await act(async () => {
+        fireEvent.click(pickBtn);
+      });
+    };
+
+    // Start inspect A, then while A is pending, start inspect B
+    await openLayersAndPickPmTiles();
+    await waitFor(() => assert.ok(inspectResolvers.has("/tmp/archive_a.pmtiles")));
+
+    await openLayersAndPickPmTiles();
+    await waitFor(() => assert.ok(inspectResolvers.has("/tmp/archive_b.pmtiles")));
+
+    // Resolve B first, verify B attaches
+    await act(async () => {
+      inspectResolvers.get("/tmp/archive_b.pmtiles")?.({
+        archive_id: "pmt_b",
+        path: "/tmp/archive_b.pmtiles",
+        name: "Archive B",
+        format: "png",
+        content_type: "image/png",
+        min_zoom: 10,
+        max_zoom: 12,
+        bounds: [117.1, 31.7, 117.4, 31.9],
+        center: [117.25, 31.8, 11],
+        addressed_tiles_count: 4,
+        bytes: 1024,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(reportedLayers[reportedLayers.length - 1], "pmt_b");
+
+    // Late resolution of obsolete A MUST NOT overwrite B
+    await act(async () => {
+      inspectResolvers.get("/tmp/archive_a.pmtiles")?.({
+        archive_id: "pmt_a",
+        path: "/tmp/archive_a.pmtiles",
+        name: "Archive A",
+        format: "png",
+        content_type: "image/png",
+        min_zoom: 10,
+        max_zoom: 12,
+        bounds: [117.1, 31.7, 117.4, 31.9],
+        center: [117.25, 31.8, 11],
+        addressed_tiles_count: 4,
+        bytes: 1024,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.equal(
+      reportedLayers.includes("pmt_a"),
+      false,
+      `late inspect A must never overwrite newer B: ${JSON.stringify(reportedLayers)}`,
+    );
+
+    // Close B and verify closing keeps it closed
+    const closeBtn = await waitFor(() =>
+      view.container.querySelector('[data-testid="local-pmtiles-close"]') as HTMLButtonElement | null,
+    );
+    assert.ok(closeBtn, "close PMTiles button must exist");
+    await act(async () => {
+      fireEvent.click(closeBtn);
+    });
+    assert.equal(reportedLayers[reportedLayers.length - 1], null);
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
+});

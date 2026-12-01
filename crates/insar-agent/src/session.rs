@@ -6034,6 +6034,8 @@ where
             obj.remove("_resolved_host_input_path");
             obj.remove("_eostage_approval_plan_id");
         }
+        let mut host_ext_args =
+            prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
         let persist_auto_extension_approval = |mode: PermissionMode| -> Result<String, Value> {
             static EXT_AUTO_PLAN_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = EXT_AUTO_PLAN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -6068,10 +6070,22 @@ where
                 "output_dir": "default",
             });
             let safe_input = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
+            let host_input_sha256 = crate::executor::extension_input_sha256(&host_ext_args)
+                .map_err(|_| {
+                    json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "code": "AGENT_APPROVAL_REQUIRED",
+                        "tool_id": call.name,
+                        "permission_mode": mode.as_str(),
+                        "message_zh": "无法为当前扩展工具参数生成审批摘要，已拒绝执行。",
+                    })
+                })?;
             let intent = json!({
                 "steps": [{
                     "tool_id": call.name,
                     "input": safe_input,
+                    "input_sha256": host_input_sha256,
                 }],
                 "card_snapshot": snapshot,
             });
@@ -6349,8 +6363,6 @@ where
         } else if let Some(invalid_err) = validate_ext_args_or_fail() {
             return Ok(invalid_err);
         }
-        let mut host_ext_args =
-            prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
         if let Some(ref plan_id) = approved_plan_id {
             if let Some(obj) = host_ext_args.as_object_mut() {
                 obj.insert(

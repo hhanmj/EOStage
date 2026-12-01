@@ -334,13 +334,42 @@ pub fn authorize_extension_step(
     Ok(())
 }
 
+fn strip_internal_extension_keys(input: &Value) -> Value {
+    let mut clean = input.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("_eostage_approval_plan_id");
+        obj.remove("event_id");
+    }
+    clean
+}
+
+/// Computes a lowercase hex SHA-256 digest over canonicalized host extension
+/// arguments (excluding `_eostage_approval_plan_id` and `event_id`), allowing
+/// persisted approval plans to bind exact invocation parameters without storing
+/// unredacted host paths inside `plan_json`.
+pub fn extension_input_sha256(input: &Value) -> Result<String, &'static str> {
+    let clean = strip_internal_extension_keys(input);
+    let canonical = plan::canonical_json(&clean).map_err(|_| "invalid extension input json")?;
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
 /// Verifies at the outer service dispatch boundary that a side-effecting
 /// extension tool invocation carries a valid, non-expired Store approval plan
-/// authorizing `tool_id`.
+/// authorizing `tool_id` and matching exact invocation parameters.
 pub fn verify_persisted_extension_approval(
-    store: &TaskStore,
+    store: &mut TaskStore,
     plan_id: &str,
     tool_id: &str,
+    input: &Value,
+    now: &str,
 ) -> Result<(), &'static str> {
     let trimmed = plan_id.trim();
     if trimmed.is_empty() {
@@ -350,26 +379,34 @@ pub fn verify_persisted_extension_approval(
         .agent_plan(trimmed)
         .map_err(|_| "store read failed")?
         .ok_or("approval plan not found")?;
-    if row.status != "approved" {
-        return Err("approval plan status is not approved");
-    }
-    let approval = store
-        .agent_approval(trimmed)
-        .map_err(|_| "store read failed")?
-        .ok_or("approval row not found")?;
-    if approval.decision != "approved" || approval.plan_hash_seen != row.plan_hash {
-        return Err("approval row mismatch or not approved");
-    }
-    let intent: Value = serde_json::from_str(&row.plan_json).map_err(|_| "invalid plan json")?;
+    let intent_preview: Value =
+        serde_json::from_str(&row.plan_json).map_err(|_| "invalid plan json")?;
+    let current_revision =
+        plan::plan_revision(store, &intent_preview).map_err(|_| "store revision read failed")?;
+    let approved =
+        plan::require_approved(store, trimmed, current_revision, now).map_err(|e| match e {
+            PlanError::Expired => "approval plan expired or invalid",
+            _ => "approval plan not approved",
+        })?;
+    let intent: Value =
+        serde_json::from_str(&approved.plan_json).map_err(|_| "invalid plan json")?;
     let steps = intent
         .get("steps")
         .and_then(Value::as_array)
         .ok_or("plan missing steps")?;
-    if !steps
-        .iter()
-        .any(|step| step.get("tool_id").and_then(Value::as_str) == Some(tool_id))
-    {
-        return Err("approved plan does not authorize tool_id");
+    let incoming = strip_internal_extension_keys(input);
+    let incoming_sha256 = extension_input_sha256(&incoming)?;
+    if !steps.iter().any(|step| {
+        if step.get("tool_id").and_then(Value::as_str) != Some(tool_id) {
+            return false;
+        }
+        if let Some(expected_sha) = step.get("input_sha256").and_then(Value::as_str) {
+            return expected_sha == incoming_sha256;
+        }
+        step.get("input")
+            .is_some_and(|step_in| strip_internal_extension_keys(step_in) == incoming)
+    }) {
+        return Err("approved plan does not authorize tool_id and input");
     }
     Ok(())
 }

@@ -778,6 +778,14 @@ impl NativeGisEngine {
         geo_vector::read_geo_vector_tile_png(job_dir, tile_id)
     }
 
+    pub fn read_geo_vector_tile_png_with_revision(
+        &self,
+        job_dir: &Path,
+        tile_id: &str,
+    ) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
+        geo_vector::read_geo_vector_tile_png_with_revision(job_dir, tile_id)
+    }
+
     pub fn vectorize_geo_vector_annotations(
         &self,
         request: &GeoVectorVectorizeRequest,
@@ -1261,6 +1269,14 @@ impl LazyNativeGisEngine {
         tile_id: &str,
     ) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
         geo_vector::read_geo_vector_tile_png(job_dir, tile_id)
+    }
+
+    pub fn read_geo_vector_tile_png_with_revision(
+        &self,
+        job_dir: &Path,
+        tile_id: &str,
+    ) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
+        geo_vector::read_geo_vector_tile_png_with_revision(job_dir, tile_id)
     }
 
     pub fn vectorize_geo_vector_annotations(

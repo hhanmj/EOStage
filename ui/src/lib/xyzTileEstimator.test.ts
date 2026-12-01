@@ -128,7 +128,7 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
 
   assert.equal(getXyzMaxTilesLimit("gtiff", true), XYZ_MAX_TILES_MOSAIC);
   assert.equal(getXyzMaxTilesLimit("vrt", false), XYZ_MAX_TILES_MOSAIC);
-  assert.equal(getXyzMaxTilesLimit("mbtiles", true), XYZ_MAX_TILES_SINGLE_ARCHIVE);
+  assert.equal(getXyzMaxTilesLimit("mbtiles", true), XYZ_MAX_TILES_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("pmtiles", true), XYZ_MAX_TILES_SINGLE_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("pmtiles", false), XYZ_MAX_TILES_SINGLE_ARCHIVE);
   assert.equal(getXyzMaxTilesLimit("zip", false), XYZ_MAX_TILES_ARCHIVE);
@@ -160,11 +160,16 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
   assert.equal(mbtMid.exceedsHardLimit, false);
   assert.equal(pmtMid.exceedsHardLimit, false);
 
-  // ~500k tiles fails ZIP loose mode (200k) but passes PMTiles/MBTiles single-archive (2M)
+  // ~500k tiles fails ZIP/MBTiles (200k) but passes PMTiles single-archive (2M)
   const largeBbox = { west: 116.5, south: 31.2, east: 117.5, north: 32.0 };
   const zipLarge = estimateXyzTilesForBbox(largeBbox, [18], {
     source: "tianditu_satellite",
     exportFormat: "zip",
+    stitchMosaic: false,
+  });
+  const mbtLarge = estimateXyzTilesForBbox(largeBbox, [18], {
+    source: "tianditu_satellite",
+    exportFormat: "mbtiles",
     stitchMosaic: false,
   });
   const pmtLarge = estimateXyzTilesForBbox(largeBbox, [18], {
@@ -172,17 +177,19 @@ test("xyzTileEstimator enforces per-source maxZoom, 50k/200k/2M limits, and JPEG
     exportFormat: "pmtiles",
     stitchMosaic: false,
   });
-  assert.ok(zipLarge && pmtLarge);
+  assert.ok(zipLarge && mbtLarge && pmtLarge);
   assert.equal(zipLarge.maxTilesLimit, 200_000);
   assert.equal(zipLarge.exceedsHardLimit, true);
+  assert.equal(mbtLarge.maxTilesLimit, 200_000);
+  assert.equal(mbtLarge.exceedsHardLimit, true);
   assert.equal(pmtLarge.maxTilesLimit, 2_000_000);
   assert.equal(pmtLarge.exceedsHardLimit, false);
 
-  // > 2M tiles fails even in single-archive streaming mode
+  // > 2M tiles fails even in single-archive streaming mode (PMTiles)
   const hugeEst = estimateXyzTilesForBbox(
     { west: 115.0, south: 30.0, east: 118.0, north: 33.0 },
     [18],
-    { source: "tianditu_satellite", exportFormat: "mbtiles", stitchMosaic: false },
+    { source: "tianditu_satellite", exportFormat: "pmtiles", stitchMosaic: false },
   );
   assert.ok(hugeEst);
   assert.equal(hugeEst.maxTilesLimit, 2_000_000);

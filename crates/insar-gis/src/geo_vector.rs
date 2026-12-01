@@ -1841,11 +1841,38 @@ pub fn load_geo_vector_job_meta(job_dir: &Path) -> Result<GeoVectorJobMeta, Nati
     Ok(meta)
 }
 
+fn ensure_existing_geo_vector_job_dir(job_dir: &Path) -> Result<(), NativeGisError> {
+    if is_symlink_path(job_dir) || !job_dir.is_dir() {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "未找到 geo_vector_prepare 任务元数据，请先调用 geo_vector_prepare 准备瓦片",
+        ));
+    }
+    let meta_path = job_dir.join("job_meta.json");
+    if is_symlink_path(&meta_path) || !meta_path.is_file() {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "未找到 geo_vector_prepare 任务元数据，请先调用 geo_vector_prepare 准备瓦片",
+        ));
+    }
+    Ok(())
+}
+
 /// Read an already-prepared tile PNG (or `"overview"`) by opaque `tile_id`.
 pub fn read_geo_vector_tile_png(
     job_dir: &Path,
     tile_id: &str,
 ) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
+    let (tile, bytes, _) = read_geo_vector_tile_png_with_revision(job_dir, tile_id)?;
+    Ok((tile, bytes))
+}
+
+/// Lock-consistent read of a prepared tile PNG along with the job's `prepare_revision`.
+pub fn read_geo_vector_tile_png_with_revision(
+    job_dir: &Path,
+    tile_id: &str,
+) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
+    ensure_existing_geo_vector_job_dir(job_dir)?;
     let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
     let meta = load_geo_vector_job_meta(job_dir)?;
     if meta.confirm_required {
@@ -1891,7 +1918,7 @@ pub fn read_geo_vector_tile_png(
             wgs84_bbox: meta.wgs84_bbox,
             png_rendered: true,
         };
-        return Ok((overview_tile, bytes));
+        return Ok((overview_tile, bytes, meta.prepare_revision));
     }
     let tile = meta
         .tiles
@@ -1928,7 +1955,7 @@ pub fn read_geo_vector_tile_png(
             format!("瓦片图像损坏或超过 1.5 MiB 上限: {}", tile.tile_id),
         ));
     }
-    Ok((tile, bytes))
+    Ok((tile, bytes, meta.prepare_revision))
 }
 
 #[derive(Clone, Copy)]
@@ -2457,6 +2484,7 @@ pub fn vectorize_geo_vector_annotations(
     runtime: &NativeGisRuntime,
     request: &GeoVectorVectorizeRequest,
 ) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+    ensure_existing_geo_vector_job_dir(&request.job_dir)?;
     let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
     let meta = load_geo_vector_job_meta(&request.job_dir)?;
     if let Some(expected_rev) = request
@@ -3400,6 +3428,33 @@ mod tests {
         assert!(preflight.meta.tile_count > AUTO_TILE_CAP);
         assert!(preflight.overview_png.is_none());
         assert!(!dir.join("job_preflight").join("tiles").exists());
+
+        // Reading tile or vectorizing on a nonexistent job must fail closed with zero lock/dir creation
+        let nonexistent_job = dir.join("job_nonexistent_inspect");
+        assert!(engine
+            .read_geo_vector_tile_png(&nonexistent_job, "tile_0_0")
+            .is_err());
+        assert!(engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: nonexistent_job.clone(),
+                tile_id: Some("overview".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![],
+                min_area_m2: None,
+                max_area_m2: None,
+                min_circularity: None,
+                simplify_m: None,
+                iou_threshold: None,
+                point_dedup_px: None,
+                line_dedup_px: None,
+                stitch_touching: None,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(
+            !nonexistent_job.exists(),
+            "nonexistent job inspect/vectorize must create zero directories or lockfiles"
+        );
 
         // Reading tile or vectorizing before confirmation must fail closed
         assert!(engine

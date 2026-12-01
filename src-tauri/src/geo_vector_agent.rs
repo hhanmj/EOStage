@@ -625,12 +625,8 @@ pub(crate) fn handle_geo_vector_inspect_tile(app_data_dir: &Path, input: &Value)
         }
     };
     let engine = crate::geodata_tools::discover_native_gis_engine();
-    let prepare_revision = load_geo_vector_job_meta(&job_dir)
-        .ok()
-        .map(|m| m.prepare_revision)
-        .unwrap_or_default();
-    match engine.read_geo_vector_tile_png(&job_dir, tile_id) {
-        Ok((tile, png_bytes)) => {
+    match engine.read_geo_vector_tile_png_with_revision(&job_dir, tile_id) {
+        Ok((tile, png_bytes, prepare_revision)) => {
             let raw_summary = json!({
                 "ok": true,
                 "job_id": job_id,

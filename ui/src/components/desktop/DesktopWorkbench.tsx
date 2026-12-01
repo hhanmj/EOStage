@@ -1612,6 +1612,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const lastWaybackPeriodSigRef = useRef<string>("");
   const [activeLocalPmTiles, setActiveLocalPmTiles] =
     useState<LocalPmTilesInfo | null>(null);
+  const localPmTilesGenRef = useRef(0);
+  const applyActiveLocalPmTiles = useCallback((next: LocalPmTilesInfo | null) => {
+    localPmTilesGenRef.current += 1;
+    setActiveLocalPmTiles(next);
+  }, []);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
@@ -4678,12 +4683,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             const pmtilesPath =
               typeof lastOkRes.pmtiles_path === "string" ? lastOkRes.pmtiles_path.trim() : "";
-            if (pmtilesPath) {
+            if (pmtilesPath && activeCtx) {
+              const pmGen = (localPmTilesGenRef.current += 1);
               try {
                 const inspectFn = getDesktopShellBridge()?.application?.inspectLocalPmTiles;
                 if (typeof inspectFn === "function") {
                   const info = await inspectFn(pmtilesPath);
-                  if (info && info.archive_id) {
+                  if (
+                    info &&
+                    info.archive_id &&
+                    localPmTilesGenRef.current === pmGen &&
+                    isCurrentSearch() &&
+                    isCurrentResultContext()
+                  ) {
                     setActiveLocalPmTiles(info);
                   }
                 }
@@ -11537,7 +11549,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               localPmTiles={activeLocalPmTiles}
-              onLocalPmTilesChange={setActiveLocalPmTiles}
+              onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
               onCloseInlineLogin={() => {
                 setInlineLoginError(null);

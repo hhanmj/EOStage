@@ -136,10 +136,12 @@ const MAX_PMTILES_ROOT_DIR_BYTES: u64 = 1024 * 1024;
 const MAX_PMTILES_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PMTILES_LEAF_DIR_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PMTILES_TILE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_PMTILES_UNCOMPRESSED_DIR_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PMTILES_UNCOMPRESSED_DIR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PMTILES_DIR_ENTRIES: usize = 65_536;
 const MAX_PMTILES_UNCOMPRESSED_META_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOCAL_PMTILES_ARCHIVES: usize = 16;
-const MAX_LOCAL_PMTILES_LEAF_CACHE: usize = 64;
+const MAX_LOCAL_PMTILES_LEAF_CACHE: usize = 32;
+const MAX_LOCAL_PMTILES_LEAF_CACHE_ENTRIES: usize = 262_144;
 
 pub const TILE_TYPE_UNKNOWN: u8 = 0;
 pub const TILE_TYPE_MVT: u8 = 1;
@@ -392,6 +394,11 @@ fn deserialize_directory_with_compression(
     };
     let mut cursor = 0usize;
     let count_u64 = read_varint(raw, &mut cursor)?;
+    if count_u64 > MAX_PMTILES_DIR_ENTRIES as u64 {
+        return Err(format!(
+            "PMTILES_DIR_ENTRY_COUNT_EXCEEDED: count={count_u64} > max={MAX_PMTILES_DIR_ENTRIES}"
+        ));
+    }
     // Each directory entry encodes at least 4 varint bytes (delta_id, run_length, length, offset)
     if count_u64 > (raw.len() / 4) as u64 {
         return Err(format!(
@@ -494,15 +501,14 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
         return Err("PMTILES_EMPTY_TILES: 没有可写入 PMTiles 的瓦片".to_owned());
     }
     crate::geodata_tools::preflight_safe_output_file(output_path, "PMTILES_OUTPUT")?;
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
-    }
-
     let mut indexed: Vec<(u64, u8, &Path)> = Vec::with_capacity(tile_files.len());
     for (z, x, y, p) in tile_files {
         let z_u8 = u8::try_from(*z).map_err(|_| format!("PMTILES_ZOOM_OUT_OF_RANGE: z={z}"))?;
         let tile_id = zxy_to_tile_id(z_u8, *x, *y)?;
         indexed.push((tile_id, z_u8, p.as_ref()));
+    }
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
     }
     indexed.sort_unstable_by_key(|item| item.0);
     indexed.dedup_by_key(|item| item.0);
@@ -1593,7 +1599,44 @@ pub struct LocalPmTilesInfo {
     pub bytes: u64,
 }
 
-type LeafDirCache = Mutex<HashMap<(u64, u32), Arc<Vec<PmTilesDirEntry>>>>;
+#[derive(Default)]
+struct BoundedLeafDirCache {
+    map: HashMap<(u64, u32), Arc<Vec<PmTilesDirEntry>>>,
+    order: VecDeque<(u64, u32)>,
+    total_entries: usize,
+}
+
+impl BoundedLeafDirCache {
+    fn get(&self, key: &(u64, u32)) -> Option<Arc<Vec<PmTilesDirEntry>>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert_capped(&mut self, key: (u64, u32), val: Arc<Vec<PmTilesDirEntry>>) {
+        let new_len = val.len();
+        if new_len > MAX_LOCAL_PMTILES_LEAF_CACHE_ENTRIES {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.total_entries = self.total_entries.saturating_sub(old.len());
+            self.order.retain(|k| k != &key);
+        }
+        while self.order.len() >= MAX_LOCAL_PMTILES_LEAF_CACHE
+            || self.total_entries.saturating_add(new_len) > MAX_LOCAL_PMTILES_LEAF_CACHE_ENTRIES
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&evict_key) {
+                self.total_entries = self.total_entries.saturating_sub(evicted.len());
+            }
+        }
+        self.total_entries = self.total_entries.saturating_add(new_len);
+        self.order.push_back(key);
+        self.map.insert(key, val);
+    }
+}
+
+type LeafDirCache = Mutex<BoundedLeafDirCache>;
 
 struct CachedPmTilesArchive {
     canonical_path: PathBuf,
@@ -1722,8 +1765,12 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
                     .to_owned(),
             );
         }
-        let metadata_val =
-            read_pmtiles_metadata_from_file(&mut file, &hdr).unwrap_or_else(|_| json!({}));
+        let metadata_val = if hdr.metadata_len == 0 {
+            json!({})
+        } else {
+            read_pmtiles_metadata_from_file(&mut file, &hdr)
+                .map_err(|e| format!("PMTILES_INVALID_METADATA: {e}"))?
+        };
         file.seek(SeekFrom::Start(hdr.root_dir_offset))
             .map_err(|e| format!("PMTILES_SEEK_DIR_FAILED: {e}"))?;
         let mut root_buf = vec![0u8; hdr.root_dir_len as usize];
@@ -1790,7 +1837,7 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
         header: hdr,
         info: info.clone(),
         root_entries: Arc::new(root_entries),
-        leaf_cache: Mutex::new(HashMap::new()),
+        leaf_cache: Mutex::new(BoundedLeafDirCache::default()),
     });
 
     if let Ok(mut reg) = local_pmtiles_registry().lock() {
@@ -1851,11 +1898,7 @@ pub fn read_registered_local_pmtiles_tile(
         };
         if entry.run_length == 0 {
             let leaf_key = (entry.offset, entry.length);
-            let cached_leaf = cached
-                .leaf_cache
-                .lock()
-                .ok()
-                .and_then(|c| c.get(&leaf_key).cloned());
+            let cached_leaf = cached.leaf_cache.lock().ok().and_then(|c| c.get(&leaf_key));
             if let Some(leaf) = cached_leaf {
                 current_entries = leaf;
                 continue;
@@ -1897,10 +1940,7 @@ pub fn read_registered_local_pmtiles_tile(
                 hdr.internal_compression,
             )?);
             if let Ok(mut lc) = cached.leaf_cache.lock() {
-                if lc.len() >= MAX_LOCAL_PMTILES_LEAF_CACHE {
-                    lc.clear();
-                }
-                lc.insert(leaf_key, Arc::clone(&parsed));
+                lc.insert_capped(leaf_key, Arc::clone(&parsed));
             }
             current_entries = parsed;
             continue;
@@ -2369,6 +2409,87 @@ mod tests {
             .expect_err("2*300 > 512 must reject");
         assert!(q_err.contains("PMTILES_QUOTA_EXCEEDED"), "got: {q_err}");
         drop(qs);
+
+        // 3. Crafted gzip directory claiming > MAX_PMTILES_DIR_ENTRIES must reject BEFORE Vec alloc
+        let mut huge_dir_raw = Vec::new();
+        write_varint(&mut huge_dir_raw, (MAX_PMTILES_DIR_ENTRIES + 1) as u64);
+        huge_dir_raw.resize((MAX_PMTILES_DIR_ENTRIES + 1) * 4 + huge_dir_raw.len(), 0);
+        let huge_dir_gz = gzip_compress(&huge_dir_raw).unwrap();
+        let dir_cap_err = deserialize_directory_with_compression(&huge_dir_gz, COMPRESSION_GZIP)
+            .expect_err("directory exceeding entry cap must fail closed");
+        assert!(
+            dir_cap_err.contains("PMTILES_DIR_ENTRY_COUNT_EXCEEDED"),
+            "got: {dir_cap_err}"
+        );
+
+        // 4. BoundedLeafDirCache evicts oldest entries by both count & total entry budget
+        let mut lc = BoundedLeafDirCache::default();
+        for idx in 0..8u64 {
+            let chunk = Arc::new(vec![
+                PmTilesDirEntry {
+                    tile_id: idx,
+                    offset: 0,
+                    length: 1,
+                    run_length: 1,
+                };
+                50_000
+            ]);
+            lc.insert_capped((idx, 1), chunk);
+        }
+        assert!(lc.total_entries <= MAX_LOCAL_PMTILES_LEAF_CACHE_ENTRIES);
+        assert!(lc.get(&(0, 1)).is_none(), "oldest leaf must be evicted");
+        assert!(lc.get(&(7, 1)).is_some(), "newest leaf retained");
+
+        // 5. write_pmtiles_v3 rejects invalid z=27 BEFORE creating parent dir on disk
+        let nested_bad_dir = dir.join("nonexistent_pmtiles_parent");
+        let bad_z_err = write_pmtiles_v3(
+            &[(27, 0, 0, dir.join("missing.png"))],
+            &nested_bad_dir.join("out.pmtiles"),
+            &PmTilesWriteMetadata {
+                name: "bad",
+                description: "bad",
+                bounds_wgs84: [0.0, 0.0, 1.0, 1.0],
+                center_zoom: 1,
+                fallback_ext: "png",
+            },
+        )
+        .expect_err("z=27 must fail validation");
+        assert!(bad_z_err.contains("PMTILES"), "got: {bad_z_err}");
+        assert!(
+            !nested_bad_dir.exists(),
+            "rejected z=27 must create zero parent directories"
+        );
+
+        // 6. Malformed non-empty PMTiles metadata fails closed instead of silently becoming {}
+        let valid_tile = dir.join("ok_meta.png");
+        fs::write(&valid_tile, &tile).unwrap();
+        let meta_pmt = dir.join("bad_meta.pmtiles");
+        write_pmtiles_v3(
+            &[(3, 1, 1, &valid_tile)],
+            &meta_pmt,
+            &PmTilesWriteMetadata {
+                name: "ValidName",
+                description: "ValidDesc",
+                bounds_wgs84: [110.0, 25.0, 120.0, 35.0],
+                center_zoom: 3,
+                fallback_ext: "png",
+            },
+        )
+        .unwrap();
+        let hdr_check = read_pmtiles_header(&meta_pmt).unwrap();
+        assert!(hdr_check.metadata_len > 0);
+        let mut pmt_bytes = fs::read(&meta_pmt).unwrap();
+        let m_off = hdr_check.metadata_offset as usize;
+        for b in &mut pmt_bytes[m_off..m_off + (hdr_check.metadata_len as usize)] {
+            *b ^= 0xFF;
+        }
+        fs::write(&meta_pmt, &pmt_bytes).unwrap();
+        let meta_err = inspect_and_register_local_pmtiles(&meta_pmt)
+            .expect_err("corrupted non-empty metadata must fail closed");
+        assert!(
+            meta_err.contains("PMTILES_INVALID_METADATA"),
+            "got: {meta_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

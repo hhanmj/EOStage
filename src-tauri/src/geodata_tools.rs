@@ -338,7 +338,7 @@ where
     for raw in &clean_urls {
         let parsed =
             reqwest::Url::parse(raw).map_err(|e| format!("VSICURL_BRIDGE_INVALID_URL: {e}"))?;
-        let (chk_client, _, _) = build_ssrf_guarded_hop_client(
+        let chk_hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed,
             Some(is_trusted_builtin_geodata_host),
@@ -346,7 +346,7 @@ where
             15,
             None,
         )?;
-        drop(chk_client);
+        drop(chk_hop);
     }
     let listener =
         TcpListener::bind("127.0.0.1:0").map_err(|e| format!("VSICURL_BRIDGE_BIND_FAILED: {e}"))?;
@@ -1380,6 +1380,91 @@ fn apply_geodata_client_proxy(
     Ok((builder, loopback_tls_bypass))
 }
 
+fn resolve_geodata_proxy_setting_for_url(
+    app_data_dir: &Path,
+    target_url: &reqwest::Url,
+    honor_loopback: bool,
+) -> Result<(bool, bool, Option<String>), String> {
+    let mut loopback_tls_bypass =
+        honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
+    let mut force_direct = loopback_tls_bypass;
+    let mut manual_proxy_url: Option<String> = None;
+
+    let net_path = app_data_dir.join("network-settings.json");
+    if net_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&net_path) {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if honor_loopback
+                    && cfg!(debug_assertions)
+                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
+                {
+                    loopback_tls_bypass = true;
+                    force_direct = true;
+                }
+                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
+                let proxy_url = parsed["proxy_url"]
+                    .as_str()
+                    .or_else(|| parsed["https_proxy"].as_str())
+                    .or_else(|| parsed["http_proxy"].as_str())
+                    .or_else(|| parsed["all_proxy"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let proxy_mode = parsed["proxy_mode"]
+                    .as_str()
+                    .or_else(|| parsed["mode"].as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !loopback_tls_bypass {
+                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
+                    {
+                        force_direct = true;
+                    } else if !proxy_url.is_empty()
+                        && (proxy_enabled_opt == Some(true)
+                            || (proxy_enabled_opt.is_none()
+                                && (proxy_mode.eq_ignore_ascii_case("manual")
+                                    || proxy_mode.eq_ignore_ascii_case("custom")
+                                    || proxy_mode.is_empty())))
+                    {
+                        manual_proxy_url = Some(proxy_url.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    if force_direct {
+        return Ok((loopback_tls_bypass, true, None));
+    }
+    if let Some(proxy_url) = manual_proxy_url {
+        reqwest::Proxy::all(&proxy_url)
+            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+        validate_proxy_target_url(&proxy_url)?;
+        return Ok((loopback_tls_bypass, false, Some(proxy_url)));
+    }
+    let scheme = target_url.scheme();
+    let host = target_url.host_str().unwrap_or("");
+    let port = target_url.port_or_known_default().unwrap_or(443);
+    match resolve_geodata_env_proxy_with_lookup(scheme, host, port, |k| std::env::var(k).ok()) {
+        GeodataEnvProxy::Use(proxy_url) => {
+            validate_proxy_target_url(&proxy_url)?;
+            reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            Ok((loopback_tls_bypass, false, Some(proxy_url)))
+        }
+        GeodataEnvProxy::Bypass => Ok((loopback_tls_bypass, false, None)),
+        GeodataEnvProxy::Unset => {
+            if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
+                validate_proxy_target_url(&sys_proxy_url)?;
+                reqwest::Proxy::all(&sys_proxy_url)
+                    .map_err(|err| format!("INVALID_PROXY_URL ({sys_proxy_url}): {err}"))?;
+                Ok((loopback_tls_bypass, false, Some(sys_proxy_url)))
+            } else {
+                Ok((loopback_tls_bypass, false, None))
+            }
+        }
+    }
+}
+
 fn apply_geodata_client_proxy_for_url(
     builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
@@ -1405,6 +1490,23 @@ fn apply_geodata_client_proxy_for_url_with<F>(
 where
     F: FnOnce() -> bool,
 {
+    if let Some(url) = target_url {
+        let (loopback_tls_bypass, _force_direct, proxy_opt) =
+            resolve_geodata_proxy_setting_for_url(app_data_dir, url, honor_loopback)?;
+        if loopback_tls_bypass {
+            builder = builder.tls_built_in_root_certs(false);
+        }
+        builder = builder.no_proxy();
+        let mut using_proxy = false;
+        if let Some(proxy_url) = proxy_opt {
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            builder = builder.proxy(proxy);
+            using_proxy = true;
+        }
+        return Ok((builder, loopback_tls_bypass, using_proxy));
+    }
+
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
     let mut force_direct = loopback_tls_bypass;
@@ -1465,30 +1567,6 @@ where
         validate_proxy_target_url(&proxy_url)?;
         builder = builder.no_proxy().proxy(proxy);
         using_proxy = true;
-    } else if let Some(url) = target_url {
-        builder = builder.no_proxy();
-        let scheme = url.scheme();
-        let host = url.host_str().unwrap_or("");
-        let port = url.port_or_known_default().unwrap_or(443);
-        match resolve_geodata_env_proxy_with_lookup(scheme, host, port, |k| std::env::var(k).ok()) {
-            GeodataEnvProxy::Use(proxy_url) => {
-                validate_proxy_target_url(&proxy_url)?;
-                if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-                    builder = builder.proxy(proxy);
-                    using_proxy = true;
-                }
-            }
-            GeodataEnvProxy::Bypass => {}
-            GeodataEnvProxy::Unset => {
-                if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
-                    validate_proxy_target_url(&sys_proxy_url)?;
-                    if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy_url) {
-                        builder = builder.proxy(proxy);
-                        using_proxy = true;
-                    }
-                }
-            }
-        }
     } else if ambient_env_fn() {
         // Keep caller's Policy::none(), timeouts, user-agent, and reqwest ambient env/NO_PROXY routing intact.
         using_proxy = true;
@@ -1527,7 +1605,6 @@ where
                 }
             }
         }
-        // Preserve caller Policy::none, timeouts, and user-agent across all OS branches.
     }
 
     Ok((builder, loopback_tls_bypass, using_proxy))
@@ -3405,6 +3482,16 @@ pub(crate) fn xyz_max_tiles_limit_for_format(export_format: &str, stitch_mosaic:
     }
 }
 
+pub(crate) fn xyz_tile_stem(
+    canonical_source_tag: &str,
+    variant_tag: &str,
+    z: u32,
+    x: u32,
+    y: u32,
+) -> String {
+    format!("tile_{canonical_source_tag}_{variant_tag}_z{z}_x{x}_y{y}")
+}
+
 pub(crate) fn parse_tianditu_tokens(raw: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for piece in raw.split([',', ';', '\n', '\r']) {
@@ -4227,11 +4314,16 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             kraft_sum == (1 << 15)
         }
 
-        fn build_huff_table(code_lengths: &[u8]) -> Option<Vec<(u16, u8)>> {
+        struct HuffTable {
+            single: Option<u16>,
+            // buckets[len] holds sorted-order (lsb_reversed_code, symbol) for code bit-length `len` (1..=15)
+            buckets: [Vec<(u16, u16)>; 16],
+        }
+
+        fn build_huff_table(code_lengths: &[u8]) -> Option<HuffTable> {
             if !validate_prefix_code_lengths(code_lengths) {
                 return None;
             }
-            // Build canonical canonical-LSB lookup helper list sorted by (len, symbol)
             let mut entries: Vec<(u8, u16)> = code_lengths
                 .iter()
                 .enumerate()
@@ -4244,7 +4336,14 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 })
                 .collect();
             entries.sort_unstable();
-            let mut out = Vec::with_capacity(entries.len());
+            if entries.len() == 1 {
+                let buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
+                return Some(HuffTable {
+                    single: Some(entries[0].1),
+                    buckets,
+                });
+            }
+            let mut buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
             let mut code = 0u32;
             let mut prev_len = 0u8;
             for (len, sym) in entries {
@@ -4252,114 +4351,81 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                     code <<= len - prev_len;
                     prev_len = len;
                 }
-                // Reverse lower `len` bits for LSB-first stream matching
                 let mut rev = 0u16;
                 for b in 0..len {
                     if ((code >> (len - 1 - b)) & 1) != 0 {
                         rev |= 1u16 << b;
                     }
                 }
-                out.push((rev, len));
-                let _ = sym;
+                buckets[len as usize].push((rev, sym));
                 code += 1;
             }
-            Some(out)
+            Some(HuffTable {
+                single: None,
+                buckets,
+            })
         }
 
-        fn decode_huff_symbol(
-            br: &mut BitReader<'_>,
-            code_lengths: &[u8],
-            rev_codes: &[(u16, u8)],
-        ) -> Option<usize> {
-            let syms: Vec<usize> = {
-                let mut entries: Vec<(u8, usize)> = code_lengths
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(s, &l)| if l > 0 { Some((l, s)) } else { None })
-                    .collect();
-                entries.sort_unstable();
-                entries.into_iter().map(|(_, s)| s).collect()
-            };
-            if syms.len() == 1 {
-                return Some(syms[0]);
+        fn decode_huff_symbol(br: &mut BitReader<'_>, table: &HuffTable) -> Option<usize> {
+            if let Some(sym) = table.single {
+                return Some(sym as usize);
             }
             let mut acc = 0u16;
-            for bit_len in 1..=15u8 {
+            for bit_len in 1..=15usize {
                 let bit = br.read_bits(1)? as u16;
                 acc |= bit << (bit_len - 1);
-                for (idx, &(rev, len)) in rev_codes.iter().enumerate() {
-                    if len == bit_len && rev == acc {
-                        return Some(syms[idx]);
+                for &(rev, sym) in &table.buckets[bit_len] {
+                    if rev == acc {
+                        return Some(sym as usize);
                     }
                 }
             }
             None
         }
 
-        fn read_prefix_code(br: &mut BitReader<'_>, alphabet_size: usize) -> bool {
-            let Some(is_simple) = br.read_bits(1) else {
-                return false;
-            };
+        fn read_prefix_code(br: &mut BitReader<'_>, alphabet_size: usize) -> Option<HuffTable> {
+            let is_simple = br.read_bits(1)?;
             if is_simple == 1 {
-                let (Some(num_syms_minus1), Some(is_first_8bits)) =
-                    (br.read_bits(1), br.read_bits(1))
-                else {
-                    return false;
-                };
+                let (num_syms_minus1, is_first_8bits) = (br.read_bits(1)?, br.read_bits(1)?);
                 let bits = if is_first_8bits == 1 { 8 } else { 1 };
-                let Some(sym0) = br.read_bits(bits) else {
-                    return false;
-                };
-                if (sym0 as usize) >= alphabet_size {
-                    return false;
+                let sym0 = br.read_bits(bits)? as usize;
+                if sym0 >= alphabet_size {
+                    return None;
                 }
-                if num_syms_minus1 == 1 {
-                    let Some(sym1) = br.read_bits(8) else {
-                        return false;
-                    };
-                    if (sym1 as usize) >= alphabet_size || sym1 == sym0 {
-                        return false;
-                    }
+                let mut lengths = vec![0u8; alphabet_size];
+                if num_syms_minus1 == 0 {
+                    lengths[sym0] = 1;
+                    return build_huff_table(&lengths);
                 }
-                return true;
+                let sym1 = br.read_bits(8)? as usize;
+                if sym1 >= alphabet_size || sym1 == sym0 {
+                    return None;
+                }
+                lengths[sym0] = 1;
+                lengths[sym1] = 1;
+                return build_huff_table(&lengths);
             }
 
             const CODE_LEN_ORDER: [usize; 19] = [
                 17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
             ];
-            let Some(num_code_len_codes_m4) = br.read_bits(4) else {
-                return false;
-            };
-            let num_code_len_codes = (num_code_len_codes_m4 as usize) + 4;
+            let num_code_len_codes = (br.read_bits(4)? as usize) + 4;
             if num_code_len_codes > 19 {
-                return false;
+                return None;
             }
             let mut cl_code_lengths = [0u8; 19];
             for idx in 0..num_code_len_codes {
-                let Some(l) = br.read_bits(3) else {
-                    return false;
-                };
-                cl_code_lengths[CODE_LEN_ORDER[idx]] = l as u8;
+                cl_code_lengths[CODE_LEN_ORDER[idx]] = br.read_bits(3)? as u8;
             }
-            let Some(cl_rev_codes) = build_huff_table(&cl_code_lengths) else {
-                return false;
-            };
-            let Some(use_length) = br.read_bits(1) else {
-                return false;
-            };
+            let cl_table = build_huff_table(&cl_code_lengths)?;
+            let use_length = br.read_bits(1)?;
             let max_symbol = if use_length == 0 {
                 alphabet_size
             } else {
-                let Some(len_nbits_m1) = br.read_bits(3) else {
-                    return false;
-                };
-                let length_nbits = 2 + 2 * (len_nbits_m1 as u8);
-                let Some(max_sym_m2) = br.read_bits(length_nbits) else {
-                    return false;
-                };
-                let ms = (max_sym_m2 as usize) + 2;
+                let length_nbits = 2 + 2 * (br.read_bits(3)? as u8);
+                let ms = (br.read_bits(length_nbits)? as usize) + 2;
                 if ms > alphabet_size {
-                    return false;
+                    return None;
                 }
                 ms
             };
@@ -4367,9 +4433,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             let mut symbol = 0usize;
             let mut prev_nonzero = 8u8;
             while symbol < max_symbol {
-                let Some(code_sym) = decode_huff_symbol(br, &cl_code_lengths, &cl_rev_codes) else {
-                    return false;
-                };
+                let code_sym = decode_huff_symbol(br, &cl_table)?;
                 match code_sym {
                     0..=15 => {
                         lengths[symbol] = code_sym as u8;
@@ -4379,12 +4443,9 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                         symbol += 1;
                     }
                     16 => {
-                        let Some(extra) = br.read_bits(2) else {
-                            return false;
-                        };
-                        let repeat = (extra as usize) + 3;
+                        let repeat = (br.read_bits(2)? as usize) + 3;
                         if symbol + repeat > max_symbol {
-                            return false;
+                            return None;
                         }
                         for k in 0..repeat {
                             lengths[symbol + k] = prev_nonzero;
@@ -4392,113 +4453,339 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                         symbol += repeat;
                     }
                     17 => {
-                        let Some(extra) = br.read_bits(3) else {
-                            return false;
-                        };
-                        let repeat = (extra as usize) + 3;
+                        let repeat = (br.read_bits(3)? as usize) + 3;
                         if symbol + repeat > max_symbol {
-                            return false;
+                            return None;
                         }
                         symbol += repeat;
                     }
                     18 => {
-                        let Some(extra) = br.read_bits(7) else {
-                            return false;
-                        };
-                        let repeat = (extra as usize) + 11;
+                        let repeat = (br.read_bits(7)? as usize) + 11;
                         if symbol + repeat > max_symbol {
-                            return false;
+                            return None;
                         }
                         symbol += repeat;
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
-            validate_prefix_code_lengths(&lengths)
+            build_huff_table(&lengths)
+        }
+
+        fn vp8l_read_prefix_group(
+            br: &mut BitReader<'_>,
+            green_alphabet: usize,
+        ) -> Option<[HuffTable; 5]> {
+            Some([
+                read_prefix_code(br, green_alphabet)?,
+                read_prefix_code(br, 256)?,
+                read_prefix_code(br, 256)?,
+                read_prefix_code(br, 256)?,
+                read_prefix_code(br, 40)?,
+            ])
+        }
+
+        fn vp8l_distance_to_offset(dist_code: usize, width: usize) -> Option<usize> {
+            // RFC 9649 §4.2.2 2D distance map (1..=120)
+            const DIST_MAP: [(i8, i8); 120] = [
+                (0, 1),
+                (1, 0),
+                (1, 1),
+                (-1, 1),
+                (0, 2),
+                (2, 0),
+                (1, 2),
+                (-1, 2),
+                (2, 1),
+                (-2, 1),
+                (2, 2),
+                (-2, 2),
+                (0, 3),
+                (3, 0),
+                (1, 3),
+                (-1, 3),
+                (3, 1),
+                (-3, 1),
+                (2, 3),
+                (-2, 3),
+                (3, 2),
+                (-3, 2),
+                (0, 4),
+                (4, 0),
+                (1, 4),
+                (-1, 4),
+                (4, 1),
+                (-4, 1),
+                (3, 3),
+                (-3, 3),
+                (2, 4),
+                (-2, 4),
+                (4, 2),
+                (-4, 2),
+                (0, 5),
+                (3, 4),
+                (-3, 4),
+                (4, 3),
+                (-4, 3),
+                (5, 0),
+                (1, 5),
+                (-1, 5),
+                (5, 1),
+                (-5, 1),
+                (2, 5),
+                (-2, 5),
+                (5, 2),
+                (-5, 2),
+                (4, 4),
+                (-4, 4),
+                (3, 5),
+                (-3, 5),
+                (5, 3),
+                (-5, 3),
+                (0, 6),
+                (6, 0),
+                (1, 6),
+                (-1, 6),
+                (6, 1),
+                (-6, 1),
+                (2, 6),
+                (-2, 6),
+                (6, 2),
+                (-6, 2),
+                (4, 5),
+                (-4, 5),
+                (5, 4),
+                (-5, 4),
+                (3, 6),
+                (-3, 6),
+                (6, 3),
+                (-6, 3),
+                (0, 7),
+                (7, 0),
+                (1, 7),
+                (-1, 7),
+                (5, 5),
+                (-5, 5),
+                (7, 1),
+                (-7, 1),
+                (4, 6),
+                (-4, 6),
+                (6, 4),
+                (-6, 4),
+                (2, 7),
+                (-2, 7),
+                (7, 2),
+                (-7, 2),
+                (3, 7),
+                (-3, 7),
+                (7, 3),
+                (-7, 3),
+                (5, 6),
+                (-5, 6),
+                (6, 5),
+                (-6, 5),
+                (8, 0),
+                (4, 7),
+                (-4, 7),
+                (7, 4),
+                (-7, 4),
+                (8, 1),
+                (8, 2),
+                (6, 6),
+                (-6, 6),
+                (8, 3),
+                (5, 7),
+                (-5, 7),
+                (7, 5),
+                (-7, 5),
+                (8, 4),
+                (6, 7),
+                (-6, 7),
+                (7, 6),
+                (-7, 6),
+                (8, 5),
+                (7, 7),
+                (-7, 7),
+                (8, 6),
+                (8, 7),
+            ];
+            if dist_code == 0 {
+                return None;
+            }
+            if dist_code > 120 {
+                return Some(dist_code - 120);
+            }
+            let (dx, dy) = DIST_MAP[dist_code - 1];
+            let signed_dist = isize::from(dy) * (width as isize) + isize::from(dx);
+            Some(signed_dist.max(1) as usize)
+        }
+
+        fn vp8l_read_lz77_prefix_val(br: &mut BitReader<'_>, sym: usize) -> Option<usize> {
+            if sym < 4 {
+                return Some(sym + 1);
+            }
+            let extra_bits = ((sym - 2) >> 1) as u8;
+            if extra_bits > 24 {
+                return None;
+            }
+            let offset = (2usize + (sym & 1)) << extra_bits;
+            let extra = br.read_bits(extra_bits)? as usize;
+            offset.checked_add(extra)?.checked_add(1)
         }
 
         fn validate_vp8l_image_stream(
             br: &mut BitReader<'_>,
+            img_w: usize,
+            img_h: usize,
             read_transforms: bool,
+            collect_meta: bool,
             depth: u8,
-        ) -> bool {
-            if depth > 4 {
-                return false;
+        ) -> Option<Vec<u16>> {
+            if depth > 4 || img_w == 0 || img_h == 0 {
+                return None;
             }
+            let mut cur_w = img_w;
             if read_transforms {
                 let mut seen_transforms = 0u8;
                 loop {
-                    let Some(has_transform) = br.read_bits(1) else {
-                        return false;
-                    };
+                    let has_transform = br.read_bits(1)?;
                     if has_transform == 0 {
                         break;
                     }
-                    let Some(t_type) = br.read_bits(2) else {
-                        return false;
-                    };
+                    let t_type = br.read_bits(2)?;
                     let mask = 1u8 << (t_type as u8);
                     if (seen_transforms & mask) != 0 {
-                        return false;
+                        return None;
                     }
                     seen_transforms |= mask;
                     match t_type {
                         0 | 1 => {
-                            if br.read_bits(3).is_none()
-                                || !validate_vp8l_image_stream(br, false, depth + 1)
-                            {
-                                return false;
-                            }
-                            return br.byte_pos < br.data.len();
+                            let size_bits = (br.read_bits(3)? as usize) + 2;
+                            let tw = cur_w.div_ceil(1usize << size_bits);
+                            let th = img_h.div_ceil(1usize << size_bits);
+                            validate_vp8l_image_stream(br, tw, th, false, false, depth + 1)?;
                         }
                         2 => {}
                         3 => {
-                            if br.read_bits(8).is_none()
-                                || !validate_vp8l_image_stream(br, false, depth + 1)
-                            {
-                                return false;
-                            }
-                            return br.byte_pos < br.data.len();
+                            let color_table_size = (br.read_bits(8)? as usize) + 1;
+                            validate_vp8l_image_stream(
+                                br,
+                                color_table_size,
+                                1,
+                                false,
+                                false,
+                                depth + 1,
+                            )?;
+                            let width_bits = if color_table_size <= 2 {
+                                3
+                            } else if color_table_size <= 4 {
+                                2
+                            } else if color_table_size <= 16 {
+                                1
+                            } else {
+                                0
+                            };
+                            cur_w = cur_w.div_ceil(1usize << width_bits);
                         }
-                        _ => return false,
+                        _ => return None,
                     }
                 }
             }
-            let Some(use_color_cache) = br.read_bits(1) else {
-                return false;
-            };
+            let total_pixels = cur_w.checked_mul(img_h)?;
+            if total_pixels == 0 || total_pixels > 16_777_216 {
+                return None;
+            }
+            let use_color_cache = br.read_bits(1)?;
             let color_cache_size = if use_color_cache == 1 {
-                let Some(cache_bits) = br.read_bits(4) else {
-                    return false;
-                };
+                let cache_bits = br.read_bits(4)?;
                 if !(1..=11).contains(&cache_bits) {
-                    return false;
+                    return None;
                 }
                 1usize << cache_bits
             } else {
                 0
             };
+            let mut meta_info: Option<(usize, usize, Vec<u16>)> = None;
             if read_transforms {
-                let Some(use_meta) = br.read_bits(1) else {
-                    return false;
-                };
+                let use_meta = br.read_bits(1)?;
                 if use_meta == 1 {
-                    if br.read_bits(3).is_none()
-                        || !validate_vp8l_image_stream(br, false, depth + 1)
-                    {
-                        return false;
-                    }
-                    return br.byte_pos < br.data.len();
+                    let huffman_bits = (br.read_bits(3)? as usize) + 2;
+                    let mw = cur_w.div_ceil(1usize << huffman_bits);
+                    let mh = img_h.div_ceil(1usize << huffman_bits);
+                    let meta_groups =
+                        validate_vp8l_image_stream(br, mw, mh, false, true, depth + 1)?;
+                    meta_info = Some((huffman_bits, mw, meta_groups));
                 }
             }
             let green_alphabet = 256 + 24 + color_cache_size;
-            let alphabet_sizes = [green_alphabet, 256, 256, 256, 40];
-            for alph in alphabet_sizes {
-                if !read_prefix_code(br, alph) {
-                    return false;
+            let num_groups = match meta_info.as_ref() {
+                Some((_, _, mg)) => mg.iter().copied().map(usize::from).max().unwrap_or(0) + 1,
+                None => 1,
+            };
+            if num_groups == 0 || num_groups > 4096 {
+                return None;
+            }
+            let mut groups = Vec::with_capacity(num_groups);
+            for _ in 0..num_groups {
+                groups.push(vp8l_read_prefix_group(br, green_alphabet)?);
+            }
+
+            let mut meta_out = if collect_meta {
+                Vec::with_capacity(total_pixels)
+            } else {
+                Vec::new()
+            };
+            let mut px = 0usize;
+            while px < total_pixels {
+                let group_idx = match meta_info.as_ref() {
+                    Some((hb, mw, mg)) => {
+                        let x = px % cur_w;
+                        let y = px / cur_w;
+                        let idx = (y >> *hb) * *mw + (x >> *hb);
+                        usize::from(*mg.get(idx)?)
+                    }
+                    None => 0,
+                };
+                let grp = groups.get(group_idx)?;
+                let sym = decode_huff_symbol(br, &grp[0])?;
+                if sym < 256 {
+                    let r = decode_huff_symbol(br, &grp[1])?;
+                    let _b = decode_huff_symbol(br, &grp[2])?;
+                    let _a = decode_huff_symbol(br, &grp[3])?;
+                    if collect_meta {
+                        meta_out.push((((r as u16) & 0xFF) << 8) | ((sym as u16) & 0xFF));
+                    }
+                    px += 1;
+                } else if sym < 280 {
+                    let len = vp8l_read_lz77_prefix_val(br, sym - 256)?;
+                    let dist_sym = decode_huff_symbol(br, &grp[4])?;
+                    let dist_code = vp8l_read_lz77_prefix_val(br, dist_sym)?;
+                    let dist = vp8l_distance_to_offset(dist_code, cur_w)?;
+                    if dist == 0
+                        || dist > px
+                        || px.checked_add(len).is_none_or(|e| e > total_pixels)
+                    {
+                        return None;
+                    }
+                    if collect_meta {
+                        for _ in 0..len {
+                            let val = meta_out[meta_out.len() - dist];
+                            meta_out.push(val);
+                        }
+                    }
+                    px += len;
+                } else {
+                    let cache_idx = sym - 280;
+                    if cache_idx >= color_cache_size {
+                        return None;
+                    }
+                    if collect_meta {
+                        meta_out.push(0);
+                    }
+                    px += 1;
                 }
             }
-            true
+            Some(meta_out)
         }
 
         let mut br = BitReader {
@@ -4506,7 +4793,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             byte_pos: 0,
             bit_pos: 0,
         };
-        validate_vp8l_image_stream(&mut br, true, 0)
+        validate_vp8l_image_stream(&mut br, w as usize, h as usize, true, false, 0).is_some()
     };
 
     let mut offset = 12usize;
@@ -13519,7 +13806,7 @@ fn fetch_opera_trusted_preview_data_url(app_data_dir: &Path, url: &str) -> Optio
         return None;
     }
     let parsed = reqwest::Url::parse(trimmed).ok()?;
-    let (client, _, _) = build_ssrf_guarded_hop_client(
+    let hop = build_ssrf_guarded_hop_client(
         app_data_dir,
         &parsed,
         Some(is_trusted_opera_preview_hostname),
@@ -13528,7 +13815,7 @@ fn fetch_opera_trusted_preview_data_url(app_data_dir: &Path, url: &str) -> Optio
         None,
     )
     .ok()?;
-    fetch_preview_png_data_url(&client, trimmed)
+    fetch_preview_png_data_url(&hop.client, trimmed)
 }
 
 const GEODATA_PREVIEW_ALLOWED_HOSTS: &[&str] = &[
@@ -13624,7 +13911,7 @@ pub fn fetch_allowlisted_preview_data_url(
             return Ok(hit);
         }
     }
-    let (client, _, _) = build_ssrf_guarded_hop_client(
+    let hop = build_ssrf_guarded_hop_client(
         app_data_dir,
         &validated,
         Some(is_geodata_preview_allowed_host),
@@ -13632,7 +13919,7 @@ pub fn fetch_allowlisted_preview_data_url(
         10,
         None,
     )?;
-    let data_url = fetch_preview_png_data_url(&client, &key)
+    let data_url = fetch_preview_png_data_url(&hop.client, &key)
         .ok_or_else(|| "PREVIEW_FETCH_FAILED".to_owned())?;
     if let Ok(mut guard) = geodata_preview_cache().lock() {
         guard.insert(key, data_url.clone());
@@ -13799,14 +14086,348 @@ fn resolve_geodata_host_bounded(
     rx.recv_timeout(budget).ok().flatten()
 }
 
-fn build_ssrf_guarded_hop_client(
+#[derive(Debug)]
+struct IpPinnedConnectProxyGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IpPinnedConnectProxyGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl IpPinnedConnectProxyGuard {
+    fn spawn(
+        upstream_proxy_url: &str,
+        expected_host: &str,
+        expected_port: u16,
+        pinned_addrs: &[std::net::SocketAddr],
+        timeout_secs: u64,
+    ) -> Result<(Self, String), String> {
+        use base64::Engine as _;
+        use ring::rand::{SecureRandom as _, SystemRandom};
+        use std::io::{Read, Write};
+        use std::net::{IpAddr, TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        if pinned_addrs.is_empty() {
+            return Err("SSRF_REJECTED_EMPTY_PINNED_ADDRS".to_owned());
+        }
+        let parsed_proxy = reqwest::Url::parse(upstream_proxy_url.trim())
+            .map_err(|e| format!("INVALID_PROXY_URL ({upstream_proxy_url}): {e}"))?;
+        let scheme = parsed_proxy.scheme().to_ascii_lowercase();
+        if scheme != "http" {
+            return Err(format!(
+                "SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME: HTTP CONNECT IP-pinning requires an http:// proxy, got {scheme}"
+            ));
+        }
+        validate_proxy_target_url(upstream_proxy_url)?;
+        let up_host = parsed_proxy
+            .host_str()
+            .unwrap_or("")
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        let up_port = parsed_proxy.port_or_known_default().unwrap_or(8080);
+        let up_addrs: Vec<std::net::SocketAddr> =
+            if let Ok(ip) = up_host.parse::<std::net::IpAddr>() {
+                vec![std::net::SocketAddr::new(ip, up_port)]
+            } else if up_host == "localhost" {
+                vec![std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    up_port,
+                )]
+            } else {
+                resolve_geodata_host_bounded(&up_host, up_port, Duration::from_secs(3))
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("SSRF_REJECTED_UNRESOLVED_PROXY_HOST: {up_host}"))?
+            };
+        if up_addrs
+            .iter()
+            .any(|sa| !sa.ip().is_loopback() && is_forbidden_preview_ip(sa.ip()))
+        {
+            return Err(format!(
+                "SSRF_REJECTED_FORBIDDEN_PROXY_IP: proxy host '{up_host}' resolves to internal address"
+            ));
+        }
+        let upstream_auth_header =
+            if !parsed_proxy.username().is_empty() || parsed_proxy.password().is_some() {
+                let creds = format!(
+                    "{}:{}",
+                    parsed_proxy.username(),
+                    parsed_proxy.password().unwrap_or("")
+                );
+                Some(format!(
+                    "Proxy-Authorization: Basic {}\r\n",
+                    base64::engine::general_purpose::STANDARD.encode(creds.as_bytes())
+                ))
+            } else {
+                None
+            };
+
+        let mut token_raw = [0u8; 24];
+        SystemRandom::new()
+            .fill(&mut token_raw)
+            .map_err(|_| "SSRF_PROXY_TOKEN_RNG_FAILED".to_owned())?;
+        let mut secret_hex = String::with_capacity(48);
+        for b in token_raw {
+            use std::fmt::Write as _;
+            let _ = write!(&mut secret_hex, "{b:02x}");
+        }
+        let expected_local_auth = format!(
+            "basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("eostage-pin:{secret_hex}").as_bytes())
+        );
+
+        let clean_expected_host = expected_host.trim_matches(['[', ']']).to_ascii_lowercase();
+        let expected_auth_plain = format!("{clean_expected_host}:{expected_port}");
+        let expected_auth_bracket = format!("[{clean_expected_host}]:{expected_port}");
+        let pinned_list: Vec<std::net::SocketAddr> = pinned_addrs.to_vec();
+        let io_timeout = Duration::from_secs(timeout_secs.clamp(5, 1800));
+        let connect_timeout = Duration::from_secs(30.min(timeout_secs).max(5));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_BIND_FAILED: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_INIT_FAILED: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("SSRF_PROXY_PIN_BRIDGE_ADDR_FAILED: {e}"))?;
+        let local_proxy_url = format!("http://eostage-pin:{secret_hex}@{local_addr}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut client, _)) => {
+                        let up_addrs = up_addrs.clone();
+                        let pinned_list = pinned_list.clone();
+                        let expected_local_auth = expected_local_auth.clone();
+                        let expected_auth_plain = expected_auth_plain.clone();
+                        let expected_auth_bracket = expected_auth_bracket.clone();
+                        let upstream_auth_header = upstream_auth_header.clone();
+                        std::thread::spawn(move || {
+                            let _ = client.set_nonblocking(false);
+                            let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+                            let _ = client.set_write_timeout(Some(io_timeout));
+                            let mut req_buf = Vec::with_capacity(2048);
+                            let mut chunk = [0u8; 1024];
+                            let mut hdr_end = None;
+                            while req_buf.len() < 16_384 {
+                                match client.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        req_buf.extend_from_slice(&chunk[..n]);
+                                        if let Some(pos) =
+                                            req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            hdr_end = Some(pos + 4);
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let Some(end_idx) = hdr_end else {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            let req_str = String::from_utf8_lossy(&req_buf[..end_idx]);
+                            let mut lines = req_str.lines();
+                            let first_line = lines.next().unwrap_or("");
+                            let parts: Vec<&str> = first_line.split_whitespace().collect();
+                            if parts.len() < 3 || !parts[0].eq_ignore_ascii_case("CONNECT") {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let target_auth = parts[1].trim().to_ascii_lowercase();
+                            if target_auth != expected_auth_plain
+                                && target_auth != expected_auth_bracket
+                            {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+                            let has_valid_auth = lines.any(|line| {
+                                line.split_once(':').is_some_and(|(k, v)| {
+                                    k.trim().eq_ignore_ascii_case("proxy-authorization")
+                                        && v.trim().eq_ignore_ascii_case(&expected_local_auth)
+                                })
+                            });
+                            if !has_valid_auth {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            }
+
+                            let mut established: Option<(TcpStream, Vec<u8>)> = None;
+                            'outer: for dest_sa in &pinned_list {
+                                let dest_literal = match dest_sa.ip() {
+                                    IpAddr::V4(v4) => format!("{v4}:{}", dest_sa.port()),
+                                    IpAddr::V6(v6) => format!("[{v6}]:{}", dest_sa.port()),
+                                };
+                                for up_sa in &up_addrs {
+                                    let Ok(mut upstream) =
+                                        TcpStream::connect_timeout(up_sa, connect_timeout)
+                                    else {
+                                        continue;
+                                    };
+                                    let _ = upstream.set_read_timeout(Some(connect_timeout));
+                                    let _ = upstream.set_write_timeout(Some(io_timeout));
+                                    let connect_req = format!(
+                                        "CONNECT {dest_literal} HTTP/1.1\r\nHost: {dest_literal}\r\n{}Proxy-Connection: Keep-Alive\r\n\r\n",
+                                        upstream_auth_header.as_deref().unwrap_or("")
+                                    );
+                                    if upstream.write_all(connect_req.as_bytes()).is_err() {
+                                        continue;
+                                    }
+                                    let mut up_buf = Vec::with_capacity(1024);
+                                    let mut u_chunk = [0u8; 1024];
+                                    let mut u_hdr_end = None;
+                                    while up_buf.len() < 16_384 {
+                                        match upstream.read(&mut u_chunk) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                up_buf.extend_from_slice(&u_chunk[..n]);
+                                                if let Some(pos) =
+                                                    up_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                                {
+                                                    u_hdr_end = Some(pos + 4);
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    let Some(u_end) = u_hdr_end else {
+                                        continue;
+                                    };
+                                    let status_line = String::from_utf8_lossy(&up_buf[..u_end])
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    let status_ok = status_line
+                                        .split_whitespace()
+                                        .nth(1)
+                                        .and_then(|c| c.parse::<u16>().ok())
+                                        .is_some_and(|c| c == 200);
+                                    if status_ok {
+                                        let leftover = up_buf[u_end..].to_vec();
+                                        established = Some((upstream, leftover));
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                            let Some((mut upstream, up_leftover)) = established else {
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
+                                );
+                                return;
+                            };
+                            if client
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if !up_leftover.is_empty() && client.write_all(&up_leftover).is_err() {
+                                return;
+                            }
+                            let client_leftover = &req_buf[end_idx..];
+                            if !client_leftover.is_empty()
+                                && upstream.write_all(client_leftover).is_err()
+                            {
+                                return;
+                            }
+                            let _ = client.set_read_timeout(Some(io_timeout));
+                            let _ = upstream.set_read_timeout(Some(io_timeout));
+                            let Ok(mut client_w) = client.try_clone() else {
+                                return;
+                            };
+                            let Ok(mut upstream_r) = upstream.try_clone() else {
+                                return;
+                            };
+                            let t_up = std::thread::spawn(move || {
+                                let _ = std::io::copy(&mut client, &mut upstream);
+                                let _ = upstream.shutdown(std::net::Shutdown::Write);
+                            });
+                            let _ = std::io::copy(&mut upstream_r, &mut client_w);
+                            let _ = client_w.shutdown(std::net::Shutdown::Write);
+                            let _ = t_up.join();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok((
+            Self {
+                stop,
+                handle: Some(handle),
+            },
+            local_proxy_url,
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct GuardedHopClient {
+    pub(super) client: reqwest::blocking::Client,
+    pub(super) host: String,
+    _is_loopback_test: bool,
+    _proxy_bridge: Option<IpPinnedConnectProxyGuard>,
+}
+
+impl GuardedHopClient {
+    #[cfg(test)]
+    pub(super) fn from_direct(
+        client: reqwest::blocking::Client,
+        host: String,
+        is_loopback_test: bool,
+    ) -> Self {
+        Self {
+            client,
+            host,
+            _is_loopback_test: is_loopback_test,
+            _proxy_bridge: None,
+        }
+    }
+}
+
+impl std::ops::Deref for GuardedHopClient {
+    type Target = reqwest::blocking::Client;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+pub(super) fn build_ssrf_guarded_hop_client(
     app_data_dir: &Path,
     parsed_url: &reqwest::Url,
     host_allowlist_fn: Option<fn(&str) -> bool>,
     allow_debug_loopback: bool,
     timeout_secs: u64,
     cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
-) -> Result<(reqwest::blocking::Client, String, bool), String> {
+) -> Result<GuardedHopClient, String> {
     build_ssrf_guarded_hop_client_with_resolver(
         app_data_dir,
         parsed_url,
@@ -13826,7 +14447,7 @@ fn build_ssrf_guarded_hop_client_with_resolver<F>(
     timeout_secs: u64,
     cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
     resolver_fn: F,
-) -> Result<(reqwest::blocking::Client, String, bool), String>
+) -> Result<GuardedHopClient, String>
 where
     F: Fn(&str, u16, Duration) -> Option<Vec<std::net::SocketAddr>>,
 {
@@ -13874,42 +14495,68 @@ where
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30.min(timeout_secs)))
         .timeout(Duration::from_secs(timeout_secs))
-        .user_agent("EOStage-GeoDataTools/1.0");
+        .user_agent("EOStage-GeoDataTools/1.0")
+        .no_proxy();
     if !is_loopback_test {
         builder = builder.https_only(true);
     }
     if let Some(jar) = cookie_jar {
         builder = builder.cookie_provider(jar);
     }
-    let (mut builder, _, using_proxy) = apply_geodata_client_proxy_for_url(
-        builder,
-        app_data_dir,
-        Some(parsed_url),
-        is_loopback_test,
-    )?;
+    let (loopback_tls_bypass, _force_direct, effective_proxy_opt) =
+        resolve_geodata_proxy_setting_for_url(app_data_dir, parsed_url, is_loopback_test)?;
+    if loopback_tls_bypass {
+        builder = builder.tls_built_in_root_certs(false);
+    }
+
+    let mut proxy_bridge: Option<IpPinnedConnectProxyGuard> = None;
     if !is_loopback_test {
+        let using_proxy = effective_proxy_opt.is_some();
         if using_proxy && host_allowlist_fn.is_none() {
             return Err(format!("SSRF_REJECTED_PROXY_UNTRUSTED_HOST: {host}"));
         }
-        if literal_ip.is_none() {
+        let target_port = parsed_url.port_or_known_default().unwrap_or(443);
+        let pinned_addrs: Vec<std::net::SocketAddr> = if let Some(ip) = literal_ip {
+            vec![std::net::SocketAddr::new(ip, target_port)]
+        } else {
             let dns_budget = Duration::from_secs(timeout_secs.min(5));
-            match resolver_fn(clean_host, 443, dns_budget) {
+            match resolver_fn(clean_host, target_port, dns_budget) {
                 Some(addrs) if !addrs.is_empty() => {
                     if addrs.iter().any(|sa| is_forbidden_preview_ip(sa.ip())) {
                         return Err(format!("SSRF_REJECTED_PRIVATE_IP: {host}"));
                     }
-                    builder = builder.resolve_to_addrs(clean_host, &addrs);
+                    addrs
                 }
                 _ => {
                     return Err(format!("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST: {host}"));
                 }
             }
+        };
+        if let Some(upstream_proxy_url) = effective_proxy_opt {
+            let (bridge, local_bridge_url) = IpPinnedConnectProxyGuard::spawn(
+                &upstream_proxy_url,
+                clean_host,
+                target_port,
+                &pinned_addrs,
+                timeout_secs,
+            )?;
+            let proxy = reqwest::Proxy::all(&local_bridge_url)
+                .map_err(|e| format!("INVALID_PROXY_URL ({local_bridge_url}): {e}"))?;
+            builder = builder.proxy(proxy).pool_max_idle_per_host(0);
+            proxy_bridge = Some(bridge);
+        } else if literal_ip.is_none() {
+            builder = builder.resolve_to_addrs(clean_host, &pinned_addrs);
         }
     }
     let client = builder
         .build()
         .map_err(|e| format!("SSRF_HTTP_CLIENT_INIT_FAILED: {e}"))?;
-    Ok((client, host, is_loopback_test))
+    Ok(GuardedHopClient {
+        client,
+        host,
+        _is_loopback_test: is_loopback_test,
+        _proxy_bridge: proxy_bridge,
+    })
 }
 
 fn execute_ssrf_guarded_request(
@@ -13960,7 +14607,7 @@ fn execute_ssrf_guarded_request_with_headers(
             let safe_err = redact_tile_url_secrets(&e.to_string());
             format!("{context_tag}_INVALID_URL ({safe_url}): {safe_err}")
         })?;
-        let (hop_client, host, _) = build_ssrf_guarded_hop_client(
+        let hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed,
             host_allowlist_fn,
@@ -13968,14 +14615,14 @@ fn execute_ssrf_guarded_request_with_headers(
             timeout_secs,
             None,
         )?;
-        let mut rb = hop_client.request(method.clone(), parsed.clone());
+        let mut rb = hop.client.request(method.clone(), parsed.clone());
         if let Some(tok) = bearer_token {
-            if host.eq_ignore_ascii_case(&initial_host) {
+            if hop.host.eq_ignore_ascii_case(&initial_host) {
                 rb = rb.bearer_auth(tok);
             }
         }
         if let Some(hdrs) = custom_headers {
-            if host.eq_ignore_ascii_case(&initial_host) {
+            if hop.host.eq_ignore_ascii_case(&initial_host) {
                 for (name, val) in hdrs {
                     rb = rb.header(name, val.clone());
                 }
@@ -14067,7 +14714,7 @@ fn execute_ssrf_guarded_post_form(
 ) -> Result<reqwest::blocking::Response, String> {
     let parsed = reqwest::Url::parse(raw_url.trim())
         .map_err(|e| format!("{context_tag}_INVALID_URL ({raw_url}): {e}"))?;
-    let (client, _, _) = build_ssrf_guarded_hop_client(
+    let hop = build_ssrf_guarded_hop_client(
         app_data_dir,
         &parsed,
         host_allowlist_fn,
@@ -14075,7 +14722,7 @@ fn execute_ssrf_guarded_post_form(
         timeout_secs,
         None,
     )?;
-    client
+    hop.client
         .post(parsed)
         .form(form)
         .send()
@@ -14094,7 +14741,7 @@ fn execute_ssrf_guarded_post_json(
 ) -> Result<reqwest::blocking::Response, String> {
     let parsed = reqwest::Url::parse(raw_url.trim())
         .map_err(|e| format!("{context_tag}_INVALID_URL ({raw_url}): {e}"))?;
-    let (client, _, _) = build_ssrf_guarded_hop_client(
+    let hop = build_ssrf_guarded_hop_client(
         app_data_dir,
         &parsed,
         host_allowlist_fn,
@@ -14102,7 +14749,7 @@ fn execute_ssrf_guarded_post_json(
         timeout_secs,
         None,
     )?;
-    let mut rb = client.post(parsed).json(body);
+    let mut rb = hop.client.post(parsed).json(body);
     if let Some(tok) = bearer_token {
         rb = rb.bearer_auth(tok);
     }
@@ -14136,7 +14783,7 @@ fn execute_edl_manual_get(
     for _hop in 0..10 {
         let parsed_url = reqwest::Url::parse(&current_url)
             .map_err(|e| format!("INVALID_DATA_URL ({current_url}): {e}"))?;
-        let (hop_client, host, _) = build_ssrf_guarded_hop_client(
+        let hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed_url,
             Some(is_trusted_edl_or_science_host),
@@ -14144,6 +14791,7 @@ fn execute_edl_manual_get(
             1800,
             Some(cookie_jar.clone()),
         )?;
+        let host = hop.host.as_str();
 
         let is_presigned_s3 = current_url.contains("X-Amz-Signature=")
             || current_url.contains("x-amz-signature=")
@@ -14151,7 +14799,7 @@ fn execute_edl_manual_get(
         let is_edl_host = host == "urs.earthdata.nasa.gov";
         let is_nasa_or_asf = host.ends_with(".nasa.gov") || host.ends_with(".alaska.edu");
 
-        let mut rb = hop_client.get(parsed_url.clone());
+        let mut rb = hop.client.get(parsed_url.clone());
         if !is_presigned_s3 {
             if is_edl_host {
                 if let Some((ref u, ref p)) = auth.basic {
@@ -15858,7 +16506,7 @@ pub fn execute_open_geodata_query_with_progress(
                 && !(cfg!(debug_assertions)
                     && is_configured_debug_loopback_url(app_data_dir, &sample_tile_url))
             {
-                let (chk_client, _, _) = build_ssrf_guarded_hop_client(
+                let chk_hop = build_ssrf_guarded_hop_client(
                     app_data_dir,
                     &sample_parsed,
                     xyz_host_allowlist,
@@ -15866,7 +16514,7 @@ pub fn execute_open_geodata_query_with_progress(
                     15,
                     None,
                 )?;
-                drop(chk_client);
+                drop(chk_hop);
             }
 
             if is_search_or_preview {
@@ -16640,7 +17288,7 @@ pub fn execute_open_geodata_query_with_progress(
                             .detected_ext
                             .unwrap_or(ext)
                             .to_owned();
-                        let stem = format!("tile_z{z}_x{x}_y{y}");
+                        let stem = xyz_tile_stem(&canonical_source_tag, &variant_tag, z, x, y);
                         let mut final_tile_ext = tile_ext.clone();
                         let prj_path = out_dir.join(format!("{stem}.prj"));
                         if !is_direct_stream_pmtiles
@@ -17558,7 +18206,7 @@ pub fn execute_open_geodata_query_with_progress(
                                     insar_gis::encode_rgba_png_bytes(256, 256, &rgba, tile_has_alpha)
                                         .map_err(|e| format!("GCJ02_PNG_ENCODE_FAILED: {e}"))?;
 
-                                let stem = format!("tile_z{z}_x{tx}_y{ty}");
+                                let stem = xyz_tile_stem(&canonical_source_tag, &variant_tag, z, tx, ty);
                                 let img_name = format!("{stem}.png");
                                 let world_name = format!("{stem}.pgw");
                                 let prj_name = format!("{stem}.prj");
@@ -18499,7 +19147,7 @@ pub fn execute_open_geodata_query_with_progress(
                         drop(tile_bytes);
 
                         if write_sidecars {
-                            let stem = format!("tile_z{tile_z}_x{tile_x}_y{tile_y}");
+                            let stem = xyz_tile_stem(&canonical_source_tag, &variant_tag, *tile_z, *tile_x, *tile_y);
                             let tile_world_ext = match tile_ext.as_str() {
                                 "png" => "pgw",
                                 "webp" => "wld",
@@ -25213,6 +25861,14 @@ pub fn maybe_record_geodata_download_task_on_service(
                                             | "z"
                                             | "gz"
                                             | "bin"
+                                            | "pmtiles"
+                                            | "mbtiles"
+                                            | "vrt"
+                                            | "png"
+                                            | "jpg"
+                                            | "jpeg"
+                                            | "tar"
+                                            | "tgz"
                                     )
                                 }));
                         if looks_like_file {
@@ -36891,14 +37547,34 @@ files = [\n\
         if discover_native_gis_engine().is_discovered() {
             let preserve_dir = dir.join("out_preserve_existing");
             fs::create_dir_all(&preserve_dir).unwrap();
-            let existing_good = preserve_dir.join("tile_z10_x845_y416.jpg");
+            let bad_tpl = format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}");
+            let bad_src_tag = xyz_canonical_source_tag("custom", &bad_tpl, None);
+            let bad_bbox = [117.15, 31.80, 117.25, 31.88];
+            let bad_var_tag = xyz_variant_tag(
+                &bad_src_tag,
+                &[10],
+                "vrt",
+                bad_bbox,
+                false,
+                &[],
+                false,
+                "EPSG:3857",
+                "DEFLATE",
+                false,
+                None,
+                false,
+            );
+            let existing_good = preserve_dir.join(format!(
+                "{}.jpg",
+                xyz_tile_stem(&bad_src_tag, &bad_var_tag, 10, 845, 416)
+            ));
             let good_sentinel = b"EXISTING_GOOD_TILE_MUST_SURVIVE_CORRUPT_REDOWNLOAD";
             fs::write(&existing_good, good_sentinel).unwrap();
             let redl_err = execute_open_geodata_query(
                 &dir,
                 &OpenGeodataQueryRequest {
                     dataset: "xyz_satellite_tiles".to_owned(),
-                    code: Some(format!("http://{addr}/badjpeg/{{z}}/{{y}}/{{x}}")),
+                    code: Some(bad_tpl),
                     keyword: Some("custom:10:raw:vrt:DEFLATE".to_owned()),
                     bbox: Some([117.15, 31.80, 117.25, 31.88]),
                     output_path: Some(preserve_dir.to_string_lossy().to_string()),
@@ -39885,6 +40561,234 @@ files = [\n\
                 "expected parent dir for file path {f_name}"
             );
         }
+
+        // 8. Forged 38-byte 256x256 VP8L WebP (header-only prefix trees, truncated pixel stream)
+        //    and truncated-by-1-byte valid VP8L must BOTH be rejected by full RFC 9649 validator.
+        let forged_hex =
+            "524946461e000000574542505650384c120000002fffc03f003840c001020e10708080030400";
+        let forged_webp: Vec<u8> = (0..forged_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&forged_hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert!(
+            !is_valid_tile_image_bytes(&forged_webp),
+            "header-only 256x256 VP8L with missing pixel bitstream must fail validation"
+        );
+        // Construct a valid 1x1 VP8L WebP: transforms=0, cache=0, meta=0, 5 simple single-symbol trees:
+        // G=0 (4 bits: 1,0,0,0 -> 0b0001), R=0 (4 bits: 0b0001), B=0 (4 bits: 0b0001),
+        // A=255 (11 bits: 1,0,1, 0xFF -> 0b11111111_101 = 0x7FD), D=0 (4 bits: 0b0001).
+        // Bitstream (27 bits LSB-first): 0 + 0 + 0 + (1,0,0,0) + (1,0,0,0) + (1,0,0,0) + (1,0,1, 0xff) + (1,0,0,0)
+        // Bits [0..27): [0,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 1,0,1, 1,1,1,1,1,1,1,1, 1,0,0,0] = 30 bits -> 4 bytes:
+        // Byte 0: b7..b0 = 0,0,0,0,1,0,0,0 = 0x08
+        // Byte 1: b15..b8 = 1,0,0,0,1,0,0,0 = 0x88
+        // Byte 2: b23..b16 = 1,1,1,1,1,1,0,1 = 0xFD
+        // Byte 3: b29..b24 = 0,0,0,1,1,1 = 0x07 -> plus 2 zeros = 0x07
+        // Actually byte 0 = (b0..b7) = 0 + (b3=1) + 0*3 + (b7=1) = 0x88, byte 1 = b11=1, b15=1 = 0x88,
+        // byte 2: b16=0, b17=1, b18..b23=1 => 0b11111110 = 0xFE, byte 3: b24=1,b25=1,b26=1,b27=0,b28=0,b29=0 => 0x07
+        let valid_1x1_vp8l_chunk: [u8; 9] = [0x2F, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88, 0xFE, 0x07];
+        let mut valid_1x1_webp = Vec::new();
+        valid_1x1_webp.extend_from_slice(b"RIFF");
+        valid_1x1_webp.extend_from_slice(&22u32.to_le_bytes()); // 4 WEBP + 4 VP8L + 4 len + 9 data + 1 pad = 22
+        valid_1x1_webp.extend_from_slice(b"WEBP");
+        valid_1x1_webp.extend_from_slice(b"VP8L");
+        valid_1x1_webp.extend_from_slice(&(valid_1x1_vp8l_chunk.len() as u32).to_le_bytes());
+        valid_1x1_webp.extend_from_slice(&valid_1x1_vp8l_chunk);
+        valid_1x1_webp.push(0x00); // RIFF odd-chunk padding
+        assert!(
+            is_valid_tile_image_bytes(&valid_1x1_webp),
+            "valid 1x1 VP8L WebP must pass structural validator"
+        );
+        let mut trunc_vp8l = valid_1x1_webp.clone();
+        let trunc_len = valid_1x1_vp8l_chunk.len() - 1;
+        trunc_vp8l[4..8].copy_from_slice(&((12 + trunc_len) as u32).to_le_bytes());
+        trunc_vp8l[16..20].copy_from_slice(&(trunc_len as u32).to_le_bytes());
+        trunc_vp8l.truncate(20 + trunc_len);
+        assert!(
+            !is_valid_tile_image_bytes(&trunc_vp8l),
+            "1-byte truncated VP8L WebP must fail validation"
+        );
+
+        // 9. Variant VRT & tile isolation: exporting two distinct variants into the same output dir
+        //    must produce separate VRTs AND non-colliding tile filenames on disk.
+        let one_px_png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let tile_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tile_addr = tile_srv.local_addr().unwrap();
+        let tile_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tile_stop_bg = std::sync::Arc::clone(&tile_stop);
+        let tile_png_bg = one_px_png_bytes.clone();
+        tile_srv.set_nonblocking(true).unwrap();
+        let tile_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            while !tile_stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match tile_srv.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut b = [0u8; 1024];
+                        let _ = s.read(&mut b);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            tile_png_bg.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&tile_png_bg);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let vrt_iso_root = root.join("vrt_iso");
+        fs::create_dir_all(&vrt_iso_root).unwrap();
+        fs::write(
+            vrt_iso_root.join("network-settings.json"),
+            format!(
+                r#"{{"mode":"direct","test_loopback":true,"mpc_test_base_url":"http://{tile_addr}"}}"#
+            ),
+        )
+        .unwrap();
+        let vrt_out_dir = vrt_iso_root.join("shared_out");
+        let tpl = format!("http://{tile_addr}/tiles/{{z}}/{{y}}/{{x}}.png");
+        let res_var_a = execute_open_geodata_query(
+            &vrt_iso_root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(tpl.clone()),
+                keyword: Some("custom:10:raw:vrt:DEFLATE".to_owned()),
+                bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                output_path: Some(vrt_out_dir.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("variant A export ok");
+        let res_var_b = execute_open_geodata_query(
+            &vrt_iso_root,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(tpl),
+                keyword: Some("custom:10:raw:vrt:NONE".to_owned()),
+                bbox: Some([117.15, 31.80, 117.25, 31.88]),
+                output_path: Some(vrt_out_dir.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("variant B export ok");
+        tile_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = tile_handle.join();
+        let vrt_a_path = PathBuf::from(res_var_a["mosaic_vrt_path"].as_str().unwrap());
+        let vrt_b_path = PathBuf::from(res_var_b["mosaic_vrt_path"].as_str().unwrap());
+        assert_ne!(vrt_a_path, vrt_b_path);
+        assert!(vrt_a_path.is_file() && vrt_b_path.is_file());
+        let vrt_a_xml = fs::read_to_string(&vrt_a_path).unwrap();
+        let vrt_b_xml = fs::read_to_string(&vrt_b_path).unwrap();
+        let tile_a_name = res_var_a["tiles"][0]["file_path"]
+            .as_str()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .unwrap()
+            .to_owned();
+        let tile_b_name = res_var_b["tiles"][0]["file_path"]
+            .as_str()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .unwrap()
+            .to_owned();
+        assert_ne!(tile_a_name, tile_b_name);
+        assert!(vrt_a_xml.contains(&tile_a_name));
+        assert!(vrt_b_xml.contains(&tile_b_name));
+        assert!(vrt_out_dir.join(&tile_a_name).is_file());
+        assert!(vrt_out_dir.join(&tile_b_name).is_file());
+
+        // 10. IP-pinned HTTP CONNECT proxy bridge sends pinned IP literal (never target hostname)
+        //     to upstream HTTP proxy, and socks5 proxy scheme fails closed upfront.
+        let socks_dir = root.join("proxy_socks5");
+        fs::create_dir_all(&socks_dir).unwrap();
+        fs::write(
+            socks_dir.join("network-settings.json"),
+            r#"{"proxy_enabled":true,"proxy_url":"socks5://127.0.0.1:1080"}"#,
+        )
+        .unwrap();
+        let wayback_url = reqwest::Url::parse(
+            "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/1/0/0/0",
+        )
+        .unwrap();
+        let socks_err = match build_ssrf_guarded_hop_client_with_resolver(
+            &socks_dir,
+            &wayback_url,
+            Some(is_trusted_builtin_geodata_host),
+            false,
+            15,
+            None,
+            |_, port, _| {
+                Some(vec![SocketAddr::new(
+                    "93.184.216.34".parse().unwrap(),
+                    port,
+                )])
+            },
+        ) {
+            Ok(_) => {
+                panic!("socks5 proxy must fail closed since CONNECT IP-pinning requires http://")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            socks_err.contains("SSRF_REJECTED_UNPINNABLE_PROXY_SCHEME"),
+            "got: {socks_err}"
+        );
+
+        let captured_connect = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_connect_srv = std::sync::Arc::clone(&captured_connect);
+        let mock_up_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_up_addr = mock_up_proxy.local_addr().unwrap();
+        let mock_up_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            if let Ok((mut s, _)) = mock_up_proxy.accept() {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                *captured_connect_srv.lock().unwrap() = txt;
+                let _ = s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let http_proxy_dir = root.join("proxy_ip_pin");
+        fs::create_dir_all(&http_proxy_dir).unwrap();
+        fs::write(
+            http_proxy_dir.join("network-settings.json"),
+            format!(r#"{{"proxy_enabled":true,"proxy_url":"http://{mock_up_addr}"}}"#),
+        )
+        .unwrap();
+        let pinned_hop = build_ssrf_guarded_hop_client_with_resolver(
+            &http_proxy_dir,
+            &wayback_url,
+            Some(is_trusted_builtin_geodata_host),
+            false,
+            10,
+            None,
+            |_, port, _| {
+                Some(vec![SocketAddr::new(
+                    "93.184.216.34".parse().unwrap(),
+                    port,
+                )])
+            },
+        )
+        .expect("IP-pinned HTTP CONNECT proxy client builds");
+        let _ = pinned_hop.client.get(wayback_url.clone()).send();
+        drop(pinned_hop);
+        let _ = mock_up_handle.join();
+        let connect_wire = captured_connect.lock().unwrap().clone();
+        assert!(
+            connect_wire.starts_with("CONNECT 93.184.216.34:443 HTTP/1.1"),
+            "upstream proxy must receive pinned IP literal, got: {connect_wire}"
+        );
+        assert!(
+            !connect_wire.contains("wayback.maptiles.arcgis.com"),
+            "upstream proxy must never receive unpinned destination hostname, got: {connect_wire}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

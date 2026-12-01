@@ -2768,6 +2768,11 @@ function WorkbenchMapComponent({
   const activeLocalPmTiles =
     localPmTiles !== undefined ? localPmTiles : uncontrolledLocalPmTiles;
   const lastControlledPmTilesIdRef = useRef<string | null>(null);
+  const pmTilesInspectGenRef = useRef(0);
+
+  useEffect(() => {
+    pmTilesInspectGenRef.current += 1;
+  }, [localPmTiles]);
 
   const hasLocalPmTilesSupport = useMemo(() => {
     try {
@@ -2778,7 +2783,10 @@ function WorkbenchMapComponent({
   }, []);
 
   const updateActiveLocalPmTiles = useCallback(
-    (next: LocalPmTilesInfo | null) => {
+    (next: LocalPmTilesInfo | null, bumpGen = true) => {
+      if (bumpGen) {
+        pmTilesInspectGenRef.current += 1;
+      }
       if (localPmTiles === undefined) {
         setUncontrolledLocalPmTiles(next);
       }
@@ -3645,19 +3653,24 @@ function WorkbenchMapComponent({
       }
       const inspectFn = bridge?.application?.inspectLocalPmTiles;
       if (typeof inspectFn !== "function") return;
+      const myGen = (pmTilesInspectGenRef.current += 1);
       setVectorImportBusy(true);
       try {
         const info = await inspectFn(trimmed);
+        if (pmTilesInspectGenRef.current !== myGen) return;
         if (info && info.archive_id) {
           setVectorDropError(null);
-          updateActiveLocalPmTiles(info);
+          updateActiveLocalPmTiles(info, false);
           flyToLocalPmTilesBounds(info, mapApi, providerCrs);
         }
       } catch (err) {
+        if (pmTilesInspectGenRef.current !== myGen) return;
         const msg = err instanceof Error ? err.message : String(err);
         setVectorDropError(t("panels.map.localPmTilesLoadFailed", { error: msg }));
       } finally {
-        setVectorImportBusy(false);
+        if (pmTilesInspectGenRef.current === myGen) {
+          setVectorImportBusy(false);
+        }
       }
     },
     [flyToLocalPmTilesBounds, mapApi, providerCrs, t, updateActiveLocalPmTiles],

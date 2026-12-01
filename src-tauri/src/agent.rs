@@ -74,8 +74,11 @@ impl DesktopGeeAgentService {
                     "error": "AGENT_APPROVAL_REQUIRED: 缺少已持久化的用户/模式审批凭据，已阻止执行副作用扩展工具",
                 }))
             })?;
+        let now = insar_agent::session::rfc3339(std::time::SystemTime::now());
         match self.with_store(|store| {
-            insar_agent::executor::verify_persisted_extension_approval(store, plan_id, tool_id)
+            insar_agent::executor::verify_persisted_extension_approval(
+                store, plan_id, tool_id, input, &now,
+            )
         }) {
             Ok(Ok(())) => {
                 let mut clean = input.clone();
@@ -4981,20 +4984,34 @@ mod tests {
         }
     }
 
-    fn approve_test_extension_call(
+    fn approve_test_extension_call_with_expiry(
         svc: &DesktopGeeAgentService,
         tool_id: &str,
         mut input: Value,
+        expires_at: &str,
     ) -> Value {
         static TEST_PLAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = TEST_PLAN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let plan_id = format!("test-ext-plan-{}-{seq}", std::process::id());
+        let snapshot = json!({
+            "source": tool_id,
+            "range": "test",
+            "estimated_bytes": 0,
+            "output_dir": "default"
+        });
+        let input_sha256 =
+            insar_agent::executor::extension_input_sha256(&input).expect("input sha256");
         let intent = json!({
-            "steps": [{ "tool_id": tool_id, "input": input.clone() }],
-            "card_snapshot": { "source": tool_id, "range": "test", "estimated_bytes": 0, "output_dir": "default" }
+            "steps": [{
+                "tool_id": tool_id,
+                "input": input.clone(),
+                "input_sha256": input_sha256,
+            }],
+            "card_snapshot": snapshot.clone(),
         });
         let canonical = insar_agent::plan::canonical_json(&intent).expect("canonical intent");
         let plan_hash = insar_agent::plan::plan_hash(&intent).expect("plan hash");
+        let snapshot_json = serde_json::to_string(&snapshot).expect("snapshot json");
         svc.with_store(|store| {
             let rev = insar_agent::plan::plan_revision(store, &intent).expect("rev");
             let now = "2026-12-01T00:00:00Z".to_owned();
@@ -5008,14 +5025,14 @@ mod tests {
                 plan_hash: plan_hash.clone(),
                 max_tier: 2,
                 status: "proposed".into(),
-                expires_at: "2099-01-01T00:00:00Z".into(),
+                expires_at: expires_at.to_owned(),
                 store_revision_seen: rev,
             };
             let approval = insar_agent::AgentApprovalRow {
                 approval_id: format!("appr-{plan_id}"),
                 plan_id: plan_id.clone(),
                 plan_hash_seen: plan_hash,
-                snapshot_json: "{}".into(),
+                snapshot_json,
                 decision: "approved".into(),
                 decided_at: now.clone(),
                 decided_via: "desktop_card".into(),
@@ -5031,6 +5048,14 @@ mod tests {
             obj.insert("_eostage_approval_plan_id".into(), Value::String(plan_id));
         }
         input
+    }
+
+    fn approve_test_extension_call(
+        svc: &DesktopGeeAgentService,
+        tool_id: &str,
+        input: Value,
+    ) -> Value {
+        approve_test_extension_call_with_expiry(svc, tool_id, input, "2099-01-01T00:00:00Z")
     }
 
     fn save(id: &str, reasoning_mode: Option<ReasoningMode>) -> AgentChannelSave {
@@ -9023,6 +9048,50 @@ data: [DONE]
             .as_str()
             .unwrap_or("")
             .contains("AGENT_APPROVAL_REQUIRED"));
+
+        // Argument tampering on an otherwise approved plan_id must fail closed
+        let mut tampered_gv = approve_test_extension_call(
+            &svc,
+            "geo_vector_prepare",
+            json!({ "job_id": "gv-orig", "gis_output_name": "study.tif", "target_type": "buildings" }),
+        );
+        tampered_gv["gis_output_name"] = json!("other_secret.tif");
+        let tampered_res = svc
+            .application_call_extension_tool("geo_vector_prepare", &tampered_gv)
+            .expect("handled")
+            .expect("envelope");
+        assert_eq!(tampered_res["ok"], false);
+        assert!(tampered_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AGENT_APPROVAL_REQUIRED"));
+
+        // Expired extension approval plan must fail closed and transition plan to expired
+        let expired_gv = approve_test_extension_call_with_expiry(
+            &svc,
+            "geo_vector_prepare",
+            json!({ "job_id": "gv-expired", "gis_output_name": "study.tif", "target_type": "buildings" }),
+            "2026-12-01T00:00:01Z",
+        );
+        let expired_plan_id = expired_gv["_eostage_approval_plan_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let expired_res = svc
+            .application_call_extension_tool("geo_vector_prepare", &expired_gv)
+            .expect("handled")
+            .expect("envelope");
+        assert_eq!(expired_res["ok"], false);
+        assert!(expired_res["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AGENT_APPROVAL_REQUIRED"));
+        let stored_after = svc
+            .with_store(|s| s.agent_plan(&expired_plan_id))
+            .expect("store ok")
+            .expect("row ok")
+            .expect("plan present");
+        assert_eq!(stored_after.status, "expired");
 
         assert!(!root.join("geo_vector_jobs").exists());
         assert!(!root.join("gis_outputs").exists());
