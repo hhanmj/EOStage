@@ -3555,7 +3555,7 @@ struct PinnedBatchEntry {
 fn rollback_batch_after_error(
     entries: &[(PathBuf, PathBuf)],
     backups: &[(usize, PathBuf, std::ffi::OsString)],
-    committed: &[usize],
+    committed: &[(usize, Option<(u64, u64)>)],
     staging_dir: &mut TileStagingDirGuard,
     #[cfg(unix)] pinned_entries: &[PinnedBatchEntry],
     #[cfg(test)] test_fault: Option<BatchPublishTestFault>,
@@ -3565,8 +3565,33 @@ fn rollback_batch_after_error(
     let mut unrestored_backups: Vec<PathBuf> = Vec::new();
     let mut restored_indices: HashSet<usize> = HashSet::new();
 
-    for &c_idx in committed.iter().rev() {
+    for &(c_idx, expected_dev_ino) in committed.iter().rev() {
+        #[cfg(unix)]
+        let still_owns_committed = {
+            let pe = &pinned_entries[c_idx];
+            match (
+                expected_dev_ino,
+                unix_dir_io::fstatat_nofollow(pe.dst_fd, &pe.dst_name),
+            ) {
+                (Some((exp_dev, exp_ino)), Ok(Some(cur_st))) => {
+                    (cur_st.st_dev as u64, cur_st.st_ino as u64) == (exp_dev, exp_ino)
+                }
+                _ => false,
+            }
+        };
+        #[cfg(not(unix))]
+        let still_owns_committed = {
+            let _ = expected_dev_ino;
+            true
+        };
+
         if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx) {
+            if !still_owns_committed {
+                // Concurrent external modification/removal occurred after our commit: do NOT clobber
+                // the destination; preserve our backup durably on disk instead.
+                unrestored_backups.push(b_path.clone());
+                continue;
+            }
             let restore_res = restore_backup_entry(
                 #[cfg(test)]
                 test_fault,
@@ -3585,7 +3610,7 @@ fn rollback_batch_after_error(
             } else {
                 unrestored_backups.push(b_path.clone());
             }
-        } else {
+        } else if still_owns_committed {
             #[cfg(unix)]
             {
                 let pe = &pinned_entries[c_idx];
@@ -3599,7 +3624,7 @@ fn rollback_batch_after_error(
     }
 
     for (b_idx, b_path, b_name_os) in backups.iter().rev() {
-        if !committed.contains(b_idx) && !restored_indices.contains(b_idx) {
+        if !committed.iter().any(|(ci, _)| ci == b_idx) && !restored_indices.contains(b_idx) {
             let restore_res = restore_backup_entry(
                 #[cfg(test)]
                 test_fault,
@@ -3832,8 +3857,19 @@ fn publish_file_batch_atomically_impl(
         }
     }
 
-    let mut committed: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut committed: Vec<(usize, Option<(u64, u64)>)> = Vec::with_capacity(entries.len());
     for (idx, (_staged_src, _target_dst)) in entries.iter().enumerate() {
+        #[cfg(unix)]
+        let staged_dev_ino = {
+            let pe = &pinned_entries[idx];
+            unix_dir_io::fstatat_nofollow(pe.src_fd, &pe.src_name)
+                .ok()
+                .flatten()
+                .map(|st| (st.st_dev as u64, st.st_ino as u64))
+        };
+        #[cfg(not(unix))]
+        let staged_dev_ino: Option<(u64, u64)> = None;
+
         let publish_res = {
             #[cfg(unix)]
             {
@@ -3862,7 +3898,7 @@ fn publish_file_batch_atomically_impl(
                 "原子发布失败且部分原文件回滚恢复失败，已保留原文件备份于",
             ));
         }
-        committed.push(idx);
+        committed.push((idx, staged_dev_ino));
     }
 
     for (_, b_path, b_name_os) in backups {
@@ -4569,7 +4605,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
         }
 
         let out_bands: c_int = if has_alpha { 4 } else { 3 };
-        const MAX_VSIMEM_MOSAIC_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+        const MAX_VSIMEM_MOSAIC_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
         let uncompressed_bytes = u64::try_from(out_w)
             .ok()
             .and_then(|w| w.checked_mul(u64::try_from(out_h).ok()?))
@@ -4577,7 +4613,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
         if uncompressed_bytes.is_none_or(|b| b > MAX_VSIMEM_MOSAIC_UNCOMPRESSED_BYTES) {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
-                "拼接栅格未压缩尺寸超过内存安全上限 (1 GiB)",
+                "拼接栅格未压缩尺寸超过内存安全上限 (256 MiB)",
             ));
         }
         let mut compression_adjusted_for_alpha = false;
@@ -4780,6 +4816,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 std::ptr::null_mut(),
             );
             drop(out_guard);
+            // Free the base `/vsimem/` GeoTIFF immediately once COG Copy finishes.
+            let _ = vsi_unlink(base_vsi_c.as_ptr());
             if cog_ds.is_null() {
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
@@ -4836,8 +4874,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 };
 
                 let mut _rgb_staging_guard_opt: Option<GdalDatasetGuard> = None;
+                let mut rgb_vsi_c_opt: Option<CString> = None;
                 let source_for_copy = if out_bands == 4 && drv_str == "JPEG" {
                     let rgb_vsi_c = alloc_vsi_path("jpeg_rgb.tif")?;
+                    rgb_vsi_c_opt = Some(rgb_vsi_c.clone());
                     let rgb_opts = [
                         CString::new("BIGTIFF=IF_SAFER").unwrap(),
                         CString::new("TILED=YES").unwrap(),
@@ -5033,6 +5073,9 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 flush(copy_guard.raw());
                 drop(copy_guard);
                 drop(_rgb_staging_guard_opt);
+                if let Some(rgb_c) = rgb_vsi_c_opt {
+                    let _ = vsi_unlink(rgb_c.as_ptr());
+                }
                 extra_vsi_info = Some((
                     drv_str,
                     extra_vsi_c,
