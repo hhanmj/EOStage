@@ -96,6 +96,7 @@ export const HIDDEN_SOURCE_IDS: ReadonlySet<string> = new Set([
   "science.ers-1-2.sar.v1",
   "science.radarsat-1.sar.v1",
   "science.jers-1.sar.v1",
+  "science.dlr.enmap.l2a.v1",
 ]);
 
 export function sourceOptions(

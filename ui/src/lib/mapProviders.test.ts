@@ -137,5 +137,7 @@ test("the built-in Tianditu credential is available while a user override wins",
   assert.equal(hasEffectiveTiandituToken(""), true);
   assert.ok(builtIn.length > 20);
   assert.equal(effectiveTiandituToken("  owner-override  "), "owner-override");
+  assert.equal(effectiveTiandituToken("tk_first, tk_second\ntk_third"), "tk_first");
+  assert.equal(effectiveTiandituToken(" ; \n tk_semi "), "tk_semi");
   assert.notEqual(builtIn, "owner-override");
 });

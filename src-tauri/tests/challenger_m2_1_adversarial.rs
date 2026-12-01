@@ -219,6 +219,12 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
     assert!(res.is_err(), "empty project_id must be rejected");
@@ -255,6 +261,12 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
     assert!(res_ws.is_err());
@@ -284,6 +296,12 @@ fn test_credentials_empty_project_id_rejected_gracefully() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
     assert!(res_ver.is_err());
@@ -335,6 +353,12 @@ fn test_credentials_broken_json_and_missing_keys_handled_without_panic() {
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         );
         assert!(res.is_err(), "Payload '{bad}' must fail");
@@ -370,6 +394,12 @@ fn test_credentials_broken_json_and_missing_keys_handled_without_panic() {
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         );
         assert!(res.is_err());
@@ -418,6 +448,12 @@ fn test_credentials_corrupt_rsa_key_fails_gracefully_with_no_file_leaks() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
 
@@ -501,6 +537,12 @@ fn test_credentials_oauth_http_errors_handled_gracefully() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
     let _ = server.join();
@@ -551,6 +593,12 @@ fn test_tile_generation_zoom_bounds_clamp_without_overflow() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
 
         // Must clamp zoom into [1, 21] without bitshift overflow (1u64 << z) or crash
@@ -587,6 +635,12 @@ fn test_tile_generation_zoom_bounds_clamp_without_overflow() {
         gee_params: None,
         aoi_geojson: None,
         zooms: None,
+        clip_to_aoi: None,
+        max_qps: None,
+        resume: None,
+        output_crs: None,
+        overlay_source: None,
+        custom_headers: None,
     };
     let tile_res =
         execute_open_geodata_query(&dir, &tile_req).expect("gee_map_tiles with wide range");
@@ -637,6 +691,12 @@ fn test_tile_generation_inverted_and_degenerate_bbox_normalized() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
 
         let res = execute_open_geodata_query(&dir, &req);
@@ -648,8 +708,8 @@ fn test_tile_generation_inverted_and_degenerate_bbox_normalized() {
         );
     }
 
-    // 2. gee_catalog Route 1 with inverted bbox
-    let gee_req = OpenGeodataQueryRequest {
+    // 2. gee_catalog Route 1 rejects inverted bbox upfront and accepts valid bbox
+    let bad_gee_req = OpenGeodataQueryRequest {
         dataset: "gee_catalog".to_owned(),
         code: Some("ESA/WorldCover/v200".to_owned()),
         keyword: Some("ESA/WorldCover/v200".to_owned()),
@@ -670,9 +730,22 @@ fn test_tile_generation_inverted_and_degenerate_bbox_normalized() {
         gee_params: None,
         aoi_geojson: None,
         zooms: None,
+        clip_to_aoi: None,
+        max_qps: None,
+        resume: None,
+        output_crs: None,
+        overlay_source: None,
+        custom_headers: None,
     };
-    let gee_res =
-        execute_open_geodata_query(&dir, &gee_req).expect("gee_catalog with inverted bbox");
+    let bad_gee_err = execute_open_geodata_query(&dir, &bad_gee_req)
+        .expect_err("gee_catalog with inverted bbox must reject upfront");
+    assert!(bad_gee_err.contains("INVALID_BBOX"), "{bad_gee_err}");
+
+    let gee_req = OpenGeodataQueryRequest {
+        bbox: Some([117.0, 31.0, 118.0, 32.0]),
+        ..bad_gee_req
+    };
+    let gee_res = execute_open_geodata_query(&dir, &gee_req).expect("gee_catalog with valid bbox");
     assert_eq!(gee_res["ok"], true);
     assert_eq!(gee_res["route_mode"], "cloud_native_direct");
 
@@ -707,6 +780,12 @@ fn test_tile_generation_empty_and_whitespace_asset_ids_fallback_safely() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res = execute_open_geodata_query(&dir, &req).expect("fallback on empty asset id");
         assert_eq!(res["ok"], true);
@@ -739,6 +818,12 @@ fn test_tile_generation_empty_and_whitespace_asset_ids_fallback_safely() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         };
         let res =
             execute_open_geodata_query(&dir, &req).expect("fallback on empty catalog asset id");
@@ -783,6 +868,12 @@ fn test_geotiff_magic_byte_rejection_of_html_and_corrupt_payloads() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     )
     .expect("seed oauth token in isolated vault");
@@ -878,6 +969,12 @@ fn test_geotiff_magic_byte_rejection_of_html_and_corrupt_payloads() {
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         );
         let _ = server.join();
@@ -939,21 +1036,66 @@ fn test_geotiff_valid_headers_accepted_both_little_and_big_endian() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     )
     .expect("seed oauth token in isolated vault");
 
+    let minimal_valid_tiff = |little_endian: bool| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(66);
+        let push_u16 = |out: &mut Vec<u8>, v: u16| {
+            if little_endian {
+                out.extend_from_slice(&v.to_le_bytes());
+            } else {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let push_u32 = |out: &mut Vec<u8>, v: u32| {
+            if little_endian {
+                out.extend_from_slice(&v.to_le_bytes());
+            } else {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        if little_endian {
+            buf.extend_from_slice(b"II*\0");
+        } else {
+            buf.extend_from_slice(b"MM\0*");
+        }
+        push_u32(&mut buf, 8); // IFD0 offset
+        push_u16(&mut buf, 4); // 4 entries: 256, 257, 273, 279 (8 + 2 + 4*12 + 4 = 62)
+                               // Tag 256 (ImageWidth), LONG (4), count 1, value 2
+        push_u16(&mut buf, 256);
+        push_u16(&mut buf, 4);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 2);
+        // Tag 257 (ImageLength), LONG (4), count 1, value 2
+        push_u16(&mut buf, 257);
+        push_u16(&mut buf, 4);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 2);
+        // Tag 273 (StripOffsets), LONG (4), count 1, offset 62
+        push_u16(&mut buf, 273);
+        push_u16(&mut buf, 4);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 62);
+        // Tag 279 (StripByteCounts), LONG (4), count 1, len 4
+        push_u16(&mut buf, 279);
+        push_u16(&mut buf, 4);
+        push_u32(&mut buf, 1);
+        push_u32(&mut buf, 4);
+        push_u32(&mut buf, 0); // next IFD = 0
+        buf.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        buf
+    };
     let valid_headers = [
-        (
-            "little-endian TIFF",
-            b"II*\0\x08\0\0\0\xaa\xbb\xcc\xdd".to_vec(),
-            "49492a00",
-        ),
-        (
-            "big-endian TIFF",
-            b"MM\0*\0\0\0\x08\x11\x22\x33\x44".to_vec(),
-            "4d4d002a",
-        ),
+        ("little-endian TIFF", minimal_valid_tiff(true), "49492a00"),
+        ("big-endian TIFF", minimal_valid_tiff(false), "4d4d002a"),
     ];
 
     for (idx, (name, payload, expected_magic)) in valid_headers.into_iter().enumerate() {
@@ -1006,6 +1148,12 @@ fn test_geotiff_valid_headers_accepted_both_little_and_big_endian() {
                 gee_params: None,
                 aoi_geojson: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             },
         );
         let _ = server.join();

@@ -26,7 +26,16 @@ import {
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
-import { useWorkbenchMapPreview } from "../../hooks/useWorkbenchMapPreview";
+import {
+  canSceneShowMapPreview,
+  useWorkbenchMapPreview,
+} from "../../hooks/useWorkbenchMapPreview";
+import { useSceneSwipeComparison } from "../../hooks/useSceneSwipeComparison";
+import {
+  buildWaybackTimelineItems,
+} from "@/lib/mapTimelineLogic";
+import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./WaybackPanel";
+import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
 import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
@@ -38,6 +47,7 @@ import type {
   RuntimeComponentPromptReason,
 } from "@/lib/runtimeComponentRequirement";
 import type { SceneRow, Bbox } from "@/lib/bridge";
+import type { LocalPmTilesInfo } from "@/lib/desktopShellBridge";
 import type {
   SourceDescriptor,
   SourceView,
@@ -61,18 +71,23 @@ import {
 import {
   sortScenes,
   nextSort,
-  DEFAULT_SORT_STATE,
   type SortState,
   type TaskOutcomeNotice,
   selectableIds,
   headerCheckState,
   checkedSummary,
-  sortKeysFor,
   allMatchSummary,
   checkStateInScope,
   isRowCheckedInScope,
 } from "@/shell/api/resultListLogic";
-import { extractCloudCover } from "@/shell/api/rowProjection";
+import {
+  applyResultQuickFilter,
+  defaultSortForDomain,
+  resolveEffectiveSortState,
+  resolveResultListCapabilities,
+  resolveResultListDomain,
+  type ResultQuickFilterId,
+} from "@/shell/api/resultListContract";
 import {
   mapPanelMode,
   showMapButton,
@@ -260,6 +275,8 @@ export interface ManualWorkbenchProps {
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
+  localPmTiles?: LocalPmTilesInfo | null;
+  onLocalPmTilesChange?: (info: LocalPmTilesInfo | null) => void;
 
   // 辅助组件浮层
   inlineLoginError?: TypedError | null;
@@ -274,7 +291,11 @@ export interface ManualWorkbenchProps {
   hideMultiProviderSelector?: boolean;
   onConditionRemoved?: (removedId: string) => void;
   onSyncGeeResults?: (payload: GeeSyncedResultsPayload) => void;
+  onSyncWaybackResults?: (payload: WaybackSyncedResultsPayload) => void;
   onPreviewGeeScene?: (scene: SceneRow) => void;
+  onPreviewWaybackScene?: (scene: SceneRow) => void;
+  waybackPreviewActive?: boolean;
+  onWaybackPreviewActiveChange?: (active: boolean) => void;
   gacosBatchStatuses?: ReadonlyMap<number, GacosBatchSubmitState>;
   selectedGacosBatchIndices?: readonly number[] | null;
   onToggleGacosBatchIndex?: (batchIndex: number) => void;
@@ -405,6 +426,8 @@ export function ManualWorkbench({
   onOpenTileDownloadWorkbench,
   geodataRasterOverlay = null,
   onPreviewWaybackOverlay,
+  localPmTiles = null,
+  onLocalPmTilesChange,
   inlineLoginError,
   onCloseInlineLogin,
   onSuccessInlineLogin,
@@ -417,7 +440,11 @@ export function ManualWorkbench({
   hideMultiProviderSelector = false,
   onConditionRemoved,
   onSyncGeeResults,
+  onSyncWaybackResults,
   onPreviewGeeScene,
+  onPreviewWaybackScene,
+  waybackPreviewActive = false,
+  onWaybackPreviewActiveChange,
   gacosBatchStatuses,
   selectedGacosBatchIndices,
   onToggleGacosBatchIndex,
@@ -468,7 +495,9 @@ export function ManualWorkbench({
     activeResourceId === "orbit.copernicus.pod.v1";
 
   // 排序与分页状态
-  const [sortState, setSortState] = useState<SortState>(DEFAULT_SORT_STATE);
+  const [sortState, setSortState] = useState<SortState>(() =>
+    defaultSortForDomain(resolveResultListDomain(activeResourceId, null, scientificMode))
+  );
   const [columns, setColumns] = useState(readManualColumnState);
   const [overlayOpen, setOverlayOpen] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() =>
@@ -584,9 +613,18 @@ export function ManualWorkbench({
     }
   }, [containerWidth, scenes.length, isSearching, activeResourceId]);
 
-  // 切换至互联网地图瓦片下载（无需右侧逐景检索清单）时自动临时收纳右侧结果栏，切离其他影像源时自动恢复
+  const [waybackTimelineCtx, setWaybackTimelineCtx] = useState<WaybackTimelineContext | null>(null);
+
+  // 切换至非 Wayback 静态 XYZ 底图（无需右侧逐景检索清单）时临时收纳右侧结果栏；
+  // 当切换至 Esri Wayback 或离场切换其他影像源时保持结果栏展开以便查看全部/当地变更期次
   React.useEffect(() => {
     if (activeResourceId === "auxiliary.xyz-tiles.v1") {
+      const hasWaybackRows = scenes.some((s) => s.scene_id.startsWith("wayback::"));
+      if (hasWaybackRows || waybackTimelineCtx) {
+        autoCollapsedResultsForXyzRef.current = false;
+        setColumns((current) => expandManualColumn(current, "results"));
+        return;
+      }
       setColumns((current) => {
         if (current.collapsed.results) return current;
         autoCollapsedResultsForXyzRef.current = true;
@@ -596,7 +634,7 @@ export function ManualWorkbench({
       autoCollapsedResultsForXyzRef.current = false;
       setColumns((current) => expandManualColumn(current, "results"));
     }
-  }, [activeResourceId]);
+  }, [activeResourceId, scenes, waybackTimelineCtx]);
 
   const handleWrappedTriggerSearch = useCallback(() => {
     const isNarrow = containerWidth > 0 && containerWidth < NARROW_WORKBENCH_THRESHOLD;
@@ -610,6 +648,12 @@ export function ManualWorkbench({
     expandColumn("results");
     onSyncGeeResults?.(payload);
   }, [expandColumn, onSyncGeeResults]);
+
+  const handleSyncedWaybackResults = useCallback((payload: WaybackSyncedResultsPayload) => {
+    autoCollapsedResultsForXyzRef.current = false;
+    expandColumn("results");
+    onSyncWaybackResults?.(payload);
+  }, [expandColumn, onSyncWaybackResults]);
 
   const prevSearchingRef = React.useRef(searching);
   React.useEffect(() => {
@@ -907,33 +951,70 @@ export function ManualWorkbench({
     () => isSourceSearchOnly(activeResourceId),
     [activeResourceId]
   );
-  const hasCloud = useMemo(
-    () => scenes.some((s) => extractCloudCover(s) !== null),
-    [scenes]
+  const resultListCapabilities = useMemo(
+    () =>
+      resolveResultListCapabilities({
+        resourceId: activeResourceId,
+        sourceFamily: activeSourceFamily,
+        scientificMode,
+        scenes,
+      }),
+    [activeResourceId, activeSourceFamily, scientificMode, scenes, locale]
   );
-  const availableSortKeys = useMemo(
-    () => sortKeysFor(activeSourceFamily === "optical" ? "optical" : "sar", hasCloud),
-    [activeSourceFamily, hasCloud, locale]
+  const { supportsStackGrouping, defaultSort, sortKeys: availableSortKeys, quickFilters } = resultListCapabilities;
+  const [resultQuickFilter, setResultQuickFilter] = useState<ResultQuickFilterId>("all");
+  const prevSortDomainRef = React.useRef(resultListCapabilities.domain);
+
+  React.useEffect(() => {
+    if (prevSortDomainRef.current !== resultListCapabilities.domain) {
+      prevSortDomainRef.current = resultListCapabilities.domain;
+      setSortState(defaultSort);
+    }
+  }, [resultListCapabilities.domain, defaultSort]);
+
+  React.useEffect(() => {
+    setResultQuickFilter("all");
+  }, [activeResourceId, shownBatchId]);
+
+  const activeQuickFilter: ResultQuickFilterId =
+    resultQuickFilter !== "all" && quickFilters.some((f) => f.id === resultQuickFilter)
+      ? resultQuickFilter
+      : "all";
+
+  const filteredScenes = useMemo(
+    () => applyResultQuickFilter(scenes, activeQuickFilter),
+    [scenes, activeQuickFilter]
   );
 
   // 客户端排序与分页
-  const effectiveSortKey = availableSortKeys.some((k) => k.key === sortState.key)
-    ? sortState.key
-    : "date";
+  const effectiveSort = useMemo(
+    () => resolveEffectiveSortState(sortState, availableSortKeys, defaultSort),
+    [sortState, availableSortKeys, defaultSort]
+  );
+
+  React.useEffect(() => {
+    if (sortState.key !== effectiveSort.key || sortState.dir !== effectiveSort.dir) {
+      setSortState(effectiveSort);
+    }
+  }, [sortState.key, sortState.dir, effectiveSort]);
 
   const sortedScenes = useMemo(() => {
-    return sortScenes(scenes, effectiveSortKey, sortState.dir);
-  }, [scenes, effectiveSortKey, sortState.dir]);
+    return sortScenes(filteredScenes, effectiveSort.key, effectiveSort.dir);
+  }, [filteredScenes, effectiveSort.key, effectiveSort.dir]);
+
+  const effectivePageable = activeQuickFilter === "all" ? counts.pageable : sortedScenes.length;
 
   // Pages reach every row the batch can hold, also rows that have not been
   // read (or have not arrived) yet; such a page shows a loading state.
   const paginated = useMemo(() => {
-    const pageCount = Math.max(1, Math.ceil(Math.max(sortedScenes.length, counts.pageable) / RESULT_PAGE_SIZE));
+    const pageCount = Math.max(1, Math.ceil(Math.max(sortedScenes.length, effectivePageable) / RESULT_PAGE_SIZE));
     const page = Math.min(Math.max(1, Math.floor(currentPage) || 1), pageCount);
     const start = (page - 1) * RESULT_PAGE_SIZE;
     return { items: sortedScenes.slice(start, start + RESULT_PAGE_SIZE), page, pageCount };
-  }, [sortedScenes, currentPage, counts.pageable]);
-  const arrival = pageArrival(scenes.length, paginated.page, counts.pageable);
+  }, [sortedScenes, currentPage, effectivePageable]);
+  const arrival = activeQuickFilter === "all"
+    ? pageArrival(scenes.length, paginated.page, counts.pageable)
+    : "ready";
   const showSearchProgressSpinner = useDelayedFlag(isSearching || deliveryLoading);
   const showBatchCreatingSpinner = useDelayedFlag(Boolean(downloadBusy || batchCreating));
   const showNisarSubsetSpinner = useDelayedFlag(nisarSubsetBusy);
@@ -943,7 +1024,7 @@ export function ManualWorkbench({
 
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [shownBatchId]);
+  }, [shownBatchId, activeQuickFilter]);
 
   React.useEffect(() => {
     if (sourceViewLoading || sourceViewError || arrival === "ready" || loadingMore || loadMoreError || pageWaiting) return;
@@ -962,8 +1043,8 @@ export function ManualWorkbench({
     return checkStateInScope(pageSelectable, checkedSceneIds, allMatchState);
   }, [pageSelectable, checkedSceneIds, allMatchState]);
   const selectable = useMemo(() => {
-    return selectableIds(scenes, rowStates || new Map());
-  }, [scenes, rowStates]);
+    return selectableIds(filteredScenes, rowStates || new Map());
+  }, [filteredScenes, rowStates]);
 
   const checkState = useMemo(() => {
     return checkStateInScope(selectable, checkedSceneIds, allMatchState);
@@ -1009,18 +1090,27 @@ export function ManualWorkbench({
     stackScenesFor,
     handleSceneSelectFromMap,
   } = useWorkbenchMapPreview({
-    scenes,
+    scenes: filteredScenes,
     selectableScenes: paginated.items,
     selectedSceneId,
     batchId: shownBatchId,
     onSelectScene,
     explicitToggleMode: true,
+    autoPinFewScenes: activeResourceId !== "auxiliary.xyz-tiles.v1",
+    autoPinSourceScenes: scenes,
+    autoPinReady: !isSearching && !deliveryLoading && activeQuickFilter === "all" && counts.headline <= 4,
   });
 
   const groupedSarStacks = useMemo(() => {
-    if (!groupByStack || scientificMode === "gee") return null;
+    if (!groupByStack || !supportsStackGrouping) return null;
     return groupScenesByStack(paginated.items, { sortByStackSize: true });
-  }, [groupByStack, scientificMode, paginated.items]);
+  }, [groupByStack, supportsStackGrouping, paginated.items]);
+
+  React.useEffect(() => {
+    if (!supportsStackGrouping && groupByStack) {
+      setGroupByStack(false);
+    }
+  }, [supportsStackGrouping, groupByStack]);
 
   React.useEffect(() => {
     if (!selectedSceneId || !groupByStack) return;
@@ -1082,6 +1172,61 @@ export function ManualWorkbench({
     }
   }, [activeResourceId, setHoveredSceneId]);
 
+  React.useEffect(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1") {
+      setWaybackTimelineCtx(null);
+    }
+  }, [activeResourceId]);
+
+  const {
+    swipeLeftLayer,
+    swipeRightLayer,
+    swipePosition,
+    setSwipePosition,
+    clearSwipe,
+  } = useSceneSwipeComparison({
+    workingAoi,
+    defaultBatchId: shownBatchId,
+  });
+
+  const waybackOnlyChangedActive = activeQuickFilter === "wayback:changed";
+
+  const waybackTimelineItems = useMemo(() => {
+    if (activeResourceId !== "auxiliary.xyz-tiles.v1" || !waybackTimelineCtx) {
+      return [];
+    }
+    return buildWaybackTimelineItems({
+      versions: waybackTimelineCtx.versions,
+      scanResult: waybackTimelineCtx.scanResult,
+      onlyChanged: waybackOnlyChangedActive,
+      selectedReleaseNums: new Set(waybackTimelineCtx.selectedPeriods.map((p) => p.releaseNum)),
+    });
+  }, [activeResourceId, waybackTimelineCtx, waybackOnlyChangedActive]);
+
+  const waybackChangedCount = useMemo(() => {
+    if (!waybackTimelineCtx?.scanResult?.release_summaries) return 0;
+    return waybackTimelineCtx.scanResult.release_summaries.filter((r) => r.has_local_change).length;
+  }, [waybackTimelineCtx]);
+
+  const handleToggleWaybackChangedFilter = useCallback(() => {
+    setResultQuickFilter((prev) => (prev === "wayback:changed" ? "all" : "wayback:changed"));
+  }, []);
+
+  const renderTimelineBar = () =>
+    activeResourceId === "auxiliary.xyz-tiles.v1" && waybackTimelineItems.length >= 2 ? (
+      <MapTimelineBar
+        waybackItems={waybackTimelineItems}
+        activeWaybackId={waybackTimelineCtx?.activeVersionId ?? null}
+        onSelectWaybackId={(releaseNum) => {
+          waybackTimelineCtx?.onSelectVersionId(releaseNum);
+          onSelectScene(`wayback::${releaseNum}`);
+        }}
+        onlyChanged={waybackOnlyChangedActive}
+        changedCount={waybackChangedCount}
+        onToggleOnlyChanged={handleToggleWaybackChangedFilter}
+      />
+    ) : null;
+
   const renderWorkbenchMap = () => (
     <WorkbenchMap
       declutter
@@ -1097,9 +1242,16 @@ export function ManualWorkbench({
       aoiName={aoiLabel}
       adminPreviewGeometry={adminPreviewGeometry}
       geodataRasterOverlay={geodataRasterOverlay}
+      swipeLeftLayer={swipeLeftLayer}
+      swipeRightLayer={swipeRightLayer}
+      swipePosition={swipePosition}
+      onSwipePositionChange={setSwipePosition}
+      onClearSwipe={clearSwipe}
+      localPmTiles={localPmTiles}
+      onLocalPmTilesChange={onLocalPmTilesChange}
       strictWorkspaceAoi={true}
       orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: "Orbit direction" }}
-      scenes={scenes}
+      scenes={filteredScenes}
       selectedSceneId={
         selectedSceneId ? (identityIndex.toIdentity.get(selectedSceneId) ?? selectedSceneId) : null
       }
@@ -1263,8 +1415,12 @@ export function ManualWorkbench({
         inlineToolResult={inlineToolResult}
         onDismissToolResult={onDismissToolResult}
         onSyncGeeResults={handleSyncedGeeResults}
+        onSyncWaybackResults={handleSyncedWaybackResults}
         onPreviewWaybackOverlay={onPreviewWaybackOverlay}
         onRequireRuntimeComponents={onRequireRuntimeComponents}
+        onWaybackTimelineChange={setWaybackTimelineCtx}
+        waybackPreviewActive={waybackPreviewActive}
+        onWaybackPreviewActiveChange={onWaybackPreviewActiveChange}
       />
 
       {/* 2. 地图列（中）：依托 resolveManualColumnLayout 保持常驻停靠至 920px 最小窗口，杜绝窄屏白屏 */}
@@ -1308,8 +1464,11 @@ export function ManualWorkbench({
             </button>
           )}
 
-          <div className="flex-1 min-h-0 relative overflow-hidden">
-            {renderWorkbenchMap()}
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 relative overflow-hidden">
+              {renderWorkbenchMap()}
+            </div>
+            {renderTimelineBar()}
           </div>
         </section>
       )}
@@ -1335,8 +1494,11 @@ export function ManualWorkbench({
             <X className="w-4 h-4" />
           </button>
 
-          <div className="flex-1 min-h-0 relative overflow-hidden">
-            {renderWorkbenchMap()}
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 relative overflow-hidden">
+              {renderWorkbenchMap()}
+            </div>
+            {renderTimelineBar()}
           </div>
         </div>
       )}
@@ -1578,7 +1740,23 @@ export function ManualWorkbench({
           {/* 三态全选复选框 */}
           <button
             type="button"
-            onClick={onToggleCheckAll}
+            onClick={() => {
+              if (activeQuickFilter === "all") {
+                onToggleCheckAll();
+                return;
+              }
+              if (onToggleSelectCurrentPage) {
+                onToggleSelectCurrentPage(selectable);
+              } else {
+                const shouldSelect = checkState !== "all";
+                for (const id of selectable) {
+                  const checked = isRowCheckedInScope(id, rowStates?.get(id), checkedSceneIds, allMatchState);
+                  if (shouldSelect !== checked) {
+                    onToggleCheckScene(id);
+                  }
+                }
+              }
+            }}
             aria-checked={checkState === "some" ? "mixed" : checkState === "all" ? "true" : "false"}
             aria-label={t("mapWorkbench.results.selectAllLoaded")}
             aria-description={t("mapWorkbench.results.selectAllLoadedDescription")}
@@ -1642,7 +1820,7 @@ export function ManualWorkbench({
             </span>
           )}
 
-          {selectAllMatchingAvailable(batchDelivery) && !possiblyIncomplete && (counts.headline >= 250 || Boolean(allMatchingSelected)) && !counts.overCeiling && onToggleSelectAllMatching && (
+          {activeQuickFilter === "all" && selectAllMatchingAvailable(batchDelivery) && !possiblyIncomplete && (counts.headline >= 250 || Boolean(allMatchingSelected)) && !counts.overCeiling && onToggleSelectAllMatching && (
             <button
               type="button"
               data-testid="select-all-matching"
@@ -1660,55 +1838,57 @@ export function ManualWorkbench({
             </button>
           )}
 
-          <span className="text-xs text-sp-text-secondary shrink-0">{t("mapWorkbench.results.sort")}</span>
+          {(supportsStackGrouping || availableSortKeys.length > 0) && (
+            <>
+              <span className="text-xs text-sp-text-secondary shrink-0">{t("mapWorkbench.results.sort")}</span>
 
-          <div className="flex flex-wrap items-center gap-0.5 min-w-0">
-            {scientificMode !== "gee" &&
-              activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-              activeResourceId !== "auxiliary.gacos.ztd.v1" && (
-              <button
-                type="button"
-                data-testid="toggle-sar-stack-grouping"
-                aria-pressed={groupByStack}
-                onClick={() => setGroupByStack((prev) => !prev)}
-                title={t("mapWorkbench.results.groupByFrameTitle")}
-                className={cn(
-                  "h-6 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer shrink-0 mr-0.5",
-                  groupByStack
-                    ? "bg-sp-selected text-sp-text font-semibold ring-1 ring-sp-text/40"
-                    : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
+              <div className="flex flex-wrap items-center gap-0.5 min-w-0">
+                {supportsStackGrouping && (
+                  <button
+                    type="button"
+                    data-testid="toggle-sar-stack-grouping"
+                    aria-pressed={groupByStack}
+                    onClick={() => setGroupByStack((prev) => !prev)}
+                    title={t("mapWorkbench.results.groupByFrameTitle")}
+                    className={cn(
+                      "h-6 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer shrink-0 mr-0.5",
+                      groupByStack
+                        ? "bg-sp-selected text-sp-text font-semibold ring-1 ring-sp-text/40"
+                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
+                    )}
+                  >
+                    <Layers className="w-3 h-3 shrink-0" />
+                    <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                  </button>
                 )}
-              >
-                <Layers className="w-3 h-3 shrink-0" />
-                <span>{t("mapWorkbench.results.groupByFrame")}</span>
-              </button>
-            )}
-            {availableSortKeys.map((item) => {
-              const isActive = effectiveSortKey === item.key;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setSortState((prev) => nextSort(prev, item.key))}
-                  className={cn(
-                    "h-6 px-1.5 inline-flex items-center gap-0.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer shrink-0",
-                    isActive
-                      ? "bg-sp-surface text-sp-text font-semibold shadow-card ring-1 ring-sp-line"
-                      : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
-                  )}
-                >
-                  <span>{item.label}</span>
-                  {isActive && (
-                    sortState.dir === "desc" ? (
-                      <ArrowDown className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
-                    ) : (
-                      <ArrowUp className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
-                    )
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                {availableSortKeys.map((item) => {
+                  const isActive = effectiveSort.key === item.key;
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => setSortState(nextSort(effectiveSort, item.key))}
+                      className={cn(
+                        "h-6 px-1.5 inline-flex items-center gap-0.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer shrink-0",
+                        isActive
+                          ? "bg-sp-surface text-sp-text font-semibold shadow-card ring-1 ring-sp-line"
+                          : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
+                      )}
+                    >
+                      <span>{item.label}</span>
+                      {isActive && (
+                        effectiveSort.dir === "desc" ? (
+                          <ArrowDown className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.descending")} />
+                        ) : (
+                          <ArrowUp className="w-3.5 h-3.5 text-sp-text" aria-label={t("mapWorkbench.results.ascending")} />
+                        )
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
 
           <span
             className={cn(
@@ -1719,6 +1899,54 @@ export function ManualWorkbench({
             {t("mapWorkbench.results.taskStatus")}
           </span>
         </div>
+        )}
+
+        {/* 数据源自适应快速筛选条 */}
+        {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
+          quickFilters.length > 0 && (
+          <div
+            data-testid="result-quick-filter-bar"
+            role="group"
+            aria-label={t("mapWorkbench.results.quickFilterAria")}
+            className="shrink-0 flex flex-wrap items-center gap-1 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs select-none"
+          >
+            <button
+              type="button"
+              data-testid="result-quick-filter-all"
+              aria-pressed={activeQuickFilter === "all"}
+              onClick={() => setResultQuickFilter("all")}
+              className={cn(
+                "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
+                activeQuickFilter === "all"
+                  ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
+                  : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
+              )}
+            >
+              <span>{t("mapWorkbench.results.quickFilterAll")}</span>
+              <span className="font-mono text-xs tabular-nums text-sp-text-muted">{scenes.length}</span>
+            </button>
+            {quickFilters.map((f) => {
+              const selected = activeQuickFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  data-testid={`result-quick-filter-${f.id}`}
+                  aria-pressed={selected}
+                  onClick={() => setResultQuickFilter((prev) => (prev === f.id ? "all" : f.id))}
+                  className={cn(
+                    "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
+                    selected
+                      ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
+                      : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
+                  )}
+                >
+                  <span>{f.label}</span>
+                  <span className="font-mono text-xs tabular-nums text-sp-text-muted">{f.count}</span>
+                </button>
+              );
+            })}
+          </div>
         )}
 
         {/* B3(a): 任务创建反馈就地内联通知条 */}
@@ -2091,7 +2319,11 @@ export function ManualWorkbench({
                           onOpticalAoiClip={onOpenRowOpticalAoiClip}
                           onPreviewScene={onPreviewGeeScene}
                           isPreviewPinned={pinnedPreviewIds.has(scene.scene_id)}
-                          onTogglePinPreview={togglePinPreviewScene}
+                          onTogglePinPreview={
+                            scene.scene_id.startsWith("wayback::")
+                              ? undefined
+                              : togglePinPreviewScene
+                          }
                           companionStatusText={
                             isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
                               ? [
@@ -2140,9 +2372,24 @@ export function ManualWorkbench({
                     onRowAction={onRowAction}
                     canOpticalAoiClip={canRowOpticalAoiClip ? canRowOpticalAoiClip(scene) : false}
                     onOpticalAoiClip={onOpenRowOpticalAoiClip}
-                    onPreviewScene={onPreviewGeeScene}
-                    isPreviewPinned={pinnedPreviewIds.has(scene.scene_id)}
-                    onTogglePinPreview={togglePinPreviewScene}
+                    onPreviewScene={
+                      scene.scene_id.startsWith("wayback::")
+                        ? onPreviewWaybackScene
+                        : onPreviewGeeScene
+                    }
+                    isPreviewPinned={
+                      scene.scene_id.startsWith("wayback::")
+                        ? Boolean(
+                            waybackPreviewActive &&
+                              scene.scene_id === `wayback::${waybackTimelineCtx?.activeVersionId ?? ""}`,
+                          )
+                        : pinnedPreviewIds.has(scene.scene_id)
+                    }
+                    onTogglePinPreview={
+                      scene.scene_id.startsWith("wayback::")
+                        ? undefined
+                        : togglePinPreviewScene
+                    }
                     companionStatusText={
                       isSarCompanion && !scene.scene_id.startsWith("gee-") && ((isSentinel1 && companionState.preciseOrbit) || companionState.dem || companionState.gacos)
                         ? [

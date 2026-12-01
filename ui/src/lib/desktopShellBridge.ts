@@ -1678,6 +1678,20 @@ export interface RuntimeComponentUninstallResult {
   detail: string;
 }
 
+export interface LocalPmTilesInfo {
+  archive_id: string;
+  path: string;
+  name: string;
+  format: string;
+  content_type: string;
+  min_zoom: number;
+  max_zoom: number;
+  bounds: [number, number, number, number];
+  center: [number, number, number];
+  addressed_tiles_count: number;
+  bytes: number;
+}
+
 export type DesktopApplicationBridge = {
   getRuntimeComponents?(): Promise<RuntimeComponentsReport>;
   fetchExtensionRegistry?(registryUrl?: string): Promise<ExtensionRegistryReport>;
@@ -1716,6 +1730,13 @@ export type DesktopApplicationBridge = {
   mapgisConvert?(request: any): Promise<any>;
   openGeodataQuery?(request: any): Promise<any>;
   fetchGeodataPreviewDataUrl?(url: string): Promise<{ ok: boolean; data_url?: string; error?: string }>;
+  inspectLocalPmTiles?(path: string): Promise<LocalPmTilesInfo>;
+  readLocalPmTilesTile?(
+    archiveId: string,
+    z: number,
+    x: number,
+    y: number,
+  ): Promise<{ data_base64: string; content_type: string } | null>;
   experimentProjectGet?(): Promise<any>;
   experimentProjectAddTask?(taskId: string): Promise<any>;
   experimentProjectRemoveItem?(itemId: string): Promise<any>;

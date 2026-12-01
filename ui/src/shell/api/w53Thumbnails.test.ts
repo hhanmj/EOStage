@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { SceneRow } from "../../lib/bridge.ts";
 import {
   CSP_ALLOWED_IMAGE_HOSTS,
+  isProxyablePreviewUrl,
   thumbnailUrlFor,
   isAllowedByCsp,
   createThumbnailQueue,
@@ -368,5 +369,23 @@ test("W5-3c: Thumbnails in 48x48 Slot Suite", async (t) => {
       Array.from(expectedHosts).sort(),
       "CSP_ALLOWED_IMAGE_HOSTS 必须与 src-tauri/tauri.conf.json 的 img-src https 域名集合完全相等"
     );
+  });
+
+  await t.test("6. isProxyablePreviewUrl allows Sentinel-1 and USGS KeyHole preview hosts only", () => {
+    assert.equal(
+      isProxyablePreviewUrl("https://ims.cr.usgs.gov/browse/declassii/1216-5/00305/thumb.jpg"),
+      true
+    );
+    assert.equal(
+      isProxyablePreviewUrl("https://earthexplorer.usgs.gov/browse/corona/thumb.jpg"),
+      true
+    );
+    assert.equal(
+      isProxyablePreviewUrl("https://sentinel-s1-l1c.s3.eu-central-1.amazonaws.com/GRD/quick-look.png"),
+      true
+    );
+    assert.equal(isProxyablePreviewUrl("http://ims.cr.usgs.gov/browse/thumb.jpg"), false);
+    assert.equal(isProxyablePreviewUrl("https://evil.example.invalid/thumb.jpg"), false);
+    assert.equal(isProxyablePreviewUrl("https://user:pass@ims.cr.usgs.gov/browse/thumb.jpg"), false);
   });
 });

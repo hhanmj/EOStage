@@ -32,6 +32,7 @@ import {
   XYZ_PRESET_BASEMAPS_LOCALE,
 } from "@/lib/manualWorkbenchLocale";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
+import { parseCustomTileHeadersText, parseOvitalTileTemplate } from "@/lib/ovitalTileTemplate";
 import { modShortcut } from "@/lib/platformShortcuts";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import {
@@ -80,7 +81,11 @@ import {
   isValidWaybackVersionId,
   scaleWaybackEstimateForPeriods,
 } from "@/lib/waybackClient";
-import { WaybackPanel } from "./WaybackPanel";
+import {
+  WaybackPanel,
+  type WaybackSyncedResultsPayload,
+  type WaybackTimelineContext,
+} from "./WaybackPanel";
 import {
   GEE_CATALOG_THEMES,
   GEE_PUBLIC_CATALOG_INDEX,
@@ -184,6 +189,7 @@ export interface WorkbenchToolOptionsSnapshot {
   gacosOutputFormat: "geotiff" | "binary";
   xyzTileSource: string;
   xyzTileCustomUrl: string;
+  xyzTileCustomHeadersText: string;
   xyzTileCoordSys: "auto" | "wgs84" | "gcj02";
   xyzTileZoom: number;
   xyzTileZooms?: number[];
@@ -191,9 +197,14 @@ export interface WorkbenchToolOptionsSnapshot {
   xyzWaybackSelectedPeriods: WaybackPeriodSelection[];
   xyzWaybackProbedMaxZoom: number | null;
   xyzTileStitchMosaic: boolean;
-  xyzTileExportFormat: "gtiff" | "cog" | "mbtiles" | "zip" | "png" | "jpg" | "envi" | "vrt";
+  xyzTileExportFormat: "gtiff" | "cog" | "mbtiles" | "pmtiles" | "zip" | "png" | "jpg" | "envi" | "vrt";
   xyzTileCompression: "DEFLATE" | "LZW" | "JPEG" | "WEBP" | "NONE";
   xyzTileBuildPyramids: boolean;
+  xyzTileClipToAoi: boolean;
+  xyzTileMaxQps: number;
+  xyzTileResume: boolean;
+  xyzTileOutputCrs: "EPSG:3857" | "EPSG:4326" | "EPSG:4490" | "AUTO_UTM";
+  xyzTileOverlaySource: "none" | "tianditu_cia" | "tianditu_cva" | "gaode_labels" | "esri_labels" | "carto_labels";
   xyzTileOutputDir: string;
   openGeodataSubProduct: string;
   openGeodataOutputDir: string;
@@ -204,6 +215,7 @@ export interface WorkbenchToolOptionsSnapshot {
   usgsMaxDepthKm?: string;
   derivedSarTrack?: string;
   derivedSarFrame?: string;
+  usgsDeclassDownloadableOnly?: boolean;
   nisarProductLevel?: string;
   nisarReleaseTiers?: ("validated" | "provisional")[];
   geeAssetId: string;
@@ -423,6 +435,7 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   gacosOutputFormat: "geotiff",
   xyzTileSource: "arcgis_satellite",
   xyzTileCustomUrl: "",
+  xyzTileCustomHeadersText: "",
   xyzTileCoordSys: "auto",
   xyzTileZoom: 15,
   xyzTileZooms: [15],
@@ -433,6 +446,11 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   xyzTileExportFormat: "gtiff",
   xyzTileCompression: "DEFLATE",
   xyzTileBuildPyramids: true,
+  xyzTileClipToAoi: false,
+  xyzTileMaxQps: 0,
+  xyzTileResume: true,
+  xyzTileOutputCrs: "EPSG:3857",
+  xyzTileOverlaySource: "none",
   xyzTileOutputDir: "",
   openGeodataSubProduct: "",
   openGeodataOutputDir: "",
@@ -443,6 +461,7 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   usgsMaxDepthKm: "",
   derivedSarTrack: "",
   derivedSarFrame: "",
+  usgsDeclassDownloadableOnly: false,
   nisarProductLevel: "RSLC",
   nisarReleaseTiers: ["validated", "provisional"],
   geeAssetId: "ALL",
@@ -731,12 +750,16 @@ export interface ManualConditionsPanelProps {
   /** Suppress inline multi-provider radio group when DesktopWorkbench renders the top authoritative bar. */
   hideMultiProviderSelector?: boolean;
   onSyncGeeResults?: (payload: GeeSyncedResultsPayload) => void;
+  onSyncWaybackResults?: (payload: WaybackSyncedResultsPayload) => void;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
   onRequireRuntimeComponents?: (
     missing: RequiredRuntimeComponentId[],
     reason: RuntimeComponentPromptReason,
     onContinue?: () => void | Promise<void>
   ) => void;
+  onWaybackTimelineChange?: (context: WaybackTimelineContext | null) => void;
+  waybackPreviewActive?: boolean;
+  onWaybackPreviewActiveChange?: (active: boolean) => void;
 }
 
 function GeeDatasetSelectorSection({
@@ -914,8 +937,12 @@ export function ManualConditionsPanel({
   onRunTool,
   hideMultiProviderSelector = false,
   onSyncGeeResults,
+  onSyncWaybackResults,
   onPreviewWaybackOverlay,
   onRequireRuntimeComponents,
+  onWaybackTimelineChange,
+  waybackPreviewActive,
+  onWaybackPreviewActiveChange,
 }: ManualConditionsPanelProps) {
   const { t, locale } = useI18n();
   const [localCollapsed, setLocalCollapsed] = useState<boolean>(false);
@@ -984,6 +1011,16 @@ export function ManualConditionsPanel({
 
   const isWaybackSource =
     activeResourceId === "auxiliary.xyz-tiles.v1" && toolOptions.xyzTileSource === "esri_wayback";
+  const [ovitalImportOpen, setOvitalImportOpen] = useState(false);
+  const [ovitalImportText, setOvitalImportText] = useState("");
+  const [ovitalImportFeedback, setOvitalImportFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+  const customHeadersValidation = useMemo(
+    () => parseCustomTileHeadersText(toolOptions.xyzTileCustomHeadersText),
+    [toolOptions.xyzTileCustomHeadersText],
+  );
   const xyzStaticMaxZoom = getXyzSourceMaxZoom(toolOptions.xyzTileSource);
   const xyzSourceMaxZoom =
     isWaybackSource &&
@@ -1059,11 +1096,17 @@ export function ManualConditionsPanel({
       compression: toolOptions.xyzTileCompression,
       includeOverviews: toolOptions.xyzTileBuildPyramids,
       maxZoomOverride: isWaybackSource ? toolOptions.xyzWaybackProbedMaxZoom : undefined,
+      aoiGeometry: workingGeometry,
+      clipToAoi: toolOptions.xyzTileClipToAoi,
+      coordSys: toolOptions.xyzTileCoordSys,
+      overlaySource: toolOptions.xyzTileOverlaySource,
+      customUrl: toolOptions.xyzTileCustomUrl,
     });
   }, [
     activeResourceId,
     isWaybackSource,
     workingAoi,
+    workingGeometry,
     selectedXyzZooms,
     toolOptions.xyzTileSource,
     toolOptions.xyzWaybackProbedMaxZoom,
@@ -1071,6 +1114,10 @@ export function ManualConditionsPanel({
     toolOptions.xyzTileExportFormat,
     toolOptions.xyzTileCompression,
     toolOptions.xyzTileBuildPyramids,
+    toolOptions.xyzTileClipToAoi,
+    toolOptions.xyzTileCoordSys,
+    toolOptions.xyzTileOverlaySource,
+    toolOptions.xyzTileCustomUrl,
   ]);
 
   const wasWaybackSourceRef = useRef<boolean>(false);
@@ -1085,6 +1132,7 @@ export function ManualConditionsPanel({
       if (wasWaybackSourceRef.current) {
         wasWaybackSourceRef.current = false;
         onPreviewWaybackOverlay?.(null);
+        onWaybackTimelineChange?.(null);
       }
       lastClippedDraftRef.current = null;
       return;
@@ -1134,6 +1182,7 @@ export function ManualConditionsPanel({
     opticalDraft,
     onOpticalDraftChange,
     onPreviewWaybackOverlay,
+    onWaybackTimelineChange,
   ]);
 
   React.useEffect(() => {
@@ -2003,6 +2052,9 @@ export function ManualConditionsPanel({
         {/* ================= 模式 1: 影像检索 (SAR / 光学) ================= */}
         {scientificMode === "sar" && (
           <>
+            {/* 空间范围 (AOI) 统一置顶于来源选择上方；无需 AOI 的全局数据集（如 EOT20 / IGS / 精密轨道）由契约隐藏 */}
+            {filterSpec.aoiMode !== "none" && renderAoiGroup()}
+
             {/* 1. 来源与卫星 */}
             <div
               ref={(node) => { groupRefs.current.source = node; }}
@@ -2477,7 +2529,9 @@ export function ManualConditionsPanel({
                               ...(val !== "esri_wayback" ? { xyzWaybackProbedMaxZoom: null } : {}),
                             });
                             if (val !== "esri_wayback") {
+                              onWaybackPreviewActiveChange?.(false);
                               onPreviewWaybackOverlay?.(null);
+                              onWaybackTimelineChange?.(null);
                             }
                             if (activeResourceId === "auxiliary.xyz-tiles.v1" && onOpticalDraftChange && opticalDraft) {
                               const {
@@ -2567,6 +2621,8 @@ export function ManualConditionsPanel({
                           activeVersionId={toolOptions.xyzWaybackVersionId}
                           selectedPeriods={toolOptions.xyzWaybackSelectedPeriods}
                           probedMaxZoom={toolOptions.xyzWaybackProbedMaxZoom}
+                          previewActive={waybackPreviewActive}
+                          onPreviewActiveChange={onWaybackPreviewActiveChange}
                           onChangeActiveVersionId={(versionId) =>
                             updateWorkbenchToolOptions({ xyzWaybackVersionId: versionId })
                           }
@@ -2577,15 +2633,84 @@ export function ManualConditionsPanel({
                             updateWorkbenchToolOptions({ xyzWaybackProbedMaxZoom: maxZoom })
                           }
                           onPreviewWaybackOverlay={onPreviewWaybackOverlay}
+                          onTimelineContextChange={onWaybackTimelineChange}
+                          onSyncWaybackResults={onSyncWaybackResults}
                         />
                       )}
 
                       {toolOptions.xyzTileSource === "custom" && (
                         <div className="flex flex-col gap-2 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2.5">
                           <div className="flex flex-col gap-1">
-                            <span className="text-xs font-medium text-sp-text">{L.xyz.customUrlLabel}</span>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-medium text-sp-text">{L.xyz.customUrlLabel}</span>
+                              <button
+                                type="button"
+                                data-testid="xyz-ovital-import-toggle"
+                                onClick={() => {
+                                  setOvitalImportOpen((prev) => !prev);
+                                  setOvitalImportFeedback(null);
+                                }}
+                                className="text-xs font-medium text-sp-accent hover:underline cursor-pointer whitespace-nowrap"
+                              >
+                                {ovitalImportOpen ? L.xyz.ovitalImportClose : L.xyz.ovitalImportToggle}
+                              </button>
+                            </div>
+                            {ovitalImportOpen && (
+                              <div className="flex flex-col gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface p-2">
+                                <textarea
+                                  rows={3}
+                                  data-testid="xyz-ovital-import-input"
+                                  placeholder={L.xyz.ovitalImportPlaceholder}
+                                  value={ovitalImportText}
+                                  onChange={(e) => setOvitalImportText(e.target.value)}
+                                  className="w-full rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1 focus:ring-sp-accent resize-y"
+                                />
+                                <div className="flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    data-testid="xyz-ovital-import-apply"
+                                    onClick={() => {
+                                      const parsed = parseOvitalTileTemplate(ovitalImportText);
+                                      if (!parsed.ok) {
+                                        setOvitalImportFeedback({ kind: "error", text: parsed.error });
+                                        return;
+                                      }
+                                      updateWorkbenchToolOptions({
+                                        xyzTileCustomUrl: parsed.urlTemplate,
+                                        xyzTileCoordSys: parsed.coordSys,
+                                        ...(parsed.headersText
+                                          ? { xyzTileCustomHeadersText: parsed.headersText }
+                                          : {}),
+                                      });
+                                      setOvitalImportFeedback({
+                                        kind: "ok",
+                                        text: L.xyz.ovitalImportSuccess,
+                                      });
+                                      setOvitalImportOpen(false);
+                                    }}
+                                    className="h-7 px-2.5 rounded-sp-sm bg-sp-accent text-xs font-medium text-white hover:opacity-95 cursor-pointer"
+                                  >
+                                    {L.xyz.ovitalImportApply}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                            {ovitalImportFeedback && (
+                              <span
+                                data-testid="xyz-ovital-import-feedback"
+                                className={cn(
+                                  "text-xs leading-snug",
+                                  ovitalImportFeedback.kind === "error"
+                                    ? "text-sp-danger-text"
+                                    : "text-sp-accent",
+                                )}
+                              >
+                                {ovitalImportFeedback.text}
+                              </span>
+                            )}
                             <input
                               type="text"
+                              data-testid="xyz-custom-url-input"
                               placeholder={L.xyz.customUrlPlaceholder}
                               value={toolOptions.xyzTileCustomUrl}
                               onChange={(e) => updateWorkbenchToolOptions({ xyzTileCustomUrl: e.target.value })}
@@ -2612,6 +2737,32 @@ export function ManualConditionsPanel({
                               ]}
                               aria-label={L.xyz.crsAria}
                             />
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{L.xyz.customHeadersLabel}</span>
+                            <textarea
+                              rows={2}
+                              data-testid="xyz-custom-headers-input"
+                              placeholder={L.xyz.customHeadersPlaceholder}
+                              value={toolOptions.xyzTileCustomHeadersText ?? ""}
+                              onChange={(e) =>
+                                updateWorkbenchToolOptions({ xyzTileCustomHeadersText: e.target.value })
+                              }
+                              className="w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1.5 font-mono text-xs text-sp-text placeholder:text-sp-text-disabled outline-none focus:ring-1 focus:ring-sp-accent resize-y"
+                            />
+                            {customHeadersValidation.error ? (
+                              <span
+                                data-testid="xyz-custom-headers-error"
+                                role="alert"
+                                className="text-xs font-medium text-sp-danger-text leading-snug"
+                              >
+                                {customHeadersValidation.error}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-sp-text-muted leading-snug">
+                                {L.xyz.customHeadersHint}
+                              </span>
+                            )}
                           </div>
                         </div>
                       )}
@@ -2781,6 +2932,16 @@ export function ManualConditionsPanel({
                                       </span>
                                     </div>
                                   </div>
+                                  {xyzEstimate.clippedByPolygon && xyzEstimate.savedTilesByClip > 0 && (
+                                    <div
+                                      data-testid="xyz-polygon-savings-badge"
+                                      className="rounded-sp-xs bg-sp-accent/10 px-2 py-0.5 text-xs font-medium text-sp-accent tabular-nums"
+                                    >
+                                      {L.xyz.polygonClipSavings
+                                        .replace("{saved}", formatTileCount(xyzEstimate.savedTilesByClip))
+                                        .replace("{pct}", String(xyzEstimate.savedPercentByClip))}
+                                    </div>
+                                  )}
                                   <span className="text-xs text-sp-text-muted leading-snug">
                                     {L.xyz.bigTiffNote.replace(
                                       "{cog}",
@@ -2820,7 +2981,7 @@ export function ManualConditionsPanel({
                       </div>
 
                       {(() => {
-                        const xyzExportFormatOptions = (["gtiff", "cog", "mbtiles", "zip", "png", "jpg", "envi", "vrt"] as const).map(
+                        const xyzExportFormatOptions = (["gtiff", "cog", "pmtiles", "mbtiles", "zip", "png", "jpg", "envi", "vrt"] as const).map(
                           (val) => ({
                             value: val,
                             label: XYZ_EXPORT_FORMAT_LOCALE[locale][val] ?? val,
@@ -2859,8 +3020,9 @@ export function ManualConditionsPanel({
                               />
                             </div>
 
-                            {toolOptions.xyzTileExportFormat !== "mbtiles" && (
-                              <label className="flex items-start gap-2 cursor-pointer rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                            {toolOptions.xyzTileExportFormat !== "mbtiles" &&
+                              toolOptions.xyzTileExportFormat !== "pmtiles" && (
+                              <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
                                 <input
                                   type="checkbox"
                                   checked={toolOptions.xyzTileStitchMosaic}
@@ -2876,7 +3038,122 @@ export function ManualConditionsPanel({
                               </label>
                             )}
 
-                            {toolOptions.xyzTileExportFormat !== "mbtiles" && toolOptions.xyzTileStitchMosaic && (
+                            <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                              <input
+                                type="checkbox"
+                                data-testid="xyz-clip-to-aoi-checkbox"
+                                checked={toolOptions.xyzTileClipToAoi}
+                                onChange={(e) => updateWorkbenchToolOptions({ xyzTileClipToAoi: e.target.checked })}
+                                className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                              />
+                              <div className="flex flex-col gap-0.5">
+                                <span className="text-xs font-medium text-sp-text">{L.xyz.clipToAoiTitle}</span>
+                                <span className="text-xs text-sp-text-muted leading-snug">
+                                  {L.xyz.clipToAoiDesc}
+                                </span>
+                              </div>
+                            </label>
+
+                            <div
+                              data-testid="xyz-rate-limit-field"
+                              className="flex flex-col gap-1"
+                            >
+                              <span className="text-xs text-sp-text-secondary whitespace-nowrap">{L.xyz.rateLimitLabel}</span>
+                              <SpSelect
+                                value={String(toolOptions.xyzTileMaxQps ?? 0)}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    xyzTileMaxQps: Number(val) || 0,
+                                  })
+                                }
+                                options={[
+                                  { value: "0", label: L.xyz.rateLimitUnlimited },
+                                  { value: "30", label: L.xyz.rateLimitBalanced },
+                                  { value: "10", label: L.xyz.rateLimitPolite },
+                                ]}
+                                aria-label={L.xyz.rateLimitAria}
+                              />
+                            </div>
+
+                              {(toolOptions.xyzTileExportFormat === "pmtiles" ||
+                              toolOptions.xyzTileExportFormat === "mbtiles") && (
+                              <label className="flex items-start gap-2 cursor-pointer select-none rounded-sp-sm border border-sp-line bg-sp-card p-2">
+                                <input
+                                  type="checkbox"
+                                  data-testid="xyz-resume-checkbox"
+                                  checked={toolOptions.xyzTileResume}
+                                  onChange={(e) => updateWorkbenchToolOptions({ xyzTileResume: e.target.checked })}
+                                  className="mt-0.5 h-4 w-4 rounded-sp-xs border-sp-line text-sp-accent accent-sp-accent"
+                                />
+                                <div className="flex flex-col gap-0.5">
+                                  <span className="text-xs font-medium text-sp-text">{L.xyz.resumeTitle}</span>
+                                  <span className="text-xs text-sp-text-muted leading-snug">
+                                    {L.xyz.resumeDesc}
+                                  </span>
+                                </div>
+                              </label>
+                            )}
+
+                            <div
+                              data-testid="xyz-overlay-source-field"
+                              className="flex flex-col gap-1"
+                            >
+                              <span className="text-xs text-sp-text-secondary whitespace-nowrap">{L.xyz.overlaySourceLabel}</span>
+                              <SpSelect
+                                value={toolOptions.xyzTileOverlaySource ?? "none"}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    xyzTileOverlaySource: val as WorkbenchToolOptionsSnapshot["xyzTileOverlaySource"],
+                                  })
+                                }
+                                options={[
+                                  { value: "none", label: L.xyz.overlayNone },
+                                  { value: "tianditu_cia", label: L.xyz.overlayTiandituCia },
+                                  { value: "tianditu_cva", label: L.xyz.overlayTiandituCva },
+                                  { value: "gaode_labels", label: L.xyz.overlayGaodeLabels },
+                                  { value: "esri_labels", label: L.xyz.overlayEsriLabels },
+                                  { value: "carto_labels", label: L.xyz.overlayCartoLabels },
+                                ]}
+                                aria-label={L.xyz.overlaySourceAria}
+                              />
+                              {xyzEstimate?.overlayDatumMismatch && (
+                                <span
+                                  data-testid="xyz-overlay-datum-mismatch-notice"
+                                  className="text-xs text-sp-warning-text leading-snug"
+                                >
+                                  {L.xyz.overlayDatumMismatchHint}
+                                </span>
+                              )}
+                            </div>
+
+                            {toolOptions.xyzTileStitchMosaic &&
+                              !["mbtiles", "pmtiles", "zip", "vrt"].includes(toolOptions.xyzTileExportFormat) && (
+                              <div
+                                data-testid="xyz-output-crs-field"
+                                className="flex flex-col gap-1"
+                              >
+                                <span className="text-xs text-sp-text-secondary whitespace-nowrap">{L.xyz.outputCrsLabel}</span>
+                                <SpSelect
+                                  value={toolOptions.xyzTileOutputCrs ?? "EPSG:3857"}
+                                  onChange={(val) =>
+                                    updateWorkbenchToolOptions({
+                                      xyzTileOutputCrs: val as WorkbenchToolOptionsSnapshot["xyzTileOutputCrs"],
+                                    })
+                                  }
+                                  options={[
+                                    { value: "EPSG:3857", label: L.xyz.outputCrs3857 },
+                                    { value: "EPSG:4326", label: L.xyz.outputCrs4326 },
+                                    { value: "EPSG:4490", label: L.xyz.outputCrs4490 },
+                                    { value: "AUTO_UTM", label: L.xyz.outputCrsAutoUtm },
+                                  ]}
+                                  aria-label={L.xyz.outputCrsAria}
+                                />
+                              </div>
+                            )}
+
+                            {toolOptions.xyzTileExportFormat !== "mbtiles" &&
+                              toolOptions.xyzTileExportFormat !== "pmtiles" &&
+                              toolOptions.xyzTileStitchMosaic && (
                               <div className="flex flex-col gap-2.5 rounded-sp-sm border border-sp-line bg-sp-surface-muted p-2.5">
                                 <div className="grid grid-cols-1 gap-2">
                                   <div
@@ -3564,6 +3841,7 @@ export function ManualConditionsPanel({
                     "science.aws.sentinel-1-grd.v1",
                     "science.noaa.aws-weather.v1",
                     "science.overture.maps.v1",
+                    "science.usgs.declass.v1",
                   ].includes(activeResourceId) && (
                     <div className="flex flex-col gap-2.5 pt-1">
                   {/* 专题科学/辅助数据源子产品与保存目录筛选器 */}
@@ -3901,7 +4179,7 @@ export function ManualConditionsPanel({
                       {activeResourceId === "science.dlr.enmap.l2a.v1" && (
                         <div
                           data-testid="dlr-enmap-search-only-note"
-                          className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed"
+                          className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]"
                         >
                           {T.enmapNotePrefix}{" "}
                           <span className="font-mono text-sp-text">https://eoweb.dlr.de</span>
@@ -3969,6 +4247,66 @@ export function ManualConditionsPanel({
                             ]}
                             aria-label={T.overtureAria}
                           />
+                        </div>
+                      )}
+                      {activeResourceId === "science.usgs.declass.v1" && (
+                        <div className="flex flex-col gap-2" data-testid="usgs-declass-panel">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.declassLabel}</span>
+                            <SpSelect
+                              value={
+                                ["ALL", "corona2", "declassii", "declassiii"].includes(
+                                  toolOptions.openGeodataSubProduct,
+                                )
+                                  ? toolOptions.openGeodataSubProduct
+                                  : "ALL"
+                              }
+                              onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                              options={[
+                                { value: "ALL", label: T.declassAll },
+                                { value: "corona2", label: T.declassCorona2 },
+                                { value: "declassii", label: T.declassIi },
+                                { value: "declassiii", label: T.declassIii },
+                              ]}
+                              aria-label={T.declassAria}
+                            />
+                          </div>
+                          <label className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2 text-xs text-sp-text cursor-pointer">
+                            <input
+                              type="checkbox"
+                              data-testid="usgs-declass-downloadable-only"
+                              checked={Boolean(toolOptions.usgsDeclassDownloadableOnly)}
+                              onChange={(e) =>
+                                updateWorkbenchToolOptions({
+                                  usgsDeclassDownloadableOnly: e.target.checked,
+                                })
+                              }
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--sp-text)]"
+                            />
+                            <span className="leading-snug">{T.declassDownloadableOnly}</span>
+                          </label>
+                          {((startDate && startDate > "1984-12-31") || (endDate && endDate < "1960-01-01")) && (
+                            <div
+                              data-testid="usgs-declass-date-warning"
+                              className="flex flex-col gap-1.5 rounded-sp-sm border border-sp-warning-text/30 bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-snug"
+                            >
+                              <span>{T.declassDateWarning}</span>
+                              <button
+                                type="button"
+                                data-testid="usgs-declass-reset-dates"
+                                onClick={() => {
+                                  onStartDateChange("1960-01-01");
+                                  onEndDateChange("1984-12-31");
+                                }}
+                                className="self-start h-6 px-2 rounded-sp-sm border border-sp-warning-text/40 bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                              >
+                                {T.declassResetDates}
+                              </button>
+                            </div>
+                          )}
+                          <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                            {T.declassOrderNote}
+                          </div>
                         </div>
                       )}
                     </>
@@ -4669,6 +5007,9 @@ export function ManualConditionsPanel({
           const demSummary = toolOptions.lastDemPlanSummary;
           return (
             <>
+              {/* DEM 规划统一将空间范围 (AOI) 置顶 */}
+              {renderAoiGroup()}
+
               {/* DEM 模式同样保留数据源目录入口，便于用户切换回 SAR / 光学 */}
               <div
                 ref={(node) => { groupRefs.current.source = node; }}
@@ -4700,9 +5041,6 @@ export function ManualConditionsPanel({
                   </div>
                 )}
               </div>
-
-              {/* DEM 规划复用空间范围 AOI */}
-              {renderAoiGroup()}
 
               {/* DEM 数据源与高程基准参数 */}
               <div className="bg-sp-surface rounded-sp-md ring-1 ring-sp-line shrink-0 overflow-hidden">
@@ -5267,9 +5605,11 @@ export function ManualConditionsPanel({
               ? localSlcPath
                 ? B.localSlcFolder.replace("{name}", localSlcPath.split(/[/\\]/).pop() || localSlcPath)
                 : B.chooseLocalSlc
-              : workingAoi
-                ? B.restrictedAoi.replace("{aoi}", aoiLabel || B.customAoiName)
-                : B.globalOrView;
+              : filterSpec.aoiMode === "none"
+                ? B.globalOrView
+                : workingAoi
+                  ? B.restrictedAoi.replace("{aoi}", aoiLabel || B.customAoiName)
+                  : B.globalOrView;
           const rightSummaryText =
             activeResourceId === "auxiliary.xyz-tiles.v1"
               ? selectedXyzZooms.length > 0
@@ -5289,7 +5629,9 @@ export function ManualConditionsPanel({
                     ? ""
                     : lastSearchText && scientificMode === "sar"
                       ? lastSearchText
-                      : timeInfo;
+                      : filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates"
+                        ? timeInfo
+                        : "";
           return (
         <div className="eo-concentric-band">
           <div className="flex items-center justify-between px-2.5 py-1 text-xs text-[#1e293b] dark:text-[#bfdbfe]">

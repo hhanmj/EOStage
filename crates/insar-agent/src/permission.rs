@@ -142,6 +142,14 @@ pub const STEERING_COMMANDS: &[&str] = &[
     "cancel_items",
 ];
 
+/// Extension side-effect tools (desktop GIS local processing / external GIS
+/// bridge) that are admitted through `propose_plan` as Tier 2 `Unmapped`
+/// steps so every mode requires desktop card approval + `AgentApprovalRow`
+/// audit persistence before execution.
+pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
+    matches!(tool_id, "gis_local_process" | "gis_external_execute")
+}
+
 /// A1 §3 tiers. `Forbidden` is any step whose tool is not in the catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -159,8 +167,12 @@ impl Tier {
             _ => Self::Forbidden,
         }
     }
-    /// Tier of one model-named step: unregistered tools are forbidden.
+    /// Tier of one model-named step: unregistered tools are forbidden, except
+    /// plannable extension side-effect tools which require Tier 2 card approval.
     pub fn of_tool(tool_id: &str) -> Self {
+        if is_plannable_extension_side_effect_tool(tool_id) {
+            return Self::Confirm;
+        }
         crate::catalog::resolve(tool_id)
             .map(|tool| Self::of_confirmation(&tool.confirmation))
             .unwrap_or(Self::Forbidden)

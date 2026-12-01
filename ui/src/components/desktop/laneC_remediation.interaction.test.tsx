@@ -24,7 +24,10 @@ import {
   formatCleanSwipeLayerTitle,
 } from "./GeeLayerStackAndSwipe";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
+import { createDownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { buildUnifiedSearchRequest } from "@/shell/api/searchRequest";
+import type { SceneRow } from "@/lib/bridge";
 import type { SourceDescriptor } from "@/shell/api/types";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -944,6 +947,15 @@ test("[WAYBACK-FULL] Esri Wayback source selection, AOI maxZoom clipping, previe
     assert.equal(getWorkbenchToolOptions().xyzTileSource, "esri_wayback");
     assert.ok(view.queryByTestId("wayback-panel") !== null);
 
+    // 空间范围 (AOI) card MUST sit BEFORE 来源与卫星 / WaybackPanel in DOM order for XYZ/Wayback
+    const aoiGroup = view.container.querySelector('[data-condition-group="aoi"]');
+    const wbPanel = view.getByTestId("wayback-panel");
+    assert.ok(aoiGroup !== null);
+    assert.ok(
+      Boolean(aoiGroup.compareDocumentPosition(wbPanel) & Node.DOCUMENT_POSITION_FOLLOWING),
+      "AOI group must render above WaybackPanel in left sidebar",
+    );
+
     // 2. Apply AOI probed maxZoom=19 and verify Z20 disables & opticalDraft + toolOptions clip to <=19
     await act(async () => {
       updateWorkbenchToolOptions({ xyzWaybackProbedMaxZoom: 19 });
@@ -1504,4 +1516,153 @@ test("[Codex R2 Major 2 + Minor 5] Short-map dock suppression avoids ResizeObser
     if (origWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
     else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
   }
+});
+
+test("[REDLINE-4] DownloadDestinationConfirmation freezes resourceId, AOI, and selectedScenes against live prop mutation", async () => {
+  const frozenScene: SceneRow = {
+    scene_id: "FROZEN_S1_SCENE_001",
+    product_key: "FROZEN_S1_SCENE_001",
+    product_id: "FROZEN_S1_SCENE_001",
+    file_name: "FROZEN_S1_SCENE_001.tif",
+    acquisition_datetime: "2025-02-01T00:00:00Z",
+    file_size_remote: 1024 * 1024,
+  } as SceneRow;
+  const mutatedScene: SceneRow = {
+    scene_id: "MUTATED_OTHER_SCENE_999",
+    product_key: "MUTATED_OTHER_SCENE_999",
+    product_id: "MUTATED_OTHER_SCENE_999",
+    file_name: "MUTATED_OTHER_SCENE_999.tif",
+    acquisition_datetime: "2026-01-01T00:00:00Z",
+    file_size_remote: 2048,
+  } as SceneRow;
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "geodata-direct-science.aws.s1-grd.v1",
+    sourceBatchRevision: 0,
+    selectionScope: "exact_item",
+    selectedProductIds: ["FROZEN_S1_SCENE_001"],
+    frozenResourceId: "science.aws.s1-grd.v1",
+    frozenAoiBbox: { west: 117.1, south: 31.7, east: 117.4, north: 32.0 },
+    frozenSelectedScenes: [frozenScene],
+    acquisition: {
+      kind: "generic_sar",
+      frozenParameters: {
+        dedicated_geodata: true,
+        dataset_label: "Sentinel-1 GRD",
+        resource_id: "science.aws.s1-grd.v1",
+        estimated_total_bytes: 1024 * 1024,
+      },
+    },
+    destinationPrefill: "/tmp/frozen-out",
+    layout: "direct",
+    taskPolicy: "default",
+    concurrency: 1,
+  });
+
+  const view = render(
+    <DownloadDestinationConfirmation
+      draft={draft}
+      activeResourceId="science.aws.s1-grd.v1"
+      aoiBbox={{ west: 117.1, south: 31.7, east: 117.4, north: 32.0 }}
+      selectedScenes={[frozenScene]}
+      chooseDirectory={async () => "/tmp/frozen-out"}
+      onCancel={() => {}}
+      onConfirm={() => {}}
+    />,
+  );
+  try {
+    view.rerender(
+      <DownloadDestinationConfirmation
+        draft={draft}
+        activeResourceId="science.nisar.gcov.v1"
+        aoiBbox={{ west: 100.0, south: 20.0, east: 101.0, north: 21.0 }}
+        selectedScenes={[mutatedScene]}
+        chooseDirectory={async () => "/tmp/frozen-out"}
+        onCancel={() => {}}
+        onConfirm={() => {}}
+      />,
+    );
+    fireEvent.click(view.getByTestId("toggle-scene-manifest"));
+    const bodyText = view.container.textContent || "";
+    assert.ok(bodyText.includes("FROZEN_S1_SCENE_001"));
+    assert.ok(!bodyText.includes("MUTATED_OTHER_SCENE_999"));
+  } finally {
+    cleanup();
+  }
+});
+
+test("[REDLINE-4] DesktopWorkbench finishCurrentSearchBusy invokes finishSearchBusy without self-recursion", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const src = fs.readFileSync(path.resolve(__dirname, "./DesktopWorkbench.tsx"), "utf-8");
+  const match = src.match(/const\s+finishCurrentSearchBusy\s*=\s*\(\)\s*=>\s*\{([\s\S]*?)\};/);
+  assert.ok(match, "DesktopWorkbench.tsx must define finishCurrentSearchBusy");
+  const body = match[1].trim();
+  assert.equal(/\bfinishCurrentSearchBusy\s*\(/.test(body), false, `finishCurrentSearchBusy must not self-recurse: ${body}`);
+  assert.ok(/\bfinishSearchBusy\s*\(/.test(body), `finishCurrentSearchBusy must call finishSearchBusy(): ${body}`);
+
+  let finished = 0;
+  const finishSearchBusy = () => {
+    finished += 1;
+  };
+  const fn = new Function(
+    "canUpdateActiveView",
+    "finishSearchBusy",
+    `const finishCurrentSearchBusy = () => { ${body} }; finishCurrentSearchBusy();`,
+  ) as (canUpdateActiveView: () => boolean, finishSearchBusy: () => void) => void;
+  fn(() => true, finishSearchBusy);
+  assert.equal(finished, 1);
+  fn(() => false, finishSearchBusy);
+  assert.equal(finished, 1);
+});
+
+test("[REDLINE-4] explicit download never bypasses searchToken in canUpdateActiveView and honors task_recorded=false on early return", () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const src = fs.readFileSync(path.resolve(__dirname, "./DesktopWorkbench.tsx"), "utf-8");
+
+  const guardMatch = src.match(
+    /const\s+canUpdateActiveView\s*=\s*\(\)\s*=>([\s\S]*?);\s*const\s+isCurrentSearch\s*=\s*\(\)\s*=>([\s\S]*?);/,
+  );
+  assert.ok(guardMatch, "DesktopWorkbench.tsx must define canUpdateActiveView and isCurrentSearch");
+  const canUpdateBody = guardMatch[1];
+  const isCurrentBody = guardMatch[2];
+  assert.equal(
+    /isExplicitDownload\s*\|\|\s*searchToken/.test(canUpdateBody),
+    false,
+    `canUpdateActiveView must strictly require searchToken === searchRunTokenRef.current even for explicit downloads: ${canUpdateBody}`,
+  );
+  assert.ok(
+    /isExplicitDownload\s*\|\|\s*canUpdateActiveView\(\)/.test(isCurrentBody),
+    `isCurrentSearch must allow explicit downloads to finish background task refresh: ${isCurrentBody}`,
+  );
+
+  // Runtime check for concurrent active VV download during newer VH search on the same source
+  let currentSearchToken = 10;
+  const startSearchToken = 10;
+  currentSearchToken = 11; // newer VH search started while VV download is in flight
+  const canUpdateActiveView = () => startSearchToken === currentSearchToken;
+  const isCurrentSearch = () => true || canUpdateActiveView();
+  assert.equal(isCurrentSearch(), true);
+  assert.equal(canUpdateActiveView(), false, "old VV download must not mark newer VH search row as downloaded");
+
+  // Early-return persistence failure check on both GEE and open-geodata download branches
+  assert.equal(
+    src.includes("return Boolean(res.downloaded_file || res.downloaded_path || res.output_path);"),
+    false,
+    "GEE early-return must never ignore task_recorded === false",
+  );
+  const earlyReturns = src.match(/return Boolean\(savedPath\) && res\.task_recorded !== false/g) || [];
+  assert.ok(earlyReturns.length >= 2, "both GEE and open-geodata early-returns must enforce res.task_recorded !== false");
+
+  // downloadGeeResultRow must check searchRunTokenRef and handle task_recorded === false even when view changed
+  const geeRowMatch = src.match(
+    /const\s+downloadGeeResultRow\s*=\s*useCallback\([\s\S]*?return Boolean\(savedPath\) && taskRecordedOk;[\s\S]*?\}, \[workingAoi/,
+  );
+  assert.ok(geeRowMatch, "downloadGeeResultRow must compute canUpdateGeeRowView with searchRunTokenRef and surface taskRecordedOk");
+  assert.ok(
+    geeRowMatch[0].includes("searchRunTokenRef.current === reqSearchToken"),
+    "downloadGeeResultRow must bind reqSearchToken",
+  );
+  assert.ok(
+    src.includes("searchRunTokenRef.current === confirmSearchToken"),
+    "outer confirmation callbacks must guard setCheckedSceneIds against stale search/source switches",
+  );
 });

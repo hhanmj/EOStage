@@ -5,7 +5,7 @@
  * have identical swipe capability across Sentinel-2, Landsat, HLS, SAR, and GEE layers.
  */
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { getSentinel2MapPreview, type Bbox, type SceneRow } from "@/lib/bridge";
 import {
   isSentinel2L2aCatalogProduct,
@@ -14,6 +14,11 @@ import {
 } from "@/lib/sentinel2Catalog";
 import { landsatMapTilePreview } from "@/lib/landsatCatalog";
 import { hlsMapTilePreview } from "@/lib/hlsCatalog";
+import {
+  directPreviewImageUrlFor,
+  proxyablePreviewImageUrlFor,
+} from "@/hooks/useWorkbenchMapPreview";
+import { sharedGeodataPreviewQueue } from "@/shell/api/geodataPreviewLoader";
 import { opticalQuicklookItemId } from "@/shell/api/opticalQuicklookLogic";
 import { geeCloudAnalyze } from "@/lib/geeCloudSuiteClient";
 import type { MapSwipeLayerSpec } from "@/components/WorkbenchMap";
@@ -32,6 +37,7 @@ export function useSceneSwipeComparison({
   const [swipeLeftLayer, setSwipeLeftLayer] = useState<MapSwipeLayerSpec | null>(null);
   const [swipeRightLayer, setSwipeRightLayer] = useState<MapSwipeLayerSpec | null>(null);
   const [swipePosition, setSwipePosition] = useState<number>(50);
+  const swipeRequestGenRef = useRef<{ left: number; right: number }>({ left: 0, right: 0 });
 
   const sceneToSwipeSpec = useCallback(
     (scene: SceneRow): MapSwipeLayerSpec | null => {
@@ -50,17 +56,7 @@ export function useSceneSwipeComparison({
         (scene.sar_product ? landsatMapTilePreview(scene.sar_product)?.urlTemplate : null) ||
         hlsMapTilePreview(scene)?.urlTemplate ||
         undefined;
-      const previewAssetUrl = scene.assets?.find(
-        (a) =>
-          a.role === "preview" ||
-          a.role === "browse" ||
-          /thumbnail|quicklook|browse/i.test(a.asset_key || "")
-      )?.url;
-      const previewUrl =
-        (typeof meta.thumbnail_url === "string" && meta.thumbnail_url.trim()) ||
-        (typeof meta.quicklook_url === "string" && meta.quicklook_url.trim()) ||
-        (typeof previewAssetUrl === "string" && previewAssetUrl.trim()) ||
-        undefined;
+      const previewUrl = directPreviewImageUrlFor(scene) ?? undefined;
       return {
         id: scene.scene_id,
         title: scene.file_name || scene.scene_id,
@@ -76,6 +72,8 @@ export function useSceneSwipeComparison({
   const resolveSentinel2SwipeTileAsync = useCallback(
     (
       scene: SceneRow,
+      side: "left" | "right",
+      expectedGen: number,
       setLayer: React.Dispatch<React.SetStateAction<MapSwipeLayerSpec | null>>
     ) => {
       const product = scene.sar_product;
@@ -88,6 +86,7 @@ export function useSceneSwipeComparison({
         item_id: itemId,
       })
         .then((res) => {
+          if (swipeRequestGenRef.current[side] !== expectedGen) return;
           if (!res.ok || res.preview.product_key !== itemId) return;
           const resolved = sentinel2ResolvedMapTilePreview(product, res.preview.map_item_id);
           if (!resolved?.urlTemplate) return;
@@ -108,6 +107,8 @@ export function useSceneSwipeComparison({
     (
       scene: SceneRow,
       spec: MapSwipeLayerSpec,
+      side: "left" | "right",
+      expectedGen: number,
       setLayer: React.Dispatch<React.SetStateAction<MapSwipeLayerSpec | null>>
     ) => {
       const isGeeComposite = scene.scene_id.startsWith("gee-composite::");
@@ -133,6 +134,7 @@ export function useSceneSwipeComparison({
           ...(isGeeComposite && typeof maxCloud === "number" ? { max_cloud: maxCloud } : {}),
         })
           .then((res) => {
+            if (swipeRequestGenRef.current[side] !== expectedGen) return;
             if (!res) return;
             setLayer((curr) =>
               curr && curr.id === scene.scene_id
@@ -149,13 +151,35 @@ export function useSceneSwipeComparison({
           });
         return;
       }
-      resolveSentinel2SwipeTileAsync(scene, setLayer);
+      resolveSentinel2SwipeTileAsync(scene, side, expectedGen, setLayer);
+      if (!spec.previewDataUrl) {
+        const proxyUrl = proxyablePreviewImageUrlFor(scene);
+        if (proxyUrl) {
+          void sharedGeodataPreviewQueue
+            .enqueue(proxyUrl)
+            .then((res) => {
+              if (swipeRequestGenRef.current[side] !== expectedGen) return;
+              if (res.status !== "loaded" || !res.dataUrl) return;
+              const resolvedDataUrl = res.dataUrl;
+              setLayer((curr) =>
+                curr && curr.id === scene.scene_id
+                  ? { ...curr, previewDataUrl: resolvedDataUrl }
+                  : curr
+              );
+            })
+            .catch(() => {
+              // Ignore transient proxied swipe preview failure; footprint remains intact.
+            });
+        }
+      }
     },
     [resolveSentinel2SwipeTileAsync]
   );
 
   const handlePinSwipeLeft = useCallback(
     (scene: SceneRow) => {
+      const nextGen = swipeRequestGenRef.current.left + 1;
+      swipeRequestGenRef.current.left = nextGen;
       if (swipeLeftLayer?.id === scene.scene_id) {
         setSwipeLeftLayer(null);
         return;
@@ -163,7 +187,7 @@ export function useSceneSwipeComparison({
       const spec = sceneToSwipeSpec(scene);
       setSwipeLeftLayer(spec);
       if (spec && !spec.tileUrlTemplate) {
-        resolveSwipeTileAsync(scene, spec, setSwipeLeftLayer);
+        resolveSwipeTileAsync(scene, spec, "left", nextGen, setSwipeLeftLayer);
       }
     },
     [swipeLeftLayer?.id, sceneToSwipeSpec, resolveSwipeTileAsync]
@@ -171,6 +195,8 @@ export function useSceneSwipeComparison({
 
   const handlePinSwipeRight = useCallback(
     (scene: SceneRow) => {
+      const nextGen = swipeRequestGenRef.current.right + 1;
+      swipeRequestGenRef.current.right = nextGen;
       if (swipeRightLayer?.id === scene.scene_id) {
         setSwipeRightLayer(null);
         return;
@@ -178,17 +204,43 @@ export function useSceneSwipeComparison({
       const spec = sceneToSwipeSpec(scene);
       setSwipeRightLayer(spec);
       if (spec && !spec.tileUrlTemplate) {
-        resolveSwipeTileAsync(scene, spec, setSwipeRightLayer);
+        resolveSwipeTileAsync(scene, spec, "right", nextGen, setSwipeRightLayer);
       }
     },
     [swipeRightLayer?.id, sceneToSwipeSpec, resolveSwipeTileAsync]
   );
 
   const clearSwipe = useCallback(() => {
+    swipeRequestGenRef.current.left += 1;
+    swipeRequestGenRef.current.right += 1;
     setSwipeLeftLayer(null);
     setSwipeRightLayer(null);
     setSwipePosition(50);
   }, []);
+
+  const handlePinCustomSwipeLeft = useCallback(
+    (spec: MapSwipeLayerSpec | null) => {
+      swipeRequestGenRef.current.left += 1;
+      if (!spec) {
+        setSwipeLeftLayer(null);
+        return;
+      }
+      setSwipeLeftLayer((curr) => (curr?.id === spec.id ? null : spec));
+    },
+    []
+  );
+
+  const handlePinCustomSwipeRight = useCallback(
+    (spec: MapSwipeLayerSpec | null) => {
+      swipeRequestGenRef.current.right += 1;
+      if (!spec) {
+        setSwipeRightLayer(null);
+        return;
+      }
+      setSwipeRightLayer((curr) => (curr?.id === spec.id ? null : spec));
+    },
+    []
+  );
 
   return {
     swipeLeftLayer,
@@ -198,5 +250,7 @@ export function useSceneSwipeComparison({
     clearSwipe,
     handlePinSwipeLeft,
     handlePinSwipeRight,
+    handlePinCustomSwipeLeft,
+    handlePinCustomSwipeRight,
   };
 }

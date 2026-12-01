@@ -684,4 +684,31 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     assert.ok(container.querySelector('[data-resource-id="science.sentinel-1.standard.v1"]'));
     assert.ok(container.querySelector('[data-resource-id="science.landsat.c2-l2.v1"]'));
   });
+
+  await suite.test("14. DLR EnMAP 在 v1 界面目录（含全部、光学分类与关键词搜索）中已隐藏，即使后端列表含该源", () => {
+    const { getByTestId, getByPlaceholderText, container } = render(
+      <DataSourceCatalogModal
+        isOpen={true}
+        onClose={() => {}}
+        availableSources={[
+          ...mockSources,
+          {
+            resource_id: "science.dlr.enmap.l2a.v1",
+            display_name_zh: "DLR EnMAP 高光谱 L2A 地表反射率",
+            family: "optical",
+          } as SourceDescriptor,
+        ]}
+        activeResourceId="science.sentinel-1.standard.v1"
+        onSelectSource={() => {}}
+      />
+    );
+
+    assert.strictEqual(container.querySelector('[data-resource-id="science.dlr.enmap.l2a.v1"]'), null);
+    fireEvent.click(getByTestId("catalog-nav-primary-optical"));
+    assert.strictEqual(container.querySelector('[data-resource-id="science.dlr.enmap.l2a.v1"]'), null);
+
+    const searchInput = getByPlaceholderText(/搜索名称|Search|検索/) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "EnMAP" } });
+    assert.strictEqual(container.querySelector('[data-resource-id="science.dlr.enmap.l2a.v1"]'), null);
+  });
 });

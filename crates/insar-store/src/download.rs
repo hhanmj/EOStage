@@ -108,13 +108,19 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        validate_scheduler_item(&transaction, &result.task_id, &result.item_id)?;
-        let expected_revision = current_download_revision(&transaction, &result.task_id)?;
-        let next_revision =
-            persist_download_result(&transaction, result, expected_revision, false)?;
+        let next_revision = save_scheduler_download_result_on_conn(&transaction, result)?;
         transaction.commit()?;
         Ok(next_revision)
     }
+}
+
+pub(crate) fn save_scheduler_download_result_on_conn(
+    connection: &Connection,
+    result: &DownloadItemResult,
+) -> Result<u64, StoreError> {
+    validate_scheduler_item(connection, &result.task_id, &result.item_id)?;
+    let expected_revision = current_download_revision(connection, &result.task_id)?;
+    persist_download_result(connection, result, expected_revision, false)
 }
 
 pub(crate) fn persist_download_result(

@@ -85,6 +85,17 @@ test("Derived SAR interferograms expose track/frame filters and USGS earthquake 
 });
 
 test("SAR/Optical temporal sources and GACOS discrete dates preserve expected modes", () => {
+  for (const id of [
+    "science.sentinel-1.standard.v1",
+    "science.sentinel-2.l2a.v1",
+    "science.usgs.declass.v1",
+    "science.dlr.enmap.l2a.v1",
+  ]) {
+    const spec = getDataSourceFilterSpec(id);
+    assert.equal(spec.aoiMode, "required");
+    assert.equal(spec.timeMode, "range");
+  }
+
   const s1 = getDataSourceFilterSpec("sar.sentinel-1.slc.v1");
   assert.equal(s1.aoiMode, "required");
   assert.equal(s1.timeMode, "range");

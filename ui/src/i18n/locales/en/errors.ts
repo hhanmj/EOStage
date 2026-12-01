@@ -315,6 +315,11 @@ export const errors: Messages["errors"] = {
     footprintMissing: "This result has no scene footprint. Search again and retry.",
     dataReadFailed: "Failed to read data. Select the current project or study area again and retry.",
     generic: "The operation failed. Try again later; if the problem persists, check the diagnostic log.",
+    openGeodataNetworkProxy: "Network or proxy connection failed when contacting this data service. If you are on a restricted network, enable and verify your proxy in Settings -> Network & Proxy, then retry.",
+    openGeodataTimeout: "The data catalogue request timed out, likely due to high upstream load. Retry shortly or narrow your time window.",
+    openGeodataAuth: "This data source requires valid credentials or access permission (HTTP 401/403). Check your account status in Settings -> Data Service Accounts and retry.",
+    openGeodataUpstreamBusy: "The upstream data service is temporarily busy or unavailable. Please try again later.",
+    dlrEnmapPortalHint: "The DLR EOC public STAC catalogue is temporarily unavailable; once you identify a scene ID, sign in and download from eoweb.dlr.de.",
   },
   messageKeys: {
     shell: {

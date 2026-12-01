@@ -60,6 +60,8 @@ export const CSP_ALLOWED_IMAGE_HOSTS = new Set<string>([
 export const PROXYABLE_PREVIEW_HOSTS = new Set<string>([
   "sentinel-s1-l1c.s3.eu-central-1.amazonaws.com",
   "sentinel-s1-l1c.s3.amazonaws.com",
+  "ims.cr.usgs.gov",
+  "earthexplorer.usgs.gov",
 ]);
 
 export function isProxyablePreviewUrl(url?: string | null): url is string {

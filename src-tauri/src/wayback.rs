@@ -432,13 +432,8 @@ fn lon_lat_to_tile(lon: f64, lat: f64, z: u32) -> (u32, u32) {
     )
 }
 
-fn normalize_bbox(raw: [f64; 4]) -> [f64; 4] {
-    [
-        raw[0].min(raw[2]),
-        raw[1].min(raw[3]),
-        raw[0].max(raw[2]),
-        raw[1].max(raw[3]),
-    ]
+fn normalize_bbox(raw: [f64; 4]) -> Result<[f64; 4], String> {
+    crate::geodata_tools::validate_wgs84_bbox(raw)
 }
 
 fn lon_to_mercator_x(lon: f64) -> f64 {
@@ -614,7 +609,7 @@ pub(crate) fn probe_wayback_max_zoom(
     bbox_raw: [f64; 4],
     version_id: Option<&str>,
 ) -> Result<Value, String> {
-    let bbox = normalize_bbox(bbox_raw);
+    let bbox = normalize_bbox(bbox_raw)?;
     let center_lon = (bbox[0] + bbox[2]) * 0.5;
     let center_lat = (bbox[1] + bbox[3]) * 0.5;
 
@@ -678,6 +673,9 @@ pub(crate) fn probe_wayback_max_zoom(
                             }));
                         }
                         Ok(_) => {
+                            saw_not_found = true;
+                        }
+                        Err(e) if e.contains("empty body") => {
                             saw_not_found = true;
                         }
                         Err(e) => {
@@ -766,6 +764,9 @@ fn query_metadata_layer_once(
         path.push_str(&layer_id.to_string());
         path.push_str("/query");
         query_url.set_path(&path);
+    }
+    if let Err(err) = validate_metadata_layer_url(query_url.as_str()) {
+        return MetadataQueryOutcome::TransientError(err);
     }
     let env_json = json!({
         "xmin": bbox[0],
@@ -1304,7 +1305,7 @@ pub(crate) fn handle_wayback_dataset(
         "esri_wayback_scan_start" => {
             let bbox = normalize_bbox(req.bbox.ok_or_else(|| {
                 "MISSING_BBOX: esri_wayback_scan_start 需要当前研究区 bbox".to_owned()
-            })?);
+            })?)?;
             let zoom = req
                 .gee_params
                 .as_ref()
@@ -1677,6 +1678,21 @@ mod tests {
         let url = validate_metadata_layer_url(&format!("http://{addr}/MapServer")).unwrap();
         let out = query_metadata_layer_once(&tmp_dir, &url, 4, [117.1, 31.8, 117.2, 31.9], false);
         srv.join().unwrap();
+
+        // Initial-hop SSRF/allowlist check must reject unallowlisted/metadata URL before sending
+        let evil_url = Url::parse("https://169.254.169.254/latest").unwrap();
+        let evil_out = query_metadata_layer_once(
+            &tmp_dir,
+            &evil_url,
+            4,
+            [117.1, 31.8, 117.2, 31.9],
+            false,
+        );
+        assert!(matches!(
+            evil_out,
+            MetadataQueryOutcome::TransientError(ref msg) if msg.contains("WAYBACK_INVALID_METADATA_URL")
+        ));
+
         let _ = fs::remove_dir_all(&tmp_dir);
 
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -1722,6 +1738,12 @@ mod tests {
                 sql: None,
                 gee_params: None,
                 zooms: None,
+                clip_to_aoi: None,
+                max_qps: None,
+                resume: None,
+                output_crs: None,
+                overlay_source: None,
+                custom_headers: None,
             };
             let err = crate::geodata_tools::execute_open_geodata_query_with_progress(
                 &tmp_dir,
@@ -1733,6 +1755,18 @@ mod tests {
                 err.contains("INVALID_WAYBACK_VERSION_ID"),
                 "expected INVALID_WAYBACK_VERSION_ID for {bad_spec}, got: {err}"
             );
+        }
+        for bad_bb in [[f64::NAN, 31.0, 118.0, 32.0], [118.0, 31.0, 117.0, 32.0]] {
+            for ds in ["esri_wayback_probe_zoom", "esri_wayback_scan_start"] {
+                let req = crate::geodata_tools::OpenGeodataQueryRequest {
+                    dataset: ds.to_owned(),
+                    bbox: Some(bad_bb),
+                    ..Default::default()
+                };
+                let err = handle_wayback_dataset(&tmp_dir, ds, &req)
+                    .expect_err("NaN/inverted bbox must fail closed before cache or HTTP");
+                assert!(err.contains("INVALID_BBOX"), "{ds}: {err}");
+            }
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     }

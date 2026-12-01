@@ -71,6 +71,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
     aoiMode: "none",
     timeMode: "none",
   },
+  "science.usgs.declass.v1": TEMPORAL_RANGE_AOI_SPEC,
 
   // 静态高程、底图与专题基准
   "auxiliary.xyz-tiles.v1": STATIC_AOI_SPEC,

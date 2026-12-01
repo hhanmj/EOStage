@@ -34,11 +34,19 @@ import {
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
 import {
   DEFAULT_SORT_STATE,
+  extractSceneMagnitude,
   nextSort,
   sortKeysFor,
   sortScenes,
   type SortState,
 } from "@/shell/api/resultListLogic";
+import {
+  defaultSortForDomain,
+  hasPositiveRemoteSize,
+  isSceneStackable,
+  resolveEffectiveSortState,
+  resolveResultListDomain,
+} from "@/shell/api/resultListContract";
 import { extractCloudCover } from "@/shell/api/rowProjection";
 import { CatalogResultRow } from "../CatalogResultRow";
 import { inferResourceIdFromSceneId } from "./AgentMapSceneDrawer";
@@ -217,7 +225,28 @@ export function AgentUnifiedResultsDeck({
   className,
 }: AgentUnifiedResultsDeckProps) {
   const { t } = useI18n();
-  const [sortState, setSortState] = useState<SortState>(DEFAULT_SORT_STATE);
+  const activeBatchResourceId = useMemo(() => {
+    if (activeFilter !== "all") {
+      return batches.find((b) => b.batchId === activeFilter)?.resourceId ?? null;
+    }
+    return batches.length === 1 ? (batches[0].resourceId ?? null) : null;
+  }, [activeFilter, batches]);
+  const activeDomain = useMemo(
+    () => (activeBatchResourceId ? resolveResultListDomain(activeBatchResourceId) : null),
+    [activeBatchResourceId]
+  );
+  const domainDefaultSort = useMemo(
+    () => (activeDomain ? defaultSortForDomain(activeDomain) : DEFAULT_SORT_STATE),
+    [activeDomain]
+  );
+  const [sortState, setSortState] = useState<SortState>(() => domainDefaultSort);
+  const prevActiveDomainRef = useRef(activeDomain);
+  useEffect(() => {
+    if (prevActiveDomainRef.current !== activeDomain) {
+      prevActiveDomainRef.current = activeDomain;
+      setSortState(domainDefaultSort);
+    }
+  }, [activeDomain, domainDefaultSort]);
   const [stackGrouped, setStackGrouped] = useState<boolean>(false);
   const [collapsedStackKeys, setCollapsedStackKeys] = useState<Set<string>>(new Set());
   const [expandedFailureIds, setExpandedFailureIds] = useState<Set<string>>(new Set());
@@ -233,29 +262,76 @@ export function AgentUnifiedResultsDeck({
     });
   };
 
+  const batchResourceById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of batches) {
+      if (b.batchId && b.resourceId) {
+        map.set(b.batchId, b.resourceId);
+      }
+    }
+    return map;
+  }, [batches]);
   const hasOpticalCloud = useMemo(
     () => scenes.some((sc) => extractCloudCover(sc) !== null),
     [scenes]
   );
   const hasSarOrbitOrFrame = useMemo(
-    () => scenes.some((sc) => typeof sc.relative_orbit === "number" || typeof sc.frame === "number"),
+    () =>
+      scenes.some(
+        (sc) =>
+          (typeof sc.relative_orbit === "number" && Number.isFinite(sc.relative_orbit)) ||
+          (typeof sc.path === "number" && Number.isFinite(sc.path)) ||
+          (typeof sc.frame === "number" && Number.isFinite(sc.frame))
+      ),
     [scenes]
+  );
+  const hasSize = useMemo(
+    () => scenes.some(hasPositiveRemoteSize),
+    [scenes]
+  );
+  const hasMagnitude = useMemo(
+    () => scenes.some((sc) => extractSceneMagnitude(sc) !== null),
+    [scenes]
+  );
+  const hasStackableScenes = useMemo(
+    () =>
+      scenes.length === 0 ||
+      scenes.some((sc) => {
+        const scBatchId = resolveBatchIdForScene?.(sc);
+        const authoritativeRid =
+          activeBatchResourceId ??
+          (scBatchId ? batchResourceById.get(scBatchId) : null) ??
+          inferResourceIdFromSceneId(sc.scene_id);
+        return isSceneStackable(sc, authoritativeRid);
+      }),
+    [scenes, activeBatchResourceId, resolveBatchIdForScene, batchResourceById]
   );
   const availableSortKeys = useMemo(
     () =>
       sortKeysFor("mixed", hasOpticalCloud, {
         hasOpticalKeys: hasOpticalCloud,
         hasSarKeys: hasSarOrbitOrFrame,
-        hasSourceKey: batches.length > 1,
+        hasSourceKey: activeFilter === "all" && batches.length > 1,
+        hasSizeKey: scenes.length === 0 || hasSize,
+        hasMagnitudeKey: hasMagnitude,
       }),
-    [batches.length, hasOpticalCloud, hasSarOrbitOrFrame]
+    [activeFilter, batches.length, hasOpticalCloud, hasSarOrbitOrFrame, hasSize, hasMagnitude, scenes.length]
   );
-  const effectiveSort = useMemo<SortState>(() => {
-    if (availableSortKeys.some((k) => k.key === sortState.key)) {
-      return sortState;
+  const effectiveSort = useMemo<SortState>(
+    () => resolveEffectiveSortState(sortState, availableSortKeys, domainDefaultSort),
+    [availableSortKeys, sortState, domainDefaultSort]
+  );
+  useEffect(() => {
+    if (sortState.key !== effectiveSort.key || sortState.dir !== effectiveSort.dir) {
+      setSortState(effectiveSort);
     }
-    return { key: "date", dir: sortState.dir };
-  }, [availableSortKeys, sortState]);
+  }, [sortState.key, sortState.dir, effectiveSort]);
+
+  useEffect(() => {
+    if (!hasStackableScenes && stackGrouped) {
+      setStackGrouped(false);
+    }
+  }, [hasStackableScenes, stackGrouped]);
 
   const toggleFailureExpand = (id: string) => {
     setExpandedFailureIds((prev) => {
@@ -278,9 +354,9 @@ export function AgentUnifiedResultsDeck({
   );
 
   const sortedGroups = useMemo(() => {
-    if (!stackGrouped) return [];
+    if (!stackGrouped || !hasStackableScenes) return [];
     return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [sortedScenes, stackGrouped]);
+  }, [sortedScenes, stackGrouped, hasStackableScenes]);
 
   useEffect(() => {
     if (!locateRequest?.sceneId) return;
@@ -378,22 +454,24 @@ export function AgentUnifiedResultsDeck({
           </span>
 
           {/* 同幅归组开关 + 统一排序胶囊 */}
-          <button
-            type="button"
-            data-testid="btn-agent-dock-stack-toggle"
-            aria-pressed={stackGrouped}
-            onClick={() => setStackGrouped((prev) => !prev)}
-            title={t("mapWorkbench.results.groupByFrameTitle")}
-            className={cn(
-              "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs transition-colors cursor-pointer select-none border",
-              stackGrouped
-                ? "bg-sp-text text-sp-surface border-sp-text font-medium"
-                : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
-            )}
-          >
-            <Layers className="h-3 w-3 shrink-0" />
-            <span>{t("mapWorkbench.results.groupByFrame")}</span>
-          </button>
+          {hasStackableScenes && (
+            <button
+              type="button"
+              data-testid="btn-agent-dock-stack-toggle"
+              aria-pressed={stackGrouped}
+              onClick={() => setStackGrouped((prev) => !prev)}
+              title={t("mapWorkbench.results.groupByFrameTitle")}
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs transition-colors cursor-pointer select-none border",
+                stackGrouped
+                  ? "bg-sp-text text-sp-surface border-sp-text font-medium"
+                  : "border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text"
+              )}
+            >
+              <Layers className="h-3 w-3 shrink-0" />
+              <span>{t("mapWorkbench.results.groupByFrame")}</span>
+            </button>
+          )}
 
           <div className="hidden sm:inline-flex items-center gap-0.5 pl-1 border-l border-sp-line">
             {availableSortKeys.map((item) => {
@@ -402,7 +480,7 @@ export function AgentUnifiedResultsDeck({
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setSortState((prev) => nextSort(prev, item.key))}
+                  onClick={() => setSortState(nextSort(effectiveSort, item.key))}
                   className={cn(
                     "inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs transition-colors cursor-pointer select-none whitespace-nowrap",
                     active
@@ -576,7 +654,7 @@ export function AgentUnifiedResultsDeck({
             );
           };
 
-          if (!stackGrouped) {
+          if (!stackGrouped || !hasStackableScenes) {
             return sortedScenes.map(renderSceneRow);
           }
 

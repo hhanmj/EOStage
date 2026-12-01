@@ -2458,6 +2458,75 @@ fn card_snapshot(
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
         }
+        Some(tool @ ("gis_local_process" | "gis_external_execute")) => {
+            let source = if tool == "gis_external_execute" {
+                format!(
+                    "external_gis:{}",
+                    input
+                        .get("toolchain")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                )
+            } else {
+                "local_gis".to_owned()
+            };
+            let op_or_action = if tool == "gis_external_execute" {
+                format!(
+                    "{}{}",
+                    field("action"),
+                    if field("algorithm").is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", field("algorithm"))
+                    }
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    field("domain"),
+                    if field("operation").is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", field("operation"))
+                    }
+                )
+            };
+            let out_name = input
+                .get("output_filename")
+                .or_else(|| input.get("output_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    std::path::Path::new(s)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("gis_output")
+                        .to_owned()
+                });
+            let snapshot = json!({
+                "kind": "extension_gis",
+                "tool_id": tool,
+                "source": source,
+                "range": {
+                    "aoi_name": Value::Null,
+                    "area_km2": Value::Null,
+                    "time_range": Value::Null,
+                    "product": if op_or_action.trim().is_empty() {
+                        tool.to_owned()
+                    } else {
+                        op_or_action
+                    },
+                },
+                "estimated_bytes": Value::Null,
+                "output_dir": out_name.map(Value::String).unwrap_or(Value::Null),
+                "result_count": Value::Null,
+                "already_queued_count": Value::Null,
+                "orbit_directions": [],
+                "selected_items_preview": [],
+            });
+            Ok((snapshot, source, serde_json::Map::new()))
+        }
         _ => Err(HostError::Invalid),
     }
 }
@@ -3272,6 +3341,11 @@ fn is_allowlisted_open_geodata_agent_dataset(dataset: &str) -> bool {
             | "tum_eot20"
             | "gebco_2026"
             | "noaa_etopo_2022"
+            | "esri_wayback_versions"
+            | "esri_wayback_probe_zoom"
+            | "esri_wayback_scan_start"
+            | "esri_wayback_scan_status"
+            | "esri_wayback_scan_cancel"
     )
 }
 
@@ -3331,7 +3405,11 @@ fn open_geodata_query_has_side_effect(args: &Value) -> bool {
 
 fn is_side_effect_download_extension_tool(tool_id: &str, args: &Value) -> bool {
     match tool_id {
-        "nisar_create_subset_task" | "gee_chunked_download" | "gee_download" => true,
+        "nisar_create_subset_task"
+        | "gee_chunked_download"
+        | "gee_download"
+        | "gis_local_process"
+        | "gis_external_execute" => true,
         "open_geodata_query" => open_geodata_query_has_side_effect(args),
         _ => false,
     }
@@ -5657,22 +5735,43 @@ where
                     .is_some_and(|s| {
                         !s.is_empty() && (s.contains('/') || s.contains('\\') || s.contains(':'))
                     }));
+            let is_gis_exec =
+                call.name == "gis_local_process" || call.name == "gis_external_execute";
             let block_reason = if mode == PermissionMode::ConfirmChanges {
-                Some((
-                    "requires_user_confirmation",
-                    "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
-                    "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
-                ))
+                if is_gis_exec {
+                    (
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接执行本地或外部 GIS 写盘处理。",
+                        "请先向用户说明待执行的 GIS 处理算子、输入文件与预期产物（或先调用只读检查工具），不要重复直接调用；请在用户明确确认或批准后执行。",
+                    )
+                } else {
+                    (
+                        "requires_user_confirmation",
+                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
+                        "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
+                    )
+                }
             } else if custom_dir_requested {
-                Some((
+                (
                     "output_dir_unverified",
                     "模型直接指定的输出目录未经用户确认，已拒绝自动启动下载。",
                     "请省略 output_root / output_dir 以使用默认下载目录，或让用户在桌面确认卡上指定目录。",
-                ))
+                )
+            } else if is_gis_exec {
+                (
+                    "plan_approval_required",
+                    "本地或外部 GIS 副作用工具未经过已批准的执行计划（propose_plan）与持久化审批留痕，已阻止直接执行。",
+                    "请先通过 propose_plan 提交包含该 GIS 工具步骤的执行计划，待桌面确认卡批准后再执行。",
+                )
             } else {
-                None
+                (
+                    "plan_approval_required",
+                    "侧信道或扩展下载工具未经过已批准的执行计划（propose_plan）与持久化审批留痕，已阻止直接执行。",
+                    "请先通过 propose_plan 提交下载计划并通过确认与审批校验流程后再执行下载任务。",
+                )
             };
-            if let Some((reason, msg_zh, hint_zh)) = block_reason {
+            {
+                let (reason, msg_zh, hint_zh) = block_reason;
                 self.note_failure();
                 let mut writer = lock(&self.writer);
                 let result = json!({
@@ -5697,9 +5796,6 @@ where
                 );
                 round("failed", true, Some(&result));
                 return Ok(result);
-            }
-            if let Some(denied) = persist_auto_extension_approval(mode) {
-                return Ok(denied);
             }
         }
         // Uniform side-effect authorization gate for external local execution tools
@@ -9538,18 +9634,39 @@ where
                 refusal
             })?;
             let refuse = |reason| PlanRefusal::new(HostError::Invalid, reason).at(index, tool_id);
-            let tool = catalog::resolve(tool_id).map_err(|_| refuse("steps_invalid"))?;
-            if tool.confirmation == "none" {
-                return Err(refuse("tool_not_plannable"));
-            }
+            let is_ext_gis = permission::is_plannable_extension_side_effect_tool(tool_id);
+            let (tool_confirmation, tool_description) = if is_ext_gis {
+                (
+                    "plan_confirm".to_owned(),
+                    if tool_id == "gis_external_execute" {
+                        "受控外部 GIS 工具链执行".to_owned()
+                    } else {
+                        "本地 GIS 栅格/矢量处理".to_owned()
+                    },
+                )
+            } else {
+                let tool = catalog::resolve(tool_id).map_err(|_| refuse("steps_invalid"))?;
+                if tool.confirmation == "none" {
+                    return Err(refuse("tool_not_plannable"));
+                }
+                (tool.confirmation.clone(), tool.description.clone())
+            };
             let mut input = step
                 .get("input")
                 .filter(|input| input.is_object())
                 .cloned()
                 .ok_or_else(|| refuse("input_invalid").detail("input must be an object"))?;
+            if is_ext_gis {
+                let encoded_len = serde_json::to_vec(&input)
+                    .map(|bytes| bytes.len())
+                    .unwrap_or(usize::MAX);
+                if encoded_len > 32 * 1024 {
+                    return Err(refuse("input_invalid").detail("extension gis input too large"));
+                }
+            }
             // Identity keys are minted by the host, not chosen by the model.
             let key = format!("{plan_id}-{index}");
-            if tool.confirmation == "plan_confirm" {
+            if tool_confirmation == "plan_confirm" {
                 input["event_id"] = json!(key);
             }
             if tool_id == "update_download_task" {
@@ -9720,7 +9837,7 @@ where
             } else {
                 None
             };
-            if tool_id != "search_start" && tool_id != "working_aoi_set" {
+            if !is_ext_gis && tool_id != "search_start" && tool_id != "working_aoi_set" {
                 if let Some(problem) = host::input_problem(tool_id, &input) {
                     return Err(refuse("input_invalid").detail(problem));
                 }
@@ -9743,8 +9860,8 @@ where
                 .map(|label| label.chars().take(80).collect::<String>())
                 .filter(|label| !label.trim().is_empty())
                 .or(default_label)
-                .unwrap_or_else(|| tool.description.clone());
-            let mut card = json!({"tool_id": tool_id, "label_zh": label, "tier": tier(&tool.confirmation), "status": "pending"});
+                .unwrap_or(tool_description);
+            let mut card = json!({"tool_id": tool_id, "label_zh": label, "tier": tier(&tool_confirmation), "status": "pending"});
             // A search runs without a click in every mode; the card discloses
             // which source it asks and for what (never the geometry).
             if tool_id == "search_start" {
@@ -9760,7 +9877,7 @@ where
                 });
             }
             let mut frozen_step = json!({"tool_id": tool_id, "input": input, "label_zh": label});
-            if tool.confirmation == "plan_confirm" {
+            if tool_confirmation == "plan_confirm" {
                 frozen_step["event_id"] = json!(key);
             }
             cards.push(card);
@@ -9770,8 +9887,11 @@ where
         let confirm_step = frozen.iter().position(|step| {
             step.get("tool_id")
                 .and_then(Value::as_str)
-                .and_then(|id| catalog::resolve(id).ok())
-                .is_some_and(|tool| tool.confirmation == "plan_confirm")
+                .is_some_and(|id| {
+                    permission::is_plannable_extension_side_effect_tool(id)
+                        || catalog::resolve(id)
+                            .is_ok_and(|tool| tool.confirmation == "plan_confirm")
+                })
         });
         let mut intent = json!({ "steps": &frozen });
         if let Some(index) = confirm_step {
@@ -10941,23 +11061,67 @@ where
             // The first step re-reads the Store fingerprint: a change after the
             // approval expires the plan. Later steps are bounded by their own
             // per-task revision check in `authorize_step`.
-            let authorized = self.service.with_store(|store| {
-                let current = if index == 0 {
-                    plan::plan_revision(store, &intent).map_err(ExecutionError::from)?
-                } else {
-                    row.store_revision_seen
-                };
-                executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
-            });
-            let outcome = match authorized {
-                Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
-                    &tool,
-                    &input,
-                    &mut parked.state.writer,
-                    &at,
-                ),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(ExecutionError::ToolDenied),
+            let outcome = if permission::is_plannable_extension_side_effect_tool(tool_id) {
+                let authorized = self.service.with_store(|store| {
+                    let current = if index == 0 {
+                        plan::plan_revision(store, &intent).map_err(ExecutionError::from)?
+                    } else {
+                        row.store_revision_seen
+                    };
+                    executor::authorize_extension_step(
+                        store, &plan_id, current, &at, tool_id, &input,
+                    )
+                });
+                match authorized {
+                    Ok(Ok(())) => {
+                        let event_id = input
+                            .get("event_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let mut exec_input = input.clone();
+                        if let Some(obj) = exec_input.as_object_mut() {
+                            obj.remove("event_id");
+                        }
+                        match self
+                            .service
+                            .application_call_extension_tool(tool_id, &exec_input)
+                        {
+                            Some(Ok(val)) => parked.state.executor.record_extension_execution(
+                                tool_id,
+                                &event_id,
+                                &val,
+                                &mut parked.state.writer,
+                                &at,
+                            ),
+                            Some(Err(_err)) => {
+                                Err(ExecutionError::Service(executor::ErrorClass::Business))
+                            }
+                            None => Err(ExecutionError::ToolDenied),
+                        }
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(ExecutionError::ToolDenied),
+                }
+            } else {
+                let authorized = self.service.with_store(|store| {
+                    let current = if index == 0 {
+                        plan::plan_revision(store, &intent).map_err(ExecutionError::from)?
+                    } else {
+                        row.store_revision_seen
+                    };
+                    executor::authorize_step(store, &plan_id, current, &at, tool_id, &input)
+                });
+                match authorized {
+                    Ok(Ok(tool)) => parked.state.executor.dispatch_authorized(
+                        &tool,
+                        &input,
+                        &mut parked.state.writer,
+                        &at,
+                    ),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(ExecutionError::ToolDenied),
+                }
             };
             let landed = parked.state.executor.take_created_tasks();
             if !landed.is_empty() {

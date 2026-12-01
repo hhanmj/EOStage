@@ -9690,8 +9690,9 @@ fn extension_download_tools_obey_session_permission_mode_parity_with_create_task
         );
     }
 
-    // 2. AutoApprove mode: model-suggested custom output_root is STILL blocked
-    //    (parity with create_task OutputDir::ModelSuggested), while default dir is allowed!
+    // 2. AutoApprove mode: model-suggested custom output_root is blocked with
+    //    `output_dir_unverified`, AND direct extension download calls without an
+    //    approved `propose_plan` are blocked with `plan_approval_required`.
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
         .unwrap();
@@ -9706,20 +9707,69 @@ fn extension_download_tools_obey_session_permission_mode_parity_with_create_task
             "nisar_create_subset_task",
             json!({"source_batch_id": "batch-1"}),
         ),
-        text_turn(json!({"text": "已在自动批准模式下创建 NISAR 子集任务。", "claims": []})),
+        text_turn(json!({"text": "直接扩展下载未走审批计划，已拦截。", "claims": []})),
     ]);
     f.host
         .send(&f.session, "执行 NISAR 裁剪下载", SendContext::default())
         .unwrap();
     events_of(&f, "conclusion", 2);
 
-    let ext_calls = f.fake.extension_calls.lock().unwrap();
-    assert_eq!(
-        ext_calls.len(),
-        1,
-        "only the default-dir AutoApprove call should execute: {ext_calls:?}"
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "AutoApprove must NEVER execute direct side-effect extension download calls without plan approval"
     );
-    assert_eq!(ext_calls[0].0, "nisar_create_subset_task");
+    let rounds = tool_rounds(&f);
+    for (call_id, expected_reason) in [
+        ("c-nisar-custom-dir", "output_dir_unverified"),
+        ("c-nisar-auto-ok", "plan_approval_required"),
+    ] {
+        let failed = rounds
+            .iter()
+            .find(|r| r["call_id"] == call_id && r["status"] == "failed")
+            .unwrap_or_else(|| panic!("expected failed tool_round for {call_id}: {rounds:?}"));
+        let out_summary = failed["output_summary"].as_str().unwrap_or("");
+        assert!(
+            out_summary.contains(expected_reason)
+                || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
+            "expected {expected_reason} / AGENT_APPROVAL_REQUIRED for {call_id}: {failed}"
+        );
+    }
+
+    // 3. FullAccess mode: direct side-effect extension download tools STILL require
+    //    `propose_plan` approval and persistence trail (`plan_approval_required`).
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-nisar-full-direct",
+            "nisar_create_subset_task",
+            json!({"source_batch_id": "batch-1"}),
+        ),
+        text_turn(json!({"text": "完全访问模式下仍需先提交审批计划。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "完全访问直接下载", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 3);
+
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "FullAccess must NEVER execute direct side-effect extension download calls without plan approval"
+    );
+    let rounds = tool_rounds(&f);
+    let failed = rounds
+        .iter()
+        .find(|r| r["call_id"] == "c-nisar-full-direct" && r["status"] == "failed")
+        .unwrap_or_else(|| {
+            panic!("expected failed tool_round for c-nisar-full-direct: {rounds:?}")
+        });
+    let out_summary = failed["output_summary"].as_str().unwrap_or("");
+    assert!(
+        out_summary.contains("plan_approval_required")
+            || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
+        "expected plan_approval_required / AGENT_APPROVAL_REQUIRED for c-nisar-full-direct: {failed}"
+    );
 }
 
 #[test]
@@ -9775,7 +9825,8 @@ fn gis_external_execute_obeys_confirm_changes_and_blocks_output_override_in_auto
         "expected confirmation denial reason: {failed}"
     );
 
-    // 2. AutoApprove still blocks params OUTPUT override, while allowing clean output_filename.
+    // 2. AutoApprove still blocks params OUTPUT override, and also requires plan approval
+    //    before invoking direct side-effect local GIS execution (`plan_approval_required`).
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
         .unwrap();
@@ -9801,20 +9852,30 @@ fn gis_external_execute_obeys_confirm_changes_and_blocks_output_override_in_auto
                 "params": {"DISTANCE": 500}
             }),
         ),
-        text_turn(json!({"text": "已在自动批准模式下执行受控缓冲分析。", "claims": []})),
+        text_turn(json!({"text": "外部 GIS 副作用工具需先经计划审批，已拦截。", "claims": []})),
     ]);
     f.host
         .send(&f.session, "执行缓冲分析", SendContext::default())
         .unwrap();
     events_of(&f, "conclusion", 2);
 
-    let ext_calls = f.fake.extension_calls.lock().unwrap();
-    assert_eq!(
-        ext_calls.len(),
-        1,
-        "only the clean AutoApprove call should execute: {ext_calls:?}"
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "AutoApprove must NEVER execute direct side-effect gis_external_execute without plan approval"
     );
-    assert_eq!(ext_calls[0].0, "gis_external_execute");
+    let rounds = tool_rounds(&f);
+    for call_id in ["c-gis-bad-out", "c-gis-auto-ok"] {
+        let failed = rounds
+            .iter()
+            .find(|r| r["call_id"] == call_id && r["status"] == "failed")
+            .unwrap_or_else(|| panic!("expected failed tool_round for {call_id}: {rounds:?}"));
+        let out_summary = failed["output_summary"].as_str().unwrap_or("");
+        assert!(
+            out_summary.contains("plan_approval_required")
+                || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
+            "expected plan_approval_required / AGENT_APPROVAL_REQUIRED for {call_id}: {failed}"
+        );
+    }
 }
 
 #[test]
@@ -9848,12 +9909,13 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
         "ConfirmChanges MUST refuse gis_local_process"
     );
 
+    // Direct call under AutoApprove is also blocked (`plan_approval_required`); must use propose_plan + approval.
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
         .unwrap();
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
-            "c-local-auto",
+            "c-local-direct-auto",
             "gis_local_process",
             json!({
                 "domain": "raster",
@@ -9862,13 +9924,44 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
                 "output_filename": "slope.tif"
             }),
         ),
+        text_turn(json!({"text": "直接调用需先提交执行计划。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "直接执行坡度计算", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+    assert!(f.fake.extension_calls.lock().unwrap().is_empty());
+
+    // Propose plan + desktop approval executes cleanly and records plan/approval rows.
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-local-propose",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "gis_local_process",
+                    "label_zh": "计算坡度",
+                    "input": {
+                        "domain": "raster",
+                        "operation": "slope",
+                        "sources": ["/tmp/dem.tif"],
+                        "output_filename": "slope.tif"
+                    }
+                }]
+            }),
+        ),
         text_turn(json!({"text": "已完成本地坡度计算。", "claims": []})),
     ]);
     let run_id = f
         .host
         .send(&f.session, "继续计算坡度", SendContext::default())
         .unwrap();
-    events_of(&f, "conclusion", 2);
+    let confirm = events_of(&f, "confirm_card", 1).pop().unwrap();
+    let ext_plan_id = confirm["plan_id"].as_str().unwrap().to_owned();
+    f.host
+        .plan_approve(&ext_plan_id, confirm["snapshot"].clone(), None)
+        .unwrap();
+    events_of(&f, "conclusion", 3);
 
     {
         let ext_calls = f.fake.extension_calls.lock().unwrap();
@@ -9876,19 +9969,16 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
         assert_eq!(ext_calls[0].0, "gis_local_process");
     }
 
-    let approval_ev = events_of(&f, "approval", 1).remove(0);
-    let ext_plan_id = approval_ev["plan_id"].as_str().unwrap();
     let (plan_row, approval_row) = {
         let store = f.fake.store.lock().unwrap();
         (
-            store.agent_plan(ext_plan_id).unwrap().unwrap(),
-            store.agent_approval(ext_plan_id).unwrap().unwrap(),
+            store.agent_plan(&ext_plan_id).unwrap().unwrap(),
+            store.agent_approval(&ext_plan_id).unwrap().unwrap(),
         )
     };
     assert_eq!(plan_row.run_id, run_id);
     assert_eq!(plan_row.status, "approved");
     assert_eq!(approval_row.decision, "approved");
-    assert_eq!(approval_row.decided_via, "auto_by_mode");
 
     // Unsupported operation in FullAccess / AutoApprove MUST be rejected BEFORE any approval/plan row write!
     f.host
@@ -9910,8 +10000,8 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
     f.host
         .send(&f.session, "执行不支持算子", SendContext::default())
         .unwrap();
-    events_of(&f, "conclusion", 3);
-    // Still only 1 extension execution & 1 approval event (from c-local-auto above, ZERO for c-local-bad-op)
+    events_of(&f, "conclusion", 4);
+    // Still only 1 extension execution & 1 approval event (from c-local-propose above, ZERO for c-local-bad-op)
     assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
     assert_eq!(events_of(&f, "approval", 1).len(), 1);
 
@@ -9932,7 +10022,7 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
     f.host
         .send(&f.session, "重投影缺坐标系", SendContext::default())
         .unwrap();
-    events_of(&f, "conclusion", 4);
+    events_of(&f, "conclusion", 5);
     assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
     assert_eq!(events_of(&f, "approval", 1).len(), 1);
 }
@@ -9971,6 +10061,10 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
             json!({"dataset": "xyz_satellite_tiles"}),
         ),
         (
+            "c-og-blocked-xyz-alias",
+            json!({"dataset": "xyz_tiles", "keyword": "arcgis_satellite:15"}),
+        ),
+        (
             "c-og-blocked-nisar",
             json!({"dataset": "nisar_hdf5_subset"}),
         ),
@@ -9982,12 +10076,23 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
         ("c-og-blocked-era5", json!({"dataset": "open_meteo_era5"})),
     ];
 
-    // Turn 1: one allowed read-only search + first two denials (<3 consecutive failure wrap-up limit).
+    // Turn 1: allowed read-only searches (including esri_wayback_versions & esri_wayback_probe_zoom)
+    // plus first two denials (<3 consecutive failure wrap-up limit).
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
             "c-og-search",
             "open_geodata_query",
             json!({"dataset": "aws_sentinel1_grd", "keyword": "vv|search"}),
+        ),
+        tool_turn(
+            "c-og-wayback-versions",
+            "open_geodata_query",
+            json!({"dataset": "esri_wayback_versions"}),
+        ),
+        tool_turn(
+            "c-og-wayback-probe",
+            "open_geodata_query",
+            json!({"dataset": "esri_wayback_probe_zoom", "code": "3692", "bbox": [117.2, 31.8, 117.3, 31.9]}),
         ),
         tool_turn(
             denial_cases[0].0,
@@ -10029,10 +10134,12 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
     let ext_calls = f.fake.extension_calls.lock().unwrap().clone();
     assert_eq!(
         ext_calls.len(),
-        1,
-        "only read-only open_geodata_query search may run under ConfirmChanges: {ext_calls:?}"
+        3,
+        "only read-only open_geodata_query searches (including esri_wayback_*) may run under ConfirmChanges: {ext_calls:?}"
     );
     assert_eq!(ext_calls[0].0, "open_geodata_query");
+    assert_eq!(ext_calls[1].0, "open_geodata_query");
+    assert_eq!(ext_calls[2].0, "open_geodata_query");
 
     let rounds = tool_rounds(&f);
     for (call_id, _) in denial_cases {
@@ -10065,9 +10172,55 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
     events_of(&f, "conclusion", conclusion_count + 1);
     assert_eq!(
         f.fake.extension_calls.lock().unwrap().len(),
-        1,
+        3,
         "AutoApprove must NEVER pass gee_params.output_path custom dir to open_geodata_query"
     );
+
+    // Neither AutoApprove nor FullAccess may bypass plan approval via direct side-effect extension download tools!
+    for (idx, (mode_label, mode)) in [
+        ("auto", PermissionMode::AutoApprove),
+        ("full", PermissionMode::FullAccess),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        let cid = format!("c-og-{mode_label}-direct-dl");
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &cid,
+                "open_geodata_query",
+                json!({"dataset": "aws_sentinel1_grd", "tool_name": "download"}),
+            ),
+            text_turn(json!({"text": "已要求走计划审批门禁。", "claims": []})),
+        ]);
+        f.host
+            .send(
+                &f.session,
+                &format!("测试 {mode_label} 门禁"),
+                SendContext::default(),
+            )
+            .unwrap();
+        events_of(&f, "conclusion", conclusion_count + 2 + idx);
+        assert_eq!(
+            f.fake.extension_calls.lock().unwrap().len(),
+            3,
+            "{mode_label} must NEVER invoke side-effect open_geodata_query download without plan approval"
+        );
+        let rounds = tool_rounds(&f);
+        let failed = rounds
+            .iter()
+            .find(|r| r["call_id"] == cid && r["status"] == "failed")
+            .unwrap_or_else(|| panic!("expected denied tool_round for {cid}: {rounds:?}"));
+        let summary = failed["output_summary"].as_str().unwrap_or("");
+        assert!(
+            summary.contains("plan_approval_required")
+                || summary.contains("AGENT_APPROVAL_REQUIRED"),
+            "expected plan_approval_required denial for {mode_label}: {failed}"
+        );
+    }
 }
 
 #[test]
@@ -12973,4 +13126,193 @@ fn session_truncate_restores_large_image_and_text_attachments_and_session_delete
         .unwrap();
     assert_eq!(wait_run_terminal(&f, &resend_run), "completed");
     f.host.session_delete(&f.session).unwrap();
+}
+
+#[test]
+fn gis_local_process_and_external_execute_require_approval_in_all_modes() {
+    let f = fixture("gis-tools-all-modes-gate", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        insar_agent_model::ToolDescription {
+            name: "gis_local_process".into(),
+            description: "local gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+        insar_agent_model::ToolDescription {
+            name: "gis_external_execute".into(),
+            description: "external gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+
+    for (idx, (mode, label)) in [
+        (PermissionMode::ConfirmChanges, "confirm"),
+        (PermissionMode::AutoApprove, "auto"),
+        (PermissionMode::FullAccess, "full"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        let c1 = format!("c-gis-local-{label}");
+        let c2 = format!("c-gis-ext-{label}");
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &c1,
+                "gis_local_process",
+                json!({"domain": "raster", "operation": "clip", "sources": ["/tmp/a.tif"], "output_name": "out.tif"}),
+            ),
+            tool_turn(
+                &c2,
+                "gis_external_execute",
+                json!({"toolchain": "qgis", "action": "run_algorithm", "algorithm": "native:buffer"}),
+            ),
+            text_turn(json!({"text": "副作用 GIS 工具未获批准，已拦截。", "claims": []})),
+        ]);
+        f.host
+            .send(
+                &f.session,
+                &format!("执行 GIS 处理 {label}"),
+                SendContext::default(),
+            )
+            .unwrap();
+        events_of(&f, "conclusion", idx + 1);
+        assert!(
+            f.fake.extension_calls.lock().unwrap().is_empty(),
+            "{label}: gis_local_process / gis_external_execute must NEVER execute without approval"
+        );
+        let rounds = tool_rounds(&f);
+        for cid in [c1, c2] {
+            let failed = rounds
+                .iter()
+                .find(|r| r["call_id"] == cid && r["status"] == "failed")
+                .unwrap_or_else(|| panic!("expected denied round for {cid}: {rounds:?}"));
+            let out_summary = failed["output_summary"].as_str().unwrap_or("");
+            assert!(
+                out_summary.contains("AGENT_APPROVAL_REQUIRED")
+                    || out_summary.contains("requires_user_confirmation")
+                    || out_summary.contains("plan_approval_required"),
+                "{label} ({cid}) must surface approval denial: {failed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gis_local_process_and_external_execute_execute_after_propose_plan_and_approval() {
+    let f = fixture("gis-tools-plan-approve", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![
+        insar_agent_model::ToolDescription {
+            name: "gis_local_process".into(),
+            description: "local gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+        insar_agent_model::ToolDescription {
+            name: "gis_external_execute".into(),
+            description: "external gis side-effect".into(),
+            parameters: json!({"type": "object"}),
+        },
+    ];
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+
+    // 1. Even in FullAccess, proposing a GIS extension step parks on the desktop card
+    // (`Step::Unmapped` -> `CardReason::ToolRequiresConfirm`) and must NOT execute before approval.
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-propose-gis",
+            "propose_plan",
+            json!({
+                "steps": [
+                    {
+                        "tool_id": "gis_local_process",
+                        "label_zh": "裁剪本地栅格",
+                        "input": {"domain": "raster", "operation": "clip", "output_filename": "clip.tif"}
+                    },
+                    {
+                        "tool_id": "gis_external_execute",
+                        "label_zh": "外部 QGIS 缓冲区",
+                        "input": {"toolchain": "qgis", "action": "run_algorithm", "algorithm": "native:buffer"}
+                    }
+                ]
+            }),
+        ),
+        text_turn(json!({"text": "已按批准计划完成两项 GIS 处理。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "帮我先裁剪再做缓冲区", SendContext::default())
+        .unwrap();
+    let confirm = events_of(&f, "confirm_card", 1).pop().unwrap();
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "GIS extension tools must never run before persisted approval even under FullAccess"
+    );
+    let plan_id = confirm["plan_id"].as_str().unwrap().to_owned();
+    let snapshot = confirm["snapshot"].clone();
+    assert_eq!(snapshot["source"], json!("local_gis"));
+    assert_eq!(snapshot["output_dir"], json!("clip.tif"));
+
+    f.host.plan_approve(&plan_id, snapshot, None).unwrap();
+    events_of(&f, "conclusion", 1);
+
+    let calls = f.fake.extension_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected both approved GIS steps to execute once"
+    );
+    assert_eq!(calls[0].0, "gis_local_process");
+    assert!(
+        calls[0].1.get("event_id").is_none(),
+        "event_id stripped before dispatch"
+    );
+    assert_eq!(calls[1].0, "gis_external_execute");
+
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(detail
+        .events
+        .iter()
+        .any(|r| r.kind == "approval" && r.payload["decision"] == "approved"));
+    assert_eq!(
+        detail
+            .events
+            .iter()
+            .filter(|r| r.kind == "execution"
+                && matches!(
+                    r.payload["tool_id"].as_str(),
+                    Some("gis_local_process" | "gis_external_execute")
+                ))
+            .count(),
+        2
+    );
+
+    // 2. Rejecting a proposed GIS plan must never execute extension tools.
+    f.fake.extension_calls.lock().unwrap().clear();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "c-propose-gis-rej",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "gis_local_process",
+                    "input": {"domain": "raster", "operation": "clip", "output_name": "rej.tif"}
+                }]
+            }),
+        ),
+        text_turn(json!({"text": "用户已取消该 GIS 处理计划。", "claims": []})),
+    ]);
+    f.host
+        .send(&f.session, "再跑一次测试取消", SendContext::default())
+        .unwrap();
+    let confirm2 = events_of(&f, "confirm_card", 2).pop().unwrap();
+    let plan_id2 = confirm2["plan_id"].as_str().unwrap().to_owned();
+    f.host.plan_reject(&plan_id2).unwrap();
+    events_of(&f, "conclusion", 2);
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "rejected GIS plan must never execute extension tools"
+    );
 }

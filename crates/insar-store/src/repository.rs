@@ -4,8 +4,8 @@ use insar_core::{
     catalog_search_cache_key, AssetExecutionAuthority, CatalogSearchQuery,
     FrozenOrbitAssociationV1, FrozenSearchBatch, FrozenSearchStats, FrozenTaskSnapshot,
     NisarSubsetPlanV2, RegionAoiState, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
-    StoreSearchBatchRequest, StoreUpdateWorkbenchRequest, TaskLifecycleStatus,
-    TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
+    StoreSearchBatchRequest, StoreUpdateWorkbenchRequest,
+    TaskLifecycleStatus, TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -4206,5 +4206,106 @@ mod streaming_batch_blob_tests {
             blob.buffer.ends_with("\"candidates\":["),
             "the blob must open the candidates array"
         );
+    }
+
+    #[test]
+    fn record_completed_external_download_task_atomic_rolls_back_all_tables_on_step_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "insar_store_ext_atomic_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+        let mut store = TaskStore::open(&db_path).expect("open store");
+
+        let now = "2026-11-30T10:00:00Z".to_owned();
+        let batch_id = "ext-batch-rollback".to_owned();
+        let task_id = "ext-task-rollback".to_owned();
+        let item_id = "item-1".to_owned();
+        let out_root = dir.join("out");
+        let saved_file = out_root.join("scene.tif");
+        let batch_req = StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: batch_id.clone(),
+                provider_id: "open_geodata.whu_clcd".to_owned(),
+                created_at: now.clone(),
+                aoi_name: "AOI".to_owned(),
+                aoi_geojson: None,
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![insar_core::SnapshotItem {
+                    item_id: item_id.clone(),
+                    provider_id: "open_geodata.whu_clcd".to_owned(),
+                    display_name: "scene.tif".to_owned(),
+                    acquisition_datetime: Some(now.clone()),
+                    footprint_geojson: None,
+                    metadata: serde_json::Map::new(),
+                    payload: serde_json::Map::new(),
+                    asset_access: None,
+                    execution_policy: None,
+                }],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: batch_id.clone(),
+                checked_item_ids: vec![item_id.clone()],
+                page_index: 0,
+                page_size: 1,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        let out_root_req = out_root.clone();
+        let create_req = StoreCreateTaskRequest {
+            task_id,
+            batch_id,
+            selected_item_ids: vec![item_id.clone()],
+            checked_item_ids: vec![item_id.clone()],
+            page_index: 0,
+            page_size: 1,
+            output_root: out_root_req,
+            layout: insar_core::DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: now,
+        };
+        // Passing an empty occurred_at (`now_sec = ""`) fails step 3 (ActivateItems)
+        // AFTER steps 1-2 (`save_search_batch_in_transaction` + `create_task_in_transaction`) ran!
+        let err = store
+            .record_completed_external_download_task_atomic(
+                "open_geodata.whu_clcd",
+                &out_root,
+                &item_id,
+                &saved_file,
+                &batch_req,
+                &create_req,
+                "",
+                128,
+                50,
+            )
+            .expect_err("mid-transaction failure must roll back atomic transaction");
+        assert!(matches!(err, StoreError::InvalidSnapshot { .. }));
+        let batch_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM search_batches", [], |r| r.get(0))
+            .unwrap();
+        let task_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM task_snapshots", [], |r| r.get(0))
+            .unwrap();
+        let runtime_count: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM task_runtime", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(batch_count, 0, "search_batches must roll back completely");
+        assert_eq!(task_count, 0, "task_snapshots must roll back completely");
+        assert_eq!(runtime_count, 0, "task_runtime must roll back completely");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

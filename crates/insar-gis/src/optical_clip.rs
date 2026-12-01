@@ -890,7 +890,7 @@ fn build_projected_polygon_edges(
 }
 
 /// Fills an even-odd polygon mask across a horizontal north-up raster strip.
-fn rasterize_projected_polygon_strip(
+pub(crate) fn rasterize_projected_polygon_strip(
     edges: &[ProjectedPolygonEdge],
     out_gt: &[f64; 6],
     y0: usize,

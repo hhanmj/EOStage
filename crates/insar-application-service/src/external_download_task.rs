@@ -2,7 +2,7 @@
 //! so Download Center (`task_overview`), folder actions (`resolve_task_output_directory`),
 //! duplicate-download prevention, and usage statistics all share one source of truth.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
 use insar_core::{
@@ -99,13 +99,20 @@ impl ApplicationService {
         &self,
         request: &RecordExternalDownloadTaskRequest,
     ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError> {
+        let has_parent_traversal = |p: &Path| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        };
         if !request.output_root.is_absolute()
             || !request.saved_file_path.is_absolute()
+            || has_parent_traversal(&request.output_root)
+            || has_parent_traversal(&request.saved_file_path)
+            || !request.saved_file_path.starts_with(&request.output_root)
             || request.bytes_written == 0
         {
             return Err(ApplicationServiceError::InvalidRequest {
                 reason:
-                    "external download output_root/saved_file_path must be absolute and non-empty"
+                    "external download output_root/saved_file_path must be canonical absolute paths within output_root"
                         .to_owned(),
             });
         }
@@ -428,11 +435,11 @@ mod tests {
         );
         assert_ne!(after_delete.task_id, third.task_id);
 
-        // Noncanonical parent-dot-dot path for the SAME destination MUST deduplicate to after_delete.task_id.
-        let noncanonical_root = output_root.join("..").join("downloads");
+        // Noncanonical `./` path for the SAME destination MUST deduplicate to after_delete.task_id
+        // while `..` parent traversal MUST be rejected up front.
+        let noncanonical_root = output_root.join(".");
         let noncanonical_file = output_root
-            .join("..")
-            .join("downloads")
+            .join(".")
             .join("LiCSAR_061A_05958_131313_20220214_20220226_alt.tif");
         let noncanonical_req = RecordExternalDownloadTaskRequest {
             output_root: noncanonical_root,
@@ -502,5 +509,166 @@ mod tests {
             "rejected relative/zero-byte request must NOT create SQLite database"
         );
         let _ = std::fs::remove_dir_all(&clean_dir);
+    }
+
+    #[test]
+    fn record_external_download_task_does_not_dedup_distinct_saved_file_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_ext_task_distinct_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let output_root = dir.join("downloads");
+        std::fs::create_dir_all(&output_root).unwrap();
+        let saved_vv = output_root.join("S1A_SCENE_VV.tif");
+        let saved_vh = output_root.join("S1A_SCENE_VH.tif");
+        std::fs::write(&saved_vv, b"vv-payload-bytes").unwrap();
+        std::fs::write(&saved_vh, b"vh-payload-bytes").unwrap();
+
+        let service = ApplicationService::new(ApplicationServiceConfig::business_store(
+            dir.join("tasks.sqlite3"),
+        ));
+        service.startup().expect("service startup");
+
+        let req_vv = RecordExternalDownloadTaskRequest {
+            dataset: "aws_sentinel1_grd".to_owned(),
+            provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+            item_id: "S1A_SCENE_123".to_owned(),
+            display_name: "S1A_SCENE_VV.tif".to_owned(),
+            acquisition_datetime: Some("2026-01-01T00:00:00Z".to_owned()),
+            bbox: Some([117.1, 31.7, 117.4, 32.0]),
+            output_root: output_root.clone(),
+            saved_file_path: saved_vv,
+            bytes_written: 16,
+            elapsed_millis: 100,
+        };
+        let req_vh = RecordExternalDownloadTaskRequest {
+            display_name: "S1A_SCENE_VH.tif".to_owned(),
+            saved_file_path: saved_vh,
+            ..req_vv.clone()
+        };
+
+        let first = service
+            .record_external_download_task(&req_vv)
+            .expect("first VV record");
+        let second = service
+            .record_external_download_task(&req_vh)
+            .expect("second VH distinct path record");
+        assert!(!first.already_recorded);
+        assert!(!second.already_recorded);
+        assert_ne!(
+            first.task_id, second.task_id,
+            "distinct saved_file_path in same output_root must not reuse prior task"
+        );
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_external_download_task_rejects_relative_paths_before_startup_and_hashes_long_item_ids(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_ext_task_redline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("should_not_exist.sqlite3");
+        let service =
+            ApplicationService::new(ApplicationServiceConfig::business_store(db_path.clone()));
+
+        let bad_req = RecordExternalDownloadTaskRequest {
+            dataset: "whu_clcd".to_owned(),
+            provider_label: "ZENODO_WHU_CLCD".to_owned(),
+            item_id: "CLCD_v01_2025".to_owned(),
+            display_name: "CLCD_v01_2025.tif".to_owned(),
+            acquisition_datetime: Some("2025-07-01T00:00:00Z".to_owned()),
+            bbox: Some([116.8, 31.4, 117.7, 32.2]),
+            output_root: PathBuf::from("relative/output_root"),
+            saved_file_path: PathBuf::from("relative/output_root/file.tif"),
+            bytes_written: 128,
+            elapsed_millis: 10,
+        };
+        assert!(service.record_external_download_task(&bad_req).is_err());
+        assert!(
+            !db_path.exists(),
+            "Redline #1: invalid relative paths must reject before SQLite startup"
+        );
+
+        let bad_outside_req = RecordExternalDownloadTaskRequest {
+            output_root: dir.join("dl_root"),
+            saved_file_path: dir.join("other_root/file.tif"),
+            ..bad_req.clone()
+        };
+        assert!(service
+            .record_external_download_task(&bad_outside_req)
+            .is_err());
+        let bad_traversal_req = RecordExternalDownloadTaskRequest {
+            output_root: dir.join("dl_root"),
+            saved_file_path: dir.join("dl_root/../escape/file.tif"),
+            ..bad_req.clone()
+        };
+        assert!(service
+            .record_external_download_task(&bad_traversal_req)
+            .is_err());
+        assert!(
+            !db_path.exists(),
+            "Redline #1: outside-root or parent-traversal paths must reject before SQLite startup"
+        );
+
+        let output_root = dir.join("dl");
+        std::fs::create_dir_all(&output_root).unwrap();
+        let long_prefix = "S1A_IW_GRDH_1SDV_20260101T102030_20260101T102055_061000_079ABC_DEF0_LONG_SCENE_PREFIX_0123456789";
+        let id_a =
+            format!("{long_prefix}_VV_aoi_117_1000_31_7000_117_4000_32_0000_0000000000000001");
+        let id_b =
+            format!("{long_prefix}_VV_aoi_117_1000_31_7000_117_4000_32_0000_0000000000000002");
+        assert!(id_a.len() > 112 && id_b.len() > 112);
+
+        let f_a = output_root.join("a.tif");
+        let f_b = output_root.join("b.tif");
+        std::fs::write(&f_a, b"payload-a").unwrap();
+        std::fs::write(&f_b, b"payload-b").unwrap();
+
+        let r_a = service
+            .record_external_download_task(&RecordExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: id_a,
+                display_name: "a.tif".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: output_root.clone(),
+                saved_file_path: f_a,
+                bytes_written: 9,
+                elapsed_millis: 10,
+            })
+            .expect("record long id_a");
+        let r_b = service
+            .record_external_download_task(&RecordExternalDownloadTaskRequest {
+                dataset: "aws_sentinel1_grd".to_owned(),
+                provider_label: "AWS_SENTINEL1_GRD".to_owned(),
+                item_id: id_b,
+                display_name: "b.tif".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root,
+                saved_file_path: f_b,
+                bytes_written: 9,
+                elapsed_millis: 10,
+            })
+            .expect("record long id_b");
+        assert!(!r_b.already_recorded);
+        assert_ne!(r_a.task_id, r_b.task_id);
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

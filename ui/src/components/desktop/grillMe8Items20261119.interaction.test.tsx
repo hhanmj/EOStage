@@ -172,6 +172,118 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
   );
 
   await suite.test(
+    "AgentUnifiedResultsDeck 切源自适应：从 SAR(同幅归组开启) 切换至 ECOSTRESS/KeyHole 不闪空且自动收起同幅归组并归正排序",
+    () => {
+      const s1 = makeScene({
+        scene_id: "S1A_IW_SLC__1SDV_20261101T100000_056000_01",
+        track: 84,
+        frame: 70,
+        acquisition_datetime: "2026-11-01T10:00:00Z",
+      });
+      const ecostressWithMgrsName: SceneRow = {
+        scene_id: "ECOv002_L2T_LSTE_35601_003_50SNA_20261102T120000_0713_01",
+        file_name: "ECOv002_L2T_LSTE_35601_003_50SNA_20261102T120000_0713_01",
+        platform: "ECOSTRESS",
+        product_type: "L2T_LSTE",
+        beam_mode: "",
+        polarization: "",
+        orbit_direction: "",
+        relative_orbit: null,
+        path: null,
+        frame: null,
+        acquisition_datetime: "2026-11-02T12:00:00Z",
+        absolute_orbit: null,
+        has_url: true,
+        file_size_remote: 2048,
+      };
+      const keyholeScene: SceneRow = {
+        scene_id: "DZB1211-500060L003001",
+        file_name: "DZB1211-500060L003001",
+        platform: "KH-9",
+        product_type: "Digitized Film",
+        beam_mode: "",
+        polarization: "",
+        orbit_direction: "",
+        relative_orbit: null,
+        path: null,
+        frame: null,
+        acquisition_datetime: "1975-12-21T00:00:00Z",
+        absolute_orbit: null,
+        has_url: true,
+        file_size_remote: null,
+      };
+      const batches = [
+        {
+          batchId: "b-s1",
+          resourceId: "science.sentinel-1.standard.v1",
+          revision: 1,
+          totalCount: 1,
+          scenes: [s1],
+          rowStates: new Map(),
+          updatedAtMs: 1,
+        },
+        {
+          batchId: "b-eco",
+          resourceId: "science.nasa.ecostress.l2t.v1",
+          revision: 1,
+          totalCount: 1,
+          scenes: [ecostressWithMgrsName],
+          rowStates: new Map(),
+          updatedAtMs: 2,
+        },
+        {
+          batchId: "b-kh",
+          resourceId: "science.usgs.declass.v1",
+          revision: 1,
+          totalCount: 1,
+          scenes: [keyholeScene],
+          rowStates: new Map(),
+          updatedAtMs: 3,
+        },
+      ] as const;
+
+      function DeckHarness() {
+        const [activeFilter, setActiveFilter] = React.useState<"all" | string>("b-s1");
+        const activeBatch = batches.find((b) => b.batchId === activeFilter);
+        const visibleScenes = activeBatch ? [...activeBatch.scenes] : [s1, ecostressWithMgrsName, keyholeScene];
+        return (
+          <I18nProvider>
+            <AgentUnifiedResultsDeck
+              scenes={visibleScenes}
+              totalCount={visibleScenes.length}
+              batches={batches}
+              activeFilter={activeFilter}
+              combinedCount={3}
+              onSelectFilter={setActiveFilter}
+              checkedSceneIds={new Set()}
+              creatingItemIds={new Set()}
+            />
+          </I18nProvider>
+        );
+      }
+
+      const view = render(<DeckHarness />);
+      // Enable stack grouping & Path sort on SAR pill
+      fireEvent.click(view.getByTestId("btn-agent-dock-stack-toggle"));
+      fireEvent.click(view.getByRole("button", { name: "Path" }));
+
+      // Switch to ECOSTRESS pill while stackGrouped was true: must NOT flash empty and must hide stack toggle & source sort
+      fireEvent.click(view.getByTestId("agent-batch-pill-b-eco"));
+      assert.ok(view.container.querySelector('[data-scene-id="ECOv002_L2T_LSTE_35601_003_50SNA_20261102T120000_0713_01"]') !== null);
+      assert.ok(view.queryByTestId("btn-agent-dock-stack-toggle") === null, "ECOSTRESS pill must hide 同幅归组");
+      assert.ok(view.queryByRole("button", { name: "数据源" }) === null, "single-batch pill hides 数据源 sort");
+      assert.ok(view.queryByRole("button", { name: /Path/ }) === null);
+
+      // Switch to KeyHole pill: unsized hides 大小, defaults to ascending date, and hides 同幅归组
+      fireEvent.click(view.getByTestId("agent-batch-pill-b-kh"));
+      assert.ok(view.container.querySelector('[data-scene-id="DZB1211-500060L003001"]') !== null);
+      assert.ok(view.queryByTestId("btn-agent-dock-stack-toggle") === null);
+      assert.ok(view.queryByRole("button", { name: "大小" }) === null);
+      assert.ok(view.getByRole("button", { name: /日期/ }));
+    }
+  );
+
+  await suite.test(
     "条目 4 / Item 12: 移除双停止按钮，思考卡无停止键，输入框发送按钮运行中就地变形为停止键并触发停止",
     () => {
       let composerStopped = 0;

@@ -5876,6 +5876,40 @@ pub async fn geodata_fetch_preview_data_url(
 }
 
 #[tauri::command]
+pub async fn inspect_local_pmtiles(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<crate::pmtiles_writer::LocalPmTilesInfo, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pmtiles_writer::inspect_and_register_local_pmtiles(std::path::Path::new(&path))
+            .map_err(|err| {
+                ShellError::application_service_with_context("V3_LOCAL_PMTILES_FAILED", err)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn read_local_pmtiles_tile(
+    window: tauri::WebviewWindow,
+    archive_id: String,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<crate::pmtiles_writer::LocalPmTilesTileResponse>, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::pmtiles_writer::read_registered_local_pmtiles_tile(&archive_id, z, x, y).map_err(
+            |err| ShellError::application_service_with_context("V3_LOCAL_PMTILES_TILE_FAILED", err),
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_experiment_project_get(
     window: tauri::WebviewWindow,
 ) -> Result<insar_application_service::ExperimentProjectSnapshot, ShellError> {
@@ -9991,6 +10025,37 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(geodata_fetch_preview_data_url(
                 window.clone(),
                 arg_url,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "inspect_local_pmtiles" => {
+            let arg_path: String = extract_cdp_arg(args, "path", "path")?;
+            match tauri::async_runtime::block_on(inspect_local_pmtiles(window.clone(), arg_path)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "read_local_pmtiles_tile" => {
+            let arg_archive_id: String = extract_cdp_arg(args, "archive_id", "archiveId")?;
+            let arg_z: u8 = extract_cdp_arg(args, "z", "z")?;
+            let arg_x: u32 = extract_cdp_arg(args, "x", "x")?;
+            let arg_y: u32 = extract_cdp_arg(args, "y", "y")?;
+            match tauri::async_runtime::block_on(read_local_pmtiles_tile(
+                window.clone(),
+                arg_archive_id,
+                arg_z,
+                arg_x,
+                arg_y,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

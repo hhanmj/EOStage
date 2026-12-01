@@ -47,6 +47,17 @@ function useGeeLayerStore() {
   );
 }
 
+function previewDigest(raw?: string | null): string {
+  if (!raw) return "0";
+  let hash = 2166136261;
+  const step = Math.max(1, Math.floor(raw.length / 64));
+  for (let i = 0; i < raw.length; i += step) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${raw.length}:${(hash >>> 0).toString(36)}`;
+}
+
 function renderLeafletRasterLayer(
   layer: Pick<GeeMapLayerItem, "id" | "tileUrlTemplate" | "previewDataUrl"> & {
     bbox: Bbox | [number, number, number, number];
@@ -79,7 +90,7 @@ function renderLeafletRasterLayer(
   if (layer.previewDataUrl) {
     return (
       <ImageOverlay
-        key={`${paneName}:img:${layer.id}`}
+        key={`${paneName}:img:${layer.id}:${previewDigest(layer.previewDataUrl)}`}
         pane={paneName}
         url={layer.previewDataUrl}
         bounds={bounds}
@@ -246,7 +257,7 @@ export function GeeMapLeafletOverlays({
         swipeEnabled={activeSwipePair}
         positionPct={positionPct}
         zoomTarget={zoomTarget}
-        layerSignature={`${leftLayer?.id ?? ""}:${leftLayer?.tileUrlTemplate ?? ""}|${rightLayer?.id ?? ""}:${rightLayer?.tileUrlTemplate ?? ""}`}
+        layerSignature={`${leftLayer?.id ?? ""}:${leftLayer?.tileUrlTemplate ?? ""}:${previewDigest(leftLayer?.previewDataUrl)}|${rightLayer?.id ?? ""}:${rightLayer?.tileUrlTemplate ?? ""}:${previewDigest(rightLayer?.previewDataUrl)}`}
       />
       {regularLayers.length > 0 && (
         <Pane name="gee-stack-pane" style={{ zIndex: 625, pointerEvents: "none" }}>

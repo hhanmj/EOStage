@@ -71,6 +71,12 @@ fn test_empirical_igs_ionex_return_json_fields() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     )
     .expect("execute ionospheric_ionex");
@@ -202,6 +208,12 @@ fn test_empirical_modis_truncation_when_content_len_exceeds_15mb() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     );
 

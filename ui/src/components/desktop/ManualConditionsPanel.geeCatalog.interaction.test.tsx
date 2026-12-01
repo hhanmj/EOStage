@@ -567,6 +567,33 @@ test("7. Multi-mission global orbits (NISAR OE / CDSE POD) hide AOI box + stay s
   );
   assert.strictEqual(wcView.getByTestId("conditions-header-category-badge").textContent, "专题/瓦片");
   wcView.unmount();
+
+  for (const noAoiId of ["science.tum.eot20.v1", "ionospheric.igs.gim.v1"]) {
+    const noAoiView = render(
+      <ManualConditionsPanel
+        {...createBaseProps({
+          activeResourceId: noAoiId,
+          workingAoi: null,
+          workingGeometry: null,
+        })}
+      />
+    );
+    assert.ok(noAoiView.container.querySelector('[data-condition-group="aoi"]') === null);
+    assert.strictEqual((noAoiView.getByTestId("btn-start-search") as HTMLButtonElement).disabled, false);
+    noAoiView.unmount();
+  }
+
+  for (const modeProps of [
+    createBaseProps({ scientificMode: "sar", activeResourceId: "science.whu.clcd.v1" }),
+    createBaseProps({ scientificMode: "dem", activeResourceId: "dem.cop30.v1" }),
+  ]) {
+    const orderView = render(<ManualConditionsPanel {...modeProps} />);
+    const aoiEl = orderView.container.querySelector('[data-condition-group="aoi"]');
+    const srcEl = orderView.container.querySelector('[data-condition-group="source"]');
+    assert.ok(aoiEl && srcEl);
+    assert.ok((aoiEl.compareDocumentPosition(srcEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+    orderView.unmount();
+  }
 });
 
 test("8. [Owner Round-5 Item 7] GEE catalog switches across all 4 dynamic filter templates without native select", () => {

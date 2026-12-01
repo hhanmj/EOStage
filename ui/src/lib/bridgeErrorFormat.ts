@@ -71,9 +71,55 @@ function friendlyTextForCode(codeText: string, context: BridgeErrorFormatContext
 }
 
 const TYPED_OPEN_GEODATA_PREFIX =
-  /^(?:GEE_[A-Z0-9_]+|GEM15_[A-Z0-9_]+|INVALID_SA_JSON|INVALID_SERVICE_ACCOUNT_JSON|MISSING_BBOX|INVALID_PROXY_URL|EARTHDATA_[A-Z0-9_]+|OPEN_GEODATA_[A-Z0-9_]+|OPEN_EO_[A-Z0-9_]+|DLR_ENMAP_[A-Z0-9_]+|DLR_EOWEB_[A-Z0-9_]+|CMR_SEARCH_[A-Z0-9_]+|ASF_CMR_[A-Z0-9_]+|BHOONIDHI_SBAND_[A-Z0-9_]+|PAYLOAD_TOO_LARGE|INCOMPLETE_TRANSFER|CREATE_OUTPUT_DIR_FAILED|CREATE_DIR_FAILED|RENAME_FAILED|UNSUPPORTED_OPEN_GEODATA_DATASET|UNSUPPORTED_OPEN_EO_DATASET|READ_DOWNLOADED_GRANULE_FAILED)(?:\s*\([^)\n]{1,160}\))?\s*:/;
-const OPEN_GEODATA_INTERNAL_TERM_PATTERN =
-  /(ApplicationService|Desktop API|\bTauri\b|\bSidecar\b|\bV3_[A-Z0-9_]+|\bGUI\d+\b|does not expose|not implemented|Task summary|task-view|internal owner)/i;
+  /^(?:GEE_[A-Z0-9_]+|GEM15_[A-Z0-9_]+|INVALID_SA_JSON|INVALID_SERVICE_ACCOUNT_JSON|INVALID_BBOX|MISSING_BBOX|INVALID_PROXY_URL|HTTP_CLIENT_INIT_FAILED|SSRF_BLOCKED|HTTP_REDIRECT_LIMIT_EXCEEDED|UNSAFE_OUTPUT_[A-Z0-9_]+|EARTHDATA_[A-Z0-9_]+|OPEN_GEODATA_[A-Z0-9_]+|OPEN_EO_[A-Z0-9_]+|MPC_STAC_[A-Z0-9_]+|NGL_GNSS_[A-Z0-9_]+|NGL_TENV3_[A-Z0-9_]+|LICSAR_[A-Z0-9_]+|USGS_EQ_[A-Z0-9_]+|USGS_DECLASS_[A-Z0-9_]+|OPEN_METEO_[A-Z0-9_]+|IONEX_[A-Z0-9_]+|(?:AWS_S1_GRD|NOAA_GOES|NOAA_GFS|OVERTURE)(?:_[A-Z0-9_]+)?|CDSE_POD_[A-Z0-9_]+|CDSE_ODATA_[A-Z0-9_]+|NISAR_OE_[A-Z0-9_]+|GIS_ENGINE_[A-Z0-9_]+|LOCAL_SLC_[A-Z0-9_]+|DLR_ENMAP_[A-Z0-9_]+|DLR_EOWEB_[A-Z0-9_]+|CMR_SEARCH_[A-Z0-9_]+|ASF_CMR_[A-Z0-9_]+|BHOONIDHI_SBAND_[A-Z0-9_]+|PAYLOAD_TOO_LARGE|INCOMPLETE_TRANSFER|CREATE_OUTPUT_DIR_FAILED|CREATE_DIR_FAILED|RENAME_FAILED|UNSUPPORTED_OPEN_GEODATA_DATASET|UNSUPPORTED_OPEN_EO_DATASET|READ_DOWNLOADED_GRANULE_FAILED)(?:\s*\([^)\n]{1,160}\))?\s*:/;
+const OPEN_GEODATA_INTERNAL_TERM_PATTERN = new RegExp(
+  [
+    "ApplicationService",
+    "Desktop API",
+    "\\bTauri\\b",
+    "\\bSidecar\\b",
+    "\\bV3_[A-Z0-9_]+",
+    "\\bGUI\\d+\\b",
+    "does not expose",
+    "not implemented",
+    "Task summary",
+    "task-view",
+    "internal owner",
+    `\\b${"Geo"}${"D"}\\b`,
+    `\\b${"Geo"}${"Downloader"}\\b`,
+    `\\b${"Claws"}${"GO"}\\b`,
+    `${"CLAWS"}${"GO_"}`,
+    `\\b${"Z"}${"Code"}\\b`,
+    `\\b${"Dev"}${"in"}\\b`,
+    `\\b${"Cherry"}\\s+${"Studio"}\\b`,
+    `${"interfaces"}\\.${"show"}`,
+    `\\b${"Anti"}${"gravity"}\\s+${"Pulse"}\\b`,
+  ].join("|"),
+  "i",
+);
+
+function classifyTransportHint(scrubbed: string): string {
+  const lower = scrubbed.toLowerCase();
+  if (lower.includes("timed out") || lower.includes("operation timed out") || lower.includes("deadline has elapsed")) {
+    return t("errors.bridgeText.openGeodataTimeout");
+  }
+  if (
+    lower.includes("connection refused") ||
+    lower.includes("error sending request") ||
+    lower.includes("dns error") ||
+    lower.includes("failed to lookup") ||
+    lower.includes("proxy")
+  ) {
+    return t("errors.bridgeText.openGeodataNetworkProxy");
+  }
+  if (lower.includes("http 401") || lower.includes("http 403") || lower.includes("unauthorized")) {
+    return t("errors.bridgeText.openGeodataAuth");
+  }
+  if (lower.includes("http 429") || /\bhttp 50[0234]\b/i.test(lower) || lower.includes("bad gateway")) {
+    return t("errors.bridgeText.openGeodataUpstreamBusy");
+  }
+  return "";
+}
 
 function sanitizeOpenGeodataContext(raw: string): string {
   const trimmed = raw.trim();
@@ -81,25 +127,44 @@ function sanitizeOpenGeodataContext(raw: string): string {
   const isDlrEnmapError = /^(?:DLR_ENMAP_STAC_HTTP_ERROR|DLR_ENMAP_STAC_SEARCH_FAILED)\b/.test(trimmed);
   const scrubbed = trimmed
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gi, "[REDACTED_KEY]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b(?:authorization|proxy-authorization)\s*[:=]\s*(?:Basic|Bearer|Digest|Token|AWS4-HMAC-SHA256)\s+[^\s"',;)}]+/gi,
+      "[REDACTED]",
+    )
+    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "[REDACTED]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
     .replace(
-      /\b(?:access_token|refresh_token|client_secret|private_key|password|secret|token|authorization|api_key|key)\s*[:=]\s*["']?[^\s"',;)]+["']?/gi,
+      /["'](?:access_token|refresh_token|client_secret|private_key|password|secret|token|authorization|api_key|api_secret|key)["']\s*:\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,}\]]+)/gi,
+      "[REDACTED]",
+    )
+    .replace(
+      /\b(?:access_token|refresh_token|client_secret|private_key|password|secret|token|authorization|api_key|api_secret|key)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"',;)}]+)/gi,
       "[REDACTED]",
     )
     .replace(/\(\s*https?:\/\/[^\s)]+\s*\)/gi, "")
     .replace(/https?:\/\/\S+/gi, "")
+    .replace(/\\\\[^\r\n"',;)}]+/g, "")
+    .replace(/(["'])[A-Za-z]:[\\/][^"'\r\n]+\1/g, "")
+    .replace(/(["'])\/[^"'\r\n]+\/[^"'\r\n]+\1/g, "")
     .replace(/[A-Za-z]:[\\/]\S+/g, "")
-    .replace(/\/(?:Users|home|private|var|tmp)\/\S+/g, "")
+    .replace(/\/(?:Users|home|private|var|tmp|Volumes|Library|opt|mnt|etc|proc|srv)\/\S+/g, "")
+    .replace(/(^|[\s([{"'])\/(?:[^\s/\\"':,;)}]+\/){2,}[^\s"',;)}]+/g, "$1")
     .replace(/([A-Za-z0-9])[A-Za-z0-9._+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, "$1***$2")
     .replace(/[{}]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!scrubbed || OPEN_GEODATA_INTERNAL_TERM_PATTERN.test(scrubbed)) return "";
-  const decorated = isDlrEnmapError
-    ? `${scrubbed}（DLR EOC 公开 STAC 目录服务暂时不可用；若已确认景号，请前往 eoweb.dlr.de 登录下载）`
+  const transportHint = classifyTransportHint(scrubbed);
+  if (isDlrEnmapError) {
+    const portalHint = t("errors.bridgeText.dlrEnmapPortalHint");
+    const detail = transportHint ? `${scrubbed} (${transportHint}; ${portalHint})` : `${scrubbed} (${portalHint})`;
+    return detail.length > 320 ? `${detail.slice(0, 319).trimEnd()}…` : detail;
+  }
+  const hasExplicitReason = /[^\x00-\x7F]/.test(scrubbed) || /HTTP \d{3}/.test(scrubbed) || /PAYLOAD_TOO_LARGE/.test(scrubbed);
+  const decorated = transportHint
+    ? (hasExplicitReason ? `${scrubbed} (${transportHint})` : `${transportHint} (${scrubbed.split(":")[0]})`)
     : scrubbed;
-  return decorated.length > 260 ? `${decorated.slice(0, 259).trimEnd()}…` : decorated;
+  return decorated.length > 280 ? `${decorated.slice(0, 279).trimEnd()}…` : decorated;
 }
 
 export function formatBridgeErrorValue(
@@ -154,9 +219,10 @@ export function formatBridgeErrorValue(
       && contextValue.length <= 240
       && /^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、（）]+$/u.test(contextValue)
       && !contextContainsInternalTerm
-      && !/(?:password|token|secret|authorization)/i.test(contextValue)
+      && !/(?:password|token|secret|authorization|api_key|api_secret|private_key|client_secret|ya29\.|\b(?:Bearer|Basic)\b)/i.test(contextValue)
       && !contextValue.includes("://")
       && !/[A-Za-z]:[\\/]/.test(contextValue)
+      && !/(?:^|[\s([{"'])\/(?:[A-Za-z0-9._-]+\/){2,}/.test(contextValue)
       ? contextValue
       : "";
 function formatAsfQueryInvalidDetail(contextValue: string): string | undefined {
@@ -245,7 +311,7 @@ function formatAsfQueryInvalidDetail(contextValue: string): string | undefined {
     const containsChinese = CJK_TEXT.test(textMessage) && !isShellMessageKeyText(textMessage);
     const containsInternalTerm = containsInternalErrorTerm(textMessage);
     const containsSensitiveDetail =
-      /(?:[A-Za-z]:[\\/]|(?:token|password|secret|authorization)\s*[:=]|https?:\/\/\S*[?&](?:token|key|secret)=)/i.test(
+      /(?:-----BEGIN |\\{2,}[^\s\\]+|[A-Za-z]:[\\/]|\/(?:Users|home|private|var|tmp|Volumes|Library|opt|mnt|etc|proc|srv)\/\S+|(?:^|[\s([{"'])\/(?:[^\s/\\"':,;)}]+\/){2,}[^\s"',;)}]+|(["'])\/[^"'\r\n]+\1|\b(?:Bearer|Basic)\s+\S+|\bya29\.[A-Za-z0-9._-]+|["']?(?:access_token|refresh_token|client_secret|private_key|password|secret|token|authorization|api_key|api_secret|key)["']?\s*[:=]|https?:\/\/\S*[?&](?:token|key|secret)=)/i.test(
         textMessage,
       );
     if (

@@ -313,6 +313,11 @@ export const errors = {
     footprintMissing: "当前结果缺少场景覆盖范围，请重新检索后重试。",
     dataReadFailed: "数据读取失败，请重新选择当前项目或研究区后重试。",
     generic: "操作失败，请稍后重试；如果问题持续，请查看诊断日志。",
+    openGeodataNetworkProxy: "网络或代理连接失败，无法访问该数据源服务；如处于受限网络环境，请在「设置 → 网络与代理」启用并检查代理后重试。",
+    openGeodataTimeout: "数据源目录响应超时，可能是远端服务当前负载较高；请稍候重试，或尝试缩小时间范围。",
+    openGeodataAuth: "该数据源需要有效的认证凭据或访问权限（HTTP 401/403），请在「设置 → 数据服务账号」核对凭据状态后重试。",
+    openGeodataUpstreamBusy: "远端数据源服务暂时繁忙或不可用，请稍后重试。",
+    dlrEnmapPortalHint: "DLR EOC 公开目录暂不可用；若已确认景号，请前往 eoweb.dlr.de 登录下载。",
   },
   messageKeys: {
     shell: {

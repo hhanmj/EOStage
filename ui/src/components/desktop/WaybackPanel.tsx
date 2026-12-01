@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import {
   type WaybackPeriodSelection,
   type WaybackScanResult,
+  type WaybackSyncedResultsPayload,
   type WaybackVersion,
   cancelWaybackScan,
   fetchWaybackVersions,
@@ -18,16 +19,34 @@ import {
   waybackTileUrlTemplate,
 } from "@/lib/waybackClient";
 
+export type { WaybackSyncedResultsPayload };
+
+export interface WaybackTimelineContext {
+  activeVersionId: string;
+  versions: readonly WaybackVersion[];
+  scanResult: WaybackScanResult | null;
+  onlyChangedReleases: boolean;
+  selectedPeriods: readonly WaybackPeriodSelection[];
+  probedMaxZoom: number | null;
+  onSelectVersionId: (versionId: string) => void;
+  onToggleSelectedPeriod: (releaseNum: string) => void;
+  onToggleOnlyChanged: () => void;
+}
+
 export interface WaybackPanelProps {
   workingAoi: Bbox | null;
   selectedZooms: number[];
   activeVersionId: string;
   selectedPeriods: WaybackPeriodSelection[];
   probedMaxZoom: number | null;
+  previewActive?: boolean;
+  onPreviewActiveChange?: (active: boolean) => void;
   onChangeActiveVersionId: (versionId: string) => void;
   onChangeSelectedPeriods: (periods: WaybackPeriodSelection[]) => void;
   onChangeProbedMaxZoom: (maxZoom: number | null) => void;
   onPreviewWaybackOverlay?: (overlay: GeodataRasterOverlaySpec | null) => void;
+  onTimelineContextChange?: (context: WaybackTimelineContext | null) => void;
+  onSyncWaybackResults?: (payload: WaybackSyncedResultsPayload) => void;
 }
 
 export function WaybackPanel({
@@ -36,10 +55,14 @@ export function WaybackPanel({
   activeVersionId,
   selectedPeriods,
   probedMaxZoom,
+  previewActive,
+  onPreviewActiveChange,
   onChangeActiveVersionId,
   onChangeSelectedPeriods,
   onChangeProbedMaxZoom,
   onPreviewWaybackOverlay,
+  onTimelineContextChange,
+  onSyncWaybackResults,
 }: WaybackPanelProps) {
   const { t } = useI18n();
   const [versions, setVersions] = useState<WaybackVersion[]>([]);
@@ -49,7 +72,23 @@ export function WaybackPanel({
 
   const [probingZoom, setProbingZoom] = useState<boolean>(false);
   const [probeError, setProbeError] = useState<string | null>(null);
-  const [previewEnabled, setPreviewEnabled] = useState<boolean>(false);
+  const [internalPreviewEnabled, setInternalPreviewEnabled] = useState<boolean>(false);
+  const isPreviewControlled = previewActive !== undefined && onPreviewActiveChange !== undefined;
+  const previewEnabled = isPreviewControlled ? Boolean(previewActive) : internalPreviewEnabled;
+  const setPreviewEnabled = useCallback(
+    (nextOrUpdater: boolean | ((prev: boolean) => boolean)) => {
+      if (isPreviewControlled) {
+        const nextVal =
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(Boolean(previewActive))
+            : nextOrUpdater;
+        onPreviewActiveChange?.(nextVal);
+      } else {
+        setInternalPreviewEnabled(nextOrUpdater);
+      }
+    },
+    [isPreviewControlled, previewActive, onPreviewActiveChange],
+  );
 
   const [scanMode, setScanMode] = useState<"fast" | "fine" | "official">("fast");
   const [scanId, setScanId] = useState<string | null>(null);
@@ -60,11 +99,21 @@ export function WaybackPanel({
   const [scanFromCache, setScanFromCache] = useState<boolean>(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<WaybackScanResult | null>(null);
-  const [scanViewTab, setScanViewTab] = useState<"captures" | "releases">("captures");
-  const [onlyChangedReleases, setOnlyChangedReleases] = useState<boolean>(true);
+  const [onlyChangedReleases, setOnlyChangedReleases] = useState<boolean>(false);
 
+  const mountedRef = useRef<boolean>(true);
+  const versionsGenRef = useRef<number>(0);
+  const probeGenRef = useRef<number>(0);
+  const scanGenRef = useRef<number>(0);
   const activeScanIdRef = useRef<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const clearPollTimer = useCallback(() => {
     if (pollTimerRef.current !== null) {
@@ -79,10 +128,12 @@ export function WaybackPanel({
 
   const loadVersions = useCallback(
     async (forceRefresh = false) => {
+      const gen = ++versionsGenRef.current;
       setVersionsLoading(true);
       setVersionsError(null);
       try {
         const res = await fetchWaybackVersions(forceRefresh);
+        if (!mountedRef.current || gen !== versionsGenRef.current) return;
         const list = Array.isArray(res.versions) ? res.versions : [];
         setVersions(list);
         setVersionsCacheSource(res.cache_source || "");
@@ -100,9 +151,12 @@ export function WaybackPanel({
           }
         }
       } catch (err) {
+        if (!mountedRef.current || gen !== versionsGenRef.current) return;
         setVersionsError(err instanceof Error ? err.message : String(err));
       } finally {
-        setVersionsLoading(false);
+        if (mountedRef.current && gen === versionsGenRef.current) {
+          setVersionsLoading(false);
+        }
       }
     },
     [activeVersionId, onChangeActiveVersionId, onChangeSelectedPeriods, selectedPeriods.length],
@@ -115,6 +169,7 @@ export function WaybackPanel({
   }, []);
 
   const runZoomProbe = useCallback(async () => {
+    const gen = ++probeGenRef.current;
     if (!workingAoi) {
       onChangeProbedMaxZoom(null);
       setProbeError(null);
@@ -127,19 +182,25 @@ export function WaybackPanel({
         [workingAoi.west, workingAoi.south, workingAoi.east, workingAoi.north],
         isValidWaybackVersionId(activeVersionId) ? activeVersionId : undefined,
       );
+      if (!mountedRef.current || gen !== probeGenRef.current) return;
       if (typeof res.max_zoom === "number" && Number.isFinite(res.max_zoom)) {
         onChangeProbedMaxZoom(res.max_zoom);
       }
     } catch (err) {
+      if (!mountedRef.current || gen !== probeGenRef.current) return;
       setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
-      setProbingZoom(false);
+      if (mountedRef.current && gen === probeGenRef.current) {
+        setProbingZoom(false);
+      }
     }
   }, [workingAoi, activeVersionId, onChangeProbedMaxZoom]);
 
   // Reset scan state and re-probe real maxZoom whenever workingAoi changes (Condition F2).
   useEffect(() => {
     let cancelled = false;
+    const probeGen = ++probeGenRef.current;
+    scanGenRef.current += 1;
     clearPollTimer();
     const prevScanId = activeScanIdRef.current;
     if (prevScanId) {
@@ -168,17 +229,17 @@ export function WaybackPanel({
       isValidWaybackVersionId(activeVersionId) ? activeVersionId : undefined,
     )
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || probeGen !== probeGenRef.current) return;
         if (typeof res.max_zoom === "number" && Number.isFinite(res.max_zoom)) {
           onChangeProbedMaxZoom(res.max_zoom);
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || probeGen !== probeGenRef.current) return;
         setProbeError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current && probeGen === probeGenRef.current) {
           setProbingZoom(false);
         }
       });
@@ -219,14 +280,23 @@ export function WaybackPanel({
 
   useEffect(() => {
     return () => {
+      mountedRef.current = false;
+      versionsGenRef.current += 1;
+      probeGenRef.current += 1;
+      scanGenRef.current += 1;
       clearPollTimer();
       const pendingScanId = activeScanIdRef.current;
       if (pendingScanId) {
         activeScanIdRef.current = null;
         void cancelWaybackScan(pendingScanId);
       }
-      onPreviewWaybackOverlay?.(null);
-      onChangeProbedMaxZoom(null);
+      // 仅当由非受控宿主（如单测）卸载且不再处于受控激活状态时重置覆盖层；
+      // 主工作台折起左侧搜索栏时由 ManualWorkbench/DesktopWorkbench 按当前数据源门控保留预览与时间轴。
+      if (!isPreviewControlled) {
+        onPreviewWaybackOverlay?.(null);
+        onChangeProbedMaxZoom(null);
+        onTimelineContextChange?.(null);
+      }
     };
     // Unmount cleanup only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -280,6 +350,80 @@ export function WaybackPanel({
     [versions, selectedPeriods, selectedPeriodIds, onChangeActiveVersionId, onChangeSelectedPeriods],
   );
 
+  const handleTimelineSelectVersion = useCallback(
+    (nextId: string) => {
+      onChangeActiveVersionId(nextId);
+      if (isValidWaybackVersionId(nextId)) {
+        setPreviewEnabled(true);
+      }
+    },
+    [onChangeActiveVersionId, setPreviewEnabled],
+  );
+
+  const handleTimelineTogglePeriod = useCallback(
+    (releaseNum: string) => {
+      const clean = String(releaseNum ?? "").trim();
+      if (!isValidWaybackVersionId(clean)) return;
+      const fromScan = scanResult?.release_summaries.find((r) => r.release_num === clean);
+      const fromVersions = versions.find((v) => v.release_num === clean);
+      togglePeriodSelection({
+        releaseNum: clean,
+        dateLabel:
+          fromScan?.capture_dates[0] ||
+          fromScan?.release_date ||
+          fromVersions?.release_date ||
+          clean,
+        label: fromScan?.label || fromVersions?.label,
+      });
+    },
+    [scanResult, versions, togglePeriodSelection],
+  );
+
+  const handleToggleOnlyChanged = useCallback(() => {
+    setOnlyChangedReleases((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    if (!onTimelineContextChange) return;
+    onTimelineContextChange({
+      activeVersionId,
+      versions,
+      scanResult,
+      onlyChangedReleases,
+      selectedPeriods,
+      probedMaxZoom,
+      onSelectVersionId: handleTimelineSelectVersion,
+      onToggleSelectedPeriod: handleTimelineTogglePeriod,
+      onToggleOnlyChanged: handleToggleOnlyChanged,
+    });
+  }, [
+    onTimelineContextChange,
+    activeVersionId,
+    versions,
+    scanResult,
+    onlyChangedReleases,
+    selectedPeriods,
+    probedMaxZoom,
+    handleTimelineSelectVersion,
+    handleTimelineTogglePeriod,
+    handleToggleOnlyChanged,
+  ]);
+
+  const activeVersionIdRef = useRef(activeVersionId);
+  activeVersionIdRef.current = activeVersionId;
+  const onlyChangedReleasesRef = useRef(onlyChangedReleases);
+  onlyChangedReleasesRef.current = onlyChangedReleases;
+
+  useEffect(() => {
+    if (!onSyncWaybackResults || versions.length === 0) return;
+    onSyncWaybackResults({
+      versions,
+      scanResult,
+      activeVersionId: activeVersionIdRef.current,
+      onlyChangedReleases: onlyChangedReleasesRef.current,
+    });
+  }, [onSyncWaybackResults, versions, scanResult]);
+
   const pollScanProgress = useCallback(
     async (id: string) => {
       if (activeScanIdRef.current !== id) return;
@@ -323,6 +467,7 @@ export function WaybackPanel({
   const handleStartScan = useCallback(
     async (forceRefresh = false) => {
       if (!workingAoi) return;
+      const scanGen = ++scanGenRef.current;
       clearPollTimer();
       if (activeScanIdRef.current) {
         void cancelWaybackScan(activeScanIdRef.current);
@@ -340,6 +485,12 @@ export function WaybackPanel({
           scanMode,
           forceRefresh,
         );
+        if (!mountedRef.current || scanGen !== scanGenRef.current) {
+          if (res?.scan_id) {
+            void cancelWaybackScan(res.scan_id);
+          }
+          return;
+        }
         setScanId(res.scan_id);
         setScanCompleted(res.completed ?? 0);
         setScanTotal(res.total ?? versions.length);
@@ -358,6 +509,7 @@ export function WaybackPanel({
           }, 350);
         }
       } catch (err) {
+        if (!mountedRef.current || scanGen !== scanGenRef.current) return;
         activeScanIdRef.current = null;
         setScanStatus("failed");
         setScanError(err instanceof Error ? err.message : String(err));
@@ -375,13 +527,6 @@ export function WaybackPanel({
       void cancelWaybackScan(currentId);
     }
   }, [clearPollTimer, scanId]);
-
-  const visibleReleases = useMemo(() => {
-    if (!scanResult) return [];
-    return onlyChangedReleases
-      ? scanResult.release_summaries.filter((r) => r.has_local_change)
-      : scanResult.release_summaries;
-  }, [scanResult, onlyChangedReleases]);
 
   const activeVersionMeta = useMemo(
     () => versions.find((v) => v.release_num === activeVersionId) ?? null,
@@ -586,201 +731,21 @@ export function WaybackPanel({
         )}
 
         {scanResult && (
-          <div data-testid="wayback-scan-results" className="flex flex-col gap-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-sp-text-muted tabular-nums">
-              <span>
-                {t("mapWorkbench.wayback.scanSummary", {
-                  scanned: scanResult.total_releases_scanned,
-                  changed: scanResult.changed_releases_count,
-                  captures: scanResult.unique_captures_count,
-                })}
-              </span>
-              <span className="font-mono">
-                L{scanResult.effective_layer}
-                {scanResult.used_fallback_layer ? t("mapWorkbench.wayback.fallbackLayerTag") : ""}
-                {scanFromCache ? t("mapWorkbench.wayback.cacheTag") : ""}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  data-testid="wayback-tab-captures"
-                  onClick={() => setScanViewTab("captures")}
-                  className={cn(
-                    "h-6 px-2 rounded-sp-sm text-xs cursor-pointer",
-                    scanViewTab === "captures"
-                      ? "bg-sp-selected text-sp-text font-medium"
-                      : "text-sp-text-muted hover:text-sp-text",
-                  )}
-                >
-                  {t("mapWorkbench.wayback.tabCaptures", { count: scanResult.captures.length })}
-                </button>
-                <button
-                  type="button"
-                  data-testid="wayback-tab-releases"
-                  onClick={() => setScanViewTab("releases")}
-                  className={cn(
-                    "h-6 px-2 rounded-sp-sm text-xs cursor-pointer",
-                    scanViewTab === "releases"
-                      ? "bg-sp-selected text-sp-text font-medium"
-                      : "text-sp-text-muted hover:text-sp-text",
-                  )}
-                >
-                  {t("mapWorkbench.wayback.tabReleases", {
-                    count: scanResult.release_summaries.length,
-                  })}
-                </button>
-              </div>
-              {scanViewTab === "releases" && (
-                <label className="inline-flex items-center gap-1 text-xs text-sp-text-muted cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={onlyChangedReleases}
-                    onChange={(e) => setOnlyChangedReleases(e.target.checked)}
-                    className="h-3 w-3 accent-[var(--sp-text)]"
-                  />
-                  <span>{t("mapWorkbench.wayback.onlyChanged")}</span>
-                </label>
-              )}
-            </div>
-
-            <div className="max-h-44 overflow-y-auto flex flex-col gap-1 pr-0.5">
-              {scanViewTab === "captures" ? (
-                scanResult.captures.length === 0 ? (
-                  <p className="text-xs text-sp-text-muted py-1">
-                    {t("mapWorkbench.wayback.noCapturesFound")}
-                  </p>
-                ) : (
-                  scanResult.captures.map((cap) => {
-                    const checked = selectedPeriodIds.has(cap.release_num);
-                    const covPct = Math.round((cap.coverage_ratio ?? 1) * 100);
-                    return (
-                      <div
-                        key={cap.capture_id}
-                        data-testid={`wayback-capture-row-${cap.release_num}`}
-                        className={cn(
-                          "flex items-center justify-between gap-2 rounded-sp-sm border px-2 py-1 text-xs",
-                          checked
-                            ? "border-sp-text bg-sp-selected/60 text-sp-text"
-                            : "border-sp-line bg-sp-surface text-sp-text-secondary",
-                        )}
-                      >
-                        <label className="flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              togglePeriodSelection({
-                                releaseNum: cap.release_num,
-                                dateLabel: cap.capture_date || cap.release_date || cap.release_num,
-                                label: `${cap.capture_date} (#${cap.release_num})`,
-                              })
-                            }
-                            className="h-3.5 w-3.5 shrink-0 accent-[var(--sp-text)]"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
-                              <span className="font-medium text-sp-text">{cap.capture_date || cap.release_date}</span>
-                              <span className="text-sp-text-muted">#{cap.release_num}</span>
-                              {covPct < 100 && (
-                                <span className="text-xs text-sp-text-muted">
-                                  {t("mapWorkbench.wayback.coveragePct", { pct: covPct })}
-                                </span>
-                              )}
-                            </div>
-                            {(cap.source_info || cap.resolution_m !== null) && (
-                              <div className="truncate text-xs text-sp-text-muted">
-                                {cap.source_info || "World Imagery"}
-                                {cap.resolution_m !== null ? ` · ${cap.resolution_m.toFixed(2)}m` : ""}
-                              </div>
-                            )}
-                          </div>
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onChangeActiveVersionId(cap.release_num);
-                            setPreviewEnabled(true);
-                          }}
-                          title={t("mapWorkbench.wayback.previewCaptureTitle")}
-                          className="h-6 px-1.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shrink-0 cursor-pointer"
-                        >
-                          {t("mapWorkbench.wayback.preview")}
-                        </button>
-                      </div>
-                    );
-                  })
-                )
-              ) : visibleReleases.length === 0 ? (
-                <p className="text-xs text-sp-text-muted py-1">
-                  {t("mapWorkbench.wayback.noMatchingReleases")}
-                </p>
-              ) : (
-                visibleReleases.map((rel) => {
-                  const checked = selectedPeriodIds.has(rel.release_num);
-                  return (
-                    <div
-                      key={rel.release_num}
-                      data-testid={`wayback-release-row-${rel.release_num}`}
-                      className={cn(
-                        "flex items-center justify-between gap-2 rounded-sp-sm border px-2 py-1 text-xs",
-                        checked
-                          ? "border-sp-text bg-sp-selected/60 text-sp-text"
-                          : "border-sp-line bg-sp-surface text-sp-text-secondary",
-                      )}
-                    >
-                      <label className="flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            togglePeriodSelection({
-                              releaseNum: rel.release_num,
-                              dateLabel: rel.capture_dates[0] || rel.release_date || rel.release_num,
-                              label: rel.label,
-                            })
-                          }
-                          className="h-3.5 w-3.5 shrink-0 accent-[var(--sp-text)]"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
-                            <span className="font-medium text-sp-text">{rel.release_date || rel.release_num}</span>
-                            <span className="text-sp-text-muted">#{rel.release_num}</span>
-                            {rel.has_local_change && (
-                              <span className="rounded-sp-sm bg-sp-surface-muted px-1 text-xs text-sp-text">
-                                {t("mapWorkbench.wayback.hasChangeBadge")}
-                              </span>
-                            )}
-                          </div>
-                          <div className="truncate text-xs text-sp-text-muted">
-                            {rel.capture_dates.length > 0
-                              ? t("mapWorkbench.wayback.captureDatesLine", {
-                                  dates: rel.capture_dates.slice(0, 3).join(", "),
-                                })
-                              : rel.from_dead_service
-                                ? t("mapWorkbench.wayback.upstreamUnreachable")
-                                : t("mapWorkbench.wayback.noLocalChange")}
-                          </div>
-                        </div>
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onChangeActiveVersionId(rel.release_num);
-                          setPreviewEnabled(true);
-                        }}
-                        title={t("mapWorkbench.wayback.previewReleaseTitle")}
-                        className="h-6 px-1.5 rounded-sp-sm border border-sp-line bg-sp-surface text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover shrink-0 cursor-pointer"
-                      >
-                        {t("mapWorkbench.wayback.preview")}
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+          <div
+            data-testid="wayback-scan-results"
+            className="flex flex-wrap items-center justify-between gap-1 rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2 py-1.5 text-xs text-sp-text-secondary tabular-nums"
+          >
+            <span>
+              {t("mapWorkbench.wayback.scanResultsSyncedHint", {
+                changed: scanResult.changed_releases_count,
+                captures: scanResult.unique_captures_count,
+              })}
+            </span>
+            <span className="font-mono text-sp-text-muted">
+              L{scanResult.effective_layer}
+              {scanResult.used_fallback_layer ? t("mapWorkbench.wayback.fallbackLayerTag") : ""}
+              {scanFromCache ? t("mapWorkbench.wayback.cacheTag") : ""}
+            </span>
           </div>
         )}
       </div>

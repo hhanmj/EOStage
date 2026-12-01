@@ -419,6 +419,8 @@ type GdalGetRasterYSize = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetRasterCount = unsafe extern "C" fn(Dataset) -> c_int;
 type GdalGetProjectionRef = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetGeoTransform = unsafe extern "C" fn(Dataset, *mut f64) -> c_int;
+type GdalGetGCPCount = unsafe extern "C" fn(Dataset) -> c_int;
+type GdalGetGCPProjection = unsafe extern "C" fn(Dataset) -> *const c_char;
 type GdalGetRasterBand = unsafe extern "C" fn(Dataset, c_int) -> RasterBand;
 type GdalGetRasterDataType = unsafe extern "C" fn(RasterBand) -> c_int;
 type GdalGetRasterNoDataValue = unsafe extern "C" fn(RasterBand, *mut c_int) -> f64;
@@ -872,22 +874,105 @@ fn is_forbidden_gdal_ip(ip: std::net::IpAddr) -> bool {
                 || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000)
                 || oct[0] == 0
                 || oct[0] >= 240
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
-                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+                || (oct[0] == 192 && oct[1] == 0 && (oct[2] == 0 || oct[2] == 2))
+                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19 || (oct[1] == 51 && oct[2] == 100)))
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_gdal_ip(std::net::IpAddr::V4(mapped));
+            }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::w.x.y.z)
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+                && !v6.is_unspecified()
+                && !v6.is_loopback()
+            {
+                let compat_v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_gdal_ip(std::net::IpAddr::V4(compat_v4));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                    || segs[2] == 1)
+            {
+                let embedded_v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_gdal_ip(std::net::IpAddr::V4(embedded_v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || ((segs[0] & 0xfe00) == 0xfc00)
                 || ((segs[0] & 0xffc0) == 0xfe80)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
-                || v6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| is_forbidden_gdal_ip(std::net::IpAddr::V4(v4)))
         }
     }
+}
+
+fn parse_non_canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        nums.push(val);
+    }
+    let last_idx = nums.len() - 1;
+    for &n in &nums[..last_idx] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let shift = 8 * (4 - last_idx);
+    let max_last = (1u64 << shift) - 1;
+    if nums[last_idx] > max_last {
+        return None;
+    }
+    let mut addr: u32 = 0;
+    for (idx, &n) in nums.iter().enumerate() {
+        if idx < last_idx {
+            addr |= (n as u32) << (24 - 8 * idx);
+        } else {
+            addr |= n as u32;
+        }
+    }
+    Some(std::net::Ipv4Addr::from(addr))
 }
 
 pub(crate) fn ensure_bridged_remote_gdal_url(gdal_source: &str) -> Result<(), NativeGisError> {
@@ -961,18 +1046,25 @@ fn validate_remote_gdal_url(url: &str, resolve_dns: bool) -> Result<(), NativeGi
             "SSRF_REJECTED_NONSTANDARD_PORT: 仅允许标准 443 端口",
         ));
     }
-    let host_lc = host_raw.trim().to_ascii_lowercase();
+    let host_lc = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
     if host_lc.is_empty()
         || host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
         || host_lc.ends_with(".local")
         || host_lc.ends_with(".internal")
+        || host_lc.ends_with(".arpa")
+        || host_lc.contains('%')
     {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             format!("SSRF_REJECTED_UNTRUSTED_HOST: 拒绝本地或内网域名 {host_lc}"),
         ));
     }
-    if let Ok(ip) = host_lc.parse::<std::net::IpAddr>() {
+    if let Some(ip) = host_lc
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| parse_non_canonical_ipv4(&host_lc).map(std::net::IpAddr::V4))
+    {
         if is_forbidden_gdal_ip(ip) {
             return Err(error(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -1012,6 +1104,12 @@ pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeG
     if let Some(inner) = trimmed.strip_prefix("/vsicurl/") {
         validate_remote_gdal_url(inner, false)?;
         return Ok((trimmed.to_owned(), true));
+    }
+    if trimmed.starts_with("/vsi") {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "不支持直接传入底层 GDAL /vsi* 虚拟文件系统路径",
+        ));
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         validate_remote_gdal_url(trimmed, false)?;
@@ -1728,6 +1826,42 @@ unsafe fn read_dataset_georef(
     Ok((full_width, full_height, band_count, projection, transform))
 }
 
+unsafe fn read_dataset_georef_or_gcp(
+    runtime: &NativeGisRuntime,
+    dataset: Dataset,
+) -> Result<(c_int, c_int, c_int, String, bool), NativeGisError> {
+    match read_dataset_georef(runtime, dataset) {
+        Ok((w, h, bands, crs, _)) => Ok((w, h, bands, crs, true)),
+        Err(orig_err) => {
+            let get_width = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+            let get_height = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+            let get_count = *runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?;
+            let full_width = get_width(dataset);
+            let full_height = get_height(dataset);
+            let band_count = get_count(dataset);
+            if full_width <= 0 || full_height <= 0 || band_count <= 0 {
+                return Err(orig_err);
+            }
+            let get_gcp_count = *runtime.gdal_symbol::<GdalGetGCPCount>(b"GDALGetGCPCount\0")?;
+            if get_gcp_count(dataset) <= 0 {
+                return Err(orig_err);
+            }
+            let get_gcp_proj =
+                *runtime.gdal_symbol::<GdalGetGCPProjection>(b"GDALGetGCPProjection\0")?;
+            let gcp_proj_ptr = get_gcp_proj(dataset);
+            let gcp_proj = if gcp_proj_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(gcp_proj_ptr).to_string_lossy().to_string()
+            };
+            if gcp_proj.trim().is_empty() {
+                return Err(orig_err);
+            }
+            Ok((full_width, full_height, band_count, gcp_proj, false))
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn resolve_crop_window(
     runtime: &NativeGisRuntime,
@@ -2413,6 +2547,14 @@ fn execute_gdal_warp_operation(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    if let Some(ref tcrs) = target_crs {
+        if tcrs.starts_with('-') || tcrs.contains(['\0', '\r', '\n']) {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "target_crs 参数包含非法前缀或控制字符",
+            ));
+        }
+    }
     if op == "reproject" && target_crs.is_none() {
         return Err(error(
             NativeGisErrorCode::DemReprojectionFailed,
@@ -2421,7 +2563,7 @@ fn execute_gdal_warp_operation(
     }
     let resampling = normalize_warp_resampling(request.resampling.as_deref())?;
     if let Some(bbox) = request.crop_bbox {
-        if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
+        if !bbox.iter().all(|v| v.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "裁剪窗口 bbox 无效 (需满足 west < east 且 south < north)",
@@ -2443,7 +2585,8 @@ fn execute_gdal_warp_operation(
         for source in &request.sources {
             let (guard, rem) = open_raster_dataset_ro(runtime, source)?;
             any_remote |= rem;
-            let (_, _, band_count, crs, _) = match read_dataset_georef(runtime, guard.raw()) {
+            let (_, _, band_count, crs, _) = match read_dataset_georef_or_gcp(runtime, guard.raw())
+            {
                 Ok(v) => v,
                 Err(err) => {
                     let _ = configure_gdal_runtime_for_source(runtime, false);
@@ -5527,8 +5670,124 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
     compression: &str,
     build_pyramids: bool,
     export_format: &str,
+    expected_parent_dev_ino: Option<(u64, u64)>,
+    reserve_disk_bytes: Option<&dyn Fn(u64) -> Result<(), NativeGisError>>,
+) -> Result<Value, NativeGisError> {
+    stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
+        runtime,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        geotransform,
+        projection_wkt,
+        output_path,
+        compression,
+        build_pyramids,
+        export_format,
+        expected_parent_dev_ino,
+        reserve_disk_bytes,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn stitch_xyz_tiles_to_geotiff_with_clip(
+    runtime: &NativeGisRuntime,
+    tiles: &[(u32, u32, PathBuf)],
+    x_min: u32,
+    x_max: u32,
+    y_min: u32,
+    y_max: u32,
+    geotransform: [f64; 6],
+    projection_wkt: &str,
+    output_path: &Path,
+    compression: &str,
+    build_pyramids: bool,
+    export_format: &str,
+    clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+    clip_bbox_mercator: Option<[f64; 4]>,
+) -> Result<Value, NativeGisError> {
+    stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+        runtime,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        geotransform,
+        projection_wkt,
+        output_path,
+        compression,
+        build_pyramids,
+        export_format,
+        clip_rings_lonlat,
+        clip_bbox_mercator,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+    runtime: &NativeGisRuntime,
+    tiles: &[(u32, u32, PathBuf)],
+    x_min: u32,
+    x_max: u32,
+    y_min: u32,
+    y_max: u32,
+    geotransform: [f64; 6],
+    projection_wkt: &str,
+    output_path: &Path,
+    compression: &str,
+    build_pyramids: bool,
+    export_format: &str,
+    clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+    clip_bbox_mercator: Option<[f64; 4]>,
+    target_crs: Option<&str>,
+) -> Result<Value, NativeGisError> {
+    stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
+        runtime,
+        tiles,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        geotransform,
+        projection_wkt,
+        output_path,
+        compression,
+        build_pyramids,
+        export_format,
+        None,
+        None,
+        clip_rings_lonlat,
+        clip_bbox_mercator,
+        target_crs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
+    runtime: &NativeGisRuntime,
+    tiles: &[(u32, u32, PathBuf)],
+    x_min: u32,
+    x_max: u32,
+    y_min: u32,
+    y_max: u32,
+    geotransform: [f64; 6],
+    projection_wkt: &str,
+    output_path: &Path,
+    compression: &str,
+    build_pyramids: bool,
+    export_format: &str,
     #[cfg_attr(not(unix), allow(unused_variables))] expected_parent_dev_ino: Option<(u64, u64)>,
     reserve_disk_bytes: Option<&dyn Fn(u64) -> Result<(), NativeGisError>>,
+    clip_rings_lonlat: Option<&[Vec<[f64; 2]>]>,
+    clip_bbox_mercator: Option<[f64; 4]>,
+    target_crs: Option<&str>,
 ) -> Result<Value, NativeGisError> {
     if tiles.is_empty() || x_max < x_min || y_max < y_min {
         return Err(error(
@@ -5536,6 +5795,21 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             "没有可用于拼接的瓦片",
         ));
     }
+    if let Some(raw_crs) = target_crs.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_crs.starts_with('-') || raw_crs.contains(['\0', '\r', '\n']) {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "target_crs 参数包含非法前缀或控制字符",
+            ));
+        }
+    }
+    let warp_target_crs: Option<String> = target_crs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| s != "EPSG:3857" && s != "3857");
+    let needs_warp = warp_target_crs.is_some();
+
     #[cfg(unix)]
     if let Some((exp_dev, exp_ino)) = expected_parent_dev_ino {
         let parent_dir = output_path
@@ -5558,30 +5832,56 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
     }
     let cols_u64 = u64::from(x_max - x_min) + 1;
     let rows_u64 = u64::from(y_max - y_min) + 1;
-    let cols = c_int::try_from(cols_u64).map_err(|_| {
-        error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拼接栅格列数超出支持范围",
-        )
-    })?;
-    let rows = c_int::try_from(rows_u64).map_err(|_| {
-        error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拼接栅格行数超出支持范围",
-        )
-    })?;
-    let out_w = cols.checked_mul(256).ok_or_else(|| {
-        error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拼接栅格宽度超出支持范围",
-        )
-    })?;
-    let out_h = rows.checked_mul(256).ok_or_else(|| {
-        error(
-            NativeGisErrorCode::DemInvalidRaster,
-            "拼接栅格高度超出支持范围",
-        )
-    })?;
+    let full_w_i64 = i64::try_from(cols_u64)
+        .ok()
+        .and_then(|c| c.checked_mul(256))
+        .filter(|w| *w > 0 && *w <= i64::from(c_int::MAX))
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "拼接栅格宽度超出支持范围",
+            )
+        })?;
+    let full_h_i64 = i64::try_from(rows_u64)
+        .ok()
+        .and_then(|r| r.checked_mul(256))
+        .filter(|h| *h > 0 && *h <= i64::from(c_int::MAX))
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "拼接栅格高度超出支持范围",
+            )
+        })?;
+    let (col_start, col_end, row_start, row_end) =
+        if let Some([bx0, by0, bx1, by1]) = clip_bbox_mercator {
+            if !bx0.is_finite()
+                || !by0.is_finite()
+                || !bx1.is_finite()
+                || !by1.is_finite()
+                || geotransform[1] <= 0.0
+                || geotransform[5] >= 0.0
+            {
+                (0, full_w_i64, 0, full_h_i64)
+            } else {
+                let min_x = bx0.min(bx1);
+                let max_x = bx0.max(bx1);
+                let min_y = by0.min(by1);
+                let max_y = by0.max(by1);
+                let cs = (((min_x - geotransform[0]) / geotransform[1]).floor() as i64)
+                    .clamp(0, full_w_i64 - 1);
+                let ce = (((max_x - geotransform[0]) / geotransform[1]).ceil() as i64)
+                    .clamp(cs + 1, full_w_i64);
+                let rs = (((max_y - geotransform[3]) / geotransform[5]).floor() as i64)
+                    .clamp(0, full_h_i64 - 1);
+                let re = (((min_y - geotransform[3]) / geotransform[5]).ceil() as i64)
+                    .clamp(rs + 1, full_h_i64);
+                (cs, ce, rs, re)
+            }
+        } else {
+            (0, full_w_i64, 0, full_h_i64)
+        };
+    let mut out_w = (col_end - col_start) as c_int;
+    let mut out_h = (row_end - row_start) as c_int;
     let _proj_context = runtime.create_proj_context()?;
     let _out_c = c_path(
         output_path,
@@ -5591,6 +5891,9 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
     let wkt_c = CString::new(projection_wkt)
         .map_err(|_| error(NativeGisErrorCode::DemCrsMissing, "投影 WKT 字符串编码无效"))?;
     let mut tf = geotransform;
+    tf[0] += (col_start as f64) * geotransform[1];
+    tf[3] += (row_start as f64) * geotransform[5];
+    let mut effective_wkt = projection_wkt.to_owned();
     let mut stitched_count = 0usize;
     let mut pyramids_built = false;
     let mut exported_extra_path: Option<String> = None;
@@ -5611,6 +5914,25 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
         "jpg" | "jpeg" => Some(("JPEG", "jpg", Some("jgw"))),
         "envi" => Some(("ENVI", "bin", None)),
         _ => None,
+    };
+    let active_rings = clip_rings_lonlat.filter(|rings| rings.iter().any(|r| r.len() >= 3));
+    let clip_active = active_rings.is_some() || clip_bbox_mercator.is_some();
+    let projected_edges = if let Some(rings) = active_rings {
+        let edges = crate::optical_clip::build_projected_polygon_edges(
+            runtime,
+            &_proj_context,
+            "EPSG:3857",
+            rings,
+        )
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "无法将 AOI 多边形边界投影至底图坐标系",
+            )
+        })?;
+        Some(edges)
+    } else {
+        None
     };
 
     unsafe {
@@ -5749,6 +6071,13 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
             }
+            let tile_col0 = i64::from(*tx - x_min) * 256;
+            let tile_row0 = i64::from(*ty - y_min) * 256;
+            if tile_col0.max(col_start) >= (tile_col0 + 256).min(col_end)
+                || tile_row0.max(row_start) >= (tile_row0 + 256).min(row_end)
+            {
+                continue;
+            }
             if readable_count > 0 && has_alpha {
                 break;
             }
@@ -5813,7 +6142,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
         {
             (*set_cache_max64)(32 * 1024 * 1024);
         }
-        let out_bands: c_int = if has_alpha { 4 } else { 3 };
+        let clip_wants_alpha = clip_active
+            && !matches!(fmt_lower.as_str(), "jpg" | "jpeg")
+            && requested_comp_label != "JPEG";
+        let mut out_bands: c_int = if has_alpha || clip_wants_alpha { 4 } else { 3 };
         let uncompressed_bytes = u64::try_from(out_w)
             .ok()
             .and_then(|w| w.checked_mul(u64::try_from(out_h).ok()?))
@@ -5821,7 +6153,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
         let extra_is_jpeg = extra_target
             .as_ref()
             .is_some_and(|(_, drv_str, _, _)| *drv_str == "JPEG");
-        let peak_multiplier: u64 = if is_native_cog {
+        let mut peak_multiplier: u64 = if is_native_cog {
             3
         } else if extra_is_jpeg && out_bands == 4 {
             4
@@ -5830,6 +6162,9 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
         } else {
             2
         };
+        if needs_warp {
+            peak_multiplier += 1;
+        }
         const GDAL_CACHE_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
         let estimated_peak_bytes = uncompressed_bytes
             .and_then(|b| b.checked_mul(peak_multiplier))
@@ -5892,7 +6227,12 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
         if out_bands == 4 {
             opt_cstrings.push(CString::new("ALPHA=YES").unwrap());
         }
-        if !is_native_cog {
+        if needs_warp {
+            opt_cstrings.push(CString::new("COMPRESS=LZW").unwrap());
+            opt_cstrings.push(CString::new("TILED=YES").unwrap());
+            opt_cstrings.push(CString::new("BLOCKXSIZE=256").unwrap());
+            opt_cstrings.push(CString::new("BLOCKYSIZE=256").unwrap());
+        } else if !is_native_cog {
             if let Some(comp_opt) = effective_comp {
                 if let Ok(cs) = CString::new(comp_opt) {
                     opt_cstrings.push(cs);
@@ -5923,15 +6263,29 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                 "创建拼接 GeoTIFF 数据集失败",
             ));
         }
-        let out_guard = GdalDatasetGuard::new(out_ds, close);
+        let mut out_guard = GdalDatasetGuard::new(out_ds, close);
         set_proj(out_guard.raw(), wkt_c.as_ptr());
         set_tf(out_guard.raw(), tf.as_mut_ptr());
         set_mosaic_band_color_interps(&tile_ops, out_guard.raw(), out_bands);
 
+        let mut sub_buf = Vec::new();
+        let mut mask_buf = Vec::new();
         for (tx, ty, tile_path) in tiles {
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
             }
+            let tile_col0 = i64::from(*tx - x_min) * 256;
+            let tile_col1 = tile_col0 + 256;
+            let tile_row0 = i64::from(*ty - y_min) * 256;
+            let tile_row1 = tile_row0 + 256;
+            let ov_col0 = tile_col0.max(col_start);
+            let ov_col1 = tile_col1.min(col_end);
+            let ov_row0 = tile_row0.max(row_start);
+            let ov_row1 = tile_row1.min(row_end);
+            if ov_col0 >= ov_col1 || ov_row0 >= ov_row1 {
+                continue;
+            }
+
             let Some(mut src_tile) = open_tile_vsimem_readonly(
                 open,
                 close,
@@ -5972,13 +6326,44 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     format!("瓦片像素解码失败: {}", tile_path.display()),
                 ));
             };
-            let dst_x = ((*tx - x_min) * 256) as c_int;
-            let dst_y = ((*ty - y_min) * 256) as c_int;
+            let dst_x = (ov_col0 - col_start) as c_int;
+            let dst_y = (ov_row0 - row_start) as c_int;
+            let copy_w = (ov_col1 - ov_col0) as usize;
+            let copy_h = (ov_row1 - ov_row0) as usize;
+            let local_x0 = (ov_col0 - tile_col0) as usize;
+            let local_y0 = (ov_row0 - tile_row0) as usize;
+            let is_full_tile = copy_w == 256 && copy_h == 256 && local_x0 == 0 && local_y0 == 0;
+            let npx = copy_w * copy_h;
+
+            let use_mask = if let Some(edges) = projected_edges.as_deref() {
+                mask_buf.resize(npx, false);
+                let tile_gt = [
+                    tf[0] + f64::from(dst_x) * tf[1],
+                    tf[1],
+                    0.0,
+                    tf[3],
+                    0.0,
+                    tf[5],
+                ];
+                crate::optical_clip::rasterize_projected_polygon_strip(
+                    edges,
+                    &tile_gt,
+                    dst_y as usize,
+                    copy_w,
+                    copy_h,
+                    &mut mask_buf,
+                );
+                true
+            } else {
+                false
+            };
 
             for (b_idx, buf) in decoded_bands.iter_mut().enumerate() {
                 let db = (tile_ops.get_band)(out_guard.raw(), (b_idx + 1) as c_int);
-                if db.is_null()
-                    || (tile_ops.raster_io)(
+                let write_ok = if db.is_null() {
+                    false
+                } else if is_full_tile && !use_mask {
+                    (tile_ops.raster_io)(
                         db,
                         GDAL_WRITE,
                         dst_x,
@@ -5991,8 +6376,38 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                         GDAL_BYTE,
                         0,
                         0,
-                    ) != 0
-                {
+                    ) == 0
+                } else {
+                    sub_buf.resize(npx, 0);
+                    for r in 0..copy_h {
+                        let src_row_off = (local_y0 + r) * 256 + local_x0;
+                        let dst_row_off = r * copy_w;
+                        sub_buf[dst_row_off..dst_row_off + copy_w]
+                            .copy_from_slice(&buf[src_row_off..src_row_off + copy_w]);
+                    }
+                    if use_mask {
+                        for i in 0..npx {
+                            if !mask_buf[i] {
+                                sub_buf[i] = 0;
+                            }
+                        }
+                    }
+                    (tile_ops.raster_io)(
+                        db,
+                        GDAL_WRITE,
+                        dst_x,
+                        dst_y,
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        sub_buf.as_mut_ptr().cast(),
+                        copy_w as c_int,
+                        copy_h as c_int,
+                        GDAL_BYTE,
+                        0,
+                        0,
+                    ) == 0
+                };
+                if !write_ok {
                     drop(src_tile);
                     drop(out_guard);
                     return Err(error(
@@ -6012,6 +6427,105 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                 "没有成功拼接任何有效瓦片",
             ));
         }
+
+        let mut active_base_vsi_c = base_vsi_c.clone();
+        if let Some(ref target_crs_str) = warp_target_crs {
+            let warped_vsi_c = alloc_vsi_path("warped.tif")?;
+            let warp_options_new =
+                *runtime.gdal_symbol::<GdalWarpAppOptionsNew>(b"GDALWarpAppOptionsNew\0")?;
+            let warp_options_free =
+                *runtime.gdal_symbol::<GdalWarpAppOptionsFree>(b"GDALWarpAppOptionsFree\0")?;
+            let warp = *runtime.gdal_symbol::<GdalWarp>(b"GDALWarp\0")?;
+
+            let mut warp_args = vec![
+                "-of".to_owned(),
+                "GTiff".to_owned(),
+                "-t_srs".to_owned(),
+                target_crs_str.clone(),
+                "-r".to_owned(),
+                "bilinear".to_owned(),
+                "-overwrite".to_owned(),
+                "-co".to_owned(),
+                "TILED=YES".to_owned(),
+                "-co".to_owned(),
+                "BIGTIFF=IF_SAFER".to_owned(),
+            ];
+            if !is_native_cog {
+                if let Some(comp_opt) = effective_comp {
+                    warp_args.push("-co".to_owned());
+                    warp_args.push(comp_opt.to_owned());
+                }
+            }
+            if out_bands == 3
+                && !matches!(fmt_lower.as_str(), "jpg" | "jpeg" | "envi")
+                && effective_comp_label != "JPEG"
+            {
+                warp_args.push("-dstalpha".to_owned());
+            }
+
+            let warp_arg_cstrings = warp_args
+                .into_iter()
+                .map(|v| {
+                    CString::new(v).map_err(|_| {
+                        error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "GDALWarp 重投影参数包含无效空字符",
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut warp_arg_ptrs = warp_arg_cstrings
+                .iter()
+                .map(|c| c.as_ptr().cast_mut())
+                .collect::<Vec<_>>();
+            warp_arg_ptrs.push(std::ptr::null_mut());
+
+            let warp_opts = warp_options_new(warp_arg_ptrs.as_mut_ptr(), std::ptr::null_mut());
+            if warp_opts.is_null() {
+                drop(out_guard);
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "GDALWarp 无法初始化重投影参数",
+                ));
+            }
+            let warp_opts_guard = GdalWarpOptionsGuard::new(warp_opts, warp_options_free);
+            let mut src_raw = out_guard.raw();
+            let mut usage_error: c_int = 0;
+            let warped_ds = warp(
+                warped_vsi_c.as_ptr(),
+                std::ptr::null_mut(),
+                1,
+                &mut src_raw,
+                warp_opts_guard.raw(),
+                &mut usage_error,
+            );
+            drop(warp_opts_guard);
+            drop(out_guard);
+            let _ = vsi_unlink(base_vsi_c.as_ptr());
+            if usage_error != 0 || warped_ds.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("GDALWarp 将瓦片拼接重投影至 {target_crs_str} 失败"),
+                ));
+            }
+            let warped_guard = GdalDatasetGuard::new(warped_ds, close);
+            flush(warped_guard.raw());
+            let (warped_w, warped_h, warped_bands, warped_wkt, warped_tf) =
+                read_dataset_georef(runtime, warped_guard.raw())?;
+            out_w = warped_w;
+            out_h = warped_h;
+            out_bands = warped_bands;
+            tf = warped_tf;
+            if !warped_wkt.trim().is_empty() {
+                effective_wkt = warped_wkt;
+            }
+            if out_bands == 4 {
+                set_mosaic_band_color_interps(&tile_ops, warped_guard.raw(), 4);
+            }
+            out_guard = warped_guard;
+            active_base_vsi_c = warped_vsi_c;
+        }
+        let active_wkt_c = CString::new(effective_wkt.as_str()).unwrap_or(wkt_c);
 
         let mut jpeg_alpha_flattened = false;
         let mut cog_vsi_c_opt: Option<CString> = None;
@@ -6052,7 +6566,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             );
             drop(out_guard);
             // Free the base `/vsimem/` GeoTIFF immediately once COG Copy finishes.
-            let _ = vsi_unlink(base_vsi_c.as_ptr());
+            let _ = vsi_unlink(active_base_vsi_c.as_ptr());
             if cog_ds.is_null() {
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
@@ -6136,7 +6650,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                         ));
                     }
                     let rgb_guard = GdalDatasetGuard::new(rgb_ds, close);
-                    set_proj(rgb_guard.raw(), wkt_c.as_ptr());
+                    set_proj(rgb_guard.raw(), active_wkt_c.as_ptr());
                     set_tf(rgb_guard.raw(), tf.as_mut_ptr());
                     set_mosaic_band_color_interps(&tile_ops, rgb_guard.raw(), 3);
 
@@ -6151,20 +6665,23 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     let mut tile_g = vec![0u8; 256 * 256];
                     let mut tile_b = vec![0u8; 256 * 256];
                     let mut tile_a = vec![0u8; 256 * 256];
-                    for by in 0..rows {
-                        for bx in 0..cols {
-                            let x_off = bx * 256;
-                            let y_off = by * 256;
+                    let mut y_off = 0 as c_int;
+                    while y_off < out_h {
+                        let bh = (out_h - y_off).min(256);
+                        let mut x_off = 0 as c_int;
+                        while x_off < out_w {
+                            let bw = (out_w - x_off).min(256);
+                            let block_npx = (bw as usize) * (bh as usize);
                             let r_ok = (tile_ops.raster_io)(
                                 b_r_in,
                                 GDAL_READ,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_r.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6174,11 +6691,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_READ,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_g.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6188,11 +6705,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_READ,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_b.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6202,11 +6719,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_READ,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_a.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6219,7 +6736,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                     "读取 RGBA 拼接块用于 JPEG 合成失败",
                                 ));
                             }
-                            for i in 0..tile_r.len() {
+                            for i in 0..block_npx {
                                 let a = u16::from(tile_a[i]);
                                 tile_r[i] = ((u16::from(tile_r[i]) * a + 127) / 255) as u8;
                                 tile_g[i] = ((u16::from(tile_g[i]) * a + 127) / 255) as u8;
@@ -6230,11 +6747,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_WRITE,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_r.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6244,11 +6761,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_WRITE,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_g.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6258,11 +6775,11 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 GDAL_WRITE,
                                 x_off,
                                 y_off,
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 tile_b.as_mut_ptr().cast(),
-                                256,
-                                256,
+                                bw,
+                                bh,
                                 GDAL_BYTE,
                                 0,
                                 0,
@@ -6275,7 +6792,9 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                     "写入 JPEG 3波段临时拼接块失败",
                                 ));
                             }
+                            x_off += 256;
                         }
+                        y_off += 256;
                     }
                     flush(rgb_guard.raw());
                     jpeg_alpha_flattened = true;
@@ -6430,7 +6949,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                 write_staged_bytes("mosaic_cog.tif", cog_slice, "无法写入 COG 暂存文件")?;
             publish_batch.push((cog_staged_path, output_path.to_path_buf()));
         } else {
-            let base_slice = read_vsimem_slice(&base_vsi_c).ok_or_else(|| {
+            let base_slice = read_vsimem_slice(&active_base_vsi_c).ok_or_else(|| {
                 error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     "无法读取拼接 GeoTIFF 内存输出缓冲区",
@@ -6496,7 +7015,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     );
                     check_and_add_budget(
                         &mut total_staged_output_bytes,
-                        (w_content.len() + projection_wkt.len()) as u64,
+                        (w_content.len() + effective_wkt.len()) as u64,
                     )?;
                     let w_name = format!("mosaic_extra.{w_ext}");
                     let staged_w = write_staged_bytes(
@@ -6506,7 +7025,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     )?;
                     let staged_prj = write_staged_bytes(
                         "mosaic_extra.prj",
-                        projection_wkt.as_bytes(),
+                        effective_wkt.as_bytes(),
                         "无法写入投影定义文件",
                     )?;
                     publish_batch.push((staged_w, extra_path.with_extension(w_ext)));
@@ -6554,10 +7073,14 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             "jpeg_alpha_flattened": jpeg_alpha_flattened,
             "pyramids_built": pyramids_built,
             "export_format": fmt_lower,
+            "crs": warp_target_crs.as_deref().unwrap_or("EPSG:3857"),
             "width": out_w,
             "height": out_h,
             "bands": out_bands,
             "has_alpha": has_alpha,
+            "clipped_to_aoi": clip_active,
+            "alpha_band": out_bands == 4,
+            "geotransform": tf,
             "stitched_tiles": stitched_count,
             "bytes": bytes,
         }))
@@ -7610,6 +8133,274 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
     encode_rgba_png_bytes(width, height, rgba, true)
+}
+
+/// Composites a semi-transparent annotation overlay tile onto a 256x256 base tile
+/// entirely in memory (using GDAL `/vsimem/` without disk temp files) and returns
+/// encoded PNG or JPEG bytes matching `output_is_png`.
+pub(crate) fn composite_xyz_tile_overlay_bytes(
+    runtime: &NativeGisRuntime,
+    base_bytes: &[u8],
+    overlay_bytes: &[u8],
+    output_is_png: bool,
+) -> Result<Vec<u8>, NativeGisError> {
+    if base_bytes.is_empty()
+        || overlay_bytes.is_empty()
+        || base_bytes.len() as u64 > MAX_VERIFY_TILE_BYTES
+        || overlay_bytes.len() as u64 > MAX_VERIFY_TILE_BYTES
+    {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "瓦片字节内容为空或超出限制，无法叠加合成",
+        ));
+    }
+    let mut mem_guard = GlobalMemoryBudgetReservation::try_reserve(
+        (base_bytes.len() + overlay_bytes.len() + 256 * 256 * 4 * 6) as u64,
+        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    )?;
+    let _proj_context = runtime.create_proj_context()?;
+    let pid = std::process::id();
+    let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+
+    let out_rgba = unsafe {
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
+        let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+        let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+        let vsi_from_mem =
+            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_close_l = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+        let tile_ops = TileGdalOps::load(runtime)?;
+        let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
+        let allowed_driver_ptrs = [
+            allowed_driver_names[0].as_ptr(),
+            allowed_driver_names[1].as_ptr(),
+            allowed_driver_names[2].as_ptr(),
+            allowed_driver_names[3].as_ptr(),
+            allowed_driver_names[4].as_ptr(),
+            std::ptr::null(),
+        ];
+
+        let decode_256 = |label: &str, raw_bytes: &[u8]| -> Result<[Vec<u8>; 4], NativeGisError> {
+            let ext = sniff_vsimem_tile_ext(raw_bytes);
+            let vsi_c = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_{label}.{ext}"))
+                .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem 路径无效"))?;
+            let mut owned = raw_bytes.to_vec();
+            let fp = vsi_from_mem(vsi_c.as_ptr(), owned.as_mut_ptr(), owned.len() as u64, 0);
+            if fp.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法将瓦片字节挂载至 GDAL /vsimem/",
+                ));
+            }
+            let _ = vsi_close_l(fp);
+            let _vsi_guard = VsiMemBufferGuard {
+                vsi_c: vsi_c.clone(),
+                unlink_fn: vsi_unlink,
+                _buf: owned,
+            };
+            let ds = open(
+                vsi_c.as_ptr(),
+                GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                allowed_driver_ptrs.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if ds.is_null() {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "GDAL 无法解码瓦片图像载荷",
+                ));
+            }
+            let guard = GdalDatasetGuard::new(ds, close);
+            let src_w = get_x(guard.raw());
+            let src_h = get_y(guard.raw());
+            if src_w <= 0 || src_h <= 0 || (tile_ops.get_count)(guard.raw()) < 1 {
+                return Err(error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "瓦片图像尺寸或波段数无效",
+                ));
+            }
+            let bands = decode_gdal_dataset_rgba(
+                &tile_ops,
+                guard.raw(),
+                0,
+                0,
+                src_w,
+                src_h,
+                256,
+                256,
+                true,
+            )
+            .ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "读取瓦片 RGBA 像元失败",
+                )
+            })?;
+            let mut it = bands.into_iter();
+            Ok([
+                it.next().unwrap_or_default(),
+                it.next().unwrap_or_default(),
+                it.next().unwrap_or_default(),
+                it.next().unwrap_or_else(|| vec![255u8; 256 * 256]),
+            ])
+        };
+
+        let mut base_planes = decode_256("base", base_bytes)?;
+        let ovl_planes = decode_256("ovl", overlay_bytes)?;
+        let npx = 256usize * 256usize;
+        let mut blended_rgba = vec![0u8; npx * 4];
+        for i in 0..npx {
+            let ov_a = ovl_planes[3][i];
+            if ov_a == 255 {
+                base_planes[0][i] = ovl_planes[0][i];
+                base_planes[1][i] = ovl_planes[1][i];
+                base_planes[2][i] = ovl_planes[2][i];
+                base_planes[3][i] = 255;
+            } else if ov_a > 0 {
+                let a = f32::from(ov_a) / 255.0;
+                let inv = 1.0 - a;
+                for c in 0..3 {
+                    let blended =
+                        f32::from(ovl_planes[c][i]) * a + f32::from(base_planes[c][i]) * inv;
+                    base_planes[c][i] = blended.round().clamp(0.0, 255.0) as u8;
+                }
+                let alpha = f32::from(ov_a) + f32::from(base_planes[3][i]) * inv;
+                base_planes[3][i] = alpha.round().clamp(0.0, 255.0) as u8;
+            }
+            let off = i * 4;
+            blended_rgba[off] = base_planes[0][i];
+            blended_rgba[off + 1] = base_planes[1][i];
+            blended_rgba[off + 2] = base_planes[2][i];
+            blended_rgba[off + 3] = base_planes[3][i];
+        }
+        blended_rgba
+    };
+
+    if output_is_png {
+        return encode_rgba_png(256, 256, &out_rgba);
+    }
+
+    let out_jpg_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_out.jpg"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem 输出路径无效"))?;
+    let out_aux_vsi = CString::new(format!("/vsimem/eostage_ovl_{pid}_{nonce}_out.jpg.aux.xml"))
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "vsimem aux 路径无效"))?;
+
+    unsafe {
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
+        let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
+        let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
+        let get_band = *runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
+        let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
+        let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let vsi_get_mem = *runtime.gdal_symbol::<VsiGetMemFileBuffer>(b"VSIGetMemFileBuffer\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+
+        let _jpg_vsi_guard = VsiMemPathGuard {
+            vsi_c: out_jpg_vsi.clone(),
+            unlink_fn: vsi_unlink,
+        };
+        let _aux_vsi_guard = VsiMemPathGuard {
+            vsi_c: out_aux_vsi,
+            unlink_fn: vsi_unlink,
+        };
+
+        let mem_name = CString::new("MEM").expect("static GDAL driver");
+        let mem_drv = get_driver(mem_name.as_ptr());
+        let jpg_name = CString::new("JPEG").expect("static GDAL driver");
+        let jpg_drv = get_driver(jpg_name.as_ptr());
+        if mem_drv.is_null() || jpg_drv.is_null() {
+            return Err(error(
+                NativeGisErrorCode::GisDriverUnavailable,
+                "MEM 或 JPEG GDAL 驱动不可用",
+            ));
+        }
+
+        let empty_c = CString::new("").expect("empty path");
+        let mem_ds = create(
+            mem_drv,
+            empty_c.as_ptr(),
+            256,
+            256,
+            3,
+            GDAL_BYTE,
+            std::ptr::null(),
+        );
+        if mem_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法创建内存 RGB 瓦片数据集",
+            ));
+        }
+        let mem_ds_guard = GdalDatasetGuard::new(mem_ds, close);
+        let npx = 256usize * 256usize;
+        let mut planes = [vec![0u8; npx], vec![0u8; npx], vec![0u8; npx]];
+        for i in 0..npx {
+            let off = i * 4;
+            planes[0][i] = out_rgba[off];
+            planes[1][i] = out_rgba[off + 1];
+            planes[2][i] = out_rgba[off + 2];
+        }
+        for (b_idx, plane) in planes.iter_mut().enumerate() {
+            let db = get_band(mem_ds_guard.raw(), (b_idx + 1) as c_int);
+            if db.is_null()
+                || raster_io(
+                    db,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    256,
+                    256,
+                    plane.as_mut_ptr().cast(),
+                    256,
+                    256,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "写入合成瓦片 RGB 波段失败",
+                ));
+            }
+        }
+
+        let jpg_ds = create_copy(
+            jpg_drv,
+            out_jpg_vsi.as_ptr(),
+            mem_ds_guard.raw(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if jpg_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "GDAL JPEG 编码合成瓦片失败",
+            ));
+        }
+        let jpg_guard = GdalDatasetGuard::new(jpg_ds, close);
+        flush(jpg_guard.raw());
+        drop(jpg_guard);
+
+        let mut mem_len: u64 = 0;
+        let mem_ptr = vsi_get_mem(out_jpg_vsi.as_ptr(), &mut mem_len, 0);
+        if mem_ptr.is_null() || mem_len == 0 || mem_len > MAX_VERIFY_TILE_BYTES {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "读取合成 JPEG 内存缓冲区失败",
+            ));
+        }
+        mem_guard.reserve_additional(mem_len, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)?;
+        Ok(std::slice::from_raw_parts(mem_ptr, mem_len as usize).to_vec())
+    }
 }
 
 /// Encode an interleaved 8-bit `[R, G, B, A, ...]` buffer into a standard PNG byte stream
@@ -11047,5 +11838,172 @@ mod tests {
             GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
             0
         );
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn stitch_xyz_tiles_clips_to_aoi_polygon_and_reprojects_to_epsg4326_4490_and_utm() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "insar-gis-xyz-clip-crs-{}",
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let zoom = 13u32;
+        let tx = 6763u32;
+        let ty = 3316u32;
+        let tile_path = dir.join("tile.png");
+        let rgba = vec![140u8; 256 * 256 * 4];
+        fs::write(&tile_path, encode_rgba_png(256, 256, &rgba).unwrap()).unwrap();
+
+        let origin_shift = 20037508.342789244_f64;
+        let n_tiles = (1u64 << zoom) as f64;
+        let tile_span = (2.0 * origin_shift) / n_tiles;
+        let ul_min_x = -origin_shift + f64::from(tx) * tile_span;
+        let ul_max_y = origin_shift - f64::from(ty) * tile_span;
+        let px = tile_span / 256.0;
+        let gt = [ul_min_x, px, 0.0, ul_max_y, 0.0, -px];
+        let epsg3857_wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+
+        let to_lon = |mx: f64| (mx / origin_shift) * 180.0;
+        let to_lat = |my: f64| {
+            let rad = (my / origin_shift) * std::f64::consts::PI;
+            (2.0 * rad.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees()
+        };
+        let cx0 = ul_min_x + tile_span * 0.25;
+        let cx1 = ul_min_x + tile_span * 0.75;
+        let cy0 = ul_max_y - tile_span * 0.75;
+        let cy1 = ul_max_y - tile_span * 0.25;
+        let rings = vec![vec![
+            [to_lon(cx0), to_lat(cy0)],
+            [to_lon(cx1), to_lat(cy0)],
+            [to_lon(cx1), to_lat(cy1)],
+            [to_lon(cx0), to_lat(cy1)],
+            [to_lon(cx0), to_lat(cy0)],
+        ]];
+        let clip_bbox_merc = [cx0, cy0, cx1, cy1];
+
+        let clipped_tif = dir.join("clipped.tif");
+        let clip_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &clipped_tif,
+            "DEFLATE",
+            false,
+            "gtiff",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped GTiff stitch");
+        assert_eq!(clip_res["clipped_to_aoi"], true);
+        assert_eq!(clip_res["bands"], 4);
+        assert!(clip_res["width"].as_i64().unwrap() < 256);
+
+        let clipped_jpg = dir.join("clipped_jpg.tif");
+        let jpg_res = stitch_xyz_tiles_to_geotiff_with_clip(
+            &runtime,
+            &[(tx, ty, tile_path.clone())],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &clipped_jpg,
+            "JPEG",
+            false,
+            "jpg",
+            Some(&rings),
+            Some(clip_bbox_merc),
+        )
+        .expect("clipped JPEG stitch");
+        assert!(dir.join("clipped_jpg.jpg").is_file());
+        assert_eq!(jpg_res["jpeg_alpha_flattened"], true);
+
+        let out_4326 = dir.join("out_4326.tif");
+        let res_4326 = stitch_xyz_tiles_to_geotiff_with_clip_and_crs(
+            &runtime,
+            &[(tx, ty, tile_path)],
+            tx,
+            tx,
+            ty,
+            ty,
+            gt,
+            epsg3857_wkt,
+            &out_4326,
+            "DEFLATE",
+            true,
+            "gtiff",
+            Some(&rings),
+            Some(clip_bbox_merc),
+            Some("EPSG:4326"),
+        )
+        .expect("reproject to EPSG:4326");
+        assert_eq!(res_4326["crs"], "EPSG:4326");
+        assert_eq!(res_4326["bands"], 4);
+
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn composite_xyz_tile_overlay_blends_rgba_to_png_and_jpeg() {
+        let runtime = require_runtime();
+        let mut base_rgba = vec![0u8; 256 * 256 * 4];
+        for px in base_rgba.chunks_exact_mut(4) {
+            px[2] = 200;
+            px[3] = 255;
+        }
+        let base_png = encode_rgba_png(256, 256, &base_rgba).unwrap();
+        let mut ov_rgba = vec![0u8; 256 * 256 * 4];
+        for y in 0..128usize {
+            for x in 0..256usize {
+                let off = (y * 256 + x) * 4;
+                ov_rgba[off] = 255;
+                ov_rgba[off + 3] = 255;
+            }
+        }
+        let ov_png = encode_rgba_png(256, 256, &ov_rgba).unwrap();
+        let blended_png =
+            composite_xyz_tile_overlay_bytes(&runtime, &base_png, &ov_png, true).unwrap();
+        assert!(blended_png.starts_with(b"\x89PNG"));
+        let blended_jpg =
+            composite_xyz_tile_overlay_bytes(&runtime, &base_png, &ov_png, false).unwrap();
+        assert!(blended_jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert_eq!(
+            GlobalMemoryBudgetReservation::current_global_reserved_bytes(),
+            0
+        );
+    }
+
+    #[test]
+    fn non_canonical_ipv4_and_vsi_prefixes_are_rejected_by_gdal_url_guard() {
+        for bad in [
+            "https://0177.0.0.1/secret.tif",
+            "https://2130706433/secret.tif",
+            "https://0x7f000001/secret.tif",
+            "https://127.1/secret.tif",
+            "https://[::127.0.0.1]/secret.tif",
+            "https://[64:ff9b::169.254.169.254]/secret.tif",
+            "https://[fe80::1%25eth0]/a.tif",
+            "/vsizip//vsicurl/https://example.com/a.zip/b.tif",
+        ] {
+            assert!(
+                normalize_gdal_source_string(bad).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 }

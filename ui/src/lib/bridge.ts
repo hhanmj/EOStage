@@ -11241,6 +11241,12 @@ export interface OpenGeodataQueryRequest {
   sql?: string | null;
   gee_params?: Json | null;
   zooms?: number[] | null;
+  clip_to_aoi?: boolean | null;
+  max_qps?: number | null;
+  resume?: boolean | null;
+  output_crs?: string | null;
+  overlay_source?: string | null;
+  custom_headers?: Record<string, string> | null;
 }
 
 export async function inspectGisRasterSource(source: string): Promise<Json | null> {

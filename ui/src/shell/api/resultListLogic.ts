@@ -10,7 +10,7 @@ import { formatBytes, extractCloudCover } from "./rowProjection.ts";
 import { preferCodeExplanation, explainActionError, explainDownloadCode } from "./errorExplanations.ts";
 import { RESULT_PAGE_SIZE } from "./batchDeliveryLogic.ts";
 
-export type SortKey = "date" | "relativeOrbit" | "frame" | "size" | "cloud" | "source";
+export type SortKey = "date" | "relativeOrbit" | "frame" | "size" | "cloud" | "source" | "magnitude";
 export type SortDir = "asc" | "desc";
 
 export interface SortState {
@@ -27,6 +27,58 @@ export interface SortKeyOptions {
   hasOpticalKeys?: boolean;
   hasSarKeys?: boolean;
   hasSourceKey?: boolean;
+  hasSizeKey?: boolean;
+  hasMagnitudeKey?: boolean;
+}
+
+/**
+ * 从地震或专题元数据中提取震级数值；无有效震级时返回 null。
+ */
+export function extractSceneMagnitude(scene: SceneRow): number | null {
+  const parseMagCandidate = (raw: unknown): number | null => {
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        return Number.isFinite(parsed) ? parsed : null;
+      }
+    }
+    return null;
+  };
+
+  const meta =
+    scene.native_metadata &&
+    typeof scene.native_metadata === "object" &&
+    !Array.isArray(scene.native_metadata)
+      ? (scene.native_metadata as Record<string, unknown>)
+      : null;
+  if (meta) {
+    for (const candidate of [meta.magnitude, meta.mag]) {
+      const parsed = parseMagCandidate(candidate);
+      if (parsed !== null) return parsed;
+    }
+    const props =
+      meta.properties && typeof meta.properties === "object" && !Array.isArray(meta.properties)
+        ? (meta.properties as Record<string, unknown>)
+        : null;
+    if (props) {
+      for (const candidate of [props.magnitude, props.mag]) {
+        const parsed = parseMagCandidate(candidate);
+        if (parsed !== null) return parsed;
+      }
+    }
+  }
+
+  for (const text of [scene.product_type, scene.scene_id]) {
+    if (typeof text !== "string" || !text.trim()) continue;
+    const match = /(?:^|[\s_·])(?:Mw|M)\s*([0-9]+(?:\.[0-9]+)?)(?=$|[\s_·,])/i.exec(text.trim());
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
 }
 
 /**
@@ -48,10 +100,15 @@ export function sortKeysFor(
       keys.push({ key: "relativeOrbit", label: "Path" });
       keys.push({ key: "frame", label: "Frame" });
     }
+    if (options.hasMagnitudeKey) {
+      keys.push({ key: "magnitude", label: t("mapWorkbench.results.magnitude") });
+    }
     if (options.hasSourceKey) {
       keys.push({ key: "source", label: t("agent.multiBatch.sortBySource") });
     }
-    keys.push({ key: "size", label: t("mapWorkbench.results.size") });
+    if (options.hasSizeKey !== false) {
+      keys.push({ key: "size", label: t("mapWorkbench.results.size") });
+    }
     return keys;
   }
 
@@ -116,8 +173,14 @@ export function sortScenes(
         bValid = true;
       }
     } else if (key === "relativeOrbit") {
-      const aNum = a.relative_orbit;
-      const bNum = b.relative_orbit;
+      const aNum =
+        typeof a.relative_orbit === "number" && !Number.isNaN(a.relative_orbit) && Number.isFinite(a.relative_orbit)
+          ? a.relative_orbit
+          : a.path;
+      const bNum =
+        typeof b.relative_orbit === "number" && !Number.isNaN(b.relative_orbit) && Number.isFinite(b.relative_orbit)
+          ? b.relative_orbit
+          : b.path;
       if (typeof aNum === "number" && !Number.isNaN(aNum) && Number.isFinite(aNum)) {
         aVal = aNum;
         aValid = true;
@@ -159,6 +222,17 @@ export function sortScenes(
         bVal = bNum;
         bValid = true;
       }
+    } else if (key === "magnitude") {
+      const aNum = extractSceneMagnitude(a);
+      const bNum = extractSceneMagnitude(b);
+      if (typeof aNum === "number" && !Number.isNaN(aNum) && Number.isFinite(aNum)) {
+        aVal = aNum;
+        aValid = true;
+      }
+      if (typeof bNum === "number" && !Number.isNaN(bNum) && Number.isFinite(bNum)) {
+        bVal = bNum;
+        bValid = true;
+      }
     }
 
     // 核心规则：缺失/无效值在 asc 与 desc 两个方向均始终排在有值数据之后
@@ -185,7 +259,7 @@ export function sortScenes(
 
 /**
  * 排序状态机转移
- * 相同 key 翻转方向；切换新 key 时 date/size 默认 desc，relativeOrbit/frame 默认 asc。
+ * 相同 key 翻转方向；切换新 key 时 date/size/magnitude 默认 desc，其余（relativeOrbit/frame 等）默认 asc。
  */
 export function nextSort(
   state: SortState,
@@ -198,17 +272,31 @@ export function nextSort(
     };
   }
 
-  const dir: SortDir = (key === "date" || key === "size") ? "desc" : "asc";
+  const dir: SortDir = key === "date" || key === "size" || key === "magnitude" ? "desc" : "asc";
   return { key, dir };
+}
+
+export function isSceneOrderOnly(scene?: SceneRow | null): boolean {
+  const meta = scene?.native_metadata;
+  return Boolean(
+    meta &&
+    typeof meta === "object" &&
+    !Array.isArray(meta) &&
+    (meta as Record<string, unknown>).downloadable === false,
+  );
 }
 
 /**
  * 判断场景行是否可勾选
- * 运行中、排队中、暂停、完成、中断不可勾选；无状态、失败或取消可勾选。
+ * 未数字化（需官网扫描订单）或运行中、排队中、暂停、完成、中断不可勾选；无状态、失败或取消可勾选。
  */
 export function isRowSelectable(
-  rowState?: RowTaskState | null
+  rowState?: RowTaskState | null,
+  scene?: SceneRow | null,
 ): boolean {
+  if (isSceneOrderOnly(scene)) {
+    return false;
+  }
   if (!rowState || !rowState.task_status) {
     return true;
   }
@@ -233,7 +321,7 @@ export function selectableIds(
   rowStates: Map<string, RowTaskState>
 ): string[] {
   return scenes
-    .filter((s) => isRowSelectable(rowStates.get(s.scene_id)))
+    .filter((s) => isRowSelectable(rowStates.get(s.scene_id), s))
     .map((s) => s.scene_id);
 }
 

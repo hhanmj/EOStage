@@ -257,6 +257,7 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             assert!(!directive_sources.contains(NISAR_PREVIEW_ORIGIN));
             assert!(!directive_sources.contains(EARTHENGINE_TILE_ORIGIN));
             assert!(!directive_sources.contains(PLANETARY_COMPUTER_PREVIEW_ORIGIN));
+            assert!(!directive_sources.contains(WAYBACK_TILE_ORIGIN));
             assert!(RESULT_BROWSE_ORIGINS
                 .iter()
                 .all(|origin| !directive_sources.contains(*origin)));

@@ -51,12 +51,16 @@ fn test_nasa_cmr_250mb_ceiling_and_absence_of_20mb_limit() {
         "geodata_tools.rs must NOT contain obsolete 20 MB ceiling"
     );
 
-    // Unified verified streaming ceiling (20 GB >= 250 MB) enforced on both CMR & MPC routes
+    // Unified verified streaming ceiling (>= 500 MB >= 250 MB) enforced on both CMR & MPC routes
+    const {
+        assert!(
+            eostage_desktop::geodata_tools::MAX_SCIENCE_DOWNLOAD_BYTES
+                >= 500 * 1024 * 1024
+        );
+    }
     assert!(
-        source.contains("const MAX_SCIENCE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024 * 1024;")
-            && source.contains("EARTHDATA_SCIENCE_DOWNLOAD")
-            && source.contains("MPC_STAC_DOWNLOAD"),
-        "geodata_tools.rs must support verified streaming copy up to 20 GB across NASA CMR and MPC STAC"
+        source.contains("EARTHDATA_SCIENCE_DOWNLOAD") && source.contains("MPC_STAC_DOWNLOAD"),
+        "geodata_tools.rs must support verified streaming copy >= 500 MB across NASA CMR and MPC STAC"
     );
 }
 
@@ -99,6 +103,12 @@ fn test_modis_large_raster_streaming_and_byte_integrity() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     )
     .expect("execute MODIS HDF query");
@@ -190,6 +200,12 @@ fn test_sentinel5p_stac_search_and_netcdf_asset_selection() {
             gee_params: None,
             aoi_geojson: None,
             zooms: None,
+            clip_to_aoi: None,
+            max_qps: None,
+            resume: None,
+            output_crs: None,
+            overlay_source: None,
+            custom_headers: None,
         },
     )
     .expect("execute S5P search");
@@ -384,6 +400,12 @@ fn test_gee_high_concurrency_multi_threaded_stress() {
                         gee_params: None,
                         aoi_geojson: None,
                         zooms: None,
+                        clip_to_aoi: None,
+                        max_qps: None,
+                        resume: None,
+                        output_crs: None,
+                        overlay_source: None,
+                        custom_headers: None,
                     },
                 )
                 .expect("gee_map_tiles in concurrent thread");
@@ -415,6 +437,12 @@ fn test_gee_high_concurrency_multi_threaded_stress() {
                         gee_params: None,
                         aoi_geojson: None,
                         zooms: None,
+                        clip_to_aoi: None,
+                        max_qps: None,
+                        resume: None,
+                        output_crs: None,
+                        overlay_source: None,
+                        custom_headers: None,
                     },
                 )
                 .expect("gee_catalog in concurrent thread");

@@ -588,3 +588,67 @@ test("clicking GEE preview invokes onPreviewScene exclusively without triggering
   assert.equal(previewCalls, 1);
   assert.equal(pinCalls, 0);
 });
+
+test("USGS Declassified KeyHole rows distinguish free digitized scenes from EarthExplorer scan-order frames", () => {
+  const freeDeclassScene: SceneRow = {
+    ...scene,
+    scene_id: "DS1025-103310F035",
+    product_id: "DS1025-103310F035",
+    dataset: "science.usgs.declass.v1",
+    file_name: "DS1025-1033DF035",
+    platform: "CORONA Mission 1025-1",
+    acquisition_datetime: "1965-10-12",
+    has_url: true,
+    native_metadata: {
+      dataset_alias: "corona2",
+      downloadable: true,
+      order_url: "https://earthexplorer.usgs.gov/scene/metadata/full/5e839febdccb64b3/DS1025-103310F035/",
+    },
+  };
+
+  let downloadedId: string | null = null;
+  const freeView = render(
+    <CatalogResultRow
+      scene={freeDeclassScene}
+      family="sar"
+      onRowAction={(id, act) => {
+        if (act === "download") downloadedId = id;
+      }}
+    />,
+  );
+  assert.equal(freeView.getByTestId("row-digitized-free-badge").textContent, "Free");
+  assert.ok(freeView.queryByTestId("row-scan-order-badge") === null);
+  const dlBtn = freeView.getByRole("button", { name: "下载" });
+  fireEvent.click(dlBtn);
+  assert.equal(downloadedId, "DS1025-103310F035");
+  cleanup();
+
+  const orderOnlyScene: SceneRow = {
+    ...freeDeclassScene,
+    scene_id: "DS1104-2130DF012",
+    product_id: "DS1104-2130DF012",
+    file_name: "DS1104-2130DF012",
+    has_url: false,
+    native_metadata: {
+      dataset_alias: "corona2",
+      downloadable: false,
+      order_url: "https://earthexplorer.usgs.gov/",
+    },
+  };
+  let checkedOrderRow = false;
+  const orderView = render(
+    <CatalogResultRow
+      scene={orderOnlyScene}
+      family="sar"
+      onToggleCheckScene={() => { checkedOrderRow = true; }}
+    />,
+  );
+  assert.equal(orderView.getByTestId("row-scan-order-badge").textContent, "Paid");
+  const link = orderView.getByTestId("row-scan-order-link") as HTMLAnchorElement;
+  assert.equal(link.getAttribute("href"), "https://earthexplorer.usgs.gov/");
+  assert.ok(orderView.queryByRole("button", { name: "下载" }) === null);
+  const checkboxBtn = orderView.getByRole("button", { name: "Paid" }) as HTMLButtonElement;
+  assert.equal(checkboxBtn.disabled, true);
+  fireEvent.click(checkboxBtn);
+  assert.equal(checkedOrderRow, false);
+});
