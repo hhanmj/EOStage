@@ -464,6 +464,13 @@ impl NativeGisEngine {
         stream_ops::verify_xyz_tile_decodable_bytes(runtime, bytes)
     }
 
+    pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::transcode_xyz_tile_to_png_bytes(runtime, bytes)
+    }
+
     #[doc(hidden)]
     pub fn write_test_geotiff_u16(
         &self,
@@ -806,6 +813,10 @@ impl LazyNativeGisEngine {
 
     pub fn verify_xyz_tile_decodable_bytes(&self, bytes: &[u8]) -> Result<bool, NativeGisError> {
         self.engine()?.verify_xyz_tile_decodable_bytes(bytes)
+    }
+
+    pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
+        self.engine()?.transcode_xyz_tile_to_png_bytes(bytes)
     }
 
     pub fn render_raster_preview_png(

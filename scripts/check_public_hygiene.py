@@ -14,6 +14,39 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SELF_REL = "scripts/check_public_hygiene.py"
 
+MIN_PEM_PRIVATE_KEY_BODY_CHARS = 60
+
+# Known synthetic non-production test fixture values preserved in repo/history tests.
+SYNTHETIC_TEST_CREDENTIAL_LITERALS: frozenset[str] = frozenset(
+    {
+        "SECRET-ACCESS-TOKEN-VALUE",
+        "ya29.legacy-ee-oauth",
+        "agent-dl-token-xyz",
+        "confinement-token-xyz",
+        "script-agent-token",
+        "vault-oauth-secret-xyz",
+        "untouched-through-symlink",
+        "ya29.invalid_expired_token_abc",
+        "ya29.a0AWY7CkkL983jd8_SECRET_TOKEN",
+    }
+)
+
+HARDCODED_SECRET_ASSIGN_RE = re.compile(
+    r"""(?i)(?:["'])?\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd|secret|token)\b(?:["'])?\s*(?::(?!=)|=(?![=>]))\s*(?:["']((?!demo(?:\b|[-_])|example(?:\b|[-_])|fixture(?:\b|[-_])|placeholder(?:\b|[-_])|dummy(?:\b|[-_])|fake(?:\b|[-_])|test(?:\b|[-_])|mock(?:\b|[-_])|your(?:\b|[-_])|redacted(?:\b|[-_])|sample(?:\b|[-_])|sentinel(?:\b|[-_])|must[-_]not(?:\b|[-_])|must[-_]never(?:\b|[-_])|not[-_]a[-_]real(?:\b|[-_])|synthetic(?:\b|[-_])|do[-_]not[-_]echo(?:\b|[-_])|\*{3,}|x{4,}|<[^>]+>)[A-Za-z0-9_./+=!@#$%^&*-]{16,})["']|((?!demo(?:\b|[-_])|example(?:\b|[-_])|fixture(?:\b|[-_])|placeholder(?:\b|[-_])|dummy(?:\b|[-_])|fake(?:\b|[-_])|test(?:\b|[-_])|mock(?:\b|[-_])|your(?:\b|[-_])|redacted(?:\b|[-_])|sample(?:\b|[-_])|sentinel(?:\b|[-_])|must[-_]not(?:\b|[-_])|must[-_]never(?:\b|[-_])|not[-_]a[-_]real(?:\b|[-_])|synthetic(?:\b|[-_])|do[-_]not[-_]echo(?:\b|[-_])|\*{3,}|x{4,})[A-Za-z0-9_./+=!@#$%^*~-]{16,})(?=$|[\s#,;&]))"""
+)
+
+
+def is_plausible_unquoted_secret(val: str) -> bool:
+    if val.isalpha() or re.fullmatch(r"[A-Za-z_]+", val):
+        return False
+    if (
+        "." in val
+        and not val.startswith("eyJ")
+        and all(seg.replace("_", "").isalpha() for seg in val.split(".") if seg)
+    ):
+        return False
+    return True
+
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "developer macOS home path",
@@ -40,12 +73,6 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"\b(?:sk-(?:proj|ant|live|test|svcacct)-(?!FAKE|fake|abc123|ABC123|secret-test|demo|dummy|example|test[-_])[A-Za-z0-9_-]{24,}|sk-(?!proj-|ant-|live-|test-|svcacct-|FAKE|fake|demo|dummy|test)[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_(?!FAKE|fake|abcdefghij)[A-Za-z0-9]{20,}|github_pat_(?!FAKE|fake|11ABCDEFG0)[A-Za-z0-9_]{30,}|(?:AKIA|ASIA)(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|AIza(?!SyA1234567890)[0-9A-Za-z_-]{35}|xox[baprs]-(?!FAKE|fake|1234567890)[0-9A-Za-z-]{10,}|hf_(?!FAKE|fake)[A-Za-z0-9]{25,})\b"
         ),
     ),
-    (
-        "hardcoded secret literal assignment",
-        re.compile(
-            r"""(?i)\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd)\b\s*[:=]\s*["'](?!demo(?:\b|[-_])|example(?:\b|[-_])|fixture(?:\b|[-_])|placeholder(?:\b|[-_])|dummy(?:\b|[-_])|fake(?:\b|[-_])|test(?:\b|[-_])|your(?:\b|[-_])|redacted(?:\b|[-_])|sample(?:\b|[-_])|sentinel(?:\b|[-_])|must[-_]not(?:\b|[-_])|\*{3,}|x{4,}|<[^>]+>)[A-Za-z0-9_./+=!@#$%^&*-]{16,}["']"""
-        ),
-    ),
 ]
 
 PEM_BEGIN_BYTES_RE = re.compile(
@@ -54,6 +81,12 @@ PEM_BEGIN_BYTES_RE = re.compile(
 PEM_END_BYTES_RE = re.compile(
     rb"-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
+
+
+def is_known_synthetic_credential(val: str) -> bool:
+    return val in SYNTHETIC_TEST_CREDENTIAL_LITERALS or (
+        val.startswith("sv=2021-06-08&") and val.endswith(("&sig=mocksig", "&sig=loopbacksig"))
+    )
 
 
 def find_pem_private_key_line(raw: bytes) -> int | None:
@@ -74,7 +107,7 @@ def find_pem_private_key_line(raw: bytes) -> int | None:
             m_begin = nested
             nested = PEM_BEGIN_BYTES_RE.search(raw, m_begin.end(), m_end.start())
         body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", raw[m_begin.end() : m_end.start()])
-        if len(body_clean) >= 120:
+        if len(body_clean) >= MIN_PEM_PRIVATE_KEY_BODY_CHARS:
             return raw[: m_begin.start()].count(b"\n") + 1
         pos = m_end.end()
 PUBLIC_ROOT_OR_SSH_IP_RE = re.compile(r"\b(?:root@|ssh\b[^\n]{0,200}?[\s@])(\d{1,3}(?:\.\d{1,3}){3})\b")
@@ -144,17 +177,35 @@ def check_markdown_links(rel: str, text: str) -> list[str]:
 def scan_text_payload(
     display_label: str, text: str, errors: list[str], *, check_pem: bool = True
 ) -> None:
+    lines = text.splitlines()
     for label, pat in FORBIDDEN_PATTERNS:
-        for line_no, line in enumerate(text.splitlines(), start=1):
+        for line_no, line in enumerate(lines, start=1):
             if pat.search(line):
                 errors.append(f"{display_label}:{line_no}: {label}: {line.strip()[:120]}")
                 break
+    for line_no, line in enumerate(lines, start=1):
+        for m in HARDCODED_SECRET_ASSIGN_RE.finditer(line):
+            quoted_val, unquoted_val = m.group(1), m.group(2)
+            val = quoted_val if quoted_val is not None else unquoted_val
+            if val is None or is_known_synthetic_credential(val):
+                continue
+            if unquoted_val is not None and not is_plausible_unquoted_secret(unquoted_val):
+                continue
+            errors.append(
+                f"{display_label}:{line_no}: hardcoded secret literal assignment: {line.strip()[:120]}"
+            )
+            break
+        else:
+            continue
+        break
     if check_pem:
         pem_line = find_pem_private_key_line(text.encode("utf-8", errors="ignore"))
         if pem_line is not None:
-            errors.append(f"{display_label}:{pem_line}: private key material (>= 120 PEM body chars)")
+            errors.append(
+                f"{display_label}:{pem_line}: private key material (>= {MIN_PEM_PRIVATE_KEY_BODY_CHARS} PEM body chars)"
+            )
     if "root@" in text or "ssh" in text:
-        for line_no, line in enumerate(text.splitlines(), start=1):
+        for line_no, line in enumerate(lines, start=1):
             for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
                 if not is_non_public_or_doc_ipv4(m.group(1)):
                     errors.append(f"{display_label}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
@@ -171,7 +222,9 @@ def scan_raw_payload(
 ) -> bool:
     pem_line = find_pem_private_key_line(raw)
     if pem_line is not None:
-        errors.append(f"{display_label}:{pem_line}: private key material (>= 120 PEM body chars)")
+        errors.append(
+            f"{display_label}:{pem_line}: private key material (>= {MIN_PEM_PRIVATE_KEY_BODY_CHARS} PEM body chars)"
+        )
     if is_self:
         self_dec = raw.decode("utf-8", errors="ignore")
         if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_dec) or re.search(
@@ -262,8 +315,10 @@ def scan_stream_chunked_secrets(stream, display_label: str, errors: list[str]) -
                     spill_raw = buf[m_end.start():prev_tail_len] if m_end.start() < prev_tail_len else b""
                     spill = len(re.sub(rb"(?:\\n|\\r|\s)+", b"", spill_raw))
                     total_body = max(0, pem_body_len + cleaned_len - spill)
-                    if total_body >= 120 and not pem_reported:
-                        errors.append(f"{chunk_label}: private key material (>= 120 PEM body chars)")
+                    if total_body >= MIN_PEM_PRIVATE_KEY_BODY_CHARS and not pem_reported:
+                        errors.append(
+                            f"{chunk_label}: private key material (>= {MIN_PEM_PRIVATE_KEY_BODY_CHARS} PEM body chars)"
+                        )
                         pem_reported = True
                     in_pem_block = False
                     pem_body_len = 0

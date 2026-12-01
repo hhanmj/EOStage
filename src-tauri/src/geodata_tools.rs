@@ -4826,6 +4826,116 @@ mod unix_dir_io {
         unlinkat_anchored_flags(dir_fd, name, 0)
     }
 
+    pub(super) fn mkdirat_anchored(
+        dir_fd: RawFd,
+        name: &OsStr,
+        mode: libc::mode_t,
+    ) -> io::Result<()> {
+        let cname = cstr_from_os_io(name)?;
+        let rc = unsafe { libc::mkdirat(dir_fd, cname.as_ptr(), mode) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn openat_dir_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn remove_dir_contents_anchored(dir_fd: RawFd) -> io::Result<()> {
+        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
+        unsafe { libc::rewinddir(dirp) };
+        let mut entries: Vec<OsString> = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name_c = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = name_c.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            entries.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+        unsafe { libc::closedir(dirp) };
+
+        let mut first_err: Option<io::Error> = None;
+        for name in entries {
+            match fstatat_nofollow(dir_fd, &name) {
+                Ok(Some(st)) if is_dir_stat(&st) => {
+                    if let Ok(sub_fd) = openat_dir_nofollow(dir_fd, &name) {
+                        let _ = remove_dir_contents_anchored(sub_fd.as_raw_fd());
+                    }
+                    if let Err(e) = unlinkat_anchored_flags(dir_fd, &name, libc::AT_REMOVEDIR) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    if let Err(e) = unlinkat_anchored_flags(dir_fd, &name, 0) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn move_anchored_atomic(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+        context_tag: &str,
+    ) -> Result<(), String> {
+        check_target_not_symlink_or_dir_anchored(dst_dir_fd, dst_name, context_tag)?;
+        if let Some(st) = fstatat_nofollow(dst_dir_fd, dst_name)
+            .map_err(|e| format!("{context_tag}: STAT_DEST_FAILED: {e}"))?
+        {
+            if !is_reg_stat(&st) {
+                return Err(format!("{context_tag}: 目标路径不是常规文件，拒绝覆写"));
+            }
+        }
+        renameat_anchored(src_dir_fd, src_name, dst_dir_fd, dst_name)
+            .map_err(|e| format!("{context_tag}: RENAME_FAILED: {e}"))
+    }
+
     enum StepOutcome {
         Opened(OwnedFd),
         MissingStopped,
@@ -5435,6 +5545,475 @@ pub(crate) fn atomic_write_bytes_exclusive(
     }
 }
 
+static XYZ_TXN_STAGE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct XyzExportStagingGuard {
+    out_dir: PathBuf,
+    stage_dir: PathBuf,
+    #[cfg(unix)]
+    stage_name: std::ffi::OsString,
+    preserve: bool,
+    #[cfg(unix)]
+    out_dir_fd: std::os::unix::io::OwnedFd,
+    #[cfg(unix)]
+    stage_dir_fd: Option<std::os::unix::io::OwnedFd>,
+}
+
+impl XyzExportStagingGuard {
+    fn create_in(out_dir: &Path) -> Result<Self, String> {
+        let pid = std::process::id();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let out_dir_fd = unix_dir_io::open_dir_anchored_nofollow(out_dir, true, "XYZ_STAGE")?;
+            for _ in 0..64 {
+                let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
+                let cand_os = std::ffi::OsStr::new(&cand);
+                match unix_dir_io::mkdirat_anchored(out_dir_fd.as_raw_fd(), cand_os, 0o700) {
+                    Ok(()) => {
+                        let stage_dir_fd =
+                            unix_dir_io::openat_dir_nofollow(out_dir_fd.as_raw_fd(), cand_os)
+                                .map_err(|e| format!("XYZ_STAGE: OPEN_STAGE_DIR_FAILED: {e}"))?;
+                        return Ok(Self {
+                            out_dir: out_dir.to_path_buf(),
+                            stage_dir: out_dir.join(&cand),
+                            stage_name: cand_os.to_os_string(),
+                            preserve: false,
+                            out_dir_fd,
+                            stage_dir_fd: Some(stage_dir_fd),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("XYZ_STAGE: MKDIR_STAGE_FAILED: {e}")),
+                }
+            }
+            Err("XYZ_STAGE: STAGE_DIR_EXHAUSTED".to_owned())
+        }
+        #[cfg(not(unix))]
+        {
+            check_no_symlink_ancestors_io(&out_dir.join("tiles_manifest.json"), "XYZ_STAGE")?;
+            fs::create_dir_all(out_dir)
+                .map_err(|e| format!("XYZ_STAGE: CREATE_OUT_DIR_FAILED: {e}"))?;
+            for _ in 0..64 {
+                let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
+                let stage_dir = out_dir.join(&cand);
+                match fs::create_dir(&stage_dir) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            out_dir: out_dir.to_path_buf(),
+                            stage_dir,
+                            preserve: false,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("XYZ_STAGE: MKDIR_STAGE_FAILED: {e}")),
+                }
+            }
+            Err("XYZ_STAGE: STAGE_DIR_EXHAUSTED".to_owned())
+        }
+    }
+
+    fn stage_dir(&self) -> &Path {
+        &self.stage_dir
+    }
+
+    #[cfg(unix)]
+    fn stage_fd_raw(&self) -> Result<std::os::unix::io::RawFd, String> {
+        use std::os::unix::io::AsRawFd;
+        self.stage_dir_fd
+            .as_ref()
+            .map(|fd| fd.as_raw_fd())
+            .ok_or_else(|| "XYZ_STAGE: STAGE_FD_UNAVAILABLE".to_owned())
+    }
+
+    #[cfg(unix)]
+    fn verify_pinned(&self) -> Result<(), String> {
+        use std::os::unix::io::AsRawFd;
+        let cur_out_fd = unix_dir_io::open_dir_anchored_nofollow(&self.out_dir, false, "XYZ_PKG")?;
+        let exp_st = unix_dir_io::fstat_fd(self.out_dir_fd.as_raw_fd())
+            .map_err(|e| format!("XYZ_PKG: STAT_PINNED_FAILED: {e}"))?;
+        let cur_st = unix_dir_io::fstat_fd(cur_out_fd.as_raw_fd())
+            .map_err(|e| format!("XYZ_PKG: STAT_CUR_FAILED: {e}"))?;
+        if exp_st.st_dev != cur_st.st_dev || exp_st.st_ino != cur_st.st_ino {
+            return Err("XYZ_PKG: OUT_DIR_SWAPPED".to_owned());
+        }
+        let stage_fd = self.stage_fd_raw()?;
+        let exp_stage_st = unix_dir_io::fstat_fd(stage_fd)
+            .map_err(|e| format!("XYZ_PKG: STAT_STAGE_FAILED: {e}"))?;
+        let actual_stage_st =
+            unix_dir_io::fstatat_nofollow(cur_out_fd.as_raw_fd(), &self.stage_name)
+                .map_err(|e| format!("XYZ_PKG: STAT_STAGE_AT_FAILED: {e}"))?
+                .ok_or_else(|| "XYZ_PKG: STAGE_DIR_MISSING".to_owned())?;
+        if exp_stage_st.st_dev != actual_stage_st.st_dev
+            || exp_stage_st.st_ino != actual_stage_st.st_ino
+            || !unix_dir_io::is_dir_stat(&actual_stage_st)
+        {
+            return Err("XYZ_PKG: STAGE_DIR_SWAPPED".to_owned());
+        }
+        Ok(())
+    }
+
+    fn preserve_for_recovery(&mut self) -> &Path {
+        self.preserve = true;
+        &self.stage_dir
+    }
+}
+
+impl Drop for XyzExportStagingGuard {
+    fn drop(&mut self) {
+        if !self.preserve {
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                if let Some(sfd) = self.stage_dir_fd.take() {
+                    let _ = unix_dir_io::remove_dir_contents_anchored(sfd.as_raw_fd());
+                    drop(sfd);
+                }
+                let _ = unix_dir_io::unlinkat_anchored_flags(
+                    self.out_dir_fd.as_raw_fd(),
+                    &self.stage_name,
+                    libc::AT_REMOVEDIR,
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_dir_all(&self.stage_dir);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg(test)]
+enum XyzBatchTestFault {
+    FailStageBeforeCommit(usize),
+    #[allow(dead_code)]
+    FailCommitAt(usize),
+}
+
+fn publish_xyz_staged_batch_atomically(
+    staging: &mut XyzExportStagingGuard,
+    filenames: &[std::ffi::OsString],
+    #[cfg(test)] test_fault: Option<XyzBatchTestFault>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    staging.verify_pinned()?;
+
+    let mut seen = std::collections::HashSet::with_capacity(filenames.len());
+    let mut unique_names: Vec<std::ffi::OsString> = Vec::with_capacity(filenames.len());
+    for name in filenames {
+        if !name.is_empty() && seen.insert(name.clone()) {
+            unique_names.push(name.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    let (src_fd, dst_fd) = {
+        use std::os::unix::io::AsRawFd;
+        (staging.stage_fd_raw()?, staging.out_dir_fd.as_raw_fd())
+    };
+
+    let rollback_backups_and_committed = |staging: &mut XyzExportStagingGuard,
+                                          committed: &[usize],
+                                          backups: &[(usize, std::ffi::OsString)],
+                                          orig_err: &str|
+     -> String {
+        let mut any_restore_failed = false;
+        #[cfg(unix)]
+        {
+            for &idx in committed.iter().rev() {
+                let _ = unix_dir_io::unlinkat_anchored(dst_fd, &unique_names[idx]);
+            }
+            for (idx, bak_name) in backups.iter().rev() {
+                if unix_dir_io::move_anchored_atomic(
+                    src_fd,
+                    bak_name,
+                    dst_fd,
+                    &unique_names[*idx],
+                    "XYZ_ROLLBACK",
+                )
+                .is_err()
+                {
+                    any_restore_failed = true;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            for &idx in committed.iter().rev() {
+                let _ = fs::remove_file(staging.out_dir.join(&unique_names[idx]));
+            }
+            for (idx, bak_name) in backups.iter().rev() {
+                let bak_p = staging.stage_dir.join(bak_name);
+                let dst_p = staging.out_dir.join(&unique_names[*idx]);
+                if fs::rename(&bak_p, &dst_p).is_err() {
+                    any_restore_failed = true;
+                }
+            }
+        }
+        if any_restore_failed {
+            let preserved = staging.preserve_for_recovery();
+            return format!(
+                "{orig_err}；回滚恢复原文件失败，原文件备份已保留于 {}",
+                preserved.display()
+            );
+        }
+        orig_err.to_owned()
+    };
+
+    // Phase 1: Validate every target destination and move existing regular files into staging backup.
+    let mut backups: Vec<(usize, std::ffi::OsString)> = Vec::new();
+    for (idx, name) in unique_names.iter().enumerate() {
+        #[cfg(test)]
+        if matches!(test_fault, Some(XyzBatchTestFault::FailStageBeforeCommit(fi)) if fi == idx) {
+            return Err(rollback_backups_and_committed(
+                staging,
+                &[],
+                &backups,
+                "XYZ_COMMIT: injected phase-1 fault",
+            ));
+        }
+
+        let exists_res: Result<bool, String> = {
+            #[cfg(unix)]
+            {
+                unix_dir_io::check_target_not_symlink_or_dir_anchored(dst_fd, name, "XYZ_COMMIT")
+                    .and_then(|()| match unix_dir_io::fstatat_nofollow(dst_fd, name) {
+                        Ok(None) => Ok(false),
+                        Ok(Some(st)) => {
+                            if !unix_dir_io::is_reg_stat(&st) {
+                                Err("XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned())
+                            } else {
+                                Ok(true)
+                            }
+                        }
+                        Err(e) => Err(format!("XYZ_COMMIT: STAT_DEST_FAILED: {e}")),
+                    })
+            }
+            #[cfg(not(unix))]
+            {
+                let dst_p = staging.out_dir.join(name);
+                preflight_safe_output_file(&dst_p, "XYZ_COMMIT").and_then(|()| {
+                    match fs::symlink_metadata(&dst_p) {
+                        Ok(meta) => {
+                            if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
+                                Err("XYZ_COMMIT: 目标路径不是常规文件，拒绝覆写".to_owned())
+                            } else {
+                                Ok(true)
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(format!("XYZ_COMMIT: STAT_DEST_FAILED: {e}")),
+                    }
+                })
+            }
+        };
+
+        let exists = match exists_res {
+            Ok(v) => v,
+            Err(err) => {
+                return Err(rollback_backups_and_committed(staging, &[], &backups, &err));
+            }
+        };
+        if exists {
+            let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bak_name = std::ffi::OsString::from(format!(".bak_{idx}_{seq}"));
+            let bak_res: Result<(), String> = {
+                #[cfg(unix)]
+                {
+                    unix_dir_io::renameat_anchored(dst_fd, name, src_fd, &bak_name)
+                        .map_err(|e| format!("XYZ_COMMIT: BACKUP_FAILED: {e}"))
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::rename(
+                        staging.out_dir.join(name),
+                        staging.stage_dir.join(&bak_name),
+                    )
+                    .map_err(|e| format!("XYZ_COMMIT: BACKUP_FAILED: {e}"))
+                }
+            };
+            if let Err(err) = bak_res {
+                return Err(rollback_backups_and_committed(staging, &[], &backups, &err));
+            }
+            backups.push((idx, bak_name));
+        }
+    }
+
+    // Phase 2: Move all staged files into `out_dir`; rollback all commits + backups on any failure.
+    let mut committed: Vec<usize> = Vec::with_capacity(unique_names.len());
+    for (idx, name) in unique_names.iter().enumerate() {
+        #[cfg(test)]
+        let forced_err =
+            matches!(test_fault, Some(XyzBatchTestFault::FailCommitAt(fi)) if fi == idx);
+        #[cfg(not(test))]
+        let forced_err = false;
+        let move_res: Result<(), String> = if forced_err {
+            Err("XYZ_COMMIT: injected phase-2 fault".to_owned())
+        } else {
+            #[cfg(unix)]
+            {
+                unix_dir_io::move_anchored_atomic(src_fd, name, dst_fd, name, "XYZ_COMMIT")
+            }
+            #[cfg(not(unix))]
+            {
+                atomic_rename_no_symlink(
+                    &staging.stage_dir.join(name),
+                    &staging.out_dir.join(name),
+                    "XYZ_COMMIT",
+                )
+            }
+        };
+        if let Err(err) = move_res {
+            return Err(rollback_backups_and_committed(
+                staging, &committed, &backups, &err,
+            ));
+        }
+        committed.push(idx);
+    }
+
+    Ok(())
+}
+
+fn cleanup_xyz_uncommitted_export(
+    sg_opt: &mut Option<XyzExportStagingGuard>,
+    created_out_ancestors: &[PathBuf],
+) {
+    // Drop staging guard first so the hidden `.eostage_xyz_txn_*` dir and all staged
+    // files inside it are removed cleanly before removing any newly created empty ancestors.
+    // If `create_in` never ran, we never created any directory and must not touch anything.
+    if sg_opt.take().is_none() {
+        return;
+    }
+    for d in created_out_ancestors {
+        #[cfg(unix)]
+        if let Some(dname) = d.file_name() {
+            let parent = d
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let Ok(pfd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, "XYZ_CLEANUP") {
+                use std::os::unix::io::AsRawFd;
+                let _ = unix_dir_io::unlinkat_anchored_flags(
+                    pfd.as_raw_fd(),
+                    dname,
+                    libc::AT_REMOVEDIR,
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+fn normalize_mbtiles_tile_fmt(ext: &str) -> Option<&'static str> {
+    match ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpg"),
+        "webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_xyz_mosaic_vrt_xml(
+    total_w: u32,
+    total_h: u32,
+    epsg3857_prj: &str,
+    geotransform: [f64; 6],
+    vrt_has_alpha: bool,
+    actual_x_min: u32,
+    actual_y_min: u32,
+    tile_vrt_entries: &[(
+        u32,
+        u32,
+        PathBuf,
+        XyzTilePixelLayout,
+        u32,
+        u32,
+        Option<[u32; 4]>,
+    )],
+    zip_tile_zoom: Option<u32>,
+) -> String {
+    let mut vrt_xml = format!(
+        "<VRTDataset rasterXSize=\"{total_w}\" rasterYSize=\"{total_h}\">\n  <SRS>{epsg3857_prj}</SRS>\n  <GeoTransform>{:.8}, {:.8}, 0.0, {:.8}, 0.0, {:.8}</GeoTransform>\n",
+        geotransform[0], geotransform[1], geotransform[3], geotransform[5]
+    );
+    let band_colors: &[(usize, &str)] = if vrt_has_alpha {
+        &[(1, "Red"), (2, "Green"), (3, "Blue"), (4, "Alpha")]
+    } else {
+        &[(1, "Red"), (2, "Green"), (3, "Blue")]
+    };
+    for &(b, color) in band_colors {
+        vrt_xml.push_str(&format!(
+            "  <VRTRasterBand dataType=\"Byte\" band=\"{b}\">\n    <ColorInterp>{color}</ColorInterp>\n"
+        ));
+        for (tx, ty, tpath, layout, tw, th, srect) in tile_vrt_entries {
+            let rel_src = match zip_tile_zoom {
+                Some(z) => {
+                    let ext = tpath.extension().and_then(|s| s.to_str()).unwrap_or("jpg");
+                    format!("{z}/{tx}/{ty}.{ext}")
+                }
+                None => tpath
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            };
+            let fname = xml_escape_text(&rel_src);
+            let dst_x = (tx - actual_x_min) * 256;
+            let dst_y = (ty - actual_y_min) * 256;
+            let [sx, sy, sw, sh] = srect.unwrap_or([0, 0, (*tw).max(1), (*th).max(1)]);
+            match layout {
+                XyzTilePixelLayout::Paletted { .. } => {
+                    vrt_xml.push_str(&format!(
+                        "    <ComplexSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>1</SourceBand>\n      <ColorTableComponent>{b}</ColorTableComponent>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </ComplexSource>\n"
+                    ));
+                }
+                XyzTilePixelLayout::Rgba => {
+                    vrt_xml.push_str(&format!(
+                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{b}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                    ));
+                }
+                XyzTilePixelLayout::GrayAlpha => {
+                    let src_band = if b == 4 { "2" } else { "1" };
+                    vrt_xml.push_str(&format!(
+                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                    ));
+                }
+                XyzTilePixelLayout::Rgb { .. } => {
+                    let src_band = if b == 4 {
+                        "mask,1".to_owned()
+                    } else {
+                        b.to_string()
+                    };
+                    vrt_xml.push_str(&format!(
+                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                    ));
+                }
+                XyzTilePixelLayout::Gray { .. } => {
+                    let src_band = if b == 4 { "mask,1" } else { "1" };
+                    vrt_xml.push_str(&format!(
+                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
+                    ));
+                }
+            }
+        }
+        vrt_xml.push_str("  </VRTRasterBand>\n");
+    }
+    vrt_xml.push_str("</VRTDataset>\n");
+    vrt_xml
+}
+
 pub(crate) fn read_json_response_bounded(
     resp: reqwest::blocking::Response,
     max_bytes: u64,
@@ -5642,11 +6221,14 @@ fn handle_xyz_tile_verify_outcome(
     }
 }
 
-fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
+fn attach_raster_preview_fields_with_engine(
+    target: &mut Value,
+    raster_path: &Path,
+    engine: &insar_gis::LazyNativeGisEngine,
+) {
     if open_file_readonly_nofollow(raster_path, "PREVIEW_RASTER").is_err() {
         return;
     }
-    let engine = discover_native_gis_engine();
     if !engine.is_discovered() {
         return;
     }
@@ -5660,6 +6242,11 @@ fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
             target["mosaic_bbox"] = json!(wgs84_bbox);
         }
     }
+}
+
+fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
+    let engine = discover_native_gis_engine();
+    attach_raster_preview_fields_with_engine(target, raster_path, &engine);
 }
 
 fn is_leap_year(year: i32) -> bool {
@@ -11116,6 +11703,7 @@ pub fn execute_open_geodata_query_with_progress(
                 z: u32,
                 x: u32,
                 y: u32,
+                staged_img_path: PathBuf,
                 img_path: PathBuf,
                 tile_ext: String,
                 pixel_layout: XyzTilePixelLayout,
@@ -11179,12 +11767,10 @@ pub fn execute_open_geodata_query_with_progress(
                 std::sync::Mutex::new(BoundedFallbackParentCache::new());
             let collected_tiles: std::sync::Mutex<Vec<DownloadedXyzTile>> =
                 std::sync::Mutex::new(Vec::new());
-            let newly_created_files: std::sync::Mutex<Vec<PathBuf>> =
+            let staged_filenames_mutex: std::sync::Mutex<Vec<std::ffi::OsString>> =
                 std::sync::Mutex::new(Vec::new());
-            #[cfg(unix)]
-            let pinned_out_dir_fd: std::sync::Mutex<Option<std::os::unix::io::OwnedFd>> =
+            let staging_guard_mutex: std::sync::Mutex<Option<XyzExportStagingGuard>> =
                 std::sync::Mutex::new(None);
-            let track_new_out_dir = !created_out_ancestors.is_empty();
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
             let abort_reason: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -11500,9 +12086,10 @@ pub fn execute_open_geodata_query_with_progress(
                         let prj_name = format!("{stem}.prj");
                         let [min_x, min_y, max_x, max_y] = tile_to_mercator_bounds(x, y, z);
 
-                        // Hold `write_error` mutex across pinned `out_dir` FD acquisition + final abort
-                        // check + tile/sidecar publish so error cleanup uses the exact same pinned dir FD.
-                        {
+                        // Hold `write_error` mutex across lazy staging initialization + final abort
+                        // check + tile/sidecar staged writes; files are atomically published to `out_dir`
+                        // only after the entire export succeeds.
+                        let staged_img_path = {
                             let mut fatal_guard =
                                 write_error.lock().unwrap_or_else(|e| e.into_inner());
                             if fatal_guard.is_some()
@@ -11510,52 +12097,58 @@ pub fn execute_open_geodata_query_with_progress(
                             {
                                 break;
                             }
-                            #[cfg(unix)]
-                            let write_img_res = {
-                                use std::os::unix::io::AsRawFd;
-                                let mut dir_fd_guard = pinned_out_dir_fd
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if dir_fd_guard.is_none() {
-                                    match unix_dir_io::open_dir_anchored_nofollow(
-                                        &out_dir, true, "XYZ_TILE",
-                                    ) {
-                                        Ok(fd) => *dir_fd_guard = Some(fd),
-                                        Err(err) => {
-                                            *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
-                                            abort_flag
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                            break;
-                                        }
+                            let mut sg_guard = staging_guard_mutex
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if sg_guard.is_none() {
+                                match XyzExportStagingGuard::create_in(&out_dir) {
+                                    Ok(sg) => *sg_guard = Some(sg),
+                                    Err(err) => {
+                                        *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                                        abort_flag
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        break;
                                     }
                                 }
-                                let out_fd = dir_fd_guard
-                                    .as_ref()
-                                    .expect("pinned out_dir fd")
-                                    .as_raw_fd();
-                                atomic_write_bytes_in_dir_fd(
-                                    out_fd,
-                                    &out_dir,
-                                    std::ffi::OsStr::new(&img_name),
-                                    &tile_payload_bytes,
-                                    "XYZ_TILE",
-                                )
+                            }
+                            let sg = sg_guard.as_ref().expect("xyz staging guard");
+                            let stage_dir_ref = sg.stage_dir().to_path_buf();
+                            let stage_img_path = stage_dir_ref.join(&img_name);
+
+                            let write_staged_in_guard = |file_name: &str,
+                                                         bytes: &[u8],
+                                                         tag: &str|
+                             -> Result<(), String> {
+                                #[cfg(unix)]
+                                {
+                                    let stage_fd = sg.stage_fd_raw()?;
+                                    atomic_write_bytes_in_dir_fd(
+                                        stage_fd,
+                                        &stage_dir_ref,
+                                        std::ffi::OsStr::new(file_name),
+                                        bytes,
+                                        tag,
+                                    )
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    atomic_write_bytes_exclusive(
+                                        &stage_dir_ref.join(file_name),
+                                        bytes,
+                                        tag,
+                                    )
+                                }
                             };
-                            #[cfg(not(unix))]
-                            let write_img_res = atomic_write_bytes_exclusive(
-                                &img_path,
-                                &tile_payload_bytes,
-                                "XYZ_TILE",
-                            );
-                            if let Err(err) = write_img_res {
+
+                            if let Err(err) =
+                                write_staged_in_guard(&img_name, &tile_payload_bytes, "XYZ_TILE")
+                            {
                                 *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
                                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
                                 break;
                             }
-                            if track_new_out_dir {
-                                if let Ok(mut nf) = newly_created_files.lock() {
-                                    nf.push(img_path.clone());
-                                }
+                            if let Ok(mut sf) = staged_filenames_mutex.lock() {
+                                sf.push(std::ffi::OsString::from(&img_name));
                             }
                             if write_sidecars {
                                 let pixel_size_x = (max_x - min_x) / 256.0;
@@ -11565,38 +12158,14 @@ pub fn execute_open_geodata_query_with_progress(
                                 let world_content = format!(
                                     "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
                                 );
-                                #[cfg(unix)]
-                                let write_world_res = {
-                                    use std::os::unix::io::AsRawFd;
-                                    pinned_out_dir_fd
-                                        .lock()
-                                        .map_err(|_| "WRITE_SIDECAR_FAILED: POISONED".to_owned())
-                                        .and_then(|g| {
-                                            let fd = g.as_ref().ok_or_else(|| {
-                                                "WRITE_SIDECAR_FAILED: MISSING_PINNED_DIR"
-                                                    .to_owned()
-                                            })?;
-                                            atomic_write_bytes_in_dir_fd(
-                                                fd.as_raw_fd(),
-                                                &out_dir,
-                                                std::ffi::OsStr::new(&world_name),
-                                                world_content.as_bytes(),
-                                                "XYZ_WORLD",
-                                            )
-                                        })
-                                };
-                                #[cfg(not(unix))]
-                                let write_world_res = atomic_write_bytes_exclusive(
-                                    &world_path,
+                                match write_staged_in_guard(
+                                    &world_name,
                                     world_content.as_bytes(),
                                     "XYZ_WORLD",
-                                );
-                                match write_world_res {
+                                ) {
                                     Ok(()) => {
-                                        if track_new_out_dir {
-                                            if let Ok(mut nf) = newly_created_files.lock() {
-                                                nf.push(world_path.clone());
-                                            }
+                                        if let Ok(mut sf) = staged_filenames_mutex.lock() {
+                                            sf.push(std::ffi::OsString::from(&world_name));
                                         }
                                     }
                                     Err(err) => {
@@ -11606,38 +12175,14 @@ pub fn execute_open_geodata_query_with_progress(
                                         break;
                                     }
                                 }
-                                #[cfg(unix)]
-                                let write_prj_res = {
-                                    use std::os::unix::io::AsRawFd;
-                                    pinned_out_dir_fd
-                                        .lock()
-                                        .map_err(|_| "WRITE_SIDECAR_FAILED: POISONED".to_owned())
-                                        .and_then(|g| {
-                                            let fd = g.as_ref().ok_or_else(|| {
-                                                "WRITE_SIDECAR_FAILED: MISSING_PINNED_DIR"
-                                                    .to_owned()
-                                            })?;
-                                            atomic_write_bytes_in_dir_fd(
-                                                fd.as_raw_fd(),
-                                                &out_dir,
-                                                std::ffi::OsStr::new(&prj_name),
-                                                epsg3857_prj.as_bytes(),
-                                                "XYZ_PRJ",
-                                            )
-                                        })
-                                };
-                                #[cfg(not(unix))]
-                                let write_prj_res = atomic_write_bytes_exclusive(
-                                    &prj_path,
+                                match write_staged_in_guard(
+                                    &prj_name,
                                     epsg3857_prj.as_bytes(),
                                     "XYZ_PRJ",
-                                );
-                                match write_prj_res {
+                                ) {
                                     Ok(()) => {
-                                        if track_new_out_dir {
-                                            if let Ok(mut nf) = newly_created_files.lock() {
-                                                nf.push(prj_path.clone());
-                                            }
+                                        if let Ok(mut sf) = staged_filenames_mutex.lock() {
+                                            sf.push(std::ffi::OsString::from(&prj_name));
                                         }
                                     }
                                     Err(err) => {
@@ -11648,7 +12193,8 @@ pub fn execute_open_geodata_query_with_progress(
                                     }
                                 }
                             }
-                        }
+                            stage_img_path
+                        };
 
                         let done = completed_atomic
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -11707,6 +12253,7 @@ pub fn execute_open_geodata_query_with_progress(
                                 z,
                                 x,
                                 y,
+                                staged_img_path,
                                 img_path,
                                 tile_ext: final_tile_ext,
                                 pixel_layout: header_info.layout,
@@ -11721,59 +12268,16 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             });
 
-            let cleanup_new_out_dir = || {
-                if track_new_out_dir {
-                    #[cfg(unix)]
-                    if let Ok(guard) = pinned_out_dir_fd.lock() {
-                        if let Some(ref dir_fd) = *guard {
-                            use std::os::unix::io::AsRawFd;
-                            if let Ok(nf) = newly_created_files.lock() {
-                                for f in nf.iter() {
-                                    if let Some(fname) = f.file_name() {
-                                        let _ = unix_dir_io::unlinkat_anchored(
-                                            dir_fd.as_raw_fd(),
-                                            fname,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    if let Ok(nf) = newly_created_files.lock() {
-                        for f in nf.iter() {
-                            let _ = fs::remove_file(f);
-                        }
-                    }
-                }
-                for d in &created_out_ancestors {
-                    #[cfg(unix)]
-                    if let Some(dname) = d.file_name() {
-                        let parent = d
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."));
-                        if let Ok(pfd) =
-                            unix_dir_io::open_dir_anchored_nofollow(parent, false, "XYZ_CLEANUP")
-                        {
-                            use std::os::unix::io::AsRawFd;
-                            let _ = unix_dir_io::unlinkat_anchored_flags(
-                                pfd.as_raw_fd(),
-                                dname,
-                                libc::AT_REMOVEDIR,
-                            );
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = fs::remove_dir(d);
-                    }
-                }
-            };
+            let mut staging_guard_opt = staging_guard_mutex
+                .into_inner()
+                .map_err(|_| "XYZ_STAGING_POISONED".to_owned())?;
+            let mut staged_filenames = staged_filenames_mutex
+                .into_inner()
+                .map_err(|_| "XYZ_STAGED_FILES_POISONED".to_owned())?;
 
             if let Ok(mut err_guard) = write_error.lock() {
                 if let Some(err) = err_guard.take() {
-                    cleanup_new_out_dir();
+                    cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
                     return Err(err);
                 }
             }
@@ -11783,7 +12287,7 @@ pub fn execute_open_geodata_query_with_progress(
                 .into_inner()
                 .map_err(|_| "XYZ_TILE_COLLECTION_POISONED".to_owned())?;
             if tiles_sorted.is_empty() {
-                cleanup_new_out_dir();
+                cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
                 return Err(aborted_reason.unwrap_or_else(|| {
                     format!(
                         "XYZ_TILES_ALL_FAILED: 计划下载 {total_planned_tiles} 张瓦片但全部失败（{source_key}）"
@@ -11798,7 +12302,7 @@ pub fn execute_open_geodata_query_with_progress(
                 .max()
                 .unwrap_or(primary_zoom);
             let mut downloaded_tiles = Vec::with_capacity(tiles_sorted.len());
-            let mut all_tile_files: Vec<(u32, u32, u32, PathBuf, String)> =
+            let mut all_tile_files: Vec<(u32, u32, u32, PathBuf, PathBuf, String)> =
                 Vec::with_capacity(tiles_sorted.len());
             let mut tile_files_for_stitch: Vec<(u32, u32, PathBuf)> = Vec::new();
             let mut tile_vrt_entries: Vec<(
@@ -11818,11 +12322,12 @@ pub fn execute_open_geodata_query_with_progress(
                     item.z,
                     item.x,
                     item.y,
+                    item.staged_img_path.clone(),
                     item.img_path.clone(),
                     item.tile_ext.clone(),
                 ));
                 if item.z == stitch_zoom {
-                    tile_files_for_stitch.push((item.x, item.y, item.img_path.clone()));
+                    tile_files_for_stitch.push((item.x, item.y, item.staged_img_path.clone()));
                     tile_vrt_entries.push((
                         item.x,
                         item.y,
@@ -11847,526 +12352,535 @@ pub fn execute_open_geodata_query_with_progress(
                 "total_bytes": total_bytes,
             }));
 
-            #[cfg(unix)]
-            let verify_pinned_pkg_fd = || -> Result<std::os::unix::io::RawFd, String> {
-                use std::os::unix::io::AsRawFd;
-                let mut guard = pinned_out_dir_fd
-                    .lock()
-                    .map_err(|_| "XYZ_PKG: PINNED_DIR_POISONED".to_owned())?;
-                let cur_fd = unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_PKG")?;
-                if let Some(ref expected_fd) = *guard {
-                    let exp_st = unix_dir_io::fstat_fd(expected_fd.as_raw_fd())
-                        .map_err(|e| format!("XYZ_PKG: STAT_PINNED_FAILED: {e}"))?;
-                    let cur_st = unix_dir_io::fstat_fd(cur_fd.as_raw_fd())
-                        .map_err(|e| format!("XYZ_PKG: STAT_CUR_FAILED: {e}"))?;
-                    if exp_st.st_dev != cur_st.st_dev || exp_st.st_ino != cur_st.st_ino {
-                        return Err("XYZ_PKG: OUT_DIR_SWAPPED".to_owned());
-                    }
-                } else {
-                    *guard = Some(cur_fd);
-                }
-                Ok(guard.as_ref().expect("pinned pkg fd").as_raw_fd())
-            };
-
             let post_export_res: Result<Value, String> = (|| {
+                let staging = staging_guard_opt
+                    .as_mut()
+                    .ok_or_else(|| "XYZ_STAGE: MISSING_STAGING_GUARD".to_owned())?;
                 #[cfg(unix)]
-                let pkg_fd = verify_pinned_pkg_fd()?;
+                staging.verify_pinned()?;
+                let stage_dir = staging.stage_dir().to_path_buf();
+                #[cfg(unix)]
+                let stage_fd = staging.stage_fd_raw()?;
+
                 let mut mosaic_tif_path_str: Option<String> = None;
-            let mut exported_mosaic_path_str: Option<String> = None;
-            let mut mosaic_vrt_path_str: Option<String> = None;
-            let mut mbtiles_path_str: Option<String> = None;
-            let mut zip_archive_path_str: Option<String> = None;
-            let mut computed_grid_wgs84_bbox: Option<[f64; 4]> = None;
-            let vrt_has_alpha = tile_vrt_entries
-                .iter()
-                .any(|(_, _, _, layout, _, _, _)| layout.has_alpha());
-            let mut effective_compression_out = compression.clone();
-            let mut effective_pyramids_out = build_pyramids;
-            let mut effective_has_alpha_out = vrt_has_alpha;
-            let mut effective_bands_out: usize = if vrt_has_alpha { 4 } else { 3 };
-            let mut compression_adjusted_for_alpha_out = false;
-            let mut jpeg_alpha_flattened_out = false;
+                let mut staged_tif_path_opt: Option<PathBuf> = None;
+                let mut exported_mosaic_path_str: Option<String> = None;
+                let mut mosaic_vrt_path_str: Option<String> = None;
+                let mut zip_vrt_xml_opt: Option<(String, String)> = None;
+                let mut mbtiles_path_str: Option<String> = None;
+                let mut zip_archive_path_str: Option<String> = None;
+                let mut computed_grid_wgs84_bbox: Option<[f64; 4]> = None;
+                let vrt_has_alpha = tile_vrt_entries
+                    .iter()
+                    .any(|(_, _, _, layout, _, _, _)| layout.has_alpha());
+                let mut effective_compression_out = compression.clone();
+                let mut effective_pyramids_out = build_pyramids;
+                let mut effective_has_alpha_out = vrt_has_alpha;
+                let mut effective_bands_out: usize = if vrt_has_alpha { 4 } else { 3 };
+                let mut compression_adjusted_for_alpha_out = false;
+                let mut jpeg_alpha_flattened_out = false;
 
-            if !tile_files_for_stitch.is_empty() {
-                let actual_x_min = tile_files_for_stitch.iter().map(|(x, _, _)| *x).min().unwrap_or(x_min);
-                let actual_x_max = tile_files_for_stitch.iter().map(|(x, _, _)| *x).max().unwrap_or(x_max);
-                let actual_y_min = tile_files_for_stitch.iter().map(|(_, y, _)| *y).min().unwrap_or(y_min);
-                let actual_y_max = tile_files_for_stitch.iter().map(|(_, y, _)| *y).max().unwrap_or(y_max);
+                if !tile_files_for_stitch.is_empty() {
+                    let actual_x_min = tile_files_for_stitch.iter().map(|(x, _, _)| *x).min().unwrap_or(x_min);
+                    let actual_x_max = tile_files_for_stitch.iter().map(|(x, _, _)| *x).max().unwrap_or(x_max);
+                    let actual_y_min = tile_files_for_stitch.iter().map(|(_, y, _)| *y).min().unwrap_or(y_min);
+                    let actual_y_max = tile_files_for_stitch.iter().map(|(_, y, _)| *y).max().unwrap_or(y_max);
 
-                let n_tiles = (1u64 << stitch_zoom) as f64;
-                let tile_lon = |tx: u32| -> f64 { (tx as f64) / n_tiles * 360.0 - 180.0 };
-                let tile_lat = |ty: u32| -> f64 {
-                    (std::f64::consts::PI * (1.0 - 2.0 * (ty as f64) / n_tiles))
-                        .sinh()
-                        .atan()
-                        .to_degrees()
-                };
-                let grid_wgs84 = [
-                    tile_lon(actual_x_min),
-                    tile_lat(actual_y_max + 1),
-                    tile_lon(actual_x_max + 1),
-                    tile_lat(actual_y_min),
-                ];
-                computed_grid_wgs84_bbox = Some(grid_wgs84);
-
-                let [ul_min_x, _ul_min_y, ul_max_x, ul_max_y] =
-                    tile_to_mercator_bounds(actual_x_min, actual_y_min, stitch_zoom);
-                let px_x = (ul_max_x - ul_min_x) / 256.0;
-                let px_y = -((ul_max_y - _ul_min_y) / 256.0);
-                let geotransform = [ul_min_x, px_x, 0.0, ul_max_y, 0.0, px_y];
-                let total_w = (actual_x_max - actual_x_min + 1) * 256;
-                let total_h = (actual_y_max - actual_y_min + 1) * 256;
-
-                // Emit standard GDAL VRT mosaic file unless raw/archive download > 50k tiles
-                let should_write_vrt = will_stitch_raster
-                    || export_format == "vrt"
-                    || (!stitch_mosaic
-                        && export_format != "mbtiles"
-                        && export_format != "zip"
-                        && tile_files_for_stitch.len() <= XYZ_MAX_TILES_MOSAIC);
-                if should_write_vrt {
-                    let vrt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.vrt"));
-                    let mut vrt_xml = format!(
-                        "<VRTDataset rasterXSize=\"{total_w}\" rasterYSize=\"{total_h}\">\n  <SRS>{epsg3857_prj}</SRS>\n  <GeoTransform>{:.8}, {:.8}, 0.0, {:.8}, 0.0, {:.8}</GeoTransform>\n",
-                        geotransform[0], geotransform[1], geotransform[3], geotransform[5]
-                    );
-                    let band_colors: &[(usize, &str)] = if vrt_has_alpha {
-                        &[(1, "Red"), (2, "Green"), (3, "Blue"), (4, "Alpha")]
-                    } else {
-                        &[(1, "Red"), (2, "Green"), (3, "Blue")]
+                    let n_tiles = (1u64 << stitch_zoom) as f64;
+                    let tile_lon = |tx: u32| -> f64 { (tx as f64) / n_tiles * 360.0 - 180.0 };
+                    let tile_lat = |ty: u32| -> f64 {
+                        (std::f64::consts::PI * (1.0 - 2.0 * (ty as f64) / n_tiles))
+                            .sinh()
+                            .atan()
+                            .to_degrees()
                     };
-                    for &(b, color) in band_colors {
-                        vrt_xml.push_str(&format!(
-                            "  <VRTRasterBand dataType=\"Byte\" band=\"{b}\">\n    <ColorInterp>{color}</ColorInterp>\n"
-                        ));
-                        for (tx, ty, tpath, layout, tw, th, srect) in &tile_vrt_entries {
-                            let fname_raw = tpath.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                            let fname = xml_escape_text(fname_raw);
-                            let dst_x = (tx - actual_x_min) * 256;
-                            let dst_y = (ty - actual_y_min) * 256;
-                            let [sx, sy, sw, sh] = srect.unwrap_or([0, 0, (*tw).max(1), (*th).max(1)]);
-                            match layout {
-                                XyzTilePixelLayout::Paletted { .. } => {
-                                    vrt_xml.push_str(&format!(
-                                        "    <ComplexSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>1</SourceBand>\n      <ColorTableComponent>{b}</ColorTableComponent>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </ComplexSource>\n"
-                                    ));
-                                }
-                                XyzTilePixelLayout::Rgba => {
-                                    vrt_xml.push_str(&format!(
-                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{b}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
-                                    ));
-                                }
-                                XyzTilePixelLayout::GrayAlpha => {
-                                    let src_band = if b == 4 { "2" } else { "1" };
-                                    vrt_xml.push_str(&format!(
-                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
-                                    ));
-                                }
-                                XyzTilePixelLayout::Rgb { .. } => {
-                                    let src_band = if b == 4 {
-                                        "mask,1".to_owned()
-                                    } else {
-                                        b.to_string()
-                                    };
-                                    vrt_xml.push_str(&format!(
-                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
-                                    ));
-                                }
-                                XyzTilePixelLayout::Gray { .. } => {
-                                    let src_band = if b == 4 { "mask,1" } else { "1" };
-                                    vrt_xml.push_str(&format!(
-                                        "    <SimpleSource>\n      <SourceFilename relativeToVRT=\"1\">{fname}</SourceFilename>\n      <SourceBand>{src_band}</SourceBand>\n      <SrcRect xOff=\"{sx}\" yOff=\"{sy}\" xSize=\"{sw}\" ySize=\"{sh}\"/>\n      <DstRect xOff=\"{dst_x}\" yOff=\"{dst_y}\" xSize=\"256\" ySize=\"256\"/>\n    </SimpleSource>\n"
-                                    ));
-                                }
-                            }
-                        }
-                        vrt_xml.push_str("  </VRTRasterBand>\n");
-                    }
-                    vrt_xml.push_str("</VRTDataset>\n");
-                    #[cfg(unix)]
-                    {
-                        let vrt_name = vrt_path
-                            .file_name()
-                            .ok_or_else(|| "XYZ_VRT: INVALID_DEST_FILENAME".to_owned())?;
+                    let grid_wgs84 = [
+                        tile_lon(actual_x_min),
+                        tile_lat(actual_y_max + 1),
+                        tile_lon(actual_x_max + 1),
+                        tile_lat(actual_y_min),
+                    ];
+                    computed_grid_wgs84_bbox = Some(grid_wgs84);
+
+                    let [ul_min_x, _ul_min_y, ul_max_x, ul_max_y] =
+                        tile_to_mercator_bounds(actual_x_min, actual_y_min, stitch_zoom);
+                    let px_x = (ul_max_x - ul_min_x) / 256.0;
+                    let px_y = -((ul_max_y - _ul_min_y) / 256.0);
+                    let geotransform = [ul_min_x, px_x, 0.0, ul_max_y, 0.0, px_y];
+                    let total_w = (actual_x_max - actual_x_min + 1) * 256;
+                    let total_h = (actual_y_max - actual_y_min + 1) * 256;
+
+                    // Emit standard GDAL VRT mosaic file unless raw/archive download > 50k tiles
+                    let should_write_vrt = will_stitch_raster
+                        || export_format == "vrt"
+                        || (!stitch_mosaic
+                            && export_format != "mbtiles"
+                            && export_format != "zip"
+                            && tile_files_for_stitch.len() <= XYZ_MAX_TILES_MOSAIC);
+                    if should_write_vrt {
+                        let vrt_name = format!("mosaic_{source_key}_{zoom_tag}.vrt");
+                        let vrt_final_path = out_dir.join(&vrt_name);
+                        let vrt_stage_path = stage_dir.join(&vrt_name);
+                        let vrt_xml = build_xyz_mosaic_vrt_xml(
+                            total_w,
+                            total_h,
+                            epsg3857_prj,
+                            geotransform,
+                            vrt_has_alpha,
+                            actual_x_min,
+                            actual_y_min,
+                            &tile_vrt_entries,
+                            None,
+                        );
+                        #[cfg(unix)]
                         atomic_write_bytes_in_dir_fd(
-                            pkg_fd,
-                            &out_dir,
-                            vrt_name,
+                            stage_fd,
+                            &stage_dir,
+                            std::ffi::OsStr::new(&vrt_name),
                             vrt_xml.as_bytes(),
                             "XYZ_VRT",
                         )?;
-                    }
-                    #[cfg(not(unix))]
-                    atomic_write_bytes_exclusive(&vrt_path, vrt_xml.as_bytes(), "XYZ_VRT")?;
-                    if track_new_out_dir {
-                        if let Ok(mut nf) = newly_created_files.lock() {
-                            nf.push(vrt_path.clone());
+                        #[cfg(not(unix))]
+                        atomic_write_bytes_exclusive(&vrt_stage_path, vrt_xml.as_bytes(), "XYZ_VRT")?;
+                        staged_filenames.push(std::ffi::OsString::from(&vrt_name));
+                        mosaic_vrt_path_str = Some(vrt_final_path.to_string_lossy().to_string());
+                        let _ = &vrt_stage_path;
+                        if export_format == "zip" {
+                            let zip_vrt_xml = build_xyz_mosaic_vrt_xml(
+                                total_w,
+                                total_h,
+                                epsg3857_prj,
+                                geotransform,
+                                vrt_has_alpha,
+                                actual_x_min,
+                                actual_y_min,
+                                &tile_vrt_entries,
+                                Some(stitch_zoom),
+                            );
+                            zip_vrt_xml_opt = Some((vrt_name, zip_vrt_xml));
                         }
                     }
-                    mosaic_vrt_path_str = Some(vrt_path.to_string_lossy().to_string());
+
+                    if will_stitch_raster {
+                        let tif_name = format!("mosaic_{source_key}_{zoom_tag}.tif");
+                        let tif_final_path = out_dir.join(&tif_name);
+                        let tif_stage_path = stage_dir.join(&tif_name);
+                        let stitch_fmt = match export_format.as_str() {
+                            "mbtiles" | "zip" | "vrt" => "gtiff",
+                            other => other,
+                        };
+                        #[cfg(unix)]
+                        let exp_parent_dev_ino = {
+                            staging.verify_pinned()?;
+                            let st = unix_dir_io::fstat_fd(stage_fd)
+                                .map_err(|e| format!("XYZ_PKG: STAT_STAGE_FAILED: {e}"))?;
+                            Some((st.st_dev as u64, st.st_ino as u64))
+                        };
+                        #[cfg(not(unix))]
+                        let exp_parent_dev_ino: Option<(u64, u64)> = None;
+                        let stitch_res = shared_native_engine
+                            .stitch_xyz_tiles_to_geotiff_anchored(
+                                &tile_files_for_stitch,
+                                actual_x_min,
+                                actual_x_max,
+                                actual_y_min,
+                                actual_y_max,
+                                geotransform,
+                                epsg3857_prj,
+                                &tif_stage_path,
+                                &compression,
+                                build_pyramids,
+                                stitch_fmt,
+                                exp_parent_dev_ino,
+                            )
+                            .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
+                        #[cfg(unix)]
+                        staging.verify_pinned()?;
+
+                        if let Some(comp_str) = stitch_res["compression"].as_str() {
+                            effective_compression_out = comp_str.to_owned();
+                        }
+                        if let Some(pyr) = stitch_res["pyramids_built"].as_bool() {
+                            effective_pyramids_out = pyr;
+                        }
+                        if let Some(b_num) = stitch_res["bands"].as_u64() {
+                            effective_bands_out = b_num as usize;
+                        }
+                        if let Some(ha) = stitch_res["has_alpha"].as_bool() {
+                            effective_has_alpha_out = ha;
+                        }
+                        compression_adjusted_for_alpha_out =
+                            stitch_res["compression_adjusted_for_alpha"]
+                                .as_bool()
+                                .unwrap_or(false);
+                        jpeg_alpha_flattened_out =
+                            stitch_res["jpeg_alpha_flattened"].as_bool().unwrap_or(false);
+                        #[cfg(unix)]
+                        let tif_verified_regular = open_in_dir_fd_readonly_nofollow(
+                            stage_fd,
+                            std::ffi::OsStr::new(&tif_name),
+                            "XYZ_MOSAIC",
+                        )
+                        .is_ok();
+                        #[cfg(not(unix))]
+                        let tif_verified_regular =
+                            open_file_readonly_nofollow(&tif_stage_path, "XYZ_MOSAIC").is_ok();
+                        if stitch_res["ok"] == true && tif_verified_regular {
+                            staged_filenames.push(std::ffi::OsString::from(&tif_name));
+                            mosaic_tif_path_str = Some(tif_final_path.to_string_lossy().to_string());
+                            staged_tif_path_opt = Some(tif_stage_path.clone());
+                        }
+
+                        if let Some(exp_s) = stitch_res["exported_extra_path"].as_str() {
+                            let ep = Path::new(exp_s);
+                            if let Some(exp_name) = ep.file_name().and_then(|s| s.to_str()) {
+                                staged_filenames.push(std::ffi::OsString::from(exp_name));
+                                let final_extra = out_dir.join(exp_name);
+                                exported_mosaic_path_str =
+                                    Some(final_extra.to_string_lossy().to_string());
+                                match stitch_fmt {
+                                    "png" => {
+                                        for sib_ext in ["pgw", "prj"] {
+                                            if let Some(sib_name) = ep
+                                                .with_extension(sib_ext)
+                                                .file_name()
+                                                .map(|s| s.to_os_string())
+                                            {
+                                                staged_filenames.push(sib_name);
+                                            }
+                                        }
+                                    }
+                                    "jpg" | "jpeg" => {
+                                        for sib_ext in ["jgw", "prj"] {
+                                            if let Some(sib_name) = ep
+                                                .with_extension(sib_ext)
+                                                .file_name()
+                                                .map(|s| s.to_os_string())
+                                            {
+                                                staged_filenames.push(sib_name);
+                                            }
+                                        }
+                                    }
+                                    "envi" => {
+                                        if let Some(hdr_name) = ep
+                                            .with_extension("hdr")
+                                            .file_name()
+                                            .map(|s| s.to_os_string())
+                                        {
+                                            staged_filenames.push(hdr_name);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if export_format == "vrt" {
+                            exported_mosaic_path_str = mosaic_vrt_path_str.clone();
+                        } else {
+                            exported_mosaic_path_str = mosaic_tif_path_str.clone();
+                        }
+                    } else if export_format == "vrt" {
+                        exported_mosaic_path_str = mosaic_vrt_path_str.clone();
+                    }
                 }
 
-                if will_stitch_raster {
-                    let tif_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.tif"));
-                    let stitch_fmt = match export_format.as_str() {
-                        "mbtiles" | "zip" | "vrt" => "gtiff",
-                        other => other,
-                    };
-                    #[cfg(unix)]
-                    let exp_parent_dev_ino = {
-                        let pkg_fd_checked = verify_pinned_pkg_fd()?;
-                        let st = unix_dir_io::fstat_fd(pkg_fd_checked)
-                            .map_err(|e| format!("XYZ_PKG: STAT_PINNED_FAILED: {e}"))?;
-                        Some((st.st_dev as u64, st.st_ino as u64))
-                    };
-                    #[cfg(not(unix))]
-                    let exp_parent_dev_ino: Option<(u64, u64)> = None;
-                    let stitch_res = shared_native_engine
-                        .stitch_xyz_tiles_to_geotiff_anchored(
-                            &tile_files_for_stitch,
-                            actual_x_min,
-                            actual_x_max,
-                            actual_y_min,
-                            actual_y_max,
-                            geotransform,
-                            epsg3857_prj,
-                            &tif_path,
-                            &compression,
-                            build_pyramids,
-                            stitch_fmt,
-                            exp_parent_dev_ino,
-                        )
-                        .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
-                    #[cfg(unix)]
-                    let post_stitch_pkg_fd = verify_pinned_pkg_fd()?;
-                    if track_new_out_dir {
-                        if let Ok(mut nf) = newly_created_files.lock() {
-                            nf.push(tif_path.clone());
-                            if let Some(exp_s) = stitch_res["exported_extra_path"].as_str() {
-                                let ep = PathBuf::from(exp_s);
-                                nf.push(ep.clone());
-                                for sib_ext in ["hdr", "pgw", "jgw", "wld", "tfw", "prj"] {
-                                    nf.push(ep.with_extension(sib_ext));
-                                }
+                // Real MBTiles 1.3 SQLite export (`metadata` + `tiles` with TMS y-flip across all target zooms),
+                // assembled strictly in-memory, normalizing mixed tile formats into PNG via `/vsimem/`,
+                // and written into `stage_dir` before transactional atomic publish.
+                if export_format == "mbtiles" && !all_tile_files.is_empty() {
+                    const MAX_INMEM_MBTILES_BYTES: u64 = 1024 * 1024 * 1024;
+                    let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
+                    let mbt_name = format!("mosaic_{source_key}_{zoom_tag}.mbtiles");
+                    let mbt_final_path = out_dir.join(&mbt_name);
+                    let mbt_stage_path = stage_dir.join(&mbt_name);
+                    preflight_safe_output_file(&mbt_final_path, "XYZ_MBTILES")?;
+
+                    let mut unique_mbt_fmts: std::collections::HashSet<&'static str> =
+                        std::collections::HashSet::new();
+                    let mut has_unsupported_raw_fmt = false;
+                    for (_, _, _, _, _, te) in &all_tile_files {
+                        match normalize_mbtiles_tile_fmt(te) {
+                            Some(f) => {
+                                unique_mbt_fmts.insert(f);
+                            }
+                            None => {
+                                has_unsupported_raw_fmt = true;
                             }
                         }
                     }
-                    if let Some(comp_str) = stitch_res["compression"].as_str() {
-                        effective_compression_out = comp_str.to_owned();
+                    let (mbt_format, transcode_to_png) =
+                        if unique_mbt_fmts.len() == 1 && !has_unsupported_raw_fmt {
+                            (*unique_mbt_fmts.iter().next().unwrap(), false)
+                        } else {
+                            ("png", true)
+                        };
+                    if transcode_to_png && !shared_native_engine.is_discovered() {
+                        return Err(
+                            "MBTILES_MIXED_FORMAT_UNAVAILABLE: 混合或非标准瓦片格式导出 MBTiles 需要原生 GIS 运行时以统一转码为 PNG"
+                                .to_owned(),
+                        );
                     }
-                    if let Some(pyr) = stitch_res["pyramids_built"].as_bool() {
-                        effective_pyramids_out = pyr;
+
+                    let conn = rusqlite::Connection::open_in_memory()
+                        .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                    conn.execute_batch(
+                        "PRAGMA journal_mode = MEMORY;
+                         PRAGMA temp_store = MEMORY;
+                         CREATE TABLE metadata (name text, value text);
+                         CREATE UNIQUE INDEX name ON metadata (name);
+                         CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+                         CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
+                    )
+                    .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
+
+                    let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
+                    let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
+                    let bounds_str = format!(
+                        "{:.6},{:.6},{:.6},{:.6}",
+                        grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
+                    );
+                    let center_str = format!(
+                        "{:.6},{:.6},{}",
+                        (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
+                        (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
+                        max_zoom
+                    );
+                    let meta_rows = [
+                        ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
+                        ("type", "baselayer".to_owned()),
+                        ("version", "1.3".to_owned()),
+                        (
+                            "description",
+                            format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
+                        ),
+                        ("format", mbt_format.to_owned()),
+                        ("bounds", bounds_str),
+                        ("center", center_str),
+                        ("minzoom", min_zoom.to_string()),
+                        ("maxzoom", max_zoom.to_string()),
+                    ];
+                    let tx = conn
+                        .unchecked_transaction()
+                        .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
+                    for (k, v) in &meta_rows {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
+                            rusqlite::params![k, v],
+                        )
+                        .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
                     }
-                    if let Some(b_num) = stitch_res["bands"].as_u64() {
-                        effective_bands_out = b_num as usize;
+                    let mut total_mbt_tile_bytes: u64 = 0;
+                    for (tile_z, tile_x, tile_y, staged_img_path, _, _) in &all_tile_files {
+                        #[cfg(unix)]
+                        let raw_tile_bytes = {
+                            let fname = staged_img_path.file_name().ok_or_else(|| {
+                                "MBTILES_READ_TILE_FAILED: invalid file name".to_owned()
+                            })?;
+                            read_bytes_in_dir_fd_nofollow(
+                                stage_fd,
+                                fname,
+                                "MBTILES_READ_TILE_FAILED",
+                            )?
+                        };
+                        #[cfg(not(unix))]
+                        let raw_tile_bytes = {
+                            let f = open_file_readonly_nofollow(
+                                staged_img_path,
+                                "MBTILES_READ_TILE_FAILED",
+                            )?;
+                            read_regular_file_bytes(f, "MBTILES_READ_TILE_FAILED")?
+                        };
+                        let actual_fmt = inspect_xyz_tile_header(&raw_tile_bytes)
+                            .detected_ext
+                            .and_then(normalize_mbtiles_tile_fmt);
+                        let tile_bytes = if transcode_to_png {
+                            if actual_fmt == Some("png") {
+                                raw_tile_bytes
+                            } else {
+                                shared_native_engine
+                                    .transcode_xyz_tile_to_png_bytes(&raw_tile_bytes)
+                                    .map_err(|e| {
+                                        format!("MBTILES_TRANSCODE_FAILED: {}: {e}", e.code().as_str())
+                                    })?
+                            }
+                        } else {
+                            if actual_fmt != Some(mbt_format) {
+                                return Err(format!(
+                                    "MBTILES_TILE_FORMAT_MISMATCH: tile {tile_z}/{tile_x}/{tile_y} payload does not match metadata.format={mbt_format}"
+                                ));
+                            }
+                            raw_tile_bytes
+                        };
+                        total_mbt_tile_bytes = total_mbt_tile_bytes
+                            .checked_add(tile_bytes.len() as u64)
+                            .ok_or_else(|| "MBTILES_SIZE_OVERFLOW".to_owned())?;
+                        if total_mbt_tile_bytes > MAX_INMEM_MBTILES_BYTES {
+                            return Err(format!(
+                                "MBTILES_SIZE_LIMIT_EXCEEDED: accumulated tile payload exceeds {MAX_INMEM_MBTILES_BYTES} bytes"
+                            ));
+                        }
+                        // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
+                        let max_y_idx = (1u32 << tile_z) - 1;
+                        let tms_row = max_y_idx - *tile_y;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
+                        )
+                        .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
                     }
-                    if let Some(ha) = stitch_res["has_alpha"].as_bool() {
-                        effective_has_alpha_out = ha;
-                    }
-                    compression_adjusted_for_alpha_out =
-                        stitch_res["compression_adjusted_for_alpha"]
-                            .as_bool()
-                            .unwrap_or(false);
-                    jpeg_alpha_flattened_out =
-                        stitch_res["jpeg_alpha_flattened"].as_bool().unwrap_or(false);
+                    tx.commit()
+                        .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
+                    let mbt_data = conn
+                        .serialize(rusqlite::MAIN_DB)
+                        .map_err(|e| format!("MBTILES_SERIALIZE_FAILED: {e}"))?;
                     #[cfg(unix)]
-                    let tif_verified_regular = tif_path
-                        .file_name()
-                        .and_then(|n| {
-                            open_in_dir_fd_readonly_nofollow(post_stitch_pkg_fd, n, "XYZ_MOSAIC")
-                                .ok()
-                        })
-                        .is_some();
-                    #[cfg(not(unix))]
-                    let tif_verified_regular =
-                        open_file_readonly_nofollow(&tif_path, "XYZ_MOSAIC").is_ok();
-                    if stitch_res["ok"] == true && tif_verified_regular {
-                        mosaic_tif_path_str = Some(tif_path.to_string_lossy().to_string());
-                    }
-                    if let Some(exp) = stitch_res["exported_extra_path"]
-                        .as_str()
-                        .or_else(|| stitch_res["exported_path"].as_str())
                     {
-                        exported_mosaic_path_str = Some(exp.to_owned());
-                    } else if export_format == "vrt" {
-                        exported_mosaic_path_str = mosaic_vrt_path_str.clone();
-                    } else {
-                        exported_mosaic_path_str = mosaic_tif_path_str.clone();
+                        staging.verify_pinned()?;
+                        atomic_write_bytes_in_dir_fd(
+                            stage_fd,
+                            &stage_dir,
+                            std::ffi::OsStr::new(&mbt_name),
+                            &mbt_data,
+                            "XYZ_MBTILES",
+                        )?;
                     }
-                } else if export_format == "vrt" {
-                    exported_mosaic_path_str = mosaic_vrt_path_str.clone();
+                    #[cfg(not(unix))]
+                    atomic_write_bytes_exclusive(&mbt_stage_path, &mbt_data, "XYZ_MBTILES")?;
+                    let _ = mbt_stage_path;
+                    staged_filenames.push(std::ffi::OsString::from(&mbt_name));
+                    let mbt_str = mbt_final_path.to_string_lossy().to_string();
+                    mbtiles_path_str = Some(mbt_str.clone());
+                    exported_mosaic_path_str = Some(mbt_str);
                 }
-            }
 
-            // Real MBTiles 1.3 SQLite export (`metadata` + `tiles` with TMS y-flip across all target zooms),
-            // assembled strictly in-memory and published via pinned `pkg_fd` / `atomic_write_bytes_in_dir_fd`
-            // so SQLite never reopens an untrusted temp pathname on disk.
-            if export_format == "mbtiles" && !all_tile_files.is_empty() {
-                const MAX_INMEM_MBTILES_BYTES: u64 = 1024 * 1024 * 1024;
-                let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
-                let mbt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles"));
-                preflight_safe_output_file(&mbt_path, "XYZ_MBTILES")?;
-                let conn = rusqlite::Connection::open_in_memory()
-                    .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
-                conn.execute_batch(
-                    "PRAGMA journal_mode = MEMORY;
-                     PRAGMA temp_store = MEMORY;
-                     CREATE TABLE metadata (name text, value text);
-                     CREATE UNIQUE INDEX name ON metadata (name);
-                     CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
-                     CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
-                )
-                .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
-
-                let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
-                let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
-                let bounds_str = format!(
-                    "{:.6},{:.6},{:.6},{:.6}",
-                    grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
-                );
-                let center_str = format!(
-                    "{:.6},{:.6},{}",
-                    (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
-                    (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
-                    max_zoom
-                );
-                let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
-                    "png"
-                } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
-                    "webp"
-                } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
-                    "png"
-                } else {
-                    "jpg"
-                };
-                let meta_rows = [
-                    ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
-                    ("type", "baselayer".to_owned()),
-                    ("version", "1.3".to_owned()),
-                    (
-                        "description",
-                        format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
-                    ),
-                    ("format", mbt_format.to_owned()),
-                    ("bounds", bounds_str),
-                    ("center", center_str),
-                    ("minzoom", min_zoom.to_string()),
-                    ("maxzoom", max_zoom.to_string()),
-                ];
-                let tx = conn
-                    .unchecked_transaction()
-                    .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
-                for (k, v) in &meta_rows {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
-                        rusqlite::params![k, v],
-                    )
-                    .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
+                let mut zip_name_opt: Option<String> = None;
+                if export_format == "zip" && !all_tile_files.is_empty() {
+                    let zip_name = format!("tiles_{source_key}_{zoom_tag}.zip");
+                    let zip_path = out_dir.join(&zip_name);
+                    let zip_str = zip_path.to_string_lossy().to_string();
+                    zip_name_opt = Some(zip_name);
+                    zip_archive_path_str = Some(zip_str.clone());
+                    exported_mosaic_path_str = Some(zip_str);
                 }
-                let mut total_mbt_tile_bytes: u64 = 0;
-                for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
+
+                let primary_file_path = exported_mosaic_path_str
+                    .clone()
+                    .or_else(|| mosaic_tif_path_str.clone())
+                    .or_else(|| mosaic_vrt_path_str.clone())
+                    .or_else(|| {
+                        downloaded_tiles
+                            .first()
+                            .and_then(|t| t["file_path"].as_str().map(str::to_owned))
+                    });
+
+                let manifest_path = out_dir.join("tiles_manifest.json");
+                let mut manifest = json!({
+                    "ok": !downloaded_tiles.is_empty(),
+                    "dataset": "xyz_satellite_tiles",
+                    "source": source_key,
+                    "wayback_version_id": wayback::parse_wayback_version_id(&source_key),
+                    "tile_url_template": wayback::parse_wayback_version_id(&source_key).map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE)),
+                    "custom_url_template": if matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms") {
+                        Some(redact_tile_url_secrets(&custom_url_template))
+                    } else {
+                        None
+                    },
+                    "zoom": primary_zoom,
+                    "zooms": target_zooms,
+                    "source_max_zoom": source_max_zoom,
+                    "workers": worker_count,
+                    "max_tiles_limit": max_tiles_limit,
+                    "crs": "EPSG:3857",
+                    "gcj02_offset_corrected": is_gcj02,
+                    "export_format": export_format,
+                    "compression": effective_compression_out,
+                    "compression_adjusted_for_alpha": compression_adjusted_for_alpha_out,
+                    "jpeg_alpha_flattened": jpeg_alpha_flattened_out,
+                    "pyramids_built": effective_pyramids_out,
+                    "tile_decode_verified": shared_native_engine.is_discovered(),
+                    "bands": effective_bands_out,
+                    "has_alpha": effective_has_alpha_out,
+                    "requested_bbox_wgs84": bbox,
+                    "tiles_clamped": tiles_clamped,
+                    "tile_grid": {
+                        "x_min": x_min,
+                        "x_max": x_max,
+                        "y_min": y_min,
+                        "y_max": y_max,
+                    },
+                    "planned_tile_count": total_planned_tiles,
+                    "failed_tile_count": failed_tiles_count,
+                    "aborted_reason": aborted_reason,
+                    "tile_count": downloaded_tiles.len(),
+                    "total_bytes": total_bytes,
+                    "output_dir": out_dir.to_string_lossy(),
+                    "downloaded_file": primary_file_path,
+                    "downloaded_path": primary_file_path,
+                    "mosaic_geotiff_path": mosaic_tif_path_str,
+                    "exported_mosaic_path": exported_mosaic_path_str,
+                    "mosaic_vrt_path": mosaic_vrt_path_str,
+                    "mbtiles_path": mbtiles_path_str,
+                    "zip_archive_path": zip_archive_path_str,
+                    "manifest_path": manifest_path.to_string_lossy(),
+                    "tiles": downloaded_tiles,
+                });
+                #[cfg(unix)]
+                staging.verify_pinned()?;
+                if let Some(ref staged_tif_p) = staged_tif_path_opt {
+                    attach_raster_preview_fields_with_engine(
+                        &mut manifest,
+                        staged_tif_p,
+                        &shared_native_engine,
+                    );
+                }
+                if manifest.get("mosaic_bbox").is_none() {
+                    if let Some(grid_bbox) = computed_grid_wgs84_bbox {
+                        manifest["mosaic_bbox"] = json!(grid_bbox);
+                    }
+                }
+                let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+
+                // Real ZIP archive packaging inside `stage_dir` (`{z}/{x}/{y}.{ext}` + sidecars +
+                // stitched `.tif` + ZIP-relative `.vrt` + `tiles_manifest.json`).
+                if let Some(ref zip_name) = zip_name_opt {
+                    use std::io::Write;
+                    let zip_final_path = out_dir.join(zip_name);
+                    let zip_stage_path = stage_dir.join(zip_name);
+                    preflight_safe_output_file(&zip_final_path, "XYZ_ZIP")?;
                     #[cfg(unix)]
-                    let tile_bytes = {
-                        let fname = img_path.file_name().ok_or_else(|| {
-                            "MBTILES_READ_TILE_FAILED: invalid file name".to_owned()
-                        })?;
-                        read_bytes_in_dir_fd_nofollow(pkg_fd, fname, "MBTILES_READ_TILE_FAILED")?
+                    let zfile_initial = {
+                        staging.verify_pinned()?;
+                        unix_dir_io::openat_exclusive_write(
+                            stage_fd,
+                            std::ffi::OsStr::new(zip_name),
+                        )
+                        .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?
                     };
                     #[cfg(not(unix))]
-                    let tile_bytes = {
-                        let f = open_file_readonly_nofollow(img_path, "MBTILES_READ_TILE_FAILED")?;
-                        read_regular_file_bytes(f, "MBTILES_READ_TILE_FAILED")?
-                    };
-                    total_mbt_tile_bytes = total_mbt_tile_bytes
-                        .checked_add(tile_bytes.len() as u64)
-                        .ok_or_else(|| "MBTILES_SIZE_OVERFLOW".to_owned())?;
-                    if total_mbt_tile_bytes > MAX_INMEM_MBTILES_BYTES {
-                        return Err(format!(
-                            "MBTILES_SIZE_LIMIT_EXCEEDED: accumulated tile payload exceeds {MAX_INMEM_MBTILES_BYTES} bytes"
-                        ));
-                    }
-                    // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
-                    let max_y_idx = (1u32 << tile_z) - 1;
-                    let tms_row = max_y_idx - *tile_y;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
-                    )
-                    .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
-                }
-                tx.commit()
-                    .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
-                let mbt_data = conn
-                    .serialize(rusqlite::MAIN_DB)
-                    .map_err(|e| format!("MBTILES_SERIALIZE_FAILED: {e}"))?;
-                #[cfg(unix)]
-                {
-                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
-                    let mbt_dest_name = mbt_path
-                        .file_name()
-                        .ok_or_else(|| "XYZ_MBTILES: INVALID_DEST_FILENAME".to_owned())?;
-                    atomic_write_bytes_in_dir_fd(
-                        pkg_fd_checked,
-                        &out_dir,
-                        mbt_dest_name,
-                        &mbt_data,
-                        "XYZ_MBTILES",
-                    )?;
-                }
-                #[cfg(not(unix))]
-                atomic_write_bytes_exclusive(&mbt_path, &mbt_data, "XYZ_MBTILES")?;
-                if track_new_out_dir {
-                    if let Ok(mut nf) = newly_created_files.lock() {
-                        nf.push(mbt_path.clone());
-                    }
-                }
-                let mbt_str = mbt_path.to_string_lossy().to_string();
-                mbtiles_path_str = Some(mbt_str.clone());
-                exported_mosaic_path_str = Some(mbt_str);
-            }
-
-            if export_format == "zip" && !all_tile_files.is_empty() {
-                let zip_path = out_dir.join(format!("tiles_{source_key}_{zoom_tag}.zip"));
-                let zip_str = zip_path.to_string_lossy().to_string();
-                zip_archive_path_str = Some(zip_str.clone());
-                exported_mosaic_path_str = Some(zip_str);
-            }
-
-            let primary_file_path = exported_mosaic_path_str
-                .clone()
-                .or_else(|| mosaic_tif_path_str.clone())
-                .or_else(|| mosaic_vrt_path_str.clone())
-                .or_else(|| {
-                    downloaded_tiles
-                        .first()
-                        .and_then(|t| t["file_path"].as_str().map(str::to_owned))
-                });
-
-            let manifest_path = out_dir.join("tiles_manifest.json");
-            let mut manifest = json!({
-                "ok": !downloaded_tiles.is_empty(),
-                "dataset": "xyz_satellite_tiles",
-                "source": source_key,
-                "wayback_version_id": wayback::parse_wayback_version_id(&source_key),
-                "tile_url_template": wayback::parse_wayback_version_id(&source_key).map(|wid| format!("{}/{wid}/{{z}}/{{y}}/{{x}}", wayback::WAYBACK_TILE_BASE)),
-                "custom_url_template": if matches!(source_key.as_str(), "custom" | "custom_xyz" | "custom_tms") {
-                    Some(redact_tile_url_secrets(&custom_url_template))
-                } else {
-                    None
-                },
-                "zoom": primary_zoom,
-                "zooms": target_zooms,
-                "source_max_zoom": source_max_zoom,
-                "workers": worker_count,
-                "max_tiles_limit": max_tiles_limit,
-                "crs": "EPSG:3857",
-                "gcj02_offset_corrected": is_gcj02,
-                "export_format": export_format,
-                "compression": effective_compression_out,
-                "compression_adjusted_for_alpha": compression_adjusted_for_alpha_out,
-                "jpeg_alpha_flattened": jpeg_alpha_flattened_out,
-                "pyramids_built": effective_pyramids_out,
-                "tile_decode_verified": shared_native_engine.is_discovered(),
-                "bands": effective_bands_out,
-                "has_alpha": effective_has_alpha_out,
-                "requested_bbox_wgs84": bbox,
-                "tiles_clamped": tiles_clamped,
-                "tile_grid": {
-                    "x_min": x_min,
-                    "x_max": x_max,
-                    "y_min": y_min,
-                    "y_max": y_max,
-                },
-                "planned_tile_count": total_planned_tiles,
-                "failed_tile_count": failed_tiles_count,
-                "aborted_reason": aborted_reason,
-                "tile_count": downloaded_tiles.len(),
-                "total_bytes": total_bytes,
-                "output_dir": out_dir.to_string_lossy(),
-                "downloaded_file": primary_file_path,
-                "downloaded_path": primary_file_path,
-                "mosaic_geotiff_path": mosaic_tif_path_str,
-                "exported_mosaic_path": exported_mosaic_path_str,
-                "mosaic_vrt_path": mosaic_vrt_path_str,
-                "mbtiles_path": mbtiles_path_str,
-                "zip_archive_path": zip_archive_path_str,
-                "manifest_path": manifest_path.to_string_lossy(),
-                "tiles": downloaded_tiles,
-            });
-            #[cfg(unix)]
-            let _ = verify_pinned_pkg_fd()?;
-            if let Some(ref tif_s) = mosaic_tif_path_str {
-                attach_raster_preview_fields(&mut manifest, Path::new(tif_s));
-            } else if let Some(ref vrt_s) = mosaic_vrt_path_str {
-                attach_raster_preview_fields(&mut manifest, Path::new(vrt_s));
-            }
-            if manifest.get("mosaic_bbox").is_none() {
-                if let Some(grid_bbox) = computed_grid_wgs84_bbox {
-                    manifest["mosaic_bbox"] = json!(grid_bbox);
-                }
-            }
-            let manifest_pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
-
-            // Real ZIP archive packaging (`{z}/{x}/{y}.{ext}` + sidecars + stitched `.tif`/`.vrt` + `tiles_manifest.json`)
-            if let Some(ref zip_s) = zip_archive_path_str {
-                use std::io::Write;
-                let zip_path = Path::new(zip_s);
-                preflight_safe_output_file(zip_path, "XYZ_ZIP")?;
-                let zip_stem = format!("tiles_{source_key}_{zoom_tag}");
-                #[cfg(unix)]
-                let (zip_dir_fd, zip_tmp_name, _zip_tmp, zfile_initial) = {
-                    use std::os::unix::io::AsRawFd;
-                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
-                    let dir_fd =
-                        unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_ZIP")?;
-                    let pkg_st = unix_dir_io::fstat_fd(pkg_fd_checked)
-                        .map_err(|e| format!("XYZ_ZIP: STAT_PINNED_FAILED: {e}"))?;
-                    let cur_st = unix_dir_io::fstat_fd(dir_fd.as_raw_fd())
-                        .map_err(|e| format!("XYZ_ZIP: STAT_CUR_FAILED: {e}"))?;
-                    if pkg_st.st_dev != cur_st.st_dev || pkg_st.st_ino != cur_st.st_ino {
-                        return Err("XYZ_ZIP: OUT_DIR_SWAPPED".to_owned());
-                    }
-                    let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
-                        dir_fd.as_raw_fd(),
-                        &out_dir,
-                        &zip_stem,
-                        "zip",
-                        "XYZ_ZIP",
-                    )?;
-                    (dir_fd, tmp_n, tmp_p, f)
-                };
-                #[cfg(not(unix))]
-                let (zip_tmp, zfile_initial) = {
-                    let ztmp = make_unique_tmp_path(&out_dir, &zip_stem, "zip");
-                    let zfile = fs::OpenOptions::new()
+                    let zfile_initial = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
-                        .open(&ztmp)
+                        .open(&zip_stage_path)
                         .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
-                    (ztmp, zfile)
-                };
-                let build_zip_res: Result<(), String> = (|| {
+                    let _ = &zip_stage_path;
+
                     let mut zwriter = zip::ZipWriter::new(zfile_initial);
                     let zopts = zip::write::SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated);
 
-                    for (tile_z, tile_x, tile_y, img_path, tile_ext) in &all_tile_files {
+                    for (tile_z, tile_x, tile_y, staged_img_path, _, tile_ext) in &all_tile_files {
                         #[cfg(unix)]
                         let tile_bytes = {
-                            use std::os::unix::io::AsRawFd;
-                            let fname = img_path.file_name().ok_or_else(|| {
+                            let fname = staged_img_path.file_name().ok_or_else(|| {
                                 "ZIP_READ_TILE_FAILED: invalid file name".to_owned()
                             })?;
-                            read_bytes_in_dir_fd_nofollow(
-                                zip_dir_fd.as_raw_fd(),
-                                fname,
-                                "ZIP_READ_TILE_FAILED",
-                            )?
+                            read_bytes_in_dir_fd_nofollow(stage_fd, fname, "ZIP_READ_TILE_FAILED")?
                         };
                         #[cfg(not(unix))]
                         let tile_bytes = {
-                            let f =
-                                open_file_readonly_nofollow(img_path, "ZIP_READ_TILE_FAILED")?;
+                            let f = open_file_readonly_nofollow(
+                                staged_img_path,
+                                "ZIP_READ_TILE_FAILED",
+                            )?;
                             read_regular_file_bytes(f, "ZIP_READ_TILE_FAILED")?
                         };
                         let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{tile_ext}");
@@ -12388,17 +12902,14 @@ pub fn execute_open_geodata_query_with_progress(
                             for side_ext in [tile_world_ext, "prj"] {
                                 let side_name = format!("{stem}.{side_ext}");
                                 #[cfg(unix)]
-                                let side_res = {
-                                    use std::os::unix::io::AsRawFd;
-                                    read_bytes_in_dir_fd_nofollow(
-                                        zip_dir_fd.as_raw_fd(),
-                                        std::ffi::OsStr::new(&side_name),
-                                        "XYZ_ZIP_SIDE",
-                                    )
-                                };
+                                let side_res = read_bytes_in_dir_fd_nofollow(
+                                    stage_fd,
+                                    std::ffi::OsStr::new(&side_name),
+                                    "XYZ_ZIP_SIDE",
+                                );
                                 #[cfg(not(unix))]
                                 let side_res = {
-                                    let side_path = out_dir.join(&side_name);
+                                    let side_path = stage_dir.join(&side_name);
                                     open_file_readonly_nofollow(&side_path, "XYZ_ZIP_SIDE")
                                         .and_then(|f| read_regular_file_bytes(f, "XYZ_ZIP_SIDE"))
                                 };
@@ -12414,30 +12925,18 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                         }
                     }
-                    if let Some(ref tif_s) = mosaic_tif_path_str {
-                        let tif_p = Path::new(tif_s);
+                    if let Some(ref staged_tif_p) = staged_tif_path_opt {
                         #[cfg(unix)]
-                        let tif_file_res = {
-                            use std::os::unix::io::AsRawFd;
-                            if tif_p.parent() == Some(out_dir.as_path()) {
-                                tif_p
-                                    .file_name()
-                                    .ok_or_else(|| "ZIP_TIF_OPEN_FAILED: invalid filename".to_owned())
-                                    .and_then(|os_name| {
-                                        open_in_dir_fd_readonly_nofollow(
-                                            zip_dir_fd.as_raw_fd(),
-                                            os_name,
-                                            "ZIP_TIF",
-                                        )
-                                    })
-                            } else {
-                                open_file_readonly_nofollow(tif_p, "ZIP_TIF")
-                            }
-                        };
+                        let tif_file_res = staged_tif_p
+                            .file_name()
+                            .ok_or_else(|| "ZIP_TIF_OPEN_FAILED: invalid filename".to_owned())
+                            .and_then(|os_name| {
+                                open_in_dir_fd_readonly_nofollow(stage_fd, os_name, "ZIP_TIF")
+                            });
                         #[cfg(not(unix))]
-                        let tif_file_res = open_file_readonly_nofollow(tif_p, "ZIP_TIF");
+                        let tif_file_res = open_file_readonly_nofollow(staged_tif_p, "ZIP_TIF");
                         let mut tif_file = tif_file_res?;
-                        let fname = tif_p
+                        let fname = staged_tif_p
                             .file_name()
                             .and_then(|n| n.to_str())
                             .ok_or_else(|| "ZIP_TIF_ENTRY_FAILED: invalid filename".to_owned())?;
@@ -12453,40 +12952,12 @@ pub fn execute_open_geodata_query_with_progress(
                         std::io::copy(&mut tif_file, &mut zwriter)
                             .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
                     }
-                    if let Some(ref vrt_s) = mosaic_vrt_path_str {
-                        let vrt_p = Path::new(vrt_s);
-                        #[cfg(unix)]
-                        let vrt_bytes_res = {
-                            use std::os::unix::io::AsRawFd;
-                            if vrt_p.parent() == Some(out_dir.as_path()) {
-                                vrt_p
-                                    .file_name()
-                                    .ok_or_else(|| "ZIP_VRT_OPEN_FAILED: invalid filename".to_owned())
-                                    .and_then(|os_name| {
-                                        read_bytes_in_dir_fd_nofollow(
-                                            zip_dir_fd.as_raw_fd(),
-                                            os_name,
-                                            "ZIP_VRT",
-                                        )
-                                    })
-                            } else {
-                                open_file_readonly_nofollow(vrt_p, "ZIP_VRT")
-                                    .and_then(|f| read_regular_file_bytes(f, "ZIP_VRT"))
-                            }
-                        };
-                        #[cfg(not(unix))]
-                        let vrt_bytes_res = open_file_readonly_nofollow(vrt_p, "ZIP_VRT")
-                            .and_then(|f| read_regular_file_bytes(f, "ZIP_VRT"));
-                        let vrt_bytes = vrt_bytes_res?;
-                        let fname = vrt_p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .ok_or_else(|| "ZIP_VRT_ENTRY_FAILED: invalid filename".to_owned())?;
+                    if let Some((ref zip_vrt_name, ref zip_vrt_xml)) = zip_vrt_xml_opt {
                         zwriter
-                            .start_file(fname, zopts)
+                            .start_file(zip_vrt_name, zopts)
                             .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
                         zwriter
-                            .write_all(&vrt_bytes)
+                            .write_all(zip_vrt_xml.as_bytes())
                             .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
                     }
                     zwriter
@@ -12501,84 +12972,55 @@ pub fn execute_open_geodata_query_with_progress(
                     finished_file
                         .sync_all()
                         .map_err(|e| format!("ZIP_SYNC_FAILED: {e}"))?;
-                    Ok(())
-                })();
+                    staged_filenames.push(std::ffi::OsString::from(zip_name));
+                }
+
                 #[cfg(unix)]
                 {
-                    use std::os::unix::io::AsRawFd;
-                    if let Err(err) = build_zip_res {
-                        let _ =
-                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
-                        return Err(err);
-                    }
-                    let zip_dest_name = zip_path
-                        .file_name()
-                        .ok_or_else(|| "XYZ_ZIP: INVALID_DEST_FILENAME".to_owned())?;
-                    if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
-                        zip_dir_fd.as_raw_fd(),
-                        zip_dest_name,
-                        "XYZ_ZIP",
-                    ) {
-                        let _ =
-                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
-                        return Err(err);
-                    }
-                    unix_dir_io::renameat_anchored(
-                        zip_dir_fd.as_raw_fd(),
-                        &zip_tmp_name,
-                        zip_dir_fd.as_raw_fd(),
-                        zip_dest_name,
-                    )
-                    .map_err(|e| {
-                        let _ =
-                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
-                        format!("XYZ_ZIP: RENAME_FAILED: {e}")
-                    })?;
+                    staging.verify_pinned()?;
+                    atomic_write_bytes_in_dir_fd(
+                        stage_fd,
+                        &stage_dir,
+                        std::ffi::OsStr::new("tiles_manifest.json"),
+                        manifest_pretty.as_bytes(),
+                        "XYZ_MANIFEST",
+                    )?;
                 }
                 #[cfg(not(unix))]
-                {
-                    if let Err(err) = build_zip_res {
-                        let _ = fs::remove_file(&zip_tmp);
-                        return Err(err);
-                    }
-                    atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
-                }
-                if track_new_out_dir {
-                    if let Ok(mut nf) = newly_created_files.lock() {
-                        nf.push(zip_path.to_path_buf());
-                    }
-                }
-            }
-            #[cfg(unix)]
-            {
-                let pkg_fd_checked = verify_pinned_pkg_fd()?;
-                atomic_write_bytes_in_dir_fd(
-                    pkg_fd_checked,
-                    &out_dir,
-                    std::ffi::OsStr::new("tiles_manifest.json"),
+                atomic_write_bytes_exclusive(
+                    &stage_dir.join("tiles_manifest.json"),
                     manifest_pretty.as_bytes(),
                     "XYZ_MANIFEST",
                 )?;
-            }
-            #[cfg(not(unix))]
-            atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
+                staged_filenames.push(std::ffi::OsString::from("tiles_manifest.json"));
 
-            const MAX_IPC_TILES: usize = 2_000;
-            let total_tile_count = downloaded_tiles.len();
-            manifest["tiles_total_count"] = json!(total_tile_count);
-            if total_tile_count > MAX_IPC_TILES {
-                manifest["tiles"] = Value::Array(downloaded_tiles[..MAX_IPC_TILES].to_vec());
-                manifest["tiles_truncated"] = json!(true);
-            } else {
-                manifest["tiles_truncated"] = json!(false);
-            }
+                // Transactional atomic publish from `stage_dir` into `out_dir` with full backup & rollback.
+                publish_xyz_staged_batch_atomically(
+                    staging,
+                    &staged_filenames,
+                    #[cfg(test)]
+                    None,
+                )?;
 
-            Ok(manifest)
+                const MAX_IPC_TILES: usize = 2_000;
+                let total_tile_count = downloaded_tiles.len();
+                manifest["tiles_total_count"] = json!(total_tile_count);
+                if total_tile_count > MAX_IPC_TILES {
+                    manifest["tiles"] = Value::Array(downloaded_tiles[..MAX_IPC_TILES].to_vec());
+                    manifest["tiles_truncated"] = json!(true);
+                } else {
+                    manifest["tiles_truncated"] = json!(false);
+                }
+
+                Ok(manifest)
             })();
             match post_export_res {
-                Ok(m) => Ok(m),
+                Ok(m) => {
+                    drop(staging_guard_opt.take());
+                    Ok(m)
+                }
                 Err(err) => {
-                    cleanup_new_out_dir();
+                    cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
                     Err(err)
                 }
             }
@@ -30025,5 +30467,425 @@ files = [\n\
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit_xyz_zip_vrt_uses_archive_relative_tile_paths() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let entries = vec![(
+            1u32,
+            2u32,
+            PathBuf::from("/tmp/out/tile_z10_x1_y2.png"),
+            XyzTilePixelLayout::Rgb { has_trns: false },
+            256u32,
+            256u32,
+            None,
+        )];
+        let prj = "EPSG:3857";
+        let flat_xml = build_xyz_mosaic_vrt_xml(
+            256,
+            256,
+            prj,
+            [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+            false,
+            1,
+            2,
+            &entries,
+            None,
+        );
+        assert!(flat_xml
+            .contains("<SourceFilename relativeToVRT=\"1\">tile_z10_x1_y2.png</SourceFilename>"));
+        let zip_xml = build_xyz_mosaic_vrt_xml(
+            256,
+            256,
+            prj,
+            [0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
+            false,
+            1,
+            2,
+            &entries,
+            Some(10),
+        );
+        assert!(zip_xml.contains("<SourceFilename relativeToVRT=\"1\">10/1/2.png</SourceFilename>"));
+
+        let engine = discover_native_gis_engine();
+        if !engine.is_discovered() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-zip-vrt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut rgb_px = vec![0u8; 256 * 256 * 3];
+        for px in rgb_px.chunks_exact_mut(3) {
+            px[0] = 30;
+            px[1] = 150;
+            px[2] = 220;
+        }
+        let png_tile = encode_test_png_stored(256, 256, 2, None, None, &rgb_px);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_tile.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&png_tile);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let out_zip_dir = dir.join("zip_mosaic_out");
+        let res = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!("http://{addr}/tile/{{z}}/{{y}}/{{x}}.png")),
+                keyword: Some("custom:10:mosaic:zip:DEFLATE".to_owned()),
+                bbox: Some([116.8, 31.4, 117.0, 31.6]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(out_zip_dir.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: None,
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+        )
+        .expect("stitched zip export");
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        let zip_path = PathBuf::from(res["zip_archive_path"].as_str().unwrap());
+        assert!(zip_path.is_file());
+        let zfile = fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(zfile).unwrap();
+        let mut member_names = std::collections::HashSet::new();
+        let mut vrt_content = String::new();
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).unwrap();
+            let name = f.name().unwrap().into_owned();
+            if name.ends_with(".vrt") {
+                f.read_to_string(&mut vrt_content).unwrap();
+            }
+            member_names.insert(name);
+        }
+        assert!(!vrt_content.is_empty(), "stitched ZIP must contain .vrt");
+        for line in vrt_content.lines() {
+            if let (Some(s), Some(e)) = (
+                line.find("<SourceFilename relativeToVRT=\"1\">"),
+                line.find("</SourceFilename>"),
+            ) {
+                let target = &line[s + "<SourceFilename relativeToVRT=\"1\">".len()..e];
+                assert!(
+                    target.starts_with("10/") && member_names.contains(target),
+                    "ZIP VRT source {target} must match an archive member in {member_names:?}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_xyz_mbtiles_mixed_format_transcodes_all_tiles_to_png() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        assert_eq!(normalize_mbtiles_tile_fmt("JPEG"), Some("jpg"));
+        assert_eq!(normalize_mbtiles_tile_fmt(".png"), Some("png"));
+        assert_eq!(normalize_mbtiles_tile_fmt("webp"), Some("webp"));
+        assert_eq!(normalize_mbtiles_tile_fmt("tif"), None);
+
+        let engine = discover_native_gis_engine();
+        if !engine.is_discovered() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-mixed-mbt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut rgb_px = vec![0u8; 256 * 256 * 3];
+        for px in rgb_px.chunks_exact_mut(3) {
+            px[0] = 60;
+            px[1] = 170;
+            px[2] = 90;
+        }
+        let png_tile = encode_test_png_stored(256, 256, 2, None, None, &rgb_px);
+        let src_png_path = dir.join("seed.png");
+        fs::write(&src_png_path, &png_tile).unwrap();
+        let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let jpg_res = engine
+            .stitch_xyz_tiles_to_geotiff(
+                &[(0, 0, src_png_path)],
+                0,
+                0,
+                0,
+                0,
+                [13_050_000.0, 10.0, 0.0, 3_750_000.0, 0.0, -10.0],
+                wkt,
+                &dir.join("seed.tif"),
+                "DEFLATE",
+                false,
+                "jpg",
+            )
+            .expect("generate real sample JPEG tile");
+        let jpg_tile = fs::read(jpg_res["exported_extra_path"].as_str().unwrap()).unwrap();
+        assert!(jpg_tile.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let x_val = path
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .unwrap_or(0);
+                        let (ctype, body): (&str, &[u8]) = if x_val % 2 == 0 {
+                            ("image/png", &png_tile)
+                        } else {
+                            ("image/jpeg", &jpg_tile)
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let out_mbt_dir = dir.join("mbt_mixed_out");
+        let res = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "xyz_satellite_tiles".to_owned(),
+                code: Some(format!("http://{addr}/tile/{{z}}/{{y}}/{{x}}")),
+                keyword: Some("custom:10:raw:mbtiles:DEFLATE".to_owned()),
+                bbox: Some([116.8, 31.4, 117.6, 31.8]),
+                lat: None,
+                lng: None,
+                start_date: None,
+                end_date: None,
+                osm_tag: None,
+                dem_product: None,
+                iso3: None,
+                year: None,
+                output_path: Some(out_mbt_dir.to_string_lossy().to_string()),
+                full_children: None,
+                tool_name: None,
+                tool_args: None,
+                sql: None,
+                gee_params: None,
+                aoi_geojson: None,
+                zooms: None,
+            },
+        )
+        .expect("mixed PNG+JPEG MBTiles export");
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        let mbt_path = PathBuf::from(res["mbtiles_path"].as_str().unwrap());
+        assert!(mbt_path.is_file());
+        let conn = rusqlite::Connection::open(&mbt_path).unwrap();
+        let meta_fmt: String = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE name = 'format'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(meta_fmt, "png");
+        let mut stmt = conn.prepare("SELECT tile_data FROM tiles").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut count = 0usize;
+        while let Some(row) = rows.next().unwrap() {
+            let blob: Vec<u8> = row.get(0).unwrap();
+            assert!(
+                blob.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "every tile in mixed MBTiles must be transcoded to PNG matching metadata.format"
+            );
+            count += 1;
+        }
+        assert!(count >= 2, "expected >= 2 tiles in mixed MBTiles");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_xyz_publish_staged_batch_rolls_back_existing_out_dir_on_failure() {
+        let out_dir = std::env::temp_dir().join(format!(
+            "eostage-xyz-existing-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let existing_a = out_dir.join("existing_a.png");
+        let existing_b = out_dir.join("existing_b.png");
+        let new_c = out_dir.join("new_c.png");
+        fs::write(&existing_a, b"ORIG_EXISTING_A").unwrap();
+        fs::write(&existing_b, b"ORIG_EXISTING_B").unwrap();
+
+        let filenames = vec![
+            std::ffi::OsString::from("existing_a.png"),
+            std::ffi::OsString::from("existing_b.png"),
+            std::ffi::OsString::from("new_c.png"),
+        ];
+
+        // 1. Phase-1 failure after backing up existing_a -> existing_a and existing_b remain intact, new_c absent, staging dir cleaned.
+        let stage_path_1 = {
+            let mut sg = XyzExportStagingGuard::create_in(&out_dir).unwrap();
+            let sp = sg.stage_dir().to_path_buf();
+            fs::write(sp.join("existing_a.png"), b"NEW_A_1").unwrap();
+            fs::write(sp.join("existing_b.png"), b"NEW_B_1").unwrap();
+            fs::write(sp.join("new_c.png"), b"NEW_C_1").unwrap();
+            let err = publish_xyz_staged_batch_atomically(
+                &mut sg,
+                &filenames,
+                Some(XyzBatchTestFault::FailStageBeforeCommit(1)),
+            )
+            .expect_err("Phase 1 failure must fail");
+            assert!(err.contains("injected phase-1 fault"), "got: {err}");
+            sp
+        };
+        assert!(!stage_path_1.exists());
+        assert_eq!(fs::read(&existing_a).unwrap(), b"ORIG_EXISTING_A");
+        assert_eq!(fs::read(&existing_b).unwrap(), b"ORIG_EXISTING_B");
+        assert!(!new_c.exists());
+
+        // 2. Phase-2 failure after committing existing_a -> existing_a and existing_b are restored intact, new_c absent, staging dir cleaned.
+        let stage_path_2 = {
+            let mut sg = XyzExportStagingGuard::create_in(&out_dir).unwrap();
+            let sp = sg.stage_dir().to_path_buf();
+            fs::write(sp.join("existing_a.png"), b"NEW_A_2").unwrap();
+            fs::write(sp.join("existing_b.png"), b"NEW_B_2").unwrap();
+            fs::write(sp.join("new_c.png"), b"NEW_C_2").unwrap();
+            let err = publish_xyz_staged_batch_atomically(
+                &mut sg,
+                &filenames,
+                Some(XyzBatchTestFault::FailCommitAt(1)),
+            )
+            .expect_err("Phase 2 failure must roll back");
+            assert!(err.contains("injected phase-2 fault"), "got: {err}");
+            sp
+        };
+        assert!(!stage_path_2.exists());
+        assert_eq!(fs::read(&existing_a).unwrap(), b"ORIG_EXISTING_A");
+        assert_eq!(fs::read(&existing_b).unwrap(), b"ORIG_EXISTING_B");
+        assert!(!new_c.exists());
+
+        // 3. Newly created nested `out_dir` cleanup removes staging dir + empty newly created ancestors,
+        //    and is a strict no-op when staging was never initialized (`None`).
+        let nested_root = out_dir.join("brand_new_a");
+        let nested_leaf = nested_root.join("brand_new_b");
+        let created_ancestors = vec![nested_leaf.clone(), nested_root.clone()];
+        let mut sg_new = Some(XyzExportStagingGuard::create_in(&nested_leaf).unwrap());
+        let staged_file = sg_new.as_ref().unwrap().stage_dir().join("staged.bin");
+        fs::write(&staged_file, b"TEMP_STAGED_DATA").unwrap();
+        cleanup_xyz_uncommitted_export(&mut sg_new, &created_ancestors);
+        assert!(sg_new.is_none());
+        assert!(!nested_leaf.exists());
+        assert!(!nested_root.exists());
+
+        let pre_existing_dir = out_dir.join("untouched_dir");
+        fs::create_dir_all(&pre_existing_dir).unwrap();
+        let mut no_sg: Option<XyzExportStagingGuard> = None;
+        cleanup_xyz_uncommitted_export(&mut no_sg, &[pre_existing_dir.clone()]);
+        assert!(pre_existing_dir.is_dir());
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

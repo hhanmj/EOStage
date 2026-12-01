@@ -3322,7 +3322,24 @@ impl CreatedDirRollbackGuard {
 impl Drop for CreatedDirRollbackGuard {
     fn drop(&mut self) {
         for d in &self.0 {
-            let _ = fs::remove_dir(d);
+            #[cfg(unix)]
+            if let Some(dname) = d.file_name() {
+                let parent = d
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                if let Ok(pfd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, None) {
+                    let _ = unix_dir_io::unlinkat_anchored_flags(
+                        pfd.as_raw_fd(),
+                        dname,
+                        libc::AT_REMOVEDIR,
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_dir(d);
+            }
         }
     }
 }
@@ -4477,6 +4494,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
         // BEFORE creating output directory/files so FIFOs, symlinks, and corrupt headers cannot stall or hijack paths.
         let vsi_from_mem =
             *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_get_mem_buf =
+            *runtime.gdal_symbol::<VsiGetMemFileBuffer>(b"VSIGetMemFileBuffer\0")?;
         let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
         let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
         let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
@@ -4550,6 +4569,17 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
         }
 
         let out_bands: c_int = if has_alpha { 4 } else { 3 };
+        const MAX_VSIMEM_MOSAIC_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+        let uncompressed_bytes = u64::try_from(out_w)
+            .ok()
+            .and_then(|w| w.checked_mul(u64::try_from(out_h).ok()?))
+            .and_then(|px| px.checked_mul(u64::try_from(out_bands).ok()?));
+        if uncompressed_bytes.is_none_or(|b| b > MAX_VSIMEM_MOSAIC_UNCOMPRESSED_BYTES) {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "拼接栅格未压缩尺寸超过内存安全上限 (1 GiB)",
+            ));
+        }
         let mut compression_adjusted_for_alpha = false;
         let effective_comp_label = if has_alpha && requested_comp_label == "JPEG" {
             effective_comp = Some("COMPRESS=DEFLATE");
@@ -4559,38 +4589,38 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
             requested_comp_label
         };
 
-        // Create output parent dir ONLY after all driver/capability/readability validations succeed,
-        // and clean up all newly created empty ancestor directories on any error before publishing.
-        let parent_dir = output_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut created_dir_guard = CreatedDirRollbackGuard::arm_for(parent_dir)?;
-
-        let mut staging_dir = TileStagingDirGuard::create_in(parent_dir, "mosaic_stage")?;
-        // Verify the pinned staging dir FD matches its path identity (and any caller-pinned parent FD) before GDAL writes.
-        staging_dir.verify_pinned_identity()?;
-        #[cfg(unix)]
-        if let Some((exp_dev, exp_ino)) = expected_parent_dev_ino {
-            let st = unix_dir_io::fstat_fd(staging_dir.parent_fd.as_raw_fd()).map_err(|_| {
+        // Construct ALL GDAL mosaic datasets strictly inside GDAL `/vsimem/` so GDAL never
+        // creates or writes files via untrusted pathname strings on disk.
+        let mosaic_seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut vsi_path_guards: Vec<VsiMemPathGuard> = Vec::new();
+        let mut alloc_vsi_path = |suffix: &str| -> Result<CString, NativeGisError> {
+            let p = format!("/vsimem/eostage_mosaic_{pid}_{mosaic_seq}_{suffix}");
+            let vsi_c = CString::new(p.clone()).map_err(|_| {
                 error(
                     NativeGisErrorCode::DemReprojectionFailed,
-                    "输出父目录状态失效",
+                    "拼接内存路径编码无效",
                 )
             })?;
-            if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
-                return Err(error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    "输出父目录在暂存前被替换，拒绝写入",
-                ));
+            vsi_path_guards.push(VsiMemPathGuard {
+                vsi_c: vsi_c.clone(),
+                unlink_fn: vsi_unlink,
+            });
+            if let Ok(aux_c) = CString::new(format!("{p}.aux.xml")) {
+                vsi_path_guards.push(VsiMemPathGuard {
+                    vsi_c: aux_c,
+                    unlink_fn: vsi_unlink,
+                });
             }
-        }
-        let staging_gtiff_path = staging_dir.path().join("mosaic_staging.tif");
-        let staging_c = c_path(
-            &staging_gtiff_path,
-            NativeGisErrorCode::DemReprojectionFailed,
-            "拼接临时路径编码无效",
-        )?;
+            if let Ok(ovr_c) = CString::new(format!("{p}.ovr")) {
+                vsi_path_guards.push(VsiMemPathGuard {
+                    vsi_c: ovr_c,
+                    unlink_fn: vsi_unlink,
+                });
+            }
+            Ok(vsi_c)
+        };
+        let base_vsi_c = alloc_vsi_path("base.tif")?;
 
         let mut opt_cstrings: Vec<CString> = vec![CString::new("BIGTIFF=IF_SAFER").unwrap()];
         if out_bands == 4 {
@@ -4614,7 +4644,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
 
         let out_ds = create(
             driver,
-            staging_c.as_ptr(),
+            base_vsi_c.as_ptr(),
             out_w,
             out_h,
             out_bands,
@@ -4713,14 +4743,19 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
         }
 
         let mut jpeg_alpha_flattened = false;
+        let mut cog_vsi_c_opt: Option<CString> = None;
+        let mut extra_vsi_info: Option<(
+            &'static str,
+            CString,
+            Option<(CString, CString)>,
+            PathBuf,
+            Option<&'static str>,
+            String,
+        )> = None;
+
         if let Some(cog_drv) = cog_driver {
             let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
-            let cog_staged_path = staging_dir.path().join("mosaic_cog.tif");
-            let cog_staged_c = c_path(
-                &cog_staged_path,
-                NativeGisErrorCode::DemReprojectionFailed,
-                "COG 暂存路径编码无效",
-            )?;
+            let cog_vsi_c = alloc_vsi_path("cog.tif")?;
             let cog_comp = format!("COMPRESS={effective_comp_label}");
             let cog_cstrings = [
                 CString::new(cog_comp).unwrap(),
@@ -4737,7 +4772,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
             ];
             let cog_ds = create_copy(
                 cog_drv,
-                cog_staged_c.as_ptr(),
+                cog_vsi_c.as_ptr(),
                 out_guard.raw(),
                 0,
                 cog_ptrs.as_ptr(),
@@ -4756,15 +4791,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
             let cog_guard = GdalDatasetGuard::new(cog_ds, close);
             flush(cog_guard.raw());
             drop(cog_guard);
-            publish_file_batch_atomically(
-                &[(cog_staged_path, output_path.to_path_buf())],
-                &mut staging_dir,
-                &protected_sources,
-            )?;
-            created_dir_guard.disarm();
+            cog_vsi_c_opt = Some(cog_vsi_c);
             pyramids_built = true;
         } else {
-            // Build internal multi-scale pyramid overviews (2x, 4x, 8x, 16x) if requested
+            // Build internal multi-scale pyramid overviews (2x, 4x, 8x, 16x) in `/vsimem/` if requested.
             if build_pyramids && stitched_count > 0 {
                 if let Ok(build_ovr) =
                     runtime.gdal_symbol::<GdalBuildOverviews>(b"GDALBuildOverviews\0")
@@ -4788,29 +4818,26 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 }
             }
 
-            // Export additional format (PNG / JPEG / ENVI) inside isolated staging dir BEFORE publishing
-            let staged_extra_info = if let Some((copy_drv, drv_str, extra_path, world_ext_opt)) =
-                extra_target
-            {
+            // Export additional format (PNG / JPEG / ENVI) inside `/vsimem/` BEFORE touching disk.
+            if let Some((copy_drv, drv_str, extra_path, world_ext_opt)) = extra_target {
                 let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
                 let ext_str = extra_path
                     .extension()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("dat");
-                let extra_staged_path = staging_dir.path().join(format!("mosaic_extra.{ext_str}"));
-                let extra_staged_c = c_path(
-                    &extra_staged_path,
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    "附加导出格式路径无效",
-                )?;
+                    .unwrap_or("dat")
+                    .to_owned();
+                let extra_vsi_c = alloc_vsi_path(&format!("extra.{ext_str}"))?;
+                let envi_hdr_cstrings = if drv_str == "ENVI" {
+                    let hdr_a = alloc_vsi_path("extra.hdr")?;
+                    let hdr_b = alloc_vsi_path(&format!("extra.{ext_str}.hdr"))?;
+                    Some((hdr_a, hdr_b))
+                } else {
+                    None
+                };
+
                 let mut _rgb_staging_guard_opt: Option<GdalDatasetGuard> = None;
                 let source_for_copy = if out_bands == 4 && drv_str == "JPEG" {
-                    let jpeg_staging_path = staging_dir.path().join("jpeg_rgb_staging.tif");
-                    let jpeg_staging_c = c_path(
-                        &jpeg_staging_path,
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        "JPEG 临时 RGB 路径无效",
-                    )?;
+                    let rgb_vsi_c = alloc_vsi_path("jpeg_rgb.tif")?;
                     let rgb_opts = [
                         CString::new("BIGTIFF=IF_SAFER").unwrap(),
                         CString::new("TILED=YES").unwrap(),
@@ -4819,7 +4846,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                         [rgb_opts[0].as_ptr(), rgb_opts[1].as_ptr(), std::ptr::null()];
                     let rgb_ds = create(
                         driver,
-                        jpeg_staging_c.as_ptr(),
+                        rgb_vsi_c.as_ptr(),
                         out_w,
                         out_h,
                         3,
@@ -4985,7 +5012,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
 
                 let copy_ds = create_copy(
                     copy_drv,
-                    extra_staged_c.as_ptr(),
+                    extra_vsi_c.as_ptr(),
                     source_for_copy,
                     0,
                     std::ptr::null(),
@@ -5006,28 +5033,157 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 flush(copy_guard.raw());
                 drop(copy_guard);
                 drop(_rgb_staging_guard_opt);
-                Some((drv_str, extra_staged_path, extra_path, world_ext_opt))
-            } else {
-                None
+                extra_vsi_info = Some((
+                    drv_str,
+                    extra_vsi_c,
+                    envi_hdr_cstrings,
+                    extra_path,
+                    world_ext_opt,
+                    ext_str,
+                ));
+            }
+            drop(out_guard);
+        }
+
+        // All GDAL raster creation/encoding succeeded inside `/vsimem/`; now create the isolated
+        // staging directory and flush `/vsimem/` buffers via `openat_exclusive_write` + `publish_file_batch_atomically`.
+        let parent_dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut created_dir_guard = CreatedDirRollbackGuard::arm_for(parent_dir)?;
+        let mut staging_dir = TileStagingDirGuard::create_in(parent_dir, "mosaic_stage")?;
+        staging_dir.verify_pinned_identity()?;
+        #[cfg(unix)]
+        if let Some((exp_dev, exp_ino)) = expected_parent_dev_ino {
+            let st = unix_dir_io::fstat_fd(staging_dir.parent_fd.as_raw_fd()).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "输出父目录状态失效",
+                )
+            })?;
+            if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "输出父目录在暂存前被替换，拒绝写入",
+                ));
+            }
+        }
+
+        let write_staged_bytes =
+            |staged_name: &str, body: &[u8], err_prefix: &str| -> Result<PathBuf, NativeGisError> {
+                use std::io::Write;
+                let staged_path = staging_dir.path().join(staged_name);
+                let mut f = {
+                    #[cfg(unix)]
+                    {
+                        unix_dir_io::openat_exclusive_write(
+                            staging_dir.dir_fd_raw(),
+                            OsStr::new(staged_name),
+                        )
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&staged_path)
+                    }
+                }
+                .map_err(|e| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        format!("{err_prefix}: {e}"),
+                    )
+                })?;
+                f.write_all(body).and_then(|_| f.sync_all()).map_err(|e| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        format!("{err_prefix}: {e}"),
+                    )
+                })?;
+                Ok(staged_path)
             };
 
-            drop(out_guard);
-            let mut publish_batch: Vec<(PathBuf, PathBuf)> =
-                vec![(staging_gtiff_path, output_path.to_path_buf())];
+        let read_vsimem_slice = |vsi_c: &CString| -> Option<&[u8]> {
+            let mut len: u64 = 0;
+            let ptr = vsi_get_mem_buf(vsi_c.as_ptr(), &mut len, 0);
+            if ptr.is_null() || len == 0 {
+                return None;
+            }
+            usize::try_from(len)
+                .ok()
+                .map(|n| std::slice::from_raw_parts(ptr, n))
+        };
 
-            if let Some((drv_str, extra_staged_path, extra_path, world_ext_opt)) = staged_extra_info
+        let mut publish_batch: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let published_main_bytes: u64;
+        if let Some(ref cog_vsi_c) = cog_vsi_c_opt {
+            let cog_slice = read_vsimem_slice(cog_vsi_c).ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "无法读取 COG 内存输出缓冲区",
+                )
+            })?;
+            published_main_bytes = cog_slice.len() as u64;
+            let cog_staged_path =
+                write_staged_bytes("mosaic_cog.tif", cog_slice, "无法写入 COG 暂存文件")?;
+            publish_batch.push((cog_staged_path, output_path.to_path_buf()));
+        } else {
+            let base_slice = read_vsimem_slice(&base_vsi_c).ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "无法读取拼接 GeoTIFF 内存输出缓冲区",
+                )
+            })?;
+            published_main_bytes = base_slice.len() as u64;
+            let staging_gtiff_path = write_staged_bytes(
+                "mosaic_staging.tif",
+                base_slice,
+                "无法写入 GeoTIFF 暂存文件",
+            )?;
+            publish_batch.push((staging_gtiff_path, output_path.to_path_buf()));
+
+            if let Some((
+                drv_str,
+                ref extra_vsi_c,
+                ref envi_hdr_cstrings,
+                extra_path,
+                world_ext_opt,
+                ref ext_str,
+            )) = extra_vsi_info
             {
-                publish_batch.push((extra_staged_path.clone(), extra_path.clone()));
+                let extra_slice = read_vsimem_slice(extra_vsi_c).ok_or_else(|| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "无法读取附加导出格式内存缓冲区",
+                    )
+                })?;
+                let extra_name = format!("mosaic_extra.{ext_str}");
+                let extra_staged_path =
+                    write_staged_bytes(&extra_name, extra_slice, "无法写入附加导出暂存文件")?;
+                publish_batch.push((extra_staged_path, extra_path.clone()));
+
                 if drv_str == "ENVI" {
-                    let staged_hdr = extra_staged_path.with_extension("hdr");
-                    if !staged_hdr.is_file() {
-                        return Err(error(
-                            NativeGisErrorCode::DemReprojectionFailed,
-                            "ENVI 导出缺少 .hdr 头文件，拒绝发布",
-                        ));
-                    }
-                    publish_batch.push((staged_hdr, extra_path.with_extension("hdr")));
+                    let hdr_slice = envi_hdr_cstrings
+                        .as_ref()
+                        .and_then(|(hdr_a, hdr_b)| {
+                            read_vsimem_slice(hdr_a).or_else(|| read_vsimem_slice(hdr_b))
+                        })
+                        .ok_or_else(|| {
+                            error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "ENVI 导出缺少 .hdr 头文件，拒绝发布",
+                            )
+                        })?;
+                    let hdr_staged_path = write_staged_bytes(
+                        "mosaic_extra.hdr",
+                        hdr_slice,
+                        "无法写入 ENVI .hdr 头文件",
+                    )?;
+                    publish_batch.push((hdr_staged_path, extra_path.with_extension("hdr")));
                 }
+
                 if let Some(w_ext) = world_ext_opt {
                     let ul_x = tf[0] + tf[1] * 0.5;
                     let ul_y = tf[3] + tf[5] * 0.5;
@@ -5036,52 +5192,13 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                         tf[1], tf[5], ul_x, ul_y
                     );
                     let w_name = format!("mosaic_extra.{w_ext}");
-                    let staged_w = staging_dir.path().join(&w_name);
-                    let staged_prj = staging_dir.path().join("mosaic_extra.prj");
-                    let write_staged_text =
-                        |#[cfg_attr(not(unix), allow(unused_variables))] name: &str,
-                         #[cfg_attr(unix, allow(unused_variables))] path: &Path,
-                         body: &[u8],
-                         err_prefix: &str| {
-                            use std::io::Write;
-                            let mut f = {
-                                #[cfg(unix)]
-                                {
-                                    unix_dir_io::openat_exclusive_write(
-                                        staging_dir.dir_fd_raw(),
-                                        OsStr::new(name),
-                                    )
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    fs::OpenOptions::new()
-                                        .write(true)
-                                        .create_new(true)
-                                        .open(path)
-                                }
-                            }
-                            .map_err(|e| {
-                                error(
-                                    NativeGisErrorCode::DemReprojectionFailed,
-                                    format!("{err_prefix}: {e}"),
-                                )
-                            })?;
-                            f.write_all(body).and_then(|_| f.sync_all()).map_err(|e| {
-                                error(
-                                    NativeGisErrorCode::DemReprojectionFailed,
-                                    format!("{err_prefix}: {e}"),
-                                )
-                            })
-                        };
-                    write_staged_text(
+                    let staged_w = write_staged_bytes(
                         &w_name,
-                        &staged_w,
                         w_content.as_bytes(),
                         "无法写入世界坐标系文件",
                     )?;
-                    write_staged_text(
+                    let staged_prj = write_staged_bytes(
                         "mosaic_extra.prj",
-                        &staged_prj,
                         projection_wkt.as_bytes(),
                         "无法写入投影定义文件",
                     )?;
@@ -5090,31 +5207,30 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored(
                 }
                 exported_extra_path = Some(extra_path.to_string_lossy().to_string());
             }
-
-            #[cfg(unix)]
-            if let Some((exp_dev, exp_ino)) = expected_parent_dev_ino {
-                let st =
-                    unix_dir_io::fstat_fd(staging_dir.parent_fd.as_raw_fd()).map_err(|_| {
-                        error(
-                            NativeGisErrorCode::DemReprojectionFailed,
-                            "输出父目录状态失效",
-                        )
-                    })?;
-                if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        "输出父目录在发布前被替换，拒绝发布",
-                    ));
-                }
-            }
-            publish_file_batch_atomically(&publish_batch, &mut staging_dir, &protected_sources)?;
-            created_dir_guard.disarm();
         }
 
-        let bytes = open_file_readonly_nofollow_capped(output_path, None)
-            .and_then(|f| f.metadata().ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // Release `/vsimem/` buffers before atomic disk publish once staged copies are synced.
+        drop(vsi_path_guards);
+
+        #[cfg(unix)]
+        if let Some((exp_dev, exp_ino)) = expected_parent_dev_ino {
+            let st = unix_dir_io::fstat_fd(staging_dir.parent_fd.as_raw_fd()).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "输出父目录状态失效",
+                )
+            })?;
+            if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "输出父目录在发布前被替换，拒绝发布",
+                ));
+            }
+        }
+        publish_file_batch_atomically(&publish_batch, &mut staging_dir, &protected_sources)?;
+        created_dir_guard.disarm();
+
+        let bytes = published_main_bytes;
         let exported_path_final = exported_extra_path
             .clone()
             .unwrap_or_else(|| output_path.to_string_lossy().to_string());
@@ -5847,6 +5963,256 @@ pub(crate) fn verify_xyz_tile_decodable(
         return Ok(false);
     };
     verify_xyz_tile_decodable_bytes(runtime, &buf)
+}
+
+/// Transcode an arbitrary GDAL-decodable XYZ tile payload (JPEG, WebP, PNG, TIFF, etc.)
+/// into a canonical PNG byte stream strictly inside `/vsimem/` without touching disk.
+pub(crate) fn transcode_xyz_tile_to_png_bytes(
+    runtime: &NativeGisRuntime,
+    bytes: &[u8],
+) -> Result<Vec<u8>, NativeGisError> {
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_VERIFY_TILE_BYTES {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "瓦片载荷为空或超过转码大小上限",
+        ));
+    }
+    let _proj_context = runtime.create_proj_context()?;
+    let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let src_ext = sniff_vsimem_tile_ext(bytes);
+    let src_vsi_c = CString::new(format!(
+        "/vsimem/eostage_transcode_src_{pid}_{seq}.{src_ext}"
+    ))
+    .map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "内部内存转码源路径编码无效",
+        )
+    })?;
+    let mut owned_src = bytes.to_vec();
+
+    unsafe {
+        let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
+        let vsi_from_mem =
+            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_get_mem_buf =
+            *runtime.gdal_symbol::<VsiGetMemFileBuffer>(b"VSIGetMemFileBuffer\0")?;
+        let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+        let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let get_driver = *runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;
+        let create = *runtime.gdal_symbol::<GdalCreate>(b"GDALCreate\0")?;
+        let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
+        let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
+        let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
+        let flush = *runtime.gdal_symbol::<GdalFlushCache>(b"GDALFlushCache\0")?;
+        let tile_ops = TileGdalOps::load(runtime)?;
+
+        let src_fp = vsi_from_mem(
+            src_vsi_c.as_ptr(),
+            owned_src.as_mut_ptr(),
+            owned_src.len() as u64,
+            0,
+        );
+        if src_fp.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "无法挂载待转码瓦片内存缓冲区",
+            ));
+        }
+        let _ = vsi_close(src_fp);
+        let src_vsi_guard = VsiMemBufferGuard {
+            vsi_c: src_vsi_c,
+            unlink_fn: vsi_unlink,
+            _buf: owned_src,
+        };
+
+        let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
+        let allowed_driver_ptrs = [
+            allowed_driver_names[0].as_ptr(),
+            allowed_driver_names[1].as_ptr(),
+            allowed_driver_names[2].as_ptr(),
+            allowed_driver_names[3].as_ptr(),
+            allowed_driver_names[4].as_ptr(),
+            std::ptr::null(),
+        ];
+        let src_ds = open(
+            src_vsi_guard.vsi_c.as_ptr(),
+            GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+            allowed_driver_ptrs.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        if src_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "无法解码待转码瓦片为有效栅格",
+            ));
+        }
+        let src_guard = GdalDatasetGuard::new(src_ds, close);
+        let raw_w = get_x(src_guard.raw());
+        let raw_h = get_y(src_guard.raw());
+        let bands = (tile_ops.get_count)(src_guard.raw());
+        let pixel_count = (raw_w.max(0) as u64).saturating_mul(raw_h.max(0) as u64);
+        if raw_w <= 0 || raw_h <= 0 || bands < 1 || pixel_count == 0 || pixel_count > 16_777_216 {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "待转码瓦片尺寸或波段异常",
+            ));
+        }
+        let need_alpha = dataset_has_alpha(&tile_ops, src_guard.raw());
+        let decoded = decode_gdal_dataset_rgba(
+            &tile_ops,
+            src_guard.raw(),
+            0,
+            0,
+            raw_w,
+            raw_h,
+            raw_w,
+            raw_h,
+            need_alpha,
+        )
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "待转码瓦片像素读取失败",
+            )
+        })?;
+        drop(src_guard);
+        drop(src_vsi_guard);
+
+        let mid_vsi_c = CString::new(format!("/vsimem/eostage_transcode_mid_{pid}_{seq}.tif"))
+            .map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "内部转码中间路径编码无效",
+                )
+            })?;
+        let mid_vsi_guard = VsiMemPathGuard {
+            vsi_c: mid_vsi_c,
+            unlink_fn: vsi_unlink,
+        };
+        let gtiff_name = CString::new("GTiff").expect("static GDAL driver");
+        let gtiff_drv = get_driver(gtiff_name.as_ptr());
+        if gtiff_drv.is_null() {
+            return Err(error(
+                NativeGisErrorCode::GisDriverUnavailable,
+                "GTiff 驱动不可用，无法执行瓦片转码",
+            ));
+        }
+        let out_bands = decoded.len() as c_int;
+        let alpha_opt = CString::new("ALPHA=YES").unwrap();
+        let tmp_opts = [alpha_opt.as_ptr(), std::ptr::null()];
+        let mid_ds = create(
+            gtiff_drv,
+            mid_vsi_guard.vsi_c.as_ptr(),
+            raw_w,
+            raw_h,
+            out_bands,
+            GDAL_BYTE,
+            if out_bands == 4 {
+                tmp_opts.as_ptr()
+            } else {
+                std::ptr::null()
+            },
+        );
+        if mid_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "创建瓦片转码中间数据集失败",
+            ));
+        }
+        let mid_guard = GdalDatasetGuard::new(mid_ds, close);
+        set_mosaic_band_color_interps(&tile_ops, mid_guard.raw(), out_bands);
+        for (idx, mut buf) in decoded.into_iter().enumerate() {
+            let db = (tile_ops.get_band)(mid_guard.raw(), (idx + 1) as c_int);
+            if db.is_null()
+                || (tile_ops.raster_io)(
+                    db,
+                    GDAL_WRITE,
+                    0,
+                    0,
+                    raw_w,
+                    raw_h,
+                    buf.as_mut_ptr().cast(),
+                    raw_w,
+                    raw_h,
+                    GDAL_BYTE,
+                    0,
+                    0,
+                ) != 0
+            {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "写入瓦片转码中间像素失败",
+                ));
+            }
+        }
+        flush(mid_guard.raw());
+
+        let out_vsi_str = format!("/vsimem/eostage_transcode_out_{pid}_{seq}.png");
+        let out_vsi_c = CString::new(out_vsi_str.clone()).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "内部 PNG 转码输出路径编码无效",
+            )
+        })?;
+        let _out_aux_guard = VsiMemPathGuard {
+            vsi_c: CString::new(format!("{out_vsi_str}.aux.xml")).unwrap(),
+            unlink_fn: vsi_unlink,
+        };
+        let out_vsi_guard = VsiMemPathGuard {
+            vsi_c: out_vsi_c,
+            unlink_fn: vsi_unlink,
+        };
+        let png_name = CString::new("PNG").expect("static GDAL driver");
+        let png_drv = get_driver(png_name.as_ptr());
+        if png_drv.is_null() {
+            return Err(error(
+                NativeGisErrorCode::GisDriverUnavailable,
+                "PNG 驱动不可用，无法统一 MBTiles 瓦片格式",
+            ));
+        }
+        let copy_ds = create_copy(
+            png_drv,
+            out_vsi_guard.vsi_c.as_ptr(),
+            mid_guard.raw(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if copy_ds.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "GDAL PNG 转码生成失败",
+            ));
+        }
+        let copy_guard = GdalDatasetGuard::new(copy_ds, close);
+        flush(copy_guard.raw());
+        drop(copy_guard);
+        drop(mid_guard);
+        drop(mid_vsi_guard);
+
+        let mut out_len: u64 = 0;
+        let ptr = vsi_get_mem_buf(out_vsi_guard.vsi_c.as_ptr(), &mut out_len, 0);
+        if ptr.is_null() || out_len < 8 || out_len > MAX_VERIFY_TILE_BYTES {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "PNG 转码输出缓冲区无效或超出限制",
+            ));
+        }
+        let out_bytes = std::slice::from_raw_parts(ptr, out_len as usize).to_vec();
+        if !out_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "PNG 转码输出签名校验失败",
+            ));
+        }
+        Ok(out_bytes)
+    }
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
@@ -8580,5 +8946,81 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn transcode_xyz_tile_to_png_bytes_converts_jpeg_and_rejects_corrupt_input() {
+        let runtime = require_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "insar-gis-transcode-png-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut rgb_px = vec![0u8; 256 * 256 * 3];
+        for px in rgb_px.chunks_exact_mut(3) {
+            px[0] = 42;
+            px[1] = 128;
+            px[2] = 210;
+        }
+        let src_png = dir.join("src.png");
+        fs::write(
+            &src_png,
+            encode_test_png_custom(256, 256, 2, None, None, &rgb_px),
+        )
+        .unwrap();
+        let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],PARAMETER["scale_factor",1],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let gt = [13_050_000.0, 10.0, 0.0, 3_750_000.0, 0.0, -10.0];
+        let out_tif = dir.join("tmp.tif");
+        let jpg_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, src_png)],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &out_tif,
+            "DEFLATE",
+            false,
+            "jpg",
+        )
+        .expect("build sample jpeg tile");
+        let jpg_bytes = fs::read(jpg_res["exported_extra_path"].as_str().unwrap()).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // Also verify ENVI export via /vsimem/ produces both .bin and .hdr on publish.
+        let envi_tif = dir.join("tmp_envi.tif");
+        let envi_res = stitch_xyz_tiles_to_geotiff(
+            &runtime,
+            &[(0, 0, dir.join("src.png"))],
+            0,
+            0,
+            0,
+            0,
+            gt,
+            wkt,
+            &envi_tif,
+            "DEFLATE",
+            false,
+            "envi",
+        )
+        .expect("stitch envi format via /vsimem/");
+        let envi_bin = PathBuf::from(envi_res["exported_extra_path"].as_str().unwrap());
+        assert!(envi_bin.is_file());
+        assert!(envi_bin.with_extension("hdr").is_file());
+
+        let transcoded =
+            transcode_xyz_tile_to_png_bytes(&runtime, &jpg_bytes).expect("JPEG -> PNG transcode");
+        assert!(transcoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(verify_xyz_tile_decodable_bytes(&runtime, &transcoded).unwrap());
+
+        assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"").is_err());
+        assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"\x89PNG\r\n\x1a\ncorrupt").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
