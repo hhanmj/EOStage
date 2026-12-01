@@ -3530,6 +3530,137 @@ mod unix_dir_io {
     }
 }
 
+#[cfg(not(unix))]
+fn dir_publish_lock_key_for_path(dir: &Path) -> Result<String, NativeGisError> {
+    let canon = fs::canonicalize(dir).map_err(|e| {
+        error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format!("无法解析目标输出目录路径 ({}): {e}", dir.display()),
+        )
+    })?;
+    let mut normalized = canon.to_string_lossy().to_lowercase();
+    while normalized.len() > 3 && (normalized.ends_with('\\') || normalized.ends_with('/')) {
+        normalized.pop();
+    }
+    let digest: [u8; 32] = Sha256::digest(normalized.as_bytes()).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("Local\\EOStage_DirPublishLock_{hex}"))
+}
+
+#[cfg(not(unix))]
+pub struct NonUnixDirPublishLockGuard {
+    #[cfg(windows)]
+    handles: Vec<*mut c_void>,
+    #[cfg(not(windows))]
+    guards: Vec<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(all(not(unix), windows))]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *mut c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
+#[cfg(all(not(unix), not(windows)))]
+static NON_UNIX_DIR_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, &'static std::sync::Mutex<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(not(unix))]
+impl NonUnixDirPublishLockGuard {
+    pub fn lock_exclusive(dirs: &[&Path]) -> Result<Self, NativeGisError> {
+        let mut keys = std::collections::BTreeSet::new();
+        for dir in dirs {
+            keys.insert(dir_publish_lock_key_for_path(dir)?);
+        }
+        #[cfg(windows)]
+        {
+            const INFINITE: u32 = 0xFFFF_FFFF;
+            const WAIT_OBJECT_0: u32 = 0x0000_0000;
+            const WAIT_ABANDONED: u32 = 0x0000_0080;
+            let mut guard = Self {
+                handles: Vec::with_capacity(keys.len()),
+            };
+            for key in keys {
+                let wide: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+                let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
+                if handle.is_null() {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "无法创建目标输出目录互斥锁",
+                    ));
+                }
+                let wait_rc = unsafe { WaitForSingleObject(handle, INFINITE) };
+                if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "等待目标输出目录发布锁失败",
+                    ));
+                }
+                guard.handles.push(handle);
+            }
+            Ok(guard)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut locks: Vec<&'static std::sync::Mutex<()>> = Vec::with_capacity(keys.len());
+            {
+                let mut map = NON_UNIX_DIR_LOCKS.lock().map_err(|_| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出目录发布锁状态异常",
+                    )
+                })?;
+                for key in keys {
+                    let m = *map
+                        .entry(key)
+                        .or_insert_with(|| Box::leak(Box::new(std::sync::Mutex::new(()))));
+                    locks.push(m);
+                }
+            }
+            let mut guards = Vec::with_capacity(locks.len());
+            for m in locks {
+                guards.push(m.lock().map_err(|_| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出目录发布锁已被污染",
+                    )
+                })?);
+            }
+            Ok(Self { guards })
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for NonUnixDirPublishLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            for handle in self.handles.drain(..).rev() {
+                unsafe {
+                    let _ = ReleaseMutex(handle);
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            while self.guards.pop().is_some() {}
+        }
+    }
+}
+
 struct TileStagingDirGuard {
     dir: PathBuf,
     preserve: bool,
@@ -4521,6 +4652,18 @@ fn publish_file_batch_atomically_impl(
                 "无法锁定目标输出目录，请稍后重试",
             )
         })?
+    };
+    #[cfg(not(unix))]
+    let _dir_lock = {
+        let parents: Vec<&Path> = entries
+            .iter()
+            .map(|(_, dst)| {
+                dst.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            })
+            .collect();
+        NonUnixDirPublishLockGuard::lock_exclusive(&parents)?
     };
 
     // Hold backup file names inside `staging_dir` so rollback uses anchored moves without string path joins.

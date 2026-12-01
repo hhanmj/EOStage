@@ -34,6 +34,8 @@ pub use optical_clip::{
     OpticalSceneFailureRecord, OpticalSceneInput, OpticalSourceKind, TestGeoTiffReadU16,
     OPTICAL_MOSAIC_MAX_SCENES,
 };
+#[cfg(not(unix))]
+pub use stream_ops::NonUnixDirPublishLockGuard;
 pub use stream_ops::{
     authorize_loopback_bridge_prefix, encode_rgba_png_bytes, normalize_gdal_source_string,
     warp_gcj02_tiles_to_wgs84_tile_rgba, AuthorizedLoopbackBridgeGuard,

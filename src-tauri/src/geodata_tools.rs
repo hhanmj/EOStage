@@ -6990,14 +6990,15 @@ impl XyzExportStagingGuard {
         stage_dir: &Path,
         out_dir: &Path,
         registry_path: Option<&Path>,
-    ) {
-        if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
-            state.active_dirs.remove(stage_dir);
-            if let Some(rp) = registry_path {
-                let _ = sync_registry_state_locked(&mut state, rp, Some(out_dir), true);
-            } else {
-                let _ = reconcile_in_memory_only_locked(&mut state, Some(out_dir));
-            }
+    ) -> Result<(), String> {
+        let mut state = XYZ_GLOBAL_QUOTA_STATE
+            .lock()
+            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
+        state.active_dirs.remove(stage_dir);
+        if let Some(rp) = registry_path {
+            sync_registry_state_locked(&mut state, rp, Some(out_dir), true).map(|_| ())
+        } else {
+            reconcile_in_memory_only_locked(&mut state, Some(out_dir)).map(|_| ())
         }
     }
 
@@ -7038,12 +7039,20 @@ impl XyzExportStagingGuard {
                                 });
                             }
                             Err(e) => {
-                                let _ = unix_dir_io::unlinkat_anchored_flags(
-                                    out_dir_fd.as_raw_fd(),
-                                    cand_os,
-                                    libc::AT_REMOVEDIR,
-                                );
-                                Self::unregister_active_stage(&stage_dir, registry_path);
+                                let rmdir_ok = matches!(
+                                    unix_dir_io::unlinkat_anchored_flags(
+                                        out_dir_fd.as_raw_fd(),
+                                        cand_os,
+                                        libc::AT_REMOVEDIR,
+                                    ),
+                                    Ok(())
+                                ) || std::io::Error::last_os_error().kind()
+                                    == std::io::ErrorKind::NotFound;
+                                if rmdir_ok {
+                                    Self::unregister_active_stage(&stage_dir, registry_path);
+                                } else {
+                                    let _ = register_xyz_recovery_dir(&stage_dir, registry_path);
+                                }
                                 return Err(format!("XYZ_STAGE: OPEN_STAGE_DIR_FAILED: {e}"));
                             }
                         }
@@ -7053,7 +7062,7 @@ impl XyzExportStagingGuard {
                             &stage_dir,
                             out_dir,
                             registry_path,
-                        );
+                        )?;
                         continue;
                     }
                     Err(e) => {
@@ -7090,7 +7099,7 @@ impl XyzExportStagingGuard {
                             &stage_dir,
                             out_dir,
                             registry_path,
-                        );
+                        )?;
                         continue;
                     }
                     Err(e) => {
@@ -7162,23 +7171,48 @@ impl Drop for XyzExportStagingGuard {
             let _ =
                 register_xyz_recovery_dir(&self.stage_dir, self.recovery_registry_path.as_deref());
         } else {
-            Self::unregister_active_stage(&self.stage_dir, self.recovery_registry_path.as_deref());
-            #[cfg(unix)]
-            {
-                use std::os::unix::io::AsRawFd;
-                if let Some(sfd) = self.stage_dir_fd.take() {
-                    let _ = unix_dir_io::remove_dir_contents_anchored(sfd.as_raw_fd());
-                    drop(sfd);
+            let cleanup_ok = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let contents_ok = if let Some(sfd) = self.stage_dir_fd.take() {
+                        let ok = match unix_dir_io::remove_dir_contents_anchored(sfd.as_raw_fd()) {
+                            Ok(()) => true,
+                            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                        };
+                        drop(sfd);
+                        ok
+                    } else {
+                        true
+                    };
+                    let dir_ok = match unix_dir_io::unlinkat_anchored_flags(
+                        self.out_dir_fd.as_raw_fd(),
+                        &self.stage_name,
+                        libc::AT_REMOVEDIR,
+                    ) {
+                        Ok(()) => true,
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    };
+                    contents_ok && dir_ok
                 }
-                let _ = unix_dir_io::unlinkat_anchored_flags(
-                    self.out_dir_fd.as_raw_fd(),
-                    &self.stage_name,
-                    libc::AT_REMOVEDIR,
+                #[cfg(not(unix))]
+                {
+                    match fs::remove_dir_all(&self.stage_dir) {
+                        Ok(()) => true,
+                        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                    }
+                }
+            };
+            if cleanup_ok {
+                Self::unregister_active_stage(
+                    &self.stage_dir,
+                    self.recovery_registry_path.as_deref(),
                 );
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = fs::remove_dir_all(&self.stage_dir);
+            } else {
+                let _ = register_xyz_recovery_dir(
+                    &self.stage_dir,
+                    self.recovery_registry_path.as_deref(),
+                );
             }
         }
     }
@@ -7247,6 +7281,10 @@ fn publish_xyz_staged_batch_atomically(
     #[cfg(unix)]
     let _dir_lock = unix_dir_io::DirFlockGuard::lock_exclusive(&[dst_fd])
         .map_err(|e| format!("XYZ_COMMIT: DIR_LOCK_FAILED: {e}"))?;
+    #[cfg(not(unix))]
+    let _dir_lock =
+        insar_gis::NonUnixDirPublishLockGuard::lock_exclusive(&[staging.out_dir.as_path()])
+            .map_err(|e| format!("XYZ_COMMIT: DIR_LOCK_FAILED: {e}"))?;
 
     let rollback_backups_and_committed = |staging: &mut XyzExportStagingGuard,
                                           committed: Vec<XyzCommittedEntry>,
@@ -34037,6 +34075,54 @@ files = [\n\
                 .recovery_dirs
                 .contains(&disk_colliding.to_string_lossy().into_owned()));
             drop(sg_after_collision);
+
+            #[cfg(unix)]
+            if unsafe { libc::geteuid() } != 0 {
+                use std::os::unix::fs::PermissionsExt;
+
+                // 1) Colliding unreadable recovery dir must propagate scan error on create_in_with_registry.
+                let col_seq = XYZ_TXN_STAGE_NONCE.load(std::sync::atomic::Ordering::Relaxed);
+                let unrec_colliding =
+                    ipc_root.join(format!(".eostage_xyz_txn_{}_{col_seq}", std::process::id()));
+                fs::create_dir_all(&unrec_colliding).unwrap();
+                fs::write(unrec_colliding.join("bak.bin"), vec![8u8; 44]).unwrap();
+                fs::set_permissions(&unrec_colliding, fs::Permissions::from_mode(0o000)).unwrap();
+                let col_err =
+                    XyzExportStagingGuard::create_in_with_registry(&ipc_root, Some(&ipc_reg));
+                fs::set_permissions(&unrec_colliding, fs::Permissions::from_mode(0o700)).unwrap();
+                let _ = fs::remove_dir_all(&unrec_colliding);
+                assert!(
+                    col_err.is_err(),
+                    "colliding unreadable recovery dir must fail closed rather than ignoring scan error"
+                );
+
+                // 2) Failed Drop cleanup promotes staging dir into retained recovery accounting instead of forgetting it.
+                let sg_fail_drop =
+                    XyzExportStagingGuard::create_in_with_registry(&ipc_root, Some(&ipc_reg))
+                        .unwrap();
+                let leak_stage = sg_fail_drop.stage_dir().to_path_buf();
+                fs::write(leak_stage.join("orphaned_stage.bin"), vec![9u8; 333]).unwrap();
+                fs::set_permissions(&leak_stage, fs::Permissions::from_mode(0o500)).unwrap();
+                drop(sg_fail_drop);
+                fs::set_permissions(&leak_stage, fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(
+                    leak_stage.is_dir(),
+                    "stage dir should remain when unlink fails"
+                );
+                let after_failed_drop: XyzRecoveryRegistryFile =
+                    serde_json::from_str(&fs::read_to_string(&ipc_reg).unwrap()).unwrap();
+                assert!(
+                    after_failed_drop
+                        .recovery_dirs
+                        .contains(&leak_stage.to_string_lossy().into_owned()),
+                    "failed staging cleanup must promote stage_dir to recovery_dirs"
+                );
+                assert!(
+                    XyzStagingQuotaGuard::current_retained_recovery_bytes() >= 333,
+                    "failed staging cleanup bytes must be accounted in retained quota"
+                );
+                let _ = fs::remove_dir_all(&leak_stage);
+            }
 
             if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
                 state.retained_dirs.clear();
