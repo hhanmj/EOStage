@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
+pub mod geo_vector;
 pub mod lbs;
 pub mod mapgis;
 pub mod optical_clip;
@@ -21,6 +22,14 @@ pub mod stream_ops;
 mod vector;
 pub mod vector_ops;
 mod vertical;
+
+pub use geo_vector::{
+    load_geo_vector_job_meta, resolve_target_profile, GeoVectorAnnotationInput,
+    GeoVectorDroppedCounts, GeoVectorFeatureCounts, GeoVectorJobMeta, GeoVectorPrepareOutput,
+    GeoVectorPrepareRequest, GeoVectorTileMeta, GeoVectorVectorizeOutput,
+    GeoVectorVectorizeRequest, TargetProfileSpec, AUTO_TILE_CAP, MAX_PREPARE_PREVIEW_DIM,
+    MAX_TILE_PNG_BYTES,
+};
 
 pub use lbs::{transform_coord_pair, transform_lbs_coordinates, LbsCoordSys};
 pub use mapgis::{
@@ -751,6 +760,34 @@ impl NativeGisEngine {
         optical_clip::execute_optical_derived(runtime, request, interrupted, progress)
     }
 
+    pub fn prepare_geo_vector_job(
+        &self,
+        request: &GeoVectorPrepareRequest,
+    ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        geo_vector::prepare_geo_vector_job(runtime, request)
+    }
+
+    pub fn read_geo_vector_tile_png(
+        &self,
+        job_dir: &Path,
+        tile_id: &str,
+    ) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
+        geo_vector::read_geo_vector_tile_png(job_dir, tile_id)
+    }
+
+    pub fn vectorize_geo_vector_annotations(
+        &self,
+        request: &GeoVectorVectorizeRequest,
+    ) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        geo_vector::vectorize_geo_vector_annotations(runtime, request)
+    }
+
     #[allow(dead_code)]
     fn _import_vector_marker(&self) {}
 }
@@ -1209,6 +1246,28 @@ impl LazyNativeGisEngine {
         bundle: &[(String, Vec<u8>)],
     ) -> Result<Value, NativeGisError> {
         self.engine()?.import_vector(file_name, bytes, bundle)
+    }
+
+    pub fn prepare_geo_vector_job(
+        &self,
+        request: &GeoVectorPrepareRequest,
+    ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+        self.engine()?.prepare_geo_vector_job(request)
+    }
+
+    pub fn read_geo_vector_tile_png(
+        &self,
+        job_dir: &Path,
+        tile_id: &str,
+    ) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
+        geo_vector::read_geo_vector_tile_png(job_dir, tile_id)
+    }
+
+    pub fn vectorize_geo_vector_annotations(
+        &self,
+        request: &GeoVectorVectorizeRequest,
+    ) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+        self.engine()?.vectorize_geo_vector_annotations(request)
     }
 
     #[doc(hidden)]

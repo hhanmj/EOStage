@@ -381,7 +381,7 @@ test("3. Official channel in Model Settings uses unified ChannelModelsEditor & s
 
   // Unified ChannelModelsEditor gear dialog opens and edits context_window
   const editBtn = await waitFor(() =>
-    view.getByRole("button", { name: /设置模型 GLM-5\.3 Flash/ })
+    view.getByRole("button", { name: /设置模型 glm-5\.3-flash/ })
   );
   fireEvent.click(editBtn);
   const ctxInput = (await waitFor(() =>
@@ -405,8 +405,8 @@ test("4. AgentModelPicker always pins EOStage 官方 first above custom default 
     />
   );
 
-  // Trigger displays active default model name (GPT-5.4), NOT "默认模型"
-  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "GPT-5.4");
+  // Trigger displays active default model ID (gpt-5.4), NOT "默认模型"
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "gpt-5.4");
 
   fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
   await waitFor(() => view.getByTestId("model-picker-models-pane"));

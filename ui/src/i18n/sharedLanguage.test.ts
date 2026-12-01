@@ -147,9 +147,9 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
       "已取消",
     );
     assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "默认例外");
-    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "直连（默认推荐）");
+    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "自动识别系统代理（默认推荐）");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "跟随全局");
-    assert.equal(PROBE_ERROR_REASONS.timeout, "连接超时（8 秒内未响应）");
+    assert.equal(PROBE_ERROR_REASONS.timeout, "连接超时（12 秒内未响应）");
     assert.equal(validateProxyUrl("").error_zh, "代理地址不能为空");
     assert.equal(getStatusStateConfig("empty").title, "暂无数据");
     assert.equal(validateLocalOutputDir(""), "请输入下载目录");
@@ -170,9 +170,9 @@ test("shared shell/api/ modules evaluate dynamically across zh-CN, en, and ja wh
       "Cancelled this run and 1 task",
     );
     assert.equal(KNOWN_NETWORK_SOURCES[2].badge_zh, "Default Exception");
-    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "Direct Connection (Recommended Default)");
+    assert.equal(PROXY_MODE_OPTIONS[0].label_zh, "Auto-detect System Proxy (Recommended Default)");
     assert.equal(SOURCE_OVERRIDE_OPTIONS[0].label_zh, "Follow Global");
-    assert.equal(PROBE_ERROR_REASONS.timeout, "Connection timed out (no response within 8s)");
+    assert.equal(PROBE_ERROR_REASONS.timeout, "Connection timed out (no response within 12s)");
     assert.equal(validateProxyUrl("").error_zh, "Proxy address cannot be empty");
     assert.equal(getStatusStateConfig("empty").title, "No Data");
     assert.equal(validateLocalOutputDir(""), "Enter a download directory");

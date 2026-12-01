@@ -749,3 +749,173 @@ fn gemini_contents_merges_consecutive_same_role_messages() {
     assert_eq!(parts[0]["functionResponse"]["name"], "ping_tool");
     assert_eq!(parts[1]["text"], "[系统提示] 已达单轮工具调用上限");
 }
+
+#[test]
+fn host_vision_tool_injection_serializes_after_parallel_tool_results_on_all_four_protocols() {
+    let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let messages = [
+        Message {
+            role: "system".into(),
+            content: "Geo vector prompt".into(),
+        },
+        Message {
+            role: "user".into(),
+            content: "Extract targets".into(),
+        },
+        Message {
+            role: "assistant_tool_calls".into(),
+            content: json!({
+                "text": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "geo_vector_inspect_tile", "arguments": {"job_id": "j1", "tile_id": "t0"}},
+                    {"id": "c2", "name": "geo_vector_inspect_tile", "arguments": {"job_id": "j1", "tile_id": "t1"}}
+                ]
+            })
+            .to_string(),
+        },
+        Message {
+            role: "tool".into(),
+            content: json!({"id": "c1", "result": {"ok": true, "tile_id": "t0"}}).to_string(),
+        },
+        Message {
+            role: "tool".into(),
+            content: json!({"id": "c2", "result": {"ok": true, "tile_id": "t1"}}).to_string(),
+        },
+        Message {
+            role: "user_multimodal".into(),
+            content: json!({
+                "text": "[host-vision] job j1 tile t0 and t1 overview",
+                "images": [
+                    {"mime_type": "image/png", "data_base64": valid_png_b64}
+                ]
+            })
+            .to_string(),
+        },
+    ];
+
+    // 1. OpenAI Chat Completions: assistant -> tool(c1) -> tool(c2) -> user(text + image_url)
+    let (_, chat) = ModelRoute::new(
+        Protocol::ChatCompletions,
+        "https://example.invalid/v1",
+        "gpt-4o",
+    )
+    .unwrap()
+    .request(&messages, &[])
+    .unwrap();
+    let chat_msgs = chat["messages"].as_array().unwrap();
+    assert_eq!(chat_msgs.len(), 6);
+    assert_eq!(chat_msgs[3]["role"], "tool");
+    assert_eq!(chat_msgs[3]["tool_call_id"], "c1");
+    assert_eq!(chat_msgs[4]["role"], "tool");
+    assert_eq!(chat_msgs[4]["tool_call_id"], "c2");
+    assert_eq!(chat_msgs[5]["role"], "user");
+    assert_eq!(chat_msgs[5]["content"][1]["type"], "image_url");
+
+    // 2. OpenAI Responses: function_call(c1,c2) -> function_call_output(c1,c2) -> user(input_text + input_image)
+    let (_, resp) = ModelRoute::new(Protocol::Responses, "https://example.invalid/v1", "gpt-5")
+        .unwrap()
+        .request(&messages, &[])
+        .unwrap();
+    let resp_input = resp["input"].as_array().unwrap();
+    assert_eq!(resp_input.len(), 6);
+    assert_eq!(resp_input[3]["type"], "function_call_output");
+    assert_eq!(resp_input[4]["type"], "function_call_output");
+    assert_eq!(resp_input[5]["role"], "user");
+    assert_eq!(resp_input[5]["content"][1]["type"], "input_image");
+
+    // 3. Anthropic Messages: single merged role=user turn with tool_result(c1), tool_result(c2), text, image
+    let (_, anth) = ModelRoute::new(
+        Protocol::AnthropicMessages,
+        "https://example.invalid/v1",
+        "claude-sonnet-4",
+    )
+    .unwrap()
+    .request(&messages, &[])
+    .unwrap();
+    let anth_msgs = anth["messages"].as_array().unwrap();
+    assert_eq!(
+        anth_msgs.len(),
+        3,
+        "user -> assistant -> merged user turn: {anth}"
+    );
+    assert_eq!(anth_msgs[2]["role"], "user");
+    let anth_blocks = anth_msgs[2]["content"].as_array().unwrap();
+    assert_eq!(anth_blocks.len(), 4);
+    assert_eq!(anth_blocks[0]["type"], "tool_result");
+    assert_eq!(anth_blocks[0]["tool_use_id"], "c1");
+    assert_eq!(anth_blocks[1]["type"], "tool_result");
+    assert_eq!(anth_blocks[1]["tool_use_id"], "c2");
+    assert_eq!(anth_blocks[2]["type"], "text");
+    assert_eq!(anth_blocks[3]["type"], "image");
+    assert_eq!(anth_blocks[3]["source"]["media_type"], "image/png");
+
+    // 4. Google Gemini: single merged role=user content with functionResponse(c1,c2), text, inline_data
+    let (_, gem) = ModelRoute::new(
+        Protocol::GoogleGemini,
+        "https://generativelanguage.googleapis.com",
+        "gemini-2.5-flash",
+    )
+    .unwrap()
+    .request(&messages, &[])
+    .unwrap();
+    let gem_contents = gem["contents"].as_array().unwrap();
+    assert_eq!(
+        gem_contents.len(),
+        3,
+        "user -> model -> merged user turn: {gem}"
+    );
+    assert_eq!(gem_contents[2]["role"], "user");
+    let gem_parts = gem_contents[2]["parts"].as_array().unwrap();
+    assert_eq!(gem_parts.len(), 4);
+    assert_eq!(
+        gem_parts[0]["functionResponse"]["name"],
+        "geo_vector_inspect_tile"
+    );
+    assert_eq!(
+        gem_parts[1]["functionResponse"]["name"],
+        "geo_vector_inspect_tile"
+    );
+    assert!(gem_parts[2]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("[host-vision]"));
+    assert_eq!(gem_parts[3]["inline_data"]["mime_type"], "image/png");
+}
+
+#[test]
+fn downgrade_excess_host_vision_messages_caps_live_images_and_preserves_user_uploads() {
+    let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let img = || json!({"mime_type": "image/png", "data_base64": valid_png_b64});
+    let mut msgs = vec![
+        Message {
+            role: "user_multimodal".into(),
+            content: json!({"text": "User uploaded screenshot", "images": [img()]}).to_string(),
+        },
+        Message {
+            role: "user_multimodal".into(),
+            content: json!({"text": "[host-vision] overview", "images": [img()]}).to_string(),
+        },
+        Message {
+            role: "user_multimodal".into(),
+            content: json!({"text": "[host-vision] tile 0", "images": [img()]}).to_string(),
+        },
+        Message {
+            role: "user_multimodal".into(),
+            content: json!({"text": "[host-vision] tile 1", "images": [img()]}).to_string(),
+        },
+    ];
+    insar_agent_model::agent::downgrade_excess_host_vision_messages(
+        &mut msgs,
+        insar_agent_model::agent::MAX_LIVE_HOST_VISION_IMAGES,
+    );
+    // User upload preserved untouched
+    assert_eq!(msgs[0].role, "user_multimodal");
+    assert!(msgs[0].content.contains("data_base64"));
+    // Oldest host-vision message downgraded to plain text without base64
+    assert_eq!(msgs[1].role, "user");
+    assert!(!msgs[1].content.contains("data_base64"));
+    assert!(msgs[1].content.starts_with("[host-vision] overview"));
+    // Two newest host-vision messages remain live
+    assert_eq!(msgs[2].role, "user_multimodal");
+    assert_eq!(msgs[3].role, "user_multimodal");
+}

@@ -468,7 +468,8 @@ impl UsgsM2mSessionGuard {
     ) -> Result<Self, String> {
         let is_loopback = cfg!(test)
             && (origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost"));
-        let client = build_no_redirect_client(app_data_dir, origin, M2M_CONTROL_TIMEOUT_SECS, is_loopback)?;
+        let client =
+            build_no_redirect_client(app_data_dir, origin, M2M_CONTROL_TIMEOUT_SECS, is_loopback)?;
         let data = m2m_post_json(
             &client,
             origin,

@@ -425,7 +425,7 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
         assert.ok(view.container.textContent?.includes("已绑定研究区：安徽省合肥市"))
       );
       await waitFor(() =>
-        assert.equal(view.getByRole("button", { name: "模型" }).textContent, "DeepSeek R1")
+        assert.equal(view.getByRole("button", { name: "模型" }).textContent, "deepseek-reasoner")
       );
 
       // 2. 点击发送创建 Session 1，冻结当时合肥快照

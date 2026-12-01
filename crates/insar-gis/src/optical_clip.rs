@@ -831,7 +831,7 @@ fn point_in_rings(x: f64, y: f64, rings: &[Vec<[f64; 2]>]) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct ProjectedPolygonEdge {
+pub(crate) struct ProjectedPolygonEdge {
     x0: f64,
     y0: f64,
     x1: f64,
@@ -843,7 +843,7 @@ struct ProjectedPolygonEdge {
 /// Pre-projects WGS84 AOI polygon edges into the output CRS once so strip
 /// masking runs as an O(active_edges + width) scanline fill per row instead of
 /// repeating per-pixel PROJ calls against all boundary vertices.
-fn build_projected_polygon_edges(
+pub(crate) fn build_projected_polygon_edges(
     runtime: &NativeGisRuntime,
     ctx: &ProjContextGuard,
     target_wkt: &str,

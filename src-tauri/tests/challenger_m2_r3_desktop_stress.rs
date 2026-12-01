@@ -53,10 +53,7 @@ fn test_nasa_cmr_250mb_ceiling_and_absence_of_20mb_limit() {
 
     // Unified verified streaming ceiling (>= 500 MB >= 250 MB) enforced on both CMR & MPC routes
     const {
-        assert!(
-            eostage_desktop::geodata_tools::MAX_SCIENCE_DOWNLOAD_BYTES
-                >= 500 * 1024 * 1024
-        );
+        assert!(eostage_desktop::geodata_tools::MAX_SCIENCE_DOWNLOAD_BYTES >= 500 * 1024 * 1024);
     }
     assert!(
         source.contains("EARTHDATA_SCIENCE_DOWNLOAD") && source.contains("MPC_STAC_DOWNLOAD"),

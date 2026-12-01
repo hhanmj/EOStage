@@ -233,6 +233,12 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.gisLocalProcess");
     case "gis_external_execute":
       return t("agent.tools.gisExternalExecute");
+    case "geo_vector_prepare":
+      return t("agent.tools.geoVectorPrepare");
+    case "geo_vector_inspect_tile":
+      return t("agent.tools.geoVectorInspectTile");
+    case "geo_vector_vectorize":
+      return t("agent.tools.geoVectorVectorize");
     case "skill_read":
       return t("agent.tools.skillRead");
     case "nisar_subset_preflight":

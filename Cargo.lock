@@ -2449,6 +2449,7 @@ name = "insar-gis"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "geo",
  "libc",
  "libloading 0.8.9",
  "quick-xml",

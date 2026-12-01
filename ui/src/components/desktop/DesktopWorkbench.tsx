@@ -3729,14 +3729,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       execOpts && typeof execOpts === "object" && "overrideOutputDir" in execOpts
         ? execOpts.overrideOutputDir?.trim()
         : undefined;
+    if (!isExplicitDownload && searchingRef.current && !isSilentFallback) return false;
     const searchToken = !isExplicitDownload
       ? ++searchRunTokenRef.current
       : searchRunTokenRef.current;
     if (!isExplicitDownload) {
-      if (searchingRef.current && !isSilentFallback) return false;
       if (!isSilentFallback) {
         silentFallbackAttemptsRef.current.delete(effectiveResourceId);
       }
+      searchingRef.current = true;
       activeSearchOwnerRef.current = searchToken;
       setSearching(true);
     }
@@ -3759,6 +3760,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const finishSearchBusy = () => {
       if (!isExplicitDownload && activeSearchOwnerRef.current === searchToken) {
         activeSearchOwnerRef.current = 0;
+        searchingRef.current = false;
         setSearching(false);
       }
     };

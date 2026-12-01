@@ -626,6 +626,108 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }),
             },
             ToolDescription {
+                name: "geo_vector_prepare".into(),
+                description: "准备带真实地理参考的遥感影像用于多模态视觉目标勾画与矢量化：校核坐标系与非单位仿射变换、基于全幅共享 2%–98% 拉伸生成概览图与重叠瓦片并送入视觉上下文；超过 16 个瓦片时默认返回 confirm_required 门禁提示。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_id": { "type": "string", "description": "可选：复用待确认任务的 job_id（用于 confirm_tiles=true 确认续跑）" },
+                        "gee_artifact_id": { "type": "string", "description": "可选：已下载到本地 GeoTIFF 的 GEE 图层编号" },
+                        "gis_output_name": { "type": "string", "description": "可选：受控 gis_outputs 目录中的影像纯文件名（不含目录路径）" },
+                        "source_ref": { "type": "string", "enum": ["message_file"], "description": "可选：当用户在消息中直接给出单个本地栅格文件路径时填 message_file，由宿主机内部安全解析" },
+                        "target_type": { "type": "string", "enum": ["fields_water", "buildings", "vehicles_vessels", "tree_crowns", "roads_rivers", "generic"], "description": "地物预设档案，自动匹配推荐瓦片尺寸、面积阈值与已知局限说明" },
+                        "bands": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "maxItems": 3, "description": "可选：1 个（灰度）或 3 个（RGB）1-based 波段索引" },
+                        "max_preview_dim": { "type": "integer", "minimum": 256, "maximum": 1024, "description": "可选：概览与瓦片预览最大边长（256-1024，默认 1024）" },
+                        "tile_size": { "type": "integer", "minimum": 256, "maximum": 2048, "description": "可选：源像素瓦片边长（256-2048）" },
+                        "overlap": { "type": "integer", "minimum": 0, "maximum": 512, "description": "可选：相邻瓦片重叠像素数" },
+                        "confirm_tiles": { "type": "boolean", "description": "瓦片数超过 16 时，须经用户确认后再传 true 开始渲染瓦片" },
+                        "override_crs": { "type": "string", "description": "可选：仅当源影像缺少地理参考时显式指定的坐标系（如 EPSG:4326），必须与 override_bounds 成对传入" },
+                        "override_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "可选：与 override_crs 配套的显式范围 [min_x, min_y, max_x, max_y]" }
+                    }
+                }),
+            },
+            ToolDescription {
+                name: "geo_vector_inspect_tile".into(),
+                description: "按任务编号与瓦片编号读取高分辨率局部瓦片 PNG 并送入视觉上下文（受控滑动窗口最多保留最近 2 张工具图像），用于多瓦片精细勾画。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["job_id", "tile_id"],
+                    "properties": {
+                        "job_id": { "type": "string", "description": "geo_vector_prepare 返回的 job_id" },
+                        "tile_id": { "type": "string", "description": "瓦片编号（如 tile_0_0 或 overview）" }
+                    }
+                }),
+            },
+            ToolDescription {
+                name: "geo_vector_vectorize".into(),
+                description: "将视觉模型勾画的像素或归一化标注（含多边形孔洞、矩形框、折线、点）按源影像精确仿射变换与局部 UTM 公制投影转为带真实坐标的原生 CRS 与 WGS84 GeoJSON，自动执行 IoU/距离去重、可选跨瓦片接边融合与面积筛选，并渲染无填充红线 QA 叠加图送入视觉上下文自检。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["job_id", "annotations"],
+                    "properties": {
+                        "job_id": { "type": "string", "description": "geo_vector_prepare 返回的 job_id" },
+                        "tile_id": { "type": "string", "description": "可选：批量标注默认对应的 tile_id（省略时按 overview，或使用每条标注自带的 tile_id）" },
+                        "coordinate_space": { "type": "string", "enum": ["pixel", "normalized", "normalized_1000_yx"], "description": "标注坐标空间：pixel（预览图 [x,y] 像素）、normalized（[0,1] 相对坐标）或 normalized_1000_yx（[y,x] / [ymin,xmin,ymax,xmax] 0..1000）" },
+                        "annotations": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 2000,
+                            "description": "候选几何标注列表",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "id": { "type": "string", "description": "可选要素编号" },
+                                    "tile_id": { "type": "string", "description": "可选：该条标注所属 tile_id（多瓦片汇总提交时必填）" },
+                                    "geometry_type": { "type": "string", "enum": ["polygon", "bbox", "line", "point"], "description": "几何类型" },
+                                    "label": { "type": "string", "description": "地物类别名称（如 water / building / cropland / road / vessel）" },
+                                    "confidence": { "type": "number", "description": "置信度 0..1" },
+                                    "vertices": {
+                                        "type": "array",
+                                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                                        "description": "polygon 或 line 的顶点序列"
+                                    },
+                                    "holes": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                                        },
+                                        "description": "可选：polygon 内环孔洞列表"
+                                    },
+                                    "bbox": {
+                                        "type": "array",
+                                        "items": { "type": "number" },
+                                        "minItems": 4,
+                                        "maxItems": 4,
+                                        "description": "bbox 几何：[xmin,ymin,xmax,ymax]（pixel/normalized）或 [ymin,xmin,ymax,xmax]（normalized_1000_yx）"
+                                    },
+                                    "point": {
+                                        "type": "array",
+                                        "items": { "type": "number" },
+                                        "minItems": 2,
+                                        "maxItems": 2,
+                                        "description": "point 几何单点坐标（自动按像元中心 +0.5 映射）"
+                                    },
+                                    "notes": { "type": "string", "description": "可选备注" }
+                                }
+                            }
+                        },
+                        "min_area_m2": { "type": "number", "description": "可选：公制 UTM 最小多边形面积过滤阈值（m²）" },
+                        "max_area_m2": { "type": "number", "description": "可选：公制 UTM 最大多边形面积过滤阈值（m²）" },
+                        "min_circularity": { "type": "number", "description": "可选：最小圆度过滤阈值（0..1）" },
+                        "simplify_m": { "type": "number", "description": "可选：公制简化容差（米，0 表示不简化）" },
+                        "iou_threshold": { "type": "number", "description": "可选：多边形 IoU 去重阈值（默认 0.35）" },
+                        "point_dedup_px": { "type": "number", "description": "可选：点要素像素去重半径（默认 12 px）" },
+                        "line_dedup_px": { "type": "number", "description": "可选：线要素像素去重距离（默认 10 px）" },
+                        "stitch_touching": { "type": "boolean", "description": "可选：是否对跨瓦片相接的同类多边形执行布尔融合（fields_water 默认 true）" }
+                    }
+                }),
+            },
+            ToolDescription {
                 name: "skill_read".into(),
                 description: "按需读取内置地学专业技能、教材级 Cookbook、自定义技能或已启用插件技能的完整 SKILL.md、references/*.md，或按关键词检索片段。执行专业遥感/InSAR/灾害任务前请优先加载对应技能。".into(),
                 parameters: json!({
@@ -905,6 +1007,36 @@ impl UnifiedApplication for DesktopGeeAgentService {
         }
         if matches!(
             tool_id,
+            "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
+        ) {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let result = match tool_id {
+                "geo_vector_prepare" => {
+                    let configured_root =
+                        self.inner.application_default_output_root().ok().flatten();
+                    crate::geodata_tools::geo_vector_agent::handle_geo_vector_prepare(
+                        &app_data_dir,
+                        configured_root.as_deref(),
+                        input,
+                    )
+                }
+                "geo_vector_inspect_tile" => {
+                    crate::geodata_tools::geo_vector_agent::handle_geo_vector_inspect_tile(
+                        &app_data_dir,
+                        input,
+                    )
+                }
+                _ => crate::geodata_tools::geo_vector_agent::handle_geo_vector_vectorize(
+                    &app_data_dir,
+                    input,
+                ),
+            };
+            return Some(Ok(result));
+        }
+        if matches!(
+            tool_id,
             "gis_toolchains_status" | "gis_local_process" | "gis_external_execute"
         ) {
             if tool_id == "gis_local_process" {
@@ -1161,9 +1293,9 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         prompt.push_str("\n\n");
     }
     let local_gis_summary = if gdal_stream_active {
-        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute`\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`\n"
     } else {
-        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
     };
     prompt.push_str(
         "<available_toolsets>\n\
@@ -1185,6 +1317,13 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         prompt.push_str("开放科学数据直连工具：`open_geodata_query` 需在「插件与技能」启用 `eostage-open-geodata-plugin` 后开放。\n");
     }
     prompt.push_str("</available_toolsets>\n\n");
+    prompt.push_str(
+        "## 多模态遥感矢量化（Geo-Vector）规则\n\
+         - 严格执行三步闭环：`geo_vector_prepare` ->（多瓦片时按需 `geo_vector_inspect_tile`）-> `geo_vector_vectorize` -> 审阅返回的红线无填充 `qa_overlay.png` 自检后再向用户总结。\n\
+         - 输入源定位：GEE 本地落盘产物传 `gee_artifact_id`，`gis_outputs` 产物传 `gis_output_name`，用户消息直接给出单个本地影像路径时传 `source_ref: \"message_file\"`，严禁编造本地路径。\n\
+         - 若 `geo_vector_prepare` 返回 `confirm_required: true`（瓦片数 > 16），必须先向用户说明瓦片数与耗时，获得确认后再以同一 `job_id` 配合 `confirm_tiles: true` 或调大 `tile_size` 重跑。\n\
+         - 所有输出均属候选初稿（`candidate_unverified`），总结时必须如实报告要素计数、坐标系、有效预览分辨率及 `known_limitations`，不得宣称为地面真值。\n\n",
+    );
     prompt.push_str(
         "## NISAR Range V2 规则\n\
          - `nisar_gcov`、`nisar_gunw`、`nisar_rslc`、`nisar_gslc` 支持 `remote_range` 按研究区局部裁剪下载；严禁声称无法裁剪。\n\
@@ -5551,8 +5690,8 @@ data: [DONE]
         let application = AgentApplication(Arc::new(svc_inner));
         let svc = DesktopGeeAgentService { inner: application };
         let tools = svc.application_extension_tools();
-        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query
-        assert_eq!(tools.len(), 18);
+        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query
+        assert_eq!(tools.len(), 21);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
@@ -6778,9 +6917,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 8 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 11 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 8, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 11, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -6838,7 +6977,7 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated_preflight["error"], "AGENT_PLUGIN_DISABLED");
 
-        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 16), and each functional module unlocks independently
+        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 19), and each functional module unlocks independently
         let plugin_dir = root.join("plugins").join("eostage-gee-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
@@ -6846,7 +6985,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 16);
+        assert_eq!(svc.application_extension_tools().len(), 19);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -6855,7 +6994,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 17);
+        assert_eq!(svc.application_extension_tools().len(), 20);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -6868,7 +7007,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 18);
+        assert_eq!(svc.application_extension_tools().len(), 21);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -6908,7 +7047,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 10);
+        assert_eq!(svc.application_extension_tools().len(), 13);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -6928,7 +7067,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 8);
+        assert_eq!(svc.application_extension_tools().len(), 11);
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -7017,6 +7156,14 @@ data: [DONE]
             !root.join("geodata_downloads").exists(),
             "rejected outer extension tool call must leave zero directories on disk"
         );
+
+        let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
+        std::fs::create_dir_all(&gdal_dir).unwrap();
+        std::fs::write(
+            gdal_dir.join("plugin.json"),
+            r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL Stream","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
 
         let bad_gis_res = svc
             .application_call_extension_tool(
@@ -7378,7 +7525,7 @@ data: [DONE]
             );
         }
 
-        // Also prove updated GEE prompt + all 18 tools (including advisor, preflight, disaster, AOI guard & open_geodata_query) pass all 4 protocols
+        // Also prove updated GEE prompt + all 21 tools (including advisor, preflight, disaster, geo_vector, AOI guard & open_geodata_query) pass all 4 protocols
         for plugin_id in [
             "eostage-gee-plugin",
             "eostage-gdal-stream-plugin",
@@ -7394,7 +7541,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 18);
+        assert_eq!(gee_tools.len(), 21);
         let gee_msgs = vec![
             Message {
                 role: "system".into(),
@@ -8187,6 +8334,202 @@ data: [DONE]
                 "gis_outputs dir must not be created on {case_name}"
             );
         }
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn geo_vector_agent_end_to_end_pipeline_and_opaque_ui_artifact_query() {
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-geo-vector-e2e-{uniq}"));
+        let gis_outputs = root.join("gis_outputs");
+        std::fs::create_dir_all(&gis_outputs).unwrap();
+
+        let engine = crate::geodata_tools::discover_native_gis_engine();
+        let tif_name = "study_water.tif";
+        let tif_path = gis_outputs.join(tif_name);
+        let w = 256usize;
+        let h = 256usize;
+        let mut pixels = vec![35u8; w * h];
+        for y in 48..176 {
+            for x in 48..176 {
+                pixels[y * w + x] = 220;
+            }
+        }
+        engine
+            .write_test_geotiff_u8(
+                &tif_path,
+                4326,
+                [117.1000, 0.0001, 0.0, 31.8256, 0.0, -0.0001],
+                [w as i32, h as i32],
+                None,
+                &pixels,
+            )
+            .expect("write synthetic geotiff");
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        // 1. Model-supplied raw `input_path` MUST fail closed (never allow arbitrary host file reads)
+        let denied_input_path = svc
+            .application_call_extension_tool(
+                "geo_vector_prepare",
+                &json!({
+                    "input_path": tif_path.to_string_lossy(),
+                    "target_type": "fields_water"
+                }),
+            )
+            .expect("geo_vector_prepare handled")
+            .expect("geo_vector_prepare ok envelope");
+        assert_eq!(denied_input_path["ok"], false);
+        assert!(denied_input_path["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("MISSING_RASTER_SOURCE")));
+        assert!(denied_input_path.get("_vision_images").is_none());
+
+        // 2. geo_vector_prepare via gis_output_name (must ignore auto-injected bbox)
+        let mut prep_res = svc
+            .application_call_extension_tool(
+                "geo_vector_prepare",
+                &json!({
+                    "gis_output_name": tif_name,
+                    "target_type": "fields_water",
+                    "bbox": [0.0, 0.0, 1.0, 1.0]
+                }),
+            )
+            .expect("geo_vector_prepare handled")
+            .expect("geo_vector_prepare ok");
+        assert_eq!(prep_res["ok"], true, "{prep_res}");
+        assert_eq!(prep_res["status"], "prepared");
+        assert_eq!(prep_res["confirm_required"], false);
+        assert_eq!(prep_res["crs"], "EPSG:4326");
+        assert_eq!(prep_res["metric_crs"], "EPSG:32650");
+        assert_eq!(prep_res["tile_count"], 1);
+        let prep_vision = prep_res
+            .as_object_mut()
+            .unwrap()
+            .remove("_vision_images")
+            .expect("overview _vision_images attached");
+        assert_eq!(prep_vision.as_array().unwrap().len(), 1);
+        assert_eq!(
+            insar_agent::run::safe_value(&prep_res).expect("prepare summary trace-safe"),
+            prep_res
+        );
+        let job_id = prep_res["job_id"].as_str().unwrap().to_owned();
+
+        // 3. geo_vector_inspect_tile returns tile_0_0 vision image + trace-safe metadata
+        let mut inspect_res = svc
+            .application_call_extension_tool(
+                "geo_vector_inspect_tile",
+                &json!({
+                    "job_id": job_id,
+                    "tile_id": "tile_0_0"
+                }),
+            )
+            .expect("geo_vector_inspect_tile handled")
+            .expect("geo_vector_inspect_tile ok");
+        assert_eq!(inspect_res["ok"], true, "{inspect_res}");
+        let tile_vision = inspect_res
+            .as_object_mut()
+            .unwrap()
+            .remove("_vision_images")
+            .expect("tile _vision_images attached");
+        assert_eq!(tile_vision.as_array().unwrap().len(), 1);
+        assert_eq!(
+            insar_agent::run::safe_value(&inspect_res).expect("inspect summary trace-safe"),
+            inspect_res
+        );
+
+        // 4. geo_vector_vectorize with normalized_1000_yx polygon + hole -> QA overlay + candidate_unverified
+        let mut vec_res = svc
+            .application_call_extension_tool(
+                "geo_vector_vectorize",
+                &json!({
+                    "job_id": job_id,
+                    "tile_id": "tile_0_0",
+                    "coordinate_space": "normalized_1000_yx",
+                    "annotations": [
+                        {
+                            "id": "pond-1",
+                            "geometry_type": "polygon",
+                            "label": "water",
+                            "confidence": 0.91,
+                            "vertices": [[200, 200], [200, 700], [700, 700], [700, 200]],
+                            "holes": [[[350, 350], [350, 500], [500, 500], [500, 350]]]
+                        }
+                    ]
+                }),
+            )
+            .expect("geo_vector_vectorize handled")
+            .expect("geo_vector_vectorize ok");
+        assert_eq!(vec_res["ok"], true, "{vec_res}");
+        assert_eq!(vec_res["status"], "candidate_unverified");
+        assert_eq!(vec_res["feature_counts"]["polygons"], 1);
+        let qa_vision = vec_res
+            .as_object_mut()
+            .unwrap()
+            .remove("_vision_images")
+            .expect("QA overlay _vision_images attached");
+        assert_eq!(qa_vision.as_array().unwrap().len(), 1);
+        assert_eq!(
+            insar_agent::run::safe_value(&vec_res).expect("vectorize summary trace-safe"),
+            vec_res
+        );
+
+        // 5. Opaque UI read via open_geodata_query("geo_vector_artifact_get")
+        let ui_art = crate::geodata_tools::execute_open_geodata_query_with_progress(
+            &root,
+            &crate::geodata_tools::OpenGeodataQueryRequest {
+                dataset: "geo_vector_artifact_get".into(),
+                keyword: Some(job_id.clone()),
+                ..Default::default()
+            },
+            &|_| {},
+        )
+        .expect("geo_vector_artifact_get ok");
+        assert_eq!(ui_art["ok"], true);
+        assert_eq!(ui_art["job_id"], job_id);
+        assert_eq!(ui_art["status"], "candidate_unverified");
+        assert!(ui_art["qa_overlay_data_url"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,")));
+        assert!(ui_art["overview_data_url"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,")));
+        assert_eq!(
+            ui_art["features_geojson_4326"]["features"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ui_art["boundaries_geojson"]["features"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Must NEVER include download-task trigger keys or local paths
+        assert!(ui_art.get("output_path").is_none());
+        assert!(ui_art.get("downloaded_file").is_none());
+        assert!(ui_art.get("downloaded_path").is_none());
+        assert!(ui_art.get("source_raster_path").is_none());
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

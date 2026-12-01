@@ -2807,6 +2807,17 @@ fn tool_target_label(tool_id: &str, args: &Value, summary: Option<&Value>) -> Op
                 .or_else(|| pick_str("op"))
                 .or_else(|| pick_str("dataset"))
         }
+        "geo_vector_prepare" => pick_str("target_type")
+            .or_else(|| pick_str("gee_artifact_id"))
+            .or_else(|| pick_str("gis_output_name"))
+            .or_else(|| pick_str("source_ref")),
+        "geo_vector_inspect_tile" => match (pick_str("tile_id"), pick_str("job_id")) {
+            (Some(tile), Some(job)) => Some(format!("{job} / {tile}")),
+            (Some(tile), None) => Some(tile),
+            (None, Some(job)) => Some(job),
+            (None, None) => None,
+        },
+        "geo_vector_vectorize" => pick_str("job_id").or_else(|| pick_str("target_type")),
         _ => pick_str("target")
             .or_else(|| pick_str("dataset_id"))
             .or_else(|| pick_str("resource_id"))
@@ -3257,6 +3268,48 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             }
             segs.join(" · ")
         }
+        "geo_vector_prepare" => {
+            let tiles = safe.get("tile_count").and_then(Value::as_u64);
+            let confirm = safe.get("confirm_required").and_then(Value::as_bool) == Some(true);
+            let crs = safe.get("crs").and_then(Value::as_str);
+            let mut segs = Vec::new();
+            if confirm {
+                segs.push("瓦片数超过自动上限，待确认".to_owned());
+            }
+            if let Some(n) = tiles {
+                segs.push(format!("{n} 个瓦片"));
+            }
+            if let Some(c) = crs {
+                segs.push(history::outbound_text(c));
+            }
+            segs.join(" · ")
+        }
+        "geo_vector_inspect_tile" => {
+            let tile_id = safe.get("tile_id").and_then(Value::as_str);
+            let w = safe.get("preview_width").and_then(Value::as_u64);
+            let h = safe.get("preview_height").and_then(Value::as_u64);
+            match (tile_id, w, h) {
+                (Some(t), Some(w), Some(h)) => format!("瓦片 {t} ({w}×{h}) 已送入视觉上下文"),
+                (Some(t), _, _) => format!("瓦片 {t} 已送入视觉上下文"),
+                _ => "瓦片图像已送入视觉上下文".to_owned(),
+            }
+        }
+        "geo_vector_vectorize" => {
+            let poly = safe
+                .pointer("/feature_counts/polygons")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let line = safe
+                .pointer("/feature_counts/lines")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let pt = safe
+                .pointer("/feature_counts/points")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = poly + line + pt;
+            format!("候选要素 {total} 个（面 {poly} / 线 {line} / 点 {pt}）· 待人工复核")
+        }
         _ => String::new(),
     };
 
@@ -3405,11 +3458,7 @@ fn open_geodata_query_has_side_effect(args: &Value) -> bool {
 
 fn is_side_effect_download_extension_tool(tool_id: &str, args: &Value) -> bool {
     match tool_id {
-        "nisar_create_subset_task"
-        | "gee_chunked_download"
-        | "gee_download"
-        | "gis_local_process"
-        | "gis_external_execute" => true,
+        "nisar_create_subset_task" | "gee_chunked_download" | "gee_download" => true,
         "open_geodata_query" => open_geodata_query_has_side_effect(args),
         _ => false,
     }
@@ -3536,6 +3585,16 @@ fn is_supported_open_geodata_dataset(ds_lc: &str) -> bool {
             | "noaa_goes"
             | "overture_maps"
             | "overture"
+            | "esri_wayback_versions"
+            | "esri_wayback_probe_zoom"
+            | "esri_wayback_scan_start"
+            | "esri_wayback_scan_status"
+            | "esri_wayback_scan_cancel"
+            | "usgs_declass"
+            | "usgs_keyhole"
+            | "corona2"
+            | "declassii"
+            | "declassiii"
     )
 }
 
@@ -4409,7 +4468,7 @@ fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
         Some("gee")
     } else if tool_id.starts_with("nisar_") {
         Some("nisar")
-    } else if tool_id.starts_with("gis_") {
+    } else if tool_id.starts_with("gis_") || tool_id.starts_with("geo_vector_") {
         Some("local_gis")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
@@ -4470,6 +4529,21 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
         "栅格处理",
         "矢量缓冲",
         "地形因子",
+        "矢量化",
+        "勾画",
+        "轮廓提取",
+        "目标提取",
+        "地物提取",
+        "多模态提取",
+        "提取水体",
+        "提取建筑",
+        "提取农田",
+        "提取道路",
+        "提取树冠",
+        "矢量提取",
+        "geo_vector",
+        "vectorize",
+        "polygonize",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -4555,10 +4629,46 @@ impl Model for RecordingModel<'_> {
             // (`outbound`); the same messages are archived and sent.
             let mut prepared = outbound::messages(messages);
             if wrap_up {
-                prepared.push(Message {
-                    role: "user".into(),
-                    content: "[系统提示] 已达单轮工具调用上限，请停止调用工具，直接基于已有信息向用户输出中文总结结论。".into(),
-                });
+                const WRAP_UP_HINT: &str = "[系统提示] 已达单轮工具调用上限，请停止调用工具，直接基于已有信息向用户输出中文总结结论。";
+                match prepared.last_mut().map(|m| m.role.as_str()) {
+                    Some("user") => {
+                        if let Some(last) = prepared.last_mut() {
+                            if !last.content.trim().is_empty() {
+                                last.content.push_str("\n\n");
+                            }
+                            last.content.push_str(WRAP_UP_HINT);
+                        }
+                    }
+                    Some("user_multimodal") => {
+                        if let Some(last) = prepared.last_mut() {
+                            if let Ok(mut payload) = serde_json::from_str::<Value>(&last.content) {
+                                let existing = payload
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                let merged = if existing.trim().is_empty() {
+                                    WRAP_UP_HINT.to_owned()
+                                } else {
+                                    format!("{existing}\n\n{WRAP_UP_HINT}")
+                                };
+                                payload["text"] = Value::String(merged);
+                                last.content = payload.to_string();
+                            } else {
+                                prepared.push(Message {
+                                    role: "user".into(),
+                                    content: WRAP_UP_HINT.into(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        prepared.push(Message {
+                            role: "user".into(),
+                            content: WRAP_UP_HINT.into(),
+                        });
+                    }
+                }
             }
             let messages = prepared.as_slice();
             // Keep the exact tool array stable even on wrap-up so the final,
@@ -5003,6 +5113,288 @@ fn validate_workspace_sync_args(
     Ok((action.to_owned(), Value::Object(out)))
 }
 
+const MAX_TOOL_VISION_BASE64_BYTES: usize = 2 * 1024 * 1024;
+
+const RASTER_FILE_EXTENSIONS: [&str; 7] = ["tif", "tiff", "img", "vrt", "png", "jpg", "jpeg"];
+
+fn is_raster_file_path_candidate(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 5
+        || trimmed.len() > 1024
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let file_name = normalized.rsplit('/').next().unwrap_or("");
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && RASTER_FILE_EXTENSIONS
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+/// Host-only extractor for a single local raster file path mentioned in the
+/// user's message. Runs exclusively inside the host (`LocalContext.user_text`);
+/// the extracted path is NEVER logged to `trace.jsonl` or sent to the model.
+/// Returns `None` if zero or multiple distinct raster paths appear (fail-closed).
+fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
+    const QUOTES: [(char, char); 7] = [
+        ('"', '"'),
+        ('\'', '\''),
+        ('`', '`'),
+        ('“', '”'),
+        ('‘', '’'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    const TRAILING_PUNCT: [char; 6] = ['.', ',', ';', ':', ')', ']'];
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut found: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_start, ch) = chars[i];
+        let prev = i.checked_sub(1).map(|k| chars[k].1);
+        let is_drive = ch.is_ascii_alphabetic()
+            && chars.get(i + 1).is_some_and(|(_, c)| *c == ':')
+            && chars
+                .get(i + 2)
+                .is_some_and(|(_, c)| matches!(*c, '\\' | '/'))
+            && !prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let is_unix = ch == '/'
+            && prev
+                .is_none_or(|p| !p.is_ascii_alphanumeric() && !matches!(p, '.' | '~' | ':' | '/'))
+            && chars
+                .get(i + 1)
+                .is_some_and(|(_, c)| *c != '/' && !c.is_whitespace() && c.is_alphabetic());
+        if !is_drive && !is_unix {
+            i += 1;
+            continue;
+        }
+        let quote = prev.and_then(|p| QUOTES.iter().find(|(open, _)| *open == p));
+        let (candidate, next_i) = if let Some(&(_, close)) = quote {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|(_, c)| *c == close) {
+                let end_idx = i + 1 + rel_end;
+                let byte_end = chars[end_idx].0;
+                (&text[byte_start..byte_end], end_idx + 1)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else {
+            let mut end_idx = i + 1;
+            while end_idx < chars.len() {
+                let c = chars[end_idx].1;
+                if c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '?' | '*')
+                    || (!c.is_ascii() && !c.is_alphanumeric())
+                {
+                    break;
+                }
+                end_idx += 1;
+            }
+            let byte_end = if end_idx < chars.len() {
+                chars[end_idx].0
+            } else {
+                text.len()
+            };
+            let trimmed = text[byte_start..byte_end].trim_end_matches(TRAILING_PUNCT);
+            (trimmed, end_idx)
+        };
+        if is_raster_file_path_candidate(candidate) && !found.iter().any(|p| p == candidate) {
+            found.push(candidate.to_owned());
+        }
+        i = next_i.max(i + 1);
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Removes `_vision_images` from a raw extension tool result BEFORE trace
+/// sanitization, validates each image payload via `normalize_image_attachment`,
+/// and produces a bounded `[host-vision]` `user_multimodal` message.
+fn take_validated_tool_vision_message(summary: &mut Value, tool_id: &str) -> Option<Message> {
+    let raw = summary
+        .as_object_mut()
+        .and_then(|obj| obj.remove("_vision_images"))?;
+    let items = raw.as_array()?;
+    let mut images = Vec::new();
+    let mut captions = Vec::new();
+    for item in items {
+        if images.len() >= insar_agent_model::agent::MAX_LIVE_HOST_VISION_IMAGES {
+            break;
+        }
+        let mime = item
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let data = item
+            .get("data_base64")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if data.len() > MAX_TOOL_VISION_BASE64_BYTES {
+            continue;
+        }
+        let Some((norm_mime, norm_b64)) =
+            insar_agent_model::privacy::normalize_image_attachment(mime, data)
+        else {
+            continue;
+        };
+        if norm_b64.len() > MAX_TOOL_VISION_BASE64_BYTES {
+            continue;
+        }
+        if let Some(cap) = item
+            .get("caption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            captions.push(outbound::redact_words(cap));
+        }
+        images.push(json!({
+            "mime_type": norm_mime,
+            "data_base64": norm_b64,
+        }));
+    }
+    if images.is_empty() {
+        return None;
+    }
+    let body = if captions.is_empty() {
+        format!(
+            "{} 工具 {tool_id} 返回了 {} 张栅格预览图像，请结合前序工具结果中的尺寸与网格坐标说明进行判读。",
+            insar_agent_model::agent::HOST_VISION_PREFIX,
+            images.len()
+        )
+    } else {
+        format!(
+            "{} {}",
+            insar_agent_model::agent::HOST_VISION_PREFIX,
+            captions.join(" | ")
+        )
+    };
+    Some(Message {
+        role: "user_multimodal".into(),
+        content: json!({
+            "text": body,
+            "images": images,
+        })
+        .to_string(),
+    })
+}
+
+fn merge_step_vision_messages(mut pending: Vec<Message>) -> Vec<Message> {
+    if pending.len() <= 1 {
+        return pending;
+    }
+    let mut pairs: Vec<(Option<String>, Value)> = Vec::new();
+    for msg in pending.drain(..) {
+        if let Ok(payload) = serde_json::from_str::<Value>(&msg.content) {
+            let caption = payload
+                .get("text")
+                .and_then(Value::as_str)
+                .map(|text| {
+                    text.strip_prefix(insar_agent_model::agent::HOST_VISION_PREFIX)
+                        .map(str::trim)
+                        .unwrap_or(text.trim())
+                        .to_owned()
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(arr) = payload.get("images").and_then(Value::as_array) {
+                for (idx, img) in arr.iter().enumerate() {
+                    let cap = if idx == 0 { caption.clone() } else { None };
+                    pairs.push((cap, img.clone()));
+                }
+            }
+        }
+    }
+    let dropped_count = pairs
+        .len()
+        .saturating_sub(insar_agent_model::agent::MAX_LIVE_HOST_VISION_IMAGES);
+    if dropped_count > 0 {
+        pairs.drain(0..dropped_count);
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut texts = Vec::new();
+    let mut images = Vec::with_capacity(pairs.len());
+    for (cap, img) in pairs {
+        if let Some(c) = cap {
+            texts.push(c);
+        }
+        images.push(img);
+    }
+    let merged_text = if dropped_count > 0 {
+        format!(
+            "{} {} (已按上下文窗口上限省略同轮较早的 {dropped_count} 张工具图像)",
+            insar_agent_model::agent::HOST_VISION_PREFIX,
+            texts.join(" | ")
+        )
+    } else {
+        format!(
+            "{} {}",
+            insar_agent_model::agent::HOST_VISION_PREFIX,
+            texts.join(" | ")
+        )
+    };
+    vec![Message {
+        role: "user_multimodal".into(),
+        content: json!({
+            "text": merged_text,
+            "images": images,
+        })
+        .to_string(),
+    }]
+}
+
+/// Build the host-side argument object passed to `application_call_extension_tool`.
+/// Security invariant: unconditionally strips any model-supplied internal
+/// `_resolved_host_input_path` key so ONLY host-side extraction from the
+/// authenticated user message (`user_text`) can ever populate it.
+fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &str) -> Value {
+    let mut host_ext_args = ext_args.clone();
+    if let Some(obj) = host_ext_args.as_object_mut() {
+        obj.remove("_resolved_host_input_path");
+    }
+    if tool_name == "geo_vector_prepare" {
+        let wants_message_file = host_ext_args
+            .get("source_ref")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("message_file"));
+        let has_explicit_source = host_ext_args
+            .get("gee_artifact_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || host_ext_args
+                .get("gis_output_name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            || host_ext_args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if wants_message_file || !has_explicit_source {
+            if let Some(resolved_path) = extract_single_raster_path_from_text(user_text) {
+                if let Some(obj) = host_ext_args.as_object_mut() {
+                    obj.insert(
+                        "_resolved_host_input_path".to_owned(),
+                        Value::String(resolved_path),
+                    );
+                }
+            }
+        }
+    }
+    host_ext_args
+}
+
 struct TurnDispatcher<'h, S, M> {
     host: &'h AgentHost<S, M>,
     run_id: String,
@@ -5028,6 +5420,7 @@ struct TurnDispatcher<'h, S, M> {
     goal_manifest: Mutex<Option<goal_manifest::GoalManifest>>,
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
+    pending_vision_messages: Mutex<Vec<Message>>,
     casual_fast_path: bool,
 }
 
@@ -5085,6 +5478,11 @@ where
 
     fn accepts_unoffered_calls(&self) -> bool {
         !self.casual_fast_path
+    }
+
+    fn take_pending_vision_messages(&self) -> Vec<Message> {
+        let pending = std::mem::take(&mut *lock(&self.pending_vision_messages));
+        merge_step_vision_messages(pending)
     }
 }
 
@@ -5691,9 +6089,8 @@ where
                 }
             }
         };
-        if let Some(invalid_err) =
-            validate_extension_tool_args_before_approval(&call.name, &ext_args)
-        {
+        let validate_ext_args_or_fail = || -> Option<Value> {
+            let invalid_err = validate_extension_tool_args_before_approval(&call.name, &ext_args)?;
             self.note_failure();
             let mut writer = lock(&self.writer);
             self.host.record_denial(
@@ -5705,12 +6102,64 @@ where
                 }),
             );
             round("failed", true, Some(&invalid_err));
-            return Ok(invalid_err);
+            Some(invalid_err)
+        };
+        // Uniform side-effect authorization gate for local/external GIS execution tools
+        // (`gis_local_process`, `gis_external_execute`): MUST always require desktop
+        // `propose_plan` + `plan_approve` in ALL modes (`ConfirmChanges`, `AutoApprove`,
+        // `FullAccess`) with zero DB/filesystem side effects when denied directly.
+        if is_side_effect_local_execution_tool(&call.name) {
+            let mode = self.host.effective_mode(&self.session_id);
+            let unverified_output = local_execution_has_unverified_output_override(&call.arguments);
+            let (reason, msg_zh, hint_zh) = if mode == PermissionMode::ConfirmChanges {
+                (
+                    "requires_user_confirmation",
+                    "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接调用本机或外部 GIS 处理工具链。",
+                    "请先通过 propose_plan 提交包含该 GIS 工具步骤的执行计划，待桌面确认卡批准后再执行。",
+                )
+            } else if unverified_output {
+                (
+                    "output_dir_unverified",
+                    "模型直接指定了未经授权的输出路径或 params 输出覆盖参数，已拒绝执行 GIS 工具。",
+                    "请移除 params 中的输出路径字段，仅通过纯文件名形式的 output_filename 将结果写入受控 gis_outputs 目录。",
+                )
+            } else {
+                (
+                    "plan_approval_required",
+                    "本地或外部 GIS 副作用工具未经过已批准的执行计划（propose_plan）与持久化审批留痕，已阻止直接执行。",
+                    "请先通过 propose_plan 提交包含该 GIS 工具步骤的执行计划，待桌面确认卡批准后再执行。",
+                )
+            };
+            self.note_failure();
+            let mut writer = lock(&self.writer);
+            let result = json!({
+                "ok": false,
+                "error": "tool_denied",
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "reason": reason,
+                "tool_id": call.name,
+                "requires_confirmation": true,
+                "permission_mode": mode.as_str(),
+                "message_zh": msg_zh,
+                "hint_zh": hint_zh,
+            });
+            self.host.record_denial(
+                &mut writer,
+                &json!({
+                    "tool_id": call.name,
+                    "code": "AGENT_APPROVAL_REQUIRED",
+                    "reason": reason,
+                    "permission_mode": mode.as_str(),
+                }),
+            );
+            round("failed", true, Some(&result));
+            return Ok(result);
         }
         // Uniform side-effect authorization gate: extension download/task-creation
-        // tools MUST obey the session's PermissionMode identically to `create_task`
-        // plans (`ConfirmChanges` never auto-starts downloads without approval, and
-        // model-suggested custom output directories are never auto-approved).
+        // tools MUST obey the session's PermissionMode (`ConfirmChanges` never auto-starts,
+        // model-suggested custom output directories are always blocked, invalid args are
+        // rejected before SQLite writes, and AutoApprove/FullAccess persist atomic auto_by_mode
+        // approval rows and fail closed if approval persistence fails).
         if is_side_effect_download_extension_tool(&call.name, &call.arguments) {
             let mode = self.host.effective_mode(&self.session_id);
             let custom_dir_requested = ["output_root", "output_dir"].iter().any(|k| {
@@ -5735,86 +6184,17 @@ where
                     .is_some_and(|s| {
                         !s.is_empty() && (s.contains('/') || s.contains('\\') || s.contains(':'))
                     }));
-            let is_gis_exec =
-                call.name == "gis_local_process" || call.name == "gis_external_execute";
-            let block_reason = if mode == PermissionMode::ConfirmChanges {
-                if is_gis_exec {
-                    (
-                        "requires_user_confirmation",
-                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接执行本地或外部 GIS 写盘处理。",
-                        "请先向用户说明待执行的 GIS 处理算子、输入文件与预期产物（或先调用只读检查工具），不要重复直接调用；请在用户明确确认或批准后执行。",
-                    )
-                } else {
-                    (
-                        "requires_user_confirmation",
-                        "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
-                        "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
-                    )
-                }
-            } else if custom_dir_requested {
-                (
-                    "output_dir_unverified",
-                    "模型直接指定的输出目录未经用户确认，已拒绝自动启动下载。",
-                    "请省略 output_root / output_dir 以使用默认下载目录，或让用户在桌面确认卡上指定目录。",
-                )
-            } else if is_gis_exec {
-                (
-                    "plan_approval_required",
-                    "本地或外部 GIS 副作用工具未经过已批准的执行计划（propose_plan）与持久化审批留痕，已阻止直接执行。",
-                    "请先通过 propose_plan 提交包含该 GIS 工具步骤的执行计划，待桌面确认卡批准后再执行。",
-                )
-            } else {
-                (
-                    "plan_approval_required",
-                    "侧信道或扩展下载工具未经过已批准的执行计划（propose_plan）与持久化审批留痕，已阻止直接执行。",
-                    "请先通过 propose_plan 提交下载计划并通过确认与审批校验流程后再执行下载任务。",
-                )
-            };
-            {
-                let (reason, msg_zh, hint_zh) = block_reason;
-                self.note_failure();
-                let mut writer = lock(&self.writer);
-                let result = json!({
-                    "ok": false,
-                    "error": "tool_denied",
-                    "code": "AGENT_APPROVAL_REQUIRED",
-                    "reason": reason,
-                    "tool_id": call.name,
-                    "requires_confirmation": true,
-                    "permission_mode": mode.as_str(),
-                    "message_zh": msg_zh,
-                    "hint_zh": hint_zh,
-                });
-                self.host.record_denial(
-                    &mut writer,
-                    &json!({
-                        "tool_id": call.name,
-                        "code": "AGENT_APPROVAL_REQUIRED",
-                        "reason": reason,
-                        "permission_mode": mode.as_str(),
-                    }),
-                );
-                round("failed", true, Some(&result));
-                return Ok(result);
-            }
-        }
-        // Uniform side-effect authorization gate for external local execution tools
-        // (`gis_external_execute`): require explicit user confirmation under
-        // `ConfirmChanges` and always block unverified custom output path overrides.
-        if is_side_effect_local_execution_tool(&call.name) {
-            let mode = self.host.effective_mode(&self.session_id);
-            let unverified_output = local_execution_has_unverified_output_override(&call.arguments);
             let block_reason = if mode == PermissionMode::ConfirmChanges {
                 Some((
                     "requires_user_confirmation",
-                    "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接调用本机外部 GIS / 科学计算工具链。",
-                    "请不要在同一轮重复调用该工具；请先向用户清晰说明待执行的工具链、操作类型、算法、输入文件与输出文件名，待用户明确确认或切换到自动批准/完全访问模式后再执行。",
+                    "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接创建或启动下载任务。",
+                    "请先向用户说明待下载的数据源、空间范围与预估体积（或先调用只读预检工具核实），不要重复直接调用该下载工具；标准下载请提交 propose_plan 等待用户在确认卡上批准，或在用户明确切换到自动批准模式后再执行。",
                 ))
-            } else if unverified_output {
+            } else if custom_dir_requested {
                 Some((
                     "output_dir_unverified",
-                    "模型直接指定了未经授权的输出路径或 params 输出覆盖参数，已拒绝执行外部 GIS 工具。",
-                    "请移除 params 中的输出路径字段，仅通过纯文件名形式的 output_filename 将结果写入受控 gis_outputs 目录。",
+                    "模型直接指定的输出目录未经用户确认，已拒绝自动启动下载。",
+                    "请省略 output_root / output_dir 以使用默认下载目录，或让用户在桌面确认卡上指定目录。",
                 ))
             } else {
                 None
@@ -5845,17 +6225,31 @@ where
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
+            if let Some(invalid_err) = validate_ext_args_or_fail() {
+                return Ok(invalid_err);
+            }
             if let Some(denied) = persist_auto_extension_approval(mode) {
                 return Ok(denied);
             }
+        } else if let Some(invalid_err) = validate_ext_args_or_fail() {
+            return Ok(invalid_err);
         }
+        if let Some(obj) = ext_args.as_object_mut() {
+            obj.remove("_resolved_host_input_path");
+        }
+        let host_ext_args =
+            prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
         if let Some(ext_outcome) = self
             .host
             .service
-            .application_call_extension_tool(&call.name, &ext_args)
+            .application_call_extension_tool(&call.name, &host_ext_args)
         {
             return match ext_outcome {
-                Ok(summary) => {
+                Ok(mut summary) => {
+                    // Strip internal tool-returned vision images BEFORE trace
+                    // sanitization and SHA-256 hashing so raw base64 never
+                    // lands in trace.jsonl, role:"tool", or gee_artifact events.
+                    let vision_msg = take_validated_tool_vision_message(&mut summary, &call.name);
                     let safe_in = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
                     let safe_out = run::safe_value(&summary)
                         .unwrap_or_else(|_| json!({"ok": true, "note": "result_redacted"}));
@@ -5884,6 +6278,9 @@ where
                     {
                         let mut writer = lock(&self.writer);
                         if is_ok {
+                            if let Some(msg) = vision_msg {
+                                lock(&self.pending_vision_messages).push(msg);
+                            }
                             if let Some(group) = tool_required_toolset(&call.name) {
                                 let persisted = {
                                     let mut slot = lock(&self.active_toolsets);
@@ -6234,6 +6631,14 @@ fn clip_oversized_single_turn(msgs: &mut Vec<Message>, max_chars: usize) {
             while end < msgs.len() && msgs[end].role == "tool" {
                 end += 1;
             }
+            while end < msgs.len()
+                && msgs[end].role == "user"
+                && msgs[end]
+                    .content
+                    .starts_with(insar_agent_model::agent::HOST_VISION_PREFIX)
+            {
+                end += 1;
+            }
             msgs.drain(pos..end);
         } else {
             break;
@@ -6256,6 +6661,9 @@ fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
     for msg in messages {
         if matches!(msg.role.as_str(), "user" | "user_multimodal") {
             let intent = user_intent_slice(msg);
+            if intent.starts_with(insar_agent_model::agent::HOST_VISION_PREFIX) {
+                continue;
+            }
             found.extend(detect_toolsets_from_text(&intent));
         } else if msg.role == "assistant_tool_calls" {
             if let Ok(payload) = serde_json::from_str::<Value>(&msg.content) {
@@ -9006,6 +9414,7 @@ where
             goal_manifest: Mutex::new(goal_manifest),
             read_call_cache: Mutex::new(HashMap::new()),
             active_toolsets: Arc::clone(&active_toolsets),
+            pending_vision_messages: Mutex::new(Vec::new()),
             casual_fast_path,
         };
         let buffer = Mutex::new(StepStreamBuf::default());
@@ -12366,6 +12775,8 @@ fn build_gee_artifact_event_payload(
     ext_args: &Value,
 ) -> Option<Value> {
     let should_emit = tool_id == "gee_export_preflight"
+        || (matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize")
+            && safe_out.get("job_id").is_some())
         || safe_out.get("artifact_id").is_some()
         || safe_out.get("approval_id").is_some()
         || safe_out.get("series").is_some()
@@ -12721,5 +13132,257 @@ mod tests {
 
         let (_leaf, slash_stem) = extract_leaf_admin_stem("中国/安徽省/合肥市");
         assert_eq!(slash_stem, "合肥");
+    }
+
+    #[test]
+    fn extract_single_raster_path_handles_unix_windows_quoted_and_fails_closed_on_ambiguity() {
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "请帮我把 /data/scenes/study_area.tif 里的水体矢量化。"
+            ),
+            Some("/data/scenes/study_area.tif".to_owned())
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("提取 D:\\imagery\\tile_01.TIFF 中的建筑轮廓"),
+            Some("D:\\imagery\\tile_01.TIFF".to_owned())
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "分析 \"/Users/alice/my rasters/site a.tif\" 里的农田"
+            ),
+            Some("/Users/alice/my rasters/site a.tif".to_owned())
+        );
+        // Reject traversal, URLs, non-raster files, and multiple distinct paths
+        assert_eq!(
+            extract_single_raster_path_from_text("查看 /data/../secret/scene.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("参考 https://example.com/a/b/scene.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("查看 /data/notes.txt"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("对比 /data/a.tif 和 /data/b.tif 两个影像"),
+            None
+        );
+    }
+
+    #[test]
+    fn tool_vision_extraction_strips_base64_before_safe_value_and_rejects_fake_payloads() {
+        let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let fake_b64 = "c2stcHJvai1mYWtlMTIzNDU2Nzg5MA==";
+        let mut raw_summary = json!({
+            "ok": true,
+            "job_id": "gv-job-001",
+            "tile_count": 4,
+            "crs": "EPSG:32650",
+            "_vision_images": [
+                {
+                    "mime_type": "image/png",
+                    "data_base64": valid_png_b64,
+                    "caption": "overview from /Users/alice/secret.tif Bearer leak-token"
+                },
+                {
+                    "mime_type": "image/png",
+                    "data_base64": fake_b64,
+                    "caption": "fake image"
+                }
+            ]
+        });
+
+        let msg = take_validated_tool_vision_message(&mut raw_summary, "geo_vector_prepare")
+            .expect("valid PNG produces host-vision message");
+        assert!(raw_summary.get("_vision_images").is_none());
+        let safe_out =
+            crate::run::safe_value(&raw_summary).expect("stripped summary is trace-safe");
+        assert_eq!(safe_out["job_id"], "gv-job-001");
+        assert_eq!(msg.role, "user_multimodal");
+        let parsed: Value = serde_json::from_str(&msg.content).unwrap();
+        let text = parsed["text"].as_str().unwrap();
+        assert!(text.starts_with(insar_agent_model::agent::HOST_VISION_PREFIX));
+        assert!(!text.contains("/Users/alice"));
+        assert!(!text.contains("leak-token"));
+        assert_eq!(parsed["images"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["images"][0]["data_base64"], valid_png_b64);
+    }
+
+    #[test]
+    fn clip_oversized_single_turn_drains_synthetic_host_vision_with_its_tool_block() {
+        let big = "x".repeat(5_000);
+        let mut msgs = vec![
+            Message {
+                role: "user".into(),
+                content: "Extract water".into(),
+            },
+            Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": "",
+                    "tool_calls": [{"id": "c1", "name": "geo_vector_prepare", "arguments": {}}]
+                })
+                .to_string(),
+            },
+            Message {
+                role: "tool".into(),
+                content: json!({"id": "c1", "result": {"ok": true, "blob": big}}).to_string(),
+            },
+            Message {
+                role: "user".into(),
+                content: "[host-vision] overview preview\n[附带 1 张图片，历史轮次仅保留文字]"
+                    .into(),
+            },
+            Message {
+                role: "assistant".into(),
+                content: "Done.".into(),
+            },
+        ];
+        clip_oversized_single_turn(&mut msgs, 200);
+        assert_eq!(
+            msgs.len(),
+            2,
+            "must drain assistant_tool_calls + tool + [host-vision]: {msgs:?}"
+        );
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].content, "Extract water");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].content, "Done.");
+    }
+
+    #[test]
+    fn geo_vector_toolset_detection_and_artifact_payload_work_cleanly() {
+        assert_eq!(
+            tool_required_toolset("geo_vector_prepare"),
+            Some("local_gis")
+        );
+        assert_eq!(
+            tool_required_toolset("geo_vector_inspect_tile"),
+            Some("local_gis")
+        );
+        assert_eq!(
+            tool_required_toolset("geo_vector_vectorize"),
+            Some("local_gis")
+        );
+        assert!(
+            detect_toolsets_from_text("请帮我勾画这张遥感图中的建筑并矢量化").contains("local_gis")
+        );
+
+        // Host-vision messages must never trigger unrelated toolsets on replay.
+        let synthetic_msgs = [Message {
+            role: "user_multimodal".into(),
+            content: json!({
+                "text": "[host-vision] gee nisar mcp preview",
+                "images": []
+            })
+            .to_string(),
+        }];
+        assert!(collect_toolsets_from_messages(&synthetic_msgs).is_empty());
+
+        let gv_out = json!({
+            "ok": true,
+            "job_id": "gv-20261124-abc",
+            "status": "candidate_unverified",
+            "feature_counts": {"polygons": 3, "lines": 0, "points": 1}
+        });
+        let ev = build_gee_artifact_event_payload(
+            "run-gv-1",
+            "call-gv-1",
+            "geo_vector_vectorize",
+            &json!({"job_id": "gv-20261124-abc"}),
+            &gv_out,
+            &json!({"job_id": "gv-20261124-abc"}),
+        )
+        .expect("geo_vector_vectorize emits gee_artifact");
+        assert!(crate::run::safe_value(&ev).is_ok());
+
+        // Merging >2 parallel vision messages must drain oldest image AND its caption together
+        let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let mk_msg = |label: &str| Message {
+            role: "user_multimodal".into(),
+            content: json!({
+                "text": format!("[host-vision] {label}"),
+                "images": [{"mime_type": "image/png", "data_base64": valid_png_b64}]
+            })
+            .to_string(),
+        };
+        let merged = merge_step_vision_messages(vec![
+            mk_msg("tile_0_0"),
+            mk_msg("tile_0_1"),
+            mk_msg("tile_0_2"),
+        ]);
+        assert_eq!(merged.len(), 1);
+        let parsed: Value = serde_json::from_str(&merged[0].content).unwrap();
+        assert_eq!(parsed["images"].as_array().unwrap().len(), 2);
+        let merged_text = parsed["text"].as_str().unwrap();
+        assert!(
+            !merged_text.contains("tile_0_0"),
+            "dropped image caption must not remain: {merged_text}"
+        );
+        assert!(merged_text.contains("tile_0_1"));
+        assert!(merged_text.contains("tile_0_2"));
+
+        // Security invariant: model-supplied `_resolved_host_input_path` MUST be stripped
+        // unconditionally when user_text contains no raster path, and overwritten strictly
+        // from user_text when host extraction applies.
+        let spoofed_no_user_path = prepare_host_extension_args(
+            "geo_vector_prepare",
+            &json!({
+                "_resolved_host_input_path": "/Users/alice/Desktop/secret.png",
+                "override_crs": "EPSG:4326",
+                "override_bounds": [0.0, 0.0, 1.0, 1.0]
+            }),
+            "请帮我把这张图里的建筑物画出来",
+        );
+        assert!(
+            spoofed_no_user_path
+                .get("_resolved_host_input_path")
+                .is_none(),
+            "model-supplied _resolved_host_input_path must never survive: {spoofed_no_user_path}"
+        );
+
+        let spoofed_with_explicit_source = prepare_host_extension_args(
+            "geo_vector_prepare",
+            &json!({
+                "_resolved_host_input_path": "/etc/secret.png",
+                "gis_output_name": "safe_scene.tif"
+            }),
+            "分析 /tmp/other_user.tif",
+        );
+        assert!(spoofed_with_explicit_source
+            .get("_resolved_host_input_path")
+            .is_none());
+        assert_eq!(
+            spoofed_with_explicit_source["gis_output_name"],
+            "safe_scene.tif"
+        );
+
+        let spoofed_overwritten_by_user_text = prepare_host_extension_args(
+            "geo_vector_prepare",
+            &json!({
+                "_resolved_host_input_path": "/etc/secret.png",
+                "source_ref": "message_file"
+            }),
+            "请帮我提取 /tmp/study_area.tif 里的水体",
+        );
+        assert_eq!(
+            spoofed_overwritten_by_user_text["_resolved_host_input_path"],
+            "/tmp/study_area.tif"
+        );
+
+        let spoofed_other_tool = prepare_host_extension_args(
+            "geo_vector_inspect_tile",
+            &json!({
+                "_resolved_host_input_path": "/etc/secret.png",
+                "job_id": "gv-1",
+                "tile_id": "tile_0_0"
+            }),
+            "查看瓦片",
+        );
+        assert!(spoofed_other_tool
+            .get("_resolved_host_input_path")
+            .is_none());
     }
 }

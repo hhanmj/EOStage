@@ -8,6 +8,7 @@ description = "Bounded product-owned native GIS execution contracts for EOStage.
 
 [dependencies]
 flate2 = "1.1"
+geo = "0.29"
 libloading = "0.8"
 quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }

@@ -809,7 +809,7 @@ fn build_statistics_json(
     })
 }
 
-fn is_wgs84_geographic_crs(projection: &str) -> bool {
+pub(crate) fn is_wgs84_geographic_crs(projection: &str) -> bool {
     let upper = projection.trim().to_ascii_uppercase();
     if upper.contains("PROJCS[") || upper.contains("PROJCRS[") {
         return false;
@@ -875,7 +875,8 @@ fn is_forbidden_gdal_ip(ip: std::net::IpAddr) -> bool {
                 || oct[0] == 0
                 || oct[0] >= 240
                 || (oct[0] == 192 && oct[1] == 0 && (oct[2] == 0 || oct[2] == 2))
-                || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19 || (oct[1] == 51 && oct[2] == 100)))
+                || (oct[0] == 198
+                    && (oct[1] == 18 || oct[1] == 19 || (oct[1] == 51 && oct[2] == 100)))
                 || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
         }
         std::net::IpAddr::V6(v6) => {
@@ -904,8 +905,7 @@ fn is_forbidden_gdal_ip(ip: std::net::IpAddr) -> bool {
             // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48)
             if segs[0] == 0x0064
                 && segs[1] == 0xff9b
-                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
-                    || segs[2] == 1)
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0) || segs[2] == 1)
             {
                 let embedded_v4 = std::net::Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
@@ -8131,7 +8131,11 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
     ReservedByteBuffer::from_reserved(out_bytes, transcode_mem)
 }
 
-fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
+pub(crate) fn encode_rgba_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Vec<u8>, NativeGisError> {
     encode_rgba_png_bytes(width, height, rgba, true)
 }
 

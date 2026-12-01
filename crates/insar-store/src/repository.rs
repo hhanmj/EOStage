@@ -4,8 +4,8 @@ use insar_core::{
     catalog_search_cache_key, AssetExecutionAuthority, CatalogSearchQuery,
     FrozenOrbitAssociationV1, FrozenSearchBatch, FrozenSearchStats, FrozenTaskSnapshot,
     NisarSubsetPlanV2, RegionAoiState, SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest,
-    StoreSearchBatchRequest, StoreUpdateWorkbenchRequest,
-    TaskLifecycleStatus, TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
+    StoreSearchBatchRequest, StoreUpdateWorkbenchRequest, TaskLifecycleStatus,
+    TaskOperationDescriptor, TaskRuntimeSnapshot, WorkspaceContextState,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};

@@ -5559,11 +5559,11 @@ mod tests {
             .cdse_session_status()
             .expect("business status has no network request");
         assert!(!system.authenticated);
-        // Ordinary routes default to Direct since W1 (2026-10-24).
-        assert_eq!(system.network_mode, CdseNetworkMode::Direct);
+        // Since wave8, ordinary routes default to Auto/System proxy detection.
+        assert_eq!(system.network_mode, CdseNetworkMode::System);
         assert_eq!(
             state.cdse_network_policy().unwrap(),
-            CdseNetworkMode::Direct
+            CdseNetworkMode::System
         );
 
         let direct = state
@@ -10408,6 +10408,13 @@ pub fn discover_runtime_plugins_dir() -> std::path::PathBuf {
             }
         }
     }
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent() {
+        let cand_ws = workspace_root.join("runtime").join("plugins");
+        if cand_ws.is_dir() {
+            return cand_ws;
+        }
+    }
     let rt_root = discover_runtime_root();
     let cand1 = rt_root.join("runtime").join("plugins");
     if cand1.is_dir() {
@@ -10416,13 +10423,6 @@ pub fn discover_runtime_plugins_dir() -> std::path::PathBuf {
     let cand2 = rt_root.join("plugins");
     if cand2.is_dir() {
         return cand2;
-    }
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(workspace_root) = manifest_dir.parent() {
-        let cand3 = workspace_root.join("runtime").join("plugins");
-        if cand3.is_dir() {
-            return cand3;
-        }
     }
     cand1
 }

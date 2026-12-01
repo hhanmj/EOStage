@@ -20,6 +20,7 @@ import {
   FileText,
   Gauge,
   Globe,
+  Grid2x2,
   KeyRound,
   Layers,
   ListChecks,
@@ -28,8 +29,10 @@ import {
   MessageSquareMore,
   Plug,
   Radar,
+  ScanSearch,
   Scissors,
   Search,
+  Shapes,
   ShieldCheck,
   SlidersHorizontal,
   SquareTerminal,
@@ -122,6 +125,21 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     category: "spatial",
     icon: SquareTerminal,
     defaultBriefZh: "调用外部 GIS 引擎生成交付工程",
+  },
+  geo_vector_prepare: {
+    category: "spatial",
+    icon: ScanSearch,
+    defaultBriefZh: "校验地理参考并切分多模态矢量化瓦片",
+  },
+  geo_vector_inspect_tile: {
+    category: "spatial",
+    icon: Grid2x2,
+    defaultBriefZh: "载入高分辨率局部瓦片执行视觉判读",
+  },
+  geo_vector_vectorize: {
+    category: "spatial",
+    icon: Shapes,
+    defaultBriefZh: "投影去重生成候选 GIS 矢量与红线 QA 图",
   },
 
   // 2. 卫星目录检索、批次翻阅与 GEE/NISAR 云端遥感

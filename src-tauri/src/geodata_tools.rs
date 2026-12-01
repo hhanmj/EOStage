@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+#[path = "geo_vector_agent.rs"]
+pub(crate) mod geo_vector_agent;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GisRasterInspectRequest {
     pub source: String,
@@ -3217,15 +3220,6 @@ pub(crate) fn count_polygon_tiles_at_zoom_capped(
     (acc, bounds)
 }
 
-#[cfg(test)]
-pub(crate) fn count_polygon_tiles_at_zoom(
-    z: u32,
-    rect: (u32, u32, u32, u32),
-    rings: &[Vec<[f64; 2]>],
-) -> (u64, Option<(u32, u32, u32, u32)>) {
-    count_polygon_tiles_at_zoom_capped(z, rect, rings, u64::MAX)
-}
-
 fn enumerate_polygon_tiles_rec(
     node: (u32, u32, u32),
     target_z: u32,
@@ -3392,14 +3386,6 @@ fn format_aoi_scope_tag(bbox: [f64; 4]) -> String {
     )
 }
 
-pub(crate) fn xyz_max_tiles_limit(requires_raster_stitch_or_vrt: bool) -> usize {
-    if requires_raster_stitch_or_vrt {
-        XYZ_MAX_TILES_MOSAIC
-    } else {
-        XYZ_MAX_TILES_ARCHIVE
-    }
-}
-
 pub(crate) fn xyz_max_tiles_limit_for_format(export_format: &str, stitch_mosaic: bool) -> usize {
     if export_format == "pmtiles" {
         XYZ_MAX_TILES_SINGLE_ARCHIVE
@@ -3536,6 +3522,8 @@ pub(crate) static TEST_OVERLAY_URL_TEMPLATE_OVERRIDE: std::sync::Mutex<Option<St
     std::sync::Mutex::new(None);
 #[cfg(test)]
 static TEST_OVERLAY_OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+static TEST_XYZ_GLOBAL_QUOTA_RWLOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub(crate) fn build_xyz_overlay_url(
     overlay_key: &str,
@@ -7496,7 +7484,10 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     }
 }
 
-pub(crate) fn open_file_readonly_nofollow(path: &Path, context_tag: &str) -> Result<fs::File, String> {
+pub(crate) fn open_file_readonly_nofollow(
+    path: &Path,
+    context_tag: &str,
+) -> Result<fs::File, String> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -13650,6 +13641,24 @@ pub fn execute_open_geodata_query_with_progress(
     ) || (dataset == "gee_map_tiles" && req.gee_params.is_some())
         || (dataset == "gee_catalog" && req.bbox.is_none() && req.gee_params.is_some());
 
+    if dataset == "geo_vector_artifact_get" {
+        let job_id = req
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                req.gee_params
+                    .as_ref()
+                    .and_then(|gp| gp.get("job_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| "GEO_VECTOR_JOB_ID_MISSING: 缺少 job_id 参数".to_owned())?;
+        return geo_vector_agent::load_geo_vector_artifact_for_ui(app_data_dir, job_id);
+    }
+
     if is_cloud_suite_dispatch {
         let allowed_tools: &[&str] = match dataset.as_str() {
             "gee_download" | "gee_chunked_download" => &["download"],
@@ -14528,6 +14537,10 @@ pub fn execute_open_geodata_query_with_progress(
             }))
         }
         "xyz_satellite_tiles" | "satellite_tiles" | "xyz_tiles" => {
+            #[cfg(test)]
+            let _xyz_quota_test_rlock = TEST_XYZ_GLOBAL_QUOTA_RWLOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             validate_supported_tool_name(
                 req,
                 &["search", "preview", "download"],
@@ -14890,7 +14903,7 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
                         for x in zx_min..=zx_max {
-                            for y in zy_min..zy_max {
+                            for y in zy_min..=zy_max {
                                 jobs.push((z, x, y));
                             }
                         }
@@ -15617,7 +15630,9 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                         }
 
-                        if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        if final_bytes.is_none()
+                            && abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                        {
                             break;
                         }
 
@@ -15716,7 +15731,9 @@ pub fn execute_open_geodata_query_with_progress(
                         let stem = format!("tile_z{z}_x{x}_y{y}");
                         let mut final_tile_ext = tile_ext.clone();
                         let prj_path = out_dir.join(format!("{stem}.prj"));
-                        if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        if !is_direct_stream_pmtiles
+                            && abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                        {
                             break;
                         }
 
@@ -26614,7 +26631,9 @@ fn execute_overture_maps_query(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "OVERTURE_NO_LATEST_RELEASE: catalog.json 缺少 latest 版本字段".to_owned())?
+                .ok_or_else(|| {
+                    "OVERTURE_NO_LATEST_RELEASE: catalog.json 缺少 latest 版本字段".to_owned()
+                })?
                 .to_owned()
         };
 
@@ -28838,13 +28857,32 @@ files = [\n\
                             assert!(req_str.contains("Bearer mock_gee_sa_oauth2_token_xyz"));
                             assert!(req_str.contains("\"crsCode\":\"EPSG:4326\""));
                             assert!(req_str.contains("\"affineTransform\""));
-                            let fake_tiff: &[u8] = b"II*\0\x08\0\0\0MOCK_GEOTIFF_BYTES";
+                            let mut fake_tiff = vec![0_u8; 80];
+                            fake_tiff[0..4].copy_from_slice(&[b'I', b'I', 42, 0]);
+                            fake_tiff[4..8].copy_from_slice(&8_u32.to_le_bytes());
+                            fake_tiff[8..10].copy_from_slice(&4_u16.to_le_bytes());
+                            let write_ifd = |buf: &mut [u8],
+                                             idx: usize,
+                                             tag: u16,
+                                             ftype: u16,
+                                             count: u32,
+                                             val: u32| {
+                                let off = 10 + idx * 12;
+                                buf[off..off + 2].copy_from_slice(&tag.to_le_bytes());
+                                buf[off + 2..off + 4].copy_from_slice(&ftype.to_le_bytes());
+                                buf[off + 4..off + 8].copy_from_slice(&count.to_le_bytes());
+                                buf[off + 8..off + 12].copy_from_slice(&val.to_le_bytes());
+                            };
+                            write_ifd(&mut fake_tiff, 0, 256, 4, 1, 4);
+                            write_ifd(&mut fake_tiff, 1, 257, 4, 1, 4);
+                            write_ifd(&mut fake_tiff, 2, 273, 4, 1, 64);
+                            write_ifd(&mut fake_tiff, 3, 279, 4, 1, 16);
                             let header = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: image/tiff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 fake_tiff.len()
                             );
                             let _ = stream.write_all(header.as_bytes());
-                            let _ = stream.write_all(fake_tiff);
+                            let _ = stream.write_all(&fake_tiff);
                         }
                     }
                 }
@@ -29039,27 +29077,45 @@ files = [\n\
         assert_eq!(bands[1], "B4");
         assert_eq!(bands[2], "B3");
 
-        // 3. computePixels invalid GeoTIFF header rejection (secret stored in OS Keyring only)
+        // 3. computePixels invalid Content-Type & invalid GeoTIFF IFD rejection (secret stored in OS Keyring only)
         drop(mpc);
-        fs::write(
-            dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
-        )
-        .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let base_url = format!("http://{addr}");
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": base_url
+            })
+            .to_string(),
+        )
+        .unwrap();
 
         let server_handle = std::thread::spawn(move || {
             use std::io::{Read, Write};
+            // Connection 1: 200 OK with non-TIFF HTML Content-Type -> rejected before disk write
             if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(10)) {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                // Return 200 OK with non-TIFF HTML error payload
                 let body = "<html><body>502 Bad Gateway from upstream</body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            // Connection 2: 200 OK with image/tiff Content-Type but non-TIFF/truncated body -> GEE_INVALID_TIFF_HEADER
+            if let Some(mut stream) = accept_with_timeout(&listener, Duration::from_secs(10)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "NOT_A_VALID_TIFF_PAYLOAD_123456";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/tiff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -29077,7 +29133,7 @@ files = [\n\
         });
         fs::write(dir.join("gee_credentials.json"), cred_json.to_string()).unwrap();
 
-        let bad_tiff_err = execute_open_geodata_query(
+        let bad_ct_err = execute_open_geodata_query(
             &dir,
             &OpenGeodataQueryRequest {
                 dataset: "gee_catalog".to_owned(),
@@ -29104,9 +29160,29 @@ files = [\n\
             },
         )
         .unwrap_err();
+        assert!(
+            bad_ct_err.contains("UNEXPECTED_CONTENT_TYPE"),
+            "got: {bad_ct_err}"
+        );
+
+        let bad_tiff_err = execute_open_geodata_query(
+            &dir,
+            &OpenGeodataQueryRequest {
+                dataset: "gee_catalog".to_owned(),
+                code: Some("projects/test-bad-tiff-proj/assets/bad_raster".to_owned()),
+                keyword: Some("projects/test-bad-tiff-proj/assets/bad_raster|download".to_owned()),
+                bbox: Some([117.20, 31.80, 117.30, 31.90]),
+                output_path: Some(dir.join("bad_out_2").to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
 
         let _ = server_handle.join();
-        assert!(bad_tiff_err.contains("GEE_INVALID_TIFF_HEADER"));
+        assert!(
+            bad_tiff_err.contains("GEE_INVALID_TIFF_HEADER"),
+            "got: {bad_tiff_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -29331,16 +29407,20 @@ files = [\n\
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
-        )
-        .unwrap();
-
         let parent_png = make_quadrant_256_png();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
+        fs::write(
+            dir.join("network-settings.json"),
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://127.0.0.1:{port}")
+            })
+            .to_string(),
+        )
+        .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -30402,13 +30482,19 @@ files = [\n\
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
         fs::write(
             dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://127.0.0.1:{port}")
+            })
+            .to_string(),
         )
         .unwrap();
-
-        // Valid 1x1 RGB PNG served for every tile request on localhost:{port}
         let png_tile: Vec<u8> = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
@@ -30416,10 +30502,6 @@ files = [\n\
             0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let tile_bg = png_tile.clone();
@@ -31061,34 +31143,43 @@ files = [\n\
             if let Some(mut s) = accept_with_timeout(&listener, Duration::from_secs(10)) {
                 let (_req_txt, body_json) = read_full_http(&mut s);
                 assert_eq!(body_json["expression"]["result"], "bands_out");
-                assert_eq!(
-                    body_json["expression"]["values"]["0"]["functionInvocationValue"]
-                        ["functionName"],
-                    "ImageCollection.mosaic"
+                let expr_vals = body_json["expression"]["values"].as_object().unwrap();
+                assert!(
+                    expr_vals.values().any(|n| {
+                        n["functionInvocationValue"]["functionName"] == "ImageCollection.mosaic"
+                    }),
+                    "expected ImageCollection.mosaic: {body_json}"
                 );
-                assert_eq!(
-                    body_json["expression"]["values"]["2"]["functionInvocationValue"]
-                        ["functionName"],
-                    "Collection.filter"
+                assert!(
+                    expr_vals.values().any(|n| {
+                        n["functionInvocationValue"]["functionName"] == "Collection.filter"
+                    }),
+                    "expected Collection.filter: {body_json}"
                 );
-                assert_eq!(
-                    body_json["expression"]["values"]["3"]["functionInvocationValue"]
-                        ["functionName"],
-                    "Filter.dateRangeContains"
+                assert!(
+                    expr_vals.values().any(|n| {
+                        n["functionInvocationValue"]["functionName"] == "Filter.dateRangeContains"
+                    }),
+                    "expected Filter.dateRangeContains: {body_json}"
                 );
+                let dr_node = expr_vals
+                    .values()
+                    .find(|n| n["functionInvocationValue"]["functionName"] == "DateRange")
+                    .unwrap_or_else(|| panic!("expected DateRange: {body_json}"));
+                let start_ref = dr_node["functionInvocationValue"]["arguments"]["start"]
+                    ["valueReference"]
+                    .as_str()
+                    .unwrap();
+                let end_ref = dr_node["functionInvocationValue"]["arguments"]["end"]
+                    ["valueReference"]
+                    .as_str()
+                    .unwrap();
                 assert_eq!(
-                    body_json["expression"]["values"]["4"]["functionInvocationValue"]
-                        ["functionName"],
-                    "DateRange"
-                );
-                assert_eq!(
-                    body_json["expression"]["values"]["4"]["functionInvocationValue"]["arguments"]
-                        ["start"]["constantValue"],
+                    expr_vals[start_ref]["constantValue"],
                     "2024-01-01T00:00:00Z"
                 );
                 assert_eq!(
-                    body_json["expression"]["values"]["4"]["functionInvocationValue"]["arguments"]
-                        ["end"]["constantValue"],
+                    expr_vals[end_ref]["constantValue"],
                     "2024-02-01T23:59:59.999Z"
                 );
                 let body = r#"{"result":["B1","B2","B3","B4","MSK_CLDPRB"]}"#;
@@ -31350,23 +31441,38 @@ files = [\n\
             Some("2024-05-01"),
             Some("2024-10-01"),
         );
-        assert_eq!(
-            temporal_dag["values"]["2"]["functionInvocationValue"]["functionName"],
-            "Collection.filter"
+        let temporal_vals = temporal_dag["values"].as_object().unwrap();
+        assert!(
+            temporal_vals
+                .values()
+                .any(|n| { n["functionInvocationValue"]["functionName"] == "Collection.filter" }),
+            "expected Collection.filter node in {temporal_dag}"
         );
         let inverted_dag = gee_expr_collection_mosaic_filtered(
             "COPERNICUS/S2_SR_HARMONIZED",
             Some("2024-10-01"),
             Some("2024-05-01"),
         );
+        let date_range_node = inverted_dag["values"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|n| n["functionInvocationValue"]["functionName"] == "DateRange")
+            .unwrap_or_else(|| panic!("expected DateRange node in {inverted_dag}"));
+        let start_ref = date_range_node["functionInvocationValue"]["arguments"]["start"]
+            ["valueReference"]
+            .as_str()
+            .unwrap();
+        let end_ref = date_range_node["functionInvocationValue"]["arguments"]["end"]
+            ["valueReference"]
+            .as_str()
+            .unwrap();
         assert_eq!(
-            inverted_dag["values"]["4"]["functionInvocationValue"]["arguments"]["start"]
-                ["constantValue"],
+            inverted_dag["values"][start_ref]["constantValue"],
             "2024-05-01T00:00:00Z"
         );
         assert_eq!(
-            inverted_dag["values"]["4"]["functionInvocationValue"]["arguments"]["end"]
-                ["constantValue"],
+            inverted_dag["values"][end_ref]["constantValue"],
             "2024-10-01T23:59:59.999Z"
         );
         assert_eq!(
@@ -31788,12 +31894,19 @@ files = [\n\
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
         fs::write(
             dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://127.0.0.1:{port}")
+            })
+            .to_string(),
         )
         .unwrap();
-
         let png_tile: Vec<u8> = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
@@ -31801,10 +31914,6 @@ files = [\n\
             0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let req_count = Arc::new(AtomicUsize::new(0));
         let stop_bg = Arc::clone(&stop);
@@ -36253,6 +36362,9 @@ files = [\n\
 
     #[test]
     fn unit_xyz_publish_staged_batch_rolls_back_existing_out_dir_on_failure() {
+        let _xyz_quota_test_rlock = TEST_XYZ_GLOBAL_QUOTA_RWLOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let out_dir = std::env::temp_dir().join(format!(
             "eostage-xyz-existing-rollback-{}-{}",
             std::process::id(),
@@ -36754,6 +36866,9 @@ files = [\n\
 
         // 1. Aggregate staging quota tracks per-export limit, global limit across concurrent guards,
         //    QuotaCountingWriter streaming, release, and Drop cleanup.
+        let xyz_quota_test_wlock = TEST_XYZ_GLOBAL_QUOTA_RWLOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let mut q1 = XyzStagingQuotaGuard::new(1024);
         assert_eq!(q1.reserve(600).unwrap(), 600);
         assert_eq!(q1.remaining(), 424);
@@ -36916,6 +37031,10 @@ files = [\n\
                     reg_snapshot,
                     "registry must remain untouched on scan/measurement error"
                 );
+                if let Ok(mut s) = XYZ_GLOBAL_QUOTA_STATE.lock() {
+                    s.retained_dirs.remove(&unrec_dir);
+                }
+                let _ = fs::remove_dir_all(&unrec_dir);
             }
 
             // Staging-name collision with an existing retained or unregistered recovery directory
@@ -37039,6 +37158,7 @@ files = [\n\
             let _ = fs::remove_dir_all(&outer_root);
             let _ = reconcile_xyz_recovery_quota(None, None);
         }
+        drop(xyz_quota_test_wlock);
 
         // Antimeridian-crossing bbox (`west > east`) must be rejected with zero side effects.
         let anti_out = std::env::temp_dir().join(format!(
@@ -37272,12 +37392,19 @@ files = [\n\
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
         fs::write(
             dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://127.0.0.1:{port}")
+            })
+            .to_string(),
         )
         .unwrap();
-
         let png_tile: Vec<u8> = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
@@ -37285,10 +37412,6 @@ files = [\n\
             0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let fail_after = Arc::new(AtomicUsize::new(3));
         let hits = Arc::new(AtomicUsize::new(0));
@@ -37386,7 +37509,10 @@ files = [\n\
                 .expect("resumed archive downloaded_file"),
         );
         assert!(dl_file.is_file());
-        assert_eq!(dl_file.extension().and_then(|s| s.to_str()), Some("pmtiles"));
+        assert_eq!(
+            dl_file.extension().and_then(|s| s.to_str()),
+            Some("pmtiles")
+        );
         assert!(dl_file
             .file_name()
             .unwrap()
@@ -37449,12 +37575,19 @@ files = [\n\
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
         fs::write(
             dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://127.0.0.1:{port}")
+            })
+            .to_string(),
         )
         .unwrap();
-
         let png_tile: Vec<u8> = vec![
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
@@ -37462,9 +37595,6 @@ files = [\n\
             0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let tile_bg = png_tile.clone();
@@ -37681,12 +37811,16 @@ files = [\n\
             resolve_xyz_output_crs(Some("EPSG:32649"), [110.0, 30.0, 110.1, 30.1]).unwrap(),
             "EPSG:32649"
         );
-        assert!(resolve_xyz_output_crs(Some("AUTO_UTM"), [0.0, 85.0, 1.0, 86.0])
-            .unwrap_err()
-            .contains("XYZ_UNSUPPORTED_OUTPUT_CRS"));
-        assert!(resolve_xyz_output_crs(Some("EPSG:999999"), [117.2, 31.8, 117.3, 31.9])
-            .unwrap_err()
-            .contains("XYZ_UNSUPPORTED_OUTPUT_CRS"));
+        assert!(
+            resolve_xyz_output_crs(Some("AUTO_UTM"), [0.0, 85.0, 1.0, 86.0])
+                .unwrap_err()
+                .contains("XYZ_UNSUPPORTED_OUTPUT_CRS")
+        );
+        assert!(
+            resolve_xyz_output_crs(Some("EPSG:999999"), [117.2, 31.8, 117.3, 31.9])
+                .unwrap_err()
+                .contains("XYZ_UNSUPPORTED_OUTPUT_CRS")
+        );
 
         assert_eq!(normalize_xyz_overlay_source(None).unwrap(), None);
         assert_eq!(normalize_xyz_overlay_source(Some("none")).unwrap(), None);
@@ -37831,7 +37965,13 @@ files = [\n\
         fs::create_dir_all(&root).unwrap();
         fs::write(
             root.join("network-settings.json"),
-            r#"{"proxy_enabled":false,"proxy_url":"","test_loopback":true}"#,
+            json!({
+                "proxy_enabled": false,
+                "proxy_url": "",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
         )
         .unwrap();
 
@@ -37872,8 +38012,13 @@ files = [\n\
         assert_eq!(res_4326["overlay_source"], "esri_labels");
         assert!(res_4326["overlay_composited_tiles"].as_u64().unwrap() >= 1);
         let tif_4326 = PathBuf::from(res_4326["mosaic_geotiff_path"].as_str().unwrap());
-        let inspected = gis.inspect_raster_source(&tif_4326.to_string_lossy()).unwrap();
-        assert!(inspected["metadata"]["crs"].as_str().unwrap_or("").contains("WGS 84"));
+        let inspected = gis
+            .inspect_raster_source(&tif_4326.to_string_lossy())
+            .unwrap();
+        assert!(inspected["metadata"]["crs"]
+            .as_str()
+            .unwrap_or("")
+            .contains("WGS 84"));
 
         let out_pmt_dir = root.join("pmtiles_ovl");
         let res_pmt = execute_open_geodata_query(
@@ -38007,8 +38152,14 @@ files = [\n\
             .contains("XYZ_INVALID_CUSTOM_HEADER"));
 
         let mut ok_hdrs = std::collections::BTreeMap::new();
-        ok_hdrs.insert("Authorization".to_owned(), "Bearer secret-xyz-999".to_owned());
-        ok_hdrs.insert("Referer".to_owned(), "https://tiles.example.org/".to_owned());
+        ok_hdrs.insert(
+            "Authorization".to_owned(),
+            "Bearer secret-xyz-999".to_owned(),
+        );
+        ok_hdrs.insert(
+            "Referer".to_owned(),
+            "https://tiles.example.org/".to_owned(),
+        );
         let non_custom_out = dir.join("should_not_exist");
         let err_non_custom = execute_open_geodata_query(
             &dir,
@@ -38078,7 +38229,12 @@ files = [\n\
 
         fs::write(
             dir.join("network-settings.json"),
-            r#"{"mode":"direct","test_loopback":true}"#,
+            json!({
+                "mode": "direct",
+                "test_loopback": true,
+                "mpc_test_base_url": format!("http://{addr}")
+            })
+            .to_string(),
         )
         .unwrap();
         let custom_out = dir.join("custom_with_headers");
@@ -38157,7 +38313,10 @@ files = [\n\
             },
         )
         .unwrap_err();
-        assert!(bad_tool_err.contains("OPEN_GEODATA_UNSUPPORTED_TOOL"));
+        assert!(
+            bad_tool_err.contains("UNSUPPORTED_TOOL_OPERATION"),
+            "got: {bad_tool_err}"
+        );
         assert!(!non_existing_out.exists());
 
         let bogus_year_err = execute_open_geodata_query(

@@ -1681,13 +1681,8 @@ mod tests {
 
         // Initial-hop SSRF/allowlist check must reject unallowlisted/metadata URL before sending
         let evil_url = Url::parse("https://169.254.169.254/latest").unwrap();
-        let evil_out = query_metadata_layer_once(
-            &tmp_dir,
-            &evil_url,
-            4,
-            [117.1, 31.8, 117.2, 31.9],
-            false,
-        );
+        let evil_out =
+            query_metadata_layer_once(&tmp_dir, &evil_url, 4, [117.1, 31.8, 117.2, 31.9], false);
         assert!(matches!(
             evil_out,
             MetadataQueryOutcome::TransientError(ref msg) if msg.contains("WAYBACK_INVALID_METADATA_URL")

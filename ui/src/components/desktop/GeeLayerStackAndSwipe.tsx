@@ -11,14 +11,22 @@ import {
   X,
 } from "lucide-react";
 import {
+  CircleMarker,
   ImageOverlay,
   Pane,
+  Polygon,
+  Polyline,
   TileLayer,
+  Tooltip,
   useMap,
 } from "@/components/map/leafletBindings";
 import type { Bbox } from "@/lib/bridge";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
+import {
+  GEO_VECTOR_OVERLAY_STYLES,
+  convertGeoJsonToLeafletPrimitives,
+} from "@/lib/geoVectorClient";
 import {
   getGeeLayerStoreSnapshot,
   removeGeeMapLayer,
@@ -248,8 +256,13 @@ export function GeeMapLeafletOverlays({
     .filter(
       (layer) =>
         layer.visible &&
+        Boolean(layer.tileUrlTemplate || layer.previewDataUrl) &&
         (!activeSwipePair || (layer.id !== leftLayer?.id && layer.id !== rightLayer?.id))
     );
+
+  const vectorLayers = [...layers]
+    .reverse()
+    .filter((layer) => layer.visible && Boolean(layer.vectorGeoJson));
 
   return (
     <>
@@ -264,6 +277,65 @@ export function GeeMapLeafletOverlays({
           {regularLayers.map((layer, idx) =>
             renderLeafletRasterLayer(layer, "gee-stack-pane", 625 + idx)
           )}
+        </Pane>
+      )}
+      {vectorLayers.length > 0 && (
+        <Pane name="geo-vector-overlay-pane" style={{ zIndex: 627 }}>
+          {vectorLayers.map((layer) => {
+            const prims = convertGeoJsonToLeafletPrimitives(layer.vectorGeoJson, layer.id);
+            const opacity = layer.opacity ?? 0.95;
+            return (
+              <React.Fragment key={`gv-layer:${layer.id}`}>
+                {prims.polygons.map((poly) => (
+                  <Polygon
+                    key={poly.key}
+                    pane="geo-vector-overlay-pane"
+                    positions={poly.positions}
+                    pathOptions={{
+                      color: GEO_VECTOR_OVERLAY_STYLES.polygonExteriorStroke,
+                      weight: 2,
+                      opacity,
+                      fill: false,
+                      fillOpacity: 0,
+                    }}
+                  >
+                    <Tooltip sticky>{poly.tooltipText}</Tooltip>
+                  </Polygon>
+                ))}
+                {prims.lines.map((line) => (
+                  <Polyline
+                    key={line.key}
+                    pane="geo-vector-overlay-pane"
+                    positions={line.positions}
+                    pathOptions={{
+                      color: GEO_VECTOR_OVERLAY_STYLES.lineStroke,
+                      weight: 2.5,
+                      opacity,
+                    }}
+                  >
+                    <Tooltip sticky>{line.tooltipText}</Tooltip>
+                  </Polyline>
+                ))}
+                {prims.points.map((pt) => (
+                  <CircleMarker
+                    key={pt.key}
+                    pane="geo-vector-overlay-pane"
+                    center={pt.center}
+                    radius={5}
+                    pathOptions={{
+                      color: GEO_VECTOR_OVERLAY_STYLES.pointStroke,
+                      weight: 2,
+                      opacity,
+                      fill: false,
+                      fillOpacity: 0,
+                    }}
+                  >
+                    <Tooltip sticky>{pt.tooltipText}</Tooltip>
+                  </CircleMarker>
+                ))}
+              </React.Fragment>
+            );
+          })}
         </Pane>
       )}
       {activeSwipePair && leftLayer && (
@@ -451,6 +523,9 @@ export function GeeLayerStackHud({
   const formatLayerBadgeTitle = (item: Pick<MapSwipeLayerSpec, "title" | "acquisitionDate">) =>
     formatCleanSwipeLayerTitle(item.title, item.acquisitionDate);
 
+  const swipeableLayers = layers.filter(
+    (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
+  );
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
 
@@ -617,15 +692,15 @@ export function GeeLayerStackHud({
                 </span>
               </div>
               <div className="flex items-center gap-1">
-                {layers.length >= 2 && (
+                {swipeableLayers.length >= 2 && (
                   <button
                     type="button"
                     data-testid="gee-toggle-swipe-btn"
                     onClick={() =>
                       setGeeSwipeState({
                         enabled: !swipe.enabled,
-                        leftLayerId: swipe.leftLayerId ?? layers[1]?.id ?? null,
-                        rightLayerId: swipe.rightLayerId ?? layers[0]?.id ?? null,
+                        leftLayerId: swipe.leftLayerId ?? swipeableLayers[1]?.id ?? null,
+                        rightLayerId: swipe.rightLayerId ?? swipeableLayers[0]?.id ?? null,
                       })
                     }
                     className={cn(
@@ -749,7 +824,8 @@ export function GeeLayerStackHud({
                       </span>
                     </div>
 
-                    {layers.length >= 2 && (
+                    {swipeableLayers.length >= 2 &&
+                      Boolean(layer.tileUrlTemplate || layer.previewDataUrl) && (
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -760,7 +836,7 @@ export function GeeLayerStackHud({
                               rightLayerId:
                                 swipe.rightLayerId && swipe.rightLayerId !== layer.id
                                   ? swipe.rightLayerId
-                                  : layers.find((l) => l.id !== layer.id)?.id ?? null,
+                                  : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
                             })
                           }
                           className={cn(
@@ -781,7 +857,7 @@ export function GeeLayerStackHud({
                               leftLayerId:
                                 swipe.leftLayerId && swipe.leftLayerId !== layer.id
                                   ? swipe.leftLayerId
-                                  : layers.find((l) => l.id !== layer.id)?.id ?? null,
+                                  : swipeableLayers.find((l) => l.id !== layer.id)?.id ?? null,
                             })
                           }
                           className={cn(

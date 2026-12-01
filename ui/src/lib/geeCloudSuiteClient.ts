@@ -612,6 +612,7 @@ export interface GeeMapLayerItem {
   pinned: boolean;
   tileUrlTemplate?: string | null;
   previewDataUrl?: string | null;
+  vectorGeoJson?: Record<string, any> | null;
   visMin: number;
   visMax: number;
   palette: string[];
@@ -842,9 +843,12 @@ export function setGeeSwipeState(patch: Partial<GeeSwipeState>): void {
         ? Math.max(2, Math.min(98, patch.positionPct))
         : storeState.swipe.positionPct,
   };
-  if (merged.enabled && (!merged.leftLayerId || !merged.rightLayerId) && storeState.layers.length >= 2) {
-    merged.leftLayerId = merged.leftLayerId ?? storeState.layers[1].id;
-    merged.rightLayerId = merged.rightLayerId ?? storeState.layers[0].id;
+  const swipeableLayers = storeState.layers.filter(
+    (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
+  );
+  if (merged.enabled && (!merged.leftLayerId || !merged.rightLayerId) && swipeableLayers.length >= 2) {
+    merged.leftLayerId = merged.leftLayerId ?? swipeableLayers[1].id;
+    merged.rightLayerId = merged.rightLayerId ?? swipeableLayers[0].id;
   }
   storeState = {
     ...storeState,

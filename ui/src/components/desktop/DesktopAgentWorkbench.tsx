@@ -91,6 +91,7 @@ import {
   resolveAoiSync,
 } from "@/shell/api/agentLogic";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
+import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
   classifyStreamEvents,
   confirmSnapshotOf,
@@ -5701,6 +5702,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         }
 
                         case "gee_artifact": {
+                          if (item.tool_id.startsWith("geo_vector_")) {
+                            return (
+                              <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">
+                                <GeoVectorArtifactCard
+                                  key={`${activeSessionId || "local"}:${item.run_id}:${item.call_id}:${item.seq}`}
+                                  toolId={item.tool_id}
+                                  summary={item.summary}
+                                  onViewOnMap={() => void handleFocusScenesOnMap()}
+                                />
+                              </div>
+                            );
+                          }
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full">
                               <GeeScriptConfirmCard

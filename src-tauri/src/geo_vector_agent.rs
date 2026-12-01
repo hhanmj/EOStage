@@ -1,0 +1,731 @@
+//! Agent extension tool handlers and opaque UI artifact loader for
+//! Multimodal Geo-Vector extraction (`geo_vector_prepare`,
+//! `geo_vector_inspect_tile`, `geo_vector_vectorize`, `geo_vector_artifact_get`).
+//!
+//! Security & privacy invariants:
+//! - Strict opaque IDs (`[A-Za-z0-9_-]{1,64}`) and symlink containment under
+//!   `<app_data_dir>/geo_vector_jobs/<job_id>/`.
+//! - NEVER falls back to Session auto-injected `bbox` for georeferencing.
+//! - Runs `sanitize_for_agent_trace` FIRST, then attaches `_vision_images` AFTER
+//!   so `TurnDispatcher::handle` strips raw base64 before `trace.jsonl` while
+//!   routing validated images into bounded `[host-vision]` messages.
+//! - UI artifact loader omits `output_path` / `downloaded_file` / `downloaded_path`
+//!   so read queries never trigger bogus download-task records or leak paths.
+
+use base64::Engine as _;
+use insar_gis::{
+    load_geo_vector_job_meta, GeoVectorAnnotationInput, GeoVectorPrepareRequest,
+    GeoVectorVectorizeRequest, MAX_TILE_PNG_BYTES,
+};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static GEO_VECTOR_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const ALLOWED_RASTER_EXTS: &[&str] = &["tif", "tiff", "img", "vrt", "png", "jpg", "jpeg"];
+
+pub(crate) fn is_valid_opaque_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn next_job_id() -> String {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = GEO_VECTOR_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("gv-{ts_ms}-{seq}")
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+}
+
+fn resolve_contained_job_dir(app_data_dir: &Path, job_id: &str) -> Result<PathBuf, String> {
+    if !is_valid_opaque_id(job_id) {
+        return Err("INVALID_JOB_ID: job_id 仅允许 1..=64 位字母、数字、下划线或连字符".to_owned());
+    }
+    if is_symlink_path(app_data_dir) {
+        return Err("UNSAFE_JOB_DIR: 拒绝访问符号链接应用数据目录".to_owned());
+    }
+    let jobs_root = app_data_dir.join("geo_vector_jobs");
+    if is_symlink_path(&jobs_root) {
+        return Err("UNSAFE_JOB_DIR: 拒绝访问符号链接 geo_vector_jobs 目录".to_owned());
+    }
+    let job_dir = jobs_root.join(job_id.trim());
+    if is_symlink_path(&job_dir)
+        || is_symlink_path(&job_dir.join("job_meta.json"))
+        || is_symlink_path(&job_dir.join("tiles"))
+        || is_symlink_path(&job_dir.join("outputs"))
+    {
+        return Err("UNSAFE_JOB_DIR: 拒绝访问符号链接任务目录或子目录".to_owned());
+    }
+    Ok(job_dir)
+}
+
+fn validate_raster_file_path(path: &Path) -> Result<PathBuf, String> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("UNSAFE_RASTER_PATH: 拒绝包含上级目录跳转的栅格路径".to_owned());
+    }
+    if is_symlink_path(path) {
+        return Err("UNSAFE_RASTER_PATH: 拒绝通过符号链接读取源栅格".to_owned());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !ALLOWED_RASTER_EXTS.contains(&ext.as_str()) {
+        return Err(format!(
+            "UNSUPPORTED_RASTER_FORMAT: 不支持的影像扩展名 .{ext}（仅支持 GeoTIFF/IMG/VRT/PNG/JPEG）"
+        ));
+    }
+    if !path.is_file() {
+        return Err("RASTER_NOT_FOUND: 指定的源栅格文件不存在或不可读".to_owned());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_gis_output_file(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    gis_output_name: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = gis_output_name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains("..")
+    {
+        return Err(
+            "INVALID_GIS_OUTPUT_NAME: gis_output_name 必须为纯文件名（不能包含目录分隔符）"
+                .to_owned(),
+        );
+    }
+    let mut dirs = Vec::new();
+    if let Some(root) = default_output_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .filter(|p| {
+            p.is_absolute()
+                && !p.components().any(|c| matches!(c, Component::ParentDir))
+                && !is_symlink_path(p)
+        })
+    {
+        let d = root.join("gis_outputs");
+        if !is_symlink_path(&d) {
+            dirs.push(d);
+        }
+    }
+    let app_gis = app_data_dir.join("gis_outputs");
+    if !is_symlink_path(&app_gis) {
+        dirs.push(app_gis);
+    }
+    for dir in dirs {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return validate_raster_file_path(&candidate);
+        }
+    }
+    Err(format!(
+        "GIS_OUTPUT_NOT_FOUND: 在受控 gis_outputs 目录中未找到影像文件 {trimmed}"
+    ))
+}
+
+fn resolve_prepare_source_path(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    input: &Value,
+    existing_job_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(art_id) = input
+        .get("gee_artifact_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_opaque_id(art_id) {
+            return Err("INVALID_GEE_ARTIFACT_ID: gee_artifact_id 格式无效".to_owned());
+        }
+        let rec = crate::gee_cloud_suite::load_gee_artifact(app_data_dir, art_id)?;
+        let out_path = rec
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "GEE_ARTIFACT_NO_LOCAL_RASTER: 图层 {art_id} 仅有云端预览图、尚未下载到本地 GeoTIFF；请先执行分块下载后再矢量化"
+                )
+            })?;
+        return validate_raster_file_path(Path::new(out_path));
+    }
+    if let Some(name) = input
+        .get("gis_output_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return resolve_gis_output_file(app_data_dir, default_output_root, name);
+    }
+    if let Some(host_resolved) = input
+        .get("_resolved_host_input_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return validate_raster_file_path(Path::new(host_resolved));
+    }
+    // Security invariant: NEVER accept arbitrary model-supplied `input_path`
+    // outside opaque references (`gee_artifact_id`, `gis_output_name`, host-only
+    // `_resolved_host_input_path` from user text, or existing `job_meta.json`).
+    if let Some(dir) = existing_job_dir {
+        if let Ok(meta) = load_geo_vector_job_meta(dir) {
+            return validate_raster_file_path(Path::new(&meta.source_raster_path));
+        }
+    }
+    Err("MISSING_RASTER_SOURCE: 请指定 gee_artifact_id（已下载的 GEE 影像编号）、gis_output_name（gis_outputs 目录中的影像文件名），或在用户消息包含单个本地栅格路径时传入 source_ref=\"message_file\"".to_owned())
+}
+
+fn attach_vision_image(safe_summary: &mut Value, png_bytes: &[u8], caption: String) {
+    if png_bytes.is_empty() || png_bytes.len() > MAX_TILE_PNG_BYTES {
+        return;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    if let Some(obj) = safe_summary.as_object_mut() {
+        obj.insert(
+            "_vision_images".to_owned(),
+            json!([
+                {
+                    "mime_type": "image/png",
+                    "data_base64": b64,
+                    "caption": caption,
+                }
+            ]),
+        );
+    }
+}
+
+pub(crate) fn handle_geo_vector_prepare(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    input: &Value,
+) -> Value {
+    let requested_job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (job_id, is_existing_retry) = match requested_job_id {
+        Some(id) => {
+            if !is_valid_opaque_id(id) {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "geo_vector_prepare",
+                    "error": "INVALID_JOB_ID: job_id 格式无效",
+                }));
+            }
+            (id.to_owned(), true)
+        }
+        None => (next_job_id(), false),
+    };
+    let job_dir = match resolve_contained_job_dir(app_data_dir, &job_id) {
+        Ok(d) => d,
+        Err(err) => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_prepare",
+                "error": err,
+            }));
+        }
+    };
+    let source_path = match resolve_prepare_source_path(
+        app_data_dir,
+        default_output_root,
+        input,
+        is_existing_retry.then_some(job_dir.as_path()),
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_prepare",
+                "error": err,
+            }));
+        }
+    };
+
+    let existing_meta = is_existing_retry
+        .then(|| load_geo_vector_job_meta(&job_dir).ok())
+        .flatten();
+    let target_type = input
+        .get("target_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            existing_meta
+                .as_ref()
+                .map(|m| m.target_profile.profile.clone())
+        })
+        .unwrap_or_else(|| "generic".to_owned());
+    let bands = input
+        .get("bands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| existing_meta.as_ref().map(|m| m.selected_bands.clone()));
+    let max_preview_dim = input
+        .get("max_preview_dim")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let tile_size = input
+        .get("tile_size")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or_else(|| existing_meta.as_ref().map(|m| m.tile_size));
+    let overlap = input
+        .get("overlap")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .or_else(|| existing_meta.as_ref().map(|m| m.overlap));
+    let confirm_tiles = input
+        .get("confirm_tiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // CRITICAL: NEVER read auto-injected `input["bbox"]`. Only explicit
+    // `override_crs` + `override_bounds` (or carried-forward overrides from an
+    // existing pending job_meta.json on confirm_tiles retry) may override an
+    // unreferenced raster.
+    let explicit_override_crs = input
+        .get("override_crs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let explicit_override_bounds = input
+        .get("override_bounds")
+        .and_then(|v| serde_json::from_value::<[f64; 4]>(v.clone()).ok());
+    let (override_crs, override_bounds) =
+        if explicit_override_crs.is_some() || explicit_override_bounds.is_some() {
+            (explicit_override_crs, explicit_override_bounds)
+        } else if let Some(prev) = existing_meta.as_ref().filter(|m| m.override_applied) {
+            (Some(prev.crs.clone()), Some(prev.native_bounds))
+        } else {
+            (None, None)
+        };
+
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    let req = GeoVectorPrepareRequest {
+        input_path: source_path,
+        job_dir,
+        job_id: job_id.clone(),
+        target_type,
+        bands,
+        max_preview_dim,
+        tile_size,
+        overlap,
+        confirm_tiles,
+        override_crs,
+        override_bounds,
+    };
+
+    match engine.prepare_geo_vector_job(&req) {
+        Ok(prepared) => {
+            let meta = &prepared.meta;
+            let tile_summaries: Vec<Value> = meta
+                .tiles
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tile_id": t.tile_id,
+                        "row": t.row,
+                        "col": t.col,
+                        "width": t.width,
+                        "height": t.height,
+                        "preview_width": t.preview_width,
+                        "preview_height": t.preview_height,
+                        "wgs84_bbox": t.wgs84_bbox,
+                    })
+                })
+                .collect();
+            let next_step_hint_zh = if meta.confirm_required {
+                format!(
+                    "瓦片总数 ({}) 超过自动处理上限 ({})，尚未渲染瓦片。请向用户说明预计瓦片数与耗时，获得确认后再以 job_id=\"{}\" 与 confirm_tiles=true 重新调用，或调大 tile_size。",
+                    meta.tile_count, meta.auto_tile_cap, meta.job_id
+                )
+            } else if meta.tile_count == 1 {
+                "影像已完成单瓦片准备且概览图已送入视觉上下文。可直接基于像素坐标（pixel / normalized / normalized_1000_yx）调用 geo_vector_vectorize 生成候选矢量并触发红线 QA 自检。".to_owned()
+            } else {
+                format!(
+                    "影像已切分为 {} 个共享全局拉伸参数的重叠瓦片，概览图已送入视觉上下文。请按需调用 geo_vector_inspect_tile 逐片判读目标区域，再汇总调用 geo_vector_vectorize 完成投影、去重与红线 QA 核验。",
+                    meta.tile_count
+                )
+            };
+            let raw_summary = json!({
+                "ok": true,
+                "job_id": meta.job_id,
+                "status": if meta.confirm_required { "confirm_required" } else { "prepared" },
+                "target_profile": meta.target_profile.profile,
+                "recommended_geometry": meta.target_profile.recommended_geometry,
+                "width": meta.width,
+                "height": meta.height,
+                "band_count": meta.band_count,
+                "selected_bands": meta.selected_bands,
+                "crs": meta.crs_label,
+                "metric_crs": meta.metric_crs_label,
+                "wgs84_bbox": meta.wgs84_bbox,
+                "native_gsd_m": (meta.native_gsd_m * 1000.0).round() / 1000.0,
+                "effective_preview_gsd_m": (meta.effective_preview_gsd_m * 1000.0).round() / 1000.0,
+                "valid_pixel_fraction": (meta.valid_pixel_fraction * 10000.0).round() / 10000.0,
+                "overview_width": meta.overview_width,
+                "overview_height": meta.overview_height,
+                "tile_size": meta.tile_size,
+                "overlap": meta.overlap,
+                "tile_count": meta.tile_count,
+                "auto_tile_cap": meta.auto_tile_cap,
+                "confirm_required": meta.confirm_required,
+                "override_applied": meta.override_applied,
+                "known_limitations": meta.target_profile.known_limitations,
+                "tiles": tile_summaries,
+                "next_step_hint_zh": next_step_hint_zh,
+            });
+            // Sanitize FIRST, then attach _vision_images AFTER.
+            let mut safe = crate::gee_cloud_suite::sanitize_for_agent_trace(&raw_summary);
+            if let Some(png_bytes) = prepared.overview_png.as_deref() {
+                let caption = format!(
+                    "矢量化任务 {} 概览图（{}x{} 像素，坐标系 {}，共 {} 个瓦片，概览采样约 {:.2} m/px）。请结合像素或归一化坐标进行目标判读。",
+                    meta.job_id,
+                    meta.overview_width,
+                    meta.overview_height,
+                    meta.crs_label,
+                    meta.tile_count,
+                    meta.effective_preview_gsd_m
+                );
+                attach_vision_image(&mut safe, png_bytes, caption);
+            }
+            safe
+        }
+        Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_prepare",
+            "error_code": err.code().as_str(),
+            "error": err.to_string(),
+        })),
+    }
+}
+
+pub(crate) fn handle_geo_vector_inspect_tile(app_data_dir: &Path, input: &Value) -> Value {
+    let job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let tile_id = input
+        .get("tile_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !is_valid_opaque_id(tile_id) {
+        return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_inspect_tile",
+            "error": "INVALID_TILE_ID: tile_id 格式无效",
+        }));
+    }
+    let job_dir = match resolve_contained_job_dir(app_data_dir, job_id) {
+        Ok(d) => d,
+        Err(err) => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_inspect_tile",
+                "error": err,
+            }));
+        }
+    };
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    match engine.read_geo_vector_tile_png(&job_dir, tile_id) {
+        Ok((tile, png_bytes)) => {
+            let raw_summary = json!({
+                "ok": true,
+                "job_id": job_id,
+                "tile_id": tile.tile_id,
+                "row": tile.row,
+                "col": tile.col,
+                "x_offset": tile.x_offset,
+                "y_offset": tile.y_offset,
+                "width": tile.width,
+                "height": tile.height,
+                "preview_width": tile.preview_width,
+                "preview_height": tile.preview_height,
+                "sx": tile.sx,
+                "sy": tile.sy,
+                "wgs84_bbox": tile.wgs84_bbox,
+                "coordinate_hint_zh": format!(
+                    "当前瓦片预览尺寸为 {}x{} 像素；调用 geo_vector_vectorize 时请填写 tile_id=\"{}\"，可选 coordinate_space=pixel（[x,y]）或 normalized（[0..1]）或 normalized_1000_yx（[y,x] 0..1000）。",
+                    tile.preview_width, tile.preview_height, tile.tile_id
+                ),
+            });
+            let mut safe = crate::gee_cloud_suite::sanitize_for_agent_trace(&raw_summary);
+            let caption = format!(
+                "矢量化任务 {} 瓦片 {}（{}x{} 像素，第 {} 行第 {} 列）。请在图中定位目标并输出该瓦片坐标系下的多边形/框/线/点标注。",
+                job_id,
+                tile.tile_id,
+                tile.preview_width,
+                tile.preview_height,
+                tile.row,
+                tile.col
+            );
+            attach_vision_image(&mut safe, &png_bytes, caption);
+            safe
+        }
+        Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_inspect_tile",
+            "error_code": err.code().as_str(),
+            "error": err.to_string(),
+        })),
+    }
+}
+
+pub(crate) fn handle_geo_vector_vectorize(app_data_dir: &Path, input: &Value) -> Value {
+    let job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let job_dir = match resolve_contained_job_dir(app_data_dir, job_id) {
+        Ok(d) => d,
+        Err(err) => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_vectorize",
+                "error": err,
+            }));
+        }
+    };
+    let tile_id = input
+        .get("tile_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref tid) = tile_id {
+        if !is_valid_opaque_id(tid) {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_vectorize",
+                "error": "INVALID_TILE_ID: tile_id 格式无效",
+            }));
+        }
+    }
+    let coordinate_space = input
+        .get("coordinate_space")
+        .and_then(Value::as_str)
+        .unwrap_or("pixel")
+        .to_owned();
+    let annotations: Vec<GeoVectorAnnotationInput> = match input.get("annotations") {
+        Some(val) => match serde_json::from_value(val.clone()) {
+            Ok(list) => list,
+            Err(err) => {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "geo_vector_vectorize",
+                    "error": format!("INVALID_ANNOTATIONS: annotations 解析失败: {err}"),
+                }));
+            }
+        },
+        None => {
+            return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": "geo_vector_vectorize",
+                "error": "MISSING_ANNOTATIONS: 缺少必填参数 annotations",
+            }));
+        }
+    };
+    if annotations.is_empty() || annotations.len() > 2000 {
+        return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_vectorize",
+            "error": "INVALID_ANNOTATIONS: annotations 数量须在 1..=2000 之间",
+        }));
+    }
+    for ann in &annotations {
+        if let Some(ref tid) = ann.tile_id {
+            if !tid.trim().is_empty() && !is_valid_opaque_id(tid) {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "geo_vector_vectorize",
+                    "error": "INVALID_TILE_ID: 标注中的 tile_id 格式无效",
+                }));
+            }
+        }
+    }
+
+    let req = GeoVectorVectorizeRequest {
+        job_dir,
+        tile_id,
+        coordinate_space,
+        annotations,
+        min_area_m2: input.get("min_area_m2").and_then(Value::as_f64),
+        max_area_m2: input.get("max_area_m2").and_then(Value::as_f64),
+        min_circularity: input.get("min_circularity").and_then(Value::as_f64),
+        simplify_m: input.get("simplify_m").and_then(Value::as_f64),
+        iou_threshold: input.get("iou_threshold").and_then(Value::as_f64),
+        point_dedup_px: input.get("point_dedup_px").and_then(Value::as_f64),
+        line_dedup_px: input.get("line_dedup_px").and_then(Value::as_f64),
+        stitch_touching: input.get("stitch_touching").and_then(Value::as_bool),
+    };
+
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    match engine.vectorize_geo_vector_annotations(&req) {
+        Ok(out) => {
+            let raw_summary = json!({
+                "ok": true,
+                "job_id": out.job_id,
+                "status": out.status,
+                "crs": out.crs_label,
+                "metric_crs": out.metric_crs,
+                "wgs84_bbox": out.wgs84_bbox,
+                "native_gsd_m": (out.native_gsd_m * 1000.0).round() / 1000.0,
+                "effective_preview_gsd_m": (out.effective_preview_gsd_m * 1000.0).round() / 1000.0,
+                "coordinate_space": out.coordinate_space,
+                "feature_counts": out.feature_counts,
+                "dropped_counts": out.dropped_counts,
+                "stitched_seam_merges": out.stitched_seam_merges,
+                "known_limitations": out.known_limitations,
+                "output_files": out.output_files,
+                "qa_review_prompt_zh": "已生成无填充红线 QA 叠加图并送入视觉上下文。请立即检查红线外环、橙色孔洞、黄色线与青色点是否与影像地物对齐；若存在明显偏移或漏检，可修正标注后重新调用 geo_vector_vectorize，否则向用户诚实汇报候选要素数量、坐标系、空间分辨率与已知局限性。",
+            });
+            let mut safe = crate::gee_cloud_suite::sanitize_for_agent_trace(&raw_summary);
+            let caption = format!(
+                "矢量化任务 {} 红线 QA 叠加复核图（候选面 {} / 线 {} / 点 {}，状态 candidate_unverified）。请核对边界贴合度后再向用户总结。",
+                out.job_id,
+                out.feature_counts.polygons,
+                out.feature_counts.lines,
+                out.feature_counts.points
+            );
+            attach_vision_image(&mut safe, &out.qa_overlay_png, caption);
+            safe
+        }
+        Err(err) => crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_vectorize",
+            "error_code": err.code().as_str(),
+            "error": err.to_string(),
+        })),
+    }
+}
+
+fn read_png_data_url_bounded(path: &Path) -> Option<String> {
+    if is_symlink_path(path) || !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty()
+        || bytes.len() > MAX_TILE_PNG_BYTES
+        || !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return None;
+    }
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    ))
+}
+
+fn read_json_bounded(path: &Path, max_bytes: usize) -> Option<Value> {
+    if is_symlink_path(path) || !path.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() as usize > max_bytes {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Opaque read-only artifact query for the Desktop UI (`geo_vector_artifact_get`).
+/// Deliberately omits `output_path` / `downloaded_file` / `downloaded_path` so
+/// read queries never record download tasks or expose host paths.
+pub(crate) fn load_geo_vector_artifact_for_ui(
+    app_data_dir: &Path,
+    job_id: &str,
+) -> Result<Value, String> {
+    let job_dir = resolve_contained_job_dir(app_data_dir, job_id)?;
+    let meta = load_geo_vector_job_meta(&job_dir).map_err(|e| e.to_string())?;
+    let outputs_dir = job_dir.join("outputs");
+    if is_symlink_path(&outputs_dir) {
+        return Err("INVALID_JOB_DIR: outputs 不允许为符号链接".to_owned());
+    }
+
+    let overview_data_url = read_png_data_url_bounded(&job_dir.join("overview.png"));
+    let qa_overlay_data_url = read_png_data_url_bounded(&outputs_dir.join("qa_overlay.png"));
+    let boundaries_geojson = read_json_bounded(
+        &outputs_dir.join("boundaries_4326.geojson"),
+        8 * 1024 * 1024,
+    );
+    let features_geojson_4326 =
+        read_json_bounded(&outputs_dir.join("features_4326.geojson"), 8 * 1024 * 1024);
+    let manifest = read_json_bounded(&outputs_dir.join("manifest.json"), 1024 * 1024);
+
+    let status = if manifest.is_some() {
+        "candidate_unverified"
+    } else if meta.confirm_required {
+        "confirm_required"
+    } else {
+        "prepared"
+    };
+
+    let output_files = manifest
+        .as_ref()
+        .and_then(|m| m.get("output_files"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+
+    Ok(json!({
+        "ok": true,
+        "dataset": "geo_vector_artifact_get",
+        "job_id": meta.job_id,
+        "status": status,
+        "target_profile": meta.target_profile.profile,
+        "recommended_geometry": meta.target_profile.recommended_geometry,
+        "crs": meta.crs_label,
+        "metric_crs": meta.metric_crs_label,
+        "wgs84_bbox": meta.wgs84_bbox,
+        "bbox": meta.wgs84_bbox,
+        "width": meta.width,
+        "height": meta.height,
+        "native_gsd_m": (meta.native_gsd_m * 1000.0).round() / 1000.0,
+        "effective_preview_gsd_m": (meta.effective_preview_gsd_m * 1000.0).round() / 1000.0,
+        "valid_pixel_fraction": (meta.valid_pixel_fraction * 10000.0).round() / 10000.0,
+        "tile_count": meta.tile_count,
+        "auto_tile_cap": meta.auto_tile_cap,
+        "confirm_required": meta.confirm_required,
+        "known_limitations": meta.target_profile.known_limitations,
+        "overview_data_url": overview_data_url,
+        "qa_overlay_data_url": qa_overlay_data_url,
+        "boundaries_geojson": boundaries_geojson,
+        "features_geojson_4326": features_geojson_4326,
+        "manifest": manifest,
+        "output_files": output_files,
+    }))
+}

@@ -437,12 +437,16 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     let mut detected_tile_type: Option<u8> = None;
 
     {
-        let blob_file = create_exclusive_writable_file(&blob_tmp_path, "PMTILES_SCRATCH_CREATE_FAILED")?;
+        let blob_file =
+            create_exclusive_writable_file(&blob_tmp_path, "PMTILES_SCRATCH_CREATE_FAILED")?;
         let mut blob_writer = BufWriter::with_capacity(256 * 1024, blob_file);
 
         for (tile_id, z_u8, path) in &indexed {
             const MAX_PMTILES_TILE_BYTES: u64 = 64 * 1024 * 1024;
-            let tf = crate::geodata_tools::open_file_readonly_nofollow(path, "PMTILES_READ_TILE_FAILED")?;
+            let tf = crate::geodata_tools::open_file_readonly_nofollow(
+                path,
+                "PMTILES_READ_TILE_FAILED",
+            )?;
             let mut bytes = Vec::new();
             tf.take(MAX_PMTILES_TILE_BYTES + 1)
                 .read_to_end(&mut bytes)
@@ -1037,14 +1041,15 @@ impl PmTilesStreamingSession {
                                             writeln!(cw, "{hdr_json}")
                                                 .map_err(|e| format!("PMTILES_CKPT_WRITE: {e}"))?;
                                             for vl in &valid_lines {
-                                                writeln!(cw, "{vl}")
-                                                    .map_err(|e| format!("PMTILES_CKPT_WRITE: {e}"))?;
+                                                writeln!(cw, "{vl}").map_err(|e| {
+                                                    format!("PMTILES_CKPT_WRITE: {e}")
+                                                })?;
                                             }
                                             cw.flush()
                                                 .map_err(|e| format!("PMTILES_CKPT_FLUSH: {e}"))?;
-                                            let inner = cw
-                                                .into_inner()
-                                                .map_err(|e| format!("PMTILES_CKPT_FLUSH: {}", e.into_error()))?;
+                                            let inner = cw.into_inner().map_err(|e| {
+                                                format!("PMTILES_CKPT_FLUSH: {}", e.into_error())
+                                            })?;
                                             inner
                                                 .sync_all()
                                                 .map_err(|e| format!("PMTILES_CKPT_SYNC: {e}"))
@@ -1370,11 +1375,7 @@ impl PmTilesStreamingSession {
         }
 
         invalidate_local_pmtiles_cache(&self.output_path);
-        crate::geodata_tools::atomic_replace_file(
-            &part_path,
-            &self.output_path,
-            "PMTILES_RENAME",
-        )?;
+        crate::geodata_tools::atomic_replace_file(&part_path, &self.output_path, "PMTILES_RENAME")?;
         part_guard.0 = None;
         let _ = fs::remove_file(&self.blobs_path);
         let _ = fs::remove_file(&self.ckpt_path);
@@ -1496,7 +1497,9 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
     let lmeta = fs::symlink_metadata(path)
         .map_err(|e| format!("PMTILES_STAT_FAILED: 无法访问本地文件 ({e})"))?;
     if lmeta.file_type().is_symlink() {
-        return Err("PMTILES_SYMLINK_REJECTED: 出于安全限制，拒绝打开符号链接 PMTiles 文件".to_owned());
+        return Err(
+            "PMTILES_SYMLINK_REJECTED: 出于安全限制，拒绝打开符号链接 PMTiles 文件".to_owned(),
+        );
     }
     if !lmeta.is_file() {
         return Err("PMTILES_NOT_A_FILE: 目标路径不是常规文件".to_owned());
@@ -1532,10 +1535,8 @@ pub fn inspect_and_register_local_pmtiles(path: &Path) -> Result<LocalPmTilesInf
     }
 
     let (hdr, metadata_val, root_entries) = {
-        let mut file = crate::geodata_tools::open_file_readonly_nofollow(
-            &canonical,
-            "PMTILES_OPEN_FAILED",
-        )?;
+        let mut file =
+            crate::geodata_tools::open_file_readonly_nofollow(&canonical, "PMTILES_OPEN_FAILED")?;
         let mut buf = [0u8; PMTILES_HEADER_LEN];
         file.read_exact(&mut buf)
             .map_err(|e| format!("PMTILES_READ_HEADER_FAILED: {e}"))?;

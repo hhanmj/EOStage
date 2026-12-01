@@ -9690,9 +9690,9 @@ fn extension_download_tools_obey_session_permission_mode_parity_with_create_task
         );
     }
 
-    // 2. AutoApprove mode: model-suggested custom output_root is blocked with
-    //    `output_dir_unverified`, AND direct extension download calls without an
-    //    approved `propose_plan` are blocked with `plan_approval_required`.
+    // 2. AutoApprove mode: model-suggested custom output_root is STILL blocked with
+    //    `output_dir_unverified`, while default-dir extension download persists atomic
+    //    `auto_by_mode` approval audit and executes cleanly.
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
         .unwrap();
@@ -9707,36 +9707,44 @@ fn extension_download_tools_obey_session_permission_mode_parity_with_create_task
             "nisar_create_subset_task",
             json!({"source_batch_id": "batch-1"}),
         ),
-        text_turn(json!({"text": "直接扩展下载未走审批计划，已拦截。", "claims": []})),
+        text_turn(json!({"text": "已在自动批准模式下创建 NISAR 子集任务。", "claims": []})),
     ]);
     f.host
         .send(&f.session, "执行 NISAR 裁剪下载", SendContext::default())
         .unwrap();
     events_of(&f, "conclusion", 2);
 
-    assert!(
-        f.fake.extension_calls.lock().unwrap().is_empty(),
-        "AutoApprove must NEVER execute direct side-effect extension download calls without plan approval"
-    );
-    let rounds = tool_rounds(&f);
-    for (call_id, expected_reason) in [
-        ("c-nisar-custom-dir", "output_dir_unverified"),
-        ("c-nisar-auto-ok", "plan_approval_required"),
-    ] {
-        let failed = rounds
-            .iter()
-            .find(|r| r["call_id"] == call_id && r["status"] == "failed")
-            .unwrap_or_else(|| panic!("expected failed tool_round for {call_id}: {rounds:?}"));
-        let out_summary = failed["output_summary"].as_str().unwrap_or("");
-        assert!(
-            out_summary.contains(expected_reason)
-                || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
-            "expected {expected_reason} / AGENT_APPROVAL_REQUIRED for {call_id}: {failed}"
+    {
+        let ext_calls = f.fake.extension_calls.lock().unwrap();
+        assert_eq!(
+            ext_calls.len(),
+            1,
+            "only the default-dir AutoApprove call should execute: {ext_calls:?}"
         );
+        assert_eq!(ext_calls[0].0, "nisar_create_subset_task");
+    }
+    let rounds = tool_rounds(&f);
+    let failed = rounds
+        .iter()
+        .find(|r| r["call_id"] == "c-nisar-custom-dir" && r["status"] == "failed")
+        .unwrap_or_else(|| panic!("expected failed tool_round for c-nisar-custom-dir: {rounds:?}"));
+    let out_summary = failed["output_summary"].as_str().unwrap_or("");
+    assert!(
+        out_summary.contains("output_dir_unverified")
+            || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
+        "expected output_dir_unverified / AGENT_APPROVAL_REQUIRED for c-nisar-custom-dir: {failed}"
+    );
+    let auto_ev = events_of(&f, "approval", 1).remove(0);
+    let auto_plan_id = auto_ev["plan_id"].as_str().unwrap().to_owned();
+    {
+        let store = f.fake.store.lock().unwrap();
+        let row = store.agent_approval(&auto_plan_id).unwrap().unwrap();
+        assert_eq!(row.decided_via, "auto_by_mode");
+        assert_eq!(row.mode.as_deref(), Some("auto_approve"));
     }
 
-    // 3. FullAccess mode: direct side-effect extension download tools STILL require
-    //    `propose_plan` approval and persistence trail (`plan_approval_required`).
+    // 3. FullAccess mode: default-dir download persists atomic `auto_by_mode` (`full_access`)
+    //    approval audit and executes; unverified custom dirs remain blocked.
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
         .unwrap();
@@ -9746,30 +9754,30 @@ fn extension_download_tools_obey_session_permission_mode_parity_with_create_task
             "nisar_create_subset_task",
             json!({"source_batch_id": "batch-1"}),
         ),
-        text_turn(json!({"text": "完全访问模式下仍需先提交审批计划。", "claims": []})),
+        text_turn(json!({"text": "已在完全访问模式下完成授权并启动下载。", "claims": []})),
     ]);
     f.host
         .send(&f.session, "完全访问直接下载", SendContext::default())
         .unwrap();
     events_of(&f, "conclusion", 3);
 
-    assert!(
-        f.fake.extension_calls.lock().unwrap().is_empty(),
-        "FullAccess must NEVER execute direct side-effect extension download calls without plan approval"
-    );
-    let rounds = tool_rounds(&f);
-    let failed = rounds
-        .iter()
-        .find(|r| r["call_id"] == "c-nisar-full-direct" && r["status"] == "failed")
-        .unwrap_or_else(|| {
-            panic!("expected failed tool_round for c-nisar-full-direct: {rounds:?}")
-        });
-    let out_summary = failed["output_summary"].as_str().unwrap_or("");
-    assert!(
-        out_summary.contains("plan_approval_required")
-            || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
-        "expected plan_approval_required / AGENT_APPROVAL_REQUIRED for c-nisar-full-direct: {failed}"
-    );
+    {
+        let ext_calls = f.fake.extension_calls.lock().unwrap();
+        assert_eq!(
+            ext_calls.len(),
+            2,
+            "FullAccess default-dir extension download should execute after persisting approval: {ext_calls:?}"
+        );
+        assert_eq!(ext_calls[1].0, "nisar_create_subset_task");
+    }
+    let full_ev = events_of(&f, "approval", 2).pop().unwrap();
+    let full_plan_id = full_ev["plan_id"].as_str().unwrap().to_owned();
+    {
+        let store = f.fake.store.lock().unwrap();
+        let row = store.agent_approval(&full_plan_id).unwrap().unwrap();
+        assert_eq!(row.decided_via, "auto_by_mode");
+        assert_eq!(row.mode.as_deref(), Some("full_access"));
+    }
 }
 
 #[test]
@@ -9864,16 +9872,19 @@ fn gis_external_execute_obeys_confirm_changes_and_blocks_output_override_in_auto
         "AutoApprove must NEVER execute direct side-effect gis_external_execute without plan approval"
     );
     let rounds = tool_rounds(&f);
-    for call_id in ["c-gis-bad-out", "c-gis-auto-ok"] {
+    for (call_id, expected_reason) in [
+        ("c-gis-bad-out", "output_dir_unverified"),
+        ("c-gis-auto-ok", "plan_approval_required"),
+    ] {
         let failed = rounds
             .iter()
             .find(|r| r["call_id"] == call_id && r["status"] == "failed")
             .unwrap_or_else(|| panic!("expected failed tool_round for {call_id}: {rounds:?}"));
         let out_summary = failed["output_summary"].as_str().unwrap_or("");
         assert!(
-            out_summary.contains("plan_approval_required")
+            out_summary.contains(expected_reason)
                 || out_summary.contains("AGENT_APPROVAL_REQUIRED"),
-            "expected plan_approval_required / AGENT_APPROVAL_REQUIRED for {call_id}: {failed}"
+            "expected {expected_reason} / AGENT_APPROVAL_REQUIRED for {call_id}: {failed}"
         );
     }
 }
@@ -9980,6 +9991,21 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
     assert_eq!(plan_row.status, "approved");
     assert_eq!(approval_row.decision, "approved");
 
+    let count_rows = |table: &str| -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        rusqlite::Connection::open(f.root.join("store.db"))
+            .unwrap()
+            .query_row(&sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(detail
+        .events
+        .iter()
+        .any(|r| r.kind == "approval" && r.payload["decision"] == "approved"));
+    assert_eq!(count_rows("agent_plans"), 1);
+    assert_eq!(count_rows("agent_approvals"), 1);
+
     // Unsupported operation in FullAccess / AutoApprove MUST be rejected BEFORE any approval/plan row write!
     f.host
         .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
@@ -10001,11 +10027,12 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
         .send(&f.session, "执行不支持算子", SendContext::default())
         .unwrap();
     events_of(&f, "conclusion", 4);
-    // Still only 1 extension execution & 1 approval event (from c-local-propose above, ZERO for c-local-bad-op)
+    // Still only 1 extension execution & 1 plan/approval row (from c-local-propose above, ZERO for c-local-bad-op)
     assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
-    assert_eq!(events_of(&f, "approval", 1).len(), 1);
+    assert_eq!(count_rows("agent_plans"), 1);
+    assert_eq!(count_rows("agent_approvals"), 1);
 
-    // Reproject missing target_crs under FullAccess MUST ALSO fail pre-approval with ZERO plan/approval rows!
+    // Reproject missing target_crs under FullAccess MUST ALSO fail with ZERO plan/approval rows!
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
             "c-local-missing-crs",
@@ -10024,7 +10051,8 @@ fn gis_local_process_obeys_confirm_changes_and_persists_auto_approve_audit() {
         .unwrap();
     events_of(&f, "conclusion", 5);
     assert_eq!(f.fake.extension_calls.lock().unwrap().len(), 1);
-    assert_eq!(events_of(&f, "approval", 1).len(), 1);
+    assert_eq!(count_rows("agent_plans"), 1);
+    assert_eq!(count_rows("agent_approvals"), 1);
 }
 
 #[test]
@@ -10176,10 +10204,11 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
         "AutoApprove must NEVER pass gee_params.output_path custom dir to open_geodata_query"
     );
 
-    // Neither AutoApprove nor FullAccess may bypass plan approval via direct side-effect extension download tools!
-    for (idx, (mode_label, mode)) in [
-        ("auto", PermissionMode::AutoApprove),
-        ("full", PermissionMode::FullAccess),
+    // Under AutoApprove & FullAccess, clean open_geodata_query downloads without custom dirs
+    // MUST persist an atomic `auto_by_mode` AgentPlanRow + AgentApprovalRow before executing.
+    for (idx, (mode_label, mode, expected_mode)) in [
+        ("auto", PermissionMode::AutoApprove, "auto_approve"),
+        ("full", PermissionMode::FullAccess, "full_access"),
     ]
     .into_iter()
     .enumerate()
@@ -10194,7 +10223,7 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
                 "open_geodata_query",
                 json!({"dataset": "aws_sentinel1_grd", "tool_name": "download"}),
             ),
-            text_turn(json!({"text": "已要求走计划审批门禁。", "claims": []})),
+            text_turn(json!({"text": "已完成授权并启动开放数据下载。", "claims": []})),
         ]);
         f.host
             .send(
@@ -10206,20 +10235,15 @@ fn open_geodata_query_allows_readonly_search_but_blocks_downloads_under_confirm_
         events_of(&f, "conclusion", conclusion_count + 2 + idx);
         assert_eq!(
             f.fake.extension_calls.lock().unwrap().len(),
-            3,
-            "{mode_label} must NEVER invoke side-effect open_geodata_query download without plan approval"
+            3 + idx + 1,
+            "{mode_label} should invoke open_geodata_query download only after persisting approval audit"
         );
-        let rounds = tool_rounds(&f);
-        let failed = rounds
-            .iter()
-            .find(|r| r["call_id"] == cid && r["status"] == "failed")
-            .unwrap_or_else(|| panic!("expected denied tool_round for {cid}: {rounds:?}"));
-        let summary = failed["output_summary"].as_str().unwrap_or("");
-        assert!(
-            summary.contains("plan_approval_required")
-                || summary.contains("AGENT_APPROVAL_REQUIRED"),
-            "expected plan_approval_required denial for {mode_label}: {failed}"
-        );
+        let approval_ev = events_of(&f, "approval", idx + 1).pop().unwrap();
+        let plan_id = approval_ev["plan_id"].as_str().unwrap();
+        let store = f.fake.store.lock().unwrap();
+        let row = store.agent_approval(plan_id).unwrap().unwrap();
+        assert_eq!(row.decided_via, "auto_by_mode");
+        assert_eq!(row.mode.as_deref(), Some(expected_mode));
     }
 }
 
@@ -12977,13 +13001,9 @@ fn exhausted_empty_reply_after_tool_call_falls_back_to_nonempty_summary() {
         .host
         .send(&f.session, "查看当前任务", SendContext::default())
         .unwrap();
+    let conclusion = events_of(&f, "conclusion", 1).pop().unwrap();
     assert_eq!(wait_run_terminal(&f, &run_id), "completed");
-    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
-    let conclusion = events
-        .iter()
-        .find(|e| e.kind == "conclusion")
-        .expect("conclusion event present");
-    let text = conclusion.payload["text"].as_str().unwrap_or("");
+    let text = conclusion["text"].as_str().unwrap_or("");
     assert!(
         text.contains("已完成 1 项工具调用"),
         "expected non-empty fallback summary, got {text:?}"

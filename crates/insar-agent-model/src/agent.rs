@@ -200,6 +200,15 @@ impl Model for KeyedModel {
     }
 }
 
+/// Prefix identifying host-injected tool vision messages (`role: "user_multimodal"`)
+/// so bounded live-window eviction and history compaction never affect user-uploaded images.
+pub const HOST_VISION_PREFIX: &str = "[host-vision]";
+
+/// Maximum number of live tool-injected vision images kept concurrently in-flight
+/// in a single turn's message history. Older `[host-vision]` messages are downgraded
+/// to plain text while preserving user-uploaded multimodal messages untouched.
+pub const MAX_LIVE_HOST_VISION_IMAGES: usize = 2;
+
 /// W3a implements this trait: it alone checks tool catalog, tier, approval and run records.
 pub trait Dispatcher: Sync {
     fn execute<'a>(
@@ -210,6 +219,67 @@ pub trait Dispatcher: Sync {
 
     fn accepts_unoffered_calls(&self) -> bool {
         false
+    }
+
+    /// Drains synthetic `[host-vision]` multimodal messages queued during the
+    /// just-completed assistant step. Called strictly after all tool calls in
+    /// the step finish so parallel `tool_result` / `functionResponse` entries
+    /// stay contiguous before any follow-up user multimodal block.
+    fn take_pending_vision_messages(&self) -> Vec<Message> {
+        Vec::new()
+    }
+}
+
+fn is_host_vision_multimodal(msg: &Message) -> Option<(String, usize)> {
+    if msg.role != "user_multimodal" {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&msg.content).ok()?;
+    let text = payload.get("text").and_then(Value::as_str)?;
+    if !text.starts_with(HOST_VISION_PREFIX) {
+        return None;
+    }
+    let img_count = payload
+        .get("images")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Some((text.to_owned(), img_count))
+}
+
+/// Bounds live `[host-vision]` tool-injected images to `max_live_images`,
+/// downgrading older `[host-vision]` messages to plain `role: "user"` text
+/// while leaving user-uploaded multimodal messages untouched.
+pub fn downgrade_excess_host_vision_messages(messages: &mut [Message], max_live_images: usize) {
+    let mut live_images = 0usize;
+    for msg in messages.iter_mut().rev() {
+        let Some((text, img_count)) = is_host_vision_multimodal(msg) else {
+            continue;
+        };
+        if img_count == 0 {
+            msg.role = "user".into();
+            msg.content = text;
+            continue;
+        }
+        if live_images == 0 && img_count > max_live_images {
+            // Always retain the newest host-vision message, capping its own image array.
+            if let Ok(mut payload) = serde_json::from_str::<Value>(&msg.content) {
+                if let Some(arr) = payload.get_mut("images").and_then(Value::as_array_mut) {
+                    let drop_n = arr.len().saturating_sub(max_live_images);
+                    if drop_n > 0 {
+                        arr.drain(0..drop_n);
+                    }
+                    live_images += arr.len();
+                    msg.content = payload.to_string();
+                    continue;
+                }
+            }
+        }
+        if live_images.saturating_add(img_count) <= max_live_images {
+            live_images += img_count;
+        } else {
+            msg.role = "user".into();
+            msg.content = format!("{text}\n[已归档早期工具图像以控制上下文体积]");
+        }
     }
 }
 
@@ -1234,6 +1304,14 @@ impl AgentLoop {
                         .to_string(),
                 });
                 checkpoint.tool_results.push(result);
+            }
+            let pending_vision = dispatcher.take_pending_vision_messages();
+            if !pending_vision.is_empty() {
+                checkpoint.messages.extend(pending_vision);
+                downgrade_excess_host_vision_messages(
+                    &mut checkpoint.messages,
+                    MAX_LIVE_HOST_VISION_IMAGES,
+                );
             }
         }
         Err(with_checkpoint(
