@@ -4607,54 +4607,57 @@ fn publish_file_batch_atomically_impl(
                 }
                 #[cfg(not(unix))]
                 {
-                    match fs::symlink_metadata(_target_dst) {
-                        Ok(meta) => {
-                            if is_reparse_or_symlink_meta(&meta) {
-                                Err(error(
-                                    NativeGisErrorCode::DemReprojectionFailed,
-                                    "目标输出文件为符号链接，拒绝覆盖",
-                                ))
-                            } else if meta.is_dir() {
-                                Err(error(
-                                    NativeGisErrorCode::DemReprojectionFailed,
-                                    "目标输出路径为目录，拒绝覆盖",
-                                ))
-                            } else {
-                                let orig_f = fs::File::open(_target_dst).map_err(|_| {
-                                    error(
-                                        NativeGisErrorCode::DemReprojectionFailed,
-                                        "无法打开目标输出文件以读取文件标识",
-                                    )
-                                })?;
-                                let fmeta = orig_f.metadata().map_err(|_| {
-                                    error(
-                                        NativeGisErrorCode::DemReprojectionFailed,
-                                        "无法校验目标输出文件类型",
-                                    )
-                                })?;
-                                if !fmeta.file_type().is_file() {
+                    (|| -> Result<Option<BatchBackupFileId>, NativeGisError> {
+                        match fs::symlink_metadata(_target_dst) {
+                            Ok(meta) => {
+                                if is_reparse_or_symlink_meta(&meta) {
                                     Err(error(
                                         NativeGisErrorCode::DemReprojectionFailed,
-                                        "目标输出路径不是常规文件，拒绝覆盖",
+                                        "目标输出文件为符号链接，拒绝覆盖",
+                                    ))
+                                } else if meta.is_dir() {
+                                    Err(error(
+                                        NativeGisErrorCode::DemReprojectionFailed,
+                                        "目标输出路径为目录，拒绝覆盖",
                                     ))
                                 } else {
-                                    let orig_id = read_non_unix_file_id(&orig_f).map_err(|_| {
+                                    let orig_f = fs::File::open(_target_dst).map_err(|_| {
                                         error(
                                             NativeGisErrorCode::DemReprojectionFailed,
-                                            "无法读取目标输出文件标识",
+                                            "无法打开目标输出文件以读取文件标识",
                                         )
                                     })?;
-                                    drop(orig_f);
-                                    Ok(Some(orig_id))
+                                    let fmeta = orig_f.metadata().map_err(|_| {
+                                        error(
+                                            NativeGisErrorCode::DemReprojectionFailed,
+                                            "无法校验目标输出文件类型",
+                                        )
+                                    })?;
+                                    if !fmeta.file_type().is_file() {
+                                        Err(error(
+                                            NativeGisErrorCode::DemReprojectionFailed,
+                                            "目标输出路径不是常规文件，拒绝覆盖",
+                                        ))
+                                    } else {
+                                        let orig_id =
+                                            read_non_unix_file_id(&orig_f).map_err(|_| {
+                                                error(
+                                                    NativeGisErrorCode::DemReprojectionFailed,
+                                                    "无法读取目标输出文件标识",
+                                                )
+                                            })?;
+                                        drop(orig_f);
+                                        Ok(Some(orig_id))
+                                    }
                                 }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                            Err(_) => Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "无法检查目标输出文件状态",
+                            )),
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        Err(_) => Err(error(
-                            NativeGisErrorCode::DemReprojectionFailed,
-                            "无法检查目标输出文件状态",
-                        )),
-                    }
+                    })()
                 }
             };
 

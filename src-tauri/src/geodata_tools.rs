@@ -6946,18 +6946,35 @@ impl XyzExportStagingGuard {
         stage_dir: &Path,
         out_dir: Option<&Path>,
         registry_path: Option<&Path>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut state = XYZ_GLOBAL_QUOTA_STATE
             .lock()
             .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-        state.active_dirs.insert(stage_dir.to_path_buf());
+        if state.active_dirs.contains(stage_dir) || state.retained_dirs.contains(stage_dir) {
+            return Ok(false);
+        }
         if let Some(rp) = registry_path {
-            if let Err(err) = sync_registry_state_locked(&mut state, rp, out_dir, false) {
+            let file_lock = XyzRegistryFileLock::acquire(rp)?;
+            let disk = load_xyz_recovery_registry_raw(rp)?;
+            let collides_with_disk = disk.recovery_dirs.iter().any(|p| Path::new(p) == stage_dir)
+                || disk
+                    .active_leases
+                    .iter()
+                    .any(|l| l.active_dirs.iter().any(|p| Path::new(p) == stage_dir));
+            if collides_with_disk {
+                return Ok(false);
+            }
+            state.active_dirs.insert(stage_dir.to_path_buf());
+            if let Err(err) =
+                sync_registry_state_with_lock(&mut state, rp, out_dir, false, &file_lock)
+            {
                 state.active_dirs.remove(stage_dir);
                 return Err(err);
             }
+        } else {
+            state.active_dirs.insert(stage_dir.to_path_buf());
         }
-        Ok(())
+        Ok(true)
     }
 
     fn unregister_active_stage(stage_dir: &Path, registry_path: Option<&Path>) {
@@ -6965,6 +6982,21 @@ impl XyzExportStagingGuard {
             state.active_dirs.remove(stage_dir);
             if let Some(rp) = registry_path {
                 let _ = sync_registry_state_locked(&mut state, rp, None, false);
+            }
+        }
+    }
+
+    fn unregister_active_stage_after_collision(
+        stage_dir: &Path,
+        out_dir: &Path,
+        registry_path: Option<&Path>,
+    ) {
+        if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
+            state.active_dirs.remove(stage_dir);
+            if let Some(rp) = registry_path {
+                let _ = sync_registry_state_locked(&mut state, rp, Some(out_dir), true);
+            } else {
+                let _ = reconcile_in_memory_only_locked(&mut state, Some(out_dir));
             }
         }
     }
@@ -6988,7 +7020,9 @@ impl XyzExportStagingGuard {
                 let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
                 let cand_os = std::ffi::OsStr::new(&cand);
                 let stage_dir = out_dir.join(&cand);
-                Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)?;
+                if !Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)? {
+                    continue;
+                }
                 match unix_dir_io::mkdirat_anchored(out_dir_fd.as_raw_fd(), cand_os, 0o700) {
                     Ok(()) => {
                         match unix_dir_io::openat_dir_nofollow(out_dir_fd.as_raw_fd(), cand_os) {
@@ -7015,7 +7049,11 @@ impl XyzExportStagingGuard {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Self::unregister_active_stage(&stage_dir, registry_path);
+                        Self::unregister_active_stage_after_collision(
+                            &stage_dir,
+                            out_dir,
+                            registry_path,
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -7035,7 +7073,9 @@ impl XyzExportStagingGuard {
                 let seq = XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let cand = format!(".eostage_xyz_txn_{pid}_{seq}");
                 let stage_dir = out_dir.join(&cand);
-                Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)?;
+                if !Self::register_active_stage(&stage_dir, Some(out_dir), registry_path)? {
+                    continue;
+                }
                 match fs::create_dir(&stage_dir) {
                     Ok(()) => {
                         return Ok(Self {
@@ -7046,7 +7086,11 @@ impl XyzExportStagingGuard {
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        Self::unregister_active_stage(&stage_dir, registry_path);
+                        Self::unregister_active_stage_after_collision(
+                            &stage_dir,
+                            out_dir,
+                            registry_path,
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -33958,6 +34002,41 @@ files = [\n\
                     "registry must remain untouched on scan/measurement error"
                 );
             }
+
+            // Staging-name collision with an existing retained or unregistered recovery directory
+            // must preserve and account for the colliding recovery directory instead of dropping it.
+            let next_seq = XYZ_TXN_STAGE_NONCE.load(std::sync::atomic::Ordering::Relaxed);
+            let reg_colliding = ipc_root.join(format!(
+                ".eostage_xyz_txn_{}_{next_seq}",
+                std::process::id()
+            ));
+            let disk_colliding = ipc_root.join(format!(
+                ".eostage_xyz_txn_{}_{}",
+                std::process::id(),
+                next_seq + 1
+            ));
+            fs::create_dir_all(&reg_colliding).unwrap();
+            fs::write(reg_colliding.join("bak.bin"), vec![5u8; 123]).unwrap();
+            register_xyz_recovery_dir(&reg_colliding, Some(&ipc_reg)).unwrap();
+            fs::create_dir_all(&disk_colliding).unwrap();
+            fs::write(disk_colliding.join("bak.bin"), vec![6u8; 222]).unwrap();
+            let sg_after_collision =
+                XyzExportStagingGuard::create_in_with_registry(&ipc_root, Some(&ipc_reg)).unwrap();
+            assert_ne!(sg_after_collision.stage_dir(), reg_colliding.as_path());
+            assert_ne!(sg_after_collision.stage_dir(), disk_colliding.as_path());
+            assert!(
+                XyzStagingQuotaGuard::current_retained_recovery_bytes() >= 123 + 222,
+                "colliding retained and unregistered recovery dirs must both remain accounted"
+            );
+            let after_collision_reg: XyzRecoveryRegistryFile =
+                serde_json::from_str(&fs::read_to_string(&ipc_reg).unwrap()).unwrap();
+            assert!(after_collision_reg
+                .recovery_dirs
+                .contains(&reg_colliding.to_string_lossy().into_owned()));
+            assert!(after_collision_reg
+                .recovery_dirs
+                .contains(&disk_colliding.to_string_lossy().into_owned()));
+            drop(sg_after_collision);
 
             if let Ok(mut state) = XYZ_GLOBAL_QUOTA_STATE.lock() {
                 state.retained_dirs.clear();
