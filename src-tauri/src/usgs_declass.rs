@@ -1190,6 +1190,7 @@ fn download_declass_url_verified(
         ));
     }
     let expected_dev_ino = super::file_dev_ino(&open_file);
+    #[cfg(not(unix))]
     drop(open_file);
     super::atomic_replace_verified_file(
         &staging_path,
@@ -1201,6 +1202,8 @@ fn download_declass_url_verified(
         let _ = fs::remove_file(&staging_path);
         e
     })?;
+    #[cfg(unix)]
+    drop(open_file);
     Ok((final_path, written, false))
 }
 
@@ -1264,8 +1267,11 @@ fn find_existing_canonical_declass_file(
         let (f_alias, f_entity, f_prod, f_hash) = (parts[0], parts[1], parts[2], parts[3]);
         if !f_alias.eq_ignore_ascii_case(&clean_alias)
             || !f_entity.eq_ignore_ascii_case(&clean_entity)
+            || !f_hash.is_ascii()
             || f_hash.len() < 12
-            || !f_hash[..6].eq_ignore_ascii_case(&expected_entity_h6)
+            || !f_hash
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case(&expected_entity_h6))
         {
             continue;
         }
@@ -2780,6 +2786,15 @@ mod tests {
         assert!(
             bad_tool_err.contains("UNSUPPORTED") || bad_tool_err.contains("crop"),
             "unexpected tool rejection error: {bad_tool_err}"
+        );
+
+        // Codex R6 Minor 14: multi-byte Unicode filename must NOT panic on prefix slice.
+        let unicode_probe = collision_dir.join("corona2__DS1025__STD__aéééééé.tif");
+        fs::write(&unicode_probe, b"not_a_tif").unwrap();
+        assert!(
+            find_existing_canonical_declass_file(&collision_dir, "corona2", "DS1025", None)
+                .is_none(),
+            "multi-byte Unicode hash suffix must safely return None without panicking"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);

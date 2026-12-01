@@ -275,6 +275,7 @@ pub(crate) fn validate_geo_vector_prepare_input(
             );
         }
     }
+    let mut requested_bands: Vec<u64> = Vec::new();
     if let Some(bands_val) = input.get("bands").filter(|v| !v.is_null()) {
         let arr = bands_val.as_array().ok_or_else(|| {
             "INVALID_BANDS: bands 必须为仅含 1 个（灰度）或 3 个（RGB）正整数的波段数组".to_owned()
@@ -291,6 +292,7 @@ pub(crate) fn validate_geo_vector_prepare_input(
             if b == 0 {
                 return Err("INVALID_BANDS: 波段编号必须 >= 1（GDAL 波段索引从 1 开始）".to_owned());
             }
+            requested_bands.push(b);
         }
     }
     if let Some(overlap_val) = input.get("overlap").and_then(Value::as_u64) {
@@ -317,8 +319,10 @@ pub(crate) fn validate_geo_vector_prepare_input(
         input,
         existing_job_dir.as_deref(),
     )?;
-    // Reject disguised VRT XML header before persisting approval
-    if let Ok(mut f) = fs::File::open(&source_path) {
+    // Reject disguised VRT XML header before persisting approval (using O_NOFOLLOW)
+    {
+        let mut f =
+            crate::geodata_tools::open_file_readonly_nofollow(&source_path, "GEO_VECTOR_PREPARE")?;
         let mut head = [0u8; 512];
         let n = f.read(&mut head).unwrap_or(0);
         let sniff = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
@@ -326,7 +330,220 @@ pub(crate) fn validate_geo_vector_prepare_input(
             return Err("SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头".to_owned());
         }
     }
+    if !requested_bands.is_empty() {
+        if let Some(band_count) = inspect_raster_band_count_for_preflight(&source_path)? {
+            for b in &requested_bands {
+                if *b > u64::from(band_count) {
+                    return Err(format!(
+                        "INVALID_BANDS: 波段编号 {b} 超出影像真实波段数 ({band_count})"
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn inspect_raster_band_count_for_preflight(source_path: &Path) -> Result<Option<u32>, String> {
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    if engine.is_discovered() {
+        if let Ok(info) = engine.inspect_raster_source(&source_path.to_string_lossy()) {
+            if let Some(cnt) = info["metadata"]["count"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+            {
+                return Ok(Some(cnt));
+            }
+        }
+    }
+    inspect_raster_band_count_header(source_path)
+}
+
+fn inspect_raster_band_count_header(source_path: &Path) -> Result<Option<u32>, String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f =
+        crate::geodata_tools::open_file_readonly_nofollow(source_path, "GEO_VECTOR_PREPARE")?;
+    let mut head = [0u8; 32];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    let slice = &head[..n];
+
+    // 1. PNG IHDR color_type at byte offset 25
+    if slice.len() >= 26 && slice.starts_with(b"\x89PNG\r\n\x1a\n") && &slice[12..16] == b"IHDR" {
+        let bands = match slice[25] {
+            0 | 3 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => return Ok(None),
+        };
+        return Ok(Some(bands));
+    }
+
+    // 2. JPEG SOF0/SOF2 marker num_components (bounded 256 KiB scan)
+    if slice.len() >= 3 && slice[0] == 0xFF && slice[1] == 0xD8 && slice[2] == 0xFF {
+        f.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            let chunk = f
+                .read(&mut buf[read_total..])
+                .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+            if chunk == 0 {
+                break;
+            }
+            read_total += chunk;
+        }
+        let jpg = &buf[..read_total];
+        let mut pos = 2usize;
+        while pos + 4 <= jpg.len() {
+            if jpg[pos] != 0xFF {
+                break;
+            }
+            while pos < jpg.len() && jpg[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= jpg.len() {
+                break;
+            }
+            let marker = jpg[pos];
+            pos += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if matches!(marker, 0xD0..=0xD8 | 0x01) {
+                continue;
+            }
+            if pos + 2 > jpg.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([jpg[pos], jpg[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > jpg.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) {
+                if seg_len >= 8 {
+                    let comps = u32::from(jpg[pos + 7]);
+                    if comps > 0 {
+                        return Ok(Some(comps));
+                    }
+                }
+                break;
+            }
+            pos += seg_len;
+        }
+        return Ok(None);
+    }
+
+    // 3. Classic TIFF / BigTIFF SamplesPerPixel tag (0x0115), defaulting to 1 if omitted
+    if slice.len() >= 8 {
+        let le = match &slice[0..2] {
+            b"II" => true,
+            b"MM" => false,
+            _ => return Ok(None),
+        };
+        let r_u16 = |b: &[u8]| -> u16 {
+            if le {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            }
+        };
+        let r_u32 = |b: &[u8]| -> u32 {
+            if le {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            }
+        };
+        let r_u64 = |b: &[u8]| -> u64 {
+            if le {
+                u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            } else {
+                u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            }
+        };
+        let ver = r_u16(&slice[2..4]);
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if ver == 42 {
+            let ifd_off = u64::from(r_u32(&slice[4..8]));
+            if ifd_off >= 8 && ifd_off + 2 <= file_len {
+                f.seek(SeekFrom::Start(ifd_off))
+                    .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+                let mut cnt_buf = [0u8; 2];
+                if f.read_exact(&mut cnt_buf).is_ok() {
+                    let entry_cnt = usize::from(r_u16(&cnt_buf)).min(1024);
+                    let need = entry_cnt * 12;
+                    if ifd_off + 2 + need as u64 <= file_len {
+                        let mut entries = vec![0u8; need];
+                        if f.read_exact(&mut entries).is_ok() {
+                            for chunk in entries.chunks_exact(12) {
+                                let tag = r_u16(&chunk[0..2]);
+                                if tag == 0x0115 {
+                                    let ftype = r_u16(&chunk[2..4]);
+                                    let count = r_u32(&chunk[4..8]);
+                                    if count == 1 {
+                                        let val = if ftype == 3 {
+                                            u32::from(r_u16(&chunk[8..10]))
+                                        } else {
+                                            r_u32(&chunk[8..12])
+                                        };
+                                        if val > 0 {
+                                            return Ok(Some(val));
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(Some(1));
+                        }
+                    }
+                }
+            }
+        } else if ver == 43 && slice.len() >= 16 {
+            let off_sz = r_u16(&slice[4..6]);
+            let ifd_off = r_u64(&slice[8..16]);
+            if off_sz == 8 && ifd_off >= 16 && ifd_off + 8 <= file_len {
+                f.seek(SeekFrom::Start(ifd_off))
+                    .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+                let mut cnt_buf = [0u8; 8];
+                if f.read_exact(&mut cnt_buf).is_ok() {
+                    let entry_cnt = usize::try_from(r_u64(&cnt_buf)).unwrap_or(1024).min(1024);
+                    let need = entry_cnt * 20;
+                    if ifd_off + 8 + need as u64 <= file_len {
+                        let mut entries = vec![0u8; need];
+                        if f.read_exact(&mut entries).is_ok() {
+                            for chunk in entries.chunks_exact(20) {
+                                let tag = r_u16(&chunk[0..2]);
+                                if tag == 0x0115 {
+                                    let ftype = r_u16(&chunk[2..4]);
+                                    let count = r_u64(&chunk[4..12]);
+                                    if count == 1 {
+                                        let val = if ftype == 3 {
+                                            u32::from(r_u16(&chunk[12..14]))
+                                        } else {
+                                            r_u32(&chunk[12..16])
+                                        };
+                                        if val > 0 {
+                                            return Ok(Some(val));
+                                        }
+                                    }
+                                }
+                            }
+                            return Ok(Some(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// Strictly read-only preflight validator for `geo_vector_vectorize` BEFORE Agent

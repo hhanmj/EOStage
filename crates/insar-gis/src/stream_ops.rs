@@ -166,7 +166,7 @@ impl Drop for GlobalMemoryBudgetReservation {
     }
 }
 
-enum BoundedReadError {
+pub(crate) enum BoundedReadError {
     Budget(NativeGisError),
     OverLimit,
     Io(std::io::Error),
@@ -239,7 +239,7 @@ fn compact_vec_within_budget(
     compact
 }
 
-fn read_bounded_vec_with_budget<R: std::io::Read>(
+pub(crate) fn read_bounded_vec_with_budget<R: std::io::Read>(
     mut reader: R,
     initial_hint: u64,
     max_bytes: u64,
@@ -689,7 +689,7 @@ fn normalize_warp_resampling(requested: Option<&str>) -> Result<&'static str, Na
 }
 
 struct StagingDirGuard {
-    dir: PathBuf,
+    inner: TileStagingDirGuard,
 }
 
 impl StagingDirGuard {
@@ -698,6 +698,17 @@ impl StagingDirGuard {
             .file_name()
             .and_then(|v| v.to_str())
             .ok_or_else(|| error(NativeGisErrorCode::DemReprojectionFailed, "输出文件名无效"))?;
+        if output
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "输出路径不能包含父目录跳转 (..)",
+            ));
+        }
+        check_no_symlink_ancestors(output, "目标输出父目录路径包含符号链接，拒绝写入")?;
+        preflight_output_target(output, &HashSet::new())?;
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -708,17 +719,10 @@ impl StagingDirGuard {
                 "无法创建栅格处理输出目录",
             )
         })?;
-        let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(".eostage_tmp_{}_{}", std::process::id(), nonce));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|_| {
-            error(
-                NativeGisErrorCode::DemReprojectionFailed,
-                "无法创建栅格处理临时暂存目录",
-            )
-        })?;
-        let staging_file = dir.join(file_name);
-        Ok((Self { dir }, staging_file))
+        check_no_symlink_ancestors(output, "目标输出父目录路径包含符号链接，拒绝写入")?;
+        let inner = TileStagingDirGuard::create_in(parent, "tmp")?;
+        let staging_file = inner.path().join(file_name);
+        Ok((Self { inner }, staging_file))
     }
 
     fn promote_outputs(
@@ -727,19 +731,19 @@ impl StagingDirGuard {
         output: &Path,
         driver: &str,
     ) -> Result<(), NativeGisError> {
+        self.inner.verify_pinned_identity()?;
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        if output.exists() {
-            let _ = fs::remove_file(output);
-        }
         promote_single_file(staging_file, output)?;
         if driver.eq_ignore_ascii_case("ENVI") {
-            if let Ok(entries) = fs::read_dir(&self.dir) {
+            if let Ok(entries) = fs::read_dir(self.inner.path()) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_file()
+                    if fs::symlink_metadata(&path)
+                        .ok()
+                        .is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
                         && path
                             .extension()
                             .and_then(|e| e.to_str())
@@ -747,9 +751,6 @@ impl StagingDirGuard {
                     {
                         if let Some(hdr_name) = path.file_name() {
                             let dest_hdr = parent.join(hdr_name);
-                            if dest_hdr.exists() {
-                                let _ = fs::remove_file(&dest_hdr);
-                            }
                             promote_single_file(&path, &dest_hdr)?;
                         }
                     }
@@ -760,24 +761,190 @@ impl StagingDirGuard {
     }
 }
 
-impl Drop for StagingDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+pub(crate) fn promote_file_nofollow(
+    src: &Path,
+    dst: &Path,
+    context_label: &str,
+) -> Result<(), NativeGisError> {
+    use std::io::Write;
+    if dst
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format!("{context_label}: 输出路径包含非法父目录跳转"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let src_name = src.file_name().ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 无效暂存文件名"),
+            )
+        })?;
+        let dst_name = dst.file_name().ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 无效目标文件名"),
+            )
+        })?;
+        let src_parent = src
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let src_dir_fd = unix_dir_io::open_dir_anchored_nofollow(src_parent, false, None)?;
+        let dst_dir_fd = unix_dir_io::open_dir_anchored_nofollow(dst_parent, false, None)?;
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(dst_dir_fd.as_raw_fd(), dst_name)?;
+        if let Ok(Some(st)) = unix_dir_io::fstatat_nofollow(src_dir_fd.as_raw_fd(), src_name) {
+            if unix_dir_io::is_symlink_stat(&st) || !unix_dir_io::is_reg_stat(&st) {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("{context_label}: 暂存源文件不是常规文件"),
+                ));
+            }
+        } else {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 暂存源文件不存在"),
+            ));
+        }
+        if unix_dir_io::renameat_anchored(
+            src_dir_fd.as_raw_fd(),
+            src_name,
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        // Cross-device fallback: open src O_NOFOLLOW, write to O_CREAT|O_EXCL|O_NOFOLLOW tmp in dst_dir_fd, renameat_anchored
+        let mut src_f = unix_dir_io::openat_readonly_nofollow(src_dir_fd.as_raw_fd(), src_name)
+            .map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("{context_label}: 无法只读打开暂存源文件"),
+                )
+            })?;
+        let tmp_name_str = format!(
+            ".{}.prom_{}_{}",
+            dst_name.to_string_lossy(),
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_name = OsStr::new(&tmp_name_str);
+        let mut tmp_f = unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), tmp_name)
+            .map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("{context_label}: 无法在目标目录创建独占临时文件"),
+                )
+            })?;
+        let copy_res = (|| -> std::io::Result<()> {
+            std::io::copy(&mut src_f, &mut tmp_f)?;
+            tmp_f.flush()?;
+            tmp_f.sync_all()
+        })();
+        drop(tmp_f);
+        if copy_res.is_err() {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), tmp_name);
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 跨文件系统提交输出失败"),
+            ));
+        }
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(dst_dir_fd.as_raw_fd(), dst_name)?;
+        unix_dir_io::renameat_anchored(
+            dst_dir_fd.as_raw_fd(),
+            tmp_name,
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+        )
+        .map_err(|_| {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), tmp_name);
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 原子提交输出文件失败"),
+            )
+        })?;
+        let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        preflight_output_target(dst, &HashSet::new())?;
+        if fs::symlink_metadata(src)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_file() || is_reparse_or_symlink_meta(&m))
+        {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 暂存源文件不是常规文件"),
+            ));
+        }
+        if fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+        let dst_parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("output");
+        let tmp_dst = dst_parent.join(format!(
+            ".{dst_name}.prom_{}_{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut src_f = fs::File::open(src).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 无法读取暂存源文件"),
+            )
+        })?;
+        let mut tmp_f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_dst)
+            .map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("{context_label}: 无法创建独占临时输出文件"),
+                )
+            })?;
+        let copy_res = (|| -> std::io::Result<()> {
+            std::io::copy(&mut src_f, &mut tmp_f)?;
+            tmp_f.flush()?;
+            tmp_f.sync_all()
+        })();
+        drop(tmp_f);
+        if copy_res.is_err() {
+            let _ = fs::remove_file(&tmp_dst);
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 复制临时输出文件失败"),
+            ));
+        }
+        preflight_output_target(dst, &HashSet::new())?;
+        fs::rename(&tmp_dst, dst).map_err(|_| {
+            let _ = fs::remove_file(&tmp_dst);
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!("{context_label}: 原子提交输出文件失败"),
+            )
+        })?;
+        let _ = fs::remove_file(src);
+        Ok(())
     }
 }
 
 fn promote_single_file(src: &Path, dst: &Path) -> Result<(), NativeGisError> {
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
-    }
-    fs::copy(src, dst).map_err(|_| {
-        error(
-            NativeGisErrorCode::DemReprojectionFailed,
-            "无法原子提交栅格处理输出文件",
-        )
-    })?;
-    let _ = fs::remove_file(src);
-    Ok(())
+    promote_file_nofollow(src, dst, "栅格处理")
 }
 
 fn is_valid_nodata(value: f64, nodata: Option<f64>) -> bool {
@@ -1120,6 +1287,15 @@ pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeG
     }
     let path = Path::new(trimmed);
     if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_RASTER_PATH: 本地栅格路径不能包含上级目录跳转 (..)",
+        ));
+    }
+    if path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("vrt"))
@@ -1127,6 +1303,26 @@ pub fn normalize_gdal_source_string(raw: &str) -> Result<(String, bool), NativeG
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
             "SSRF_REJECTED_VRT_SOURCE: 禁止直接打开 VRT 外部数据源引用文件",
+        ));
+    }
+    check_no_symlink_ancestors(
+        path,
+        "UNSAFE_RASTER_PATH: 本地栅格父目录路径包含符号链接，拒绝读取",
+    )?;
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "本地栅格文件不可读"))?;
+    #[cfg(unix)]
+    if sym_meta.file_type().is_symlink() {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_RASTER_PATH: 拒绝直接打开符号链接栅格文件",
+        ));
+    }
+    #[cfg(not(unix))]
+    if is_reparse_or_symlink_meta(&sym_meta) {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_RASTER_PATH: 拒绝直接打开符号链接或重解析点栅格文件",
         ));
     }
     let metadata = fs::metadata(path)
@@ -2854,6 +3050,20 @@ pub(crate) fn process_raster_window(
 
     let output = &request.output_path;
     let out_fmt = normalize_raster_output_format(request.output_format.as_deref(), output)?;
+    if output
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            "UNSAFE_RASTER_OUTPUT_PATH: 栅格输出路径不能包含父目录跳转 (..)",
+        ));
+    }
+    check_no_symlink_ancestors(
+        output,
+        "UNSAFE_RASTER_OUTPUT_PATH: 栅格输出父目录路径包含符号链接，拒绝写入",
+    )?;
+    preflight_output_target(output, &HashSet::new())?;
 
     if matches!(op.as_str(), "reproject" | "mosaic") {
         return execute_gdal_warp_operation(runtime, request, &op, out_fmt);
@@ -3906,7 +4116,7 @@ impl Drop for NonUnixDirPublishLockGuard {
     }
 }
 
-struct TileStagingDirGuard {
+pub(crate) struct TileStagingDirGuard {
     dir: PathBuf,
     preserve: bool,
     #[cfg(unix)]
@@ -3920,7 +4130,7 @@ struct TileStagingDirGuard {
 }
 
 impl TileStagingDirGuard {
-    fn create_in(parent: &Path, prefix: &str) -> Result<Self, NativeGisError> {
+    pub(crate) fn create_in(parent: &Path, prefix: &str) -> Result<Self, NativeGisError> {
         let base_dir = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -3997,7 +4207,7 @@ impl TileStagingDirGuard {
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.dir
     }
 
@@ -4011,7 +4221,7 @@ impl TileStagingDirGuard {
 
     /// Verify that the staging directory and its parent path still resolve to the exact pinned
     /// kernel inodes (`(st_dev, st_ino)`) created by `TileStagingDirGuard::create_in`.
-    fn verify_pinned_identity(&self) -> Result<(), NativeGisError> {
+    pub(crate) fn verify_pinned_identity(&self) -> Result<(), NativeGisError> {
         #[cfg(unix)]
         {
             let cur_parent_fd =
@@ -4248,7 +4458,7 @@ pub(crate) fn check_no_symlink_ancestors(
     }
 }
 
-fn preflight_output_target(
+pub(crate) fn preflight_output_target(
     target: &Path,
     protected_sources: &HashSet<PathBuf>,
 ) -> Result<(), NativeGisError> {
@@ -7106,7 +7316,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
 const MAX_VERIFY_TILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PREVIEW_MEM_BYTES: u64 = 256 * 1024 * 1024;
 
-fn open_file_readonly_nofollow_capped(path: &Path, max_bytes: Option<u64>) -> Option<fs::File> {
+pub(crate) fn open_file_readonly_nofollow_capped(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Option<fs::File> {
     #[cfg(unix)]
     {
         let fname = path.file_name()?;

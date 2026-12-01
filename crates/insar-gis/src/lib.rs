@@ -363,6 +363,7 @@ impl NativeGisEngine {
     }
 
     pub fn process_vector(&self, request: &VectorProcessRequest) -> Result<Value, NativeGisError> {
+        vector_ops::preflight_vector_request(request)?;
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
@@ -790,6 +791,7 @@ impl NativeGisEngine {
         &self,
         request: &GeoVectorVectorizeRequest,
     ) -> Result<GeoVectorVectorizeOutput, NativeGisError> {
+        geo_vector::preflight_vectorize_public_without_runtime(request)?;
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;

@@ -534,41 +534,52 @@ pub fn write_geotiff_f32_epsg4326(
             "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝包含路径穿越(..)或缺少文件名的目标路径".to_owned(),
         );
     }
+    crate::geodata_tools::preflight_safe_output_file(out_path, "UNSAFE_GEOTIFF_OUTPUT_PATH")?;
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
-            if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(
-                    "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝通过符号链接目录写入目标路径".to_owned(),
-                );
-            }
             fs::create_dir_all(parent).map_err(|e| format!("CREATE_GEOTIFF_DIR_FAILED: {e}"))?;
-            if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(
-                    "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝通过符号链接目录写入目标路径".to_owned(),
-                );
-            }
         }
     }
     let part_seq = GEOTIFF_PART_COUNTER.fetch_add(1, Ordering::Relaxed);
     let part_path = out_path.with_extension(format!("tif.part-{}-{part_seq}", std::process::id()));
+    let mut part_opts = OpenOptions::new();
+    part_opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut part_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part_path)
-            .map_err(|e| format!("WRITE_GEOTIFF_PART_FAILED: {e}"))?;
-        part_file.write_all(&out).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            format!("WRITE_GEOTIFF_PART_FAILED: {e}")
-        })?;
-        part_file.sync_all().map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            format!("SYNC_GEOTIFF_PART_FAILED: {e}")
-        })?;
+        use std::os::unix::fs::OpenOptionsExt;
+        part_opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let mut part_file = part_opts
+        .open(&part_path)
+        .map_err(|e| format!("WRITE_GEOTIFF_PART_FAILED: {e}"))?;
+    if let Err(e) = part_file.write_all(&out).and_then(|_| part_file.sync_all()) {
+        drop(part_file);
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("WRITE_GEOTIFF_PART_FAILED: {e}"));
+    }
+    let expected_dev_ino = crate::geodata_tools::file_dev_ino(&part_file);
+    #[cfg(not(unix))]
+    drop(part_file);
 
     match fs::hard_link(&part_path, out_path) {
         Ok(()) => {
+            #[cfg(unix)]
+            {
+                let check_res =
+                    crate::geodata_tools::open_file_readonly_nofollow(out_path, "PROMOTE_GEOTIFF")
+                        .map(|f| crate::geodata_tools::file_dev_ino(&f));
+                match check_res {
+                    Ok(actual_dev_ino) if actual_dev_ino == expected_dev_ino => {}
+                    _ => {
+                        let _ = fs::remove_file(out_path);
+                        let _ = fs::remove_file(&part_path);
+                        return Err(
+                            "PROMOTE_GEOTIFF_INODE_MISMATCH: 目标文件在硬链接校验期间被替换"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
             let _ = fs::remove_file(&part_path);
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -580,20 +591,23 @@ pub fn write_geotiff_f32_epsg4326(
         }
         Err(_) => {
             let _ = fs::remove_file(&part_path);
-            let mut excl_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(out_path)
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!(
-                            "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
-                            out_path.display()
-                        )
-                    } else {
-                        format!("PROMOTE_GEOTIFF_FAILED: {e}")
-                    }
-                })?;
+            let mut excl_opts = OpenOptions::new();
+            excl_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                excl_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut excl_file = excl_opts.open(out_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "GEOTIFF_TARGET_ALREADY_EXISTS: 目标文件已存在，拒绝覆盖 ({})",
+                        out_path.display()
+                    )
+                } else {
+                    format!("PROMOTE_GEOTIFF_FAILED: {e}")
+                }
+            })?;
             excl_file.write_all(&out).map_err(|e| {
                 let _ = fs::remove_file(out_path);
                 format!("PROMOTE_GEOTIFF_FAILED: {e}")
@@ -684,5 +698,37 @@ mod tests {
         assert_eq!(preview.effective_scale_m, preview.suggested_preview_scale_m);
         assert!(preview.effective_scale_m > 10.0);
         assert!(preview.total_chunks <= HARD_MAX_CHUNKS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_geotiff_rejects_symlink_ancestor_zero_writes() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_r6_geotiff_sym_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let real_dir = root.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_ancestor = root.join("sym_ancestor");
+        std::os::unix::fs::symlink(&real_dir, &sym_ancestor).unwrap();
+
+        let nested = sym_ancestor.join("nested").join("out.tif");
+        let err = write_geotiff_f32_epsg4326(&nested, 1, 1, 1, [0.0, 0.0, 1.0, 1.0], &[1.0])
+            .expect_err("symlink ancestor must be rejected");
+        assert!(
+            err.contains("SYMLINK") || err.contains("符号链接"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !real_dir.join("nested").exists(),
+            "rejected write must create zero nested dirs on disk"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

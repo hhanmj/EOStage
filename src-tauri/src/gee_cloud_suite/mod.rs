@@ -3761,6 +3761,12 @@ pub fn execute_gee_chunked_download(
                 "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝包含路径穿越(..)或缺少文件名的目标路径".to_owned(),
             );
         }
+        crate::geodata_tools::preflight_safe_output_file(p, "UNSAFE_GEOTIFF_OUTPUT_PATH")?;
+    } else {
+        crate::geodata_tools::check_no_symlink_ancestors_io(
+            &app_data_dir.join("gee_downloads").join("probe.tif"),
+            "UNSAFE_GEOTIFF_OUTPUT_PATH",
+        )?;
     }
     let asset_id = params
         .asset_id

@@ -2458,20 +2458,25 @@ fn card_snapshot(
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
         }
-        Some(tool @ ("gis_local_process" | "gis_external_execute")) => {
-            let source = if tool == "gis_external_execute" {
-                format!(
+        Some(
+            tool @ ("gis_local_process"
+            | "gis_external_execute"
+            | "geo_vector_prepare"
+            | "geo_vector_vectorize"),
+        ) => {
+            let source = match tool {
+                "gis_external_execute" => format!(
                     "external_gis:{}",
                     input
                         .get("toolchain")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
-                )
-            } else {
-                "local_gis".to_owned()
+                ),
+                "geo_vector_prepare" | "geo_vector_vectorize" => "geo_vector".to_owned(),
+                _ => "local_gis".to_owned(),
             };
-            let op_or_action = if tool == "gis_external_execute" {
-                format!(
+            let op_or_action = match tool {
+                "gis_external_execute" => format!(
                     "{}{}",
                     field("action"),
                     if field("algorithm").is_empty() {
@@ -2479,9 +2484,24 @@ fn card_snapshot(
                     } else {
                         format!(": {}", field("algorithm"))
                     }
-                )
-            } else {
-                format!(
+                ),
+                "geo_vector_prepare" => {
+                    let target = field("target_type");
+                    if target.is_empty() {
+                        "影像矢量准备".to_owned()
+                    } else {
+                        format!("prepare: {target}")
+                    }
+                }
+                "geo_vector_vectorize" => {
+                    let job = field("job_id");
+                    if job.is_empty() {
+                        "影像矢量化导出".to_owned()
+                    } else {
+                        format!("vectorize: {job}")
+                    }
+                }
+                _ => format!(
                     "{}{}",
                     field("domain"),
                     if field("operation").is_empty() {
@@ -2489,11 +2509,14 @@ fn card_snapshot(
                     } else {
                         format!(": {}", field("operation"))
                     }
-                )
+                ),
             };
             let out_name = input
                 .get("output_filename")
                 .or_else(|| input.get("output_name"))
+                .or_else(|| input.get("gis_output_name"))
+                .or_else(|| input.get("gee_artifact_id"))
+                .or_else(|| input.get("job_id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -3466,6 +3489,15 @@ fn is_side_effect_download_extension_tool(tool_id: &str, args: &Value) -> bool {
 
 fn is_side_effect_geo_vector_tool(tool_id: &str) -> bool {
     matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize")
+}
+
+fn geo_vector_has_unverified_dir_override(tool_id: &str, args: &Value) -> bool {
+    is_side_effect_geo_vector_tool(tool_id)
+        && ["output_root", "output_dir", "job_dir"].iter().any(|k| {
+            args.get(*k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        })
 }
 
 fn is_side_effect_local_execution_tool(tool_id: &str) -> bool {
@@ -6324,7 +6356,7 @@ where
                     Some((
                         "requires_user_confirmation",
                         "当前会话处于「变更前确认」权限模式，未获得用户明确批准前不能直接生成、覆盖或清理矢量提取任务目录及磁盘产物。",
-                        "请先向用户说明待矢量化的源影像、目标类型与预计输出操作，待用户明确批准或切换到自动批准模式后再调用。",
+                        "请先向用户说明待矢量化的源影像、目标类型与预计输出操作，并通过 propose_plan 提交包含该步骤的执行计划等待用户在确认卡上批准（或待用户明确切换为自动批准模式后再调用）。",
                     ))
                 } else {
                     Some((
@@ -10196,14 +10228,13 @@ where
             let refuse = |reason| PlanRefusal::new(HostError::Invalid, reason).at(index, tool_id);
             let is_ext_gis = permission::is_plannable_extension_side_effect_tool(tool_id);
             let (tool_confirmation, tool_description) = if is_ext_gis {
-                (
-                    "plan_confirm".to_owned(),
-                    if tool_id == "gis_external_execute" {
-                        "受控外部 GIS 工具链执行".to_owned()
-                    } else {
-                        "本地 GIS 栅格/矢量处理".to_owned()
-                    },
-                )
+                let desc = match tool_id {
+                    "gis_external_execute" => "受控外部 GIS 工具链执行",
+                    "geo_vector_prepare" => "影像语义矢量准备与切片预览",
+                    "geo_vector_vectorize" => "影像标注矢量化与成图导出",
+                    _ => "本地 GIS 栅格/矢量处理",
+                };
+                ("plan_confirm".to_owned(), desc.to_owned())
             } else {
                 let tool = catalog::resolve(tool_id).map_err(|_| refuse("steps_invalid"))?;
                 if tool.confirmation == "none" {
@@ -10218,6 +10249,7 @@ where
                 .ok_or_else(|| refuse("input_invalid").detail("input must be an object"))?;
             if let Some(obj) = input.as_object_mut() {
                 obj.remove("_eostage_approval_plan_id");
+                obj.remove("_resolved_host_input_path");
             }
             if is_ext_gis {
                 let encoded_len = serde_json::to_vec(&input)
@@ -10400,15 +10432,19 @@ where
             } else {
                 None
             };
+            let mut step_input_sha256: Option<String> = None;
             if is_ext_gis {
-                if local_execution_has_unverified_output_override(&input) {
+                if local_execution_has_unverified_output_override(&input)
+                    || geo_vector_has_unverified_dir_override(tool_id, &input)
+                {
                     return Err(refuse("input_invalid")
                         .detail("unverified local output override keys are forbidden"));
                 }
+                let host_ext_input = prepare_host_extension_args(tool_id, &input, &local.user_text);
                 if let Some(err) = validate_extension_tool_args_before_approval(tool_id, &input)
                     .or_else(|| {
                         self.service
-                            .application_validate_extension_tool(tool_id, &input)
+                            .application_validate_extension_tool(tool_id, &host_ext_input)
                     })
                 {
                     let detail = err
@@ -10417,6 +10453,9 @@ where
                         .unwrap_or("extension tool input invalid");
                     return Err(refuse("input_invalid").detail(detail));
                 }
+                let sha = executor::extension_input_sha256(&host_ext_input)
+                    .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
+                step_input_sha256 = Some(sha);
             } else if tool_id != "search_start" && tool_id != "working_aoi_set" {
                 if let Some(problem) = host::input_problem(tool_id, &input) {
                     return Err(refuse("input_invalid").detail(problem));
@@ -10457,6 +10496,9 @@ where
                 });
             }
             let mut frozen_step = json!({"tool_id": tool_id, "input": input, "label_zh": label});
+            if let Some(sha) = step_input_sha256 {
+                frozen_step["input_sha256"] = json!(sha);
+            }
             if tool_confirmation == "plan_confirm" {
                 frozen_step["event_id"] = json!(key);
             }
@@ -11628,6 +11670,7 @@ where
             );
         };
         let mut results = Vec::new();
+        let mut step_vision_msgs: Vec<Message> = Vec::new();
         let mut status = "completed";
         for (index, step) in steps.iter().enumerate() {
             let tool_id = step.get("tool_id").and_then(Value::as_str).unwrap_or("");
@@ -11659,9 +11702,16 @@ where
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let mut exec_input = input.clone();
-                        if let Some(obj) = exec_input.as_object_mut() {
+                        let mut clean_step_input = input.clone();
+                        if let Some(obj) = clean_step_input.as_object_mut() {
                             obj.remove("event_id");
+                        }
+                        let mut exec_input = prepare_host_extension_args(
+                            tool_id,
+                            &clean_step_input,
+                            &parked.state.local.user_text,
+                        );
+                        if let Some(obj) = exec_input.as_object_mut() {
                             obj.insert(
                                 "_eostage_approval_plan_id".to_owned(),
                                 Value::String(plan_id.clone()),
@@ -11671,7 +11721,9 @@ where
                             .service
                             .application_call_extension_tool(tool_id, &exec_input)
                         {
-                            Some(Ok(val)) => {
+                            Some(Ok(mut val)) => {
+                                let vision_msg =
+                                    take_validated_tool_vision_message(&mut val, tool_id);
                                 let rec = parked.state.executor.record_extension_execution(
                                     tool_id,
                                     &event_id,
@@ -11686,7 +11738,13 @@ where
                                     {
                                         Err(ExecutionError::Service(executor::ErrorClass::Business))
                                     }
-                                    other => other,
+                                    Ok(safe) => {
+                                        if let Some(msg) = vision_msg {
+                                            step_vision_msgs.push(msg);
+                                        }
+                                        Ok(safe)
+                                    }
+                                    Err(e) => Err(e),
                                 }
                             }
                             Some(Err(_err)) => {
@@ -11893,14 +11951,25 @@ where
             }
             return;
         }
-        self.resume(
+        self.resume_with_vision(
             parked,
             json!({"plan_id": plan_id, "status": status, "steps": results}),
+            step_vision_msgs,
             cancel,
         );
     }
 
     fn resume(self: &Arc<Self>, parked: Parked<S>, result: Value, cancel: CancellationToken) {
+        self.resume_with_vision(parked, result, Vec::new(), cancel);
+    }
+
+    fn resume_with_vision(
+        self: &Arc<Self>,
+        parked: Parked<S>,
+        result: Value,
+        vision_msgs: Vec<Message>,
+        cancel: CancellationToken,
+    ) {
         let Parked {
             mut state, call_id, ..
         } = parked;
@@ -11953,6 +12022,9 @@ where
             }
         }
         state.checkpoint.tool_results.push(result);
+        for vmsg in merge_step_vision_messages(vision_msgs) {
+            state.checkpoint.messages.push(vmsg);
+        }
         self.drive(state, cancel);
     }
 

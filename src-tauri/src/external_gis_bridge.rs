@@ -2544,14 +2544,16 @@ fn validate_external_gis_output_path_parent(
     raw_output_path: Option<&str>,
 ) -> Result<Option<PathBuf>, String> {
     if let Some(out) = raw_output_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let out_path = Path::new(out);
         if out.chars().any(char::is_control)
-            || Path::new(out)
+            || out_path
                 .components()
                 .any(|c| matches!(c, Component::ParentDir))
         {
             return Err("外部 GIS 输出路径包含控制字符或非法父目录遍历".to_string());
         }
-        let parent = Path::new(out).parent().map(Path::to_path_buf);
+        crate::geodata_tools::preflight_safe_output_file(out_path, "EXTERNAL_GIS_OUTPUT")?;
+        let parent = out_path.parent().map(Path::to_path_buf);
         if let Some(ref p) = parent {
             if !p.as_os_str().is_empty() && p.exists() && !p.is_dir() {
                 return Err(format!("外部 GIS 输出父路径不是有效目录: {}", p.display()));
@@ -3124,39 +3126,66 @@ fn is_plausible_wgs84_bounds(b: [f64; 4]) -> bool {
 }
 
 fn write_atomic_utf8(path: &Path, content: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("拒绝覆盖符号链接文件: {}", path.display()));
-        }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("路径包含非法父目录遍历 '..': {}", path.display()));
     }
+    crate::geodata_tools::preflight_safe_output_file(path, "EXTERNAL_GIS_WRITE")?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("缺少父目录: {}", path.display()))?;
     fs::create_dir_all(parent)
         .map_err(|err| format!("创建交付目录失败 ({}): {err}", parent.display()))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}.{nanos}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("delivery"),
-        std::process::id()
-    ));
-    let mut file = File::create(&tmp)
-        .map_err(|err| format!("创建临时交付文件失败 ({}): {err}", tmp.display()))?;
-    file.write_all(content.as_bytes())
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("delivery");
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cand = parent.join(format!(
+            ".{stem}.tmp.{}.{nanos}.{attempt}",
+            std::process::id()
+        ));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&cand) {
+            Ok(f) => {
+                created = Some((cand, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("创建临时交付文件失败 ({}): {err}", cand.display()));
+            }
+        }
+    }
+    let (tmp, mut file) =
+        created.ok_or_else(|| format!("无法独占创建临时交付文件: {}", path.display()))?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
         .and_then(|_| file.sync_all())
-        .map_err(|err| {
-            let _ = fs::remove_file(&tmp);
-            format!("写入交付文件失败: {err}")
-        })?;
-    fs::rename(&tmp, path).map_err(|err| {
+    {
+        drop(file);
         let _ = fs::remove_file(&tmp);
-        format!("原子落盘交付文件失败 ({}): {err}", path.display())
-    })
+        return Err(format!("写入交付文件失败: {err}"));
+    }
+    let expected_dev_ino = crate::geodata_tools::file_dev_ino(&file);
+    #[cfg(not(unix))]
+    drop(file);
+    crate::geodata_tools::atomic_replace_verified_file(
+        &tmp,
+        path,
+        expected_dev_ino,
+        "EXTERNAL_GIS_WRITE",
+    )
 }
 
 struct DeliveredRasterMeta {
@@ -3194,6 +3223,13 @@ fn execute_deliver_project(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "deliver_project 必须提供 output_path（目录或 .qgs 路径）".to_string())?;
     let raw_out_path = PathBuf::from(raw_out);
+    if raw_out.chars().any(char::is_control)
+        || raw_out_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("DELIVER_PROJECT: output_path 包含控制字符或非法父目录遍历 '..'".to_string());
+    }
     let (delivery_dir, project_path) = if raw_out_path
         .extension()
         .and_then(|s| s.to_str())
@@ -3212,6 +3248,12 @@ fn execute_deliver_project(
         )
     };
     let catalog_path = delivery_dir.join("eostage_catalog.geojson");
+    crate::geodata_tools::check_no_symlink_ancestors_io(
+        &delivery_dir.join("probe"),
+        "DELIVER_PROJECT",
+    )?;
+    crate::geodata_tools::preflight_safe_output_file(&project_path, "DELIVER_PROJECT")?;
+    crate::geodata_tools::preflight_safe_output_file(&catalog_path, "DELIVER_PROJECT")?;
 
     let (rasters, vectors) = collect_delivery_inputs(&request.input_paths)?;
     let engine = crate::geodata_tools::discover_native_gis_engine();
@@ -4879,5 +4921,84 @@ exit 2
             "rejected output_path must leave zero scratch dirs on disk"
         );
         let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn r6_external_gis_rejects_symlink_ancestors_and_parent_dir_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_r6_extgis_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let trav_err = execute_deliver_project(
+            &root,
+            &root,
+            "qgis",
+            &ExternalGisExecuteRequest {
+                toolchain: "qgis".to_string(),
+                action: "deliver_project".to_string(),
+                algorithm: None,
+                conda_env: None,
+                input_paths: Vec::new(),
+                output_path: Some(root.join("sub/../escape").to_string_lossy().to_string()),
+                params: Default::default(),
+                open_gui: false,
+                timeout_seconds: Some(10),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            trav_err.contains(".."),
+            "expected '..' rejection, got: {trav_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = root.join("real_target");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let sym_ancestor = root.join("sym_ancestor");
+            std::os::unix::fs::symlink(&real_dir, &sym_ancestor).unwrap();
+            let nested = sym_ancestor.join("nested_delivery");
+
+            let write_err = write_atomic_utf8(&nested.join("out.txt"), "hello").unwrap_err();
+            assert!(
+                write_err.contains("SYMLINK") || write_err.contains("符号链接"),
+                "write_atomic_utf8 symlink ancestor error: {write_err}"
+            );
+            assert!(
+                !real_dir.join("nested_delivery").exists(),
+                "must not create dirs through symlink ancestor"
+            );
+
+            let deliv_err = execute_deliver_project(
+                &root,
+                &root,
+                "qgis",
+                &ExternalGisExecuteRequest {
+                    toolchain: "qgis".to_string(),
+                    action: "deliver_project".to_string(),
+                    algorithm: None,
+                    conda_env: None,
+                    input_paths: Vec::new(),
+                    output_path: Some(nested.to_string_lossy().to_string()),
+                    params: Default::default(),
+                    open_gui: false,
+                    timeout_seconds: Some(10),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                deliv_err.contains("SYMLINK") || deliv_err.contains("符号链接"),
+                "deliver_project symlink ancestor error: {deliv_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

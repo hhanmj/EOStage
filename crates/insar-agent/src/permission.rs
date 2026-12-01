@@ -142,12 +142,19 @@ pub const STEERING_COMMANDS: &[&str] = &[
     "cancel_items",
 ];
 
-/// Extension side-effect tools (desktop GIS local processing / external GIS
-/// bridge) that are admitted through `propose_plan` as Tier 2 `Unmapped`
-/// steps so every mode requires desktop card approval + `AgentApprovalRow`
-/// audit persistence before execution.
+/// Extension side-effect tools (desktop GIS local processing, external GIS
+/// bridge, and Geo-Vector artifact preparation/vectorization) that are
+/// admitted through `propose_plan` as Tier 2 `Unmapped` steps so every mode
+/// requires desktop card approval + `AgentApprovalRow` audit persistence before
+/// execution.
 pub fn is_plannable_extension_side_effect_tool(tool_id: &str) -> bool {
-    matches!(tool_id, "gis_local_process" | "gis_external_execute")
+    matches!(
+        tool_id,
+        "gis_local_process"
+            | "gis_external_execute"
+            | "geo_vector_prepare"
+            | "geo_vector_vectorize"
+    )
 }
 
 /// A1 §3 tiers. `Forbidden` is any step whose tool is not in the catalog.
@@ -401,4 +408,25 @@ pub struct StopAllResult {
     pub failed_runs: Vec<String>,
     pub cancelled_tasks: Vec<String>,
     pub failed_tasks: Vec<String>,
+}
+
+#[cfg(test)]
+mod geo_vector_plan_tests {
+    use super::*;
+
+    #[test]
+    fn geo_vector_writes_are_plannable_tier2_card_gated_in_confirm_changes() {
+        for tool in ["geo_vector_prepare", "geo_vector_vectorize"] {
+            assert!(is_plannable_extension_side_effect_tool(tool));
+            assert_eq!(Tier::of_tool(tool), Tier::Confirm);
+            assert!(matches!(
+                decide(
+                    PermissionMode::ConfirmChanges,
+                    Tier::of_tool(tool),
+                    &[Step::Unmapped],
+                ),
+                Verdict::Card { .. }
+            ));
+        }
+    }
 }

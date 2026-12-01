@@ -39,6 +39,11 @@ import {
   formatCleanSwipeLayerTitle,
 } from "./GeeLayerStackAndSwipe";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
+import {
+  clearAllTopToastsForTest,
+  subscribeTopToasts,
+  type TopToastEntry,
+} from "@/components/ui/TopCenterToast";
 import { DownloadDestinationConfirmation } from "@/components/DownloadDestinationConfirmation";
 import { createDownloadAcquisitionDraft } from "@/lib/downloadDestinationConfirmation";
 import { buildUnifiedSearchRequest } from "@/shell/api/searchRequest";
@@ -2669,5 +2674,471 @@ test("[REDLINE-4] GeoVectorArtifactCard rejects mismatched prepare_revision resp
     resetGeeLayerStoreForTest();
     cleanup();
     clearTestDesktopShellBridge();
+  }
+});
+
+test("[REDLINE-4] DesktopWorkbench NISAR GCOV/AOI-A confirmation freezes level & AOI against GUNW/AOI-B drift", async () => {
+  const __dir = path.dirname(fileURLToPath(import.meta.url));
+  const uiSrcDir = path.resolve(__dir, "../..");
+  const scopedSource = (modUrl: string) =>
+    fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
+      "@/lib/bridge",
+      path.resolve(uiSrcDir, "lib/bridge.ts"),
+    );
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const sentinel1Source: SourceDescriptor = {
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const nisarSource: SourceDescriptor = {
+    resource_id: nisarResourceId,
+    group_id: "nisar",
+    display_name_zh: "NISAR L-Band",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const opticalSource: SourceDescriptor = {
+    ...nisarSource,
+    resource_id: "science.sentinel-2.l2a.v1",
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+  };
+
+  let activeWorkingAoi = {
+    source_kind: "drawn" as const,
+    geometry: {
+      type: "Polygon" as const,
+      coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+    },
+    bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+    crs: "EPSG:4326",
+    display_name: "AOI-A",
+  };
+  const capturedDownloads: Array<Record<string, unknown>> = [];
+  const geodataCalls: Array<Record<string, unknown>> = [];
+  const searchStartCalls: Array<unknown> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => activeWorkingAoi,
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/nisar_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sentinel1Source, nisarSource, opticalSource],
+        sourceViews: async () => [],
+        searchStart: async (...args: unknown[]) => {
+          searchStartCalls.push(args);
+          return base.application.unified.searchStart(...(args as [never]));
+        },
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        geodataCalls.push(req);
+        const ds = String(req.dataset || "");
+        const isDownload =
+          String(req.tool_name || "") === "download" ||
+          String(req.keyword || "").includes("|download");
+        if (ds === "nisar_products" && !isDownload) {
+          return {
+            ok: true,
+            dataset: "nisar_products",
+            count: 1,
+            items: [
+              {
+                id: "NISAR_L2_PR_GCOV_001",
+                title: "NISAR_L2_PR_GCOV_001",
+                datetime: "2026-06-15T00:00:00Z",
+                product_level: "GCOV",
+                product_type: "NISAR_GCOV",
+                href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_PR_GCOV_001.h5",
+                size_bytes: 1024,
+                bbox: [117.1, 31.7, 117.3, 31.9],
+              },
+            ],
+          };
+        }
+        if (isDownload) {
+          capturedDownloads.push(req);
+          return {
+            ok: true,
+            dataset: req.dataset,
+            target_item_id: req.osm_tag || "NISAR_L2_PR_GCOV_001",
+            downloaded_file: "/opt/eostage_test/nisar_out/NISAR_L2_PR_GCOV_001.h5",
+            downloaded_bytes: 1024,
+            task_recorded: true,
+            task_id: "task-nisar-frozen-1",
+            items: [],
+          };
+        }
+        return { ok: true, items: [] };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  if (typeof HTMLElement.prototype.scrollIntoView !== "function") {
+    HTMLElement.prototype.scrollIntoView = () => {};
+  }
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+      nisarProductLevel: "GCOV",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    // 1. Switch to NISAR L-Band source & click GCOV pill, then click Search
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${nisarResourceId}"])`);
+      assert.ok(el, "SAR source select option for NISAR must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: nisarResourceId } });
+    });
+    const gcovPill = await waitFor(() => {
+      const btn = view.container.querySelector('[data-testid="nisar-level-pill-GCOV"]');
+      assert.ok(btn, "nisar GCOV level pill must mount");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(gcovPill);
+    });
+    await waitFor(() => {
+      assert.ok(
+        view.container.textContent?.includes("AOI-A"),
+        "AOI-A must finish loading into DesktopWorkbench before clicking Search",
+      );
+    });
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false, "btn-start-search should be enabled before click");
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+
+    const rowDownloadBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        '[data-scene-id="NISAR_L2_PR_GCOV_001"] button[aria-label="下载"]',
+      );
+      assert.ok(
+        btn,
+        `NISAR GCOV row download button must mount (geodataCalls=${JSON.stringify(geodataCalls)}, searchStartCalls=${searchStartCalls.length}, sceneIds=${JSON.stringify(Array.from(view.container.querySelectorAll('[data-scene-id]')).map((n) => n.getAttribute('data-scene-id')))}, text_tail=${(view.container.textContent || "").slice(-600)})`,
+      );
+      return btn as HTMLButtonElement;
+    });
+
+    // 2. Drift sidebar conditions AFTER search completes: change level to GUNW and update AOI to AOI-B
+    const gunwPill = view.container.querySelector(
+      '[data-testid="nisar-level-pill-GUNW"]',
+    ) as HTMLButtonElement;
+    assert.ok(gunwPill, "nisar GUNW pill must exist");
+    await act(async () => {
+      fireEvent.click(gunwPill);
+      updateWorkbenchToolOptions({ nisarProductLevel: "GUNW" });
+    });
+    activeWorkingAoi = {
+      source_kind: "drawn",
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[118.0, 32.0], [118.5, 32.0], [118.5, 32.5], [118.0, 32.0]]],
+      },
+      bbox: { west: 118.0, south: 32.0, east: 118.5, north: 32.5 },
+      crs: "EPSG:4326",
+      display_name: "AOI-B",
+    };
+
+    // 3. Click row download -> confirmation dialog opens; confirm & verify FROZEN GCOV + AOI-A were dispatched
+    await act(async () => {
+      fireEvent.click(rowDownloadBtn);
+    });
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "download confirmation submit button must appear");
+      return match as HTMLButtonElement;
+    });
+    const modalText = document.body.textContent ?? "";
+    assert.ok(
+      modalText.includes("GCOV"),
+      `confirmation dialog must display frozen GCOV metadata, got: ${modalText.slice(0, 400)}`,
+    );
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    await waitFor(() => assert.equal(capturedDownloads.length, 1, "download must dispatch once"));
+    const dlReq = capturedDownloads[0];
+    assert.deepEqual(
+      dlReq.bbox,
+      [117.1, 31.7, 117.3, 31.9],
+      `download MUST use frozen AOI-A bbox, got: ${JSON.stringify(dlReq.bbox)}`,
+    );
+    const kw = String(dlReq.keyword || "");
+    assert.ok(
+      kw.includes("GCOV") && !kw.includes("GUNW"),
+      `download MUST use frozen GCOV level rather than drifted GUNW, got keyword: ${kw}`,
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});
+
+test("[REDLINE-4] DesktopWorkbench GEE chunked download suppresses top toasts after unmount", async () => {
+  clearAllTopToastsForTest();
+  const __dir = path.dirname(fileURLToPath(import.meta.url));
+  const uiSrcDir = path.resolve(__dir, "../..");
+  const scopedSource = (modUrl: string) =>
+    fs.readFileSync(fileURLToPath(modUrl), "utf8").replaceAll(
+      "@/lib/bridge",
+      path.resolve(uiSrcDir, "lib/bridge.ts"),
+    );
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const geeResourceId = "science.sentinel-2.l2a.v1";
+  const geeSource: SourceDescriptor = {
+    resource_id: geeResourceId,
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+    filter_schema_id: "search.optical.sentinel-2.l2a.v1",
+    filter_schema_revision: 1,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const sarSource: SourceDescriptor = {
+    ...geeSource,
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+  };
+  const geeBatchId = "gee-batch-unmount-toast";
+  const geeItems = [
+    {
+      item_id: "gee-composite::COPERNICUS/S2_UNMOUNT_TEST",
+      provider_id: "gee",
+      display_name: "GEE Unmount Test",
+      acquisition_datetime: "2026-06-01T00:00:00Z",
+      footprint_geojson: null,
+      metadata: {
+        footprint_bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        start_date: "2026-06-01",
+        end_date: "2026-06-15",
+      },
+      payload: {},
+      asset_access: { expected_size_bytes: 0 },
+      execution_policy: null,
+    },
+  ];
+  let resolveChunked: ((v: Record<string, unknown>) => void) | null = null;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.7]]],
+        },
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "Test GEE AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/gee_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sarSource, geeSource],
+        sourceViews: async () => [
+          {
+            resource_id: geeResourceId,
+            batch_id: geeBatchId,
+            revision: 1,
+            item_count: geeItems.length,
+            searched_at: "2026-06-20T00:00:00Z",
+            pending_request_id: null,
+            last_error: null,
+          },
+        ],
+        batchPage: async (requestedBatchId: string) => ({
+          batch_id: requestedBatchId,
+          revision: 1,
+          page: 0,
+          page_size: 250,
+          total_count: geeItems.length,
+          items: geeItems,
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "gee_chunked_download") {
+          return await new Promise<Record<string, unknown>>((resolve) => {
+            resolveChunked = resolve;
+          });
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  const emittedAfterUnmount: TopToastEntry[][] = [];
+  let recordToasts = false;
+  const unsub = subscribeTopToasts((items) => {
+    if (recordToasts && items.length > 0) {
+      emittedAfterUnmount.push(items);
+    }
+  });
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({ openGeodataOutputDir: "/opt/eostage_test/gee_out" });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${geeResourceId}"])`);
+      assert.ok(el, "optical source select option must mount");
+      return el as HTMLSelectElement;
+    });
+    fireEvent.change(sourceSelect, { target: { value: geeResourceId } });
+
+    const dlBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        '[data-scene-id="gee-composite::COPERNICUS/S2_UNMOUNT_TEST"] button[aria-label="下载"]',
+      );
+      assert.ok(btn, "GEE row download button must mount");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(dlBtn);
+    });
+    await waitFor(() => assert.ok(resolveChunked !== null, "gee_chunked_download must be in-flight"));
+
+    view.unmount();
+    clearAllTopToastsForTest();
+    recordToasts = true;
+
+    await act(async () => {
+      resolveChunked?.({
+        ok: false,
+        error: "LATE_FAIL_AFTER_UNMOUNT",
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    assert.deepEqual(
+      emittedAfterUnmount,
+      [],
+      "late GEE chunked failure after DesktopWorkbench unmount must emit 0 toasts",
+    );
+  } finally {
+    unsub();
+    clearAllTopToastsForTest();
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
   }
 });

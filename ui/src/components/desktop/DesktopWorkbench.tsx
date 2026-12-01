@@ -4516,7 +4516,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 lastOkRes = res;
                 totalTileCount += typeof res.tile_count === "number" ? res.tile_count : 0;
                 if (res.task_already_recorded !== true) allAlreadyRecorded = false;
-                if (res.task_recorded === false) {
+                if (res.task_recorded !== true) {
                   allTasksRecorded = false;
                   lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                 }
@@ -4551,10 +4551,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
                 allMapped.push(...mapped);
                 const realTaskId =
-                  res.task_recorded !== false && typeof res.task_id === "string" && res.task_id.trim()
+                  res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
                     ? res.task_id.trim()
                     : null;
-                if (res.task_recorded !== false && realTaskId) {
+                if (res.task_recorded === true && realTaskId) {
                   for (const sc of mapped) {
                     nextRows.set(sc.scene_id, {
                       item_id: sc.scene_id,
@@ -4601,7 +4601,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   lastOkRes = res;
                   totalTileCount += typeof res.tile_count === "number" ? res.tile_count : 0;
                   if (res.task_already_recorded !== true) allAlreadyRecorded = false;
-                  if (res.task_recorded === false) {
+                  if (res.task_recorded !== true) {
                     allTasksRecorded = false;
                     lastRecordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   }
@@ -4638,10 +4638,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   });
                   allMapped.push(...mapped);
                   const realTaskId =
-                    res.task_recorded !== false && typeof res.task_id === "string" && res.task_id.trim()
+                    res.task_recorded === true && typeof res.task_id === "string" && res.task_id.trim()
                       ? res.task_id.trim()
                       : null;
-                  if (res.task_recorded !== false && realTaskId) {
+                  if (res.task_recorded === true && realTaskId) {
                     for (const sc of mapped) {
                       nextRows.set(sc.scene_id, {
                         item_id: sc.scene_id,
@@ -4882,14 +4882,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
               );
-              const taskRecorded = res.task_recorded !== false;
+              const taskRecorded = res.task_recorded === true;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
               if (!hasFrozenDownload && !activeCtx) {
                 finishCurrentSearchBusy();
                 return false;
               }
               if (!canUpdateActiveView()) {
-                if (res.task_recorded === false) {
+                if (res.task_recorded !== true) {
                   const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   const warnMsg = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
                     base: savedPath || "",
@@ -4899,7 +4899,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
-                return Boolean(savedPath) && res.task_recorded !== false;
+                return Boolean(savedPath) && res.task_recorded === true;
               }
               const completedId = String(
                 res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
@@ -5378,14 +5378,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
               );
-              const taskRecorded = res.task_recorded !== false;
+              const taskRecorded = res.task_recorded === true;
               const activeCtx = isCurrentSearch() && isCurrentResultContext();
               if (!hasFrozenDownload && !activeCtx) {
                 finishCurrentSearchBusy();
                 return false;
               }
               if (!canUpdateActiveView()) {
-                if (res.task_recorded === false) {
+                if (res.task_recorded !== true) {
                   const recordErr = String(res.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
                   const warnMsg = translate("mapWorkbench.desktop.downloadSavedButRecordFailed", {
                     base: savedPath || "",
@@ -5395,7 +5395,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
-                return Boolean(savedPath) && res.task_recorded !== false;
+                return Boolean(savedPath) && res.task_recorded === true;
               }
               const completedId = String(
                 res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
@@ -5739,7 +5739,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const savedPath = String(
               res.downloaded_file || res.downloaded_path || res.output_path || res.output_dir || "",
             );
-            const taskRecorded = res.task_recorded !== false;
+            const taskRecorded = res.task_recorded === true;
             const realTaskId =
               taskRecorded && typeof res.task_id === "string" && res.task_id.trim()
                 ? res.task_id.trim()
@@ -5797,7 +5797,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           }
           finishSearchBusy();
-          return Boolean(res?.ok) && Boolean(res?.task_recorded !== false);
+          return Boolean(res?.ok) && res?.task_recorded === true;
         }
 
         const toolOpts = getWorkbenchToolOptions();
@@ -7985,6 +7985,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         ? res.task_id.trim()
         : null;
     await taskOverviewSource.refreshNow().catch(() => {});
+    const taskRecordedOk = taskRecorded && Boolean(realTaskId);
+    if (!isMountedRef.current) {
+      return Boolean(savedPath) && taskRecordedOk;
+    }
     const isCurrentResultContext = canUpdateGeeRowView();
     if (!succeeded) {
       if (isCurrentResultContext) {
@@ -7994,7 +7998,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return false;
     }
-    const taskRecordedOk = taskRecorded && Boolean(realTaskId);
     if (!isCurrentResultContext) {
       if (!taskRecordedOk) {
         const recordErr = String(res?.task_record_error || translate("mapWorkbench.desktop.taskRecordSaveFailed"));
@@ -8076,6 +8079,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           await downloadGeeResultRow(itemId);
         } catch (err) {
           if (
+            isMountedRef.current &&
             sourceSwitchGenerationRef.current === reqGen &&
             activeResourceIdRef.current === reqRes
           ) {
@@ -8085,19 +8089,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
           }
         } finally {
-          setCreatingItemIds((prev) => withoutCreatePending(prev, itemId));
+          if (isMountedRef.current) {
+            setCreatingItemIds((prev) => withoutCreatePending(prev, itemId));
+          }
         }
       }
       return;
     }
 
-    const rowToolOpts = getWorkbenchToolOptions();
+    const completedRowSnap =
+      lastCompletedGeodataSearchRef.current?.resourceId === activeResourceId
+        ? lastCompletedGeodataSearchRef.current
+        : null;
+    const rowSceneLookup =
+      scenesRef.current.find((s) => s.scene_id === itemId || s.product_key === itemId) ??
+      checkedScenesRef.current.get(itemId);
+    const rowSceneMeta = rowSceneLookup?.native_metadata as Record<string, unknown> | undefined;
+    const rowToolOpts = completedRowSnap?.toolOptions ?? getWorkbenchToolOptions();
     const rowNisarTiers: ("validated" | "provisional")[] =
       Array.isArray(rowToolOpts.nisarReleaseTiers) && rowToolOpts.nisarReleaseTiers.length > 0
         ? rowToolOpts.nisarReleaseTiers
         : ["validated", "provisional"];
     const rowNisarLevel = isNisarLogicalResourceId(activeResourceId)
-      ? resolveNisarProductLevel(productType || rowToolOpts.nisarProductLevel)
+      ? resolveNisarProductLevel(
+          (typeof rowSceneMeta?.product_level === "string" && rowSceneMeta.product_level.trim()) ||
+            (typeof rowSceneMeta?.product_type === "string" && rowSceneMeta.product_type.trim()) ||
+            completedRowSnap?.productType ||
+            completedRowSnap?.toolOptions?.nisarProductLevel ||
+            productType ||
+            rowToolOpts.nisarProductLevel,
+        )
       : null;
     const isNisarLBandMultiRoute = Boolean(
       rowNisarLevel &&
@@ -8172,11 +8193,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           });
           return;
         }
+        const completedSnap =
+          lastCompletedGeodataSearchRef.current?.resourceId === activeResourceId
+            ? lastCompletedGeodataSearchRef.current
+            : null;
+        const frozenSnapAoi = completedSnap?.workingAoi ?? workingAoi ?? null;
+        const frozenSnapGeom = completedSnap?.workingGeometry ?? workingGeometry ?? null;
         const estBytes = typeof rowScene?.file_size_remote === "number" && rowScene.file_size_remote > 0
           ? rowScene.file_size_remote
           : 0;
+        const frozenLevelSource =
+          (typeof rowMeta?.product_level === "string" && rowMeta.product_level.trim()) ||
+          (typeof rowMeta?.product_type === "string" && rowMeta.product_type.trim()) ||
+          completedSnap?.productType ||
+          completedSnap?.toolOptions?.nisarProductLevel ||
+          productType ||
+          toolOpts.nisarProductLevel;
         const activeLevel = isNisarLogicalResourceId(activeResourceId)
-          ? resolveNisarProductLevel(productType || toolOpts.nisarProductLevel)
+          ? resolveNisarProductLevel(frozenLevelSource)
           : undefined;
         const rowAlias = typeof rowMeta?.dataset_alias === "string" && rowMeta.dataset_alias.trim()
           ? rowMeta.dataset_alias.trim()
@@ -8187,8 +8221,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           selectionScope: "exact_item",
           selectedProductIds: [itemId],
           frozenResourceId: activeResourceId,
-          frozenAoiBbox: workingAoi ? { ...workingAoi } : null,
-          frozenAoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
+          frozenAoiBbox: frozenSnapAoi ? { ...frozenSnapAoi } : null,
+          frozenAoiGeometry: frozenSnapGeom ? structuredClone(frozenSnapGeom) : null,
           frozenSelectedScenes: rowScene ? [rowScene] : [],
           acquisition: {
             kind: "generic_sar",
@@ -8199,24 +8233,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               estimated_total_bytes: estBytes,
               resource_id: activeResourceId,
               frozen_geodata_snapshot: {
-                ...(lastCompletedGeodataSearchRef.current?.resourceId === activeResourceId
-                  ? lastCompletedGeodataSearchRef.current
-                  : {
-                      resourceId: activeResourceId,
-                      datasetProvider: getActiveDatasetProvider(activeResourceId),
-                      geeAssetId:
-                        toolOpts.geeAssetId && toolOpts.geeAssetId !== "ALL"
-                          ? toolOpts.geeAssetId
-                          : undefined,
-                      startDate,
-                      endDate,
-                      aoiLabel,
-                      workingAoi: workingAoi ?? null,
-                      workingGeometry: workingGeometry ?? null,
-                      orbitDirection,
-                      productType,
-                      toolOptions: { ...toolOpts },
-                    }),
+                ...(completedSnap ?? {
+                  resourceId: activeResourceId,
+                  datasetProvider: getActiveDatasetProvider(activeResourceId),
+                  geeAssetId:
+                    toolOpts.geeAssetId && toolOpts.geeAssetId !== "ALL"
+                      ? toolOpts.geeAssetId
+                      : undefined,
+                  startDate,
+                  endDate,
+                  aoiLabel,
+                  workingAoi: workingAoi ?? null,
+                  workingGeometry: workingGeometry ?? null,
+                  orbitDirection,
+                  productType,
+                  toolOptions: { ...toolOpts },
+                }),
                 ...(rowAlias ? { datasetAliases: { [itemId]: rowAlias } } : {}),
                 rowGeeAssets: (() => {
                   const rowAsset =
@@ -8513,12 +8545,29 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
 
     const checkedToolOpts = getWorkbenchToolOptions();
+    const checkedCompletedSnap =
+      lastCompletedGeodataSearchRef.current?.resourceId === activeResourceId
+        ? lastCompletedGeodataSearchRef.current
+        : null;
+    const checkedSnapToolOpts = checkedCompletedSnap?.toolOptions ?? checkedToolOpts;
     const checkedNisarTiers: ("validated" | "provisional")[] =
-      Array.isArray(checkedToolOpts.nisarReleaseTiers) && checkedToolOpts.nisarReleaseTiers.length > 0
-        ? checkedToolOpts.nisarReleaseTiers
+      Array.isArray(checkedSnapToolOpts.nisarReleaseTiers) &&
+      checkedSnapToolOpts.nisarReleaseTiers.length > 0
+        ? checkedSnapToolOpts.nisarReleaseTiers
         : ["validated", "provisional"];
+    const firstCheckedRow = Array.from(checkedSceneIds)
+      .map((id) => scenes.find((s) => s.scene_id === id || s.product_key === id) ?? checkedScenesRef.current.get(id))
+      .find(Boolean);
+    const firstCheckedMeta = firstCheckedRow?.native_metadata as Record<string, unknown> | undefined;
     const checkedNisarLevel = isNisarLogicalResourceId(activeResourceId)
-      ? resolveNisarProductLevel(productType || checkedToolOpts.nisarProductLevel)
+      ? resolveNisarProductLevel(
+          (typeof firstCheckedMeta?.product_level === "string" && firstCheckedMeta.product_level.trim()) ||
+            (typeof firstCheckedMeta?.product_type === "string" && firstCheckedMeta.product_type.trim()) ||
+            checkedCompletedSnap?.productType ||
+            checkedCompletedSnap?.toolOptions?.nisarProductLevel ||
+            productType ||
+            checkedToolOpts.nisarProductLevel,
+        )
       : null;
     const isNisarLBandMultiRoute = Boolean(
       checkedNisarLevel &&
@@ -8614,14 +8663,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const frozenCheckedRows = downloadableIds
         .map((id) => scenes.find((s) => s.scene_id === id || s.product_key === id) ?? checkedScenesRef.current.get(id))
         .filter((s): s is SceneRow => Boolean(s));
+      const checkedSnapAoi = checkedCompletedSnap?.workingAoi ?? workingAoi ?? null;
+      const checkedSnapGeom = checkedCompletedSnap?.workingGeometry ?? workingGeometry ?? null;
       setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
         sourceBatchId: `geodata-direct-${activeResourceId}`,
         sourceBatchRevision: 0,
         selectionScope: "checked",
         selectedProductIds: downloadableIds,
         frozenResourceId: activeResourceId,
-        frozenAoiBbox: workingAoi ? { ...workingAoi } : null,
-        frozenAoiGeometry: workingGeometry ? structuredClone(workingGeometry) : null,
+        frozenAoiBbox: checkedSnapAoi ? { ...checkedSnapAoi } : null,
+        frozenAoiGeometry: checkedSnapGeom ? structuredClone(checkedSnapGeom) : null,
         frozenSelectedScenes: frozenCheckedRows,
         acquisition: {
           kind: "generic_sar",
@@ -8632,24 +8683,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             estimated_total_bytes: selectedSizeSum,
             resource_id: activeResourceId,
             frozen_geodata_snapshot: {
-              ...(lastCompletedGeodataSearchRef.current?.resourceId === activeResourceId
-                ? lastCompletedGeodataSearchRef.current
-                : {
-                    resourceId: activeResourceId,
-                    datasetProvider: getActiveDatasetProvider(activeResourceId),
-                    geeAssetId:
-                      toolOpts.geeAssetId && toolOpts.geeAssetId !== "ALL"
-                        ? toolOpts.geeAssetId
-                        : undefined,
-                    startDate,
-                    endDate,
-                    aoiLabel,
-                    workingAoi: workingAoi ?? null,
-                    workingGeometry: workingGeometry ?? null,
-                    orbitDirection,
-                    productType,
-                    toolOptions: { ...toolOpts },
-                  }),
+              ...(checkedCompletedSnap ?? {
+                resourceId: activeResourceId,
+                datasetProvider: getActiveDatasetProvider(activeResourceId),
+                geeAssetId:
+                  toolOpts.geeAssetId && toolOpts.geeAssetId !== "ALL"
+                    ? toolOpts.geeAssetId
+                    : undefined,
+                startDate,
+                endDate,
+                aoiLabel,
+                workingAoi: workingAoi ?? null,
+                workingGeometry: workingGeometry ?? null,
+                orbitDirection,
+                productType,
+                toolOptions: { ...toolOpts },
+              }),
               datasetAliases: (() => {
                 const map: Record<string, string> = {};
                 for (const id of downloadableIds) {

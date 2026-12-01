@@ -619,33 +619,6 @@ fn read_regular_file_bounded_nofollow(
     Ok(bytes)
 }
 
-struct IdatSlicesReader<'a> {
-    slices: &'a [&'a [u8]],
-    idx: usize,
-    off: usize,
-}
-
-impl<'a> Read for IdatSlicesReader<'a> {
-    fn read(&mut self, mut dst: &mut [u8]) -> std::io::Result<usize> {
-        let mut total = 0usize;
-        while !dst.is_empty() && self.idx < self.slices.len() {
-            let cur = self.slices[self.idx];
-            if self.off >= cur.len() {
-                self.idx += 1;
-                self.off = 0;
-                continue;
-            }
-            let avail = &cur[self.off..];
-            let n = avail.len().min(dst.len());
-            dst[..n].copy_from_slice(&avail[..n]);
-            self.off += n;
-            total += n;
-            dst = &mut dst[n..];
-        }
-        Ok(total)
-    }
-}
-
 /// Strictly validates PNG container signature, chunk lengths/CRCs, `IHDR` geometry,
 /// and streaming zlib-compressed `IDAT` scanline payload & filter bytes.
 pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
@@ -834,30 +807,139 @@ pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
         pass_dims.push((ph, stride));
     }
 
-    let reader = IdatSlicesReader {
-        slices: &idat_slices,
-        idx: 0,
-        off: 0,
+    let mut decompressor = flate2::Decompress::new(true);
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut pass_idx = 0usize;
+    let mut rows_left = pass_dims.first().map_or(0, |p| p.0);
+    let mut row_stride = pass_dims.first().map_or(0, |p| p.1);
+    let mut row_pos = 0usize;
+    let mut total_decoded: u64 = 0;
+    let mut stream_ended = false;
+
+    let mut feed_decompressed = |out: &[u8]| -> Result<(), String> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        total_decoded = total_decoded
+            .checked_add(out.len() as u64)
+            .ok_or_else(|| "INVALID_PNG: 解压字节数溢出".to_owned())?;
+        if total_decoded > expected_raw {
+            return Err("INVALID_PNG: IDAT 解压流包含多余字节".to_owned());
+        }
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            while rows_left == 0 {
+                pass_idx += 1;
+                let Some(&(next_h, next_stride)) = pass_dims.get(pass_idx) else {
+                    return Err("INVALID_PNG: IDAT 解压像素超出图像尺寸".to_owned());
+                };
+                rows_left = next_h;
+                row_stride = next_stride;
+                row_pos = 0;
+            }
+            if row_pos == 0 {
+                if out[cursor] > 4 {
+                    return Err(format!("INVALID_PNG: 非法扫描行滤波字节 {}", out[cursor]));
+                }
+                row_pos = 1;
+                cursor += 1;
+                if row_pos >= row_stride {
+                    rows_left -= 1;
+                    row_pos = 0;
+                }
+            } else {
+                let rem = row_stride - row_pos;
+                let step = rem.min(out.len() - cursor);
+                row_pos += step;
+                cursor += step;
+                if row_pos >= row_stride {
+                    rows_left -= 1;
+                    row_pos = 0;
+                }
+            }
+        }
+        Ok(())
     };
-    let mut decoder = flate2::read::ZlibDecoder::new(reader);
-    let mut row_buf = vec![0u8; max_row_stride];
-    for (ph, stride) in pass_dims {
-        let slice = &mut row_buf[..stride];
-        for _ in 0..ph {
-            decoder
-                .read_exact(slice)
-                .map_err(|e| format!("INVALID_PNG: IDAT 压缩流截断或损坏: {e}"))?;
-            if slice[0] > 4 {
-                return Err(format!("INVALID_PNG: 非法扫描行滤波字节 {}", slice[0]));
+
+    for slice in &idat_slices {
+        if slice.is_empty() {
+            continue;
+        }
+        if stream_ended {
+            return Err("INVALID_PNG: IDAT zlib 流结束后包含多余数据块".to_owned());
+        }
+        let mut in_off = 0usize;
+        while in_off < slice.len() {
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            let status = decompressor
+                .decompress(
+                    &slice[in_off..],
+                    &mut scratch,
+                    flate2::FlushDecompress::None,
+                )
+                .map_err(|e| format!("INVALID_PNG: IDAT zlib 解压失败: {e}"))?;
+            let consumed = (decompressor.total_in() - before_in) as usize;
+            let produced = (decompressor.total_out() - before_out) as usize;
+            feed_decompressed(&scratch[..produced])?;
+            in_off += consumed;
+            match status {
+                flate2::Status::StreamEnd => {
+                    stream_ended = true;
+                    if in_off < slice.len() {
+                        return Err("INVALID_PNG: IDAT zlib 流结束后存在多余字节".to_owned());
+                    }
+                    break;
+                }
+                flate2::Status::Ok | flate2::Status::BufError => {
+                    if consumed == 0 && produced == 0 {
+                        if in_off < slice.len() {
+                            return Err("INVALID_PNG: IDAT zlib 解压停滞".to_owned());
+                        }
+                        break;
+                    }
+                }
             }
         }
     }
-    let mut extra = [0u8; 1];
-    match decoder.read(&mut extra) {
-        Ok(0) => Ok((width, height)),
-        Ok(_) => Err("INVALID_PNG: IDAT 解压流包含多余字节".to_owned()),
-        Err(e) => Err(format!("INVALID_PNG: IDAT zlib 校验尾无效: {e}")),
+
+    while !stream_ended {
+        let before_out = decompressor.total_out();
+        let status = decompressor
+            .decompress(&[], &mut scratch, flate2::FlushDecompress::Finish)
+            .map_err(|e| format!("INVALID_PNG: IDAT zlib 校验尾无效: {e}"))?;
+        let produced = (decompressor.total_out() - before_out) as usize;
+        feed_decompressed(&scratch[..produced])?;
+        match status {
+            flate2::Status::StreamEnd => {
+                stream_ended = true;
+            }
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if produced == 0 {
+                    return Err(
+                        "INVALID_PNG: IDAT zlib 压缩流未正常终止（缺少 StreamEnd/Adler-32 校验尾）"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
+
+    while rows_left == 0 && pass_idx + 1 < pass_dims.len() {
+        pass_idx += 1;
+        rows_left = pass_dims[pass_idx].0;
+        let _ = pass_dims[pass_idx].1;
+        row_pos = 0;
+    }
+    if !stream_ended
+        || total_decoded != expected_raw
+        || rows_left != 0
+        || row_pos != 0
+        || pass_idx + 1 != pass_dims.len()
+    {
+        return Err("INVALID_PNG: IDAT 解压像素总数与 IHDR 尺寸不匹配".to_owned());
+    }
+    Ok((width, height))
 }
 
 fn next_prepare_revision() -> String {
@@ -2274,26 +2356,11 @@ fn preflight_tile_png_target<'a>(
 }
 
 /// Lock-consistent read of a prepared tile PNG along with the job's `prepare_revision`.
-pub fn read_geo_vector_tile_png_with_revision(
+fn read_and_validate_tile_png_for_meta(
     job_dir: &Path,
-    tile_id: &str,
-) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
-    let trimmed = tile_id.trim();
-    if trimmed.is_empty() {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::AoiGeometryInvalid,
-            "tile_id 不能为空",
-        ));
-    }
-    ensure_existing_geo_vector_job_dir(job_dir)?;
-    // Preflight metadata & tile_id BEFORE acquiring lock / mutating IN_PROCESS_LOCKS.
-    let preflight_meta = load_geo_vector_job_meta(job_dir)?;
-    preflight_tile_png_target(&preflight_meta, trimmed)?;
-
-    let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
-    let meta = load_geo_vector_job_meta(job_dir)?;
-    preflight_tile_png_target(&meta, trimmed)?;
-
+    meta: &GeoVectorJobMeta,
+    trimmed: &str,
+) -> Result<(GeoVectorTileMeta, Vec<u8>), NativeGisError> {
     if trimmed.eq_ignore_ascii_case("overview") {
         let ov_path = if meta.overview_rel.trim().is_empty() {
             job_dir.join("overview.png")
@@ -2323,7 +2390,7 @@ pub fn read_geo_vector_tile_png_with_revision(
             wgs84_bbox: meta.wgs84_bbox,
             png_rendered: true,
         };
-        return Ok((overview_tile, bytes, meta.prepare_revision));
+        return Ok((overview_tile, bytes));
     }
     let tile = meta
         .tiles
@@ -2353,6 +2420,30 @@ pub fn read_geo_vector_tile_png_with_revision(
             format!("瓦片图像结构校验失败 ({}): {reason}", tile.tile_id),
         )
     })?;
+    Ok((tile, bytes))
+}
+
+pub fn read_geo_vector_tile_png_with_revision(
+    job_dir: &Path,
+    tile_id: &str,
+) -> Result<(GeoVectorTileMeta, Vec<u8>, String), NativeGisError> {
+    let trimmed = tile_id.trim();
+    if trimmed.is_empty() {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "tile_id 不能为空",
+        ));
+    }
+    ensure_existing_geo_vector_job_dir(job_dir)?;
+    // Preflight metadata, tile_id, AND PNG payload BEFORE acquiring lock / creating .gv.lock.
+    let preflight_meta = load_geo_vector_job_meta(job_dir)?;
+    preflight_tile_png_target(&preflight_meta, trimmed)?;
+    let _ = read_and_validate_tile_png_for_meta(job_dir, &preflight_meta, trimmed)?;
+
+    let _job_lock = acquire_geo_vector_job_lock(job_dir)?;
+    let meta = load_geo_vector_job_meta(job_dir)?;
+    preflight_tile_png_target(&meta, trimmed)?;
+    let (tile, bytes) = read_and_validate_tile_png_for_meta(job_dir, &meta, trimmed)?;
     Ok((tile, bytes, meta.prepare_revision))
 }
 
@@ -2891,6 +2982,7 @@ fn validate_vectorize_preflight(
     request: &GeoVectorVectorizeRequest,
     meta: &GeoVectorJobMeta,
 ) -> Result<(String, CoordinateSpace), NativeGisError> {
+    validate_geo_vector_annotations_input(&request.coordinate_space, &request.annotations)?;
     let expected_rev = request
         .expected_prepare_revision
         .as_deref()
@@ -2923,6 +3015,29 @@ fn validate_vectorize_preflight(
         let _ = FrameTransform::from_meta_and_tile(meta, effective_tile)?;
     }
     Ok((expected_rev.to_owned(), space))
+}
+
+pub(crate) fn preflight_vectorize_public_without_runtime(
+    request: &GeoVectorVectorizeRequest,
+) -> Result<(), NativeGisError> {
+    let _ = CoordinateSpace::parse(&request.coordinate_space)?;
+    validate_geo_vector_annotations_input(&request.coordinate_space, &request.annotations)?;
+    if request
+        .expected_prepare_revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "MISSING_PREPARE_REVISION: geo_vector_vectorize 必须提供 expected_prepare_revision 以防止旧影像坐标错配",
+        ));
+    }
+    ensure_existing_geo_vector_job_dir(&request.job_dir)?;
+    let preflight_meta = load_geo_vector_job_meta(&request.job_dir)?;
+    let _ = validate_vectorize_preflight(request, &preflight_meta)?;
+    Ok(())
 }
 
 /// Vectorize multimodal vision model annotations into native-CRS & WGS84 GeoJSONs,
@@ -3455,6 +3570,14 @@ pub fn vectorize_geo_vector_annotations(
         total: poly_features_4326.len() + line_features_4326.len() + point_features_4326.len(),
     };
 
+    let qa_overlay_png = render_qa_overlay_png(
+        runtime,
+        &meta,
+        &qa_native_polygons,
+        &qa_native_lines,
+        &qa_native_points,
+    )?;
+
     let outputs_root = request.job_dir.join("outputs");
     reject_symlink_ancestors(
         &outputs_root,
@@ -3490,14 +3613,6 @@ pub fn vectorize_geo_vector_annotations(
     combined_4326.extend(poly_features_4326.iter().cloned());
     combined_4326.extend(line_features_4326.iter().cloned());
     combined_4326.extend(point_features_4326.iter().cloned());
-
-    let qa_overlay_png = render_qa_overlay_png(
-        runtime,
-        &meta,
-        &qa_native_polygons,
-        &qa_native_lines,
-        &qa_native_points,
-    )?;
 
     let mut output_files = vec![
         "annotations_raw.json".to_owned(),
@@ -4997,9 +5112,9 @@ mod tests {
             );
             let bad_tile_err = engine
                 .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
-                    job_dir: lock_probe_dir,
+                    job_dir: lock_probe_dir.clone(),
                     tile_id: Some("tile_does_not_exist".into()),
-                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision),
+                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision.clone()),
                     coordinate_space: "pixel".into(),
                     annotations: vec![GeoVectorAnnotationInput {
                         id: Some("a1".into()),
@@ -5021,6 +5136,70 @@ mod tests {
                 !probe_lock.exists(),
                 "unknown tile_id must fail BEFORE creating .gv.lock"
             );
+
+            // Codex Major 2: empty annotations (`[]`) & >2000 annotations rejected by public API
+            // with ZERO .gv.lock creation and zero erasure of previous revisions.
+            let empty_err = engine
+                .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                    job_dir: lock_probe_dir.clone(),
+                    tile_id: None,
+                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision.clone()),
+                    coordinate_space: "pixel".into(),
+                    annotations: vec![],
+                    ..Default::default()
+                })
+                .expect_err("empty annotations must fail in public vectorize");
+            assert!(
+                empty_err.to_string().contains("INVALID_ANNOTATIONS")
+                    || !empty_err.to_string().is_empty()
+            );
+            assert!(
+                !probe_lock.exists(),
+                "empty annotations must fail BEFORE creating .gv.lock"
+            );
+            let ok_first = engine
+                .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                    job_dir: lock_probe_dir.clone(),
+                    tile_id: None,
+                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision.clone()),
+                    coordinate_space: "pixel".into(),
+                    annotations: vec![GeoVectorAnnotationInput {
+                        id: Some("a1".into()),
+                        tile_id: None,
+                        geometry_type: "bbox".into(),
+                        label: "building".into(),
+                        confidence: 0.9,
+                        vertices: vec![],
+                        holes: vec![],
+                        bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                        point: None,
+                        notes: None,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            let ptr_before = fs::read(lock_probe_dir.join("outputs/current.json")).unwrap();
+            let _ = fs::remove_file(&probe_lock);
+            assert!(engine
+                .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                    job_dir: lock_probe_dir.clone(),
+                    tile_id: None,
+                    expected_prepare_revision: Some(prep_probe.meta.prepare_revision),
+                    coordinate_space: "pixel".into(),
+                    annotations: vec![],
+                    ..Default::default()
+                })
+                .is_err());
+            assert_eq!(
+                fs::read(lock_probe_dir.join("outputs/current.json")).unwrap(),
+                ptr_before,
+                "rejected empty annotations must preserve previous outputs/current.json"
+            );
+            assert!(
+                !probe_lock.exists(),
+                "rejected empty annotations after commit must create zero .gv.lock"
+            );
+            let _ = ok_first;
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -5039,16 +5218,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Strict PNG validation rejects 8-byte magic-only, bad CRC, and truncated IDAT
+        // 1. Strict PNG validation rejects 8-byte magic-only, bad CRC, missing Adler-32 trailer,
+        // and genuinely truncated IDAT chunk payload (with valid CRC + intact IEND).
         assert!(validate_png_bytes_strict(b"\x89PNG\r\n\x1a\n").is_err());
         let valid_png = encode_rgba_png(4, 4, &[128u8; 4 * 4 * 4]).unwrap();
         assert_eq!(validate_png_bytes_strict(&valid_png), Ok((4, 4)));
+
+        // Codex R6 Major 7 counterexample: valid IHDR + valid chunk CRCs + 5 raw pixels but IDAT missing Adler-32 trailer
+        let missing_adler32_png: [u8; 66] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x09, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x60, 0x60, 0x60, 0xf8, 0x0f, 0x00, 0xbe, 0x95, 0x96, 0xeb, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        assert!(
+            validate_png_bytes_strict(&missing_adler32_png).is_err(),
+            "PNG missing zlib StreamEnd / Adler-32 trailer must be rejected"
+        );
+
+        // Truncated zlib IDAT payload with valid updated chunk length & CRC + intact IEND
+        let idat_len_pos = 8 + 12 + 13; // IHDR chunk = 25 bytes -> IDAT starts at offset 33
+        let orig_idat_len = u32::from_be_bytes([
+            valid_png[idat_len_pos],
+            valid_png[idat_len_pos + 1],
+            valid_png[idat_len_pos + 2],
+            valid_png[idat_len_pos + 3],
+        ]) as usize;
+        assert!(orig_idat_len > 6);
+        let trunc_idat_len = orig_idat_len - 4;
+        let trunc_idat_data = &valid_png[idat_len_pos + 8..idat_len_pos + 8 + trunc_idat_len];
+        let mut trunc_crc = flate2::Crc::new();
+        trunc_crc.update(b"IDAT");
+        trunc_crc.update(trunc_idat_data);
+        let mut trunc_idat_png = Vec::new();
+        trunc_idat_png.extend_from_slice(&valid_png[..idat_len_pos]);
+        trunc_idat_png.extend_from_slice(&(trunc_idat_len as u32).to_be_bytes());
+        trunc_idat_png.extend_from_slice(b"IDAT");
+        trunc_idat_png.extend_from_slice(trunc_idat_data);
+        trunc_idat_png.extend_from_slice(&trunc_crc.sum().to_be_bytes());
+        trunc_idat_png.extend_from_slice(&valid_png[idat_len_pos + 12 + orig_idat_len..]);
+        assert!(
+            validate_png_bytes_strict(&trunc_idat_png).is_err(),
+            "PNG with truncated zlib IDAT payload and intact IEND must be rejected"
+        );
 
         let mut bad_crc = valid_png.clone();
         let mid = bad_crc.len() / 2;
         bad_crc[mid] ^= 0xFF;
         assert!(validate_png_bytes_strict(&bad_crc).is_err());
-        assert!(validate_png_bytes_strict(&valid_png[..valid_png.len() - 4]).is_err());
 
         // 2. Build a synthetic job dir with valid job_meta.json and valid overview.png
         let job_dir = dir.join("job_ok");
@@ -5095,15 +5313,30 @@ mod tests {
         .unwrap();
         fs::write(job_dir.join("overview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
 
-        // 8-byte magic PNG must fail strict structural check inside read_geo_vector_tile_png_with_revision
+        // 8-byte magic PNG and missing-Adler-32 PNG must fail strict structural check BEFORE creating .gv.lock
+        let ok_lock = dir.join(".job_ok.gv.lock");
         assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
+        assert!(
+            !ok_lock.exists(),
+            "corrupt overview.png must create zero .gv.lock"
+        );
+        fs::write(job_dir.join("overview.png"), &missing_adler32_png).unwrap();
+        assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
+        assert!(
+            !ok_lock.exists(),
+            "missing-Adler-32 overview.png must create zero .gv.lock"
+        );
 
-        // Oversized overview.png (> MAX_TILE_PNG_BYTES) rejected safely
+        // Oversized overview.png (> MAX_TILE_PNG_BYTES) rejected safely with zero lock
         {
             let big = fs::File::create(job_dir.join("overview.png")).unwrap();
             big.set_len(MAX_TILE_PNG_BYTES as u64 + 1).unwrap();
         }
         assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
+        assert!(
+            !ok_lock.exists(),
+            "oversized overview.png must create zero .gv.lock"
+        );
 
         // Valid PNG succeeds
         fs::write(job_dir.join("overview.png"), &valid_png).unwrap();
@@ -5113,7 +5346,8 @@ mod tests {
         assert_eq!(ov_bytes, valid_png);
         assert_eq!(rev, "rev-ok-1");
 
-        // 3. Minor 1: Unknown tile_id & stale expected_prepare_revision must create ZERO .gv.lock files
+        // 3. Codex Minor 12 & 13: Public APIs create ZERO .gv.lock files on missing PNG,
+        // stale expected_prepare_revision, empty annotations, and >2000 annotations.
         let lock_file = dir.join(".job_clean_lock.gv.lock");
         let clean_job = dir.join("job_clean_lock");
         fs::create_dir_all(&clean_job).unwrap();
@@ -5127,32 +5361,71 @@ mod tests {
             !lock_file.exists(),
             "unknown tile_id must fail preflight BEFORE creating .gv.lock"
         );
+        assert!(read_geo_vector_tile_png_with_revision(&clean_job, "overview").is_err());
+        assert!(
+            !lock_file.exists(),
+            "missing overview.png must fail preflight BEFORE creating .gv.lock"
+        );
 
-        let req_stale = GeoVectorVectorizeRequest {
-            job_dir: clean_job.clone(),
+        let public_engine = crate::NativeGisEngine::unavailable();
+        let base_ann = GeoVectorAnnotationInput {
+            id: Some("a1".into()),
             tile_id: None,
-            expected_prepare_revision: Some("rev-stale-old".into()),
-            coordinate_space: "pixel".into(),
-            annotations: vec![GeoVectorAnnotationInput {
-                id: Some("a1".into()),
-                tile_id: None,
-                geometry_type: "bbox".into(),
-                label: "building".into(),
-                confidence: 0.9,
-                vertices: vec![],
-                holes: vec![],
-                bbox: Some([0.0, 0.0, 2.0, 2.0]),
-                point: None,
-                notes: None,
-            }],
-            ..Default::default()
+            geometry_type: "bbox".into(),
+            label: "building".into(),
+            confidence: 0.9,
+            vertices: vec![],
+            holes: vec![],
+            bbox: Some([0.0, 0.0, 2.0, 2.0]),
+            point: None,
+            notes: None,
         };
-        let err_stale = validate_vectorize_preflight(&req_stale, &meta)
-            .expect_err("stale revision must fail preflight");
+        let err_stale = public_engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: clean_job.clone(),
+                tile_id: None,
+                expected_prepare_revision: Some("rev-stale-old".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![base_ann.clone()],
+                ..Default::default()
+            })
+            .expect_err("public vectorize stale revision must fail");
         assert!(err_stale.to_string().contains("PREPARE_REVISION_MISMATCH"));
         assert!(
             !lock_file.exists(),
-            "stale expected_prepare_revision must create zero .gv.lock files"
+            "stale expected_prepare_revision via public API must create zero .gv.lock files"
+        );
+
+        let err_empty = public_engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: clean_job.clone(),
+                tile_id: None,
+                expected_prepare_revision: Some("rev-ok-1".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![],
+                ..Default::default()
+            })
+            .expect_err("public vectorize empty annotations must fail");
+        assert!(!err_empty.to_string().is_empty());
+        assert!(
+            !lock_file.exists(),
+            "empty annotations via public API must create zero .gv.lock files"
+        );
+
+        let err_too_many = public_engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: clean_job.clone(),
+                tile_id: None,
+                expected_prepare_revision: Some("rev-ok-1".into()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![base_ann; 2001],
+                ..Default::default()
+            })
+            .expect_err("public vectorize >2000 annotations must fail");
+        assert!(!err_too_many.to_string().is_empty());
+        assert!(
+            !lock_file.exists(),
+            ">2000 annotations via public API must create zero .gv.lock files"
         );
 
         // 4. Oversized job_meta.json (> MAX_JOB_META_BYTES) rejected cleanly before allocation

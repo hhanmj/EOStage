@@ -2,17 +2,23 @@ use super::mapgis::{
     write_shapefile_bundle, MapGisShapeKind, ParsedMapGisDataset, ParsedMapGisFeature,
 };
 use super::runtime::NativeGisRuntime;
+use super::stream_ops::{
+    check_no_symlink_ancestors, open_file_readonly_nofollow_capped, preflight_output_target,
+    promote_file_nofollow, read_bounded_vec_with_budget, TileStagingDirGuard,
+    SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+};
 use super::vector::{import_vector_with_runtime, transform_geojson_value_with_proj};
 use super::{NativeGisError, NativeGisErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::raw::{c_char, c_int, c_void};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
 
-static VECTOR_STAGING_NONCE: AtomicU64 = AtomicU64::new(0);
+const MAX_VECTOR_INPUT_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VectorProcessRequest {
@@ -72,28 +78,70 @@ fn error(code: NativeGisErrorCode, reason: impl Into<String>) -> NativeGisError 
     NativeGisError::contract(code, reason)
 }
 
+fn read_bounded_vector_file_nofollow(
+    path: &Path,
+    missing_msg: &str,
+) -> Result<Vec<u8>, NativeGisError> {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "UNSAFE_VECTOR_INPUT: 输入矢量路径不能包含父目录跳转 (..)",
+        ));
+    }
+    check_no_symlink_ancestors(
+        path,
+        "UNSAFE_VECTOR_INPUT: 输入矢量父目录包含符号链接，拒绝读取",
+    )?;
+    let sym_meta = fs::symlink_metadata(path).map_err(|_| {
+        error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            missing_msg.to_owned(),
+        )
+    })?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "UNSAFE_VECTOR_INPUT: 输入矢量路径为符号链接或非常规文件，拒绝读取",
+        ));
+    }
+    let file = open_file_readonly_nofollow_capped(path, Some(MAX_VECTOR_INPUT_BYTES)).ok_or_else(
+        || {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "输入矢量文件不存在、为空、为符号链接或超出 128 MiB 安全上限",
+            )
+        },
+    )?;
+    let hint = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let (buf, _budget) = read_bounded_vec_with_budget(
+        file,
+        hint,
+        MAX_VECTOR_INPUT_BYTES,
+        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    )
+    .map_err(|_| {
+        error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "读取输入矢量文件失败或超出安全内存/体积上限",
+        )
+    })?;
+    Ok(buf)
+}
+
 fn load_input_feature_collection(
     runtime: &NativeGisRuntime,
     input_path: &Path,
 ) -> Result<Vec<Value>, NativeGisError> {
-    if !input_path.is_file() {
-        return Err(error(
-            NativeGisErrorCode::AoiGeometryInvalid,
-            format!("输入矢量文件不存在: {}", input_path.display()),
-        ));
-    }
     let ext = input_path
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     if matches!(ext.as_str(), "geojson" | "json" | "geojsonl") {
-        let bytes = fs::read(input_path).map_err(|_| {
-            error(
-                NativeGisErrorCode::AoiGeometryInvalid,
-                "无法读取输入 GeoJSON 文件",
-            )
-        })?;
+        let bytes = read_bounded_vector_file_nofollow(
+            input_path,
+            &format!("输入矢量文件不存在: {}", input_path.display()),
+        )?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             error(
                 NativeGisErrorCode::AoiGeometryInvalid,
@@ -112,20 +160,19 @@ fn load_input_feature_collection(
         ));
     }
 
-    let bytes = fs::read(input_path).map_err(|_| {
-        error(
-            NativeGisErrorCode::AoiGeometryInvalid,
-            "无法读取输入矢量文件",
-        )
-    })?;
+    let bytes = read_bounded_vector_file_nofollow(
+        input_path,
+        &format!("输入矢量文件不存在: {}", input_path.display()),
+    )?;
     let mut bundle: Vec<(String, Vec<u8>)> = Vec::new();
     if ext == "shp" {
         for companion_ext in ["shx", "dbf", "prj", "cpg"] {
             let p = input_path.with_extension(companion_ext);
-            if p.is_file() {
-                if let (Some(name), Ok(data)) =
-                    (p.file_name().and_then(|n| n.to_str()), fs::read(&p))
-                {
+            if fs::symlink_metadata(&p).is_ok() {
+                if let (Some(name), Ok(data)) = (
+                    p.file_name().and_then(|n| n.to_str()),
+                    read_bounded_vector_file_nofollow(&p, "伴随矢量文件不可读"),
+                ) {
                     bundle.push((name.to_owned(), data));
                 }
             }
@@ -529,10 +576,9 @@ fn feature_collection_to_mapgis(features: &[Value]) -> Result<ParsedMapGisDatase
     })
 }
 
-pub(crate) fn process_vector(
-    runtime: &NativeGisRuntime,
+pub(crate) fn preflight_vector_request(
     request: &VectorProcessRequest,
-) -> Result<Value, NativeGisError> {
+) -> Result<(String, String, String), NativeGisError> {
     let op = request.operation.trim().to_ascii_lowercase();
     if !matches!(op.as_str(), "buffer" | "convert") {
         return Err(error(
@@ -540,9 +586,7 @@ pub(crate) fn process_vector(
             format!("不支持的矢量处理算子: {op} (支持 buffer / convert)"),
         ));
     }
-
-    let features = load_input_feature_collection(runtime, &request.input_path)?;
-    let out_features = if op == "buffer" {
+    if op == "buffer" {
         let distance_m = request.distance_m.unwrap_or(0.0);
         if !distance_m.is_finite() || distance_m <= 0.0 || distance_m > 1_000_000.0 {
             return Err(error(
@@ -550,6 +594,84 @@ pub(crate) fn process_vector(
                 "buffer 操作的 distance_m 必须为 (0, 1000000] 米范围内的有限正数",
             ));
         }
+    }
+    if request
+        .output_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "UNSAFE_VECTOR_OUTPUT: 输出矢量路径不能包含父目录跳转 (..)",
+        ));
+    }
+    let file_name = request
+        .output_path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| error(NativeGisErrorCode::AoiGeometryInvalid, "输出矢量文件名无效"))?
+        .to_owned();
+    let out_ext = request
+        .output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(out_ext.as_str(), "geojson" | "json" | "shp") {
+        return Err(error(
+            NativeGisErrorCode::AoiFormatUnsupported,
+            format!("不支持的输出矢量格式: .{out_ext} (支持 .geojson / .json / .shp)"),
+        ));
+    }
+    check_no_symlink_ancestors(
+        &request.output_path,
+        "UNSAFE_VECTOR_OUTPUT: 矢量输出父目录包含符号链接，拒绝写入",
+    )?;
+    preflight_output_target(&request.output_path, &HashSet::new())?;
+    if out_ext == "shp" {
+        for sidecar_ext in ["shx", "dbf", "prj", "cpg"] {
+            let sidecar_path = request.output_path.with_extension(sidecar_ext);
+            preflight_output_target(&sidecar_path, &HashSet::new())?;
+        }
+    }
+    Ok((op, out_ext, file_name))
+}
+
+fn write_exclusive_nofollow_bytes(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).map_err(|_| {
+        error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "无法在隔离暂存目录独占创建矢量输出文件",
+        )
+    })?;
+    f.write_all(bytes)
+        .and_then(|_| f.flush())
+        .and_then(|_| f.sync_all())
+        .map_err(|_| {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "写入 GeoJSON 暂存文件失败",
+            )
+        })
+}
+
+pub(crate) fn process_vector(
+    runtime: &NativeGisRuntime,
+    request: &VectorProcessRequest,
+) -> Result<Value, NativeGisError> {
+    let (op, out_ext, file_name) = preflight_vector_request(request)?;
+
+    let features = load_input_feature_collection(runtime, &request.input_path)?;
+    let out_features = if op == "buffer" {
+        let distance_m = request.distance_m.unwrap_or(0.0);
         let quad_segs = request.quad_segs.unwrap_or(16).clamp(4, 64) as c_int;
         let mut out = Vec::with_capacity(features.len());
         for feat in &features {
@@ -577,81 +699,61 @@ pub(crate) fn process_vector(
             accumulate_bbox(geom, &mut fc_bbox)?;
         }
     }
-    let out_ext = request
-        .output_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(out_ext.as_str(), "geojson" | "json" | "shp") {
-        return Err(error(
-            NativeGisErrorCode::AoiFormatUnsupported,
-            format!("不支持的输出矢量格式: .{out_ext} (支持 .geojson / .json / .shp)"),
-        ));
+
+    enum PreparedVectorOutput {
+        GeoJsonText(String),
+        Shapefile(ParsedMapGisDataset),
     }
+    let prepared_output = if matches!(out_ext.as_str(), "geojson" | "json") {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": out_features,
+        });
+        let text = serde_json::to_string_pretty(&fc).map_err(|_| {
+            error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "序列化 GeoJSON 输出失败",
+            )
+        })?;
+        PreparedVectorOutput::GeoJsonText(text)
+    } else {
+        let parsed = feature_collection_to_mapgis(&out_features)?;
+        PreparedVectorOutput::Shapefile(parsed)
+    };
 
     let parent = request
         .output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    check_no_symlink_ancestors(
+        &request.output_path,
+        "UNSAFE_VECTOR_OUTPUT: 矢量输出父目录包含符号链接，拒绝写入",
+    )?;
     fs::create_dir_all(parent).map_err(|_| {
         error(
             NativeGisErrorCode::AoiGeometryInvalid,
             "无法创建矢量处理输出目录",
         )
     })?;
-    let file_name = request
-        .output_path
-        .file_name()
-        .and_then(|v| v.to_str())
-        .ok_or_else(|| error(NativeGisErrorCode::AoiGeometryInvalid, "输出矢量文件名无效"))?;
+    check_no_symlink_ancestors(
+        &request.output_path,
+        "UNSAFE_VECTOR_OUTPUT: 矢量输出父目录包含符号链接，拒绝写入",
+    )?;
 
-    let nonce = VECTOR_STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-    let staging_dir = parent.join(format!(".eostage_vec_{}_{}", std::process::id(), nonce));
-    let _ = fs::remove_dir_all(&staging_dir);
-    fs::create_dir_all(&staging_dir).map_err(|_| {
-        error(
-            NativeGisErrorCode::AoiGeometryInvalid,
-            "无法创建矢量处理暂存目录",
-        )
-    })?;
-
-    let write_res: Result<Vec<String>, NativeGisError> = (|| {
-        if matches!(out_ext.as_str(), "geojson" | "json") {
-            let fc = json!({
-                "type": "FeatureCollection",
-                "features": out_features,
-            });
-            let text = serde_json::to_string_pretty(&fc).map_err(|_| {
-                error(
-                    NativeGisErrorCode::AoiGeometryInvalid,
-                    "序列化 GeoJSON 输出失败",
-                )
-            })?;
-            let tmp_file = staging_dir.join(file_name);
-            fs::write(&tmp_file, text.as_bytes()).map_err(|_| {
-                error(
-                    NativeGisErrorCode::AoiGeometryInvalid,
-                    "写入 GeoJSON 暂存文件失败",
-                )
-            })?;
-            if request.output_path.exists() {
-                let _ = fs::remove_file(&request.output_path);
-            }
-            if fs::rename(&tmp_file, &request.output_path).is_err() {
-                fs::copy(&tmp_file, &request.output_path).map_err(|_| {
-                    error(
-                        NativeGisErrorCode::AoiGeometryInvalid,
-                        "提交 GeoJSON 输出文件失败",
-                    )
-                })?;
-            }
-            Ok(vec![request.output_path.to_string_lossy().to_string()])
-        } else {
-            let parsed = feature_collection_to_mapgis(&out_features)?;
-            let tmp_shp = staging_dir.join(file_name);
+    let staging = TileStagingDirGuard::create_in(parent, "vec")?;
+    let written_files = match prepared_output {
+        PreparedVectorOutput::GeoJsonText(text) => {
+            let tmp_file = staging.path().join(&file_name);
+            write_exclusive_nofollow_bytes(&tmp_file, text.as_bytes())?;
+            staging.verify_pinned_identity()?;
+            promote_file_nofollow(&tmp_file, &request.output_path, "矢量 GeoJSON")?;
+            vec![request.output_path.to_string_lossy().to_string()]
+        }
+        PreparedVectorOutput::Shapefile(parsed) => {
+            let tmp_shp = staging.path().join(&file_name);
             let tmp_written = write_shapefile_bundle(&parsed, &tmp_shp)?;
+            staging.verify_pinned_identity()?;
             let mut final_files = Vec::with_capacity(tmp_written.len());
             for tmp_path_str in tmp_written {
                 let tmp_p = Path::new(&tmp_path_str);
@@ -659,27 +761,15 @@ pub(crate) fn process_vector(
                     continue;
                 };
                 let dest_p = request.output_path.with_extension(ext_p);
-                if dest_p.exists() {
-                    let _ = fs::remove_file(&dest_p);
-                }
-                if fs::rename(tmp_p, &dest_p).is_err() {
-                    fs::copy(tmp_p, &dest_p).map_err(|_| {
-                        error(
-                            NativeGisErrorCode::AoiGeometryInvalid,
-                            "提交 Shapefile 输出文件失败",
-                        )
-                    })?;
-                }
+                promote_file_nofollow(tmp_p, &dest_p, "矢量 Shapefile")?;
                 final_files.push(dest_p.to_string_lossy().to_string());
             }
-            Ok(final_files)
+            final_files
         }
-    })();
-
-    let _ = fs::remove_dir_all(&staging_dir);
-    let written_files = write_res?;
-    let bytes_written = fs::metadata(&request.output_path)
-        .map(|m| m.len())
+    };
+    drop(staging);
+    let bytes_written = open_file_readonly_nofollow_capped(&request.output_path, None)
+        .and_then(|f| f.metadata().ok().map(|m| m.len()))
         .unwrap_or(0);
 
     Ok(json!({
@@ -820,6 +910,80 @@ mod tests {
         .expect("convert shp back to geojson");
         assert!(roundtrip_out.is_file());
         assert_eq!(back["feature_count"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vector_ops_preflight_rejects_bad_ext_and_symlink_ancestors_with_zero_side_effects() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("insar_gis_vec_neg_{stamp}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let in_gj = dir.join("in.geojson");
+        fs::write(
+            &in_gj,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[117.2,31.8]}}]}"#,
+        )
+        .unwrap();
+
+        let nonexist_parent = dir.join("never_created_parent");
+        let public_eng = crate::NativeGisEngine::unavailable();
+        let bad_ext_err = public_eng
+            .process_vector(&VectorProcessRequest {
+                input_path: in_gj.clone(),
+                output_path: nonexist_parent.join("bad.tif"),
+                operation: "convert".to_owned(),
+                ..Default::default()
+            })
+            .expect_err("invalid vector extension .tif must be rejected");
+        assert!(!bad_ext_err.to_string().is_empty());
+        assert!(
+            !nonexist_parent.exists(),
+            "rejected .tif vector output must create zero parent directories"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("real_out");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = dir.join("sym_out");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(public_eng
+                .process_vector(&VectorProcessRequest {
+                    input_path: in_gj.clone(),
+                    output_path: sym_dir.join("nested").join("out.geojson"),
+                    operation: "convert".to_owned(),
+                    ..Default::default()
+                })
+                .is_err());
+            assert!(
+                !real_dir.join("nested").exists(),
+                "symlinked ancestor must be rejected before creating directories"
+            );
+
+            let victim = dir.join("victim.geojson");
+            fs::write(&victim, b"KEEP").unwrap();
+            let leaf_sym = dir.join("leaf_sym.geojson");
+            std::os::unix::fs::symlink(&victim, &leaf_sym).unwrap();
+            assert!(public_eng
+                .process_vector(&VectorProcessRequest {
+                    input_path: in_gj.clone(),
+                    output_path: leaf_sym,
+                    operation: "convert".to_owned(),
+                    ..Default::default()
+                })
+                .is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"KEEP");
+
+            let sym_in = dir.join("sym_in.geojson");
+            std::os::unix::fs::symlink(&in_gj, &sym_in).unwrap();
+            assert!(read_bounded_vector_file_nofollow(&sym_in, "missing").is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

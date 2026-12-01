@@ -1250,6 +1250,27 @@ impl UnifiedApplication for DesktopGeeAgentService {
         };
         let host_output_path = if is_download_tool {
             let configured_root = self.inner.application_default_output_root().ok().flatten();
+            if let Some(cfg_root) = configured_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cfg_probe = Path::new(cfg_root).join("gee_downloads").join("probe.tif");
+                if crate::geodata_tools::check_no_symlink_ancestors_io(
+                    &cfg_probe,
+                    "UNSAFE_GEOTIFF_OUTPUT_PATH",
+                )
+                .is_err()
+                {
+                    return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                        &json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "error": "UNSAFE_GEOTIFF_OUTPUT_PATH: 拒绝通过符号链接目录写入目标路径",
+                        }),
+                    )));
+                }
+            }
             let asset_id = sanitized_input
                 .get("asset_id")
                 .and_then(Value::as_str)
@@ -1263,13 +1284,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 index_name,
                 &unique_token,
             );
-            if cand
-                .parent()
-                .and_then(|p| std::fs::symlink_metadata(p).ok())
-                .is_some_and(|m| m.file_type().is_symlink())
-                || std::fs::symlink_metadata(&app_data_dir)
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_symlink())
+            if crate::geodata_tools::check_no_symlink_ancestors_io(
+                &cand,
+                "UNSAFE_GEOTIFF_OUTPUT_PATH",
+            )
+            .is_err()
             {
                 return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
                     &json!({
@@ -3549,15 +3568,60 @@ fn validate_gis_local_process_agent_input(
             }
         }
         "vector" => {
-            let has_input = input
+            let raw_input_path = input
                 .get("input_path")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !has_input {
-                return Err(
-                    "GIS_LOCAL_INVALID_INPUT_PATH: vector 处理需要有效的 input_path 参数"
-                        .to_owned(),
-                );
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "GIS_LOCAL_INVALID_INPUT_PATH: vector 处理需要有效的 input_path 参数".to_owned()
+                })?;
+            let in_ext_ok = Path::new(raw_input_path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "geojson" | "json" | "geojsonl" | "shp" | "kml" | "kmz"
+                    )
+                });
+            if !in_ext_ok {
+                return Err(format!(
+                    "GIS_LOCAL_INVALID_INPUT_PATH: 不支持的矢量输入扩展名 '{raw_input_path}'（仅支持 geojson/json/geojsonl/shp/kml/kmz）"
+                ));
+            }
+            if let Some(out_fmt) = input
+                .get("output_format")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let fmt_lc = out_fmt.to_ascii_lowercase();
+                if !matches!(
+                    fmt_lc.as_str(),
+                    "geojson" | "json" | "shp" | "esri shapefile" | "shapefile"
+                ) {
+                    return Err(format!(
+                        "GIS_LOCAL_INVALID_ARGS: 不支持的矢量输出格式 '{out_fmt}'（仅支持 GeoJSON/JSON/ESRI Shapefile）"
+                    ));
+                }
+            }
+            if let Some(out_name) = input
+                .get("output_filename")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(ext) = Path::new(out_name).extension().and_then(|s| s.to_str()) {
+                    if !matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "geojson" | "json" | "shp"
+                    ) {
+                        return Err(format!(
+                            "GIS_LOCAL_INVALID_ARGS: 不支持的矢量输出文件名扩展名 '{out_name}'（仅支持 .geojson/.json/.shp）"
+                        ));
+                    }
+                }
             }
             match op_lc.as_str() {
                 "buffer" => {
@@ -3776,12 +3840,10 @@ fn confine_open_geodata_agent_output_path(
     } else {
         safe_dataset.as_str()
     });
-    if std::fs::symlink_metadata(&ds_dir)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err("UNSAFE_OUTPUT_DIR: 拒绝写入符号链接数据集输出目录".to_owned());
-    }
+    crate::geodata_tools::check_no_symlink_ancestors_io(
+        &ds_dir.join("probe"),
+        "UNSAFE_OUTPUT_DIR",
+    )?;
 
     if matches!(
         dataset.trim().to_ascii_lowercase().as_str(),
@@ -3837,7 +3899,12 @@ fn confine_open_geodata_agent_output_path(
                         })
                         .collect();
                     if !clean_name.trim_matches('.').is_empty() {
-                        return Ok(ds_dir.join(clean_name));
+                        let cand = ds_dir.join(clean_name);
+                        crate::geodata_tools::preflight_safe_output_file(
+                            &cand,
+                            "UNSAFE_OUTPUT_DIR",
+                        )?;
+                        return Ok(cand);
                     }
                 }
             }
@@ -3868,19 +3935,19 @@ fn allocate_safe_gis_agent_output_path(
                 && !p
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
-                && !std::fs::symlink_metadata(p)
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_symlink())
+                && crate::geodata_tools::check_no_symlink_ancestors_io(
+                    &p.join("gis_outputs").join("probe"),
+                    "UNSAFE_GIS_OUTPUT_PATH",
+                )
+                .is_ok()
         })
         .map(|p| p.join("gis_outputs"))
         .unwrap_or_else(|| app_data_dir.join("gis_outputs"));
 
-    if std::fs::symlink_metadata(&base_dir)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err("UNSAFE_GIS_OUTPUT_PATH: 拒绝写入符号链接 gis_outputs 目录".to_owned());
-    }
+    crate::geodata_tools::check_no_symlink_ancestors_io(
+        &base_dir.join("probe"),
+        "UNSAFE_GIS_OUTPUT_PATH",
+    )?;
     if ensure_dir {
         std::fs::create_dir_all(&base_dir)
             .map_err(|err| format!("创建受控 GIS 输出目录失败: {err}"))?;
@@ -3992,9 +4059,11 @@ pub(crate) fn allocate_safe_gee_agent_download_path(
                 && !p
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
-                && !std::fs::symlink_metadata(p)
-                    .ok()
-                    .is_some_and(|m| m.file_type().is_symlink())
+                && crate::geodata_tools::check_no_symlink_ancestors_io(
+                    &p.join("gee_downloads").join("probe.tif"),
+                    "UNSAFE_GEOTIFF_OUTPUT_PATH",
+                )
+                .is_ok()
         })
         .map(|p| p.join("gee_downloads"))
         .unwrap_or_else(|| app_data_dir.join("gee_downloads"));
@@ -9571,6 +9640,14 @@ data: [DONE]
                 }),
             ),
             (
+                "open_geodata_query",
+                json!({
+                    "dataset": "xyz_satellite_tiles",
+                    "keyword": "arcgis_satellite:99",
+                    "bbox": [117.1, 31.8, 117.2, 31.9]
+                }),
+            ),
+            (
                 "gis_local_process",
                 json!({
                     "domain": "vector",
@@ -9588,6 +9665,15 @@ data: [DONE]
                     "input_path": "/tmp/in.geojson",
                     "distance_m": 5_000_000.0,
                     "output_filename": "buf_huge.geojson"
+                }),
+            ),
+            (
+                "gis_local_process",
+                json!({
+                    "domain": "vector",
+                    "operation": "convert",
+                    "input_path": "/tmp/in.geojson",
+                    "output_filename": "bad.tif"
                 }),
             ),
             (
@@ -9736,6 +9822,342 @@ data: [DONE]
         );
         assert!(!root.join("geodata_downloads").exists());
         assert!(!root.join("gis_outputs").exists());
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r6_confirm_changes_geo_vector_prepare_requires_propose_plan_and_persists_approval() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let uniq = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-r6-gv-confirm-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let p_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(
+            p_dir.join("plugin.json"),
+            r#"{"id":"eostage-gdal-stream-plugin","name":"eostage-gdal-stream-plugin","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+
+        // Create a minimal valid 1-band grayscale PNG under root/gis_outputs so preflight validates cleanly.
+        let gis_out_dir = root.join("gis_outputs");
+        std::fs::create_dir_all(&gis_out_dir).unwrap();
+        let sample_png = gis_out_dir.join("sample_gv.png");
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let append_chunk = |buf: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(tag);
+            buf.extend_from_slice(data);
+            let mut c = flate2::Crc::new();
+            c.update(tag);
+            c.update(data);
+            buf.extend_from_slice(&c.sum().to_be_bytes());
+        };
+        append_chunk(
+            &mut png_bytes,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0],
+        );
+        let mut comp = flate2::Compress::new(flate2::Compression::default(), true);
+        let mut z = vec![0u8; 32];
+        let _ = comp
+            .compress(&[0u8, 128u8], &mut z, flate2::FlushCompress::Finish)
+            .unwrap();
+        z.truncate(comp.total_out() as usize);
+        append_chunk(&mut png_bytes, b"IDAT", &z);
+        append_chunk(&mut png_bytes, b"IEND", &[]);
+        std::fs::write(&sample_png, &png_bytes).unwrap();
+
+        // 0. Verify out-of-bounds bands:[999] on 1-band PNG rejects BEFORE plan/approval persistence in AutoApprove.
+        let auto_sid = host
+            .session_create(Some("r6-gv-bad-band".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&auto_sid, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "bad-band-1".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "geo_vector_prepare",
+                        "label_zh": "越界波段测试",
+                        "input": {
+                            "gis_output_name": "sample_gv.png",
+                            "target_type": "buildings",
+                            "bands": [999]
+                        }
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"invalid band rejected","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let r_bad = host
+            .send(&auto_sid, "bad band test", SendContext::default())
+            .unwrap();
+        let mut done_bad = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&r_bad) {
+                if detail.run.status == "completed" {
+                    let ev_str = format!("{:?}", detail.events);
+                    assert!(
+                        ev_str.contains("INVALID_BANDS"),
+                        "bands:[999] on 1-band PNG must fail preflight with INVALID_BANDS: {ev_str}"
+                    );
+                    done_bad = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done_bad, "bad-band AutoApprove run did not finish");
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let bad_plans: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            bad_plans, 0,
+            "INVALID_BANDS must persist 0 agent_plans rows"
+        );
+
+        let session_id = host
+            .session_create(Some("r6-gv-confirm".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session_id, Some(PermissionMode::ConfirmChanges))
+            .unwrap();
+
+        // 1. Direct geo_vector_prepare in ConfirmChanges MUST be denied by permission gate.
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "direct-gv-1".to_owned(),
+                name: "geo_vector_prepare".to_owned(),
+                arguments: json!({
+                    "gis_output_name": "sample_gv.png",
+                    "target_type": "buildings",
+                    "bands": [1]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"needs plan","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let r1 = host
+            .send(&session_id, "prepare directly", SendContext::default())
+            .unwrap();
+        let mut done1 = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&r1) {
+                if detail.run.status == "completed" {
+                    let ev_str = format!("{:?}", detail.events);
+                    assert!(
+                        ev_str.contains("propose_plan")
+                            || ev_str.contains("requires_user_confirmation"),
+                        "direct geo_vector_prepare in ConfirmChanges must be denied with propose_plan hint: {ev_str}"
+                    );
+                    done1 = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done1, "direct ConfirmChanges run did not finish");
+
+        let plans_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(plans_before, 0, "direct denial must persist 0 plans");
+
+        // 2. propose_plan with geo_vector_prepare MUST park in awaiting_approval, then execute after plan_approve.
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-gv-1".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "geo_vector_prepare",
+                        "label_zh": "准备样本影像用于矢量矢量化",
+                        "input": {
+                            "gis_output_name": "sample_gv.png",
+                            "target_type": "buildings",
+                            "bands": [1]
+                        }
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"plan approved and dispatched","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let r2 = host
+            .send(
+                &session_id,
+                "propose geo_vector_prepare plan",
+                SendContext::default(),
+            )
+            .unwrap();
+        let mut parked = false;
+        let mut last_status = String::new();
+        let mut last_events = String::new();
+        for _ in 0..300 {
+            let awaiting = host
+                .sessions_list()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.session_id == session_id)
+                        .and_then(|s| s.last_run_status)
+                })
+                .as_deref()
+                == Some("awaiting_approval");
+            if awaiting {
+                parked = true;
+                break;
+            }
+            if let Ok(detail) = host.run_open(&r2) {
+                last_status = detail.run.status.clone();
+                if matches!(
+                    last_status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    last_events = format!("{:?}", detail.events);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            parked,
+            "propose_plan in ConfirmChanges must park awaiting_approval (status={last_status}, events={last_events})"
+        );
+
+        let (plan_id, plan_json): (String, String) = conn
+            .query_row(
+                "SELECT plan_id, plan_json FROM agent_plans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&plan_json).unwrap();
+        let card_snapshot = intent
+            .get("card_snapshot")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        host.plan_approve(&plan_id, card_snapshot, None)
+            .expect("plan_approve must succeed");
+
+        let mut done2 = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&r2) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    let ev_str = format!("{:?}", detail.events);
+                    assert!(
+                        !ev_str.contains("requires_user_confirmation")
+                            && !ev_str.contains("APPROVAL_"),
+                        "approved plan execution must pass persisted approval check: {ev_str}"
+                    );
+                    done2 = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done2, "approved plan run did not finish");
+
+        let approvals_after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_approvals WHERE plan_id = ?1 AND decision = 'approved' AND decided_via = 'desktop_card'",
+                [&plan_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            approvals_after, 1,
+            "approved geo_vector_prepare plan must persist AgentApprovalRow"
+        );
 
         let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
