@@ -166,6 +166,98 @@ impl Drop for GlobalMemoryBudgetReservation {
     }
 }
 
+/// Heap byte buffer coupled atomically to a `GlobalMemoryBudgetReservation` so callers cannot
+/// drop the memory reservation while retaining the decoded or cropped buffer.
+#[derive(Debug)]
+pub struct ReservedByteBuffer {
+    data: Vec<u8>,
+    reservation: GlobalMemoryBudgetReservation,
+}
+
+impl ReservedByteBuffer {
+    pub fn try_from_vec(data: Vec<u8>) -> Result<Self, NativeGisError> {
+        let reservation = GlobalMemoryBudgetReservation::try_reserve(
+            data.len() as u64,
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
+        Ok(Self { data, reservation })
+    }
+
+    pub(crate) fn from_reserved(
+        data: Vec<u8>,
+        mut reservation: GlobalMemoryBudgetReservation,
+    ) -> Self {
+        let target = data.len() as u64;
+        let cur = reservation.reserved_bytes();
+        if cur > target {
+            reservation.release_partial(cur - target);
+        }
+        Self { data, reservation }
+    }
+
+    pub fn read_bounded_with_budget<R: std::io::Read>(
+        mut reader: R,
+        max_bytes: u64,
+        per_op_cap: u64,
+    ) -> Result<Self, NativeGisError> {
+        let mut reservation = GlobalMemoryBudgetReservation::try_reserve(0, per_op_cap)?;
+        let mut data = Vec::new();
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut chunk).map_err(|e| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("读取数据失败: {e}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            let next_len = (data.len() as u64).checked_add(n as u64).ok_or_else(|| {
+                error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "读取数据大小溢出",
+                )
+            })?;
+            if next_len > max_bytes {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!("文件体积超出安全上限 ({max_bytes} 字节)"),
+                ));
+            }
+            reservation.try_grow(n as u64, per_op_cap)?;
+            data.extend_from_slice(&chunk[..n]);
+        }
+        Ok(Self { data, reservation })
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reservation.reserved_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+impl std::ops::Deref for ReservedByteBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl AsRef<[u8]> for ReservedByteBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 const GDAL_OF_RASTER: c_uint = 0x02;
 const GDAL_ACCESS_READ_ONLY: c_uint = 0x00;
 const GDAL_READ: c_int = 0;
@@ -3274,24 +3366,6 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn fchmod_fd(fd: RawFd, mode: libc::mode_t) -> io::Result<()> {
-        let rc = unsafe { libc::fchmod(fd, mode) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    pub(super) fn restore_readonly_if_unchanged(fd: RawFd, orig_mode: libc::mode_t) {
-        if let Ok(st) = fstat_fd(fd) {
-            let cur_mode = (st.st_mode as libc::mode_t) & 0o7777;
-            if cur_mode == (orig_mode & !0o222) {
-                let _ = fchmod_fd(fd, orig_mode);
-            }
-        }
-    }
-
     pub(super) fn hash_file_sha256(file: &mut fs::File) -> io::Result<(u64, [u8; 32])> {
         use std::io::{Read, Seek};
         file.seek(io::SeekFrom::Start(0))?;
@@ -3792,7 +3866,20 @@ fn remove_aux_xml_if_safe(
 }
 
 #[cfg(not(unix))]
-fn hash_file_sha256_path(path: &Path) -> Result<(u64, [u8; 32]), std::io::Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NonUnixFileId {
+    #[cfg(windows)]
+    vol_serial: u32,
+    #[cfg(windows)]
+    file_index_high: u32,
+    #[cfg(windows)]
+    file_index_low: u32,
+}
+
+#[cfg(not(unix))]
+fn hash_and_id_file_non_unix(
+    path: &Path,
+) -> Result<(NonUnixFileId, u64, [u8; 32]), std::io::Error> {
     use std::io::Read;
     let meta = fs::symlink_metadata(path)?;
     if is_reparse_or_symlink_meta(&meta) || !meta.file_type().is_file() {
@@ -3802,6 +3889,43 @@ fn hash_file_sha256_path(path: &Path) -> Result<(u64, [u8; 32]), std::io::Error>
         ));
     }
     let mut f = fs::File::open(path)?;
+    #[cfg(windows)]
+    let file_id = {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            dw_file_attributes: u32,
+            ft_creation_time: [u32; 2],
+            ft_last_access_time: [u32; 2],
+            ft_last_write_time: [u32; 2],
+            dw_volume_serial_number: u32,
+            n_file_size_high: u32,
+            n_file_size_low: u32,
+            n_number_of_links: u32,
+            n_file_index_high: u32,
+            n_file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut c_void,
+                lp_file_information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let rc = unsafe { GetFileInformationByHandle(f.as_raw_handle() as *mut c_void, &mut info) };
+        if rc == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        NonUnixFileId {
+            vol_serial: info.dw_volume_serial_number,
+            file_index_high: info.n_file_index_high,
+            file_index_low: info.n_file_index_low,
+        }
+    };
+    #[cfg(not(windows))]
+    let file_id = NonUnixFileId {};
+
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     let mut total: u64 = 0;
@@ -3813,7 +3937,7 @@ fn hash_file_sha256_path(path: &Path) -> Result<(u64, [u8; 32]), std::io::Error>
         hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
     }
-    Ok((total, hasher.finalize().into()))
+    Ok((file_id, total, hasher.finalize().into()))
 }
 
 #[cfg(not(unix))]
@@ -3908,12 +4032,12 @@ struct CommittedBatchEntry {
     idx: usize,
     size: u64,
     sha256: [u8; 32],
+    #[cfg(not(unix))]
+    win_file_id: NonUnixFileId,
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(unix)]
-    orig_mode: libc::mode_t,
     #[cfg(unix)]
     file: fs::File,
 }
@@ -3958,7 +4082,7 @@ fn rollback_batch_after_error(
         let mut ce = ce;
         let c_idx = ce.idx;
         #[cfg(unix)]
-        let (stat_matches, still_owns_committed) = {
+        let still_owns_committed = {
             let pe = &pinned_entries[c_idx];
             let stat_matches = match unix_dir_io::fstatat_nofollow(pe.dst_fd, &pe.dst_name) {
                 Ok(Some(cur_st)) => {
@@ -3969,35 +4093,22 @@ fn rollback_batch_after_error(
             let hash_matches = unix_dir_io::hash_file_sha256(&mut ce.file)
                 .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
                 .unwrap_or(false);
-            (stat_matches, stat_matches && hash_matches)
+            stat_matches && hash_matches
         };
         #[cfg(not(unix))]
-        let still_owns_committed = hash_file_sha256_path(&entries[c_idx].1)
-            .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+        let still_owns_committed = hash_and_id_file_non_unix(&entries[c_idx].1)
+            .is_ok_and(|(fid, sz, dig)| fid == ce.win_file_id && sz == ce.size && dig == ce.sha256);
 
         if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx) {
             #[cfg(not(unix))]
             let _ = b_name_os;
             if should_fail_restore(c_idx) {
-                #[cfg(unix)]
-                if stat_matches {
-                    unix_dir_io::restore_readonly_if_unchanged(ce.file.as_raw_fd(), ce.orig_mode);
-                }
                 unrestored_backups.push(b_path.clone());
                 continue;
             }
             #[cfg(unix)]
             {
                 if !still_owns_committed {
-                    // Concurrent external modification/replacement/removal occurred after our commit:
-                    // do NOT clobber destination; restore mode if our inode was modified in-place
-                    // while still read-only, and preserve backup durably in staging_dir.
-                    if stat_matches {
-                        unix_dir_io::restore_readonly_if_unchanged(
-                            ce.file.as_raw_fd(),
-                            ce.orig_mode,
-                        );
-                    }
                     unrestored_backups.push(b_path.clone());
                     continue;
                 }
@@ -4041,12 +4152,6 @@ fn rollback_batch_after_error(
                             unrestored_backups.push(b_path.clone());
                         }
                     } else {
-                        if probe_stat_matches {
-                            unix_dir_io::restore_readonly_if_unchanged(
-                                ce.file.as_raw_fd(),
-                                ce.orig_mode,
-                            );
-                        }
                         if unix_dir_io::move_anchored_noreplace(
                             stage_fd,
                             &probe_name,
@@ -4060,12 +4165,6 @@ fn rollback_batch_after_error(
                         unrestored_backups.push(b_path.clone());
                     }
                 } else {
-                    if stat_matches {
-                        unix_dir_io::restore_readonly_if_unchanged(
-                            ce.file.as_raw_fd(),
-                            ce.orig_mode,
-                        );
-                    }
                     unrestored_backups.push(b_path.clone());
                 }
             }
@@ -4078,8 +4177,10 @@ fn rollback_batch_after_error(
                 let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
                 let probe_path = staging_dir.path().join(format!(".rb_probe_{c_idx}_{seq}"));
                 if move_file_noreplace_non_unix(&entries[c_idx].1, &probe_path).is_ok() {
-                    let probe_matches = hash_file_sha256_path(&probe_path)
-                        .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+                    let probe_matches =
+                        hash_and_id_file_non_unix(&probe_path).is_ok_and(|(fid, sz, dig)| {
+                            fid == ce.win_file_id && sz == ce.size && dig == ce.sha256
+                        });
                     if probe_matches {
                         let _ = fs::remove_file(&probe_path);
                         let restore_res = restore_backup_entry_non_unix(
@@ -4106,59 +4207,42 @@ fn rollback_batch_after_error(
             }
         } else {
             #[cfg(unix)]
-            {
-                if still_owns_committed {
-                    // Quarantine into staging_dir and re-verify before unlinking; NEVER unlink directly on dst_fd.
-                    let pe = &pinned_entries[c_idx];
-                    let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-                    let probe_name = std::ffi::OsString::from(format!(".rb_probe_{c_idx}_{seq}"));
-                    if unix_dir_io::move_anchored_noreplace(
-                        pe.dst_fd,
-                        &pe.dst_name,
+            if still_owns_committed {
+                // Quarantine into staging_dir and re-verify before unlinking; NEVER unlink directly on dst_fd.
+                let pe = &pinned_entries[c_idx];
+                let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                let probe_name = std::ffi::OsString::from(format!(".rb_probe_{c_idx}_{seq}"));
+                if unix_dir_io::move_anchored_noreplace(
+                    pe.dst_fd,
+                    &pe.dst_name,
+                    stage_fd,
+                    &probe_name,
+                )
+                .is_ok()
+                {
+                    let probe_stat_matches =
+                        match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
+                            Ok(Some(st)) => {
+                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
+                            }
+                            _ => false,
+                        };
+                    let probe_matches = probe_stat_matches
+                        && unix_dir_io::hash_file_sha256(&mut ce.file)
+                            .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                            .unwrap_or(false);
+                    if probe_matches {
+                        let _ = unix_dir_io::unlinkat_anchored(stage_fd, &probe_name);
+                    } else if unix_dir_io::move_anchored_noreplace(
                         stage_fd,
                         &probe_name,
+                        pe.dst_fd,
+                        &pe.dst_name,
                     )
-                    .is_ok()
+                    .is_err()
                     {
-                        let probe_stat_matches =
-                            match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
-                                _ => false,
-                            };
-                        let probe_matches = probe_stat_matches
-                            && unix_dir_io::hash_file_sha256(&mut ce.file)
-                                .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                                .unwrap_or(false);
-                        if probe_matches {
-                            let _ = unix_dir_io::unlinkat_anchored(stage_fd, &probe_name);
-                        } else {
-                            if probe_stat_matches {
-                                unix_dir_io::restore_readonly_if_unchanged(
-                                    ce.file.as_raw_fd(),
-                                    ce.orig_mode,
-                                );
-                            }
-                            if unix_dir_io::move_anchored_noreplace(
-                                stage_fd,
-                                &probe_name,
-                                pe.dst_fd,
-                                &pe.dst_name,
-                            )
-                            .is_err()
-                            {
-                                unrestored_backups.push(staging_dir.path().join(&probe_name));
-                            }
-                        }
-                    } else if stat_matches {
-                        unix_dir_io::restore_readonly_if_unchanged(
-                            ce.file.as_raw_fd(),
-                            ce.orig_mode,
-                        );
+                        unrestored_backups.push(staging_dir.path().join(&probe_name));
                     }
-                } else if stat_matches {
-                    unix_dir_io::restore_readonly_if_unchanged(ce.file.as_raw_fd(), ce.orig_mode);
                 }
             }
             #[cfg(not(unix))]
@@ -4166,8 +4250,10 @@ fn rollback_batch_after_error(
                 let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
                 let probe_path = staging_dir.path().join(format!(".rb_probe_{c_idx}_{seq}"));
                 if move_file_noreplace_non_unix(&entries[c_idx].1, &probe_path).is_ok() {
-                    let probe_matches = hash_file_sha256_path(&probe_path)
-                        .is_ok_and(|(sz, dig)| sz == ce.size && dig == ce.sha256);
+                    let probe_matches =
+                        hash_and_id_file_non_unix(&probe_path).is_ok_and(|(fid, sz, dig)| {
+                            fid == ce.win_file_id && sz == ce.size && dig == ce.sha256
+                        });
                     if probe_matches {
                         let _ = fs::remove_file(&probe_path);
                     } else if move_file_noreplace_non_unix(&probe_path, &entries[c_idx].1).is_err()
@@ -4473,11 +4559,6 @@ fn publish_file_batch_atomically_impl(
                 fail_idx,
             }) if fail_idx == idx => {
                 let p = &entries[modify_idx].1;
-                if let Ok(mut perm) = fs::metadata(p).map(|m| m.permissions()) {
-                    use std::os::unix::fs::PermissionsExt;
-                    perm.set_mode(0o600);
-                    let _ = fs::set_permissions(p, perm);
-                }
                 if let Ok(mut f) = fs::OpenOptions::new().write(true).open(p) {
                     use std::io::Write;
                     let _ = f.write_all(b"INPLACE_MODIFIED");
@@ -4509,25 +4590,19 @@ fn publish_file_batch_atomically_impl(
                 let mut staged_file =
                     unix_dir_io::openat_readonly_nofollow(pe.src_fd, &pe.src_name)?;
                 let st = unix_dir_io::fstat_fd(staged_file.as_raw_fd())?;
-                let orig_mode = (st.st_mode as libc::mode_t) & 0o7777;
                 let (size, sha256) = unix_dir_io::hash_file_sha256(&mut staged_file)?;
-                let _ = unix_dir_io::fchmod_fd(staged_file.as_raw_fd(), orig_mode & !0o222);
-                if let Err(err) = unix_dir_io::move_anchored_noreplace(
+                unix_dir_io::move_anchored_noreplace(
                     pe.src_fd,
                     &pe.src_name,
                     pe.dst_fd,
                     &pe.dst_name,
-                ) {
-                    let _ = unix_dir_io::fchmod_fd(staged_file.as_raw_fd(), orig_mode);
-                    return Err(err);
-                }
+                )?;
                 staged_entry_opt = Some(CommittedBatchEntry {
                     idx,
                     dev: st.st_dev as u64,
                     ino: st.st_ino as u64,
                     size,
                     sha256,
-                    orig_mode,
                     file: staged_file,
                 });
                 Ok(())
@@ -4539,9 +4614,14 @@ fn publish_file_batch_atomically_impl(
         let publish_res = if forced_phase2_fail {
             Err(std::io::Error::other("injected phase-2 fault"))
         } else {
-            hash_file_sha256_path(_staged_src).and_then(|(size, sha256)| {
+            hash_and_id_file_non_unix(_staged_src).and_then(|(win_file_id, size, sha256)| {
                 move_file_noreplace_non_unix(_staged_src, _target_dst)?;
-                non_unix_entry_opt = Some(CommittedBatchEntry { idx, size, sha256 });
+                non_unix_entry_opt = Some(CommittedBatchEntry {
+                    idx,
+                    size,
+                    sha256,
+                    win_file_id,
+                });
                 Ok(())
             })
         };
@@ -4566,10 +4646,6 @@ fn publish_file_batch_atomically_impl(
         committed.push(non_unix_entry_opt.expect("committed entry initialized"));
     }
 
-    #[cfg(unix)]
-    for ce in &committed {
-        let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
-    }
     drop(committed);
 
     for (_, b_path, b_name_os) in backups {
@@ -6094,7 +6170,7 @@ fn open_tile_file_readonly_nofollow(tile_path: &Path) -> Option<fs::File> {
 /// Read a local raster tile via a single verified `O_NOFOLLOW | O_NONBLOCK` regular-file handle
 /// with a strict upper size bound AND upfront global memory budget reservation so FIFOs, device
 /// nodes, or concurrent path swaps never stall or read arbitrary memory outside the global budget.
-fn read_tile_bytes_nofollow_reserved(
+fn read_tile_bytes_nofollow_parts(
     tile_path: &Path,
 ) -> Result<Option<(Vec<u8>, GlobalMemoryBudgetReservation)>, NativeGisError> {
     use std::io::Read;
@@ -6108,21 +6184,39 @@ fn read_tile_bytes_nofollow_reserved(
     let mut mem_guard =
         GlobalMemoryBudgetReservation::try_reserve(file_len, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)?;
     let mut buf = Vec::with_capacity(file_len as usize);
-    if (&mut file)
-        .take(MAX_VERIFY_TILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return Ok(None);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = (buf.len() as u64).saturating_add(n as u64);
+                if next_len > MAX_VERIFY_TILE_BYTES {
+                    return Ok(None);
+                }
+                if next_len > mem_guard.reserved_bytes() {
+                    mem_guard.reserve_additional(
+                        next_len - mem_guard.reserved_bytes(),
+                        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+                    )?;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => return Ok(None),
+        }
     }
-    if buf.is_empty() || (buf.len() as u64) > MAX_VERIFY_TILE_BYTES {
+    if buf.is_empty() {
         return Ok(None);
-    }
-    let actual_len = buf.len() as u64;
-    if actual_len > file_len {
-        mem_guard.reserve_additional(actual_len - file_len, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)?;
     }
     Ok(Some((buf, mem_guard)))
+}
+
+fn read_tile_bytes_nofollow_reserved(
+    tile_path: &Path,
+) -> Result<Option<ReservedByteBuffer>, NativeGisError> {
+    let Some((buf, mem_guard)) = read_tile_bytes_nofollow_parts(tile_path)? else {
+        return Ok(None);
+    };
+    Ok(Some(ReservedByteBuffer::from_reserved(buf, mem_guard)))
 }
 
 /// Field drop order ensures `GDALClose` runs BEFORE `VsiMemBufferGuard` unlinks `/vsimem/`
@@ -6154,7 +6248,7 @@ unsafe fn open_tile_vsimem_readonly(
     tile_path: &Path,
     allowed_driver_ptrs: *const *const c_char,
 ) -> Result<Option<ReservedTileDataset>, NativeGisError> {
-    let Some((mut owned_buf, mem)) = read_tile_bytes_nofollow_reserved(tile_path)? else {
+    let Some((mut owned_buf, mem)) = read_tile_bytes_nofollow_parts(tile_path)? else {
         return Ok(None);
     };
     let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -6211,7 +6305,7 @@ pub(crate) fn crop_and_upsample_subtile_bytes(
     sub_iy: u32,
     shift: u32,
     ext_hint: &str,
-) -> Result<Option<Vec<u8>>, NativeGisError> {
+) -> Result<Option<ReservedByteBuffer>, NativeGisError> {
     const MAX_SUBTILE_INPUT_BYTES: usize = 64 * 1024 * 1024;
     if shift == 0 {
         return Ok(None);
@@ -6254,7 +6348,7 @@ pub(crate) fn crop_and_upsample_subtile_bytes(
     })?;
     let mut owned_src = bytes.to_vec();
 
-    unsafe {
+    let out_bytes_opt: Option<Vec<u8>> = unsafe {
         let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
         let vsi_from_mem =
             *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
@@ -6549,9 +6643,18 @@ pub(crate) fn crop_and_upsample_subtile_bytes(
         if ptr.is_null() || out_len == 0 || out_len > (MAX_SUBTILE_INPUT_BYTES as u64) {
             return Ok(None);
         }
+        let need_peak = out_len.saturating_mul(2);
+        if crop_mem.reserved_bytes() < need_peak {
+            crop_mem.reserve_additional(
+                need_peak - crop_mem.reserved_bytes(),
+                SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+            )?;
+        }
         let out_bytes = std::slice::from_raw_parts(ptr, out_len as usize).to_vec();
-        Ok(Some(out_bytes))
-    }
+        drop(out_vsi_guard);
+        Some(out_bytes)
+    };
+    Ok(out_bytes_opt.map(|bytes_vec| ReservedByteBuffer::from_reserved(bytes_vec, crop_mem)))
 }
 
 /// Crop a parent tile at `tile_path` to the child quadrant `(sub_ix, sub_iy)` at zoom
@@ -6568,7 +6671,7 @@ pub(crate) fn crop_and_upsample_subtile(
     if shift == 0 {
         return Ok(false);
     }
-    let Some((src_bytes, _src_mem)) = read_tile_bytes_nofollow_reserved(tile_path)? else {
+    let Some(src_bytes) = read_tile_bytes_nofollow_reserved(tile_path)? else {
         return Ok(false);
     };
     let ext_lower = tile_path
@@ -6768,7 +6871,7 @@ pub(crate) fn verify_xyz_tile_decodable_bytes(
             return Ok(false);
         }
         let has_alpha = dataset_has_alpha(&tile_ops, src_guard.raw());
-        let px_bytes = pixel_count.saturating_mul(if has_alpha { 4 } else { 3 });
+        let px_bytes = pixel_count.saturating_mul(6);
         verify_mem.reserve_additional(px_bytes, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES)?;
         let decoded = decode_gdal_dataset_rgba(
             &tile_ops,
@@ -6790,7 +6893,7 @@ pub(crate) fn verify_xyz_tile_decodable(
     runtime: &NativeGisRuntime,
     tile_path: &Path,
 ) -> Result<bool, NativeGisError> {
-    let Some((buf, _file_mem)) = read_tile_bytes_nofollow_reserved(tile_path)? else {
+    let Some(buf) = read_tile_bytes_nofollow_reserved(tile_path)? else {
         return Ok(false);
     };
     verify_xyz_tile_decodable_bytes(runtime, &buf)
@@ -6801,7 +6904,7 @@ pub(crate) fn verify_xyz_tile_decodable(
 pub(crate) fn transcode_xyz_tile_to_png_bytes(
     runtime: &NativeGisRuntime,
     bytes: &[u8],
-) -> Result<Vec<u8>, NativeGisError> {
+) -> Result<ReservedByteBuffer, NativeGisError> {
     if bytes.is_empty() || (bytes.len() as u64) > MAX_VERIFY_TILE_BYTES {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -6827,7 +6930,7 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
     })?;
     let mut owned_src = bytes.to_vec();
 
-    unsafe {
+    let out_bytes: Vec<u8> = unsafe {
         let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
         let vsi_from_mem =
             *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
@@ -7043,15 +7146,24 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
                 "PNG 转码输出缓冲区无效或超出限制",
             ));
         }
+        let need_peak = out_len.saturating_mul(2);
+        if transcode_mem.reserved_bytes() < need_peak {
+            transcode_mem.reserve_additional(
+                need_peak - transcode_mem.reserved_bytes(),
+                SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+            )?;
+        }
         let out_bytes = std::slice::from_raw_parts(ptr, out_len as usize).to_vec();
+        drop(out_vsi_guard);
         if !out_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "PNG 转码输出签名校验失败",
             ));
         }
-        Ok(out_bytes)
-    }
+        out_bytes
+    };
+    Ok(ReservedByteBuffer::from_reserved(out_bytes, transcode_mem))
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
@@ -7151,7 +7263,7 @@ pub fn encode_rgba_png_bytes(
 pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
     runtime: &NativeGisRuntime,
     raw_bytes: &[u8],
-) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
+) -> Result<(u32, u32, ReservedByteBuffer), NativeGisError> {
     if raw_bytes.is_empty() || (raw_bytes.len() as u64) > MAX_VERIFY_TILE_BYTES {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -7237,7 +7349,6 @@ pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
             rgba_bytes.saturating_mul(2),
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
         )?;
-        let decode_peak = mem_budget.reserved_bytes();
         let decoded = decode_gdal_dataset_rgba(&tile_ops, ds_guard.raw(), 0, 0, w, h, w, h, true)
             .ok_or_else(|| {
             error(
@@ -7257,8 +7368,11 @@ pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
         drop(ds_guard);
         drop(vsi_guard);
         drop(owned);
-        mem_budget.release_partial(decode_peak.saturating_sub(rgba_bytes));
-        Ok((w as u32, h as u32, rgba, mem_budget))
+        Ok((
+            w as u32,
+            h as u32,
+            ReservedByteBuffer::from_reserved(rgba, mem_budget),
+        ))
     }
 }
 
@@ -7273,17 +7387,30 @@ pub fn warp_gcj02_tiles_to_wgs84_tile_rgba<F>(
     target_ty: u32,
     tile_size: u32,
     mut fetch_gcj_tile: F,
-) -> Option<(Vec<u8>, bool)>
+) -> Result<Option<(ReservedByteBuffer, bool)>, NativeGisError>
 where
-    F: FnMut(u32, u32) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+    F: FnMut(u32, u32) -> Option<(u32, u32, std::sync::Arc<ReservedByteBuffer>)>,
 {
     if tile_size == 0 || z > 30 {
-        return None;
+        return Ok(None);
     }
     let n_u64 = 1u64 << z;
     let n_tiles = n_u64 as f64;
     let max_idx = (n_u64 - 1) as i64;
     let ts = tile_size as usize;
+    let out_cap_bytes = (ts as u64)
+        .checked_mul(ts as u64)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "GCJ-02 重投影输出瓦片尺寸溢出",
+            )
+        })?;
+    let mem_budget = GlobalMemoryBudgetReservation::try_reserve(
+        out_cap_bytes,
+        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    )?;
     let mut out = vec![0u8; ts * ts * 4];
     let mut any_valid_px = false;
     let mut has_alpha = false;
@@ -7422,9 +7549,12 @@ where
     }
 
     if any_valid_px {
-        Some((out, has_alpha))
+        Ok(Some((
+            ReservedByteBuffer::from_reserved(out, mem_budget),
+            has_alpha,
+        )))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -9770,12 +9900,13 @@ mod tests {
                     .expect("verify cropped subtile bytes"),
                 "cropped subtile payload must decode strictly through /vsimem/"
             );
-            assert_eq!(
-                crop_and_upsample_subtile_bytes(&runtime, &rgba_bytes, 0, 0, 0, "png").unwrap(),
-                None,
+            assert!(
+                crop_and_upsample_subtile_bytes(&runtime, &rgba_bytes, 0, 0, 0, "png")
+                    .unwrap()
+                    .is_none(),
                 "shift == 0 must be no-op"
             );
-            assert_eq!(
+            assert!(
                 crop_and_upsample_subtile_bytes(
                     &runtime,
                     b"\x89PNG\r\n\x1a\ntruncated",
@@ -9784,8 +9915,8 @@ mod tests {
                     1,
                     "png"
                 )
-                .unwrap(),
-                None,
+                .unwrap()
+                .is_none(),
                 "truncated tile payload must return None"
             );
             assert!(
@@ -10163,12 +10294,14 @@ mod tests {
         let transcoded =
             transcode_xyz_tile_to_png_bytes(&runtime, &jpg_bytes).expect("JPEG -> PNG transcode");
         assert!(transcoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(transcoded.reserved_bytes(), transcoded.len() as u64);
         assert!(verify_xyz_tile_decodable_bytes(&runtime, &transcoded).unwrap());
-        let (rw, rh, r_rgba, r_guard) = decode_xyz_tile_rgba_bytes_reserved(&runtime, &transcoded)
+        let (rw, rh, r_rgba) = decode_xyz_tile_rgba_bytes_reserved(&runtime, &transcoded)
             .expect("reserved RGBA decode");
         assert_eq!(r_rgba.len(), (rw as usize) * (rh as usize) * 4);
-        assert_eq!(r_guard.reserved_bytes(), (rw as u64) * (rh as u64) * 4);
-        drop(r_guard);
+        assert_eq!(r_rgba.reserved_bytes(), (rw as u64) * (rh as u64) * 4);
+        drop(r_rgba);
+        drop(transcoded);
 
         assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"").is_err());
         assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"\x89PNG\r\n\x1a\ncorrupt").is_err());
@@ -10240,14 +10373,17 @@ mod tests {
             b"CONCURRENT_PHASE2_RACE_EXTERNAL_FILE"
         );
 
-        // 3. Same-inode in-place modification after commit triggers SHA-256 protection & backup preservation.
+        // 3. Same-inode in-place modification after commit triggers SHA-256 protection & backup preservation
+        // without altering external permissions.
         fs::write(&target_a, b"ORIG_RACE_A3").unwrap();
         let _ = fs::remove_file(&target_b);
         let preserved_p2 = {
+            use std::os::unix::fs::PermissionsExt;
             let mut st = TileStagingDirGuard::create_in(&root, "race_p2_inplace").unwrap();
             let sa = st.path().join("sa.tif");
             let sb = st.path().join("sb.tif");
             fs::write(&sa, b"NEW_SA3_DIFFERENT_BYTES").unwrap();
+            fs::set_permissions(&sa, fs::Permissions::from_mode(0o640)).unwrap();
             fs::write(&sb, b"NEW_SB3").unwrap();
             let err = publish_file_batch_atomically_impl(
                 &[(sa, target_a.clone()), (sb, target_b.clone())],
@@ -10260,6 +10396,11 @@ mod tests {
             )
             .expect_err("In-place modify of committed entry must preserve backup");
             assert!(err.to_string().contains("保留"));
+            assert_eq!(
+                fs::metadata(&target_a).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "rollback must never overwrite file permissions"
+            );
             st.path().to_path_buf()
         };
         assert!(
@@ -10275,35 +10416,6 @@ mod tests {
             .map(|e| fs::read(e.path()).unwrap())
             .collect();
         assert_eq!(recovered, vec![b"ORIG_RACE_A3".to_vec()]);
-
-        // 4. In-place modification via open writable handle while mode remains read-only (orig & !0o222)
-        // restores `orig_mode` on rollback instead of leaving destination stuck read-only.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let ro_probe = root.join("ro_probe.tif");
-            fs::write(&ro_probe, b"PROBE").unwrap();
-            fs::set_permissions(&ro_probe, fs::Permissions::from_mode(0o440)).unwrap();
-            {
-                use std::os::unix::io::AsRawFd;
-                let f = fs::File::open(&ro_probe).unwrap();
-                unix_dir_io::restore_readonly_if_unchanged(f.as_raw_fd(), 0o640);
-            }
-            assert_eq!(
-                fs::metadata(&ro_probe).unwrap().permissions().mode() & 0o777,
-                0o640
-            );
-            // If external process explicitly changed mode (e.g. 0o600), leave it untouched.
-            fs::set_permissions(&ro_probe, fs::Permissions::from_mode(0o600)).unwrap();
-            {
-                use std::os::unix::io::AsRawFd;
-                let f = fs::File::open(&ro_probe).unwrap();
-                unix_dir_io::restore_readonly_if_unchanged(f.as_raw_fd(), 0o640);
-            }
-            assert_eq!(
-                fs::metadata(&ro_probe).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -10335,7 +10447,7 @@ mod tests {
         let mark_px = ((gcj_tx_f - f64::from(gcj_tx)) * 256.0).floor() as usize;
         let mark_py = ((gcj_ty_f - f64::from(gcj_ty)) * 256.0).floor() as usize;
 
-        let make_tile = |tx: u32, ty: u32| -> std::sync::Arc<Vec<u8>> {
+        let make_tile = |tx: u32, ty: u32| -> std::sync::Arc<ReservedByteBuffer> {
             let mut rgba = vec![0u8; 256 * 256 * 4];
             for px in rgba.chunks_exact_mut(4) {
                 px[0] = 10;
@@ -10349,7 +10461,7 @@ mod tests {
                 rgba[idx + 1] = 255;
                 rgba[idx + 2] = 255;
             }
-            std::sync::Arc::new(rgba)
+            std::sync::Arc::new(ReservedByteBuffer::try_from_vec(rgba).unwrap())
         };
         let mut cache = std::collections::HashMap::new();
         for dx in -1i32..=1 {
@@ -10363,7 +10475,9 @@ mod tests {
             warp_gcj02_tiles_to_wgs84_tile_rgba(z, wgs_tx, wgs_ty, 256, |gx, gy| {
                 cache.get(&(gx, gy)).map(|b| (256, 256, b.clone()))
             })
+            .expect("warp_gcj02 result")
             .expect("warped tile");
+        assert_eq!(warped.reserved_bytes(), warped.len() as u64);
         assert!(!has_alpha);
         let png = encode_rgba_png_bytes(256, 256, &warped, has_alpha).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));

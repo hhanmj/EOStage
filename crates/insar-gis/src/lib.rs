@@ -38,7 +38,7 @@ pub use stream_ops::{
     authorize_loopback_bridge_prefix, encode_rgba_png_bytes, normalize_gdal_source_string,
     warp_gcj02_tiles_to_wgs84_tile_rgba, AuthorizedLoopbackBridgeGuard,
     GlobalMemoryBudgetReservation, RasterPixelProbeRequest, RasterProcessRequest,
-    GLOBAL_PEAK_MEMORY_BUDGET_BYTES, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    ReservedByteBuffer, GLOBAL_PEAK_MEMORY_BUDGET_BYTES, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
 };
 pub use vector_ops::VectorProcessRequest;
 
@@ -480,7 +480,7 @@ impl NativeGisEngine {
         sub_iy: u32,
         shift: u32,
         ext_hint: &str,
-    ) -> Result<Option<Vec<u8>>, NativeGisError> {
+    ) -> Result<Option<ReservedByteBuffer>, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
@@ -501,7 +501,10 @@ impl NativeGisEngine {
         stream_ops::verify_xyz_tile_decodable_bytes(runtime, bytes)
     }
 
-    pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
+    pub fn transcode_xyz_tile_to_png_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<ReservedByteBuffer, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
@@ -511,7 +514,7 @@ impl NativeGisEngine {
     pub fn decode_xyz_tile_rgba_bytes_reserved(
         &self,
         bytes: &[u8],
-    ) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
+    ) -> Result<(u32, u32, ReservedByteBuffer), NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
@@ -884,7 +887,7 @@ impl LazyNativeGisEngine {
         sub_iy: u32,
         shift: u32,
         ext_hint: &str,
-    ) -> Result<Option<Vec<u8>>, NativeGisError> {
+    ) -> Result<Option<ReservedByteBuffer>, NativeGisError> {
         self.engine()?
             .crop_and_upsample_subtile_bytes(bytes, sub_ix, sub_iy, shift, ext_hint)
     }
@@ -897,14 +900,17 @@ impl LazyNativeGisEngine {
         self.engine()?.verify_xyz_tile_decodable_bytes(bytes)
     }
 
-    pub fn transcode_xyz_tile_to_png_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>, NativeGisError> {
+    pub fn transcode_xyz_tile_to_png_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<ReservedByteBuffer, NativeGisError> {
         self.engine()?.transcode_xyz_tile_to_png_bytes(bytes)
     }
 
     pub fn decode_xyz_tile_rgba_bytes_reserved(
         &self,
         bytes: &[u8],
-    ) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
+    ) -> Result<(u32, u32, ReservedByteBuffer), NativeGisError> {
         self.engine()?.decode_xyz_tile_rgba_bytes_reserved(bytes)
     }
 
