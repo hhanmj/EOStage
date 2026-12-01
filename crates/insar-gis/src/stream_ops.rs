@@ -134,6 +134,14 @@ impl GlobalMemoryBudgetReservation {
         }
     }
 
+    pub fn release_partial(&mut self, bytes: u64) {
+        let dec = bytes.min(self.reserved);
+        if dec > 0 {
+            self.reserved -= dec;
+            GLOBAL_MEMORY_RESERVED_BYTES.fetch_sub(dec, Ordering::AcqRel);
+        }
+    }
+
     pub fn current_global_reserved_bytes() -> u64 {
         GLOBAL_MEMORY_RESERVED_BYTES.load(Ordering::Acquire)
     }
@@ -3259,74 +3267,6 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn swap_anchored_atomic(
-        a_dir_fd: RawFd,
-        a_name: &OsStr,
-        b_dir_fd: RawFd,
-        b_name: &OsStr,
-    ) -> io::Result<()> {
-        let ca = cstr_from_os_io(a_name)?;
-        let cb = cstr_from_os_io(b_name)?;
-        #[cfg(target_os = "macos")]
-        {
-            let rc = unsafe {
-                libc::renameatx_np(
-                    a_dir_fd,
-                    ca.as_ptr(),
-                    b_dir_fd,
-                    cb.as_ptr(),
-                    libc::RENAME_SWAP,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "RENAME_SWAP unsupported",
-                ));
-            }
-            Err(err)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    a_dir_fd,
-                    ca.as_ptr(),
-                    b_dir_fd,
-                    cb.as_ptr(),
-                    2 as libc::c_uint,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS) | Some(libc::ENOTSUP) | Some(libc::EINVAL)
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "RENAME_EXCHANGE unsupported",
-                ));
-            }
-            Err(err)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (ca, cb);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "atomic swap unsupported",
-            ))
-        }
-    }
-
     pub(super) fn fchmod_fd(fd: RawFd, mode: libc::mode_t) -> io::Result<()> {
         let rc = unsafe { libc::fchmod(fd, mode) };
         if rc == 0 {
@@ -3932,7 +3872,9 @@ fn rollback_batch_after_error(
     #[cfg(not(test))]
     let should_fail_restore = |_entry_idx: usize| -> bool { false };
 
-    for mut ce in committed.into_iter().rev() {
+    for ce in committed.into_iter().rev() {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut ce = ce;
         let c_idx = ce.idx;
         #[cfg(unix)]
         let still_owns_committed = {
@@ -3950,6 +3892,8 @@ fn rollback_batch_after_error(
         };
 
         if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx) {
+            #[cfg(not(unix))]
+            let _ = b_name_os;
             if should_fail_restore(c_idx) {
                 #[cfg(unix)]
                 if still_owns_committed {
@@ -3967,88 +3911,58 @@ fn rollback_batch_after_error(
                     continue;
                 }
                 let pe = &pinned_entries[c_idx];
-                match unix_dir_io::swap_anchored_atomic(
-                    stage_fd,
-                    b_name_os,
+                // Quarantine destination into staging_dir using non-replacing move, verify
+                // ownership & SHA-256 privately before unlinking, then restore backup using
+                // non-replacing move (never RENAME_SWAP so a double race can never displace another file).
+                let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                let probe_name = std::ffi::OsString::from(format!(".rb_probe_{c_idx}_{seq}"));
+                if unix_dir_io::move_anchored_noreplace(
                     pe.dst_fd,
                     &pe.dst_name,
-                ) {
-                    Ok(()) => {
-                        let swapped_matches =
-                            match unix_dir_io::fstatat_nofollow(stage_fd, b_name_os) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
-                                _ => false,
-                            } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                                .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                                .unwrap_or(false);
-                        if swapped_matches {
-                            let _ = unix_dir_io::unlinkat_anchored(stage_fd, b_name_os);
-                            restored_indices.insert(c_idx);
-                        } else {
-                            // Race right before swap: immediately swap external file back!
-                            let _ = unix_dir_io::swap_anchored_atomic(
-                                stage_fd,
-                                b_name_os,
-                                pe.dst_fd,
-                                &pe.dst_name,
-                            );
-                            unrestored_backups.push(b_path.clone());
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                        let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-                        let probe_name =
-                            std::ffi::OsString::from(format!(".rb_probe_{c_idx}_{seq}"));
+                    stage_fd,
+                    &probe_name,
+                )
+                .is_ok()
+                {
+                    let probe_matches = match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
+                        Ok(Some(st)) => (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino),
+                        _ => false,
+                    } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                        .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                        .unwrap_or(false);
+                    if probe_matches {
+                        let _ = unix_dir_io::unlinkat_anchored(stage_fd, &probe_name);
                         if unix_dir_io::move_anchored_noreplace(
+                            stage_fd,
+                            b_name_os,
                             pe.dst_fd,
                             &pe.dst_name,
-                            stage_fd,
-                            &probe_name,
                         )
                         .is_ok()
                         {
-                            let probe_matches =
-                                match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                                    Ok(Some(st)) => {
-                                        (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                    }
-                                    _ => false,
-                                } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                                    .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                                    .unwrap_or(false);
-                            if probe_matches {
-                                let _ = unix_dir_io::unlinkat_anchored(stage_fd, &probe_name);
-                                if unix_dir_io::move_anchored_noreplace(
-                                    stage_fd,
-                                    b_name_os,
-                                    pe.dst_fd,
-                                    &pe.dst_name,
-                                )
-                                .is_ok()
-                                {
-                                    restored_indices.insert(c_idx);
-                                } else {
-                                    unrestored_backups.push(b_path.clone());
-                                }
-                            } else {
-                                let _ = unix_dir_io::move_anchored_noreplace(
-                                    stage_fd,
-                                    &probe_name,
-                                    pe.dst_fd,
-                                    &pe.dst_name,
-                                );
-                                unrestored_backups.push(b_path.clone());
-                            }
+                            restored_indices.insert(c_idx);
                         } else {
                             unrestored_backups.push(b_path.clone());
                         }
-                    }
-                    Err(_) => {
-                        let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                    } else {
+                        // Race right before quarantine: attempt non-replacing restore of `probe_name`.
+                        // If a second external writer already occupied `dst_name` (EEXIST), leave the
+                        // newer external file untouched and preserve both `probe_name` and `b_name_os`.
+                        if unix_dir_io::move_anchored_noreplace(
+                            stage_fd,
+                            &probe_name,
+                            pe.dst_fd,
+                            &pe.dst_name,
+                        )
+                        .is_err()
+                        {
+                            unrestored_backups.push(staging_dir.path().join(&probe_name));
+                        }
                         unrestored_backups.push(b_path.clone());
                     }
+                } else {
+                    let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                    unrestored_backups.push(b_path.clone());
                 }
             }
             #[cfg(not(unix))]
@@ -4925,7 +4839,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
     build_pyramids: bool,
     export_format: &str,
     #[cfg_attr(not(unix), allow(unused_variables))] expected_parent_dev_ino: Option<(u64, u64)>,
-    max_output_bytes: Option<u64>,
+    reserve_disk_bytes: Option<&dyn Fn(u64) -> Result<(), NativeGisError>>,
 ) -> Result<Value, NativeGisError> {
     if tiles.is_empty() || x_max < x_min || y_max < y_min {
         return Err(error(
@@ -5158,6 +5072,13 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     continue;
                 }
             }
+            let tile_raw_len = fs::symlink_metadata(tile_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _prescan_mem = GlobalMemoryBudgetReservation::try_reserve(
+                tile_raw_len.saturating_add(256 * 256 * 4 * 2),
+                SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+            )?;
             let Some(src_guard) = open_tile_vsimem_readonly(
                 open,
                 close,
@@ -5324,6 +5245,10 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
             if *tx < x_min || *tx > x_max || *ty < y_min || *ty > y_max {
                 continue;
             }
+            let _tile_decode_mem = GlobalMemoryBudgetReservation::try_reserve(
+                (256 * 256 * 4 * 2) as u64,
+                SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+            )?;
             let Some(src_guard) = open_tile_vsimem_readonly(
                 open,
                 close,
@@ -5798,15 +5723,8 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                     "拼接内存输出缓冲区实际占用超出安全预算",
                 ));
             }
-            if let Some(max_out) = max_output_bytes {
-                if *total > max_out {
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        format!(
-                            "拼接输出体积 ({total} 字节) 超出剩余暂存磁盘配额 ({max_out} 字节)"
-                        ),
-                    ));
-                }
+            if let Some(reserve_fn) = reserve_disk_bytes {
+                reserve_fn(add_len)?;
             }
             Ok(())
         };
@@ -6642,6 +6560,11 @@ pub(crate) fn verify_xyz_tile_decodable_bytes(
             return Ok(false);
         }
         let has_alpha = dataset_has_alpha(&tile_ops, src_guard.raw());
+        let px_bytes = pixel_count.saturating_mul(if has_alpha { 4 } else { 3 });
+        let _verify_mem = GlobalMemoryBudgetReservation::try_reserve(
+            (bytes.len() as u64).saturating_add(px_bytes),
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
         Ok(decode_gdal_dataset_rgba(
             &tile_ops,
             src_guard.raw(),
@@ -6766,6 +6689,10 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
             ));
         }
         let need_alpha = dataset_has_alpha(&tile_ops, src_guard.raw());
+        let _transcode_mem = GlobalMemoryBudgetReservation::try_reserve(
+            (bytes.len() as u64).saturating_add(pixel_count.saturating_mul(8)),
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
         let decoded = decode_gdal_dataset_rgba(
             &tile_ops,
             src_guard.raw(),
@@ -7011,11 +6938,11 @@ pub fn encode_rgba_png_bytes(
 }
 
 /// Strictly decode an arbitrary XYZ raster tile payload (JPEG, WebP, PNG, TIFF) in `/vsimem/`
-/// into `(width, height, interleaved_rgba_bytes)`.
-pub(crate) fn decode_xyz_tile_rgba_bytes(
+/// into `(width, height, interleaved_rgba_bytes, memory_reservation)`.
+pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
     runtime: &NativeGisRuntime,
     raw_bytes: &[u8],
-) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
+) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
     if raw_bytes.is_empty() || (raw_bytes.len() as u64) > MAX_VERIFY_TILE_BYTES {
         return Err(error(
             NativeGisErrorCode::DemInvalidRaster,
@@ -7050,7 +6977,7 @@ pub(crate) fn decode_xyz_tile_rgba_bytes(
             ));
         }
         vsi_close(fp);
-        let _vsi_guard = VsiMemPathGuard {
+        let vsi_guard = VsiMemPathGuard {
             vsi_c: vsi_c.clone(),
             unlink_fn: vsi_unlink,
         };
@@ -7092,6 +7019,12 @@ pub(crate) fn decode_xyz_tile_rgba_bytes(
                 "瓦片尺寸超出允许解码边界 (1..=4096)",
             ));
         }
+        let rgba_bytes = px_count.saturating_mul(4);
+        let decode_peak = (owned.len() as u64).saturating_add(rgba_bytes.saturating_mul(2));
+        let mut mem_budget = GlobalMemoryBudgetReservation::try_reserve(
+            decode_peak,
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
         let decoded = decode_gdal_dataset_rgba(&tile_ops, ds_guard.raw(), 0, 0, w, h, w, h, true)
             .ok_or_else(|| {
             error(
@@ -7107,8 +7040,21 @@ pub(crate) fn decode_xyz_tile_rgba_bytes(
             rgba.push(decoded[2][i]);
             rgba.push(decoded[3][i]);
         }
-        Ok((w as u32, h as u32, rgba))
+        drop(decoded);
+        drop(ds_guard);
+        drop(vsi_guard);
+        drop(owned);
+        mem_budget.release_partial(decode_peak.saturating_sub(rgba_bytes));
+        Ok((w as u32, h as u32, rgba, mem_budget))
     }
+}
+
+pub(crate) fn decode_xyz_tile_rgba_bytes(
+    runtime: &NativeGisRuntime,
+    raw_bytes: &[u8],
+) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
+    let (w, h, rgba, _budget) = decode_xyz_tile_rgba_bytes_reserved(runtime, raw_bytes)?;
+    Ok((w, h, rgba))
 }
 
 /// Rectify a GCJ-02 Slippy tile cluster into a single true WGS-84 Web-Mercator tile
@@ -10011,6 +9957,11 @@ mod tests {
             transcode_xyz_tile_to_png_bytes(&runtime, &jpg_bytes).expect("JPEG -> PNG transcode");
         assert!(transcoded.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(verify_xyz_tile_decodable_bytes(&runtime, &transcoded).unwrap());
+        let (rw, rh, r_rgba, r_guard) = decode_xyz_tile_rgba_bytes_reserved(&runtime, &transcoded)
+            .expect("reserved RGBA decode");
+        assert_eq!(r_rgba.len(), (rw as usize) * (rh as usize) * 4);
+        assert_eq!(r_guard.reserved_bytes(), (rw as u64) * (rh as u64) * 4);
+        drop(r_guard);
 
         assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"").is_err());
         assert!(transcode_xyz_tile_to_png_bytes(&runtime, b"\x89PNG\r\n\x1a\ncorrupt").is_err());
@@ -10214,7 +10165,7 @@ mod tests {
         )
         .is_err());
 
-        let r1 = GlobalMemoryBudgetReservation::try_reserve(
+        let mut r1 = GlobalMemoryBudgetReservation::try_reserve(
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
             SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
         )
@@ -10229,6 +10180,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(r1.reserved_bytes(), SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES);
+        r1.release_partial(SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES / 2);
+        assert_eq!(
+            r1.reserved_bytes(),
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES - (SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES / 2)
+        );
+        let r_half = GlobalMemoryBudgetReservation::try_reserve(
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES / 2,
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )
+        .expect("partial release should free global headroom immediately");
+        drop(r_half);
         drop(r1);
         drop(r2);
         let r3 =

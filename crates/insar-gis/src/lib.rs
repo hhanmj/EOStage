@@ -437,7 +437,7 @@ impl NativeGisEngine {
         build_pyramids: bool,
         export_format: &str,
         expected_parent_dev_ino: Option<(u64, u64)>,
-        max_output_bytes: Option<u64>,
+        reserve_disk_bytes: Option<&dyn Fn(u64) -> Result<(), NativeGisError>>,
     ) -> Result<Value, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
@@ -456,7 +456,7 @@ impl NativeGisEngine {
             build_pyramids,
             export_format,
             expected_parent_dev_ino,
-            max_output_bytes,
+            reserve_disk_bytes,
         )
     }
 
@@ -516,6 +516,16 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::decode_xyz_tile_rgba_bytes(runtime, bytes)
+    }
+
+    pub fn decode_xyz_tile_rgba_bytes_reserved(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::decode_xyz_tile_rgba_bytes_reserved(runtime, bytes)
     }
 
     #[doc(hidden)]
@@ -846,7 +856,7 @@ impl LazyNativeGisEngine {
         build_pyramids: bool,
         export_format: &str,
         expected_parent_dev_ino: Option<(u64, u64)>,
-        max_output_bytes: Option<u64>,
+        reserve_disk_bytes: Option<&dyn Fn(u64) -> Result<(), NativeGisError>>,
     ) -> Result<Value, NativeGisError> {
         self.engine()?
             .stitch_xyz_tiles_to_geotiff_anchored_with_quota(
@@ -862,7 +872,7 @@ impl LazyNativeGisEngine {
                 build_pyramids,
                 export_format,
                 expected_parent_dev_ino,
-                max_output_bytes,
+                reserve_disk_bytes,
             )
     }
 
@@ -906,6 +916,13 @@ impl LazyNativeGisEngine {
         bytes: &[u8],
     ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
         self.engine()?.decode_xyz_tile_rgba_bytes(bytes)
+    }
+
+    pub fn decode_xyz_tile_rgba_bytes_reserved(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>, GlobalMemoryBudgetReservation), NativeGisError> {
+        self.engine()?.decode_xyz_tile_rgba_bytes_reserved(bytes)
     }
 
     pub fn render_raster_preview_png(

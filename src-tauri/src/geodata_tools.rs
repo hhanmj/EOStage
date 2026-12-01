@@ -1541,6 +1541,7 @@ static GLOBAL_XYZ_STAGED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub(crate) struct XyzStagingQuotaGuard {
     export_used: u64,
     per_export_limit: u64,
+    retained_on_disk: bool,
 }
 
 impl XyzStagingQuotaGuard {
@@ -1548,6 +1549,23 @@ impl XyzStagingQuotaGuard {
         Self {
             export_used: 0,
             per_export_limit: per_export_limit.min(XYZ_MAX_GLOBAL_STAGING_BYTES),
+            retained_on_disk: false,
+        }
+    }
+
+    fn retain_on_recovery(&mut self) {
+        self.retained_on_disk = true;
+    }
+
+    #[cfg(test)]
+    fn is_retained_on_recovery(&self) -> bool {
+        self.retained_on_disk
+    }
+
+    #[cfg(test)]
+    fn release_retained_for_test(bytes: u64) {
+        if bytes > 0 {
+            GLOBAL_XYZ_STAGED_BYTES.fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
         }
     }
 
@@ -1597,6 +1615,7 @@ impl XyzStagingQuotaGuard {
         }
     }
 
+    #[cfg(test)]
     fn remaining(&self) -> u64 {
         let per_rem = self.per_export_limit.saturating_sub(self.export_used);
         let global_rem = XYZ_MAX_GLOBAL_STAGING_BYTES
@@ -1617,7 +1636,7 @@ impl XyzStagingQuotaGuard {
 
 impl Drop for XyzStagingQuotaGuard {
     fn drop(&mut self) {
-        if self.export_used > 0 {
+        if self.export_used > 0 && !self.retained_on_disk {
             GLOBAL_XYZ_STAGED_BYTES
                 .fetch_sub(self.export_used, std::sync::atomic::Ordering::AcqRel);
             self.export_used = 0;
@@ -1716,6 +1735,60 @@ pub(crate) fn is_gcj02_tile_source(source_key: &str, custom_url_template: &str) 
         }
     }
     false
+}
+
+pub(crate) fn plan_gcj02_source_tiles(
+    zoom_grids: &[(u32, u32, u32, u32, u32)],
+    max_tiles_limit: usize,
+) -> Result<Vec<(u32, u32, u32)>, String> {
+    let mut src_set = std::collections::BTreeSet::new();
+    for &(z, zx_min, zx_max, zy_min, zy_max) in zoom_grids {
+        if z > 30 {
+            continue;
+        }
+        let n_i64 = 1i64 << z;
+        let n_tiles = n_i64 as f64;
+        let max_idx = n_i64 - 1;
+        for tx_step in (zx_min * 2)..=((zx_max + 1) * 2) {
+            let tx_f = f64::from(tx_step) * 0.5;
+            let wgs_lon = tx_f / n_tiles * 360.0 - 180.0;
+            for ty_step in (zy_min * 2)..=((zy_max + 1) * 2) {
+                let ty_f = f64::from(ty_step) * 0.5;
+                let wgs_lat = (std::f64::consts::PI * (1.0 - 2.0 * ty_f / n_tiles))
+                    .sinh()
+                    .atan()
+                    .to_degrees();
+                let (gcj_lon, gcj_lat) = insar_gis::transform_coord_pair(
+                    wgs_lon,
+                    wgs_lat,
+                    insar_gis::LbsCoordSys::Wgs84,
+                    insar_gis::LbsCoordSys::Gcj02,
+                );
+                let gx_f = (gcj_lon + 180.0) / 360.0 * n_tiles;
+                let gcj_lat_rad = gcj_lat.clamp(-85.05112878, 85.05112878).to_radians();
+                let gy_f = ((1.0
+                    - (gcj_lat_rad.tan() + 1.0 / gcj_lat_rad.cos()).ln() / std::f64::consts::PI)
+                    / 2.0
+                    * n_tiles)
+                    .clamp(0.0, n_tiles - 1e-9);
+                let gx_lo = (gx_f - 0.02).floor() as i64;
+                let gx_hi = (gx_f + 0.02).floor() as i64;
+                let gy_lo = ((gy_f - 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                let gy_hi = ((gy_f + 0.02).floor() as i64).clamp(0, max_idx) as u32;
+                for gx_raw in gx_lo..=gx_hi {
+                    let gx = gx_raw.rem_euclid(n_i64) as u32;
+                    for gy in gy_lo..=gy_hi {
+                        if src_set.insert((z, gx, gy)) && src_set.len() > max_tiles_limit {
+                            return Err(format!(
+                                "XYZ_TILES_LIMIT_EXCEEDED: GCJ-02 像素重投影纠偏所需源瓦片数超出上限 {max_tiles_limit} 张，请缩小导出范围。"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(src_set.into_iter().collect())
 }
 
 fn wgs84_lonlat_to_web_mercator(lon: f64, lat: f64) -> [f64; 2] {
@@ -5321,74 +5394,6 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn swap_anchored_atomic(
-        a_dir_fd: RawFd,
-        a_name: &OsStr,
-        b_dir_fd: RawFd,
-        b_name: &OsStr,
-    ) -> io::Result<()> {
-        let ca = cstr_from_os_io(a_name)?;
-        let cb = cstr_from_os_io(b_name)?;
-        #[cfg(target_os = "macos")]
-        {
-            let rc = unsafe {
-                libc::renameatx_np(
-                    a_dir_fd,
-                    ca.as_ptr(),
-                    b_dir_fd,
-                    cb.as_ptr(),
-                    libc::RENAME_SWAP,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "RENAME_SWAP unsupported",
-                ));
-            }
-            Err(err)
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_renameat2,
-                    a_dir_fd,
-                    ca.as_ptr(),
-                    b_dir_fd,
-                    cb.as_ptr(),
-                    2 as libc::c_uint,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS) | Some(libc::ENOTSUP) | Some(libc::EINVAL)
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "RENAME_EXCHANGE unsupported",
-                ));
-            }
-            Err(err)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (ca, cb);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "atomic swap unsupported",
-            ))
-        }
-    }
-
     pub(super) fn fchmod_fd(fd: RawFd, mode: libc::mode_t) -> io::Result<()> {
         let rc = unsafe { libc::fchmod(fd, mode) };
         if rc == 0 {
@@ -6184,6 +6189,10 @@ impl XyzExportStagingGuard {
         self.preserve = true;
         &self.stage_dir
     }
+
+    fn is_preserved(&self) -> bool {
+        self.preserve
+    }
 }
 
 impl Drop for XyzExportStagingGuard {
@@ -6283,13 +6292,13 @@ fn publish_xyz_staged_batch_atomically(
      -> String {
         let mut any_restore_failed = false;
         let mut restored_indices = std::collections::HashSet::new();
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let mut committed_indices = std::collections::HashSet::with_capacity(committed.len());
         for ce in &committed {
             committed_indices.insert(ce.idx);
         }
         #[cfg(unix)]
         {
-            use std::os::unix::io::AsRawFd;
             for mut ce in committed.into_iter().rev() {
                 let idx = ce.idx;
                 let still_owns_committed =
@@ -6307,91 +6316,56 @@ fn publish_xyz_staged_batch_atomically(
                         any_restore_failed = true;
                         continue;
                     }
-                    match unix_dir_io::swap_anchored_atomic(
-                        src_fd,
-                        bak_name,
+                    let seq =
+                        XYZ_TXN_STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let probe_name = std::ffi::OsString::from(format!(".rb_probe_{idx}_{seq}"));
+                    if unix_dir_io::move_anchored_noreplace(
                         dst_fd,
                         &unique_names[idx],
-                    ) {
-                        Ok(()) => {
-                            let swapped_matches =
-                                match unix_dir_io::fstatat_nofollow(src_fd, bak_name) {
-                                    Ok(Some(st)) => {
-                                        (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                    }
-                                    _ => false,
-                                } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                                    .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                                    .unwrap_or(false);
-                            if swapped_matches {
-                                let _ = unix_dir_io::unlinkat_anchored(src_fd, bak_name);
-                                restored_indices.insert(idx);
-                            } else {
-                                let _ = unix_dir_io::swap_anchored_atomic(
-                                    src_fd,
-                                    bak_name,
-                                    dst_fd,
-                                    &unique_names[idx],
-                                );
-                                any_restore_failed = true;
+                        src_fd,
+                        &probe_name,
+                        "XYZ_ROLLBACK",
+                    )
+                    .is_ok()
+                    {
+                        let probe_matches = match unix_dir_io::fstatat_nofollow(src_fd, &probe_name)
+                        {
+                            Ok(Some(st)) => {
+                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
                             }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                            let seq = XYZ_TXN_STAGE_NONCE
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let probe_name =
-                                std::ffi::OsString::from(format!(".rb_probe_{idx}_{seq}"));
+                            _ => false,
+                        } && unix_dir_io::hash_file_sha256(&mut ce.file)
+                            .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
+                            .unwrap_or(false);
+                        if probe_matches {
+                            let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
                             if unix_dir_io::move_anchored_noreplace(
+                                src_fd,
+                                bak_name,
                                 dst_fd,
                                 &unique_names[idx],
-                                src_fd,
-                                &probe_name,
                                 "XYZ_ROLLBACK",
                             )
                             .is_ok()
                             {
-                                let probe_matches =
-                                    match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
-                                        Ok(Some(st)) => {
-                                            (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                        }
-                                        _ => false,
-                                    } && unix_dir_io::hash_file_sha256(&mut ce.file)
-                                        .map(|(sz, dig)| sz == ce.size && dig == ce.sha256)
-                                        .unwrap_or(false);
-                                if probe_matches {
-                                    let _ = unix_dir_io::unlinkat_anchored(src_fd, &probe_name);
-                                    if unix_dir_io::move_anchored_noreplace(
-                                        src_fd,
-                                        bak_name,
-                                        dst_fd,
-                                        &unique_names[idx],
-                                        "XYZ_ROLLBACK",
-                                    )
-                                    .is_ok()
-                                    {
-                                        restored_indices.insert(idx);
-                                    } else {
-                                        any_restore_failed = true;
-                                    }
-                                } else {
-                                    let _ = unix_dir_io::move_anchored_noreplace(
-                                        src_fd,
-                                        &probe_name,
-                                        dst_fd,
-                                        &unique_names[idx],
-                                        "XYZ_ROLLBACK",
-                                    );
-                                    any_restore_failed = true;
-                                }
+                                restored_indices.insert(idx);
                             } else {
                                 any_restore_failed = true;
                             }
-                        }
-                        Err(_) => {
-                            let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                        } else {
+                            let _ = unix_dir_io::move_anchored_noreplace(
+                                src_fd,
+                                &probe_name,
+                                dst_fd,
+                                &unique_names[idx],
+                                "XYZ_ROLLBACK",
+                            );
                             any_restore_failed = true;
                         }
+                    } else {
+                        use std::os::unix::io::AsRawFd;
+                        let _ = unix_dir_io::fchmod_fd(ce.file.as_raw_fd(), ce.orig_mode);
+                        any_restore_failed = true;
                     }
                 } else if still_owns_committed {
                     let seq =
@@ -6462,6 +6436,11 @@ fn publish_xyz_staged_batch_atomically(
         }
         if any_restore_failed {
             let preserved = staging.preserve_for_recovery();
+            if let Some(q_mutex) = quota {
+                if let Ok(mut q) = q_mutex.lock() {
+                    q.retain_on_recovery();
+                }
+            }
             return format!(
                 "{orig_err}；回滚恢复原文件失败（或检测到并发替换），原文件备份已保留于 {}",
                 preserved.display()
@@ -12302,61 +12281,7 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 jobs
             } else {
-                let mut src_set = std::collections::BTreeSet::new();
-                for &(z, zx_min, zx_max, zy_min, zy_max) in &zoom_grids {
-                    let n_tiles = (1u64 << z) as f64;
-                    let max_idx = (1i64 << z) - 1;
-                    let mut gx_min = u32::MAX;
-                    let mut gx_max = 0u32;
-                    let mut gy_min = u32::MAX;
-                    let mut gy_max = 0u32;
-                    for tx_step in (zx_min * 2)..=((zx_max + 1) * 2) {
-                        let tx_f = f64::from(tx_step) * 0.5;
-                        let wgs_lon = tx_f / n_tiles * 360.0 - 180.0;
-                        for ty_step in (zy_min * 2)..=((zy_max + 1) * 2) {
-                            let ty_f = f64::from(ty_step) * 0.5;
-                            let wgs_lat = (std::f64::consts::PI * (1.0 - 2.0 * ty_f / n_tiles))
-                                .sinh()
-                                .atan()
-                                .to_degrees();
-                            let (gcj_lon, gcj_lat) = insar_gis::transform_coord_pair(
-                                wgs_lon,
-                                wgs_lat,
-                                insar_gis::LbsCoordSys::Wgs84,
-                                insar_gis::LbsCoordSys::Gcj02,
-                            );
-                            let gx_f = ((gcj_lon + 180.0) / 360.0 * n_tiles).clamp(0.0, n_tiles - 1e-9);
-                            let gcj_lat_rad = gcj_lat.clamp(-85.05112878, 85.05112878).to_radians();
-                            let gy_f = ((1.0
-                                - (gcj_lat_rad.tan() + 1.0 / gcj_lat_rad.cos()).ln()
-                                    / std::f64::consts::PI)
-                                / 2.0
-                                * n_tiles)
-                                .clamp(0.0, n_tiles - 1e-9);
-                            let gx_lo = ((gx_f - 0.02).floor() as i64).clamp(0, max_idx) as u32;
-                            let gx_hi = ((gx_f + 0.02).floor() as i64).clamp(0, max_idx) as u32;
-                            let gy_lo = ((gy_f - 0.02).floor() as i64).clamp(0, max_idx) as u32;
-                            let gy_hi = ((gy_f + 0.02).floor() as i64).clamp(0, max_idx) as u32;
-                            gx_min = gx_min.min(gx_lo);
-                            gx_max = gx_max.max(gx_hi);
-                            gy_min = gy_min.min(gy_lo);
-                            gy_max = gy_max.max(gy_hi);
-                        }
-                    }
-                    let src_nx = u64::from(gx_max.saturating_sub(gx_min)).saturating_add(1);
-                    let src_ny = u64::from(gy_max.saturating_sub(gy_min)).saturating_add(1);
-                    if src_set.len() as u64 + src_nx.saturating_mul(src_ny) > max_tiles_limit as u64 {
-                        return Err(format!(
-                            "XYZ_TILES_LIMIT_EXCEEDED: GCJ-02 像素重投影纠偏所需源瓦片数超出上限 {max_tiles_limit} 张，请缩小导出范围。"
-                        ));
-                    }
-                    for gx in gx_min..=gx_max {
-                        for gy in gy_min..=gy_max {
-                            src_set.insert((z, gx, gy));
-                        }
-                    }
-                }
-                src_set.into_iter().collect()
+                plan_gcj02_source_tiles(&zoom_grids, max_tiles_limit)?
             };
             let (_, x_min, x_max, y_min, y_max) = zoom_grids
                 .iter()
@@ -13267,12 +13192,23 @@ pub fn execute_open_geodata_query_with_progress(
                     }
 
                     const MAX_LRU_DECODED_GCJ_TILES: usize = 16;
+                    const MAX_LRU_DECODED_GCJ_BYTES: u64 = 64 * 1024 * 1024;
+                    struct CachedGcjTile {
+                        w: u32,
+                        h: u32,
+                        rgba: std::sync::Arc<Vec<u8>>,
+                        bytes: u64,
+                        _mem_guard: insar_gis::GlobalMemoryBudgetReservation,
+                    }
                     let mut lru_order: std::collections::VecDeque<(u32, u32, u32)> =
                         std::collections::VecDeque::with_capacity(MAX_LRU_DECODED_GCJ_TILES);
                     let mut lru_map: std::collections::HashMap<
                         (u32, u32, u32),
-                        std::sync::Arc<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+                        std::sync::Arc<CachedGcjTile>,
                     > = std::collections::HashMap::with_capacity(MAX_LRU_DECODED_GCJ_TILES);
+                    let mut lru_resident_bytes: u64 = 0;
+                    let mut oversize_slot: Option<((u32, u32, u32), std::sync::Arc<CachedGcjTile>)> =
+                        None;
                     let mut decode_fatal_err: Option<String> = None;
 
                     let mut rectified_tiles: Vec<DownloadedXyzTile> = Vec::new();
@@ -13294,7 +13230,16 @@ pub fn execute_open_geodata_query_with_progress(
                                         if let Some(cached) = lru_map.get(&key).cloned() {
                                             lru_order.retain(|k| k != &key);
                                             lru_order.push_back(key);
-                                            return Some((cached.0, cached.1, cached.2.clone()));
+                                            return Some((cached.w, cached.h, cached.rgba.clone()));
+                                        }
+                                        if let Some((ok_key, cached)) = &oversize_slot {
+                                            if *ok_key == key {
+                                                return Some((
+                                                    cached.w,
+                                                    cached.h,
+                                                    cached.rgba.clone(),
+                                                ));
+                                            }
                                         }
                                         let (raw_path, _) = raw_tile_map.get(&key)?;
                                         let raw_bytes_res: Result<Vec<u8>, String> = {
@@ -13331,21 +13276,75 @@ pub fn execute_open_geodata_query_with_progress(
                                                 return None;
                                             }
                                         };
-                                        match shared_native_engine.decode_xyz_tile_rgba_bytes(&raw_bytes) {
-                                            Ok((tw, th, rgba_vec)) => {
-                                                let entry = std::sync::Arc::new((
-                                                    tw,
-                                                    th,
-                                                    std::sync::Arc::new(rgba_vec),
-                                                ));
-                                                if lru_map.len() >= MAX_LRU_DECODED_GCJ_TILES {
-                                                    if let Some(evicted) = lru_order.pop_front() {
-                                                        lru_map.remove(&evicted);
-                                                    }
+                                        if raw_bytes.len() as u64 > MAX_LRU_DECODED_GCJ_BYTES {
+                                            oversize_slot = None;
+                                        }
+                                        while !lru_order.is_empty()
+                                            && lru_map.len() >= MAX_LRU_DECODED_GCJ_TILES
+                                        {
+                                            if let Some(evicted_key) = lru_order.pop_front() {
+                                                if let Some(evicted) = lru_map.remove(&evicted_key) {
+                                                    lru_resident_bytes = lru_resident_bytes
+                                                        .saturating_sub(evicted.bytes);
                                                 }
-                                                lru_order.push_back(key);
-                                                lru_map.insert(key, entry.clone());
-                                                Some((entry.0, entry.1, entry.2.clone()))
+                                            }
+                                        }
+                                        let decode_res = match shared_native_engine
+                                            .decode_xyz_tile_rgba_bytes_reserved(&raw_bytes)
+                                        {
+                                            Ok(ok) => Ok(ok),
+                                            Err(_)
+                                                if oversize_slot.is_some()
+                                                    || !lru_map.is_empty() =>
+                                            {
+                                                oversize_slot = None;
+                                                lru_map.clear();
+                                                lru_order.clear();
+                                                lru_resident_bytes = 0;
+                                                shared_native_engine
+                                                    .decode_xyz_tile_rgba_bytes_reserved(&raw_bytes)
+                                            }
+                                            Err(err) => Err(err),
+                                        };
+                                        match decode_res {
+                                            Ok((tw, th, rgba_vec, mem_guard)) => {
+                                                let entry_bytes = rgba_vec.len() as u64;
+                                                let entry = std::sync::Arc::new(CachedGcjTile {
+                                                    w: tw,
+                                                    h: th,
+                                                    rgba: std::sync::Arc::new(rgba_vec),
+                                                    bytes: entry_bytes,
+                                                    _mem_guard: mem_guard,
+                                                });
+                                                if entry_bytes > MAX_LRU_DECODED_GCJ_BYTES {
+                                                    oversize_slot = Some((key, entry.clone()));
+                                                } else {
+                                                    while !lru_order.is_empty()
+                                                        && (lru_map.len() >= MAX_LRU_DECODED_GCJ_TILES
+                                                            || lru_resident_bytes
+                                                                .saturating_add(entry_bytes)
+                                                                > MAX_LRU_DECODED_GCJ_BYTES)
+                                                    {
+                                                        if let Some(evicted_key) =
+                                                            lru_order.pop_front()
+                                                        {
+                                                            if let Some(evicted) =
+                                                                lru_map.remove(&evicted_key)
+                                                            {
+                                                                lru_resident_bytes =
+                                                                    lru_resident_bytes
+                                                                        .saturating_sub(
+                                                                            evicted.bytes,
+                                                                        );
+                                                            }
+                                                        }
+                                                    }
+                                                    lru_resident_bytes =
+                                                        lru_resident_bytes.saturating_add(entry_bytes);
+                                                    lru_order.push_back(key);
+                                                    lru_map.insert(key, entry.clone());
+                                                }
+                                                Some((entry.w, entry.h, entry.rgba.clone()))
                                             }
                                             Err(err) => {
                                                 if decode_fatal_err.is_none() {
@@ -13717,10 +13716,21 @@ pub fn execute_open_geodata_query_with_progress(
                         };
                         #[cfg(not(unix))]
                         let exp_parent_dev_ino: Option<(u64, u64)> = None;
-                        let remaining_staging_quota = staging_quota_mutex
-                            .lock()
-                            .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?
-                            .remaining();
+                        let reserve_stitch_disk_bytes =
+                            |bytes: u64| -> Result<(), insar_gis::NativeGisError> {
+                                let mut q = staging_quota_mutex.lock().map_err(|_| {
+                                    insar_gis::NativeGisError::Contract {
+                                        code: insar_gis::NativeGisErrorCode::DemReprojectionFailed,
+                                        reason: "XYZ_STAGING_QUOTA_POISONED".to_owned(),
+                                    }
+                                })?;
+                                q.reserve(bytes).map(|_| ()).map_err(|e| {
+                                    insar_gis::NativeGisError::Contract {
+                                        code: insar_gis::NativeGisErrorCode::DemInvalidRaster,
+                                        reason: e,
+                                    }
+                                })
+                            };
                         let stitch_res = shared_native_engine
                             .stitch_xyz_tiles_to_geotiff_anchored_with_quota(
                                 &tile_files_for_stitch,
@@ -13735,17 +13745,11 @@ pub fn execute_open_geodata_query_with_progress(
                                 build_pyramids,
                                 stitch_fmt,
                                 exp_parent_dev_ino,
-                                Some(remaining_staging_quota),
+                                Some(&reserve_stitch_disk_bytes),
                             )
                             .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
                         #[cfg(unix)]
                         staging.verify_pinned()?;
-                        if let Some(stitched_bytes) = stitch_res["staged_output_bytes"].as_u64() {
-                            let mut q = staging_quota_mutex
-                                .lock()
-                                .map_err(|_| "XYZ_STAGING_QUOTA_POISONED".to_owned())?;
-                            q.reserve(stitched_bytes)?;
-                        }
 
                         if let Some(comp_str) = stitch_res["compression"].as_str() {
                             effective_compression_out = comp_str.to_owned();
@@ -14340,6 +14344,14 @@ pub fn execute_open_geodata_query_with_progress(
                     Ok(m)
                 }
                 Err(err) => {
+                    if staging_guard_opt
+                        .as_ref()
+                        .is_some_and(|sg| sg.is_preserved())
+                    {
+                        if let Ok(mut q) = staging_quota_mutex.lock() {
+                            q.retain_on_recovery();
+                        }
+                    }
                     cleanup_xyz_uncommitted_export(&mut staging_guard_opt, &created_out_ancestors);
                     Err(err)
                 }
@@ -32629,6 +32641,24 @@ files = [\n\
         assert_eq!(q1.export_used(), 400);
         drop(q1);
         assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 0);
+
+        // Retained recovery guard keeps global quota accounted for after Drop until cleanup.
+        let mut q_retained = XyzStagingQuotaGuard::new(1024);
+        assert_eq!(q_retained.reserve(512).unwrap(), 512);
+        q_retained.retain_on_recovery();
+        assert!(q_retained.is_retained_on_recovery());
+        drop(q_retained);
+        assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 512);
+        XyzStagingQuotaGuard::release_retained_for_test(512);
+        assert_eq!(XyzStagingQuotaGuard::current_global_staged_bytes(), 0);
+
+        // Antimeridian GCJ-02 planning wraps horizontally across 0 and 2^z - 1 without exploding.
+        let anti_tiles =
+            plan_gcj02_source_tiles(&[(10, 0, 0, 500, 500), (10, 1023, 1023, 500, 500)], 64)
+                .expect("antimeridian wrap should stay well below limit");
+        assert!(anti_tiles.len() <= 12, "got {anti_tiles:?}");
+        assert!(anti_tiles.iter().any(|&(z, x, _)| z == 10 && x == 0));
+        assert!(anti_tiles.iter().any(|&(z, x, _)| z == 10 && x == 1023));
 
         let q_mutex = std::sync::Mutex::new(XyzStagingQuotaGuard::new(10));
         let mut counting_sink = QuotaCountingWriter::new(Vec::<u8>::new(), &q_mutex);
