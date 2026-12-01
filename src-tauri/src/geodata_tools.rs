@@ -12098,212 +12098,123 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            // Real MBTiles 1.3 SQLite export (`metadata` + `tiles` with TMS y-flip across all target zooms)
+            // Real MBTiles 1.3 SQLite export (`metadata` + `tiles` with TMS y-flip across all target zooms),
+            // assembled strictly in-memory and published via pinned `pkg_fd` / `atomic_write_bytes_in_dir_fd`
+            // so SQLite never reopens an untrusted temp pathname on disk.
             if export_format == "mbtiles" && !all_tile_files.is_empty() {
+                const MAX_INMEM_MBTILES_BYTES: u64 = 1024 * 1024 * 1024;
                 let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
                 let mbt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles"));
                 preflight_safe_output_file(&mbt_path, "XYZ_MBTILES")?;
-                let mbt_stem = format!("mosaic_{source_key}_{zoom_tag}");
-                #[cfg(unix)]
-                let (mbt_tmp_name, mbt_tmp, mbt_tmp_dev_ino) = {
-                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
-                    let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
-                        pkg_fd_checked,
-                        &out_dir,
-                        &mbt_stem,
-                        "mbtiles",
-                        "XYZ_MBTILES",
-                    )?;
-                    drop(f);
-                    // Re-verify `out_dir` identity right before SQLite opens the exclusively created temp path.
-                    let _ = verify_pinned_pkg_fd()?;
-                    let st = unix_dir_io::fstatat_nofollow(pkg_fd_checked, &tmp_n)
-                        .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_FAILED: {e}"))?
-                        .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING".to_owned())?;
-                    if unix_dir_io::is_symlink_stat(&st) || !unix_dir_io::is_reg_stat(&st) {
-                        let _ = unix_dir_io::unlinkat_anchored(pkg_fd_checked, &tmp_n);
-                        return Err("XYZ_MBTILES: TMP_NOT_REGULAR".to_owned());
-                    }
-                    (tmp_n, tmp_p, (st.st_dev, st.st_ino))
-                };
-                #[cfg(not(unix))]
-                let mbt_tmp = {
-                    let tmp_p = make_unique_tmp_path(&out_dir, &mbt_stem, "mbtiles");
-                    let _ = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp_p)
-                        .map_err(|e| format!("MBTILES_TMP_CREATE_FAILED: {e}"))?;
-                    tmp_p
-                };
-                let cleanup_mbt_tmp = |tmp_p: &Path| {
-                    #[cfg(unix)]
-                    {
-                        let _ = tmp_p;
-                        let _ = unix_dir_io::unlinkat_anchored(pkg_fd, &mbt_tmp_name);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = fs::remove_file(tmp_p);
-                        if let Some(s) = tmp_p.to_str() {
-                            for suffix in ["-journal", "-wal", "-shm"] {
-                                let _ = fs::remove_file(format!("{s}{suffix}"));
-                            }
-                        }
-                    }
-                };
-                let build_mbt_res: Result<(), String> = (|| {
-                    let open_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-                    let mut conn = rusqlite::Connection::open_with_flags(&mbt_tmp, open_flags)
-                        .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
-                    #[cfg(unix)]
-                    {
-                        let pkg_fd_rechecked = verify_pinned_pkg_fd()?;
-                        let st_after = unix_dir_io::fstatat_nofollow(pkg_fd_rechecked, &mbt_tmp_name)
-                            .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_AFTER_OPEN_FAILED: {e}"))?
-                            .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING_AFTER_OPEN".to_owned())?;
-                        if unix_dir_io::is_symlink_stat(&st_after)
-                            || !unix_dir_io::is_reg_stat(&st_after)
-                            || (st_after.st_dev, st_after.st_ino) != mbt_tmp_dev_ino
-                        {
-                            return Err("XYZ_MBTILES: TMP_SWAPPED_ON_OPEN".to_owned());
-                        }
-                    }
-                    conn.execute_batch(
-                        "PRAGMA journal_mode = MEMORY;
-                         PRAGMA temp_store = MEMORY;
-                         CREATE TABLE metadata (name text, value text);
-                         CREATE UNIQUE INDEX name ON metadata (name);
-                         CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
-                         CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
-                    )
-                    .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
+                let conn = rusqlite::Connection::open_in_memory()
+                    .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                conn.execute_batch(
+                    "PRAGMA journal_mode = MEMORY;
+                     PRAGMA temp_store = MEMORY;
+                     CREATE TABLE metadata (name text, value text);
+                     CREATE UNIQUE INDEX name ON metadata (name);
+                     CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
+                     CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
+                )
+                .map_err(|e| format!("MBTILES_SCHEMA_FAILED: {e}"))?;
 
-                    let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
-                    let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
-                    let bounds_str = format!(
-                        "{:.6},{:.6},{:.6},{:.6}",
-                        grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
-                    );
-                    let center_str = format!(
-                        "{:.6},{:.6},{}",
-                        (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
-                        (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
-                        max_zoom
-                    );
-                    let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
-                        "png"
-                    } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
-                        "webp"
-                    } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
-                        "png"
-                    } else {
-                        "jpg"
-                    };
-                    let meta_rows = [
-                        ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
-                        ("type", "baselayer".to_owned()),
-                        ("version", "1.3".to_owned()),
-                        (
-                            "description",
-                            format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
-                        ),
-                        ("format", mbt_format.to_owned()),
-                        ("bounds", bounds_str),
-                        ("center", center_str),
-                        ("minzoom", min_zoom.to_string()),
-                        ("maxzoom", max_zoom.to_string()),
-                    ];
-                    let tx = conn
-                        .transaction()
-                        .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
-                    for (k, v) in &meta_rows {
-                        tx.execute(
-                            "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
-                            rusqlite::params![k, v],
-                        )
-                        .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
-                    }
-                    for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
-                        #[cfg(unix)]
-                        let tile_bytes = {
-                            let fname = img_path.file_name().ok_or_else(|| {
-                                "MBTILES_READ_TILE_FAILED: invalid file name".to_owned()
-                            })?;
-                            read_bytes_in_dir_fd_nofollow(
-                                pkg_fd,
-                                fname,
-                                "MBTILES_READ_TILE_FAILED",
-                            )?
-                        };
-                        #[cfg(not(unix))]
-                        let tile_bytes = {
-                            let f = open_file_readonly_nofollow(
-                                img_path,
-                                "MBTILES_READ_TILE_FAILED",
-                            )?;
-                            read_regular_file_bytes(f, "MBTILES_READ_TILE_FAILED")?
-                        };
-                        // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
-                        let max_y_idx = (1u32 << tile_z) - 1;
-                        let tms_row = max_y_idx - *tile_y;
-                        tx.execute(
-                            "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
-                            rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
-                        )
-                        .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
-                    }
-                    tx.commit()
-                        .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
-                    drop(conn);
-                    Ok(())
-                })();
-                if let Err(err) = build_mbt_res {
-                    cleanup_mbt_tmp(&mbt_tmp);
-                    return Err(err);
+                let min_zoom = all_tile_files.iter().map(|(z, ..)| *z).min().unwrap_or(primary_zoom);
+                let max_zoom = all_tile_files.iter().map(|(z, ..)| *z).max().unwrap_or(primary_zoom);
+                let bounds_str = format!(
+                    "{:.6},{:.6},{:.6},{:.6}",
+                    grid_wgs84[0], grid_wgs84[1], grid_wgs84[2], grid_wgs84[3]
+                );
+                let center_str = format!(
+                    "{:.6},{:.6},{}",
+                    (grid_wgs84[0] + grid_wgs84[2]) * 0.5,
+                    (grid_wgs84[1] + grid_wgs84[3]) * 0.5,
+                    max_zoom
+                );
+                let mbt_format = if all_tile_files.iter().all(|(_, _, _, _, te)| te == "png") {
+                    "png"
+                } else if all_tile_files.iter().all(|(_, _, _, _, te)| te == "webp") {
+                    "webp"
+                } else if all_tile_files.iter().any(|(_, _, _, _, te)| te == "png") {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let meta_rows = [
+                    ("name", format!("EOStage_{source_key}_{}", zoom_tag.to_ascii_uppercase())),
+                    ("type", "baselayer".to_owned()),
+                    ("version", "1.3".to_owned()),
+                    (
+                        "description",
+                        format!("XYZ satellite tiles ({source_key}) at zooms {target_zooms:?}"),
+                    ),
+                    ("format", mbt_format.to_owned()),
+                    ("bounds", bounds_str),
+                    ("center", center_str),
+                    ("minzoom", min_zoom.to_string()),
+                    ("maxzoom", max_zoom.to_string()),
+                ];
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|e| format!("MBTILES_TX_BEGIN_FAILED: {e}"))?;
+                for (k, v) in &meta_rows {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO metadata (name, value) VALUES (?1, ?2)",
+                        rusqlite::params![k, v],
+                    )
+                    .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
                 }
+                let mut total_mbt_tile_bytes: u64 = 0;
+                for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
+                    #[cfg(unix)]
+                    let tile_bytes = {
+                        let fname = img_path.file_name().ok_or_else(|| {
+                            "MBTILES_READ_TILE_FAILED: invalid file name".to_owned()
+                        })?;
+                        read_bytes_in_dir_fd_nofollow(pkg_fd, fname, "MBTILES_READ_TILE_FAILED")?
+                    };
+                    #[cfg(not(unix))]
+                    let tile_bytes = {
+                        let f = open_file_readonly_nofollow(img_path, "MBTILES_READ_TILE_FAILED")?;
+                        read_regular_file_bytes(f, "MBTILES_READ_TILE_FAILED")?
+                    };
+                    total_mbt_tile_bytes = total_mbt_tile_bytes
+                        .checked_add(tile_bytes.len() as u64)
+                        .ok_or_else(|| "MBTILES_SIZE_OVERFLOW".to_owned())?;
+                    if total_mbt_tile_bytes > MAX_INMEM_MBTILES_BYTES {
+                        return Err(format!(
+                            "MBTILES_SIZE_LIMIT_EXCEEDED: accumulated tile payload exceeds {MAX_INMEM_MBTILES_BYTES} bytes"
+                        ));
+                    }
+                    // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
+                    let max_y_idx = (1u32 << tile_z) - 1;
+                    let tms_row = max_y_idx - *tile_y;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO tiles (zoom_level, tile_column, tile_row, tile_data) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![*tile_z as i64, *tile_x as i64, tms_row as i64, tile_bytes],
+                    )
+                    .map_err(|e| format!("MBTILES_TILE_INSERT_FAILED: {e}"))?;
+                }
+                tx.commit()
+                    .map_err(|e| format!("MBTILES_TX_COMMIT_FAILED: {e}"))?;
+                let mbt_data = conn
+                    .serialize(rusqlite::MAIN_DB)
+                    .map_err(|e| format!("MBTILES_SERIALIZE_FAILED: {e}"))?;
                 #[cfg(unix)]
                 {
-                    let pkg_fd_pre_rename = verify_pinned_pkg_fd()?;
-                    let st_pre = unix_dir_io::fstatat_nofollow(pkg_fd_pre_rename, &mbt_tmp_name)
-                        .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_PRE_RENAME_FAILED: {e}"))?
-                        .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING_PRE_RENAME".to_owned())?;
-                    if unix_dir_io::is_symlink_stat(&st_pre)
-                        || !unix_dir_io::is_reg_stat(&st_pre)
-                        || st_pre.st_size <= 0
-                        || (st_pre.st_dev, st_pre.st_ino) != mbt_tmp_dev_ino
-                    {
-                        cleanup_mbt_tmp(&mbt_tmp);
-                        return Err("XYZ_MBTILES: TMP_MODIFIED_BEFORE_RENAME".to_owned());
-                    }
+                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
                     let mbt_dest_name = mbt_path
                         .file_name()
                         .ok_or_else(|| "XYZ_MBTILES: INVALID_DEST_FILENAME".to_owned())?;
-                    if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
-                        pkg_fd_pre_rename,
+                    atomic_write_bytes_in_dir_fd(
+                        pkg_fd_checked,
+                        &out_dir,
                         mbt_dest_name,
+                        &mbt_data,
                         "XYZ_MBTILES",
-                    ) {
-                        cleanup_mbt_tmp(&mbt_tmp);
-                        return Err(err);
-                    }
-                    unix_dir_io::renameat_anchored(
-                        pkg_fd_pre_rename,
-                        &mbt_tmp_name,
-                        pkg_fd_pre_rename,
-                        mbt_dest_name,
-                    )
-                    .map_err(|e| {
-                        cleanup_mbt_tmp(&mbt_tmp);
-                        format!("XYZ_MBTILES: RENAME_FAILED: {e}")
-                    })?;
+                    )?;
                 }
                 #[cfg(not(unix))]
-                if let Err(err) = atomic_rename_no_symlink(&mbt_tmp, &mbt_path, "XYZ_MBTILES") {
-                    cleanup_mbt_tmp(&mbt_tmp);
-                    return Err(err);
-                }
+                atomic_write_bytes_exclusive(&mbt_path, &mbt_data, "XYZ_MBTILES")?;
                 if track_new_out_dir {
                     if let Ok(mut nf) = newly_created_files.lock() {
                         nf.push(mbt_path.clone());

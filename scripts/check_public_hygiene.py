@@ -32,17 +32,52 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private SSH/root leak", re.compile(r"BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+", re.I)),
     (
         "personal email leak",
-        re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b", re.I),
+        re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b", re.I),
+    ),
+    (
+        "generic API key or token prefix",
+        re.compile(
+            r"\b(?:sk-(?:proj|ant|live|test|svcacct)-(?!FAKE|fake|abc123|ABC123|secret-test|demo|dummy|example|test[-_])[A-Za-z0-9_-]{24,}|sk-(?!proj-|ant-|live-|test-|svcacct-|FAKE|fake|demo|dummy|test)[A-Za-z0-9]{20,}|(?:ghp|gho|ghu|ghs|ghr)_(?!FAKE|fake|abcdefghij)[A-Za-z0-9]{20,}|github_pat_(?!FAKE|fake|11ABCDEFG0)[A-Za-z0-9_]{30,}|(?:AKIA|ASIA)(?!IOSFODNN7EXAMPLE)[0-9A-Z]{16}|AIza(?!SyA1234567890)[0-9A-Za-z_-]{35}|xox[baprs]-(?!FAKE|fake|1234567890)[0-9A-Za-z-]{10,}|hf_(?!FAKE|fake)[A-Za-z0-9]{25,})\b"
+        ),
+    ),
+    (
+        "hardcoded secret literal assignment",
+        re.compile(
+            r"""(?i)\b(?:api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?token|auth[_-]?token|bearer[_-]?token|password|passwd)\b\s*[:=]\s*["'](?!demo(?:\b|[-_])|example(?:\b|[-_])|fixture(?:\b|[-_])|placeholder(?:\b|[-_])|dummy(?:\b|[-_])|fake(?:\b|[-_])|test(?:\b|[-_])|your(?:\b|[-_])|redacted(?:\b|[-_])|sample(?:\b|[-_])|sentinel(?:\b|[-_])|must[-_]not(?:\b|[-_])|\*{3,}|x{4,}|<[^>]+>)[A-Za-z0-9_./+=!@#$%^&*-]{16,}["']"""
+        ),
     ),
 ]
 
-PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]*?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+PEM_BEGIN_BYTES_RE = re.compile(
+    rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
-PEM_PRIVATE_KEY_BYTES_RE = re.compile(
-    rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]*?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+PEM_END_BYTES_RE = re.compile(
+    rb"-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
-PUBLIC_ROOT_OR_SSH_IP_RE = re.compile(r"\b(?:root@|ssh\b[^\n]*[\s@])(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def find_pem_private_key_line(raw: bytes) -> int | None:
+    """Linear-time O(N) PEM private key detector with no quadratic wildcard backtracking."""
+    if b"PRIVATE KEY-----" not in raw:
+        return None
+    pos = 0
+    while True:
+        m_begin = PEM_BEGIN_BYTES_RE.search(raw, pos)
+        if not m_begin:
+            return None
+        m_end = PEM_END_BYTES_RE.search(raw, m_begin.end())
+        if not m_end:
+            return None
+        # Advance past any nested unclosed BEGIN header before the closing END delimiter.
+        nested = PEM_BEGIN_BYTES_RE.search(raw, m_begin.end(), m_end.start())
+        while nested:
+            m_begin = nested
+            nested = PEM_BEGIN_BYTES_RE.search(raw, m_begin.end(), m_end.start())
+        body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", raw[m_begin.end() : m_end.start()])
+        if len(body_clean) >= 120:
+            return raw[: m_begin.start()].count(b"\n") + 1
+        pos = m_end.end()
+PUBLIC_ROOT_OR_SSH_IP_RE = re.compile(r"\b(?:root@|ssh\b[^\n]{0,200}?[\s@])(\d{1,3}(?:\.\d{1,3}){3})\b")
 MAX_TEXT_SCAN_BYTES = 25_000_000
 
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -106,23 +141,24 @@ def check_markdown_links(rel: str, text: str) -> list[str]:
     return errs
 
 
-def scan_text_payload(display_label: str, text: str, errors: list[str]) -> None:
+def scan_text_payload(
+    display_label: str, text: str, errors: list[str], *, check_pem: bool = True
+) -> None:
     for label, pat in FORBIDDEN_PATTERNS:
         for line_no, line in enumerate(text.splitlines(), start=1):
             if pat.search(line):
                 errors.append(f"{display_label}:{line_no}: {label}: {line.strip()[:120]}")
                 break
-    for m in PEM_PRIVATE_KEY_RE.finditer(text):
-        body_clean = re.sub(r"(?:\\n|\\r|\s)+", "", m.group(1))
-        if len(body_clean) >= 120:
-            line_no = text[: m.start()].count("\n") + 1
-            errors.append(f"{display_label}:{line_no}: private key material (>= 120 PEM body chars)")
-            break
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
-            if not is_non_public_or_doc_ipv4(m.group(1)):
-                errors.append(f"{display_label}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
-                break
+    if check_pem:
+        pem_line = find_pem_private_key_line(text.encode("utf-8", errors="ignore"))
+        if pem_line is not None:
+            errors.append(f"{display_label}:{pem_line}: private key material (>= 120 PEM body chars)")
+    if "root@" in text or "ssh" in text:
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
+                if not is_non_public_or_doc_ipv4(m.group(1)):
+                    errors.append(f"{display_label}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
+                    break
 
 
 def scan_raw_payload(
@@ -133,28 +169,28 @@ def scan_raw_payload(
     errors: list[str],
     check_md_links: bool = False,
 ) -> bool:
-    for bm in PEM_PRIVATE_KEY_BYTES_RE.finditer(raw):
-        body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", bm.group(1))
-        if len(body_clean) >= 120:
-            line_no = raw[: bm.start()].count(b"\n") + 1
-            errors.append(f"{display_label}:{line_no}: private key material (>= 120 PEM body chars)")
-            break
+    pem_line = find_pem_private_key_line(raw)
+    if pem_line is not None:
+        errors.append(f"{display_label}:{pem_line}: private key material (>= 120 PEM body chars)")
     if is_self:
         self_dec = raw.decode("utf-8", errors="ignore")
         if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_dec) or re.search(
-            r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b",
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b",
             self_dec,
             re.I,
         ):
             errors.append(f"{display_label}: script itself must not embed literal IPv4 or personal email addresses")
+        # Intentionally avoid exempting `is_self` from generic path/SSH/credential checks:
+        # scan `check_public_hygiene.py` itself with the exact same `scan_text_payload` gate.
+        scan_text_payload(display_label, self_dec, errors, check_pem=False)
         return True
     if not is_text_bytes(raw):
-        # Also catch literal developer paths / SSH commands / personal emails embedded inside binary blobs.
+        # Also catch literal developer paths / SSH commands / personal emails / credentials inside binary blobs.
         decoded_lossy = raw.decode("utf-8", errors="ignore")
-        scan_text_payload(display_label, decoded_lossy, errors)
+        scan_text_payload(display_label, decoded_lossy, errors, check_pem=False)
         return False
     text = raw.decode("utf-8", errors="ignore")
-    scan_text_payload(display_label, text, errors)
+    scan_text_payload(display_label, text, errors, check_pem=False)
     if check_md_links and rel.endswith(".md") and not rel.startswith("ui/public/skills/"):
         errors.extend(check_markdown_links(rel, text))
     return True
@@ -184,25 +220,66 @@ class _LimitedReader:
 
 def scan_stream_chunked_secrets(stream, display_label: str, errors: list[str]) -> None:
     chunk_size = 8 * 1024 * 1024
-    overlap = 64 * 1024
-    tail = b""
+    delimiter_overlap = 256
+    text_overlap = 64 * 1024
+    delim_tail = b""
+    text_tail = b""
     chunk_idx = 0
+    in_pem_block = False
+    pem_body_len = 0
     pem_reported = False
     while True:
         chunk = stream.read(chunk_size)
         if not chunk:
             break
-        window = tail + chunk
         chunk_label = f"{display_label}[chunk {chunk_idx}]"
-        if not pem_reported:
-            for bm in PEM_PRIVATE_KEY_BYTES_RE.finditer(window):
-                body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", bm.group(1))
-                if len(body_clean) >= 120:
-                    errors.append(f"{chunk_label}: private key material (>= 120 PEM body chars)")
-                    pem_reported = True
+        # Stateful PEM state machine handles arbitrarily huge PEM blocks spanning multiple 8 MiB chunks.
+        prev_tail_len = len(delim_tail)
+        buf = delim_tail + chunk
+        pos = prev_tail_len
+        search_from = 0
+        while True:
+            if not in_pem_block:
+                m_begin = PEM_BEGIN_BYTES_RE.search(buf, max(search_from, max(0, pos - prev_tail_len)))
+                if not m_begin:
                     break
-        scan_text_payload(chunk_label, window.decode("utf-8", errors="ignore"), errors)
-        tail = window[-overlap:] if len(window) > overlap else window
+                if m_begin.end() <= prev_tail_len:
+                    search_from = m_begin.end()
+                    continue
+                in_pem_block = True
+                pem_body_len = 0
+                pos = m_begin.end()
+                search_from = pos
+            else:
+                m_end = PEM_END_BYTES_RE.search(buf, max(search_from, max(0, pos - prev_tail_len)))
+                if m_end and m_end.end() <= prev_tail_len:
+                    search_from = m_end.end()
+                    continue
+                if m_end:
+                    slice_start = max(pos, prev_tail_len)
+                    body_piece = buf[slice_start:m_end.start()] if m_end.start() > slice_start else b""
+                    cleaned_len = len(re.sub(rb"(?:\\n|\\r|\s)+", b"", body_piece))
+                    spill_raw = buf[m_end.start():prev_tail_len] if m_end.start() < prev_tail_len else b""
+                    spill = len(re.sub(rb"(?:\\n|\\r|\s)+", b"", spill_raw))
+                    total_body = max(0, pem_body_len + cleaned_len - spill)
+                    if total_body >= 120 and not pem_reported:
+                        errors.append(f"{chunk_label}: private key material (>= 120 PEM body chars)")
+                        pem_reported = True
+                    in_pem_block = False
+                    pem_body_len = 0
+                    pos = m_end.end()
+                    search_from = pos
+                else:
+                    slice_start = max(pos, prev_tail_len)
+                    pem_body_len += len(re.sub(rb"(?:\\n|\\r|\s)+", b"", buf[slice_start:]))
+                    break
+        delim_tail = buf[-delimiter_overlap:] if len(buf) > delimiter_overlap else buf
+
+        text_window = text_tail + chunk
+        scan_text_payload(
+            chunk_label, text_window.decode("utf-8", errors="ignore"), errors, check_pem=False
+        )
+        text_tail = text_window[-text_overlap:] if len(text_window) > text_overlap else text_window
         chunk_idx += 1
 
 
