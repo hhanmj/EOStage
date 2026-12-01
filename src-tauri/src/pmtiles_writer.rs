@@ -20,13 +20,80 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-struct TempFileGuard(Option<PathBuf>);
+struct TempFileGuard {
+    path: Option<PathBuf>,
+    #[cfg(unix)]
+    anchored: Option<(Arc<std::os::unix::io::OwnedFd>, OsString)>,
+}
+
+impl TempFileGuard {
+    fn from_path(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        {
+            let anchored = path.parent().and_then(|parent| {
+                let p = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                let fname = path.file_name()?.to_os_string();
+                let fd =
+                    crate::geodata_tools::open_dir_anchored_nofollow_pub(p, false, "PMTILES_TMP")
+                        .ok()?;
+                Some((Arc::new(fd), fname))
+            });
+            Self {
+                path: Some(path),
+                anchored,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { path: Some(path) }
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_anchored(
+        dir_fd: Arc<std::os::unix::io::OwnedFd>,
+        file_name: OsString,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            path: Some(path),
+            anchored: Some((dir_fd, file_name)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+        #[cfg(unix)]
+        {
+            self.anchored = None;
+        }
+    }
+
+    fn remove_now(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some((dir_fd, fname)) = self.anchored.take() {
+                use std::os::unix::io::AsRawFd;
+                let _ = crate::geodata_tools::unlinkat_anchored_pub(dir_fd.as_raw_fd(), &fname);
+                self.path = None;
+                return;
+            }
+            self.path = None;
+        }
+        #[cfg(not(unix))]
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
+        self.remove_now();
     }
 }
 
@@ -38,6 +105,14 @@ fn create_exclusive_writable_file(path: &Path, err_tag: &str) -> Result<fs::File
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     opts.open(path).map_err(|e| format!("{err_tag}: {e}"))
 }
@@ -84,6 +159,8 @@ fn open_existing_regular_nofollow(
 struct PmTilesTargetLockGuard {
     in_proc_key: PathBuf,
     lock_path: PathBuf,
+    #[cfg(unix)]
+    anchored_lock: Option<(Arc<std::os::unix::io::OwnedFd>, OsString)>,
     _lock_file: fs::File,
 }
 
@@ -110,6 +187,18 @@ impl PmTilesTargetLockGuard {
             }
         }
         let lock_path = append_path_suffix(output_path, ".pmtiles.lock");
+        #[cfg(unix)]
+        let anchored_lock = lock_path.parent().and_then(|parent| {
+            let p = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let fname = lock_path.file_name()?.to_os_string();
+            let fd = crate::geodata_tools::open_dir_anchored_nofollow_pub(p, false, "PMTILES_LOCK")
+                .ok()?;
+            Some((Arc::new(fd), fname))
+        });
         let open_res = (|| -> Result<fs::File, String> {
             crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
             let mut opts = fs::OpenOptions::new();
@@ -141,6 +230,8 @@ impl PmTilesTargetLockGuard {
             Ok(lock_file) => Ok(Self {
                 in_proc_key,
                 lock_path,
+                #[cfg(unix)]
+                anchored_lock,
                 _lock_file: lock_file,
             }),
             Err(err) => {
@@ -155,7 +246,16 @@ impl PmTilesTargetLockGuard {
 
 impl Drop for PmTilesTargetLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        #[cfg(unix)]
+        if let Some((ref dir_fd, ref fname)) = self.anchored_lock {
+            use std::os::unix::io::AsRawFd;
+            let _ = crate::geodata_tools::unlinkat_anchored_pub(dir_fd.as_raw_fd(), fname);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+        let _ = &self.lock_path;
         static_remove_active_pmtiles_target(&self.in_proc_key);
     }
 }
@@ -411,8 +511,16 @@ fn gzip_decompress_capped(compressed: &[u8], max_out: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-pub fn serialize_directory(entries: &[PmTilesDirEntry]) -> Result<Vec<u8>, String> {
-    let mut raw = Vec::with_capacity(entries.len() * 12 + 8);
+pub fn serialize_directory_checked(
+    entries: &[PmTilesDirEntry],
+) -> Result<(Vec<u8>, usize), String> {
+    if entries.len() > MAX_PMTILES_DIR_ENTRIES {
+        return Err(format!(
+            "PMTILES_DIR_ENTRY_COUNT_EXCEEDED: count={} > max={MAX_PMTILES_DIR_ENTRIES}",
+            entries.len()
+        ));
+    }
+    let mut raw = Vec::with_capacity(entries.len().min(4096) * 12 + 8);
     write_varint(&mut raw, entries.len() as u64);
 
     let mut last_id = 0u64;
@@ -441,7 +549,126 @@ pub fn serialize_directory(entries: &[PmTilesDirEntry]) -> Result<Vec<u8>, Strin
             write_varint(&mut raw, entry.offset + 1);
         }
     }
-    gzip_compress(&raw)
+    if raw.len() > MAX_PMTILES_UNCOMPRESSED_DIR_BYTES {
+        return Err(format!(
+            "PMTILES_DIR_TOO_LARGE: uncompressed={} > max={MAX_PMTILES_UNCOMPRESSED_DIR_BYTES}",
+            raw.len()
+        ));
+    }
+    let compressed = gzip_compress(&raw)?;
+    Ok((compressed, raw.len()))
+}
+
+pub fn serialize_directory(entries: &[PmTilesDirEntry]) -> Result<Vec<u8>, String> {
+    serialize_directory_checked(entries).map(|(b, _)| b)
+}
+
+fn build_pmtiles_metadata_bytes(
+    meta: &PmTilesWriteMetadata<'_>,
+    tile_type: u8,
+    min_zoom: u8,
+    max_zoom: u8,
+) -> Result<Vec<u8>, String> {
+    let bounds = meta.bounds_wgs84;
+    let center_lon = (bounds[0] + bounds[2]) * 0.5;
+    let center_lat = (bounds[1] + bounds[3]) * 0.5;
+    let center_zoom = meta.center_zoom.clamp(min_zoom, max_zoom);
+    let metadata_json = json!({
+        "name": meta.name,
+        "description": meta.description,
+        "version": "1.3",
+        "type": "baselayer",
+        "format": tile_format_str(tile_type),
+        "minzoom": min_zoom,
+        "maxzoom": max_zoom,
+        "bounds": [bounds[0], bounds[1], bounds[2], bounds[3]],
+        "center": [center_lon, center_lat, center_zoom],
+    });
+    let raw = metadata_json.to_string();
+    if raw.len() > MAX_PMTILES_UNCOMPRESSED_META_BYTES {
+        return Err(format!(
+            "PMTILES_METADATA_TOO_LARGE: uncompressed={} > max={MAX_PMTILES_UNCOMPRESSED_META_BYTES}",
+            raw.len()
+        ));
+    }
+    let compressed = gzip_compress(raw.as_bytes())?;
+    if (compressed.len() as u64) > MAX_PMTILES_METADATA_BYTES {
+        return Err(format!(
+            "PMTILES_METADATA_TOO_LARGE: compressed={} > max={MAX_PMTILES_METADATA_BYTES}",
+            compressed.len()
+        ));
+    }
+    Ok(compressed)
+}
+
+fn build_pmtiles_root_and_leaf_dirs(
+    raw_entries: &[PmTilesDirEntry],
+    max_root_bytes: usize,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if raw_entries.len() <= MAX_PMTILES_DIR_ENTRIES {
+        if let Ok((root_bytes, _)) = serialize_directory_checked(raw_entries) {
+            if root_bytes.len() <= max_root_bytes
+                && (root_bytes.len() as u64) <= MAX_PMTILES_ROOT_DIR_BYTES
+            {
+                return Ok((root_bytes, Vec::new()));
+            }
+        }
+    }
+    if raw_entries.len() <= 1 {
+        return Err("PMTILES_DIR_LIMIT_EXCEEDED: 单条目录即超出 root_dir 上限".to_owned());
+    }
+    let min_leaf_size = raw_entries.len().div_ceil(MAX_PMTILES_DIR_ENTRIES).max(1);
+    if min_leaf_size > MAX_PMTILES_DIR_ENTRIES {
+        return Err(format!(
+            "PMTILES_DIR_LIMIT_EXCEEDED: entries={} 超出二级目录最大容量",
+            raw_entries.len()
+        ));
+    }
+    let mut leaf_size = (raw_entries.len() / 16)
+        .clamp(8, MAX_PMTILES_DIR_ENTRIES.min(4096))
+        .max(min_leaf_size);
+    loop {
+        let mut leaf_dirs_bytes = Vec::new();
+        let mut root_entries = Vec::new();
+        let mut leaf_too_big = false;
+        for chunk in raw_entries.chunks(leaf_size) {
+            let Ok((leaf_bytes, _)) = serialize_directory_checked(chunk) else {
+                leaf_too_big = true;
+                break;
+            };
+            if (leaf_bytes.len() as u64) > MAX_PMTILES_LEAF_DIR_BYTES {
+                leaf_too_big = true;
+                break;
+            }
+            let leaf_len = u32::try_from(leaf_bytes.len())
+                .map_err(|_| "PMTILES_LEAF_DIR_TOO_LARGE".to_owned())?;
+            let leaf_off = leaf_dirs_bytes.len() as u64;
+            leaf_dirs_bytes.extend_from_slice(&leaf_bytes);
+            root_entries.push(PmTilesDirEntry {
+                tile_id: chunk[0].tile_id,
+                offset: leaf_off,
+                length: leaf_len,
+                run_length: 0,
+            });
+        }
+        if !leaf_too_big {
+            if let Ok((root_bytes, _)) = serialize_directory_checked(&root_entries) {
+                if root_bytes.len() <= max_root_bytes
+                    && (root_bytes.len() as u64) <= MAX_PMTILES_ROOT_DIR_BYTES
+                {
+                    return Ok((root_bytes, leaf_dirs_bytes));
+                }
+            }
+        }
+        if leaf_size >= MAX_PMTILES_DIR_ENTRIES || leaf_size >= raw_entries.len() {
+            break;
+        }
+        leaf_size = leaf_size
+            .saturating_mul(2)
+            .min(MAX_PMTILES_DIR_ENTRIES)
+            .min(raw_entries.len());
+    }
+    Err("PMTILES_DIR_LIMIT_EXCEEDED: root/leaf 目录大小或条目数超出 PMTiles 读取上限".to_owned())
 }
 
 fn deserialize_directory_with_compression(
@@ -584,9 +811,9 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     indexed.dedup_by_key(|item| item.0);
 
     let blob_tmp_path = append_path_suffix(output_path, &unique_tmp_suffix("blobs.tmp"));
-    let mut blob_guard = TempFileGuard(Some(blob_tmp_path.clone()));
+    let mut blob_guard = TempFileGuard::from_path(blob_tmp_path.clone());
     let part_path = append_path_suffix(output_path, &unique_tmp_suffix("part"));
-    let mut part_guard = TempFileGuard(Some(part_path.clone()));
+    let mut part_guard = TempFileGuard::from_path(part_path.clone());
 
     let mut tile_data_len: u64 = 0;
     let mut addressed_tiles_count: u64 = 0;
@@ -672,46 +899,9 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     let center_lon = (bounds[0] + bounds[2]) * 0.5;
     let center_lat = (bounds[1] + bounds[3]) * 0.5;
     let center_zoom = meta.center_zoom.clamp(min_zoom, max_zoom);
-    let metadata_json = json!({
-        "name": meta.name,
-        "description": meta.description,
-        "version": "1.3",
-        "type": "baselayer",
-        "format": tile_format_str(tile_type),
-        "minzoom": min_zoom,
-        "maxzoom": max_zoom,
-        "bounds": [bounds[0], bounds[1], bounds[2], bounds[3]],
-        "center": [center_lon, center_lat, center_zoom],
-    });
-    let metadata_bytes = gzip_compress(metadata_json.to_string().as_bytes())?;
-
-    let mut root_bytes = serialize_directory(&raw_entries)?;
-    let mut leaf_dirs_bytes = Vec::new();
-    if root_bytes.len() > max_root_bytes && raw_entries.len() > 1 {
-        let mut leaf_size = (raw_entries.len() / 16).clamp(8, 4096);
-        loop {
-            leaf_dirs_bytes.clear();
-            let mut root_entries = Vec::new();
-            for chunk in raw_entries.chunks(leaf_size) {
-                let leaf_bytes = serialize_directory(chunk)?;
-                let leaf_len = u32::try_from(leaf_bytes.len())
-                    .map_err(|_| "PMTILES_LEAF_DIR_TOO_LARGE".to_owned())?;
-                let leaf_off = leaf_dirs_bytes.len() as u64;
-                leaf_dirs_bytes.extend_from_slice(&leaf_bytes);
-                root_entries.push(PmTilesDirEntry {
-                    tile_id: chunk[0].tile_id,
-                    offset: leaf_off,
-                    length: leaf_len,
-                    run_length: 0,
-                });
-            }
-            root_bytes = serialize_directory(&root_entries)?;
-            if root_bytes.len() <= max_root_bytes || leaf_size >= raw_entries.len() {
-                break;
-            }
-            leaf_size = leaf_size.saturating_mul(2);
-        }
-    }
+    let metadata_bytes = build_pmtiles_metadata_bytes(meta, tile_type, min_zoom, max_zoom)?;
+    let (root_bytes, leaf_dirs_bytes) =
+        build_pmtiles_root_and_leaf_dirs(&raw_entries, max_root_bytes)?;
 
     let root_dir_offset = PMTILES_HEADER_LEN as u64;
     let root_dir_len = root_bytes.len() as u64;
@@ -755,7 +945,8 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
             crate::geodata_tools::open_file_readonly_nofollow(
                 &blob_tmp_path,
                 "PMTILES_SCRATCH_OPEN_FAILED",
-            )?,
+            )?
+            .take(tile_data_len),
         );
         let out_file = create_exclusive_writable_file(&part_path, "PMTILES_CREATE_FAILED")?;
         let mut out = BufWriter::with_capacity(256 * 1024, out_file);
@@ -763,8 +954,15 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
             .and_then(|_| out.write_all(&root_bytes))
             .and_then(|_| out.write_all(&metadata_bytes))
             .and_then(|_| out.write_all(&leaf_dirs_bytes))
-            .and_then(|_| io::copy(&mut blob_reader, &mut out).map(|_| ()))
-            .and_then(|_| out.flush())
+            .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
+        let copied = io::copy(&mut blob_reader, &mut out)
+            .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
+        if copied != tile_data_len {
+            return Err(format!(
+                "PMTILES_SCRATCH_TRUNCATED: expected {tile_data_len} bytes, copied {copied}"
+            ));
+        }
+        out.flush()
             .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
         let inner = out
             .into_inner()
@@ -775,15 +973,8 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
         let dev_ino = crate::geodata_tools::file_dev_ino(&inner);
         (inner, dev_ino)
     };
-    if let Some(p) = blob_guard.0.take() {
-        let _ = fs::remove_file(p);
-    }
+    blob_guard.remove_now();
     invalidate_local_pmtiles_cache(output_path);
-    #[cfg(not(unix))]
-    let (part_handle, expected_dev_ino) = part_dev_ino;
-    #[cfg(not(unix))]
-    drop(part_handle);
-    #[cfg(unix)]
     let (_part_handle, expected_dev_ino) = part_dev_ino;
     crate::geodata_tools::atomic_replace_verified_file(
         &part_path,
@@ -791,9 +982,8 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
         expected_dev_ino,
         "PMTILES_RENAME",
     )?;
-    #[cfg(unix)]
     drop(_part_handle);
-    part_guard.0 = None;
+    part_guard.disarm();
 
     let final_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(PmTilesWriteSummary {
@@ -1095,6 +1285,12 @@ pub struct PmTilesStreamingSession {
     output_path: PathBuf,
     blobs_path: PathBuf,
     ckpt_path: PathBuf,
+    #[cfg(unix)]
+    parent_dir_fd: Arc<std::os::unix::io::OwnedFd>,
+    #[cfg(unix)]
+    blobs_file_name: OsString,
+    #[cfg(unix)]
+    ckpt_file_name: OsString,
     blob_writer: Option<BufWriter<fs::File>>,
     ckpt_writer: Option<BufWriter<fs::File>>,
     tile_data_len: u64,
@@ -1164,12 +1360,34 @@ impl PmTilesStreamingSession {
             ));
         }
         crate::geodata_tools::preflight_safe_output_file(output_path, "PMTILES_OUTPUT")?;
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
+        let parent_dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        #[cfg(unix)]
+        let parent_dir_fd = Arc::new(crate::geodata_tools::open_dir_anchored_nofollow_pub(
+            parent_dir,
+            true,
+            "PMTILES_SCRATCH",
+        )?);
+        #[cfg(not(unix))]
+        if !parent_dir.as_os_str().is_empty() {
+            fs::create_dir_all(parent_dir)
+                .map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
         }
         let target_lock = PmTilesTargetLockGuard::acquire(output_path)?;
         let blobs_path = append_path_suffix(output_path, ".blobs.tmp");
         let ckpt_path = append_path_suffix(output_path, ".ckpt.jsonl");
+        #[cfg(unix)]
+        let blobs_file_name = blobs_path
+            .file_name()
+            .ok_or_else(|| "PMTILES_SCRATCH: INVALID_BLOBS_FILENAME".to_owned())?
+            .to_os_string();
+        #[cfg(unix)]
+        let ckpt_file_name = ckpt_path
+            .file_name()
+            .ok_or_else(|| "PMTILES_CKPT: INVALID_CKPT_FILENAME".to_owned())?
+            .to_os_string();
         crate::geodata_tools::preflight_safe_output_file(&blobs_path, "PMTILES_SCRATCH")?;
         crate::geodata_tools::preflight_safe_output_file(&ckpt_path, "PMTILES_CKPT")?;
 
@@ -1428,6 +1646,12 @@ impl PmTilesStreamingSession {
             output_path: output_path.to_path_buf(),
             blobs_path,
             ckpt_path,
+            #[cfg(unix)]
+            parent_dir_fd,
+            #[cfg(unix)]
+            blobs_file_name,
+            #[cfg(unix)]
+            ckpt_file_name,
             blob_writer: Some(BufWriter::with_capacity(256 * 1024, blob_file)),
             ckpt_writer: Some(BufWriter::with_capacity(64 * 1024, ckpt_file)),
             tile_data_len: valid_blobs_end,
@@ -1478,6 +1702,12 @@ impl PmTilesStreamingSession {
             return Ok(false);
         }
         let tile_id = zxy_to_tile_id(z, x, y)?;
+        if (bytes.len() as u64) > MAX_PMTILES_TILE_BYTES {
+            return Err(format!(
+                "PMTILES_TILE_TOO_LARGE: 瓦片字节数 ({}) 超出上限 ({MAX_PMTILES_TILE_BYTES})",
+                bytes.len()
+            ));
+        }
         let len_u32 =
             u32::try_from(bytes.len()).map_err(|_| "PMTILES_TILE_TOO_LARGE".to_owned())?;
         if self.detected_tile_type.is_none() {
@@ -1650,46 +1880,9 @@ impl PmTilesStreamingSession {
         let center_lon = (bounds[0] + bounds[2]) * 0.5;
         let center_lat = (bounds[1] + bounds[3]) * 0.5;
         let center_zoom = meta.center_zoom.clamp(min_zoom, max_zoom);
-        let metadata_json = json!({
-            "name": meta.name,
-            "description": meta.description,
-            "version": "1.3",
-            "type": "baselayer",
-            "format": tile_format_str(tile_type),
-            "minzoom": min_zoom,
-            "maxzoom": max_zoom,
-            "bounds": [bounds[0], bounds[1], bounds[2], bounds[3]],
-            "center": [center_lon, center_lat, center_zoom],
-        });
-        let metadata_bytes = gzip_compress(metadata_json.to_string().as_bytes())?;
-
-        let mut root_bytes = serialize_directory(&raw_entries)?;
-        let mut leaf_dirs_bytes = Vec::new();
-        if root_bytes.len() > max_root_bytes && raw_entries.len() > 1 {
-            let mut leaf_size = (raw_entries.len() / 16).clamp(8, 4096);
-            loop {
-                leaf_dirs_bytes.clear();
-                let mut root_entries = Vec::new();
-                for chunk in raw_entries.chunks(leaf_size) {
-                    let leaf_bytes = serialize_directory(chunk)?;
-                    let leaf_len = u32::try_from(leaf_bytes.len())
-                        .map_err(|_| "PMTILES_LEAF_DIR_TOO_LARGE".to_owned())?;
-                    let leaf_off = leaf_dirs_bytes.len() as u64;
-                    leaf_dirs_bytes.extend_from_slice(&leaf_bytes);
-                    root_entries.push(PmTilesDirEntry {
-                        tile_id: chunk[0].tile_id,
-                        offset: leaf_off,
-                        length: leaf_len,
-                        run_length: 0,
-                    });
-                }
-                root_bytes = serialize_directory(&root_entries)?;
-                if root_bytes.len() <= max_root_bytes || leaf_size >= raw_entries.len() {
-                    break;
-                }
-                leaf_size = leaf_size.saturating_mul(2);
-            }
-        }
+        let metadata_bytes = build_pmtiles_metadata_bytes(meta, tile_type, min_zoom, max_zoom)?;
+        let (root_bytes, leaf_dirs_bytes) =
+            build_pmtiles_root_and_leaf_dirs(&raw_entries, max_root_bytes)?;
 
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
         let root_dir_len = root_bytes.len() as u64;
@@ -1741,7 +1934,16 @@ impl PmTilesStreamingSession {
 
         crate::geodata_tools::preflight_safe_output_file(&self.output_path, "PMTILES_OUTPUT")?;
         let part_path = append_path_suffix(&self.output_path, &unique_tmp_suffix("part"));
-        let mut part_guard = TempFileGuard(Some(part_path.clone()));
+        #[cfg(unix)]
+        let mut part_guard = {
+            let fname = part_path
+                .file_name()
+                .ok_or_else(|| "PMTILES_OUTPUT: INVALID_PART_FILENAME".to_owned())?
+                .to_os_string();
+            TempFileGuard::from_anchored(Arc::clone(&self.parent_dir_fd), fname, part_path.clone())
+        };
+        #[cfg(not(unix))]
+        let mut part_guard = TempFileGuard::from_path(part_path.clone());
 
         let part_dev_ino = {
             let mut blob_reader =
@@ -1752,8 +1954,16 @@ impl PmTilesStreamingSession {
                 .and_then(|_| out.write_all(&root_bytes))
                 .and_then(|_| out.write_all(&metadata_bytes))
                 .and_then(|_| out.write_all(&leaf_dirs_bytes))
-                .and_then(|_| io::copy(&mut blob_reader, &mut out).map(|_| ()))
-                .and_then(|_| out.flush())
+                .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
+            let copied = io::copy(&mut blob_reader, &mut out)
+                .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
+            if copied != self.tile_data_len {
+                return Err(format!(
+                    "PMTILES_SCRATCH_TRUNCATED: expected {} bytes, copied {copied}",
+                    self.tile_data_len
+                ));
+            }
+            out.flush()
                 .map_err(|e| format!("PMTILES_WRITE_FAILED: {e}"))?;
             let inner = out
                 .into_inner()
@@ -1766,11 +1976,6 @@ impl PmTilesStreamingSession {
         };
 
         invalidate_local_pmtiles_cache(&self.output_path);
-        #[cfg(not(unix))]
-        let (part_handle, expected_dev_ino) = part_dev_ino;
-        #[cfg(not(unix))]
-        drop(part_handle);
-        #[cfg(unix)]
         let (_part_handle, expected_dev_ino) = part_dev_ino;
         crate::geodata_tools::atomic_replace_verified_file(
             &part_path,
@@ -1778,11 +1983,9 @@ impl PmTilesStreamingSession {
             expected_dev_ino,
             "PMTILES_RENAME",
         )?;
-        #[cfg(unix)]
         drop(_part_handle);
-        part_guard.0 = None;
-        let _ = fs::remove_file(&self.blobs_path);
-        let _ = fs::remove_file(&self.ckpt_path);
+        part_guard.disarm();
+        self.cleanup_scratch_files_anchored();
 
         let final_bytes = fs::metadata(&self.output_path)
             .map(|m| m.len())
@@ -1801,11 +2004,30 @@ impl PmTilesStreamingSession {
         })
     }
 
-    pub fn abort_and_cleanup_scratch(mut self) {
+    fn cleanup_scratch_files_anchored(&mut self) {
         self.blob_writer = None;
         self.ckpt_writer = None;
-        let _ = fs::remove_file(&self.blobs_path);
-        let _ = fs::remove_file(&self.ckpt_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = crate::geodata_tools::unlinkat_anchored_pub(
+                self.parent_dir_fd.as_raw_fd(),
+                &self.blobs_file_name,
+            );
+            let _ = crate::geodata_tools::unlinkat_anchored_pub(
+                self.parent_dir_fd.as_raw_fd(),
+                &self.ckpt_file_name,
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fs::remove_file(&self.blobs_path);
+            let _ = fs::remove_file(&self.ckpt_path);
+        }
+    }
+
+    pub fn abort_and_cleanup_scratch(mut self) {
+        self.cleanup_scratch_files_anchored();
     }
 }
 
@@ -3116,6 +3338,165 @@ mod tests {
         assert!(!cb_pmt.exists());
         assert!(!append_path_suffix(&cb_pmt, ".blobs.tmp").exists());
         assert!(!append_path_suffix(&cb_pmt, ".ckpt.jsonl").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r8_adversarial_pmtiles_caps_leaf_split_truncation_and_symlink_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "pmtiles_r8_adv_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tiny_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+
+        // 1. Truncated .blobs.tmp MUST preserve pre-existing .pmtiles and fail with PMTILES_SCRATCH_TRUNCATED
+        let trunc_pmt = dir.join("preserve_existing.pmtiles");
+        fs::write(&trunc_pmt, b"GOOD_EXISTING_PMTILES").unwrap();
+        let mut s_trunc = PmTilesStreamingSession::open_or_resume_with_quota(
+            &trunc_pmt,
+            "fp-trunc",
+            false,
+            1024 * 1024,
+        )
+        .unwrap();
+        s_trunc.append_tile(10, 5, 6, &tiny_png).unwrap();
+        let blobs_path = append_path_suffix(&trunc_pmt, ".blobs.tmp");
+        fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&blobs_path)
+            .unwrap();
+        let trunc_err = s_trunc
+            .finalize(
+                &PmTilesWriteMetadata {
+                    name: "TruncCheck",
+                    description: "Should fail on truncated blobs scratch",
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 10,
+                    fallback_ext: "png",
+                },
+                PMTILES_MAX_ROOT_DIR_BYTES,
+            )
+            .expect_err("truncated .blobs.tmp must fail finalize");
+        assert!(
+            trunc_err.contains("PMTILES_SCRATCH_TRUNCATED"),
+            "got: {trunc_err}"
+        );
+        assert_eq!(
+            fs::read(&trunc_pmt).unwrap(),
+            b"GOOD_EXISTING_PMTILES",
+            "existing destination .pmtiles must remain intact after truncated scratch failure"
+        );
+
+        // 2. Oversized > 8 MiB tile MUST be rejected immediately by append_tile
+        let cap_pmt = dir.join("cap_reject.pmtiles");
+        let mut s_cap = PmTilesStreamingSession::open_or_resume_with_quota(
+            &cap_pmt,
+            "fp-cap",
+            false,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let huge_tile = vec![0xAB; (MAX_PMTILES_TILE_BYTES as usize) + 1];
+        let tile_err = s_cap
+            .append_tile(10, 1, 1, &huge_tile)
+            .expect_err("> 8 MiB tile must be rejected by append_tile");
+        assert!(tile_err.contains("PMTILES_TILE_TOO_LARGE"), "{tile_err}");
+        s_cap.append_tile(10, 1, 1, &tiny_png).unwrap();
+
+        // 3. > 4 MiB uncompressed metadata MUST be rejected by finalize
+        let huge_desc = "x".repeat(MAX_PMTILES_UNCOMPRESSED_META_BYTES + 1);
+        let meta_err = s_cap
+            .finalize(
+                &PmTilesWriteMetadata {
+                    name: "MetaOverflow",
+                    description: &huge_desc,
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 10,
+                    fallback_ext: "png",
+                },
+                PMTILES_MAX_ROOT_DIR_BYTES,
+            )
+            .expect_err("> 4 MiB metadata must be rejected");
+        assert!(
+            meta_err.contains("PMTILES_METADATA_TOO_LARGE"),
+            "{meta_err}"
+        );
+
+        // 4. 65,537 non-contiguous entries MUST split into readable leaf directories
+        let leaf_pmt = dir.join("leaf_split_65537.pmtiles");
+        let mut s_leaf = PmTilesStreamingSession::open_or_resume_with_quota(
+            &leaf_pmt,
+            "fp-leaf",
+            false,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        for i in 0..65_537u32 {
+            s_leaf.append_tile(18, i * 2, 0, &tiny_png).unwrap();
+        }
+        let leaf_summary = s_leaf
+            .finalize(
+                &PmTilesWriteMetadata {
+                    name: "LeafSplit",
+                    description: "65537 alternating entries",
+                    bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+                    center_zoom: 18,
+                    fallback_ext: "png",
+                },
+                PMTILES_MAX_ROOT_DIR_BYTES,
+            )
+            .expect("65,537 entries must succeed via leaf directory splitting");
+        assert_eq!(leaf_summary.addressed_tiles_count, 65_537);
+        assert_eq!(
+            read_pmtiles_tile(&leaf_pmt, 18, 65_536 * 2, 0)
+                .unwrap()
+                .as_deref(),
+            Some(tiny_png.as_slice()),
+            "last tile in split leaf directory must be readable"
+        );
+
+        // 5. Swapped symlink parent on abort_and_cleanup_scratch must NOT delete files inside symlink target
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim_dir = dir.join("victim_dir");
+            fs::create_dir_all(&victim_dir).unwrap();
+            let victim_blobs = victim_dir.join("sym_clean.pmtiles.blobs.tmp");
+            let victim_ckpt = victim_dir.join("sym_clean.pmtiles.ckpt.jsonl");
+            fs::write(&victim_blobs, b"KEEP_VICTIM_BLOB").unwrap();
+            fs::write(&victim_ckpt, b"KEEP_VICTIM_CKPT").unwrap();
+
+            let staging_dir = dir.join("swap_stage");
+            fs::create_dir_all(&staging_dir).unwrap();
+            let sym_pmt = staging_dir.join("sym_clean.pmtiles");
+            let sess = PmTilesStreamingSession::open_or_resume_with_quota(
+                &sym_pmt,
+                "fp-sym",
+                false,
+                1024 * 1024,
+            )
+            .unwrap();
+            fs::remove_dir_all(&staging_dir).unwrap();
+            symlink(&victim_dir, &staging_dir).unwrap();
+            sess.abort_and_cleanup_scratch();
+            assert_eq!(
+                fs::read(&victim_blobs).unwrap(),
+                b"KEEP_VICTIM_BLOB",
+                "abort_and_cleanup_scratch must use anchored dir_fd and never delete via swapped symlink parent"
+            );
+            assert_eq!(
+                fs::read(&victim_ckpt).unwrap(),
+                b"KEEP_VICTIM_CKPT",
+                "abort_and_cleanup_scratch must never delete .ckpt.jsonl via swapped symlink parent"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

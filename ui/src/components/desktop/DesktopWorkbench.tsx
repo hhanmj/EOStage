@@ -4271,15 +4271,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const resolvedGeometry =
           effectiveWorkingGeometry ??
           (isGlobalNoAoiSource && resolvedAoi ? bboxToGeoJsonPolygon(resolvedAoi) : null);
-        if (!resolvedGeometry || !resolvedAoi) {
-          setSearchError(translate("mapWorkbench.desktop.aoiRequired"));
-          finishSearchBusy();
-          return false;
-        }
+        const frozenXyzAoi = frozenXyz ? frozenXyz.aoi : null;
+        const frozenXyzGeometry = frozenXyz
+          ? frozenXyz.aoiGeometry ?? bboxToGeoJsonPolygon(frozenXyz.aoi)
+          : null;
+        const effectiveXyzAoi = frozenXyzAoi ?? resolvedAoi;
+        const effectiveXyzGeometry = frozenXyzGeometry ?? resolvedGeometry;
 
         if (effectiveResourceId === "auxiliary.xyz-tiles.v1") {
+          if (!effectiveXyzAoi || !effectiveXyzGeometry) {
+            setSearchError(translate("mapWorkbench.desktop.aoiRequired"));
+            finishSearchBusy();
+            return false;
+          }
           const toolOpts = frozenXyz?.toolOptions ?? getWorkbenchToolOptions();
-          const xyzAoi = frozenXyz?.aoi ?? resolvedAoi;
+          const xyzAoi = effectiveXyzAoi;
+          const xyzGeometry = effectiveXyzGeometry;
           const xyzEndDate = frozenXyz?.endDate ?? endDate;
           const isSingleFileTileArchive =
             toolOpts.xyzTileExportFormat === "mbtiles" ||
@@ -4361,7 +4368,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             compression: toolOpts.xyzTileCompression,
             includeOverviews: toolOpts.xyzTileBuildPyramids,
             maxZoomOverride: isWayback ? toolOpts.xyzWaybackProbedMaxZoom : undefined,
-            aoiGeometry: resolvedGeometry,
+            aoiGeometry: xyzGeometry,
             clipToAoi: toolOpts.xyzTileClipToAoi,
             coordSys: toolOpts.xyzTileCoordSys,
             overlaySource: toolOpts.xyzTileOverlaySource,
@@ -4415,8 +4422,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               selectionScope: confirmProductIds.length > 1 ? "checked" : "exact_item",
               selectedProductIds: confirmProductIds,
               frozenResourceId: effectiveResourceId,
-              frozenAoiBbox: { ...resolvedAoi },
-              frozenAoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+              frozenAoiBbox: { ...xyzAoi },
+              frozenAoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
               frozenSelectedScenes: [...scenesRef.current],
               acquisition: {
                 kind: "generic_sar",
@@ -4426,7 +4433,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   frozen_xyz_snapshot: {
                     resourceId: "auxiliary.xyz-tiles.v1",
                     aoi: { ...xyzAoi },
-                    aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+                    aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
                     endDate: xyzEndDate,
                     zoomList: [...zoomList],
                     isWayback,
@@ -4496,7 +4503,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const res: any = await queryOpenGeodata({
                 dataset: "xyz_satellite_tiles",
                 bbox: [xyzAoi.west, xyzAoi.south, xyzAoi.east, xyzAoi.north],
-                aoi_geojson: toolOpts.xyzTileClipToAoi ? resolvedGeometry : undefined,
+                aoi_geojson: toolOpts.xyzTileClipToAoi ? xyzGeometry : undefined,
                 clip_to_aoi: toolOpts.xyzTileClipToAoi,
                 max_qps: requestedMaxQps,
                 resume: requestedResume,
@@ -4528,7 +4535,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const rowProvenance: FrozenXyzSnapshot = {
                   resourceId: "auxiliary.xyz-tiles.v1",
                   aoi: { ...xyzAoi },
-                  aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+                  aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
                   endDate: xyzEndDate,
                   zoomList: [...zoomList],
                   isWayback,
@@ -4582,7 +4589,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const res: any = await queryOpenGeodata({
                   dataset: "xyz_satellite_tiles",
                   bbox: [xyzAoi.west, xyzAoi.south, xyzAoi.east, xyzAoi.north],
-                  aoi_geojson: toolOpts.xyzTileClipToAoi ? resolvedGeometry : undefined,
+                  aoi_geojson: toolOpts.xyzTileClipToAoi ? xyzGeometry : undefined,
                   clip_to_aoi: toolOpts.xyzTileClipToAoi,
                   max_qps: requestedMaxQps,
                   output_crs: requestedOutputCrs,
@@ -4612,7 +4619,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   const rowProvenance: FrozenXyzSnapshot = {
                     resourceId: "auxiliary.xyz-tiles.v1",
                     aoi: { ...xyzAoi },
-                    aoiGeometry: resolvedGeometry ? structuredClone(resolvedGeometry) : null,
+                    aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
                     endDate: xyzEndDate,
                     zoomList: [zoom],
                     isWayback,
@@ -4670,8 +4677,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (lastOkRes) {
             await taskOverviewSource.refreshNow();
-            const activeCtx = isCurrentSearch() && isCurrentResultContext();
-            if (activeCtx) {
+            const preActivateCtx = isCurrentSearch() && isCurrentResultContext();
+            if (preActivateCtx) {
               const keepWaybackRows =
                 isWayback && scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"));
               if (keepWaybackRows) {
@@ -4687,18 +4694,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setRowStates(nextRows);
               }
             }
+            const postActivateResultVersion = geodataResultVersionRef.current;
+            const isPostActivateCtx = () =>
+              preActivateCtx &&
+              isCurrentSearch() &&
+              capturedSourceGen === sourceSwitchGenerationRef.current &&
+              capturedModeGen === modeSwitchGenerationRef.current &&
+              geodataResultVersionRef.current === postActivateResultVersion;
             const zoomLabel = zoomList.map((z) => `Z${z}`).join(",");
             const overlay = extractGeodataRasterOverlayFromResponse(
               lastOkRes,
               xyzAoi,
               `${zoomLabel} 卫星瓦片拼接图`,
             );
-            if (overlay && activeCtx) {
+            if (overlay && isPostActivateCtx()) {
               setGeodataRasterOverlay(overlay);
             }
             const pmtilesPath =
               typeof lastOkRes.pmtiles_path === "string" ? lastOkRes.pmtiles_path.trim() : "";
-            if (pmtilesPath && activeCtx) {
+            if (pmtilesPath && isPostActivateCtx()) {
               const pmGen = (localPmTilesGenRef.current += 1);
               try {
                 const inspectFn = getDesktopShellBridge()?.application?.inspectLocalPmTiles;
@@ -4708,8 +4722,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     info &&
                     info.archive_id &&
                     localPmTilesGenRef.current === pmGen &&
-                    isCurrentSearch() &&
-                    isCurrentResultContext()
+                    isPostActivateCtx()
                   ) {
                     setActiveLocalPmTiles(info);
                   }
@@ -4749,7 +4762,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             if (lastErr) {
               const partialFailMsg = `部分瓦片导出失败（${lastErr}）；其余已完成：${okText}`;
               lastTriggerErrorRef.current = partialFailMsg;
-              if (activeCtx) {
+              if (isPostActivateCtx()) {
                 setInlineToolResult({ ok: false, message: partialFailMsg });
                 setTaskOutcomeNotice({ tone: "danger", text: partialFailMsg });
                 setSearchError(partialFailMsg);
@@ -4760,11 +4773,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 error: lastRecordErr || translate("mapWorkbench.desktop.taskRecordSaveFailed"),
               });
               lastTriggerErrorRef.current = warnText;
-              if (activeCtx) {
+              if (isPostActivateCtx()) {
                 setInlineToolResult({ ok: false, message: warnText });
                 setTaskOutcomeNotice({ tone: "danger", text: warnText });
               }
-            } else if (activeCtx) {
+            } else if (isPostActivateCtx()) {
               setInlineToolResult({ ok: true, message: okText });
               setTaskOutcomeNotice({ tone: "neutral", text: okText });
             }
@@ -4778,6 +4791,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           finishCurrentSearchBusy();
           return Boolean(lastOkRes?.ok) && allTasksRecorded && !lastErr;
+        }
+
+        if (!resolvedGeometry || !resolvedAoi) {
+          setSearchError(translate("mapWorkbench.desktop.aoiRequired"));
+          finishSearchBusy();
+          return false;
         }
 
         if (isCurrentSearch() && isCurrentResultContext()) {

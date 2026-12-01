@@ -126,6 +126,15 @@ pub trait UnifiedApplication: Send {
     fn application_validate_extension_tool(&self, _tool_id: &str, _input: &Value) -> Option<Value> {
         None
     }
+    /// Optionally compute host-only annotations (such as validated source digests)
+    /// to bind into persisted extension approval plans and re-inject on approved execution.
+    fn application_annotate_extension_plan_step(
+        &self,
+        _tool_id: &str,
+        _host_input: &Value,
+    ) -> Result<Option<serde_json::Map<String, Value>>, Value> {
+        Ok(None)
+    }
     /// Dispatch a desktop-owned extension tool. Returns `None` if `tool_id` is not an extension tool.
     fn application_call_extension_tool(
         &self,

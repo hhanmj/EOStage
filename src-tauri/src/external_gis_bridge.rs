@@ -2191,7 +2191,8 @@ pub(crate) fn validate_algorithm_symbol(
         }
         return Ok(trimmed.to_string());
     }
-    if trimmed.contains("..")
+    if trimmed.starts_with('-')
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-' | b'/'))
@@ -2264,8 +2265,8 @@ pub(crate) fn validate_param_entries(
 fn validate_json_scalar_or_array(key: &str, value: &Value) -> Result<(), String> {
     match value {
         Value::String(s) => {
-            if s.contains('\0') {
-                return Err(format!("参数 '{key}' 包含空字符"));
+            if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+                return Err(format!("参数 '{key}' 包含非法控制字符"));
             }
             Ok(())
         }
@@ -2273,7 +2274,11 @@ fn validate_json_scalar_or_array(key: &str, value: &Value) -> Result<(), String>
         Value::Array(items) => {
             for item in items {
                 match item {
-                    Value::String(s) if !s.contains('\0') => {}
+                    Value::String(s)
+                        if !s.contains('\0') && !s.contains('\n') && !s.contains('\r') => {}
+                    Value::String(_) => {
+                        return Err(format!("数组参数 '{key}' 包含非法控制字符"));
+                    }
                     Value::Number(_) | Value::Bool(_) => {}
                     _ => return Err(format!("数组参数 '{key}' 仅支持标量值")),
                 }
@@ -2319,6 +2324,13 @@ fn verify_expected_output_exists(output_path: Option<&str>) -> Result<Option<Str
     Err(format!("外部 GIS 输出路径既非文件也非目录: {raw}"))
 }
 
+fn ensure_non_flag_cli_arg(label: &str, raw: &str) -> Result<(), String> {
+    if raw.trim().starts_with('-') {
+        return Err(format!("{label} 参数不能以 '-' 开头: {raw}"));
+    }
+    Ok(())
+}
+
 fn build_rustgis_run_command(
     cmd: &mut Command,
     alg: &str,
@@ -2343,6 +2355,7 @@ fn build_rustgis_run_command(
     if alg == "info" {
         let input =
             first_input_path.ok_or_else(|| "RustGIS 'info' 需要指定输入数据路径".to_string())?;
+        ensure_non_flag_cli_arg("input", &input)?;
         cmd.arg("info").arg(input);
         return Ok(());
     }
@@ -2356,6 +2369,8 @@ fn build_rustgis_run_command(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "RustGIS 'render' 需要指定 .png 输出路径".to_string())?;
+        ensure_non_flag_cli_arg("input", &input)?;
+        ensure_non_flag_cli_arg("out", out)?;
         cmd.arg("render").arg(input).arg(out);
         for flag in ["basemap", "tiles", "width", "height", "dpi", "worldview"] {
             if let Some(val) = request.params.get(flag) {
@@ -2366,6 +2381,7 @@ fn build_rustgis_run_command(
                     _ => continue,
                 };
                 if !s.is_empty() {
+                    ensure_non_flag_cli_arg(flag, &s)?;
                     cmd.arg(format!("--{flag}")).arg(s);
                 }
             }
@@ -2381,6 +2397,7 @@ fn build_rustgis_run_command(
         if trimmed.is_empty() {
             continue;
         }
+        ensure_non_flag_cli_arg("input_path", trimmed)?;
         let path = Path::new(trimmed);
         let is_rgis = path
             .extension()
@@ -2406,7 +2423,9 @@ fn build_rustgis_run_command(
         params_obj.insert(k.trim().to_string(), v.clone());
     }
     if let Some(Value::String(input_val)) = params_obj.get("input").cloned() {
-        let input_path = Path::new(input_val.trim());
+        let trimmed_input = input_val.trim();
+        ensure_non_flag_cli_arg("params.input", trimmed_input)?;
+        let input_path = Path::new(trimmed_input);
         if input_path.is_file() {
             if !loaded_data_paths.iter().any(|p| p == input_path) {
                 cmd.arg("--data").arg(input_path);
@@ -2439,6 +2458,7 @@ fn build_rustgis_run_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        ensure_non_flag_cli_arg("output_path", out)?;
         let ext = Path::new(out)
             .extension()
             .and_then(|e| e.to_str())
@@ -5003,5 +5023,62 @@ exit 2
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_r8_external_gis_bridge_rejects_flag_injection_and_newlines() {
+        assert!(validate_algorithm_symbol("qgis", Some("--eval")).is_err());
+        assert!(validate_algorithm_symbol("rustgis", Some("-x")).is_err());
+
+        let mut newline_params = BTreeMap::new();
+        newline_params.insert("expr".to_string(), Value::String("1+1\nrm -rf".to_string()));
+        assert!(validate_param_entries(&newline_params, false).is_err());
+
+        let mut cr_array_params = BTreeMap::new();
+        cr_array_params.insert(
+            "layers".to_string(),
+            Value::Array(vec![Value::String("a\rb".to_string())]),
+        );
+        assert!(validate_param_entries(&cr_array_params, false).is_err());
+
+        let info_req = ExternalGisExecuteRequest {
+            toolchain: "rustgis".to_string(),
+            action: "run_algorithm".to_string(),
+            algorithm: Some("info".to_string()),
+            conda_env: None,
+            input_paths: vec!["--help".to_string()],
+            output_path: None,
+            params: BTreeMap::new(),
+            open_gui: false,
+            timeout_seconds: Some(10),
+        };
+        let mut cmd = Command::new("rustgis");
+        assert!(build_rustgis_run_command(&mut cmd, "info", &info_req).is_err());
+
+        let render_req = ExternalGisExecuteRequest {
+            toolchain: "rustgis".to_string(),
+            action: "run_algorithm".to_string(),
+            algorithm: Some("render".to_string()),
+            conda_env: None,
+            input_paths: vec!["ok.tif".to_string()],
+            output_path: Some("--out.png".to_string()),
+            params: BTreeMap::new(),
+            open_gui: false,
+            timeout_seconds: Some(10),
+        };
+        assert!(build_rustgis_run_command(&mut cmd, "render", &render_req).is_err());
+
+        let run_req = ExternalGisExecuteRequest {
+            toolchain: "rustgis".to_string(),
+            action: "run_algorithm".to_string(),
+            algorithm: Some("vector.buffer".to_string()),
+            conda_env: None,
+            input_paths: vec!["--flag-file.geojson".to_string()],
+            output_path: Some("out.geojson".to_string()),
+            params: BTreeMap::new(),
+            open_gui: false,
+            timeout_seconds: Some(10),
+        };
+        assert!(build_rustgis_run_command(&mut cmd, "vector.buffer", &run_req).is_err());
     }
 }

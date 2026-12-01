@@ -3351,3 +3351,497 @@ test("R7 Minor 6: task_recorded=true with empty task_id triggers failure notice 
     window.location.hash = "";
   }
 });
+
+test("R8 UI: XYZ frozen aoiGeometry works after live AOI clear, attaches PMTiles after activateNonBatchSceneList, and suppresses stale post-await notices", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const xyzResourceId = "auxiliary.xyz-tiles.v1";
+  const s1ResourceId = "science.sentinel-1.standard.v1";
+  const alphaGeometry = {
+    type: "Polygon" as const,
+    coordinates: [
+      [
+        [117.1, 31.7],
+        [117.2, 31.7],
+        [117.2, 31.8],
+        [117.1, 31.8],
+        [117.1, 31.7],
+      ],
+    ],
+  };
+
+  let callCount = 0;
+  const capturedXyzReqs: Record<string, unknown>[] = [];
+  const inspectCalls: string[] = [];
+  let resolveSecondInspect: ((v: any) => void) | null = null;
+  let workingCleared = false;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () =>
+        workingCleared
+          ? { source_kind: "none" as const, geometry: null, bbox: null, crs: "EPSG:4326", display_name: null }
+          : {
+              source_kind: "drawn" as const,
+              geometry: alphaGeometry,
+              bbox: { west: 117.1, south: 31.7, east: 117.2, north: 31.8 },
+              crs: "EPSG:4326",
+              display_name: "AOI-XYZ-Alpha",
+            },
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/xyz_pmt_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      clearWorkingAoi: async () => {
+        workingCleared = true;
+        return { ok: true, state: "none", source_kind: "none", geometry: null, bbox: null, crs: "EPSG:4326", display_name: null } as never;
+      },
+      inspectLocalPmTiles: async (pmPath: string) => {
+        inspectCalls.push(pmPath);
+        if (pmPath.endsWith("archive_2.pmtiles")) {
+          return await new Promise((resolve) => {
+            resolveSecondInspect = resolve;
+          });
+        }
+        return {
+          archive_id: "pmt_alpha_1",
+          path: pmPath,
+          name: "Alpha Archive",
+          format: "png",
+          content_type: "image/png",
+          min_zoom: 12,
+          max_zoom: 12,
+          bounds: [117.1, 31.7, 117.2, 31.8],
+          center: [117.15, 31.75, 12],
+          addressed_tiles_count: 1,
+          bytes: 512,
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: xyzResourceId,
+            group_id: "auxiliary",
+            display_name_zh: "在线卫星底图瓦片下载",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+          {
+            resource_id: s1ResourceId,
+            group_id: "sentinel1",
+            display_name_zh: "Sentinel-1 C波段 SAR",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "xyz_satellite_tiles") {
+          callCount += 1;
+          capturedXyzReqs.push(req);
+          const idx = callCount;
+          return {
+            ok: true,
+            dataset: "xyz_satellite_tiles",
+            task_recorded: true,
+            task_id: `task-xyz-${idx}`,
+            tile_count: 1,
+            output_dir: "/opt/eostage_test/xyz_pmt_out",
+            pmtiles_path: `/opt/eostage_test/xyz_pmt_out/archive_${idx}.pmtiles`,
+            items: [
+              {
+                id: "xyz_alpha",
+                title: `XYZ Alpha #${idx}`,
+                bbox: [117.1, 31.7, 117.2, 31.8],
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "pmtiles",
+      xyzTileStitchMosaic: false,
+      xyzTileClipToAoi: true,
+      xyzTileZoom: 12,
+      xyzTileZooms: [12],
+      xyzTileOutputDir: "/opt/eostage_test/xyz_pmt_out",
+      openGeodataOutputDir: "/opt/eostage_test/xyz_pmt_out",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${xyzResourceId}"])`);
+      assert.ok(el, "XYZ source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: xyzResourceId } });
+    });
+
+    await waitFor(() => {
+      assert.ok(
+        view.container.textContent?.includes("AOI-XYZ-Alpha"),
+        "AOI-XYZ-Alpha must load before initial XYZ run",
+      );
+    });
+
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+
+    const confirmBtn1 = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "XYZ confirm download button must exist after clicking searchBtn");
+      return match as HTMLButtonElement;
+    });
+
+    // Clear live AOI while DownloadDestinationConfirmation is open with frozen XYZ snapshot
+    const clearBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        'button[aria-label="删除所有图层"], button[title="删除所有图层"]',
+      );
+      assert.ok(btn, "map clear layers button must exist");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(clearBtn);
+    });
+    await waitFor(() => {
+      assert.equal(workingCleared, true, "clearWorkingAoi must complete before confirming frozen download");
+    });
+
+    await act(async () => {
+      fireEvent.click(confirmBtn1);
+    });
+
+    // 1. Confirmed XYZ download after live AOI clear MUST use frozen alphaGeometry & attach PMTiles after activateNonBatchSceneList
+    await waitFor(() => {
+      assert.equal(
+        capturedXyzReqs.length,
+        1,
+        "confirmed XYZ download after live AOI clear must execute with frozen snapshot",
+      );
+      assert.ok(
+        inspectCalls.includes("/opt/eostage_test/xyz_pmt_out/archive_1.pmtiles"),
+        `expected archive_1 inspect call, got: ${JSON.stringify(inspectCalls)}`,
+      );
+      const closeBtn = view.container.querySelector('[data-testid="local-pmtiles-close"]');
+      assert.ok(closeBtn !== null, "local PMTiles HUD close control must mount after activateNonBatchSceneList");
+    });
+    assert.deepEqual(
+      capturedXyzReqs[0].aoi_geojson,
+      alphaGeometry,
+      "confirmed XYZ download after live AOI clear MUST carry frozen alphaGeometry",
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});
+
+test("R8 UI: XYZ PMTiles suppresses stale post-await attach and notices after source switch", async () => {
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const xyzResourceId = "auxiliary.xyz-tiles.v1";
+  const s1ResourceId = "science.sentinel-1.standard.v1";
+  const alphaGeometry = {
+    type: "Polygon" as const,
+    coordinates: [
+      [
+        [117.1, 31.7],
+        [117.2, 31.7],
+        [117.2, 31.8],
+        [117.1, 31.8],
+        [117.1, 31.7],
+      ],
+    ],
+  };
+
+  let resolveSecondInspect: ((v: any) => void) | null = null;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: alphaGeometry,
+        bbox: { west: 117.1, south: 31.7, east: 117.2, north: 31.8 },
+        crs: "EPSG:4326",
+        display_name: "AOI-XYZ-Stale",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/xyz_pmt_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      inspectLocalPmTiles: async () => {
+        return await new Promise((resolve) => {
+          resolveSecondInspect = resolve;
+        });
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: xyzResourceId,
+            group_id: "auxiliary",
+            display_name_zh: "在线卫星底图瓦片下载",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+          {
+            resource_id: s1ResourceId,
+            group_id: "sentinel1",
+            display_name_zh: "Sentinel-1 C波段 SAR",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "xyz_satellite_tiles") {
+          return {
+            ok: true,
+            dataset: "xyz_satellite_tiles",
+            task_recorded: true,
+            task_id: "task-xyz-stale-2",
+            tile_count: 1,
+            output_dir: "/opt/eostage_test/xyz_pmt_out",
+            pmtiles_path: "/opt/eostage_test/xyz_pmt_out/archive_2.pmtiles",
+            items: [{ id: "xyz_stale", title: "XYZ Stale", bbox: [117.1, 31.7, 117.2, 31.8] }],
+          };
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "pmtiles",
+      xyzTileStitchMosaic: false,
+      xyzTileClipToAoi: true,
+      xyzTileZoom: 12,
+      xyzTileZooms: [12],
+      xyzTileOutputDir: "/opt/eostage_test/xyz_pmt_out",
+      openGeodataOutputDir: "/opt/eostage_test/xyz_pmt_out",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${xyzResourceId}"])`);
+      assert.ok(el, "XYZ source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: xyzResourceId } });
+    });
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("AOI-XYZ-Stale"));
+    });
+
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "confirm download button must exist");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    await waitFor(() => {
+      assert.ok(resolveSecondInspect !== null, "archive_2 inspectLocalPmTiles must be in-flight");
+    });
+
+    // Switch source while inspectLocalPmTiles is in flight
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: s1ResourceId } });
+    });
+    await act(async () => {
+      resolveSecondInspect?.({
+        archive_id: "pmt_stale_2",
+        path: "/opt/eostage_test/xyz_pmt_out/archive_2.pmtiles",
+        name: "Stale Archive 2",
+        format: "png",
+        content_type: "image/png",
+        min_zoom: 12,
+        max_zoom: 12,
+        bounds: [117.1, 31.7, 117.2, 31.8],
+        center: [117.15, 31.75, 12],
+        addressed_tiles_count: 1,
+        bytes: 512,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    assert.ok(
+      view.container.querySelector('[data-testid="local-pmtiles-close"]') === null,
+      "stale PMTiles HUD close control must NOT mount after source switch",
+    );
+    const workbenchText = view.getByTestId("manual-workbench").textContent || "";
+    assert.equal(
+      workbenchText.includes("archive_2.pmtiles"),
+      false,
+      `stale post-await archive_2 notice must be suppressed after source switch: ${workbenchText}`,
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});

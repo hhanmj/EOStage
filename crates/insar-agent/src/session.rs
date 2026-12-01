@@ -3677,11 +3677,22 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                             | "nbr"
                             | "band_math"
                     );
+                    let has_clip_geojson = args.get("clip_geojson").is_some_and(|v| {
+                        !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+                    });
+                    if has_sources && op_supported && has_clip_geojson {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "TOOL_ARGS_INVALID",
+                            "error": "GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON: 栅格局部处理不支持 clip_geojson，请改用 crop_bbox",
+                        }));
+                    }
                     let has_invalid_crop_bbox = args
                         .get("crop_bbox")
                         .filter(|v| !v.is_null())
                         .is_some_and(|v| !v.as_array().is_some_and(|a| is_valid_geo_bbox_array(a)));
-                    let op_args_ok = if has_invalid_crop_bbox {
+                    let op_args_ok = if has_invalid_crop_bbox || has_clip_geojson {
                         false
                     } else {
                         match op.as_str() {
@@ -3689,16 +3700,10 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                                 .get("target_crs")
                                 .and_then(Value::as_str)
                                 .is_some_and(|s| !s.trim().is_empty()),
-                            "clip" => {
-                                let has_bbox = args
-                                    .get("crop_bbox")
-                                    .and_then(Value::as_array)
-                                    .is_some_and(|a| is_valid_geo_bbox_array(a));
-                                let has_geojson = args
-                                    .get("clip_geojson")
-                                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-                                has_bbox || has_geojson
-                            }
+                            "clip" => args
+                                .get("crop_bbox")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| is_valid_geo_bbox_array(a)),
                             _ => true,
                         }
                     };
@@ -4175,6 +4180,14 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
             None
         }
         "geo_vector_prepare" => {
+            if args.get("_eostage_validated_source_sha256").is_some() {
+                return Some(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "code": "TOOL_ARGS_INVALID",
+                    "error": "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段",
+                }));
+            }
             if let Some(job_id) = args
                 .get("job_id")
                 .and_then(Value::as_str)
@@ -5491,6 +5504,7 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
     if let Some(obj) = host_ext_args.as_object_mut() {
         obj.remove("_resolved_host_input_path");
         obj.remove("_eostage_approval_plan_id");
+        obj.remove("_eostage_validated_source_sha256");
     }
     if tool_name == "geo_vector_prepare" {
         let wants_message_file = host_ext_args
@@ -6087,10 +6101,41 @@ where
         }
         let mut host_ext_args =
             prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
-        let persist_auto_extension_approval = |mode: PermissionMode| -> Result<String, Value> {
+        let persist_auto_extension_approval = |mode: PermissionMode,
+                                               base_host_args: &Value|
+         -> Result<(String, Value), Value> {
             static EXT_AUTO_PLAN_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = EXT_AUTO_PLAN_SEQ.fetch_add(1, Ordering::Relaxed);
             let ext_plan_id = format!("ext-{}-{seq}", self.run_id);
+            let mut bound_host_args = base_host_args.clone();
+            let host_annotations = match self
+                .host
+                .service
+                .application_annotate_extension_plan_step(&call.name, &bound_host_args)
+            {
+                Ok(ann) => ann,
+                Err(err) => {
+                    self.note_failure();
+                    let mut writer = lock(&self.writer);
+                    self.host.record_denial(
+                        &mut writer,
+                        &json!({
+                            "tool_id": call.name,
+                            "code": "TOOL_ARGS_INVALID",
+                            "error": err.get("error").cloned().unwrap_or(Value::Null),
+                        }),
+                    );
+                    round("failed", true, Some(&err));
+                    return Err(err);
+                }
+            };
+            if let Some(ref ann) = host_annotations {
+                if let Some(obj) = bound_host_args.as_object_mut() {
+                    for (k, v) in ann {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
             let source_label = ext_args
                 .get("dataset")
                 .or_else(|| ext_args.get("asset_id"))
@@ -6121,7 +6166,7 @@ where
                 "output_dir": "default",
             });
             let safe_input = run::safe_value(&ext_args).unwrap_or_else(|_| json!({}));
-            let host_input_sha256 = crate::executor::extension_input_sha256(&host_ext_args)
+            let host_input_sha256 = crate::executor::extension_input_sha256(&bound_host_args)
                 .map_err(|_| {
                     json!({
                         "ok": false,
@@ -6132,12 +6177,16 @@ where
                         "message_zh": "无法为当前扩展工具参数生成审批摘要，已拒绝执行。",
                     })
                 })?;
+            let mut auto_step = json!({
+                "tool_id": call.name,
+                "input": safe_input,
+                "input_sha256": host_input_sha256,
+            });
+            if let Some(ann) = host_annotations {
+                auto_step["host_annotations"] = Value::Object(ann);
+            }
             let intent = json!({
-                "steps": [{
-                    "tool_id": call.name,
-                    "input": safe_input,
-                    "input_sha256": host_input_sha256,
-                }],
+                "steps": [auto_step],
                 "card_snapshot": snapshot,
             });
             let persist_res: Result<(String, String), HostError> = (|| {
@@ -6209,7 +6258,7 @@ where
                         "approval",
                         approval_payload,
                     );
-                    Ok(plan_id)
+                    Ok((plan_id, bound_host_args))
                 }
                 Err(err) => {
                     self.note_failure();
@@ -6403,9 +6452,10 @@ where
             if let Some(invalid_err) = validate_ext_args_or_fail() {
                 return Ok(invalid_err);
             }
-            match persist_auto_extension_approval(mode) {
-                Ok(plan_id) => {
+            match persist_auto_extension_approval(mode, &host_ext_args) {
+                Ok((plan_id, bound_args)) => {
                     approved_plan_id = Some(plan_id);
+                    host_ext_args = bound_args;
                 }
                 Err(denied) => {
                     return Ok(denied);
@@ -10433,6 +10483,7 @@ where
                 None
             };
             let mut step_input_sha256: Option<String> = None;
+            let mut step_host_annotations: Option<serde_json::Map<String, Value>> = None;
             if is_ext_gis {
                 if local_execution_has_unverified_output_override(&input)
                     || geo_vector_has_unverified_dir_override(tool_id, &input)
@@ -10440,7 +10491,8 @@ where
                     return Err(refuse("input_invalid")
                         .detail("unverified local output override keys are forbidden"));
                 }
-                let host_ext_input = prepare_host_extension_args(tool_id, &input, &local.user_text);
+                let mut host_ext_input =
+                    prepare_host_extension_args(tool_id, &input, &local.user_text);
                 if let Some(err) = validate_extension_tool_args_before_approval(tool_id, &input)
                     .or_else(|| {
                         self.service
@@ -10453,6 +10505,27 @@ where
                         .unwrap_or("extension tool input invalid");
                     return Err(refuse("input_invalid").detail(detail));
                 }
+                let host_annotations = match self
+                    .service
+                    .application_annotate_extension_plan_step(tool_id, &host_ext_input)
+                {
+                    Ok(ann) => ann,
+                    Err(err) => {
+                        let detail = err
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("extension tool host binding invalid");
+                        return Err(refuse("input_invalid").detail(detail));
+                    }
+                };
+                if let Some(ref ann) = host_annotations {
+                    if let Some(obj) = host_ext_input.as_object_mut() {
+                        for (k, v) in ann {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                step_host_annotations = host_annotations;
                 let sha = executor::extension_input_sha256(&host_ext_input)
                     .map_err(|_| refuse("input_invalid").detail("extension input digest error"))?;
                 step_input_sha256 = Some(sha);
@@ -10498,6 +10571,9 @@ where
             let mut frozen_step = json!({"tool_id": tool_id, "input": input, "label_zh": label});
             if let Some(sha) = step_input_sha256 {
                 frozen_step["input_sha256"] = json!(sha);
+            }
+            if let Some(ann) = step_host_annotations {
+                frozen_step["host_annotations"] = Value::Object(ann);
             }
             if tool_confirmation == "plan_confirm" {
                 frozen_step["event_id"] = json!(key);
@@ -11712,6 +11788,13 @@ where
                             &parked.state.local.user_text,
                         );
                         if let Some(obj) = exec_input.as_object_mut() {
+                            if let Some(ann) =
+                                step.get("host_annotations").and_then(Value::as_object)
+                            {
+                                for (k, v) in ann {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                            }
                             obj.insert(
                                 "_eostage_approval_plan_id".to_owned(),
                                 Value::String(plan_id.clone()),

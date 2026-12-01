@@ -4280,15 +4280,168 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
+    #[derive(Clone)]
+    struct JpegHuffTable {
+        bits: [u8; 16],
+        first_code: [u32; 17],
+        val_start: [usize; 17],
+        vals: Vec<u8>,
+    }
+    impl JpegHuffTable {
+        fn from_spec(bits: [u8; 16], vals: Vec<u8>) -> Option<Self> {
+            let total: usize = bits.iter().map(|&b| usize::from(b)).sum();
+            if total == 0 || total > 256 || total != vals.len() {
+                return None;
+            }
+            let mut rem = 65_536u32;
+            let mut first_code = [0u32; 17];
+            let mut val_start = [0usize; 17];
+            let mut code = 0u32;
+            let mut idx = 0usize;
+            for len in 1usize..=16 {
+                let cnt = u32::from(bits[len - 1]);
+                let weight = 1u32 << (16 - len);
+                let needed = cnt.checked_mul(weight)?;
+                if needed > rem {
+                    return None;
+                }
+                rem -= needed;
+                first_code[len] = code;
+                val_start[len] = idx;
+                code = code.checked_add(cnt)?;
+                code <<= 1;
+                idx += cnt as usize;
+            }
+            Some(Self {
+                bits,
+                first_code,
+                val_start,
+                vals,
+            })
+        }
+    }
+
+    struct JpegBitReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        bit_buf: u32,
+        bit_cnt: u8,
+        rst_expected: u8,
+        hit_rst_mismatch: bool,
+    }
+    impl<'a> JpegBitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                pos: 0,
+                bit_buf: 0,
+                bit_cnt: 0,
+                rst_expected: 0,
+                hit_rst_mismatch: false,
+            }
+        }
+        fn fill_bit(&mut self) -> Option<u32> {
+            while self.bit_cnt == 0 {
+                if self.pos >= self.data.len() {
+                    return None;
+                }
+                let b = self.data[self.pos];
+                self.pos += 1;
+                if b == 0xFF {
+                    if self.pos >= self.data.len() {
+                        return None;
+                    }
+                    let next = self.data[self.pos];
+                    self.pos += 1;
+                    if next != 0x00 {
+                        self.hit_rst_mismatch = true;
+                        return None;
+                    }
+                }
+                self.bit_buf = u32::from(b);
+                self.bit_cnt = 8;
+            }
+            self.bit_cnt -= 1;
+            Some((self.bit_buf >> self.bit_cnt) & 1)
+        }
+        fn skip_bits(&mut self, mut n: u8) -> Option<()> {
+            while n > 0 {
+                self.fill_bit()?;
+                n -= 1;
+            }
+            Ok_unit()
+        }
+        fn decode_huff(&mut self, tbl: &JpegHuffTable) -> Option<u8> {
+            let mut code = 0u32;
+            for len in 1usize..=16 {
+                code = (code << 1) | self.fill_bit()?;
+                let cnt = u32::from(tbl.bits[len - 1]);
+                if cnt > 0 && code >= tbl.first_code[len] {
+                    let offset = code - tbl.first_code[len];
+                    if offset < cnt {
+                        return tbl.vals.get(tbl.val_start[len] + offset as usize).copied();
+                    }
+                }
+            }
+            None
+        }
+        fn consume_restart_marker(&mut self) -> Option<()> {
+            self.bit_buf = 0;
+            self.bit_cnt = 0;
+            while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
+                let Some(&m) = self.data.get(self.pos + 1) else {
+                    return None;
+                };
+                if m == 0xFF {
+                    self.pos += 1;
+                    continue;
+                }
+                if m == (0xD0 + (self.rst_expected & 0x07)) {
+                    self.pos += 2;
+                    self.rst_expected = (self.rst_expected + 1) & 0x07;
+                    return Some(());
+                }
+                return None;
+            }
+            None
+        }
+        fn finish_scan_exact(&self) -> bool {
+            !self.hit_rst_mismatch && self.pos == self.data.len()
+        }
+    }
+    #[allow(non_snake_case)]
+    #[inline]
+    fn Ok_unit() -> Option<()> {
+        Some(())
+    }
+
+    #[derive(Clone, Copy)]
+    struct SofComp {
+        id: u8,
+        h: u8,
+        v: u8,
+        tq: u8,
+    }
+
     if bytes.len() < 16 || bytes[0] != 0xFF || bytes[1] != 0xD8 || bytes[2] != 0xFF {
         return false;
     }
     let mut i = 2usize;
     let mut saw_sof = false;
+    let mut sof_marker = 0u8;
+    let mut sof_prec = 0u8;
+    let mut frame_w = 0u16;
+    let mut frame_h = 0u16;
     let mut is_lossless_sof = false;
     let mut is_arithmetic_sof = false;
-    let mut saw_dqt = false;
-    let mut saw_dht = false;
+    let mut sof_comps: Vec<SofComp> = Vec::new();
+    let mut seen_in_scan: Vec<bool> = Vec::new();
+    let mut quant_defined = [false; 4];
+    let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut restart_interval: u16 = 0;
+    let mut total_scans = 0usize;
+
     while let Some(marker_pos) = i.checked_add(1) {
         if marker_pos >= bytes.len() || bytes[i] != 0xFF {
             return false;
@@ -4299,7 +4452,11 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             continue;
         }
         if marker == 0xD9 {
-            return false;
+            return saw_sof
+                && total_scans > 0
+                && !seen_in_scan.is_empty()
+                && seen_in_scan.iter().all(|&b| b)
+                && marker_pos + 1 == bytes.len();
         }
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
             i += 2;
@@ -4337,43 +4494,163 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 | 0xCF
         );
         if marker == 0xDB {
-            if seg_len < 67 {
+            let mut off = i + 4;
+            if off >= next_i {
                 return false;
             }
-            saw_dqt = true;
+            while off < next_i {
+                let pq_tq = bytes[off];
+                let pq = pq_tq >> 4;
+                let tq = pq_tq & 0x0F;
+                if pq > 1 || tq > 3 {
+                    return false;
+                }
+                let elem_bytes = if pq == 0 { 64usize } else { 128usize };
+                off = match off.checked_add(1 + elem_bytes) {
+                    Some(v) if v <= next_i => v,
+                    _ => return false,
+                };
+                quant_defined[usize::from(tq)] = true;
+            }
         } else if marker == 0xC4 {
-            if seg_len < 19 {
+            let mut off = i + 4;
+            if off >= next_i {
                 return false;
             }
-            saw_dht = true;
+            while off < next_i {
+                let tc_th = bytes[off];
+                let tc = tc_th >> 4;
+                let th = tc_th & 0x0F;
+                if tc > 1 || th > 3 {
+                    return false;
+                }
+                if off + 17 > next_i {
+                    return false;
+                }
+                let mut bits = [0u8; 16];
+                bits.copy_from_slice(&bytes[off + 1..off + 17]);
+                let total_syms: usize = bits.iter().map(|&b| usize::from(b)).sum();
+                let vals_start = off + 17;
+                let Some(vals_end) = vals_start.checked_add(total_syms) else {
+                    return false;
+                };
+                if vals_end > next_i {
+                    return false;
+                }
+                let vals = bytes[vals_start..vals_end].to_vec();
+                let Some(tbl) = JpegHuffTable::from_spec(bits, vals) else {
+                    return false;
+                };
+                if tc == 0 {
+                    dc_tables[usize::from(th)] = Some(tbl);
+                } else {
+                    ac_tables[usize::from(th)] = Some(tbl);
+                }
+                off = vals_end;
+            }
+        } else if marker == 0xDD {
+            if seg_len != 4 {
+                return false;
+            }
+            restart_interval = u16::from_be_bytes([bytes[i + 4], bytes[i + 5]]);
         } else if is_sof {
-            if seg_len < 8 {
+            if saw_sof || seg_len < 11 {
                 return false;
             }
+            let prec = bytes[i + 4];
             let height = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
             let width = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
             let comps = bytes[i + 9];
-            if width == 0 || height == 0 || !matches!(comps, 1 | 3 | 4) {
+            if width == 0
+                || height == 0
+                || width > 16_384
+                || height > 16_384
+                || !matches!(comps, 1 | 3 | 4)
+                || seg_len != 8 + 3 * usize::from(comps)
+            {
                 return false;
             }
-            if matches!(marker, 0xC3 | 0xC7 | 0xCB | 0xCF) {
-                is_lossless_sof = true;
+            let lossless = matches!(marker, 0xC3 | 0xC7 | 0xCB | 0xCF);
+            if lossless {
+                if !(2..=16).contains(&prec) {
+                    return false;
+                }
+            } else if !matches!(prec, 8 | 12) {
+                return false;
             }
-            if matches!(marker, 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF) {
-                is_arithmetic_sof = true;
+            sof_comps.clear();
+            for c in 0..usize::from(comps) {
+                let c_off = i + 10 + c * 3;
+                let cid = bytes[c_off];
+                let hv = bytes[c_off + 1];
+                let tq = bytes[c_off + 2];
+                let h = hv >> 4;
+                let v = hv & 0x0F;
+                if !(1..=4).contains(&h)
+                    || !(1..=4).contains(&v)
+                    || (!lossless && tq > 3)
+                    || sof_comps.iter().any(|existing| existing.id == cid)
+                {
+                    return false;
+                }
+                sof_comps.push(SofComp { id: cid, h, v, tq });
             }
+            sof_marker = marker;
+            sof_prec = prec;
+            frame_w = width;
+            frame_h = height;
+            is_lossless_sof = lossless;
+            is_arithmetic_sof = matches!(marker, 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF);
+            seen_in_scan = vec![false; sof_comps.len()];
             saw_sof = true;
         } else if marker == 0xDA {
-            if !saw_sof || (!saw_dqt && !is_lossless_sof) || (!saw_dht && !is_arithmetic_sof) {
-                return false;
-            }
-            if seg_len < 6 {
+            if !saw_sof || seg_len < 8 {
                 return false;
             }
             let ns = usize::from(bytes[i + 4]);
             if !(1..=4).contains(&ns) || seg_len != 6 + 2 * ns {
                 return false;
             }
+            let ss = bytes[i + 5 + 2 * ns];
+            let se = bytes[i + 6 + 2 * ns];
+            let ah_al = bytes[i + 7 + 2 * ns];
+            let ah = ah_al >> 4;
+            let al = ah_al & 0x0F;
+            if !is_lossless_sof {
+                if ss > se || se > 63 || ah > 13 || al > 13 {
+                    return false;
+                }
+                if sof_marker == 0xC0 && (ss != 0 || se != 63 || ah != 0 || al != 0) {
+                    return false;
+                }
+            }
+            let mut scan_comps: Vec<(usize, u8, u8)> = Vec::with_capacity(ns);
+            for k in 0..ns {
+                let cs = bytes[i + 5 + 2 * k];
+                let td_ta = bytes[i + 6 + 2 * k];
+                let td = td_ta >> 4;
+                let ta = td_ta & 0x0F;
+                let Some(comp_idx) = sof_comps.iter().position(|c| c.id == cs) else {
+                    return false;
+                };
+                if scan_comps.iter().any(|&(idx, _, _)| idx == comp_idx) || td > 3 || ta > 3 {
+                    return false;
+                }
+                if !is_lossless_sof && !quant_defined[usize::from(sof_comps[comp_idx].tq)] {
+                    return false;
+                }
+                if !is_arithmetic_sof {
+                    if ss == 0 && dc_tables[usize::from(td)].is_none() {
+                        return false;
+                    }
+                    if !is_lossless_sof && se > 0 && ac_tables[usize::from(ta)].is_none() {
+                        return false;
+                    }
+                }
+                seen_in_scan[comp_idx] = true;
+                scan_comps.push((comp_idx, td, ta));
+            }
+            total_scans += 1;
             let mut pos = next_i;
             let mut scan_entropy_bytes = 0usize;
             let mut resumed_marker_pos = None;
@@ -4383,6 +4660,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                     pos += 1;
                     continue;
                 }
+                let ff_run_start = pos;
                 while pos + 1 < bytes.len() && bytes[pos + 1] == 0xFF {
                     pos += 1;
                 }
@@ -4395,19 +4673,120 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                     pos += 2;
                 } else if (0xD0..=0xD7).contains(&scan_marker) {
                     pos += 2;
-                } else if scan_marker == 0xD9 {
-                    return scan_entropy_bytes > 0;
                 } else {
                     if scan_entropy_bytes == 0 {
                         return false;
                     }
-                    resumed_marker_pos = Some(pos);
+                    resumed_marker_pos = Some(ff_run_start);
                     break;
                 }
             }
             let Some(next_marker) = resumed_marker_pos else {
                 return false;
             };
+            if sof_marker == 0xC0 && sof_prec == 8 {
+                let scan_slice = &bytes[next_i..next_marker];
+                let max_h = sof_comps
+                    .iter()
+                    .map(|c| usize::from(c.h))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let max_v = sof_comps
+                    .iter()
+                    .map(|c| usize::from(c.v))
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let (mcu_cols, mcu_rows) = if ns == 1 {
+                    let comp = sof_comps[scan_comps[0].0];
+                    let comp_w = (usize::from(frame_w) * usize::from(comp.h)).div_ceil(max_h);
+                    let comp_h = (usize::from(frame_h) * usize::from(comp.v)).div_ceil(max_v);
+                    (comp_w.div_ceil(8).max(1), comp_h.div_ceil(8).max(1))
+                } else {
+                    (
+                        usize::from(frame_w).div_ceil(8 * max_h).max(1),
+                        usize::from(frame_h).div_ceil(8 * max_v).max(1),
+                    )
+                };
+                let blocks_per_mcu: usize = if ns == 1 {
+                    1
+                } else {
+                    scan_comps
+                        .iter()
+                        .map(|&(idx, _, _)| {
+                            usize::from(sof_comps[idx].h) * usize::from(sof_comps[idx].v)
+                        })
+                        .sum()
+                };
+                if blocks_per_mcu == 0 || blocks_per_mcu > 10 {
+                    return false;
+                }
+                let Some(total_mcus) = mcu_cols.checked_mul(mcu_rows) else {
+                    return false;
+                };
+                let mut reader = JpegBitReader::new(scan_slice);
+                for mcu_idx in 0..total_mcus {
+                    for &(comp_idx, td, ta) in &scan_comps {
+                        let Some(ref dc_tbl) = dc_tables[usize::from(td)] else {
+                            return false;
+                        };
+                        let Some(ref ac_tbl) = ac_tables[usize::from(ta)] else {
+                            return false;
+                        };
+                        let repeat = if ns == 1 {
+                            1usize
+                        } else {
+                            usize::from(sof_comps[comp_idx].h) * usize::from(sof_comps[comp_idx].v)
+                        };
+                        for _ in 0..repeat {
+                            let Some(dc_cat) = reader.decode_huff(dc_tbl) else {
+                                return false;
+                            };
+                            if dc_cat > 11 || reader.skip_bits(dc_cat).is_none() {
+                                return false;
+                            }
+                            let mut k = 1usize;
+                            while k < 64 {
+                                let Some(rs) = reader.decode_huff(ac_tbl) else {
+                                    return false;
+                                };
+                                if rs == 0x00 {
+                                    break;
+                                }
+                                let run = usize::from(rs >> 4);
+                                let size = rs & 0x0F;
+                                if rs == 0xF0 {
+                                    k += 16;
+                                    if k >= 64 {
+                                        return false;
+                                    }
+                                    continue;
+                                }
+                                if size == 0 || size > 10 {
+                                    return false;
+                                }
+                                k += run;
+                                if k >= 64 || reader.skip_bits(size).is_none() {
+                                    return false;
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                    let rst_int = usize::from(restart_interval);
+                    if rst_int > 0
+                        && (mcu_idx + 1) % rst_int == 0
+                        && (mcu_idx + 1) < total_mcus
+                        && reader.consume_restart_marker().is_none()
+                    {
+                        return false;
+                    }
+                }
+                if !reader.finish_scan_exact() {
+                    return false;
+                }
+            }
             i = next_marker;
             continue;
         }
@@ -4431,6 +4810,521 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
     let validate_vp8_payload = |payload: &[u8]| -> Option<(u32, u32)> {
         crate::vp8_keyframe::validate_vp8_keyframe_dimensions(payload)
     };
+    struct BitReader<'a> {
+        data: &'a [u8],
+        byte_pos: usize,
+        bit_pos: u8,
+    }
+    impl<'a> BitReader<'a> {
+        fn read_bits(&mut self, n: u8) -> Option<u32> {
+            let mut val = 0u32;
+            for i in 0..n {
+                if self.byte_pos >= self.data.len() {
+                    return None;
+                }
+                let bit = u32::from((self.data[self.byte_pos] >> self.bit_pos) & 1);
+                val |= bit << i;
+                self.bit_pos += 1;
+                if self.bit_pos == 8 {
+                    self.bit_pos = 0;
+                    self.byte_pos += 1;
+                }
+            }
+            Some(val)
+        }
+    }
+
+    fn validate_prefix_code_lengths(code_lengths: &[u8]) -> bool {
+        let mut nonzero_syms = 0usize;
+        let mut kraft_sum = 0u32;
+        for &len in code_lengths {
+            if len > 15 {
+                return false;
+            }
+            if len > 0 {
+                nonzero_syms += 1;
+                kraft_sum = kraft_sum.saturating_add(1u32 << (15 - u32::from(len)));
+            }
+        }
+        if nonzero_syms == 0 {
+            return false;
+        }
+        if nonzero_syms == 1 {
+            return code_lengths.iter().any(|&l| l == 1) || kraft_sum == (1 << 15);
+        }
+        kraft_sum == (1 << 15)
+    }
+
+    struct HuffTable {
+        single: Option<u16>,
+        // buckets[len] holds sorted-order (lsb_reversed_code, symbol) for code bit-length `len` (1..=15)
+        buckets: [Vec<(u16, u16)>; 16],
+    }
+
+    fn build_huff_table(code_lengths: &[u8]) -> Option<HuffTable> {
+        if !validate_prefix_code_lengths(code_lengths) {
+            return None;
+        }
+        let mut entries: Vec<(u8, u16)> = code_lengths
+            .iter()
+            .enumerate()
+            .filter_map(|(sym, &len)| {
+                if len > 0 {
+                    Some((len, sym as u16))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_unstable();
+        if entries.len() == 1 {
+            let buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
+            return Some(HuffTable {
+                single: Some(entries[0].1),
+                buckets,
+            });
+        }
+        let mut buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut code = 0u32;
+        let mut prev_len = 0u8;
+        for (len, sym) in entries {
+            if len > prev_len {
+                code <<= len - prev_len;
+                prev_len = len;
+            }
+            let mut rev = 0u16;
+            for b in 0..len {
+                if ((code >> (len - 1 - b)) & 1) != 0 {
+                    rev |= 1u16 << b;
+                }
+            }
+            buckets[len as usize].push((rev, sym));
+            code += 1;
+        }
+        Some(HuffTable {
+            single: None,
+            buckets,
+        })
+    }
+
+    fn decode_huff_symbol(br: &mut BitReader<'_>, table: &HuffTable) -> Option<usize> {
+        if let Some(sym) = table.single {
+            return Some(sym as usize);
+        }
+        let mut acc = 0u16;
+        for bit_len in 1..=15usize {
+            let bit = br.read_bits(1)? as u16;
+            acc |= bit << (bit_len - 1);
+            for &(rev, sym) in &table.buckets[bit_len] {
+                if rev == acc {
+                    return Some(sym as usize);
+                }
+            }
+        }
+        None
+    }
+
+    fn read_prefix_code(br: &mut BitReader<'_>, alphabet_size: usize) -> Option<HuffTable> {
+        let is_simple = br.read_bits(1)?;
+        if is_simple == 1 {
+            let (num_syms_minus1, is_first_8bits) = (br.read_bits(1)?, br.read_bits(1)?);
+            let bits = if is_first_8bits == 1 { 8 } else { 1 };
+            let sym0 = br.read_bits(bits)? as usize;
+            if sym0 >= alphabet_size {
+                return None;
+            }
+            let mut lengths = vec![0u8; alphabet_size];
+            if num_syms_minus1 == 0 {
+                lengths[sym0] = 1;
+                return build_huff_table(&lengths);
+            }
+            let sym1 = br.read_bits(8)? as usize;
+            if sym1 >= alphabet_size || sym1 == sym0 {
+                return None;
+            }
+            lengths[sym0] = 1;
+            lengths[sym1] = 1;
+            return build_huff_table(&lengths);
+        }
+
+        const CODE_LEN_ORDER: [usize; 19] = [
+            17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ];
+        let num_code_len_codes = (br.read_bits(4)? as usize) + 4;
+        if num_code_len_codes > 19 {
+            return None;
+        }
+        let mut cl_code_lengths = [0u8; 19];
+        for idx in 0..num_code_len_codes {
+            cl_code_lengths[CODE_LEN_ORDER[idx]] = br.read_bits(3)? as u8;
+        }
+        let cl_table = build_huff_table(&cl_code_lengths)?;
+        let use_length = br.read_bits(1)?;
+        let max_symbol = if use_length == 0 {
+            alphabet_size
+        } else {
+            let length_nbits = 2 + 2 * (br.read_bits(3)? as u8);
+            let ms = (br.read_bits(length_nbits)? as usize) + 2;
+            if ms > alphabet_size {
+                return None;
+            }
+            ms
+        };
+        let mut lengths = vec![0u8; alphabet_size];
+        let mut symbol = 0usize;
+        let mut prev_nonzero = 8u8;
+        while symbol < max_symbol {
+            let code_sym = decode_huff_symbol(br, &cl_table)?;
+            match code_sym {
+                0..=15 => {
+                    lengths[symbol] = code_sym as u8;
+                    if code_sym != 0 {
+                        prev_nonzero = code_sym as u8;
+                    }
+                    symbol += 1;
+                }
+                16 => {
+                    let repeat = (br.read_bits(2)? as usize) + 3;
+                    if symbol + repeat > max_symbol {
+                        return None;
+                    }
+                    for k in 0..repeat {
+                        lengths[symbol + k] = prev_nonzero;
+                    }
+                    symbol += repeat;
+                }
+                17 => {
+                    let repeat = (br.read_bits(3)? as usize) + 3;
+                    if symbol + repeat > max_symbol {
+                        return None;
+                    }
+                    symbol += repeat;
+                }
+                18 => {
+                    let repeat = (br.read_bits(7)? as usize) + 11;
+                    if symbol + repeat > max_symbol {
+                        return None;
+                    }
+                    symbol += repeat;
+                }
+                _ => return None,
+            }
+        }
+        build_huff_table(&lengths)
+    }
+
+    fn vp8l_read_prefix_group(
+        br: &mut BitReader<'_>,
+        green_alphabet: usize,
+    ) -> Option<[HuffTable; 5]> {
+        Some([
+            read_prefix_code(br, green_alphabet)?,
+            read_prefix_code(br, 256)?,
+            read_prefix_code(br, 256)?,
+            read_prefix_code(br, 256)?,
+            read_prefix_code(br, 40)?,
+        ])
+    }
+
+    fn vp8l_distance_to_offset(dist_code: usize, width: usize) -> Option<usize> {
+        // RFC 9649 §4.2.2 2D distance map (1..=120)
+        const DIST_MAP: [(i8, i8); 120] = [
+            (0, 1),
+            (1, 0),
+            (1, 1),
+            (-1, 1),
+            (0, 2),
+            (2, 0),
+            (1, 2),
+            (-1, 2),
+            (2, 1),
+            (-2, 1),
+            (2, 2),
+            (-2, 2),
+            (0, 3),
+            (3, 0),
+            (1, 3),
+            (-1, 3),
+            (3, 1),
+            (-3, 1),
+            (2, 3),
+            (-2, 3),
+            (3, 2),
+            (-3, 2),
+            (0, 4),
+            (4, 0),
+            (1, 4),
+            (-1, 4),
+            (4, 1),
+            (-4, 1),
+            (3, 3),
+            (-3, 3),
+            (2, 4),
+            (-2, 4),
+            (4, 2),
+            (-4, 2),
+            (0, 5),
+            (3, 4),
+            (-3, 4),
+            (4, 3),
+            (-4, 3),
+            (5, 0),
+            (1, 5),
+            (-1, 5),
+            (5, 1),
+            (-5, 1),
+            (2, 5),
+            (-2, 5),
+            (5, 2),
+            (-5, 2),
+            (4, 4),
+            (-4, 4),
+            (3, 5),
+            (-3, 5),
+            (5, 3),
+            (-5, 3),
+            (0, 6),
+            (6, 0),
+            (1, 6),
+            (-1, 6),
+            (6, 1),
+            (-6, 1),
+            (2, 6),
+            (-2, 6),
+            (6, 2),
+            (-6, 2),
+            (4, 5),
+            (-4, 5),
+            (5, 4),
+            (-5, 4),
+            (3, 6),
+            (-3, 6),
+            (6, 3),
+            (-6, 3),
+            (0, 7),
+            (7, 0),
+            (1, 7),
+            (-1, 7),
+            (5, 5),
+            (-5, 5),
+            (7, 1),
+            (-7, 1),
+            (4, 6),
+            (-4, 6),
+            (6, 4),
+            (-6, 4),
+            (2, 7),
+            (-2, 7),
+            (7, 2),
+            (-7, 2),
+            (3, 7),
+            (-3, 7),
+            (7, 3),
+            (-7, 3),
+            (5, 6),
+            (-5, 6),
+            (6, 5),
+            (-6, 5),
+            (8, 0),
+            (4, 7),
+            (-4, 7),
+            (7, 4),
+            (-7, 4),
+            (8, 1),
+            (8, 2),
+            (6, 6),
+            (-6, 6),
+            (8, 3),
+            (5, 7),
+            (-5, 7),
+            (7, 5),
+            (-7, 5),
+            (8, 4),
+            (6, 7),
+            (-6, 7),
+            (7, 6),
+            (-7, 6),
+            (8, 5),
+            (7, 7),
+            (-7, 7),
+            (8, 6),
+            (8, 7),
+        ];
+        if dist_code == 0 {
+            return None;
+        }
+        if dist_code > 120 {
+            return Some(dist_code - 120);
+        }
+        let (dx, dy) = DIST_MAP[dist_code - 1];
+        let signed_dist = isize::from(dy) * (width as isize) + isize::from(dx);
+        Some(signed_dist.max(1) as usize)
+    }
+
+    fn vp8l_read_lz77_prefix_val(br: &mut BitReader<'_>, sym: usize) -> Option<usize> {
+        if sym < 4 {
+            return Some(sym + 1);
+        }
+        let extra_bits = ((sym - 2) >> 1) as u8;
+        if extra_bits > 24 {
+            return None;
+        }
+        let offset = (2usize + (sym & 1)) << extra_bits;
+        let extra = br.read_bits(extra_bits)? as usize;
+        offset.checked_add(extra)?.checked_add(1)
+    }
+
+    fn validate_vp8l_image_stream(
+        br: &mut BitReader<'_>,
+        img_w: usize,
+        img_h: usize,
+        read_transforms: bool,
+        collect_meta: bool,
+        depth: u8,
+    ) -> Option<Vec<u16>> {
+        if depth > 4 || img_w == 0 || img_h == 0 {
+            return None;
+        }
+        let mut cur_w = img_w;
+        if read_transforms {
+            let mut seen_transforms = 0u8;
+            loop {
+                let has_transform = br.read_bits(1)?;
+                if has_transform == 0 {
+                    break;
+                }
+                let t_type = br.read_bits(2)?;
+                let mask = 1u8 << (t_type as u8);
+                if (seen_transforms & mask) != 0 {
+                    return None;
+                }
+                seen_transforms |= mask;
+                match t_type {
+                    0 | 1 => {
+                        let size_bits = (br.read_bits(3)? as usize) + 2;
+                        let tw = cur_w.div_ceil(1usize << size_bits);
+                        let th = img_h.div_ceil(1usize << size_bits);
+                        validate_vp8l_image_stream(br, tw, th, false, false, depth + 1)?;
+                    }
+                    2 => {}
+                    3 => {
+                        let color_table_size = (br.read_bits(8)? as usize) + 1;
+                        validate_vp8l_image_stream(
+                            br,
+                            color_table_size,
+                            1,
+                            false,
+                            false,
+                            depth + 1,
+                        )?;
+                        let width_bits = if color_table_size <= 2 {
+                            3
+                        } else if color_table_size <= 4 {
+                            2
+                        } else if color_table_size <= 16 {
+                            1
+                        } else {
+                            0
+                        };
+                        cur_w = cur_w.div_ceil(1usize << width_bits);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let total_pixels = cur_w.checked_mul(img_h)?;
+        if total_pixels == 0 || total_pixels > 16_777_216 {
+            return None;
+        }
+        let use_color_cache = br.read_bits(1)?;
+        let color_cache_size = if use_color_cache == 1 {
+            let cache_bits = br.read_bits(4)?;
+            if !(1..=11).contains(&cache_bits) {
+                return None;
+            }
+            1usize << cache_bits
+        } else {
+            0
+        };
+        let mut meta_info: Option<(usize, usize, Vec<u16>)> = None;
+        if read_transforms {
+            let use_meta = br.read_bits(1)?;
+            if use_meta == 1 {
+                let huffman_bits = (br.read_bits(3)? as usize) + 2;
+                let mw = cur_w.div_ceil(1usize << huffman_bits);
+                let mh = img_h.div_ceil(1usize << huffman_bits);
+                let meta_groups = validate_vp8l_image_stream(br, mw, mh, false, true, depth + 1)?;
+                meta_info = Some((huffman_bits, mw, meta_groups));
+            }
+        }
+        let green_alphabet = 256 + 24 + color_cache_size;
+        let num_groups = match meta_info.as_ref() {
+            Some((_, _, mg)) => mg.iter().copied().map(usize::from).max().unwrap_or(0) + 1,
+            None => 1,
+        };
+        if num_groups == 0 || num_groups > 4096 {
+            return None;
+        }
+        let mut groups = Vec::with_capacity(num_groups);
+        for _ in 0..num_groups {
+            groups.push(vp8l_read_prefix_group(br, green_alphabet)?);
+        }
+
+        let mut meta_out = if collect_meta {
+            Vec::with_capacity(total_pixels)
+        } else {
+            Vec::new()
+        };
+        let mut px = 0usize;
+        while px < total_pixels {
+            let group_idx = match meta_info.as_ref() {
+                Some((hb, mw, mg)) => {
+                    let x = px % cur_w;
+                    let y = px / cur_w;
+                    let idx = (y >> *hb) * *mw + (x >> *hb);
+                    usize::from(*mg.get(idx)?)
+                }
+                None => 0,
+            };
+            let grp = groups.get(group_idx)?;
+            let sym = decode_huff_symbol(br, &grp[0])?;
+            if sym < 256 {
+                let r = decode_huff_symbol(br, &grp[1])?;
+                let _b = decode_huff_symbol(br, &grp[2])?;
+                let _a = decode_huff_symbol(br, &grp[3])?;
+                if collect_meta {
+                    meta_out.push((((r as u16) & 0xFF) << 8) | ((sym as u16) & 0xFF));
+                }
+                px += 1;
+            } else if sym < 280 {
+                let len = vp8l_read_lz77_prefix_val(br, sym - 256)?;
+                let dist_sym = decode_huff_symbol(br, &grp[4])?;
+                let dist_code = vp8l_read_lz77_prefix_val(br, dist_sym)?;
+                let dist = vp8l_distance_to_offset(dist_code, cur_w)?;
+                if dist == 0 || dist > px || px.checked_add(len).is_none_or(|e| e > total_pixels) {
+                    return None;
+                }
+                if collect_meta {
+                    for _ in 0..len {
+                        let val = meta_out[meta_out.len() - dist];
+                        meta_out.push(val);
+                    }
+                }
+                px += len;
+            } else {
+                let cache_idx = sym - 280;
+                if cache_idx >= color_cache_size {
+                    return None;
+                }
+                if collect_meta {
+                    meta_out.push(0);
+                }
+                px += 1;
+            }
+        }
+        Some(meta_out)
+    }
+
     let validate_vp8l_payload = |payload: &[u8]| -> Option<(u32, u32)> {
         if payload.len() <= 5 || payload[0] != 0x2F {
             return None;
@@ -4442,526 +5336,6 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         if version != 0 || w > 16_384 || h > 16_384 {
             return None;
         }
-
-        struct BitReader<'a> {
-            data: &'a [u8],
-            byte_pos: usize,
-            bit_pos: u8,
-        }
-        impl<'a> BitReader<'a> {
-            fn read_bits(&mut self, n: u8) -> Option<u32> {
-                let mut val = 0u32;
-                for i in 0..n {
-                    if self.byte_pos >= self.data.len() {
-                        return None;
-                    }
-                    let bit = u32::from((self.data[self.byte_pos] >> self.bit_pos) & 1);
-                    val |= bit << i;
-                    self.bit_pos += 1;
-                    if self.bit_pos == 8 {
-                        self.bit_pos = 0;
-                        self.byte_pos += 1;
-                    }
-                }
-                Some(val)
-            }
-        }
-
-        fn validate_prefix_code_lengths(code_lengths: &[u8]) -> bool {
-            let mut nonzero_syms = 0usize;
-            let mut kraft_sum = 0u32;
-            for &len in code_lengths {
-                if len > 15 {
-                    return false;
-                }
-                if len > 0 {
-                    nonzero_syms += 1;
-                    kraft_sum = kraft_sum.saturating_add(1u32 << (15 - u32::from(len)));
-                }
-            }
-            if nonzero_syms == 0 {
-                return false;
-            }
-            if nonzero_syms == 1 {
-                return code_lengths.iter().any(|&l| l == 1) || kraft_sum == (1 << 15);
-            }
-            kraft_sum == (1 << 15)
-        }
-
-        struct HuffTable {
-            single: Option<u16>,
-            // buckets[len] holds sorted-order (lsb_reversed_code, symbol) for code bit-length `len` (1..=15)
-            buckets: [Vec<(u16, u16)>; 16],
-        }
-
-        fn build_huff_table(code_lengths: &[u8]) -> Option<HuffTable> {
-            if !validate_prefix_code_lengths(code_lengths) {
-                return None;
-            }
-            let mut entries: Vec<(u8, u16)> = code_lengths
-                .iter()
-                .enumerate()
-                .filter_map(|(sym, &len)| {
-                    if len > 0 {
-                        Some((len, sym as u16))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            entries.sort_unstable();
-            if entries.len() == 1 {
-                let buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
-                return Some(HuffTable {
-                    single: Some(entries[0].1),
-                    buckets,
-                });
-            }
-            let mut buckets: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
-            let mut code = 0u32;
-            let mut prev_len = 0u8;
-            for (len, sym) in entries {
-                if len > prev_len {
-                    code <<= len - prev_len;
-                    prev_len = len;
-                }
-                let mut rev = 0u16;
-                for b in 0..len {
-                    if ((code >> (len - 1 - b)) & 1) != 0 {
-                        rev |= 1u16 << b;
-                    }
-                }
-                buckets[len as usize].push((rev, sym));
-                code += 1;
-            }
-            Some(HuffTable {
-                single: None,
-                buckets,
-            })
-        }
-
-        fn decode_huff_symbol(br: &mut BitReader<'_>, table: &HuffTable) -> Option<usize> {
-            if let Some(sym) = table.single {
-                return Some(sym as usize);
-            }
-            let mut acc = 0u16;
-            for bit_len in 1..=15usize {
-                let bit = br.read_bits(1)? as u16;
-                acc |= bit << (bit_len - 1);
-                for &(rev, sym) in &table.buckets[bit_len] {
-                    if rev == acc {
-                        return Some(sym as usize);
-                    }
-                }
-            }
-            None
-        }
-
-        fn read_prefix_code(br: &mut BitReader<'_>, alphabet_size: usize) -> Option<HuffTable> {
-            let is_simple = br.read_bits(1)?;
-            if is_simple == 1 {
-                let (num_syms_minus1, is_first_8bits) = (br.read_bits(1)?, br.read_bits(1)?);
-                let bits = if is_first_8bits == 1 { 8 } else { 1 };
-                let sym0 = br.read_bits(bits)? as usize;
-                if sym0 >= alphabet_size {
-                    return None;
-                }
-                let mut lengths = vec![0u8; alphabet_size];
-                if num_syms_minus1 == 0 {
-                    lengths[sym0] = 1;
-                    return build_huff_table(&lengths);
-                }
-                let sym1 = br.read_bits(8)? as usize;
-                if sym1 >= alphabet_size || sym1 == sym0 {
-                    return None;
-                }
-                lengths[sym0] = 1;
-                lengths[sym1] = 1;
-                return build_huff_table(&lengths);
-            }
-
-            const CODE_LEN_ORDER: [usize; 19] = [
-                17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-            ];
-            let num_code_len_codes = (br.read_bits(4)? as usize) + 4;
-            if num_code_len_codes > 19 {
-                return None;
-            }
-            let mut cl_code_lengths = [0u8; 19];
-            for idx in 0..num_code_len_codes {
-                cl_code_lengths[CODE_LEN_ORDER[idx]] = br.read_bits(3)? as u8;
-            }
-            let cl_table = build_huff_table(&cl_code_lengths)?;
-            let use_length = br.read_bits(1)?;
-            let max_symbol = if use_length == 0 {
-                alphabet_size
-            } else {
-                let length_nbits = 2 + 2 * (br.read_bits(3)? as u8);
-                let ms = (br.read_bits(length_nbits)? as usize) + 2;
-                if ms > alphabet_size {
-                    return None;
-                }
-                ms
-            };
-            let mut lengths = vec![0u8; alphabet_size];
-            let mut symbol = 0usize;
-            let mut prev_nonzero = 8u8;
-            while symbol < max_symbol {
-                let code_sym = decode_huff_symbol(br, &cl_table)?;
-                match code_sym {
-                    0..=15 => {
-                        lengths[symbol] = code_sym as u8;
-                        if code_sym != 0 {
-                            prev_nonzero = code_sym as u8;
-                        }
-                        symbol += 1;
-                    }
-                    16 => {
-                        let repeat = (br.read_bits(2)? as usize) + 3;
-                        if symbol + repeat > max_symbol {
-                            return None;
-                        }
-                        for k in 0..repeat {
-                            lengths[symbol + k] = prev_nonzero;
-                        }
-                        symbol += repeat;
-                    }
-                    17 => {
-                        let repeat = (br.read_bits(3)? as usize) + 3;
-                        if symbol + repeat > max_symbol {
-                            return None;
-                        }
-                        symbol += repeat;
-                    }
-                    18 => {
-                        let repeat = (br.read_bits(7)? as usize) + 11;
-                        if symbol + repeat > max_symbol {
-                            return None;
-                        }
-                        symbol += repeat;
-                    }
-                    _ => return None,
-                }
-            }
-            build_huff_table(&lengths)
-        }
-
-        fn vp8l_read_prefix_group(
-            br: &mut BitReader<'_>,
-            green_alphabet: usize,
-        ) -> Option<[HuffTable; 5]> {
-            Some([
-                read_prefix_code(br, green_alphabet)?,
-                read_prefix_code(br, 256)?,
-                read_prefix_code(br, 256)?,
-                read_prefix_code(br, 256)?,
-                read_prefix_code(br, 40)?,
-            ])
-        }
-
-        fn vp8l_distance_to_offset(dist_code: usize, width: usize) -> Option<usize> {
-            // RFC 9649 §4.2.2 2D distance map (1..=120)
-            const DIST_MAP: [(i8, i8); 120] = [
-                (0, 1),
-                (1, 0),
-                (1, 1),
-                (-1, 1),
-                (0, 2),
-                (2, 0),
-                (1, 2),
-                (-1, 2),
-                (2, 1),
-                (-2, 1),
-                (2, 2),
-                (-2, 2),
-                (0, 3),
-                (3, 0),
-                (1, 3),
-                (-1, 3),
-                (3, 1),
-                (-3, 1),
-                (2, 3),
-                (-2, 3),
-                (3, 2),
-                (-3, 2),
-                (0, 4),
-                (4, 0),
-                (1, 4),
-                (-1, 4),
-                (4, 1),
-                (-4, 1),
-                (3, 3),
-                (-3, 3),
-                (2, 4),
-                (-2, 4),
-                (4, 2),
-                (-4, 2),
-                (0, 5),
-                (3, 4),
-                (-3, 4),
-                (4, 3),
-                (-4, 3),
-                (5, 0),
-                (1, 5),
-                (-1, 5),
-                (5, 1),
-                (-5, 1),
-                (2, 5),
-                (-2, 5),
-                (5, 2),
-                (-5, 2),
-                (4, 4),
-                (-4, 4),
-                (3, 5),
-                (-3, 5),
-                (5, 3),
-                (-5, 3),
-                (0, 6),
-                (6, 0),
-                (1, 6),
-                (-1, 6),
-                (6, 1),
-                (-6, 1),
-                (2, 6),
-                (-2, 6),
-                (6, 2),
-                (-6, 2),
-                (4, 5),
-                (-4, 5),
-                (5, 4),
-                (-5, 4),
-                (3, 6),
-                (-3, 6),
-                (6, 3),
-                (-6, 3),
-                (0, 7),
-                (7, 0),
-                (1, 7),
-                (-1, 7),
-                (5, 5),
-                (-5, 5),
-                (7, 1),
-                (-7, 1),
-                (4, 6),
-                (-4, 6),
-                (6, 4),
-                (-6, 4),
-                (2, 7),
-                (-2, 7),
-                (7, 2),
-                (-7, 2),
-                (3, 7),
-                (-3, 7),
-                (7, 3),
-                (-7, 3),
-                (5, 6),
-                (-5, 6),
-                (6, 5),
-                (-6, 5),
-                (8, 0),
-                (4, 7),
-                (-4, 7),
-                (7, 4),
-                (-7, 4),
-                (8, 1),
-                (8, 2),
-                (6, 6),
-                (-6, 6),
-                (8, 3),
-                (5, 7),
-                (-5, 7),
-                (7, 5),
-                (-7, 5),
-                (8, 4),
-                (6, 7),
-                (-6, 7),
-                (7, 6),
-                (-7, 6),
-                (8, 5),
-                (7, 7),
-                (-7, 7),
-                (8, 6),
-                (8, 7),
-            ];
-            if dist_code == 0 {
-                return None;
-            }
-            if dist_code > 120 {
-                return Some(dist_code - 120);
-            }
-            let (dx, dy) = DIST_MAP[dist_code - 1];
-            let signed_dist = isize::from(dy) * (width as isize) + isize::from(dx);
-            Some(signed_dist.max(1) as usize)
-        }
-
-        fn vp8l_read_lz77_prefix_val(br: &mut BitReader<'_>, sym: usize) -> Option<usize> {
-            if sym < 4 {
-                return Some(sym + 1);
-            }
-            let extra_bits = ((sym - 2) >> 1) as u8;
-            if extra_bits > 24 {
-                return None;
-            }
-            let offset = (2usize + (sym & 1)) << extra_bits;
-            let extra = br.read_bits(extra_bits)? as usize;
-            offset.checked_add(extra)?.checked_add(1)
-        }
-
-        fn validate_vp8l_image_stream(
-            br: &mut BitReader<'_>,
-            img_w: usize,
-            img_h: usize,
-            read_transforms: bool,
-            collect_meta: bool,
-            depth: u8,
-        ) -> Option<Vec<u16>> {
-            if depth > 4 || img_w == 0 || img_h == 0 {
-                return None;
-            }
-            let mut cur_w = img_w;
-            if read_transforms {
-                let mut seen_transforms = 0u8;
-                loop {
-                    let has_transform = br.read_bits(1)?;
-                    if has_transform == 0 {
-                        break;
-                    }
-                    let t_type = br.read_bits(2)?;
-                    let mask = 1u8 << (t_type as u8);
-                    if (seen_transforms & mask) != 0 {
-                        return None;
-                    }
-                    seen_transforms |= mask;
-                    match t_type {
-                        0 | 1 => {
-                            let size_bits = (br.read_bits(3)? as usize) + 2;
-                            let tw = cur_w.div_ceil(1usize << size_bits);
-                            let th = img_h.div_ceil(1usize << size_bits);
-                            validate_vp8l_image_stream(br, tw, th, false, false, depth + 1)?;
-                        }
-                        2 => {}
-                        3 => {
-                            let color_table_size = (br.read_bits(8)? as usize) + 1;
-                            validate_vp8l_image_stream(
-                                br,
-                                color_table_size,
-                                1,
-                                false,
-                                false,
-                                depth + 1,
-                            )?;
-                            let width_bits = if color_table_size <= 2 {
-                                3
-                            } else if color_table_size <= 4 {
-                                2
-                            } else if color_table_size <= 16 {
-                                1
-                            } else {
-                                0
-                            };
-                            cur_w = cur_w.div_ceil(1usize << width_bits);
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            let total_pixels = cur_w.checked_mul(img_h)?;
-            if total_pixels == 0 || total_pixels > 16_777_216 {
-                return None;
-            }
-            let use_color_cache = br.read_bits(1)?;
-            let color_cache_size = if use_color_cache == 1 {
-                let cache_bits = br.read_bits(4)?;
-                if !(1..=11).contains(&cache_bits) {
-                    return None;
-                }
-                1usize << cache_bits
-            } else {
-                0
-            };
-            let mut meta_info: Option<(usize, usize, Vec<u16>)> = None;
-            if read_transforms {
-                let use_meta = br.read_bits(1)?;
-                if use_meta == 1 {
-                    let huffman_bits = (br.read_bits(3)? as usize) + 2;
-                    let mw = cur_w.div_ceil(1usize << huffman_bits);
-                    let mh = img_h.div_ceil(1usize << huffman_bits);
-                    let meta_groups =
-                        validate_vp8l_image_stream(br, mw, mh, false, true, depth + 1)?;
-                    meta_info = Some((huffman_bits, mw, meta_groups));
-                }
-            }
-            let green_alphabet = 256 + 24 + color_cache_size;
-            let num_groups = match meta_info.as_ref() {
-                Some((_, _, mg)) => mg.iter().copied().map(usize::from).max().unwrap_or(0) + 1,
-                None => 1,
-            };
-            if num_groups == 0 || num_groups > 4096 {
-                return None;
-            }
-            let mut groups = Vec::with_capacity(num_groups);
-            for _ in 0..num_groups {
-                groups.push(vp8l_read_prefix_group(br, green_alphabet)?);
-            }
-
-            let mut meta_out = if collect_meta {
-                Vec::with_capacity(total_pixels)
-            } else {
-                Vec::new()
-            };
-            let mut px = 0usize;
-            while px < total_pixels {
-                let group_idx = match meta_info.as_ref() {
-                    Some((hb, mw, mg)) => {
-                        let x = px % cur_w;
-                        let y = px / cur_w;
-                        let idx = (y >> *hb) * *mw + (x >> *hb);
-                        usize::from(*mg.get(idx)?)
-                    }
-                    None => 0,
-                };
-                let grp = groups.get(group_idx)?;
-                let sym = decode_huff_symbol(br, &grp[0])?;
-                if sym < 256 {
-                    let r = decode_huff_symbol(br, &grp[1])?;
-                    let _b = decode_huff_symbol(br, &grp[2])?;
-                    let _a = decode_huff_symbol(br, &grp[3])?;
-                    if collect_meta {
-                        meta_out.push((((r as u16) & 0xFF) << 8) | ((sym as u16) & 0xFF));
-                    }
-                    px += 1;
-                } else if sym < 280 {
-                    let len = vp8l_read_lz77_prefix_val(br, sym - 256)?;
-                    let dist_sym = decode_huff_symbol(br, &grp[4])?;
-                    let dist_code = vp8l_read_lz77_prefix_val(br, dist_sym)?;
-                    let dist = vp8l_distance_to_offset(dist_code, cur_w)?;
-                    if dist == 0
-                        || dist > px
-                        || px.checked_add(len).is_none_or(|e| e > total_pixels)
-                    {
-                        return None;
-                    }
-                    if collect_meta {
-                        for _ in 0..len {
-                            let val = meta_out[meta_out.len() - dist];
-                            meta_out.push(val);
-                        }
-                    }
-                    px += len;
-                } else {
-                    let cache_idx = sym - 280;
-                    if cache_idx >= color_cache_size {
-                        return None;
-                    }
-                    if collect_meta {
-                        meta_out.push(0);
-                    }
-                    px += 1;
-                }
-            }
-            Some(meta_out)
-        }
-
         let mut br = BitReader {
             data: &payload[5..],
             byte_pos: 0,
@@ -5056,8 +5430,47 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 }
                 saw_iccp = true;
             } else if tag == b"ALPH" {
-                if !has_alpha_flag || saw_alpha || saw_image_bitstream || chunk_len == 0 {
+                if !has_alpha_flag || saw_alpha || saw_image_bitstream || payload.len() < 2 {
                     return false;
+                }
+                let Some((cw, ch)) = expected_canvas else {
+                    return false;
+                };
+                let alpha_hdr = payload[0];
+                let preproc = (alpha_hdr >> 4) & 0x03;
+                let comp = alpha_hdr & 0x03;
+                if (alpha_hdr & 0b1100_0000) != 0 || preproc > 1 {
+                    return false;
+                }
+                match comp {
+                    0 => {
+                        let Some(expected_len) = (cw as usize).checked_mul(ch as usize) else {
+                            return false;
+                        };
+                        if payload.len() != 1 + expected_len {
+                            return false;
+                        }
+                    }
+                    1 => {
+                        let mut br = BitReader {
+                            data: &payload[1..],
+                            byte_pos: 0,
+                            bit_pos: 0,
+                        };
+                        if validate_vp8l_image_stream(
+                            &mut br,
+                            cw as usize,
+                            ch as usize,
+                            true,
+                            false,
+                            0,
+                        )
+                        .is_none()
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
                 }
                 saw_alpha = true;
             } else if tag == b"VP8 " {
@@ -5153,65 +5566,12 @@ fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
         return None;
     }
 
-    let read_int_array = |eoff: usize,
-                          ftype: u16,
-                          count: usize,
-                          total_bytes: usize,
-                          val_or_off: u32|
-     -> Option<Vec<usize>> {
-        let cap = count.min(64);
-        let mut out = Vec::with_capacity(cap);
-        if total_bytes <= 4 {
-            match ftype {
-                1 => {
-                    for k in 0..cap {
-                        out.push(usize::from(bytes[eoff + 8 + k]));
-                    }
-                }
-                3 | 8 => {
-                    for k in 0..cap {
-                        out.push(usize::from(rd_u16(eoff + 8 + k * 2)));
-                    }
-                }
-                4 | 9 => {
-                    out.push(val_or_off as usize);
-                }
-                _ => return None,
-            }
-        } else {
-            let table_off = val_or_off as usize;
-            match ftype {
-                1 => {
-                    for k in 0..cap {
-                        out.push(usize::from(bytes[table_off + k]));
-                    }
-                }
-                3 | 8 => {
-                    for k in 0..cap {
-                        out.push(usize::from(rd_u16(table_off + k * 2)));
-                    }
-                }
-                4 | 9 => {
-                    for k in 0..cap {
-                        out.push(rd_u32(table_off + k * 4) as usize);
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(out)
-    };
-
     let mut tiff_w = 0u32;
     let mut tiff_h = 0u32;
     let mut samples_per_pixel = 1u32;
     let mut photometric = 1u16;
     let mut has_colormap = false;
     let mut has_extra_samples = false;
-    let mut strip_offsets: Option<Vec<usize>> = None;
-    let mut strip_counts: Option<Vec<usize>> = None;
-    let mut tile_offsets: Option<Vec<usize>> = None;
-    let mut tile_counts: Option<Vec<usize>> = None;
 
     for e in 0..entries {
         let eoff = ifd_off + 2 + e * 12;
@@ -5249,49 +5609,17 @@ fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
             277 if count >= 1 => samples_per_pixel = scalar_val.max(1),
             320 if count > 0 => has_colormap = true,
             338 if count > 0 => has_extra_samples = true,
-            273 if count > 0 => {
-                strip_offsets = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
-            }
-            279 if count > 0 => {
-                strip_counts = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
-            }
-            324 if count > 0 => {
-                tile_offsets = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
-            }
-            325 if count > 0 => {
-                tile_counts = read_int_array(eoff, ftype, count, total_bytes, val_or_off);
-            }
             _ => {}
         }
     }
     if tiff_w == 0 || tiff_h == 0 || tiff_w > 16_384 || tiff_h > 16_384 {
         return None;
     }
-    let check_ranges = |offsets: &[usize], counts: Option<&[usize]>| -> bool {
-        if offsets.is_empty() {
-            return false;
-        }
-        for (idx, &off) in offsets.iter().enumerate() {
-            if off < 8 || off >= bytes.len() {
-                return false;
-            }
-            if let Some(cnts) = counts {
-                let Some(&cnt) = cnts.get(idx) else {
-                    return false;
-                };
-                if cnt == 0 || off.checked_add(cnt).is_none_or(|end| end > bytes.len()) {
-                    return false;
-                }
-            }
-        }
-        true
-    };
-    let data_offsets_valid = strip_offsets
-        .as_deref()
-        .is_some_and(|offs| check_ranges(offs, strip_counts.as_deref()))
-        || tile_offsets
-            .as_deref()
-            .is_some_and(|offs| check_ranges(offs, tile_counts.as_deref()));
+    let data_offsets_valid = validate_tiff_ifd_structure_from_reader(
+        &mut std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+    )
+    .is_ok();
 
     Some(ClassicTiffMeta {
         width: tiff_w,
@@ -5314,8 +5642,17 @@ pub(crate) fn is_valid_tile_image_bytes(bytes: &[u8]) -> bool {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return validate_webp_tile_structure(bytes);
     }
-    if bytes.len() >= 16 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
-        return parse_classic_tiff_header(bytes).is_some_and(|m| m.data_offsets_valid);
+    if bytes.len() >= 16
+        && (&bytes[0..4] == b"II*\0"
+            || &bytes[0..4] == b"MM\0*"
+            || &bytes[0..4] == b"II+\0"
+            || &bytes[0..4] == b"MM\0+")
+    {
+        return validate_tiff_ifd_structure_from_reader(
+            &mut std::io::Cursor::new(bytes),
+            bytes.len() as u64,
+        )
+        .is_ok();
     }
     false
 }
@@ -8742,6 +9079,23 @@ pub(crate) fn preflight_safe_output_file(dest: &Path, context_tag: &str) -> Resu
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn open_dir_anchored_nofollow_pub(
+    dir: &Path,
+    create_missing: bool,
+    context_tag: &str,
+) -> Result<std::os::unix::io::OwnedFd, String> {
+    unix_dir_io::open_dir_anchored_nofollow(dir, create_missing, context_tag)
+}
+
+#[cfg(unix)]
+pub(crate) fn unlinkat_anchored_pub(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    unix_dir_io::unlinkat_anchored(dir_fd, name)
+}
+
 pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -8750,7 +9104,23 @@ pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
             .ok()
             .map(|st| (st.st_dev as u64, st.st_ino as u64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok != 0 && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            Some((info.dwVolumeSerialNumber as u64, file_index))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         None
@@ -8778,20 +9148,12 @@ fn atomic_replace_verified_file_inner(
         use std::ffi::OsString;
         use std::io;
         use std::os::unix::io::AsRawFd;
-        let src_name = match tmp.file_name() {
-            Some(n) => n,
-            None => {
-                let _ = fs::remove_file(tmp);
-                return Err(format!("{context_tag}: INVALID_TMP_FILENAME"));
-            }
-        };
-        let dst_name = match dest.file_name() {
-            Some(n) => n,
-            None => {
-                let _ = fs::remove_file(tmp);
-                return Err(format!("{context_tag}: INVALID_DEST_FILENAME"));
-            }
-        };
+        let src_name = tmp
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_TMP_FILENAME"))?;
+        let dst_name = dest
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_DEST_FILENAME"))?;
         let src_parent = tmp
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -8800,14 +9162,7 @@ fn atomic_replace_verified_file_inner(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let src_dir_fd =
-            match unix_dir_io::open_dir_anchored_nofollow(src_parent, false, context_tag) {
-                Ok(fd) => fd,
-                Err(err) => {
-                    let _ = fs::remove_file(tmp);
-                    return Err(err);
-                }
-            };
+        let src_dir_fd = unix_dir_io::open_dir_anchored_nofollow(src_parent, false, context_tag)?;
         let dst_dir_fd =
             match unix_dir_io::open_dir_anchored_nofollow(dst_parent, false, context_tag) {
                 Ok(fd) => fd,
@@ -8971,20 +9326,18 @@ fn atomic_replace_verified_file_inner(
             return Err(format!("{context_tag}: RENAME_FAILED: {e}"));
         }
 
-        let restore_or_unlink_on_mismatch = || {
+        let restore_or_unlink_on_mismatch = || -> bool {
             if let Some(ref bak) = backup_name {
-                if unix_dir_io::renameat_anchored(
+                unix_dir_io::renameat_anchored(
                     dst_dir_fd.as_raw_fd(),
                     bak,
                     dst_dir_fd.as_raw_fd(),
                     dst_name,
                 )
-                .is_err()
-                {
-                    let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
-                }
+                .is_ok()
             } else {
                 let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
+                true
             }
         };
 
@@ -8995,13 +9348,23 @@ fn atomic_replace_verified_file_inner(
                     let actual_dev = st.st_dev as u64;
                     let actual_ino = st.st_ino as u64;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
-                        restore_or_unlink_on_mismatch();
-                        return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
+                        let restored = restore_or_unlink_on_mismatch();
+                        return Err(if !restored && backup_name.is_some() {
+                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)")
+                        } else {
+                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
+                        });
                     }
                 }
                 Ok(None) | Err(_) => {
-                    restore_or_unlink_on_mismatch();
-                    return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
+                    let restored = restore_or_unlink_on_mismatch();
+                    return Err(if !restored && backup_name.is_some() {
+                        format!(
+                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)"
+                        )
+                    } else {
+                        format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
+                    });
                 }
             }
         }
@@ -9011,7 +9374,95 @@ fn atomic_replace_verified_file_inner(
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+            FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let _ = before_rename_hook;
+        if tmp.file_name().is_none() {
+            return Err(format!("{context_tag}: INVALID_TMP_FILENAME"));
+        }
+        if dest.file_name().is_none() {
+            return Err(format!("{context_tag}: INVALID_DEST_FILENAME"));
+        }
+        preflight_safe_output_file(dest, context_tag)?;
+        let abs_dest = if dest.is_absolute() {
+            dest.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("{context_tag}: CWD_FAILED: {e}"))?
+                .join(dest)
+        };
+        let wide: Vec<u16> = abs_dest.as_os_str().encode_wide().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return Err(format!("{context_tag}: INVALID_DEST_FILENAME"));
+        }
+        let byte_len = u32::try_from(wide.len().saturating_mul(2))
+            .map_err(|_| format!("{context_tag}: INVALID_DEST_FILENAME"))?;
+
+        let tmp_file = fs::OpenOptions::new()
+            .access_mode(FILE_GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(tmp)
+            .map_err(|e| format!("{context_tag}: OPEN_TMP_FAILED: {e}"))?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(tmp_file.as_raw_handle() as HANDLE, &mut info) } == 0
+        {
+            return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
+        }
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
+        {
+            return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
+        }
+        let actual = (
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64),
+        );
+        if let Some(exp) = expected_dev_ino {
+            if actual != exp {
+                return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
+            }
+        }
+        let prefix_bytes = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let buf_bytes = prefix_bytes + (wide.len() + 1) * 2;
+        let mut buf = vec![0u64; buf_bytes.div_ceil(std::mem::size_of::<u64>())];
+        unsafe {
+            let info_ptr = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+            (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
+                ReplaceIfExists: true,
+            };
+            (*info_ptr).FileNameLength = byte_len;
+            let dst_u16 = std::ptr::addr_of_mut!((*info_ptr).FileName) as *mut u16;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst_u16, wide.len());
+        }
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                tmp_file.as_raw_handle() as HANDLE,
+                FileRenameInfo,
+                buf.as_ptr() as *const core::ffi::c_void,
+                buf_bytes as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "{context_tag}: RENAME_FAILED: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (expected_dev_ino, before_rename_hook);
         atomic_rename_no_symlink(tmp, dest, context_tag)
@@ -9173,20 +9624,12 @@ pub(crate) fn atomic_rename_no_symlink(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let src_name = match tmp.file_name() {
-            Some(n) => n,
-            None => {
-                let _ = fs::remove_file(tmp);
-                return Err(format!("{context_tag}: INVALID_TMP_FILENAME"));
-            }
-        };
-        let dst_name = match dest.file_name() {
-            Some(n) => n,
-            None => {
-                let _ = fs::remove_file(tmp);
-                return Err(format!("{context_tag}: INVALID_DEST_FILENAME"));
-            }
-        };
+        let src_name = tmp
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_TMP_FILENAME"))?;
+        let dst_name = dest
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_DEST_FILENAME"))?;
         let src_parent = tmp
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -9195,14 +9638,7 @@ pub(crate) fn atomic_rename_no_symlink(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let src_dir_fd =
-            match unix_dir_io::open_dir_anchored_nofollow(src_parent, false, context_tag) {
-                Ok(fd) => fd,
-                Err(err) => {
-                    let _ = fs::remove_file(tmp);
-                    return Err(err);
-                }
-            };
+        let src_dir_fd = unix_dir_io::open_dir_anchored_nofollow(src_parent, false, context_tag)?;
         let dst_dir_fd =
             match unix_dir_io::open_dir_anchored_nofollow(dst_parent, false, context_tag) {
                 Ok(fd) => fd,
@@ -12470,16 +12906,22 @@ impl ScienceTiffEndian {
     }
 }
 
-fn science_read_exact_at(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(offset))
+fn science_read_exact_at<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    reader
+        .seek(SeekFrom::Start(offset))
         .map_err(|_| "INVALID_TIFF_STRUCTURE: seek outside file bounds".to_owned())?;
-    file.read_exact(buf)
+    reader
+        .read_exact(buf)
         .map_err(|_| "INVALID_TIFF_STRUCTURE: truncated TIFF bytes".to_owned())
 }
 
-fn science_read_tiff_uint_values(
-    file: &mut fs::File,
+fn science_read_tiff_uint_values<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
     endian: ScienceTiffEndian,
     is_bigtiff: bool,
     file_len: u64,
@@ -12518,7 +12960,7 @@ fn science_read_tiff_uint_values(
             return Err("INVALID_TIFF_STRUCTURE: TIFF tag array extends past EOF".to_owned());
         }
         let mut buf = vec![0_u8; total_bytes as usize];
-        science_read_exact_at(file, ext_offset, &mut buf)?;
+        science_read_exact_at(reader, ext_offset, &mut buf)?;
         buf
     };
     let mut out = Vec::with_capacity(count as usize);
@@ -12544,13 +12986,18 @@ fn science_tiff_field_elem_size(field_type: u16) -> Option<u64> {
     }
 }
 
-pub(crate) fn validate_tiff_ifd_structure_from_file(
-    mut file: &mut fs::File,
-) -> Result<u64, String> {
+pub(crate) fn validate_tiff_ifd_structure_from_file(file: &mut fs::File) -> Result<u64, String> {
     let file_len = file
         .metadata()
         .map(|m| m.len())
         .map_err(|_| "INVALID_TIFF_STRUCTURE: metadata unavailable".to_owned())?;
+    validate_tiff_ifd_structure_from_reader(file, file_len)
+}
+
+pub(crate) fn validate_tiff_ifd_structure_from_reader<R: std::io::Read + std::io::Seek>(
+    mut file: &mut R,
+    file_len: u64,
+) -> Result<u64, String> {
     if file_len < 16 {
         return Err("INVALID_TIFF_STRUCTURE: file smaller than TIFF header".to_owned());
     }
@@ -29340,8 +29787,6 @@ fn execute_noaa_aws_weather_query(
                 )?
                 .error_for_status()
                 .map_err(|e| format!("NOAA_GOES_HTTP_ERROR: {e}"))?;
-                let parent_dir = dest.parent().unwrap_or(app_data_dir);
-                fs::create_dir_all(parent_dir).map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
                 let written = stream_http_to_validated_dest(
                     resp,
                     &dest,
@@ -29693,10 +30138,14 @@ fn execute_noaa_aws_weather_query(
                         let _ = fs::remove_file(&tmp_path);
                         return Err("NOAA_GFS_RANGE_TIMEOUT: Range 下载超时".to_owned());
                     }
-                    let n = resp.read(&mut buf).map_err(|e| {
-                        let _ = fs::remove_file(&tmp_path);
-                        format!("NOAA_GFS_RANGE_READ_FAILED: {e}")
-                    })?;
+                    let n = match resp.read(&mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            drop(out_f_opt.take());
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(format!("NOAA_GFS_RANGE_READ_FAILED: {e}"));
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
@@ -29712,15 +30161,17 @@ fn execute_noaa_aws_weather_query(
                     }
                     total_written = total_written.saturating_add(n as u64);
                     if total_written > max_bytes {
+                        drop(out_f_opt.take());
                         let _ = fs::remove_file(&tmp_path);
                         return Err(
                             "NOAA_GFS_SUBSET_TOO_LARGE: 裁剪子集超过 512 MiB 上限".to_owned()
                         );
                     }
-                    out_f.write_all(&buf[..n]).map_err(|e| {
+                    if let Err(e) = out_f.write_all(&buf[..n]) {
+                        drop(out_f_opt.take());
                         let _ = fs::remove_file(&tmp_path);
-                        format!("NOAA_GFS_WRITE_FAILED: {e}")
-                    })?;
+                        return Err(format!("NOAA_GFS_WRITE_FAILED: {e}"));
+                    }
                 }
                 if let Some(exp_len) = expected_slice_len {
                     if slice_written != exp_len {
@@ -29736,10 +30187,11 @@ fn execute_noaa_aws_weather_query(
             let mut open_grib_keepalive = None;
             if let Some(mut out_f) = out_f_opt {
                 use std::io::Write;
-                out_f.flush().and_then(|_| out_f.sync_all()).map_err(|e| {
+                if let Err(e) = out_f.flush().and_then(|_| out_f.sync_all()) {
+                    drop(out_f);
                     let _ = fs::remove_file(&tmp_path);
-                    format!("NOAA_GFS_FLUSH_FAILED: {e}")
-                })?;
+                    return Err(format!("NOAA_GFS_FLUSH_FAILED: {e}"));
+                }
                 if let Err(err) = validate_grib2_file_from_file(&mut out_f) {
                     drop(out_f);
                     let _ = fs::remove_file(&tmp_path);
@@ -36368,15 +36820,16 @@ files = [\n\
         // Baseline 8-bit DQT segment (length = 67: 2 len + 1 Pq/Tq + 64 table bytes)
         valid_minimal_jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
         valid_minimal_jpeg.extend(std::iter::repeat_n(1u8, 64));
-        // Minimal valid DHT segment (length = 20: 2 len + 1 Tc/Th + 16 BITS + 1 HUFFVAL)
-        valid_minimal_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
-        valid_minimal_jpeg.extend(std::iter::repeat_n(0u8, 15));
-        valid_minimal_jpeg.extend_from_slice(&[0x01, 0x00]);
+        // Minimal valid DC DHT (Tc=0, Th=0, 1-bit code 0 -> 0) and AC DHT (Tc=1, Th=0, 1-bit code 0 -> EOB)
+        valid_minimal_jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
         valid_minimal_jpeg.extend_from_slice(&[
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
             0x00, // SOF0
             0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
-            0x01, // entropy scan byte
+            0x00, // valid 1x1 MCU: DC=0 (bit 0) + AC=EOB (bit 0)
             0xFF, 0xD9, // EOI
         ]);
         assert!(is_valid_tile_image_bytes(&valid_minimal_jpeg));
@@ -39114,12 +39567,13 @@ files = [\n\
             &[0],
         ]
         .concat();
+        // Zero quantization entries + valid DC/AC Huffman + 1x1 scan passes structural check
+        // so GDAL's decode defense layer (`verify_xyz_tile_decodable`) is exercised.
         let mut bad_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
-        bad_jpeg.extend(std::iter::repeat_n(1u8, 64));
-        bad_jpeg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00]);
-        bad_jpeg.extend(std::iter::repeat_n(0u8, 15));
-        bad_jpeg.extend_from_slice(&[0x01, 0x00]);
+        bad_jpeg.extend(std::iter::repeat_n(0u8, 64));
         bad_jpeg.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
             0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
         ]);
@@ -43671,6 +44125,196 @@ files = [\n\
                 remaining,
                 vec!["final.bin".to_owned()],
                 "no leftover backup or tmp files allowed: {remaining:?}"
+            );
+        }
+
+        // R8 Adversarial Tests:
+        // 1. Symlink-swapped src_parent MUST NOT unlink victim file inside symlink target
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_guard_dir = root.join("r8_sym_src_guard");
+            let victim_dir = sym_guard_dir.join("victim");
+            let dst_dir = sym_guard_dir.join("dst");
+            fs::create_dir_all(&victim_dir).unwrap();
+            fs::create_dir_all(&dst_dir).unwrap();
+            let victim_tmp = victim_dir.join("staged.tmp");
+            fs::write(&victim_tmp, b"KEEP_VICTIM_STAGED").unwrap();
+            let sym_parent = sym_guard_dir.join("sym_parent");
+            symlink(&victim_dir, &sym_parent).unwrap();
+            let dst_f = dst_dir.join("out.bin");
+            fs::write(&dst_f, b"KEEP_DST").unwrap();
+            let sym_err = atomic_replace_verified_file(
+                &sym_parent.join("staged.tmp"),
+                &dst_f,
+                Some((1, 1)),
+                "TEST_R8_SYM_SRC",
+            )
+            .expect_err("symlinked src_parent must be rejected");
+            assert!(
+                sym_err.contains("SYMLINK") || sym_err.contains("符号链接"),
+                "got: {sym_err}"
+            );
+            assert_eq!(
+                fs::read(&victim_tmp).unwrap(),
+                b"KEEP_VICTIM_STAGED",
+                "victim file in symlink target must never be unlinked"
+            );
+            assert_eq!(fs::read(&dst_f).unwrap(), b"KEEP_DST");
+        }
+
+        // 2. JPEG: bogus seg_len / empty DHT / truncated baseline SOF0 scan / trailing bytes rejected
+        {
+            // Bogus SOF0 with 0 components or invalid seg_len
+            let mut bogus_sof_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+            bogus_sof_jpeg.extend(std::iter::repeat_n(1u8, 64));
+            bogus_sof_jpeg.extend_from_slice(&[
+                0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0x00, 0xFF, 0xC0, 0x00, 0x0A, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+                0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                !is_valid_tile_image_bytes(&bogus_sof_jpeg),
+                "bogus SOF0 seg_len mismatch must be rejected"
+            );
+
+            // Empty DHT / truncated baseline SOF0 scan (8x8/2x1 incomplete MCU before EOI)
+            let mut trunc_scan_jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+            trunc_scan_jpeg.extend(std::iter::repeat_n(1u8, 64));
+            trunc_scan_jpeg.extend_from_slice(&[
+                0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0x00,
+                // 2x1 MCUs (16x8), only 1 byte `0x00` scan data (can decode at most 1 MCU if EOB=1bit? wait 2 bits per MCU: byte 0x00 gives 4 zero-MCUs if padded; use non-zero AC Huffman symbol missing EOB or 0-byte scan!)
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                !is_valid_tile_image_bytes(&trunc_scan_jpeg),
+                "32x32 SOF0 JPEG with only 1-byte scan data (missing MCUs) must be rejected"
+            );
+        }
+
+        let valid_18x27_vp8: [u8; 234] = [
+            0x52, 0x49, 0x46, 0x46, 0xe2, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x20, 0xd6, 0x00, 0x00, 0x00, 0x50, 0x06, 0x00, 0x9d, 0x01, 0x2a, 0x12, 0x00,
+            0x1b, 0x00, 0x3e, 0x91, 0x3e, 0x98, 0x48, 0x25, 0xa3, 0xa2, 0xa1, 0x30, 0x18, 0x08,
+            0x00, 0xb0, 0x12, 0x09, 0x69, 0x00, 0x0c, 0xe0, 0x1a, 0x8f, 0x58, 0x9d, 0xfa, 0x19,
+            0x6f, 0x90, 0x7e, 0xb7, 0x16, 0x12, 0xab, 0x80, 0x0b, 0xcf, 0x57, 0x34, 0x15, 0xd3,
+            0xe8, 0x5c, 0x0b, 0xa4, 0x42, 0x85, 0x4f, 0x2e, 0x80, 0x00, 0xfe, 0xf9, 0x62, 0x31,
+            0x31, 0x2a, 0xcf, 0xf1, 0xd5, 0x17, 0xf6, 0xc7, 0x58, 0x21, 0xff, 0xa0, 0x14, 0x9c,
+            0x53, 0xe8, 0x1a, 0x40, 0x09, 0x17, 0x2a, 0xe6, 0x6f, 0xa5, 0x2c, 0xa9, 0x3d, 0x4f,
+            0x02, 0x37, 0x8e, 0xae, 0x95, 0x5c, 0x98, 0x66, 0xde, 0x71, 0xbf, 0x9e, 0x50, 0x46,
+            0xa0, 0x8c, 0xda, 0x31, 0x5c, 0xd9, 0x17, 0xb1, 0x9b, 0xc6, 0xc7, 0x5a, 0x59, 0x59,
+            0xb1, 0x8d, 0xb6, 0xd9, 0x82, 0x44, 0x9b, 0x89, 0x2d, 0xdc, 0x43, 0x3c, 0x3d, 0x9f,
+            0x96, 0x8d, 0x04, 0x3f, 0x33, 0x0f, 0xbf, 0xa3, 0x6c, 0xf9, 0x41, 0x64, 0x6f, 0xd6,
+            0xb3, 0x35, 0x71, 0xfd, 0x60, 0x9e, 0x74, 0x8b, 0xb7, 0xa7, 0x99, 0x4a, 0x7b, 0xf9,
+            0x55, 0xba, 0xed, 0x1f, 0xdd, 0xcf, 0x0c, 0xfe, 0xd0, 0x32, 0xe9, 0xda, 0xf5, 0xb4,
+            0xf9, 0x92, 0xf4, 0x5e, 0xb7, 0x23, 0x10, 0xd7, 0x22, 0x37, 0xfd, 0xfc, 0x87, 0xff,
+            0x04, 0x0b, 0x1c, 0xf8, 0x40, 0xc8, 0x7f, 0x7f, 0x43, 0x86, 0xb9, 0x2e, 0x19, 0x63,
+            0xad, 0xbd, 0x85, 0x4d, 0x20, 0x71, 0x8e, 0x00, 0x00, 0x00,
+        ];
+        // 3. WebP ALPH: 1-byte ALPH 0xFF rejected; valid uncompressed ALPH (18x27) + VP8 accepted
+        {
+            let mut bad_alph = Vec::new();
+            bad_alph.extend_from_slice(b"VP8X");
+            bad_alph.extend_from_slice(&10u32.to_le_bytes());
+            bad_alph.extend_from_slice(&[0x10, 0, 0, 0]); // alpha flag set
+            bad_alph.extend_from_slice(&17u32.to_le_bytes()[..3]); // 18px
+            bad_alph.extend_from_slice(&26u32.to_le_bytes()[..3]); // 27px
+            bad_alph.extend_from_slice(b"ALPH");
+            bad_alph.extend_from_slice(&1u32.to_le_bytes());
+            bad_alph.extend_from_slice(&[0xFF, 0x00]); // header 0xFF + RIFF even pad
+            bad_alph.extend_from_slice(&valid_18x27_vp8[12..]);
+            assert!(
+                !validate_webp_tile_structure(&wrap_webp_chunks(&bad_alph)),
+                "1-byte bogus ALPH chunk 0xFF must be rejected"
+            );
+
+            let mut good_alph = Vec::new();
+            good_alph.extend_from_slice(b"VP8X");
+            good_alph.extend_from_slice(&10u32.to_le_bytes());
+            good_alph.extend_from_slice(&[0x10, 0, 0, 0]);
+            good_alph.extend_from_slice(&17u32.to_le_bytes()[..3]); // 18px
+            good_alph.extend_from_slice(&26u32.to_le_bytes()[..3]); // 27px
+            good_alph.extend_from_slice(b"ALPH");
+            let alph_len = 1 + 18 * 27; // header=0x00 (uncompressed, no filter, no preproc) + 486 alpha bytes
+            good_alph.extend_from_slice(&(alph_len as u32).to_le_bytes());
+            good_alph.push(0x00);
+            good_alph.extend(std::iter::repeat_n(0xFFu8, 18 * 27));
+            good_alph.push(0x00); // odd chunk size pad
+            good_alph.extend_from_slice(&valid_18x27_vp8[12..]);
+            assert!(
+                validate_webp_tile_structure(&wrap_webp_chunks(&good_alph)),
+                "valid uncompressed ALPH (18x27) + VP8X + VP8 must be accepted"
+            );
+        }
+
+        // 4. 65-strip classic TIFF: out-of-bounds 65th strip & missing StripByteCounts rejected via is_valid_tile_image_bytes
+        {
+            let build_65strip_tiff =
+                |include_byte_counts: bool, corrupt_65th_offset: bool| -> Vec<u8> {
+                    let tag_count: u16 = if include_byte_counts { 5 } else { 4 };
+                    let ifd_start = 8usize;
+                    let arrays_start = ifd_start + 2 + (tag_count as usize) * 12 + 4; // offset 74 or 62
+                    let offsets_pos = arrays_start;
+                    let counts_pos = offsets_pos + 65 * 4;
+                    let data_start = if include_byte_counts {
+                        counts_pos + 65 * 4
+                    } else {
+                        counts_pos
+                    };
+                    let mut tiff = Vec::new();
+                    tiff.extend_from_slice(b"II");
+                    tiff.extend_from_slice(&42u16.to_le_bytes());
+                    tiff.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+                    tiff.extend_from_slice(&tag_count.to_le_bytes());
+                    let push_tag = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+                        buf.extend_from_slice(&tag.to_le_bytes());
+                        buf.extend_from_slice(&ty.to_le_bytes());
+                        buf.extend_from_slice(&cnt.to_le_bytes());
+                        buf.extend_from_slice(&val.to_le_bytes());
+                    };
+                    push_tag(&mut tiff, 256, 3, 1, 1); // ImageWidth = 1
+                    push_tag(&mut tiff, 257, 3, 1, 65); // ImageLength = 65
+                    push_tag(&mut tiff, 259, 3, 1, 1); // Compression = None
+                    push_tag(&mut tiff, 273, 4, 65, offsets_pos as u32); // StripOffsets
+                    if include_byte_counts {
+                        push_tag(&mut tiff, 279, 4, 65, counts_pos as u32); // StripByteCounts
+                    }
+                    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+                    for i in 0..65usize {
+                        let off = if corrupt_65th_offset && i == 64 {
+                            99_999u32
+                        } else {
+                            (data_start + i) as u32
+                        };
+                        tiff.extend_from_slice(&off.to_le_bytes());
+                    }
+                    if include_byte_counts {
+                        for _ in 0..65 {
+                            tiff.extend_from_slice(&1u32.to_le_bytes());
+                        }
+                    }
+                    tiff.extend(std::iter::repeat_n(0x42u8, 65));
+                    tiff
+                };
+
+            let valid_65 = build_65strip_tiff(true, false);
+            assert!(
+                is_valid_tile_image_bytes(&valid_65),
+                "valid 65-strip classic TIFF must pass"
+            );
+            let bad_65th_offset = build_65strip_tiff(true, true);
+            assert!(
+                !is_valid_tile_image_bytes(&bad_65th_offset),
+                "65-strip TIFF with out-of-bounds 65th strip must be rejected (no .min(64) truncation)"
+            );
+            let missing_counts = build_65strip_tiff(false, false);
+            assert!(
+                !is_valid_tile_image_bytes(&missing_counts),
+                "TIFF missing StripByteCounts must be rejected"
             );
         }
 

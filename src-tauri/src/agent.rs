@@ -1081,6 +1081,48 @@ impl UnifiedApplication for DesktopGeeAgentService {
             _ => None,
         }
     }
+    fn application_annotate_extension_plan_step(
+        &self,
+        tool_id: &str,
+        host_input: &Value,
+    ) -> Result<Option<serde_json::Map<String, Value>>, Value> {
+        if tool_id != "geo_vector_prepare" {
+            return Ok(None);
+        }
+        let mut clean = host_input.clone();
+        if let Some(obj) = clean.as_object_mut() {
+            obj.remove("_eostage_approval_plan_id");
+        }
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "code": "TOOL_ARGS_INVALID",
+                "error": "MISSING_APP_DATA_DIR: 无法定位应用数据目录",
+            })));
+        };
+        let configured_root = self.inner.application_default_output_root().ok().flatten();
+        match crate::geodata_tools::geo_vector_agent::compute_validated_prepare_source_sha256(
+            &app_data_dir,
+            configured_root.as_deref(),
+            &clean,
+        ) {
+            Ok(sha256) => {
+                let mut ann = serde_json::Map::new();
+                ann.insert(
+                    "_eostage_validated_source_sha256".to_owned(),
+                    Value::String(sha256),
+                );
+                Ok(Some(ann))
+            }
+            Err(err) => Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "code": "TOOL_ARGS_INVALID",
+                "error": err,
+            }))),
+        }
+    }
     fn application_call_extension_tool(
         &self,
         tool_id: &str,
@@ -2979,6 +3021,17 @@ impl DesktopGeeAgentService {
                     .to_string();
 
                 let result = if domain == "raster" {
+                    if input.get("clip_geojson").is_some_and(|v| {
+                        !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+                    }) {
+                        return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": "gis_local_process",
+                            "domain": domain,
+                            "operation": operation,
+                            "error": "GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON: 栅格局部处理不支持 clip_geojson，请改用 crop_bbox",
+                        })));
+                    }
                     let crop_bbox = match input.get("crop_bbox") {
                         None | Some(Value::Null) => None,
                         Some(v) => match serde_json::from_value::<[f64; 4]>(v.clone()) {
@@ -2996,6 +3049,15 @@ impl DesktopGeeAgentService {
                             }
                         },
                     };
+                    if operation.trim().eq_ignore_ascii_case("clip") && crop_bbox.is_none() {
+                        return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                            "ok": false,
+                            "tool_id": "gis_local_process",
+                            "domain": domain,
+                            "operation": operation,
+                            "error": "INVALID_CROP_BBOX: 栅格 clip 操作必须提供有效的 crop_bbox",
+                        })));
+                    }
                     let req = insar_gis::RasterProcessRequest {
                         sources,
                         output_path: safe_out,
@@ -3525,6 +3587,15 @@ fn validate_gis_local_process_agent_input(
                     "GIS_LOCAL_INVALID_OPERATION: 不支持的栅格操作 '{operation}'"
                 ));
             }
+            if input
+                .get("clip_geojson")
+                .is_some_and(|v| !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty()))
+            {
+                return Err(
+                    "GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON: 栅格局部处理不支持 clip_geojson，请改用 crop_bbox"
+                        .to_owned(),
+                );
+            }
             if let Some(crop_val) = input.get("crop_bbox").filter(|v| !v.is_null()) {
                 let bbox = serde_json::from_value::<[f64; 4]>(crop_val.clone()).map_err(|_| {
                     "INVALID_CROP_BBOX: crop_bbox 必须为包含 4 个有限数值的数组".to_owned()
@@ -3540,14 +3611,7 @@ fn validate_gis_local_process_agent_input(
                     return Err("INVALID_CROP_BBOX: crop_bbox 范围无效".to_owned());
                 }
             } else if op_lc == "clip" {
-                let has_geojson = input
-                    .get("clip_geojson")
-                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-                if !has_geojson {
-                    return Err(
-                        "INVALID_CROP_BBOX: clip 操作需要 crop_bbox 或 clip_geojson".to_owned()
-                    );
-                }
+                return Err("INVALID_CROP_BBOX: 栅格 clip 操作必须提供有效的 crop_bbox".to_owned());
             }
             if op_lc == "reproject"
                 && !input
@@ -10443,6 +10507,284 @@ data: [DONE]
         assert_eq!(
             approvals_cnt, 0,
             "rejected inputs must persist 0 agent_approvals rows"
+        );
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r8_geo_vector_prepare_toctou_source_swap_and_raster_clip_geojson_rejected() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let uniq = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-r8-gv-toctou-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let gis_outputs = root.join("gis_outputs");
+        std::fs::create_dir_all(&gis_outputs).unwrap();
+        let p_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
+        std::fs::create_dir_all(&p_dir).unwrap();
+        std::fs::write(
+            p_dir.join("plugin.json"),
+            r#"{"id":"eostage-gdal-stream-plugin","name":"eostage-gdal-stream-plugin","version":"1.0.0","enabled":true}"#,
+        )
+        .unwrap();
+
+        let make_1x1_png = |pixel_gray: u8| -> Vec<u8> {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let append_chunk = |buf: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                buf.extend_from_slice(tag);
+                buf.extend_from_slice(data);
+                let mut c = flate2::Crc::new();
+                c.update(tag);
+                c.update(data);
+                buf.extend_from_slice(&c.sum().to_be_bytes());
+            };
+            append_chunk(&mut png, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+            let mut comp = flate2::Compress::new(flate2::Compression::default(), true);
+            let mut z = vec![0u8; 32];
+            let _ = comp
+                .compress(&[0u8, pixel_gray], &mut z, flate2::FlushCompress::Finish)
+                .unwrap();
+            z.truncate(comp.total_out() as usize);
+            append_chunk(&mut png, b"IDAT", &z);
+            append_chunk(&mut png, b"IEND", &[]);
+            png
+        };
+
+        let sample_png = gis_outputs.join("toctou_src.png");
+        std::fs::write(&sample_png, make_1x1_png(30)).unwrap();
+        std::fs::write(gis_outputs.join("clip_src.png"), make_1x1_png(60)).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let session_id = host
+            .session_create(Some("r8-toctou-and-clip".to_owned()))
+            .unwrap()
+            .session_id;
+        host.permission_mode_set_session(&session_id, Some(PermissionMode::ConfirmChanges))
+            .unwrap();
+
+        // 1. Propose geo_vector_prepare, swap source bytes BEFORE plan_approve -> must fail closed!
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-r8-gv".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "geo_vector_prepare",
+                        "label_zh": "准备样本影像用于矢量矢量化",
+                        "input": {
+                            "gis_output_name": "toctou_src.png",
+                            "target_type": "buildings",
+                            "bands": [1],
+                            "override_crs": "EPSG:4326",
+                            "override_bounds": [117.0, 31.0, 117.1, 31.1]
+                        }
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"done","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let r1 = host
+            .send(&session_id, "propose toctou test", SendContext::default())
+            .unwrap();
+        let mut parked = false;
+        for _ in 0..300 {
+            if host
+                .sessions_list()
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|s| s.session_id == session_id)
+                        .and_then(|s| s.last_run_status)
+                })
+                .as_deref()
+                == Some("awaiting_approval")
+            {
+                parked = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            parked,
+            "geo_vector_prepare plan must park awaiting_approval"
+        );
+
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+        let (plan_id, plan_json): (String, String) = conn
+            .query_row(
+                "SELECT plan_id, plan_json FROM agent_plans ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let intent: Value = serde_json::from_str(&plan_json).unwrap();
+        let card_snapshot = intent
+            .get("card_snapshot")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        // Swap source raster bytes AFTER propose_plan validation & hash binding
+        std::fs::write(&sample_png, make_1x1_png(250)).unwrap();
+
+        host.plan_approve(&plan_id, card_snapshot, None)
+            .expect("plan_approve transitions plan");
+
+        let mut saw_toctou_err = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&r1) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    let ev_str = format!("{:?}", detail.events);
+                    saw_toctou_err = ev_str.contains("GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_toctou_err,
+            "swapping source raster between propose_plan and plan_approve must fail closed with GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL"
+        );
+        let jobs_dir = root.join("geo_vector_jobs");
+        let job_entries = if jobs_dir.exists() {
+            std::fs::read_dir(&jobs_dir).unwrap().count()
+        } else {
+            0
+        };
+        assert_eq!(
+            job_entries, 0,
+            "TOCTOU source mismatch must produce zero geo_vector_jobs directories"
+        );
+
+        // 2. gis_local_process raster clip with clip_geojson MUST be rejected at propose_plan with zero new DB rows.
+        let plans_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        queue.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: "propose-clip-geojson".to_owned(),
+                name: "propose_plan".to_owned(),
+                arguments: json!({
+                    "steps": [{
+                        "tool_id": "gis_local_process",
+                        "label_zh": "裁剪栅格",
+                        "input": {
+                            "domain": "raster",
+                            "operation": "clip",
+                            "sources": ["clip_src.png"],
+                            "clip_geojson": "{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}",
+                            "output_filename": "bad_clip.tif"
+                        }
+                    }]
+                }),
+            }],
+            ..Completion::default()
+        });
+        queue.lock().unwrap().push_back(Completion {
+            text: r#"{"text":"rejected","claims":[]}"#.to_owned(),
+            ..Completion::default()
+        });
+        let r2 = host
+            .send(
+                &session_id,
+                "reject raster clip_geojson",
+                SendContext::default(),
+            )
+            .unwrap();
+        let mut saw_clip_rejection = false;
+        for _ in 0..300 {
+            if let Ok(detail) = host.run_open(&r2) {
+                if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                    let ev_str = format!("{:?}", detail.events);
+                    saw_clip_rejection = ev_str.contains("GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_clip_rejection,
+            "raster clip_geojson in gis_local_process must fail with GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON"
+        );
+        let plans_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            plans_after, plans_before,
+            "rejected raster clip_geojson propose_plan must persist 0 new agent_plans rows"
         );
 
         let _ = app.0.shutdown();

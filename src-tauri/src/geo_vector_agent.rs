@@ -257,9 +257,70 @@ fn same_canonical_raster(existing_path: &str, new_source_path: &Path) -> bool {
     }
 }
 
+fn compute_streaming_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    let mut f = crate::geodata_tools::open_file_readonly_nofollow(path, "GEO_VECTOR_PREPARE")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 /// Strictly read-only preflight validator called before Agent approval/plan persistence.
 /// Guarantees zero directory creation or file writes on invalid inputs.
 pub(crate) fn validate_geo_vector_prepare_input(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    input: &Value,
+) -> Result<(), String> {
+    if input.get("_eostage_validated_source_sha256").is_some() {
+        return Err(
+            "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段".to_owned(),
+        );
+    }
+    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
+}
+
+pub(crate) fn compute_validated_prepare_source_sha256(
+    app_data_dir: &Path,
+    default_output_root: Option<&str>,
+    input: &Value,
+) -> Result<String, String> {
+    validate_geo_vector_prepare_input(app_data_dir, default_output_root, input)?;
+    let requested_job_id = input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let existing_job_dir = match requested_job_id {
+        Some(id) => Some(resolve_contained_job_dir(app_data_dir, id)?),
+        None => None,
+    };
+    let source_path = resolve_prepare_source_path(
+        app_data_dir,
+        default_output_root,
+        input,
+        existing_job_dir.as_deref(),
+    )?;
+    compute_streaming_file_sha256(&source_path)
+}
+
+fn validate_geo_vector_prepare_input_core(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
@@ -761,6 +822,39 @@ pub(crate) fn handle_geo_vector_prepare(
             }));
         }
     };
+    if let Err(err) =
+        validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
+    {
+        return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+            "ok": false,
+            "tool_id": "geo_vector_prepare",
+            "error": err,
+        }));
+    }
+    if let Some(expected_sha) = input
+        .get("_eostage_validated_source_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match compute_streaming_file_sha256(&source_path) {
+            Ok(actual_sha) if actual_sha == expected_sha => {}
+            Ok(_) => {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "geo_vector_prepare",
+                    "error": "GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL: 源栅格文件在审批后发生变化，已拒绝生成任务目录",
+                }));
+            }
+            Err(err) => {
+                return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": "geo_vector_prepare",
+                    "error": err,
+                }));
+            }
+        }
+    }
 
     let existing_meta = is_existing_retry
         .then(|| load_geo_vector_job_meta(&job_dir).ok())
