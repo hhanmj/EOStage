@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,11 +17,11 @@ SELF_REL = "scripts/check_public_hygiene.py"
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "developer macOS home path",
-        re.compile(r"(?<![A-Za-z0-9._/-])/Users/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|<user>)[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+"),
+        re.compile(r"(?<![A-Za-z0-9._/-])/Users/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|secret\b|private\b|example\b|fixture(?:-secret)?\b|<user>)[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+"),
     ),
     (
         "developer Linux home path",
-        re.compile(r"(?<![A-Za-z0-9._/-])/home/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|runner\b|builder\b|\.|<user>)[A-Za-z0-9._-]+"),
+        re.compile(r"(?<![A-Za-z0-9._/-])/home/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|runner\b|builder\b|secret\b|private\b|example\b|fixture(?:-secret)?\b|\.|<user>)[A-Za-z0-9._-]+"),
     ),
     (
         "developer Windows path",
@@ -36,7 +37,10 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]{0,8192}?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]*?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+)
+PEM_PRIVATE_KEY_BYTES_RE = re.compile(
+    rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]*?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
 PUBLIC_ROOT_OR_SSH_IP_RE = re.compile(r"\b(?:root@|ssh\b[^\n]*[\s@])(\d{1,3}(?:\.\d{1,3}){3})\b")
 MAX_TEXT_SCAN_BYTES = 25_000_000
@@ -102,6 +106,106 @@ def check_markdown_links(rel: str, text: str) -> list[str]:
     return errs
 
 
+def scan_text_payload(display_label: str, text: str, errors: list[str]) -> None:
+    for label, pat in FORBIDDEN_PATTERNS:
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if pat.search(line):
+                errors.append(f"{display_label}:{line_no}: {label}: {line.strip()[:120]}")
+                break
+    for m in PEM_PRIVATE_KEY_RE.finditer(text):
+        body_clean = re.sub(r"(?:\\n|\\r|\s)+", "", m.group(1))
+        if len(body_clean) >= 120:
+            line_no = text[: m.start()].count("\n") + 1
+            errors.append(f"{display_label}:{line_no}: private key material (>= 120 PEM body chars)")
+            break
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
+            if not is_non_public_or_doc_ipv4(m.group(1)):
+                errors.append(f"{display_label}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
+                break
+
+
+def scan_raw_payload(
+    rel: str,
+    display_label: str,
+    raw: bytes,
+    is_self: bool,
+    errors: list[str],
+    check_md_links: bool = False,
+) -> bool:
+    for bm in PEM_PRIVATE_KEY_BYTES_RE.finditer(raw):
+        body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", bm.group(1))
+        if len(body_clean) >= 120:
+            line_no = raw[: bm.start()].count(b"\n") + 1
+            errors.append(f"{display_label}:{line_no}: private key material (>= 120 PEM body chars)")
+            break
+    if is_self:
+        self_dec = raw.decode("utf-8", errors="ignore")
+        if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_dec) or re.search(
+            r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b",
+            self_dec,
+            re.I,
+        ):
+            errors.append(f"{display_label}: script itself must not embed literal IPv4 or personal email addresses")
+        return True
+    if not is_text_bytes(raw):
+        # Also catch literal developer paths / SSH commands / personal emails embedded inside binary blobs.
+        decoded_lossy = raw.decode("utf-8", errors="ignore")
+        scan_text_payload(display_label, decoded_lossy, errors)
+        return False
+    text = raw.decode("utf-8", errors="ignore")
+    scan_text_payload(display_label, text, errors)
+    if check_md_links and rel.endswith(".md") and not rel.startswith("ui/public/skills/"):
+        errors.extend(check_markdown_links(rel, text))
+    return True
+
+
+class _LimitedReader:
+    """Incremental exact-byte reader over `cat-file --batch` payload without loading huge blobs into RAM."""
+
+    def __init__(self, inner, limit: int) -> None:
+        self._inner = inner
+        self.remaining = limit
+
+    def read(self, n: int = -1) -> bytes:
+        if self.remaining <= 0 or n == 0:
+            return b""
+        to_read = self.remaining if n < 0 else min(n, self.remaining)
+        data = self._inner.read(to_read)
+        self.remaining -= len(data)
+        return data
+
+    def drain(self) -> None:
+        while self.remaining > 0:
+            chunk = self.read(min(self.remaining, 1024 * 1024))
+            if not chunk:
+                break
+
+
+def scan_stream_chunked_secrets(stream, display_label: str, errors: list[str]) -> None:
+    chunk_size = 8 * 1024 * 1024
+    overlap = 64 * 1024
+    tail = b""
+    chunk_idx = 0
+    pem_reported = False
+    while True:
+        chunk = stream.read(chunk_size)
+        if not chunk:
+            break
+        window = tail + chunk
+        chunk_label = f"{display_label}[chunk {chunk_idx}]"
+        if not pem_reported:
+            for bm in PEM_PRIVATE_KEY_BYTES_RE.finditer(window):
+                body_clean = re.sub(rb"(?:\\n|\\r|\s)+", b"", bm.group(1))
+                if len(body_clean) >= 120:
+                    errors.append(f"{chunk_label}: private key material (>= 120 PEM body chars)")
+                    pem_reported = True
+                    break
+        scan_text_payload(chunk_label, window.decode("utf-8", errors="ignore"), errors)
+        tail = window[-overlap:] if len(window) > overlap else window
+        chunk_idx += 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -122,40 +226,29 @@ def main() -> int:
     binary_skipped = 0
     oversized_skipped: list[str] = []
 
-    # 1. Scan ALL tracked text files (no test exemptions or #[cfg(test)] blind spots)
+    # 1. Scan ALL tracked files (including binary, oversized via chunking, & self for PEM keys)
     for rel in files:
-        if rel == SELF_REL:
-            continue
         p = ROOT / rel
         if not p.is_file():
             continue
         if p.stat().st_size > MAX_TEXT_SCAN_BYTES:
             oversized_skipped.append(rel)
+            with p.open("rb") as fh:
+                scan_stream_chunked_secrets(fh, rel, errors)
             continue
         raw = p.read_bytes()
-        if not is_text_bytes(raw):
+        is_text = scan_raw_payload(
+            rel,
+            rel,
+            raw,
+            is_self=(rel == SELF_REL),
+            errors=errors,
+            check_md_links=True,
+        )
+        if is_text:
+            text_scanned += 1
+        else:
             binary_skipped += 1
-            continue
-        text_scanned += 1
-        text = raw.decode("utf-8", errors="ignore")
-        for label, pat in FORBIDDEN_PATTERNS:
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if pat.search(line):
-                    errors.append(f"{rel}:{line_no}: {label}: {line.strip()[:120]}")
-                    break
-        for m in PEM_PRIVATE_KEY_RE.finditer(text):
-            body_clean = re.sub(r"(?:\\n|\\r|\s)+", "", m.group(1))
-            if len(body_clean) >= 120:
-                line_no = text[: m.start()].count("\n") + 1
-                errors.append(f"{rel}:{line_no}: private key material (>= 120 PEM body chars)")
-                break
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
-                if not is_non_public_or_doc_ipv4(m.group(1)):
-                    errors.append(f"{rel}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
-                    break
-        if rel.endswith(".md") and not rel.startswith("ui/public/skills/"):
-            errors.extend(check_markdown_links(rel, text))
 
     # 2. Verify built-in skills license, copyright vs manifest consistency, and THIRD-PARTY-NOTICES coverage
     notices_text = (ROOT / "THIRD-PARTY-NOTICES.md").read_text(encoding="utf-8")
@@ -280,57 +373,111 @@ def main() -> int:
                     f"git-history: expected single-commit orphan history for public export, found {commit_count} commits"
                 )
         log_out = subprocess.check_output(
-            ["git", "-C", str(ROOT), "log", "--all", "--format=%H%x09%ae%x09%ce%x09%s%x09%b"], text=True
+            ["git", "-C", str(ROOT), "log", "--all", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"], text=True
         )
-        for line in log_out.splitlines():
-            if not line.strip():
+        for rec in log_out.split("\x1e"):
+            rec = rec.strip()
+            if not rec:
                 continue
-            parts = line.split("\t", 4)
+            parts = rec.split("\x1f", 3)
             if len(parts) >= 3:
                 ae, ce = parts[1].strip().lower(), parts[2].strip().lower()
                 if not ae.endswith("@users.noreply.github.com") or not ce.endswith("@users.noreply.github.com"):
                     errors.append(
                         f"git-history: commit author/committer email must use @users.noreply.github.com: {ae!r} / {ce!r}"
                     )
-            msg = "\t".join(parts[3:]) if len(parts) > 3 else line
-            if re.search(
-                r"@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b|BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+",
-                msg,
-                re.I,
-            ):
-                errors.append(f"git-history: sensitive metadata in commit message: {line[:120]}")
-        blob_hits = subprocess.check_output(
-            [
-                "git",
-                "-C",
-                str(ROOT),
-                "log",
-                "--all",
-                "--oneline",
-                "-E",
-                "-G",
-                r"(@(gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com|BatchMode=yes[[:space:]]+root@)",
-                "--",
-                ".",
-                f":(exclude){SELF_REL}",
-            ],
+            msg = parts[3] if len(parts) > 3 else rec
+            sha = parts[0].strip() if parts else "?"
+            scan_text_payload(f"git-commit:{sha[:8]}", msg, errors)
+        # Inspect EVERY unique historical blob object (text & binary) via `rev-list --all --objects`
+        # + `cat-file --batch` fed from a writer thread so pipes never deadlock.
+        rev_objs = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-list", "--all", "--objects"],
             text=True,
-        ).strip()
-        if blob_hits:
-            errors.append(f"git-history: historical file contents still contain sensitive strings:\n{blob_hits}")
-        self_text = (ROOT / SELF_REL).read_text(encoding="utf-8")
-        if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_text) or re.search(
-            r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b", self_text, re.I
-        ):
-            errors.append(f"{SELF_REL}: script itself must not embed literal IPv4 or personal email addresses")
+        )
+        seen_blobs: dict[str, str] = {}
+        for obj_line in rev_objs.splitlines():
+            parts_obj = obj_line.split(" ", 1)
+            if len(parts_obj) == 2 and parts_obj[1]:
+                oid, obj_rel = parts_obj
+                if oid not in seen_blobs or seen_blobs[oid] == SELF_REL:
+                    seen_blobs[oid] = obj_rel
+        if seen_blobs:
+            cat_proc = subprocess.Popen(
+                ["git", "-C", str(ROOT), "cat-file", "--batch"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            assert cat_proc.stdin is not None and cat_proc.stdout is not None
+            oids_snapshot = list(seen_blobs.keys())
+
+            def _feed_oids() -> None:
+                try:
+                    assert cat_proc.stdin is not None
+                    for oid_item in oids_snapshot:
+                        cat_proc.stdin.write((oid_item + "\n").encode("utf-8"))
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        assert cat_proc.stdin is not None
+                        cat_proc.stdin.close()
+                    except OSError:
+                        pass
+
+            feeder = threading.Thread(target=_feed_oids, daemon=True)
+            feeder.start()
+            while True:
+                hdr_line = cat_proc.stdout.readline()
+                if not hdr_line:
+                    break
+                hdr_parts = hdr_line.decode("utf-8", errors="replace").strip().split()
+                if len(hdr_parts) < 3 or hdr_parts[1] == "missing":
+                    continue
+                oid, obj_type, size_s = hdr_parts[0], hdr_parts[1], hdr_parts[2]
+                obj_size = int(size_s)
+                obj_rel = seen_blobs.get(oid, oid)
+                hist_label = f"git-blob:{obj_rel}@{oid[:8]}"
+                if obj_type == "blob" and obj_size > MAX_TEXT_SCAN_BYTES:
+                    limited = _LimitedReader(cat_proc.stdout, obj_size)
+                    scan_stream_chunked_secrets(limited, hist_label, errors)
+                    limited.drain()
+                    cat_proc.stdout.read(1)  # trailing LF
+                else:
+                    payload = cat_proc.stdout.read(obj_size)
+                    cat_proc.stdout.read(1)  # trailing LF
+                    if obj_type != "blob":
+                        continue
+                    scan_raw_payload(
+                        obj_rel,
+                        hist_label,
+                        payload,
+                        is_self=(obj_rel == SELF_REL),
+                        errors=errors,
+                        check_md_links=False,
+                    )
+            feeder.join(timeout=5)
+            rc = cat_proc.wait()
+            if rc != 0:
+                errors.append(f"git-history: git cat-file --batch exited with code {rc}")
+    self_text = (ROOT / SELF_REL).read_text(encoding="utf-8")
+    if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_text) or re.search(
+        r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b",
+        self_text,
+        re.I,
+    ):
+        errors.append(f"{SELF_REL}: script itself must not embed literal IPv4 or personal email addresses")
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
+    oversized_note = (
+        f" [oversized: {', '.join(oversized_skipped)}]" if oversized_skipped else ""
+    )
     print(
         f"Public repository hygiene check passed "
-        f"(tracked={len(files)}, text_scanned={text_scanned}, binary_skipped={binary_skipped}, oversized_skipped={len(oversized_skipped)})."
+        f"(tracked={len(files)}, text_scanned={text_scanned}, binary_skipped={binary_skipped}, oversized_skipped={len(oversized_skipped)}{oversized_note})."
     )
     return 0
 

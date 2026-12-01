@@ -318,7 +318,10 @@ def main() -> None:
                     rel_path = member[len(prefix):]
                     content = zf.read(member).decode("utf-8")
                     assert_clean_skill_text(f"{sid}/{rel_path}", content)
-                    out_file = skill_dir / rel_path
+                    skill_root_resolved = skill_dir.resolve()
+                    out_file = (skill_dir / rel_path).resolve()
+                    if not out_file.is_relative_to(skill_root_resolved):
+                        raise ValueError(f"Unsafe zip member path traversal in {zip_path}: {member!r}")
                     out_file.parent.mkdir(parents=True, exist_ok=True)
                     out_file.write_text(content, encoding="utf-8")
                     extracted_count += 1

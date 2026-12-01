@@ -4741,19 +4741,29 @@ mod unix_dir_io {
         (st.st_mode & libc::S_IFMT) == libc::S_IFREG
     }
 
+    /// Open a regular file non-blockingly (`O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`) and confirm via
+    /// metadata that it is a regular file so FIFOs / device nodes never block or pass.
     pub(super) fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
             libc::openat(
                 dir_fd,
                 cname.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is not a regular file",
+            ));
+        }
+        Ok(file)
     }
 
     pub(super) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
@@ -4788,14 +4798,32 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+    pub(super) fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstat(fd, &mut st) };
+        if rc == 0 {
+            Ok(st)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn unlinkat_anchored_flags(
+        dir_fd: RawFd,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> io::Result<()> {
         let cname = cstr_from_os_io(name)?;
-        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), flags) };
         if rc == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+        unlinkat_anchored_flags(dir_fd, name, 0)
     }
 
     enum StepOutcome {
@@ -5065,6 +5093,55 @@ fn open_file_readonly_nofollow(path: &Path, context_tag: &str) -> Result<fs::Fil
     }
 }
 
+fn read_regular_file_bytes(mut file: fs::File, context_tag: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX_ARCHIVE_MEMBER_BYTES: u64 = 512 * 1024 * 1024;
+    let mut buf = Vec::new();
+    (&mut file)
+        .take(MAX_ARCHIVE_MEMBER_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{context_tag}: read failed ({e})"))?;
+    if (buf.len() as u64) > MAX_ARCHIVE_MEMBER_BYTES {
+        return Err(format!("{context_tag}: file exceeds size cap"));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn open_in_dir_fd_readonly_nofollow(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    context_tag: &str,
+) -> Result<fs::File, String> {
+    if let Some(st) = unix_dir_io::fstatat_nofollow(dir_fd, name)
+        .map_err(|e| format!("{context_tag}: stat failed ({e})"))?
+    {
+        if unix_dir_io::is_symlink_stat(&st) {
+            return Err(format!("{context_tag}: symlink path is rejected"));
+        }
+        if !unix_dir_io::is_reg_stat(&st) {
+            return Err(format!("{context_tag}: path is not a regular file"));
+        }
+    }
+    unix_dir_io::openat_readonly_nofollow(dir_fd, name).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            format!("{context_tag}: symlink path is rejected")
+        } else {
+            format!("{context_tag}: open failed ({e})")
+        }
+    })
+}
+
+#[cfg(unix)]
+fn read_bytes_in_dir_fd_nofollow(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    context_tag: &str,
+) -> Result<Vec<u8>, String> {
+    let f = open_in_dir_fd_readonly_nofollow(dir_fd, name, context_tag)?;
+    read_regular_file_bytes(f, context_tag)
+}
+
 fn check_no_symlink_ancestors_io(path: &Path, context_tag: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -5243,6 +5320,7 @@ fn write_exclusive_temp_in_dir(
     Ok(tmp)
 }
 
+#[cfg(test)]
 fn write_staged_tile_temp(
     out_dir: &Path,
     stem: &str,
@@ -5283,6 +5361,45 @@ fn write_staged_tile_temp(
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn atomic_write_bytes_in_dir_fd(
+    parent_fd: std::os::unix::io::RawFd,
+    parent_for_err: &Path,
+    dest_name: &std::ffi::OsStr,
+    bytes: &[u8],
+    tag: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    unix_dir_io::check_target_not_symlink_or_dir_anchored(parent_fd, dest_name, tag)?;
+    let dest_as_path = Path::new(dest_name);
+    let stem = dest_as_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data");
+    let ext = dest_as_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tmp");
+    let (_tmp_path, tmp_name, mut f) =
+        unix_dir_io::create_exclusive_temp_in_dir_fd(parent_fd, parent_for_err, stem, ext, tag)?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = unix_dir_io::unlinkat_anchored(parent_fd, &tmp_name);
+        return Err(format!("{tag}: WRITE_TMP_FAILED: {e}"));
+    }
+    drop(f);
+    if let Err(err) =
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(parent_fd, dest_name, tag)
+    {
+        let _ = unix_dir_io::unlinkat_anchored(parent_fd, &tmp_name);
+        return Err(err);
+    }
+    unix_dir_io::renameat_anchored(parent_fd, &tmp_name, parent_fd, dest_name).map_err(|e| {
+        let _ = unix_dir_io::unlinkat_anchored(parent_fd, &tmp_name);
+        format!("{tag}: RENAME_FAILED: {e}")
+    })
+}
+
 pub(crate) fn atomic_write_bytes_exclusive(
     dest_path: &Path,
     bytes: &[u8],
@@ -5294,56 +5411,12 @@ pub(crate) fn atomic_write_bytes_exclusive(
         .ok_or_else(|| format!("{tag}: INVALID_DEST_PARENT"))?;
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::io::AsRawFd;
         let dest_name = dest_path
             .file_name()
             .ok_or_else(|| format!("{tag}: INVALID_DEST_FILENAME"))?;
         let parent_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, tag)?;
-        unix_dir_io::check_target_not_symlink_or_dir_anchored(
-            parent_fd.as_raw_fd(),
-            dest_name,
-            tag,
-        )?;
-        let stem = dest_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("data");
-        let ext = dest_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tmp");
-        let (_tmp_path, tmp_name, mut f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
-            parent_fd.as_raw_fd(),
-            parent,
-            stem,
-            ext,
-            tag,
-        )?;
-        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            drop(f);
-            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
-            return Err(format!("{tag}: WRITE_TMP_FAILED: {e}"));
-        }
-        drop(f);
-        if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
-            parent_fd.as_raw_fd(),
-            dest_name,
-            tag,
-        ) {
-            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
-            return Err(err);
-        }
-        unix_dir_io::renameat_anchored(
-            parent_fd.as_raw_fd(),
-            &tmp_name,
-            parent_fd.as_raw_fd(),
-            dest_name,
-        )
-        .map_err(|e| {
-            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
-            format!("{tag}: RENAME_FAILED: {e}")
-        })
+        atomic_write_bytes_in_dir_fd(parent_fd.as_raw_fd(), parent, dest_name, bytes, tag)
     }
     #[cfg(not(unix))]
     {
@@ -5570,7 +5643,7 @@ fn handle_xyz_tile_verify_outcome(
 }
 
 fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
-    if !raster_path.is_file() {
+    if open_file_readonly_nofollow(raster_path, "PREVIEW_RASTER").is_err() {
         return;
     }
     let engine = discover_native_gis_engine();
@@ -10894,6 +10967,14 @@ pub fn execute_open_geodata_query_with_progress(
                 }));
             }
 
+            let shared_native_engine = discover_native_gis_engine();
+            if will_stitch_raster && !shared_native_engine.is_discovered() {
+                return Err(
+                    "XYZ_STITCH_UNAVAILABLE: 原生 GIS 运行时不可用，无法执行瓦片镶嵌或裁剪导出。"
+                        .to_owned(),
+                );
+            }
+
             let out_dir = req
                 .output_path
                 .as_deref()
@@ -11051,14 +11132,58 @@ pub fn execute_open_geodata_query_with_progress(
             let consecutive_failures = std::sync::atomic::AtomicUsize::new(0);
             let total_bytes_atomic = std::sync::atomic::AtomicU64::new(0);
             let progress_step = (total_planned_tiles / 50).max(1);
-            type FallbackParentTileMap =
-                std::collections::HashMap<(u32, u32, u32), (String, Vec<u8>)>;
-            let fallback_parent_cache: std::sync::Mutex<FallbackParentTileMap> =
-                std::sync::Mutex::new(std::collections::HashMap::new());
+            struct BoundedFallbackParentCache {
+                order: std::collections::VecDeque<(u32, u32, u32)>,
+                map: std::collections::HashMap<(u32, u32, u32), (String, Vec<u8>)>,
+                total_bytes: usize,
+            }
+            impl BoundedFallbackParentCache {
+                const MAX_ENTRIES: usize = 64;
+                const MAX_BYTES: usize = 64 * 1024 * 1024;
+                fn new() -> Self {
+                    Self {
+                        order: std::collections::VecDeque::new(),
+                        map: std::collections::HashMap::new(),
+                        total_bytes: 0,
+                    }
+                }
+                fn get(&self, key: &(u32, u32, u32)) -> Option<&(String, Vec<u8>)> {
+                    self.map.get(key)
+                }
+                fn insert(&mut self, key: (u32, u32, u32), val: (String, Vec<u8>)) {
+                    let entry_bytes = val.1.len();
+                    if entry_bytes > Self::MAX_BYTES {
+                        return;
+                    }
+                    if let Some((_, old_bytes)) = self.map.remove(&key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+                        self.order.retain(|k| k != &key);
+                    }
+                    while self.map.len() >= Self::MAX_ENTRIES
+                        || self.total_bytes.saturating_add(entry_bytes) > Self::MAX_BYTES
+                    {
+                        if let Some(oldest) = self.order.pop_front() {
+                            if let Some((_, evicted)) = self.map.remove(&oldest) {
+                                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+                    self.order.push_back(key);
+                    self.map.insert(key, val);
+                }
+            }
+            let fallback_parent_cache: std::sync::Mutex<BoundedFallbackParentCache> =
+                std::sync::Mutex::new(BoundedFallbackParentCache::new());
             let collected_tiles: std::sync::Mutex<Vec<DownloadedXyzTile>> =
                 std::sync::Mutex::new(Vec::new());
             let newly_created_files: std::sync::Mutex<Vec<PathBuf>> =
                 std::sync::Mutex::new(Vec::new());
+            #[cfg(unix)]
+            let pinned_out_dir_fd: std::sync::Mutex<Option<std::os::unix::io::OwnedFd>> =
+                std::sync::Mutex::new(None);
             let track_new_out_dir = !created_out_ancestors.is_empty();
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
@@ -11081,7 +11206,6 @@ pub fn execute_open_geodata_query_with_progress(
                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
             };
             let early_failure_threshold = worker_count.clamp(6, 12);
-            let shared_native_engine = discover_native_gis_engine();
 
             std::thread::scope(|scope| {
                 for _ in 0..worker_count {
@@ -11120,11 +11244,12 @@ pub fn execute_open_geodata_query_with_progress(
                             | XyzTileFetchOutcome::TransientError => {}
                         }
 
-                        // Super-zoom fallback: if provider returns 404/empty at high zoom,
-                        // automatically fall back to nearest parent tile (bounded shift <= 4) and crop+upsample the exact child sub-quadrant.
+                        // Super-zoom fallback: requires native GIS runtime so we never persist
+                        // uncropped full parent tiles disguised under child (z, x, y) filenames.
                         if final_bytes.is_none()
                             && !abort_flag.load(std::sync::atomic::Ordering::Acquire)
                             && z > 18
+                            && shared_native_engine.is_discovered()
                         {
                             let min_fb_z = z.saturating_sub(4).max(14);
                             for fb_z in (min_fb_z..z).rev() {
@@ -11147,16 +11272,33 @@ pub fn execute_open_geodata_query_with_progress(
                                 let fb_url = build_tile_url(fb_x, fb_y, fb_z);
                                 match fetch_xyz_tile_bytes_guarded(app_data_dir, &fb_url, &abort_flag) {
                                     XyzTileFetchOutcome::Ok(vec_b) => {
-                                        if let Ok(mut cache) = fallback_parent_cache.lock() {
-                                            cache.insert(
-                                                (fb_z, fb_x, fb_y),
-                                                (fb_url.clone(), vec_b.clone()),
-                                            );
+                                        let parent_ok = if shared_native_engine.is_discovered() {
+                                            match handle_xyz_tile_verify_outcome(
+                                                shared_native_engine
+                                                    .verify_xyz_tile_decodable_bytes(&vec_b),
+                                                None,
+                                            ) {
+                                                Ok(valid) => valid,
+                                                Err(fatal_msg) => {
+                                                    record_fatal_error(fatal_msg);
+                                                    break;
+                                                }
+                                            }
+                                        } else {
+                                            true
+                                        };
+                                        if parent_ok {
+                                            if let Ok(mut cache) = fallback_parent_cache.lock() {
+                                                cache.insert(
+                                                    (fb_z, fb_x, fb_y),
+                                                    (fb_url.clone(), vec_b.clone()),
+                                                );
+                                            }
+                                            final_url = fb_url;
+                                            final_bytes = Some(vec_b);
+                                            fallback_zoom_used = Some(fb_z);
+                                            break;
                                         }
-                                        final_url = fb_url;
-                                        final_bytes = Some(vec_b);
-                                        fallback_zoom_used = Some(fb_z);
-                                        break;
                                     }
                                     XyzTileFetchOutcome::RateLimited(code) => {
                                         record_abort(format!(
@@ -11213,6 +11355,60 @@ pub fn execute_open_geodata_query_with_progress(
                             continue;
                         };
 
+                        let record_decode_failure_or_abort = || -> bool {
+                            let failed = failed_atomic
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                + 1;
+                            let streak = consecutive_failures
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                + 1;
+                            let done = completed_atomic.load(std::sync::atomic::Ordering::Acquire);
+                            if done == 0 && streak >= early_failure_threshold {
+                                record_abort(format!(
+                                    "XYZ_TILE_DECODE_FAILED: 连续 {streak} 次瓦片像素解码校验失败（{source_key}），已中止并发下载。"
+                                ));
+                                return true;
+                            }
+                            if (done + failed).is_multiple_of(progress_step)
+                                || (done + failed) == total_planned_tiles
+                            {
+                                on_progress(json!({
+                                    "phase": "downloading",
+                                    "source": source_key,
+                                    "zooms": target_zooms,
+                                    "zoom": z,
+                                    "x": x,
+                                    "y": y,
+                                    "completed_tiles": done,
+                                    "failed_tiles": failed,
+                                    "total_tiles": total_planned_tiles,
+                                    "total_bytes": total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed),
+                                }));
+                            }
+                            false
+                        };
+
+                        // Verify the raw downloaded payload via GDAL `/vsimem/` BEFORE any fallback
+                        // crop or disk touch (cached fallback parents were already verified before cache insert).
+                        if fallback_zoom_used.is_none() && shared_native_engine.is_discovered() {
+                            match handle_xyz_tile_verify_outcome(
+                                shared_native_engine.verify_xyz_tile_decodable_bytes(&bytes),
+                                None,
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    if record_decode_failure_or_abort() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Err(fatal_msg) => {
+                                    record_fatal_error(fatal_msg);
+                                    break;
+                                }
+                            }
+                        }
+
                         let mut header_info = inspect_xyz_tile_header(&bytes);
                         let tile_ext = header_info
                             .detected_ext
@@ -11227,12 +11423,12 @@ pub fn execute_open_geodata_query_with_progress(
 
                         let mut subtile_cropped = false;
                         let mut sub_quadrant_info = None;
-                        let mut src_rect = None;
+                        let src_rect = None;
                         let mut tile_payload_bytes = bytes;
 
                         if let Some(fb_z) = fallback_zoom_used {
                             let shift = z - fb_z;
-                            let sub_div = 1u32 << shift;
+                        let sub_div = 1u32 << shift;
                             let sub_ix = x & (sub_div - 1);
                             let sub_iy = y & (sub_div - 1);
                             sub_quadrant_info = Some(json!({
@@ -11241,144 +11437,71 @@ pub fn execute_open_geodata_query_with_progress(
                                 "sub_ix": sub_ix,
                                 "sub_iy": sub_iy,
                             }));
-                            if shared_native_engine.is_discovered() {
-                                let staged_tile_tmp = match write_staged_tile_temp(
-                                    &out_dir,
-                                    &stem,
-                                    &tile_ext,
-                                    &tile_payload_bytes,
-                                ) {
-                                    Ok(tmp) => tmp,
-                                    Err(err) => {
-                                        record_fatal_error(format!("WRITE_TILE_FAILED: {err}"));
-                                        break;
-                                    }
-                                };
-                                match shared_native_engine.crop_and_upsample_subtile(
-                                    &staged_tile_tmp,
-                                    sub_ix,
-                                    sub_iy,
-                                    shift,
-                                ) {
-                                    Ok(true) => {
-                                        use std::io::Read;
-                                        match open_file_readonly_nofollow(
-                                            &staged_tile_tmp,
-                                            "XYZ_TILE",
-                                        ) {
-                                            Ok(mut f) => {
-                                                let mut cropped = Vec::new();
-                                                if (&mut f)
-                                                    .take(64 * 1024 * 1024 + 1)
-                                                    .read_to_end(&mut cropped)
-                                                    .is_ok()
-                                                    && !cropped.is_empty()
-                                                {
-                                                    subtile_cropped = true;
-                                                    header_info =
-                                                        inspect_xyz_tile_header(&cropped);
-                                                    if let Some(post_ext) = header_info.detected_ext
-                                                    {
-                                                        final_tile_ext = post_ext.to_owned();
-                                                    }
-                                                    tile_payload_bytes = cropped;
-                                                }
+                            match shared_native_engine.crop_and_upsample_subtile_bytes(
+                                &tile_payload_bytes,
+                                sub_ix,
+                                sub_iy,
+                                shift,
+                                &tile_ext,
+                            ) {
+                                Ok(Some(cropped)) if !cropped.is_empty() => {
+                                    match handle_xyz_tile_verify_outcome(
+                                        shared_native_engine
+                                            .verify_xyz_tile_decodable_bytes(&cropped),
+                                        None,
+                                    ) {
+                                        Ok(true) => {
+                                            subtile_cropped = true;
+                                            header_info = inspect_xyz_tile_header(&cropped);
+                                            if let Some(post_ext) = header_info.detected_ext {
+                                                final_tile_ext = post_ext.to_owned();
                                             }
-                                            Err(err) => {
-                                                let _ = fs::remove_file(&staged_tile_tmp);
-                                                record_fatal_error(format!(
-                                                    "WRITE_TILE_FAILED: {err}"
-                                                ));
+                                            tile_payload_bytes = cropped;
+                                        }
+                                        Ok(false) => {
+                                            if record_decode_failure_or_abort() {
                                                 break;
                                             }
+                                            continue;
+                                        }
+                                        Err(fatal_msg) => {
+                                            record_fatal_error(fatal_msg);
+                                            break;
                                         }
                                     }
-                                    Ok(false) => {}
-                                    Err(err) => {
-                                        let _ = fs::remove_file(&staged_tile_tmp);
-                                        record_fatal_error(format!(
-                                            "XYZ_TILE_SUBTILE_FAILED: {}: {err}",
-                                            err.code().as_str()
-                                        ));
-                                        break;
-                                    }
                                 }
-                                let _ = fs::remove_file(&staged_tile_tmp);
-                            }
-                            if !subtile_cropped {
-                                let sub_w = (header_info.width.max(1) / sub_div).max(1);
-                                let sub_h = (header_info.height.max(1) / sub_div).max(1);
-                                src_rect = Some([
-                                    (sub_ix * sub_w).min(header_info.width.saturating_sub(sub_w)),
-                                    (sub_iy * sub_h).min(header_info.height.saturating_sub(sub_h)),
-                                    sub_w,
-                                    sub_h,
-                                ]);
-                            }
-                        }
-
-                        // Full native GDAL `/vsimem/` pixel + alpha decode verification directly on the
-                        // exact `tile_payload_bytes` BEFORE publishing to `out_dir`, so there is zero
-                        // pathname reopen/substitution window between verification and publication.
-                        if shared_native_engine.is_discovered() {
-                            match handle_xyz_tile_verify_outcome(
-                                shared_native_engine
-                                    .verify_xyz_tile_decodable_bytes(&tile_payload_bytes),
-                                None,
-                            ) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    let failed = failed_atomic
-                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                                        + 1;
-                                    let streak = consecutive_failures
-                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                                        + 1;
-                                    let done =
-                                        completed_atomic.load(std::sync::atomic::Ordering::Acquire);
-                                    if done == 0 && streak >= early_failure_threshold {
-                                        record_abort(format!(
-                                            "XYZ_TILE_DECODE_FAILED: 连续 {streak} 次瓦片像素解码校验失败（{source_key}），已中止并发下载。"
-                                        ));
+                                Ok(_) => {
+                                    if record_decode_failure_or_abort() {
                                         break;
-                                    }
-                                    if (done + failed).is_multiple_of(progress_step)
-                                        || (done + failed) == total_planned_tiles
-                                    {
-                                        on_progress(json!({
-                                            "phase": "downloading",
-                                            "source": source_key,
-                                            "zooms": target_zooms,
-                                            "zoom": z,
-                                            "x": x,
-                                            "y": y,
-                                            "completed_tiles": done,
-                                            "failed_tiles": failed,
-                                            "total_tiles": total_planned_tiles,
-                                            "total_bytes": total_bytes_atomic.load(std::sync::atomic::Ordering::Relaxed),
-                                        }));
                                     }
                                     continue;
                                 }
-                                Err(fatal_msg) => {
-                                    record_fatal_error(fatal_msg);
+                                Err(err) => {
+                                    record_fatal_error(format!(
+                                        "XYZ_TILE_SUBTILE_FAILED: {}: {err}",
+                                        err.code().as_str()
+                                    ));
                                     break;
                                 }
                             }
                         }
+
                         let final_tile_ext = final_tile_ext.to_ascii_lowercase();
-                        let img_path = out_dir.join(format!("{stem}.{final_tile_ext}"));
+                        let img_name = format!("{stem}.{final_tile_ext}");
+                        let img_path = out_dir.join(&img_name);
                         let final_world_ext = match final_tile_ext.as_str() {
                             "png" => "pgw",
                             "webp" => "wld",
                             "tif" | "tiff" => "tfw",
                             _ => "jgw",
                         };
-                        let world_path = out_dir.join(format!("{stem}.{final_world_ext}"));
+                        let world_name = format!("{stem}.{final_world_ext}");
+                        let world_path = out_dir.join(&world_name);
+                        let prj_name = format!("{stem}.prj");
                         let [min_x, min_y, max_x, max_y] = tile_to_mercator_bounds(x, y, z);
 
-                        // Hold `write_error` mutex across final abort check + tile/sidecar publish so
-                        // `record_fatal_error` / `record_abort` and sibling tile publication cannot race.
+                        // Hold `write_error` mutex across pinned `out_dir` FD acquisition + final abort
+                        // check + tile/sidecar publish so error cleanup uses the exact same pinned dir FD.
                         {
                             let mut fatal_guard =
                                 write_error.lock().unwrap_or_else(|e| e.into_inner());
@@ -11387,11 +11510,44 @@ pub fn execute_open_geodata_query_with_progress(
                             {
                                 break;
                             }
-                            if let Err(err) = atomic_write_bytes_exclusive(
+                            #[cfg(unix)]
+                            let write_img_res = {
+                                use std::os::unix::io::AsRawFd;
+                                let mut dir_fd_guard = pinned_out_dir_fd
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if dir_fd_guard.is_none() {
+                                    match unix_dir_io::open_dir_anchored_nofollow(
+                                        &out_dir, true, "XYZ_TILE",
+                                    ) {
+                                        Ok(fd) => *dir_fd_guard = Some(fd),
+                                        Err(err) => {
+                                            *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                                            abort_flag
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let out_fd = dir_fd_guard
+                                    .as_ref()
+                                    .expect("pinned out_dir fd")
+                                    .as_raw_fd();
+                                atomic_write_bytes_in_dir_fd(
+                                    out_fd,
+                                    &out_dir,
+                                    std::ffi::OsStr::new(&img_name),
+                                    &tile_payload_bytes,
+                                    "XYZ_TILE",
+                                )
+                            };
+                            #[cfg(not(unix))]
+                            let write_img_res = atomic_write_bytes_exclusive(
                                 &img_path,
                                 &tile_payload_bytes,
                                 "XYZ_TILE",
-                            ) {
+                            );
+                            if let Err(err) = write_img_res {
                                 *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
                                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
                                 break;
@@ -11409,28 +11565,86 @@ pub fn execute_open_geodata_query_with_progress(
                                 let world_content = format!(
                                     "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
                                 );
-                                if atomic_write_bytes_exclusive(
+                                #[cfg(unix)]
+                                let write_world_res = {
+                                    use std::os::unix::io::AsRawFd;
+                                    pinned_out_dir_fd
+                                        .lock()
+                                        .map_err(|_| "WRITE_SIDECAR_FAILED: POISONED".to_owned())
+                                        .and_then(|g| {
+                                            let fd = g.as_ref().ok_or_else(|| {
+                                                "WRITE_SIDECAR_FAILED: MISSING_PINNED_DIR"
+                                                    .to_owned()
+                                            })?;
+                                            atomic_write_bytes_in_dir_fd(
+                                                fd.as_raw_fd(),
+                                                &out_dir,
+                                                std::ffi::OsStr::new(&world_name),
+                                                world_content.as_bytes(),
+                                                "XYZ_WORLD",
+                                            )
+                                        })
+                                };
+                                #[cfg(not(unix))]
+                                let write_world_res = atomic_write_bytes_exclusive(
                                     &world_path,
                                     world_content.as_bytes(),
                                     "XYZ_WORLD",
-                                )
-                                .is_ok()
-                                    && track_new_out_dir
-                                {
-                                    if let Ok(mut nf) = newly_created_files.lock() {
-                                        nf.push(world_path.clone());
+                                );
+                                match write_world_res {
+                                    Ok(()) => {
+                                        if track_new_out_dir {
+                                            if let Ok(mut nf) = newly_created_files.lock() {
+                                                nf.push(world_path.clone());
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        *fatal_guard = Some(format!("WRITE_SIDECAR_FAILED: {err}"));
+                                        abort_flag
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        break;
                                     }
                                 }
-                                if atomic_write_bytes_exclusive(
+                                #[cfg(unix)]
+                                let write_prj_res = {
+                                    use std::os::unix::io::AsRawFd;
+                                    pinned_out_dir_fd
+                                        .lock()
+                                        .map_err(|_| "WRITE_SIDECAR_FAILED: POISONED".to_owned())
+                                        .and_then(|g| {
+                                            let fd = g.as_ref().ok_or_else(|| {
+                                                "WRITE_SIDECAR_FAILED: MISSING_PINNED_DIR"
+                                                    .to_owned()
+                                            })?;
+                                            atomic_write_bytes_in_dir_fd(
+                                                fd.as_raw_fd(),
+                                                &out_dir,
+                                                std::ffi::OsStr::new(&prj_name),
+                                                epsg3857_prj.as_bytes(),
+                                                "XYZ_PRJ",
+                                            )
+                                        })
+                                };
+                                #[cfg(not(unix))]
+                                let write_prj_res = atomic_write_bytes_exclusive(
                                     &prj_path,
                                     epsg3857_prj.as_bytes(),
                                     "XYZ_PRJ",
-                                )
-                                .is_ok()
-                                    && track_new_out_dir
-                                {
-                                    if let Ok(mut nf) = newly_created_files.lock() {
-                                        nf.push(prj_path.clone());
+                                );
+                                match write_prj_res {
+                                    Ok(()) => {
+                                        if track_new_out_dir {
+                                            if let Ok(mut nf) = newly_created_files.lock() {
+                                                nf.push(prj_path.clone());
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        *fatal_guard = Some(format!("WRITE_SIDECAR_FAILED: {err}"));
+                                        abort_flag
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                        break;
                                     }
                                 }
                             }
@@ -11510,17 +11724,17 @@ pub fn execute_open_geodata_query_with_progress(
             let cleanup_new_out_dir = || {
                 if track_new_out_dir {
                     #[cfg(unix)]
-                    if let Ok(dir_fd) =
-                        unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_CLEANUP")
-                    {
-                        use std::os::unix::io::AsRawFd;
-                        if let Ok(nf) = newly_created_files.lock() {
-                            for f in nf.iter() {
-                                if let Some(fname) = f.file_name() {
-                                    let _ = unix_dir_io::unlinkat_anchored(
-                                        dir_fd.as_raw_fd(),
-                                        fname,
-                                    );
+                    if let Ok(guard) = pinned_out_dir_fd.lock() {
+                        if let Some(ref dir_fd) = *guard {
+                            use std::os::unix::io::AsRawFd;
+                            if let Ok(nf) = newly_created_files.lock() {
+                                for f in nf.iter() {
+                                    if let Some(fname) = f.file_name() {
+                                        let _ = unix_dir_io::unlinkat_anchored(
+                                            dir_fd.as_raw_fd(),
+                                            fname,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -11533,7 +11747,27 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                 }
                 for d in &created_out_ancestors {
-                    let _ = fs::remove_dir(d);
+                    #[cfg(unix)]
+                    if let Some(dname) = d.file_name() {
+                        let parent = d
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        if let Ok(pfd) =
+                            unix_dir_io::open_dir_anchored_nofollow(parent, false, "XYZ_CLEANUP")
+                        {
+                            use std::os::unix::io::AsRawFd;
+                            let _ = unix_dir_io::unlinkat_anchored_flags(
+                                pfd.as_raw_fd(),
+                                dname,
+                                libc::AT_REMOVEDIR,
+                            );
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fs::remove_dir(d);
+                    }
                 }
             };
 
@@ -11613,7 +11847,31 @@ pub fn execute_open_geodata_query_with_progress(
                 "total_bytes": total_bytes,
             }));
 
-            let mut mosaic_tif_path_str: Option<String> = None;
+            #[cfg(unix)]
+            let verify_pinned_pkg_fd = || -> Result<std::os::unix::io::RawFd, String> {
+                use std::os::unix::io::AsRawFd;
+                let mut guard = pinned_out_dir_fd
+                    .lock()
+                    .map_err(|_| "XYZ_PKG: PINNED_DIR_POISONED".to_owned())?;
+                let cur_fd = unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_PKG")?;
+                if let Some(ref expected_fd) = *guard {
+                    let exp_st = unix_dir_io::fstat_fd(expected_fd.as_raw_fd())
+                        .map_err(|e| format!("XYZ_PKG: STAT_PINNED_FAILED: {e}"))?;
+                    let cur_st = unix_dir_io::fstat_fd(cur_fd.as_raw_fd())
+                        .map_err(|e| format!("XYZ_PKG: STAT_CUR_FAILED: {e}"))?;
+                    if exp_st.st_dev != cur_st.st_dev || exp_st.st_ino != cur_st.st_ino {
+                        return Err("XYZ_PKG: OUT_DIR_SWAPPED".to_owned());
+                    }
+                } else {
+                    *guard = Some(cur_fd);
+                }
+                Ok(guard.as_ref().expect("pinned pkg fd").as_raw_fd())
+            };
+
+            let post_export_res: Result<Value, String> = (|| {
+                #[cfg(unix)]
+                let pkg_fd = verify_pinned_pkg_fd()?;
+                let mut mosaic_tif_path_str: Option<String> = None;
             let mut exported_mosaic_path_str: Option<String> = None;
             let mut mosaic_vrt_path_str: Option<String> = None;
             let mut mbtiles_path_str: Option<String> = None;
@@ -11725,7 +11983,26 @@ pub fn execute_open_geodata_query_with_progress(
                         vrt_xml.push_str("  </VRTRasterBand>\n");
                     }
                     vrt_xml.push_str("</VRTDataset>\n");
+                    #[cfg(unix)]
+                    {
+                        let vrt_name = vrt_path
+                            .file_name()
+                            .ok_or_else(|| "XYZ_VRT: INVALID_DEST_FILENAME".to_owned())?;
+                        atomic_write_bytes_in_dir_fd(
+                            pkg_fd,
+                            &out_dir,
+                            vrt_name,
+                            vrt_xml.as_bytes(),
+                            "XYZ_VRT",
+                        )?;
+                    }
+                    #[cfg(not(unix))]
                     atomic_write_bytes_exclusive(&vrt_path, vrt_xml.as_bytes(), "XYZ_VRT")?;
+                    if track_new_out_dir {
+                        if let Ok(mut nf) = newly_created_files.lock() {
+                            nf.push(vrt_path.clone());
+                        }
+                    }
                     mosaic_vrt_path_str = Some(vrt_path.to_string_lossy().to_string());
                 }
 
@@ -11735,55 +12012,86 @@ pub fn execute_open_geodata_query_with_progress(
                         "mbtiles" | "zip" | "vrt" => "gtiff",
                         other => other,
                     };
-                    if shared_native_engine.is_discovered() {
-                        let stitch_res = shared_native_engine
-                            .stitch_xyz_tiles_to_geotiff(
-                                &tile_files_for_stitch,
-                                actual_x_min,
-                                actual_x_max,
-                                actual_y_min,
-                                actual_y_max,
-                                geotransform,
-                                epsg3857_prj,
-                                &tif_path,
-                                &compression,
-                                build_pyramids,
-                                stitch_fmt,
-                            )
-                            .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
-                        if let Some(comp_str) = stitch_res["compression"].as_str() {
-                            effective_compression_out = comp_str.to_owned();
+                    #[cfg(unix)]
+                    let exp_parent_dev_ino = {
+                        let pkg_fd_checked = verify_pinned_pkg_fd()?;
+                        let st = unix_dir_io::fstat_fd(pkg_fd_checked)
+                            .map_err(|e| format!("XYZ_PKG: STAT_PINNED_FAILED: {e}"))?;
+                        Some((st.st_dev as u64, st.st_ino as u64))
+                    };
+                    #[cfg(not(unix))]
+                    let exp_parent_dev_ino: Option<(u64, u64)> = None;
+                    let stitch_res = shared_native_engine
+                        .stitch_xyz_tiles_to_geotiff_anchored(
+                            &tile_files_for_stitch,
+                            actual_x_min,
+                            actual_x_max,
+                            actual_y_min,
+                            actual_y_max,
+                            geotransform,
+                            epsg3857_prj,
+                            &tif_path,
+                            &compression,
+                            build_pyramids,
+                            stitch_fmt,
+                            exp_parent_dev_ino,
+                        )
+                        .map_err(|err| format!("{}: {err}", err.code().as_str()))?;
+                    #[cfg(unix)]
+                    let post_stitch_pkg_fd = verify_pinned_pkg_fd()?;
+                    if track_new_out_dir {
+                        if let Ok(mut nf) = newly_created_files.lock() {
+                            nf.push(tif_path.clone());
+                            if let Some(exp_s) = stitch_res["exported_extra_path"].as_str() {
+                                let ep = PathBuf::from(exp_s);
+                                nf.push(ep.clone());
+                                for sib_ext in ["hdr", "pgw", "jgw", "wld", "tfw", "prj"] {
+                                    nf.push(ep.with_extension(sib_ext));
+                                }
+                            }
                         }
-                        if let Some(pyr) = stitch_res["pyramids_built"].as_bool() {
-                            effective_pyramids_out = pyr;
-                        }
-                        if let Some(b_num) = stitch_res["bands"].as_u64() {
-                            effective_bands_out = b_num as usize;
-                        }
-                        if let Some(ha) = stitch_res["has_alpha"].as_bool() {
-                            effective_has_alpha_out = ha;
-                        }
-                        compression_adjusted_for_alpha_out =
-                            stitch_res["compression_adjusted_for_alpha"]
-                                .as_bool()
-                                .unwrap_or(false);
-                        jpeg_alpha_flattened_out =
-                            stitch_res["jpeg_alpha_flattened"].as_bool().unwrap_or(false);
-                        if stitch_res["ok"] == true && tif_path.is_file() {
-                            mosaic_tif_path_str = Some(tif_path.to_string_lossy().to_string());
-                        }
-                        if let Some(exp) = stitch_res["exported_extra_path"]
-                            .as_str()
-                            .or_else(|| stitch_res["exported_path"].as_str())
-                        {
-                            exported_mosaic_path_str = Some(exp.to_owned());
-                        } else if export_format == "vrt" {
-                            exported_mosaic_path_str = mosaic_vrt_path_str.clone();
-                        } else {
-                            exported_mosaic_path_str = mosaic_tif_path_str.clone();
-                        }
+                    }
+                    if let Some(comp_str) = stitch_res["compression"].as_str() {
+                        effective_compression_out = comp_str.to_owned();
+                    }
+                    if let Some(pyr) = stitch_res["pyramids_built"].as_bool() {
+                        effective_pyramids_out = pyr;
+                    }
+                    if let Some(b_num) = stitch_res["bands"].as_u64() {
+                        effective_bands_out = b_num as usize;
+                    }
+                    if let Some(ha) = stitch_res["has_alpha"].as_bool() {
+                        effective_has_alpha_out = ha;
+                    }
+                    compression_adjusted_for_alpha_out =
+                        stitch_res["compression_adjusted_for_alpha"]
+                            .as_bool()
+                            .unwrap_or(false);
+                    jpeg_alpha_flattened_out =
+                        stitch_res["jpeg_alpha_flattened"].as_bool().unwrap_or(false);
+                    #[cfg(unix)]
+                    let tif_verified_regular = tif_path
+                        .file_name()
+                        .and_then(|n| {
+                            open_in_dir_fd_readonly_nofollow(post_stitch_pkg_fd, n, "XYZ_MOSAIC")
+                                .ok()
+                        })
+                        .is_some();
+                    #[cfg(not(unix))]
+                    let tif_verified_regular =
+                        open_file_readonly_nofollow(&tif_path, "XYZ_MOSAIC").is_ok();
+                    if stitch_res["ok"] == true && tif_verified_regular {
+                        mosaic_tif_path_str = Some(tif_path.to_string_lossy().to_string());
+                    }
+                    if let Some(exp) = stitch_res["exported_extra_path"]
+                        .as_str()
+                        .or_else(|| stitch_res["exported_path"].as_str())
+                    {
+                        exported_mosaic_path_str = Some(exp.to_owned());
                     } else if export_format == "vrt" {
                         exported_mosaic_path_str = mosaic_vrt_path_str.clone();
+                    } else {
+                        exported_mosaic_path_str = mosaic_tif_path_str.clone();
                     }
                 } else if export_format == "vrt" {
                     exported_mosaic_path_str = mosaic_vrt_path_str.clone();
@@ -11795,24 +12103,77 @@ pub fn execute_open_geodata_query_with_progress(
                 let grid_wgs84 = computed_grid_wgs84_bbox.unwrap_or(query_bbox);
                 let mbt_path = out_dir.join(format!("mosaic_{source_key}_{zoom_tag}.mbtiles"));
                 preflight_safe_output_file(&mbt_path, "XYZ_MBTILES")?;
-                let mbt_tmp = make_unique_tmp_path(
-                    &out_dir,
-                    &format!("mosaic_{source_key}_{zoom_tag}"),
-                    "mbtiles",
-                );
+                let mbt_stem = format!("mosaic_{source_key}_{zoom_tag}");
+                #[cfg(unix)]
+                let (mbt_tmp_name, mbt_tmp, mbt_tmp_dev_ino) = {
+                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
+                    let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+                        pkg_fd_checked,
+                        &out_dir,
+                        &mbt_stem,
+                        "mbtiles",
+                        "XYZ_MBTILES",
+                    )?;
+                    drop(f);
+                    // Re-verify `out_dir` identity right before SQLite opens the exclusively created temp path.
+                    let _ = verify_pinned_pkg_fd()?;
+                    let st = unix_dir_io::fstatat_nofollow(pkg_fd_checked, &tmp_n)
+                        .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_FAILED: {e}"))?
+                        .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING".to_owned())?;
+                    if unix_dir_io::is_symlink_stat(&st) || !unix_dir_io::is_reg_stat(&st) {
+                        let _ = unix_dir_io::unlinkat_anchored(pkg_fd_checked, &tmp_n);
+                        return Err("XYZ_MBTILES: TMP_NOT_REGULAR".to_owned());
+                    }
+                    (tmp_n, tmp_p, (st.st_dev, st.st_ino))
+                };
+                #[cfg(not(unix))]
+                let mbt_tmp = {
+                    let tmp_p = make_unique_tmp_path(&out_dir, &mbt_stem, "mbtiles");
+                    let _ = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp_p)
+                        .map_err(|e| format!("MBTILES_TMP_CREATE_FAILED: {e}"))?;
+                    tmp_p
+                };
                 let cleanup_mbt_tmp = |tmp_p: &Path| {
-                    let _ = fs::remove_file(tmp_p);
-                    if let Some(s) = tmp_p.to_str() {
-                        for suffix in ["-journal", "-wal", "-shm"] {
-                            let _ = fs::remove_file(format!("{s}{suffix}"));
+                    #[cfg(unix)]
+                    {
+                        let _ = tmp_p;
+                        let _ = unix_dir_io::unlinkat_anchored(pkg_fd, &mbt_tmp_name);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fs::remove_file(tmp_p);
+                        if let Some(s) = tmp_p.to_str() {
+                            for suffix in ["-journal", "-wal", "-shm"] {
+                                let _ = fs::remove_file(format!("{s}{suffix}"));
+                            }
                         }
                     }
                 };
                 let build_mbt_res: Result<(), String> = (|| {
-                    let mut conn = rusqlite::Connection::open(&mbt_tmp)
+                    let open_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+                    let mut conn = rusqlite::Connection::open_with_flags(&mbt_tmp, open_flags)
                         .map_err(|e| format!("MBTILES_OPEN_FAILED: {e}"))?;
+                    #[cfg(unix)]
+                    {
+                        let pkg_fd_rechecked = verify_pinned_pkg_fd()?;
+                        let st_after = unix_dir_io::fstatat_nofollow(pkg_fd_rechecked, &mbt_tmp_name)
+                            .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_AFTER_OPEN_FAILED: {e}"))?
+                            .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING_AFTER_OPEN".to_owned())?;
+                        if unix_dir_io::is_symlink_stat(&st_after)
+                            || !unix_dir_io::is_reg_stat(&st_after)
+                            || (st_after.st_dev, st_after.st_ino) != mbt_tmp_dev_ino
+                        {
+                            return Err("XYZ_MBTILES: TMP_SWAPPED_ON_OPEN".to_owned());
+                        }
+                    }
                     conn.execute_batch(
-                        "CREATE TABLE metadata (name text, value text);
+                        "PRAGMA journal_mode = MEMORY;
+                         PRAGMA temp_store = MEMORY;
+                         CREATE TABLE metadata (name text, value text);
                          CREATE UNIQUE INDEX name ON metadata (name);
                          CREATE TABLE tiles (zoom_level integer, tile_column integer, tile_row integer, tile_data blob);
                          CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row);",
@@ -11865,8 +12226,25 @@ pub fn execute_open_geodata_query_with_progress(
                         .map_err(|e| format!("MBTILES_METADATA_INSERT_FAILED: {e}"))?;
                     }
                     for (tile_z, tile_x, tile_y, img_path, _) in &all_tile_files {
-                        let tile_bytes = fs::read(img_path)
-                            .map_err(|e| format!("MBTILES_READ_TILE_FAILED: {e}"))?;
+                        #[cfg(unix)]
+                        let tile_bytes = {
+                            let fname = img_path.file_name().ok_or_else(|| {
+                                "MBTILES_READ_TILE_FAILED: invalid file name".to_owned()
+                            })?;
+                            read_bytes_in_dir_fd_nofollow(
+                                pkg_fd,
+                                fname,
+                                "MBTILES_READ_TILE_FAILED",
+                            )?
+                        };
+                        #[cfg(not(unix))]
+                        let tile_bytes = {
+                            let f = open_file_readonly_nofollow(
+                                img_path,
+                                "MBTILES_READ_TILE_FAILED",
+                            )?;
+                            read_regular_file_bytes(f, "MBTILES_READ_TILE_FAILED")?
+                        };
                         // MBTiles 1.3 uses OSGeo TMS row numbering: tile_row = (2^z - 1) - y
                         let max_y_idx = (1u32 << tile_z) - 1;
                         let tms_row = max_y_idx - *tile_y;
@@ -11885,9 +12263,51 @@ pub fn execute_open_geodata_query_with_progress(
                     cleanup_mbt_tmp(&mbt_tmp);
                     return Err(err);
                 }
+                #[cfg(unix)]
+                {
+                    let pkg_fd_pre_rename = verify_pinned_pkg_fd()?;
+                    let st_pre = unix_dir_io::fstatat_nofollow(pkg_fd_pre_rename, &mbt_tmp_name)
+                        .map_err(|e| format!("XYZ_MBTILES: STAT_TMP_PRE_RENAME_FAILED: {e}"))?
+                        .ok_or_else(|| "XYZ_MBTILES: TMP_MISSING_PRE_RENAME".to_owned())?;
+                    if unix_dir_io::is_symlink_stat(&st_pre)
+                        || !unix_dir_io::is_reg_stat(&st_pre)
+                        || st_pre.st_size <= 0
+                        || (st_pre.st_dev, st_pre.st_ino) != mbt_tmp_dev_ino
+                    {
+                        cleanup_mbt_tmp(&mbt_tmp);
+                        return Err("XYZ_MBTILES: TMP_MODIFIED_BEFORE_RENAME".to_owned());
+                    }
+                    let mbt_dest_name = mbt_path
+                        .file_name()
+                        .ok_or_else(|| "XYZ_MBTILES: INVALID_DEST_FILENAME".to_owned())?;
+                    if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+                        pkg_fd_pre_rename,
+                        mbt_dest_name,
+                        "XYZ_MBTILES",
+                    ) {
+                        cleanup_mbt_tmp(&mbt_tmp);
+                        return Err(err);
+                    }
+                    unix_dir_io::renameat_anchored(
+                        pkg_fd_pre_rename,
+                        &mbt_tmp_name,
+                        pkg_fd_pre_rename,
+                        mbt_dest_name,
+                    )
+                    .map_err(|e| {
+                        cleanup_mbt_tmp(&mbt_tmp);
+                        format!("XYZ_MBTILES: RENAME_FAILED: {e}")
+                    })?;
+                }
+                #[cfg(not(unix))]
                 if let Err(err) = atomic_rename_no_symlink(&mbt_tmp, &mbt_path, "XYZ_MBTILES") {
                     cleanup_mbt_tmp(&mbt_tmp);
                     return Err(err);
+                }
+                if track_new_out_dir {
+                    if let Ok(mut nf) = newly_created_files.lock() {
+                        nf.push(mbt_path.clone());
+                    }
                 }
                 let mbt_str = mbt_path.to_string_lossy().to_string();
                 mbtiles_path_str = Some(mbt_str.clone());
@@ -11962,6 +12382,8 @@ pub fn execute_open_geodata_query_with_progress(
                 "manifest_path": manifest_path.to_string_lossy(),
                 "tiles": downloaded_tiles,
             });
+            #[cfg(unix)]
+            let _ = verify_pinned_pkg_fd()?;
             if let Some(ref tif_s) = mosaic_tif_path_str {
                 attach_raster_preview_fields(&mut manifest, Path::new(tif_s));
             } else if let Some(ref vrt_s) = mosaic_vrt_path_str {
@@ -11983,8 +12405,16 @@ pub fn execute_open_geodata_query_with_progress(
                 #[cfg(unix)]
                 let (zip_dir_fd, zip_tmp_name, _zip_tmp, zfile_initial) = {
                     use std::os::unix::io::AsRawFd;
+                    let pkg_fd_checked = verify_pinned_pkg_fd()?;
                     let dir_fd =
                         unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_ZIP")?;
+                    let pkg_st = unix_dir_io::fstat_fd(pkg_fd_checked)
+                        .map_err(|e| format!("XYZ_ZIP: STAT_PINNED_FAILED: {e}"))?;
+                    let cur_st = unix_dir_io::fstat_fd(dir_fd.as_raw_fd())
+                        .map_err(|e| format!("XYZ_ZIP: STAT_CUR_FAILED: {e}"))?;
+                    if pkg_st.st_dev != cur_st.st_dev || pkg_st.st_ino != cur_st.st_ino {
+                        return Err("XYZ_ZIP: OUT_DIR_SWAPPED".to_owned());
+                    }
                     let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
                         dir_fd.as_raw_fd(),
                         &out_dir,
@@ -12010,8 +12440,24 @@ pub fn execute_open_geodata_query_with_progress(
                         .compression_method(zip::CompressionMethod::Deflated);
 
                     for (tile_z, tile_x, tile_y, img_path, tile_ext) in &all_tile_files {
-                        let tile_bytes = fs::read(img_path)
-                            .map_err(|e| format!("ZIP_READ_TILE_FAILED: {e}"))?;
+                        #[cfg(unix)]
+                        let tile_bytes = {
+                            use std::os::unix::io::AsRawFd;
+                            let fname = img_path.file_name().ok_or_else(|| {
+                                "ZIP_READ_TILE_FAILED: invalid file name".to_owned()
+                            })?;
+                            read_bytes_in_dir_fd_nofollow(
+                                zip_dir_fd.as_raw_fd(),
+                                fname,
+                                "ZIP_READ_TILE_FAILED",
+                            )?
+                        };
+                        #[cfg(not(unix))]
+                        let tile_bytes = {
+                            let f =
+                                open_file_readonly_nofollow(img_path, "ZIP_READ_TILE_FAILED")?;
+                            read_regular_file_bytes(f, "ZIP_READ_TILE_FAILED")?
+                        };
                         let entry_name = format!("{tile_z}/{tile_x}/{tile_y}.{tile_ext}");
                         zwriter
                             .start_file(entry_name, zopts)
@@ -12029,8 +12475,23 @@ pub fn execute_open_geodata_query_with_progress(
                                 _ => "jgw",
                             };
                             for side_ext in [tile_world_ext, "prj"] {
-                                let side_path = out_dir.join(format!("{stem}.{side_ext}"));
-                                if let Ok(side_bytes) = fs::read(&side_path) {
+                                let side_name = format!("{stem}.{side_ext}");
+                                #[cfg(unix)]
+                                let side_res = {
+                                    use std::os::unix::io::AsRawFd;
+                                    read_bytes_in_dir_fd_nofollow(
+                                        zip_dir_fd.as_raw_fd(),
+                                        std::ffi::OsStr::new(&side_name),
+                                        "XYZ_ZIP_SIDE",
+                                    )
+                                };
+                                #[cfg(not(unix))]
+                                let side_res = {
+                                    let side_path = out_dir.join(&side_name);
+                                    open_file_readonly_nofollow(&side_path, "XYZ_ZIP_SIDE")
+                                        .and_then(|f| read_regular_file_bytes(f, "XYZ_ZIP_SIDE"))
+                                };
+                                if let Ok(side_bytes) = side_res {
                                     let side_entry = format!("{tile_z}/{tile_x}/{tile_y}.{side_ext}");
                                     zwriter
                                         .start_file(side_entry, zopts)
@@ -12044,36 +12505,78 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                     if let Some(ref tif_s) = mosaic_tif_path_str {
                         let tif_p = Path::new(tif_s);
-                        if let (Some(fname), Ok(mut tif_file)) = (
-                            tif_p.file_name().and_then(|n| n.to_str()),
-                            fs::File::open(tif_p),
-                        ) {
-                            let tif_len = fs::metadata(tif_p).map(|m| m.len()).unwrap_or(0);
-                            let tif_zopts = if tif_len >= 0xFFFF_FFFF {
-                                zopts.large_file(true)
+                        #[cfg(unix)]
+                        let tif_file_res = {
+                            use std::os::unix::io::AsRawFd;
+                            if tif_p.parent() == Some(out_dir.as_path()) {
+                                tif_p
+                                    .file_name()
+                                    .ok_or_else(|| "ZIP_TIF_OPEN_FAILED: invalid filename".to_owned())
+                                    .and_then(|os_name| {
+                                        open_in_dir_fd_readonly_nofollow(
+                                            zip_dir_fd.as_raw_fd(),
+                                            os_name,
+                                            "ZIP_TIF",
+                                        )
+                                    })
                             } else {
-                                zopts
-                            };
-                            zwriter
-                                .start_file(fname, tif_zopts)
-                                .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
-                            std::io::copy(&mut tif_file, &mut zwriter)
-                                .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
-                        }
+                                open_file_readonly_nofollow(tif_p, "ZIP_TIF")
+                            }
+                        };
+                        #[cfg(not(unix))]
+                        let tif_file_res = open_file_readonly_nofollow(tif_p, "ZIP_TIF");
+                        let mut tif_file = tif_file_res?;
+                        let fname = tif_p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or_else(|| "ZIP_TIF_ENTRY_FAILED: invalid filename".to_owned())?;
+                        let tif_len = tif_file.metadata().map(|m| m.len()).unwrap_or(0);
+                        let tif_zopts = if tif_len >= 0xFFFF_FFFF {
+                            zopts.large_file(true)
+                        } else {
+                            zopts
+                        };
+                        zwriter
+                            .start_file(fname, tif_zopts)
+                            .map_err(|e| format!("ZIP_TIF_ENTRY_FAILED: {e}"))?;
+                        std::io::copy(&mut tif_file, &mut zwriter)
+                            .map_err(|e| format!("ZIP_TIF_WRITE_FAILED: {e}"))?;
                     }
                     if let Some(ref vrt_s) = mosaic_vrt_path_str {
                         let vrt_p = Path::new(vrt_s);
-                        if let (Some(fname), Ok(vrt_bytes)) = (
-                            vrt_p.file_name().and_then(|n| n.to_str()),
-                            fs::read(vrt_p),
-                        ) {
-                            zwriter
-                                .start_file(fname, zopts)
-                                .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
-                            zwriter
-                                .write_all(&vrt_bytes)
-                                .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
-                        }
+                        #[cfg(unix)]
+                        let vrt_bytes_res = {
+                            use std::os::unix::io::AsRawFd;
+                            if vrt_p.parent() == Some(out_dir.as_path()) {
+                                vrt_p
+                                    .file_name()
+                                    .ok_or_else(|| "ZIP_VRT_OPEN_FAILED: invalid filename".to_owned())
+                                    .and_then(|os_name| {
+                                        read_bytes_in_dir_fd_nofollow(
+                                            zip_dir_fd.as_raw_fd(),
+                                            os_name,
+                                            "ZIP_VRT",
+                                        )
+                                    })
+                            } else {
+                                open_file_readonly_nofollow(vrt_p, "ZIP_VRT")
+                                    .and_then(|f| read_regular_file_bytes(f, "ZIP_VRT"))
+                            }
+                        };
+                        #[cfg(not(unix))]
+                        let vrt_bytes_res = open_file_readonly_nofollow(vrt_p, "ZIP_VRT")
+                            .and_then(|f| read_regular_file_bytes(f, "ZIP_VRT"));
+                        let vrt_bytes = vrt_bytes_res?;
+                        let fname = vrt_p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or_else(|| "ZIP_VRT_ENTRY_FAILED: invalid filename".to_owned())?;
+                        zwriter
+                            .start_file(fname, zopts)
+                            .map_err(|e| format!("ZIP_VRT_ENTRY_FAILED: {e}"))?;
+                        zwriter
+                            .write_all(&vrt_bytes)
+                            .map_err(|e| format!("ZIP_VRT_WRITE_FAILED: {e}"))?;
                     }
                     zwriter
                         .start_file("tiles_manifest.json", zopts)
@@ -12129,7 +12632,24 @@ pub fn execute_open_geodata_query_with_progress(
                     }
                     atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
                 }
+                if track_new_out_dir {
+                    if let Ok(mut nf) = newly_created_files.lock() {
+                        nf.push(zip_path.to_path_buf());
+                    }
+                }
             }
+            #[cfg(unix)]
+            {
+                let pkg_fd_checked = verify_pinned_pkg_fd()?;
+                atomic_write_bytes_in_dir_fd(
+                    pkg_fd_checked,
+                    &out_dir,
+                    std::ffi::OsStr::new("tiles_manifest.json"),
+                    manifest_pretty.as_bytes(),
+                    "XYZ_MANIFEST",
+                )?;
+            }
+            #[cfg(not(unix))]
             atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
 
             const MAX_IPC_TILES: usize = 2_000;
@@ -12143,6 +12663,14 @@ pub fn execute_open_geodata_query_with_progress(
             }
 
             Ok(manifest)
+            })();
+            match post_export_res {
+                Ok(m) => Ok(m),
+                Err(err) => {
+                    cleanup_new_out_dir();
+                    Err(err)
+                }
+            }
         }
         "mpc_stac_science" | "esa_worldcover" | "jrc_gsw" | "alos_palsar_mosaic" | "modis_ndvi" | "sentinel_5p" => {
             let raw_bbox = req
@@ -29564,6 +30092,25 @@ files = [\n\
         assert!(
             sym_art_err.contains("symlink"),
             "expected symlink rejection, got: {sym_art_err}"
+        );
+
+        // 5. `open_file_readonly_nofollow`, `openat_readonly_nofollow`, and
+        // `validate_science_artifact_file_with_ext` reject FIFOs non-blockingly (`O_NONBLOCK`).
+        let fifo_path = root.join("named_pipe.json");
+        let fifo_c = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let root_fd = unix_dir_io::open_dir_anchored_nofollow(&root, false, "FIFO_TEST").unwrap();
+        let raw_fifo_err = unix_dir_io::openat_readonly_nofollow(
+            std::os::unix::io::AsRawFd::as_raw_fd(&root_fd),
+            std::ffi::OsStr::new("named_pipe.json"),
+        )
+        .expect_err("FIFO must be rejected non-blockingly by openat_readonly_nofollow");
+        assert_eq!(raw_fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+        let art_fifo_err = validate_science_artifact_file_with_ext(&fifo_path, "json")
+            .expect_err("FIFO must be rejected immediately by science artifact validator");
+        assert!(
+            art_fifo_err.contains("not a regular file"),
+            "unexpected FIFO rejection message: {art_fifo_err}"
         );
 
         let _ = fs::remove_dir_all(&root);

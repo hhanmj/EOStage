@@ -371,10 +371,42 @@ impl NativeGisEngine {
         build_pyramids: bool,
         export_format: &str,
     ) -> Result<Value, NativeGisError> {
+        self.stitch_xyz_tiles_to_geotiff_anchored(
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_anchored(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        expected_parent_dev_ino: Option<(u64, u64)>,
+    ) -> Result<Value, NativeGisError> {
         let runtime = self.runtime.as_deref().ok_or_else(|| {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
-        stream_ops::stitch_xyz_tiles_to_geotiff(
+        stream_ops::stitch_xyz_tiles_to_geotiff_anchored(
             runtime,
             tiles,
             x_min,
@@ -387,6 +419,7 @@ impl NativeGisEngine {
             compression,
             build_pyramids,
             export_format,
+            expected_parent_dev_ino,
         )
     }
 
@@ -401,6 +434,20 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::crop_and_upsample_subtile(runtime, tile_path, sub_ix, sub_iy, shift)
+    }
+
+    pub fn crop_and_upsample_subtile_bytes(
+        &self,
+        bytes: &[u8],
+        sub_ix: u32,
+        sub_iy: u32,
+        shift: u32,
+        ext_hint: &str,
+    ) -> Result<Option<Vec<u8>>, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::crop_and_upsample_subtile_bytes(runtime, bytes, sub_ix, sub_iy, shift, ext_hint)
     }
 
     pub fn verify_xyz_tile_decodable(&self, tile_path: &Path) -> Result<bool, NativeGisError> {
@@ -698,6 +745,38 @@ impl LazyNativeGisEngine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn stitch_xyz_tiles_to_geotiff_anchored(
+        &self,
+        tiles: &[(u32, u32, std::path::PathBuf)],
+        x_min: u32,
+        x_max: u32,
+        y_min: u32,
+        y_max: u32,
+        geotransform: [f64; 6],
+        projection_wkt: &str,
+        output_path: &Path,
+        compression: &str,
+        build_pyramids: bool,
+        export_format: &str,
+        expected_parent_dev_ino: Option<(u64, u64)>,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?.stitch_xyz_tiles_to_geotiff_anchored(
+            tiles,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            geotransform,
+            projection_wkt,
+            output_path,
+            compression,
+            build_pyramids,
+            export_format,
+            expected_parent_dev_ino,
+        )
+    }
+
     pub fn crop_and_upsample_subtile(
         &self,
         tile_path: &Path,
@@ -707,6 +786,18 @@ impl LazyNativeGisEngine {
     ) -> Result<bool, NativeGisError> {
         self.engine()?
             .crop_and_upsample_subtile(tile_path, sub_ix, sub_iy, shift)
+    }
+
+    pub fn crop_and_upsample_subtile_bytes(
+        &self,
+        bytes: &[u8],
+        sub_ix: u32,
+        sub_iy: u32,
+        shift: u32,
+        ext_hint: &str,
+    ) -> Result<Option<Vec<u8>>, NativeGisError> {
+        self.engine()?
+            .crop_and_upsample_subtile_bytes(bytes, sub_ix, sub_iy, shift, ext_hint)
     }
 
     pub fn verify_xyz_tile_decodable(&self, tile_path: &Path) -> Result<bool, NativeGisError> {
