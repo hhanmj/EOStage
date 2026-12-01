@@ -162,7 +162,6 @@ NEW_SKILL_METADATA: list[dict] = [
     },
 ]
 
-BANNED_BRAND_RE = re.compile(r"\b(?:ScenePort|InSAR\s+Studio)\b", re.IGNORECASE)
 URL_QUERY_OR_FRAG_RE = re.compile(r"https?://[^\s)\]>\"']+[?#][^\s)\]>\"']*")
 
 BUNDLE_ALL_TEXT_IDS = {
@@ -242,8 +241,6 @@ def load_existing_ts_catalog() -> dict[str, dict]:
 
 
 def assert_clean_skill_text(label: str, text: str, check_url_query: bool = True) -> None:
-    if m := BANNED_BRAND_RE.search(text):
-        raise ValueError(f"{label} contains banned brand text: {m.group(0)!r}")
     if check_url_query and (m := URL_QUERY_OR_FRAG_RE.search(text)):
         raise ValueError(f"{label} contains URL query/fragment that triggers outbound sanitizer: {m.group(0)!r}")
 

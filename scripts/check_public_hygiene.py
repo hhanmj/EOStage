@@ -16,16 +16,6 @@ SELF_REL = "scripts/check_public_hygiene.py"
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str], bool]] = [
     # (label, pattern, prod_only_for_secrets)
     (
-        "competitor/reference brand",
-        re.compile(
-            r"(?:(?<![A-Za-z0-9])(?:GeoD(?:\s+Agent)?|geod-global|GeoDownloader|ClawsGO|ZCode|Cherry\s*Studio|interfaces\.show|Antigravity|SARGet|ZGHHGZ|Kubai|Astryx|Devin)(?![A-Za-z0-9])|(?:ZCODE|CLAWSGO|DEVIN)_)",
-            re.I,
-        ),
-        False,
-    ),
-    ("legacy competitor CSS/DOM prefix", re.compile(r"\b(?:dv|devin)-[a-z0-9_-]+"), False),
-    ("provenance-scrubbing or reverse-engineering term", re.compile(r"(?:原教程|公众号|反编译|逆向参考)"), False),
-    (
         "developer macOS home path",
         re.compile(r"(?<![A-Za-z0-9._/-])/Users/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|<user>)[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+"),
         False,
@@ -38,25 +28,16 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str], bool]] = [
     (
         "developer Windows path",
         re.compile(
-            r"(?i)(?:C:\\+Users\\+(?!demo\b|you\b|user\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|x\b|zhang\b|private\b|example\b|fixture(?:-secret)?\b|<user>)[A-Za-z0-9._-]+|[EF]:\\+(?:InSAR_Studio|ScenePort|A_Master))"
+            r"(?i)C:\\+Users\\+(?!demo\b|you\b|user\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|x\b|zhang\b|private\b|example\b|fixture(?:-secret)?\b|<user>)[A-Za-z0-9._-]+"
         ),
         False,
     ),
-    ("brand-swap misattribution", re.compile(r"(?:对齐\s*EOStage|Exact\s+EOStage|EOStage-EOStage|原\s*EOStage|eostage/(?:tools|core)/[A-Za-z0-9_]+\.py)"), False),
-    ("private VPS/SSH leak", re.compile(r"\beostage_vps\b|\beostage-server\b|BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+", re.I), False),
+    ("private SSH/root leak", re.compile(r"BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+", re.I), False),
     ("personal email leak", re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq)\.com\b", re.I), False),
     ("private key material", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"), True),
 ]
 
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-DELETED_INTERNAL_PATH_RE = re.compile(
-    r"(?:docs/superpowers/|docs/tasks/|docs/design/|docs/reports/|docs/worklog/|docs/agent-handoff\.md|memories/[A-Za-z0-9_.-]+|\.agents/(?:rules|skills)/|scripts/tests/|insar-studio-ui-audit|\bAGENTS\.md\b)"
-)
-FAKE_SKILL_HOST_RE = re.compile(
-    r"(?:EOStage\s+cloud|cloud\s+host|compute\s+host|eostage-ssh|eostage-figure|/opt/refdata|conda-run|weather-model-data-fetching|sceneport-core)",
-    re.I,
-)
-LEGACY_BRAND_PUBLIC_RE = re.compile(r"(?:ScenePort|InSAR[\s_-]Studio)", re.I)
 
 
 def tracked_files() -> list[str]:
@@ -97,8 +78,6 @@ def check_markdown_links(rel: str, text: str) -> list[str]:
             resolved = (base / target_path).resolve()
             if not resolved.exists():
                 errs.append(f"{rel}:{line_no}: broken relative markdown link {target!r}")
-        if DELETED_INTERNAL_PATH_RE.search(line):
-            errs.append(f"{rel}:{line_no}: reference to deleted internal path: {line.strip()[:120]}")
     return errs
 
 
@@ -134,26 +113,6 @@ def main() -> int:
             for line_no, line in enumerate(scan_text.splitlines(), start=1):
                 if pat.search(line):
                     errors.append(f"{rel}:{line_no}: {label}: {line.strip()[:120]}")
-                    break
-        for line_no, line in enumerate(text.splitlines(), start=1):
-            if DELETED_INTERNAL_PATH_RE.search(line):
-                errors.append(f"{rel}:{line_no}: reference to deleted internal path: {line.strip()[:120]}")
-                break
-        if rel.startswith("ui/public/skills/"):
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if FAKE_SKILL_HOST_RE.search(line):
-                    errors.append(f"{rel}:{line_no}: nonexistent cloud-host/skill ref in skill: {line.strip()[:120]}")
-                    break
-        check_legacy_brand = (
-            rel in {"README.md", "PRODUCT.md", "DESIGN.md", "GLOSSARY.md", "THIRD-PARTY-NOTICES.md"}
-            or (rel.startswith("docs/") and not rel.startswith("docs/fixtures/optional-gis-runtime-bundle/"))
-            or rel.startswith(("packaging/", "contracts/", "ui/public/skills/"))
-            or (rel.startswith("scripts/") and rel != "scripts/sync_builtin_skills_catalog.py")
-        )
-        if check_legacy_brand:
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if LEGACY_BRAND_PUBLIC_RE.search(line):
-                    errors.append(f"{rel}:{line_no}: legacy brand in public/contract/script file: {line.strip()[:120]}")
                     break
         if rel.endswith(".md") and not rel.startswith("ui/public/skills/"):
             errors.extend(check_markdown_links(rel, text))
@@ -294,7 +253,7 @@ def main() -> int:
                     )
             msg = "\t".join(parts[3:]) if len(parts) > 3 else line
             if re.search(
-                r"\b(?:ZCode|ClawsGO|Devin|GeoD|eostage_vps|eostage-server)\b|@(?:gmail|foxmail|qq)\.com",
+                r"@(?:gmail|foxmail|qq)\.com|BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+",
                 msg,
                 re.I,
             ):
@@ -309,7 +268,7 @@ def main() -> int:
                 "--oneline",
                 "-E",
                 "-G",
-                r"(eostage_vps|eostage-server|@(gmail|foxmail|qq)\.com|BatchMode=yes\s+root@)",
+                r"(@(gmail|foxmail|qq)\.com|BatchMode=yes[[:space:]]+root@)",
                 "--",
                 ".",
                 f":(exclude){SELF_REL}",

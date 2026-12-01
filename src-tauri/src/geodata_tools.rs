@@ -4696,35 +4696,337 @@ pub(crate) fn read_text_response_bounded(
     String::from_utf8(buf).map_err(|e| format!("{context_tag}: TEXT_UTF8_FAILED ({e})"))
 }
 
+#[cfg(unix)]
+mod unix_dir_io {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::path::{Component, Path};
+
+    fn cstr_from_os(s: &OsStr, tag: &str) -> Result<CString, String> {
+        CString::new(s.as_bytes()).map_err(|_| format!("{tag}: INVALID_PATH_NUL_BYTE"))
+    }
+
+    fn cstr_from_os_io(s: &OsStr) -> io::Result<CString> {
+        CString::new(s.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    pub(super) fn fstatat_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
+        let cname = cstr_from_os_io(name)?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            return Ok(Some(st));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        Err(err)
+    }
+
+    pub(super) fn is_symlink_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+
+    pub(super) fn is_dir_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+    }
+
+    pub(super) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn renameat_anchored(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+    ) -> io::Result<()> {
+        let csrc = cstr_from_os_io(src_name)?;
+        let cdst = cstr_from_os_io(dst_name)?;
+        let rc = unsafe { libc::renameat(src_dir_fd, csrc.as_ptr(), dst_dir_fd, cdst.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+        let cname = cstr_from_os_io(name)?;
+        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    enum StepOutcome {
+        Opened(OwnedFd),
+        MissingStopped,
+    }
+
+    fn step_open_dir(
+        cur_fd: RawFd,
+        name: &OsStr,
+        create_missing: bool,
+        stop_on_missing: bool,
+        context_tag: &str,
+    ) -> Result<StepOutcome, String> {
+        let cname = cstr_from_os(name, context_tag)?;
+        let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut fd = unsafe { libc::openat(cur_fd, cname.as_ptr(), open_flags) };
+        if fd < 0 {
+            let mut errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOENT {
+                if stop_on_missing {
+                    return Ok(StepOutcome::MissingStopped);
+                }
+                if create_missing && name != OsStr::new("..") {
+                    let mk_rc = unsafe { libc::mkdirat(cur_fd, cname.as_ptr(), 0o777) };
+                    if mk_rc != 0 {
+                        let mk_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if mk_err != libc::EEXIST {
+                            return Err(format!(
+                                "{context_tag}: CREATE_DIR_FAILED: {}",
+                                io::Error::from_raw_os_error(mk_err)
+                            ));
+                        }
+                    }
+                    fd = unsafe { libc::openat(cur_fd, cname.as_ptr(), open_flags) };
+                    if fd < 0 {
+                        errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    }
+                }
+            }
+            if fd < 0 {
+                if errno == libc::ELOOP || errno == libc::ENOTDIR {
+                    if let Ok(Some(st)) = fstatat_nofollow(cur_fd, name) {
+                        if is_symlink_stat(&st) {
+                            return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
+                        }
+                        if !is_dir_stat(&st) {
+                            return Err(format!("{context_tag}: NOT_A_DIRECTORY"));
+                        }
+                    }
+                    return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
+                }
+                return Err(format!(
+                    "{context_tag}: OPEN_DIR_FAILED: {}",
+                    io::Error::from_raw_os_error(errno)
+                ));
+            }
+        }
+        Ok(StepOutcome::Opened(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    pub(super) fn walk_dir_nofollow(
+        dir: &Path,
+        create_missing: bool,
+        stop_on_missing: bool,
+        context_tag: &str,
+    ) -> Result<Option<OwnedFd>, String> {
+        let is_abs = dir.is_absolute();
+        let root_c = CString::new(if is_abs { "/" } else { "." }).expect("static path");
+        let base_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if base_fd < 0 {
+            return Err(format!(
+                "{context_tag}: OPEN_BASE_DIR_FAILED: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(base_fd) };
+        let mut first_normal_after_root = is_abs;
+
+        for comp in dir.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    first_normal_after_root = false;
+                    match step_open_dir(
+                        cur_fd.as_raw_fd(),
+                        OsStr::new(".."),
+                        false,
+                        stop_on_missing,
+                        context_tag,
+                    )? {
+                        StepOutcome::Opened(fd) => cur_fd = fd,
+                        StepOutcome::MissingStopped => return Ok(None),
+                    }
+                }
+                Component::Normal(name) => {
+                    // On macOS, /var, /tmp, and /etc are OS root symlinks to /private/{var,tmp,etc}.
+                    // Step into /private/<name> strictly with O_NOFOLLOW instead of bypassing O_NOFOLLOW.
+                    let is_macos_root_alias = cfg!(target_os = "macos")
+                        && first_normal_after_root
+                        && matches!(name.to_str(), Some("var") | Some("tmp") | Some("etc"));
+                    first_normal_after_root = false;
+                    if is_macos_root_alias {
+                        match step_open_dir(
+                            cur_fd.as_raw_fd(),
+                            OsStr::new("private"),
+                            false,
+                            stop_on_missing,
+                            context_tag,
+                        )? {
+                            StepOutcome::Opened(fd) => cur_fd = fd,
+                            StepOutcome::MissingStopped => return Ok(None),
+                        }
+                    }
+                    match step_open_dir(
+                        cur_fd.as_raw_fd(),
+                        name,
+                        create_missing,
+                        stop_on_missing,
+                        context_tag,
+                    )? {
+                        StepOutcome::Opened(fd) => cur_fd = fd,
+                        StepOutcome::MissingStopped => return Ok(None),
+                    }
+                }
+                Component::Prefix(_) => {
+                    return Err(format!("{context_tag}: UNSUPPORTED_PATH_PREFIX"));
+                }
+            }
+        }
+        Ok(Some(cur_fd))
+    }
+
+    pub(super) fn open_dir_anchored_nofollow(
+        dir: &Path,
+        create_missing: bool,
+        context_tag: &str,
+    ) -> Result<OwnedFd, String> {
+        walk_dir_nofollow(dir, create_missing, false, context_tag)?
+            .ok_or_else(|| format!("{context_tag}: DIR_MISSING"))
+    }
+
+    pub(super) fn check_target_not_symlink_or_dir_anchored(
+        dir_fd: RawFd,
+        name: &OsStr,
+        context_tag: &str,
+    ) -> Result<(), String> {
+        let meta_opt = fstatat_nofollow(dir_fd, name)
+            .map_err(|e| format!("{context_tag}: STAT_DEST_FAILED: {e}"))?;
+        if let Some(st) = meta_opt {
+            if is_symlink_stat(&st) {
+                return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
+            }
+            if is_dir_stat(&st) {
+                return Err(format!("{context_tag}: 目标路径为目录，拒绝覆写"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_exclusive_temp_in_dir_fd(
+        dir_fd: RawFd,
+        dir: &Path,
+        stem: &str,
+        ext: &str,
+        tag: &str,
+    ) -> Result<(std::path::PathBuf, OsString, fs::File), String> {
+        for _ in 0..8 {
+            let cand = super::make_unique_tmp_path(dir, stem, ext);
+            let Some(fname) = cand.file_name().map(OsStr::to_os_string) else {
+                return Err(format!("{tag}: INVALID_TMP_NAME"));
+            };
+            match openat_exclusive_write(dir_fd, &fname) {
+                Ok(f) => return Ok((cand, fname, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{tag}: CREATE_TMP_FAILED: {e}")),
+            }
+        }
+        Err(format!("{tag}: TMP_CREATE_EXHAUSTED"))
+    }
+}
+
+#[cfg(not(unix))]
 fn is_macos_os_root_symlink_path(path: &Path) -> bool {
     cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
 }
 
 fn check_no_symlink_ancestors_io(path: &Path, context_tag: &str) -> Result<(), String> {
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() || is_macos_os_root_symlink_path(ancestor) {
-            break;
-        }
-        if let Ok(meta) = fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        unix_dir_io::walk_dir_nofollow(parent, false, true, context_tag).map(|_| ())
+    }
+    #[cfg(not(unix))]
+    {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() || is_macos_os_root_symlink_path(ancestor) {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(ancestor) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) fn preflight_safe_output_file(dest: &Path, context_tag: &str) -> Result<(), String> {
-    check_no_symlink_ancestors_io(dest, context_tag)?;
-    if let Ok(meta) = fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
+    #[cfg(unix)]
+    {
+        let dest_name = dest
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: INVALID_DEST_FILENAME"))?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(dir_fd) = unix_dir_io::walk_dir_nofollow(parent, false, true, context_tag)? {
+            use std::os::unix::io::AsRawFd;
+            unix_dir_io::check_target_not_symlink_or_dir_anchored(
+                dir_fd.as_raw_fd(),
+                dest_name,
+                context_tag,
+            )?;
         }
-        if meta.is_dir() {
-            return Err(format!("{context_tag}: 目标路径为目录，拒绝覆写"));
-        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        check_no_symlink_ancestors_io(dest, context_tag)?;
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
+            }
+            if meta.is_dir() {
+                return Err(format!("{context_tag}: 目标路径为目录，拒绝覆写"));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn atomic_rename_no_symlink(
@@ -4732,16 +5034,82 @@ pub(crate) fn atomic_rename_no_symlink(
     dest: &Path,
     context_tag: &str,
 ) -> Result<(), String> {
-    if let Err(err) = preflight_safe_output_file(dest, context_tag) {
-        let _ = fs::remove_file(tmp);
-        return Err(err);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let src_name = match tmp.file_name() {
+            Some(n) => n,
+            None => {
+                let _ = fs::remove_file(tmp);
+                return Err(format!("{context_tag}: INVALID_TMP_FILENAME"));
+            }
+        };
+        let dst_name = match dest.file_name() {
+            Some(n) => n,
+            None => {
+                let _ = fs::remove_file(tmp);
+                return Err(format!("{context_tag}: INVALID_DEST_FILENAME"));
+            }
+        };
+        let src_parent = tmp
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let src_dir_fd =
+            match unix_dir_io::open_dir_anchored_nofollow(src_parent, false, context_tag) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    let _ = fs::remove_file(tmp);
+                    return Err(err);
+                }
+            };
+        let dst_dir_fd =
+            match unix_dir_io::open_dir_anchored_nofollow(dst_parent, false, context_tag) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+                    return Err(err);
+                }
+            };
+        if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+            context_tag,
+        ) {
+            let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+            return Err(err);
+        }
+        unix_dir_io::renameat_anchored(
+            src_dir_fd.as_raw_fd(),
+            src_name,
+            dst_dir_fd.as_raw_fd(),
+            dst_name,
+        )
+        .map_err(|e| {
+            let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
+            format!("{context_tag}: RENAME_FAILED: {e}")
+        })
     }
-    fs::rename(tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(tmp);
-        format!("{context_tag}: RENAME_FAILED: {e}")
-    })
+    #[cfg(not(unix))]
+    {
+        // Windows relies on preflight symlink checks + fs::rename; concurrent NTFS reparse-point swap
+        // between preflight and fs::rename is out of scope without directory handle reparse APIs.
+        if let Err(err) = preflight_safe_output_file(dest, context_tag) {
+            let _ = fs::remove_file(tmp);
+            return Err(err);
+        }
+        fs::rename(tmp, dest).map_err(|e| {
+            let _ = fs::remove_file(tmp);
+            format!("{context_tag}: RENAME_FAILED: {e}")
+        })
+    }
 }
 
+#[cfg(not(unix))]
 fn write_exclusive_temp_in_dir(
     dir: &Path,
     stem: &str,
@@ -4785,15 +5153,38 @@ fn write_staged_tile_temp(
     ext: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
-    let probe_path = out_dir.join(format!("{stem}.{ext}"));
-    check_no_symlink_ancestors_io(&probe_path, "XYZ_TILE")?;
-    if let Ok(meta) = fs::symlink_metadata(out_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err("XYZ_TILE: UNSAFE_SYMLINK_DIR".to_owned());
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(out_dir, true, "XYZ_TILE")?;
+        let (tmp_path, tmp_name, mut f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            out_dir,
+            stem,
+            ext,
+            "XYZ_TILE",
+        )?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = unix_dir_io::unlinkat_anchored(dir_fd.as_raw_fd(), &tmp_name);
+            return Err(format!("XYZ_TILE: WRITE_TMP_FAILED: {e}"));
         }
+        drop(f);
+        Ok(tmp_path)
     }
-    fs::create_dir_all(out_dir).map_err(|e| format!("XYZ_TILE: CREATE_DIR_FAILED: {e}"))?;
-    write_exclusive_temp_in_dir(out_dir, stem, ext, bytes, "XYZ_TILE")
+    #[cfg(not(unix))]
+    {
+        let probe_path = out_dir.join(format!("{stem}.{ext}"));
+        check_no_symlink_ancestors_io(&probe_path, "XYZ_TILE")?;
+        if let Ok(meta) = fs::symlink_metadata(out_dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("XYZ_TILE: UNSAFE_SYMLINK_DIR".to_owned());
+            }
+        }
+        fs::create_dir_all(out_dir).map_err(|e| format!("XYZ_TILE: CREATE_DIR_FAILED: {e}"))?;
+        write_exclusive_temp_in_dir(out_dir, stem, ext, bytes, "XYZ_TILE")
+    }
 }
 
 pub(crate) fn atomic_write_bytes_exclusive(
@@ -4805,18 +5196,74 @@ pub(crate) fn atomic_write_bytes_exclusive(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("{tag}: INVALID_DEST_PARENT"))?;
-    preflight_safe_output_file(dest_path, tag)?;
-    fs::create_dir_all(parent).map_err(|e| format!("{tag}: CREATE_DIR_FAILED: {e}"))?;
-    let stem = dest_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("data");
-    let ext = dest_path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
-    let tmp = write_exclusive_temp_in_dir(parent, stem, ext, bytes, tag)?;
-    atomic_rename_no_symlink(&tmp, dest_path, tag)
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+        let dest_name = dest_path
+            .file_name()
+            .ok_or_else(|| format!("{tag}: INVALID_DEST_FILENAME"))?;
+        let parent_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, tag)?;
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            parent_fd.as_raw_fd(),
+            dest_name,
+            tag,
+        )?;
+        let stem = dest_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("data");
+        let ext = dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tmp");
+        let (_tmp_path, tmp_name, mut f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+            parent_fd.as_raw_fd(),
+            parent,
+            stem,
+            ext,
+            tag,
+        )?;
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
+            return Err(format!("{tag}: WRITE_TMP_FAILED: {e}"));
+        }
+        drop(f);
+        if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            parent_fd.as_raw_fd(),
+            dest_name,
+            tag,
+        ) {
+            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
+            return Err(err);
+        }
+        unix_dir_io::renameat_anchored(
+            parent_fd.as_raw_fd(),
+            &tmp_name,
+            parent_fd.as_raw_fd(),
+            dest_name,
+        )
+        .map_err(|e| {
+            let _ = unix_dir_io::unlinkat_anchored(parent_fd.as_raw_fd(), &tmp_name);
+            format!("{tag}: RENAME_FAILED: {e}")
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        preflight_safe_output_file(dest_path, tag)?;
+        fs::create_dir_all(parent).map_err(|e| format!("{tag}: CREATE_DIR_FAILED: {e}"))?;
+        let stem = dest_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("data");
+        let ext = dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tmp");
+        let tmp = write_exclusive_temp_in_dir(parent, stem, ext, bytes, tag)?;
+        atomic_rename_no_symlink(&tmp, dest_path, tag)
+    }
 }
 
 pub(crate) fn read_json_response_bounded(
@@ -4857,52 +5304,86 @@ fn stream_http_to_file_verified(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
-    if fs::symlink_metadata(parent)
-        .ok()
-        .is_some_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
-    }
-    fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
     let stem = out_file
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("stream");
-    let mut tmp_path = None;
-    let mut handle = None;
-    for _attempt in 0..8 {
-        let cand = make_unique_tmp_path(parent, stem, "dl");
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&cand)
-        {
-            Ok(f) => {
-                tmp_path = Some(cand);
-                handle = Some(f);
-                break;
+
+    #[cfg(unix)]
+    let (pinned_dir_fd, tmp_name, tmp_path_cleanup, mut file) = {
+        use std::os::unix::io::AsRawFd;
+        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, context_tag)?;
+        let dest_name = out_file
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            dir_fd.as_raw_fd(),
+            dest_name,
+            context_tag,
+        )?;
+        let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            parent,
+            stem,
+            "dl",
+            context_tag,
+        )?;
+        (dir_fd, tmp_n, tmp_p, f)
+    };
+
+    #[cfg(not(unix))]
+    let (tmp_path_cleanup, mut file) = {
+        preflight_safe_output_file(out_file, context_tag)?;
+        fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
+        let mut tmp_path = None;
+        let mut handle = None;
+        for _attempt in 0..8 {
+            let cand = make_unique_tmp_path(parent, stem, "dl");
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&cand)
+            {
+                Ok(f) => {
+                    tmp_path = Some(cand);
+                    handle = Some(f);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{context_tag}: 创建临时文件失败 ({e})")),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("{context_tag}: 创建临时文件失败 ({e})")),
         }
-    }
-    let tmp = tmp_path.ok_or_else(|| format!("{context_tag}: TMP_CREATE_EXHAUSTED"))?;
-    let mut file = handle.ok_or_else(|| format!("{context_tag}: TMP_CREATE_EXHAUSTED"))?;
+        (
+            tmp_path.ok_or_else(|| format!("{context_tag}: TMP_CREATE_EXHAUSTED"))?,
+            handle.ok_or_else(|| format!("{context_tag}: TMP_CREATE_EXHAUSTED"))?,
+        )
+    };
+
+    let cleanup_tmp = |f: fs::File| {
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = &tmp_path_cleanup;
+            let _ = unix_dir_io::unlinkat_anchored(pinned_dir_fd.as_raw_fd(), &tmp_name);
+        }
+        #[cfg(not(unix))]
+        let _ = fs::remove_file(&tmp_path_cleanup);
+    };
+
     let started_at = std::time::Instant::now();
     let max_elapsed = Duration::from_secs(1800);
     let mut buf = [0u8; 65536];
     let mut written: u64 = 0;
     loop {
         if started_at.elapsed() > max_elapsed {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
+            cleanup_tmp(file);
             return Err(format!("{context_tag}: STREAM_TOTAL_TIMEOUT"));
         }
         let n = match resp.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
-                drop(file);
-                let _ = fs::remove_file(&tmp);
+                cleanup_tmp(file);
                 return Err(format!("{context_tag}: 网络流读取中断 ({e})"));
             }
         };
@@ -4911,40 +5392,81 @@ fn stream_http_to_file_verified(
         }
         written += n as u64;
         if written > max_bytes {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
+            cleanup_tmp(file);
             return Err(format!(
                 "{context_tag}: PAYLOAD_TOO_LARGE (传输字节数 {written} 超过单文件上限 {max_bytes} bytes)"
             ));
         }
         if let Err(e) = file.write_all(&buf[..n]) {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
+            cleanup_tmp(file);
             return Err(format!("{context_tag}: 写入磁盘失败 ({e})"));
         }
     }
     if written == 0 {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
+        cleanup_tmp(file);
         return Err(format!("{context_tag}: 下载内容为空"));
     }
     if let Some(cl) = expected_len {
         if written != cl {
-            drop(file);
-            let _ = fs::remove_file(&tmp);
+            cleanup_tmp(file);
             return Err(format!(
                 "{context_tag}: INCOMPLETE_TRANSFER (仅接收 {written}/{cl} bytes)"
             ));
         }
     }
     if let Err(e) = file.sync_all() {
-        drop(file);
-        let _ = fs::remove_file(&tmp);
+        cleanup_tmp(file);
         return Err(format!("{context_tag}: 刷盘同步失败 ({e})"));
     }
     drop(file);
-    atomic_rename_no_symlink(&tmp, out_file, context_tag)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let dest_name = out_file
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: 无效目标输出路径"))?;
+        if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            pinned_dir_fd.as_raw_fd(),
+            dest_name,
+            context_tag,
+        ) {
+            let _ = unix_dir_io::unlinkat_anchored(pinned_dir_fd.as_raw_fd(), &tmp_name);
+            return Err(err);
+        }
+        unix_dir_io::renameat_anchored(
+            pinned_dir_fd.as_raw_fd(),
+            &tmp_name,
+            pinned_dir_fd.as_raw_fd(),
+            dest_name,
+        )
+        .map_err(|e| {
+            let _ = unix_dir_io::unlinkat_anchored(pinned_dir_fd.as_raw_fd(), &tmp_name);
+            format!("{context_tag}: RENAME_FAILED: {e}")
+        })?;
+    }
+    #[cfg(not(unix))]
+    atomic_rename_no_symlink(&tmp_path_cleanup, out_file, context_tag)?;
     Ok(written)
+}
+
+fn handle_xyz_tile_verify_outcome(
+    verify_res: Result<bool, insar_gis::NativeGisError>,
+    staged_tile_tmp: &Path,
+) -> Result<bool, String> {
+    match verify_res {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            let _ = fs::remove_file(staged_tile_tmp);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(staged_tile_tmp);
+            Err(format!(
+                "XYZ_TILE_VERIFY_RUNTIME_FAILED: {}: {err}",
+                err.code().as_str()
+            ))
+        }
+    }
 }
 
 fn attach_raster_preview_fields(target: &mut Value, raster_path: &Path) {
@@ -7850,6 +8372,12 @@ fn validate_xml_artifact_structure(path: &Path) -> Result<u64, String> {
 }
 
 fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> Result<u64, String> {
+    check_no_symlink_ancestors_io(path, "INVALID_SCIENCE_ARTIFACT")?;
+    let sym_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("INVALID_SCIENCE_ARTIFACT: symlink path is rejected".to_owned());
+    }
     let meta = fs::metadata(path).map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
     if !meta.is_file() {
         return Err("INVALID_SCIENCE_ARTIFACT: path is not a file".to_owned());
@@ -10379,13 +10907,25 @@ pub fn execute_open_geodata_query_with_progress(
                 std::sync::Mutex::new(std::collections::HashMap::new());
             let collected_tiles: std::sync::Mutex<Vec<DownloadedXyzTile>> =
                 std::sync::Mutex::new(Vec::new());
+            let newly_created_files: std::sync::Mutex<Vec<PathBuf>> =
+                std::sync::Mutex::new(Vec::new());
+            let track_new_out_dir = !created_out_ancestors.is_empty();
             let write_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let abort_flag = std::sync::atomic::AtomicBool::new(false);
             let abort_reason: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             let record_abort = |reason: String| {
+                let _gate = write_error.lock();
                 if let Ok(mut guard) = abort_reason.lock() {
                     if guard.is_none() {
                         *guard = Some(reason);
+                    }
+                }
+                abort_flag.store(true, std::sync::atomic::Ordering::Release);
+            };
+            let record_fatal_error = |msg: String| {
+                if let Ok(mut guard) = write_error.lock() {
+                    if guard.is_none() {
+                        *guard = Some(msg);
                     }
                 }
                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
@@ -10531,6 +11071,9 @@ pub fn execute_open_geodata_query_with_progress(
                         let stem = format!("tile_z{z}_x{x}_y{y}");
                         let mut final_tile_ext = tile_ext.clone();
                         let prj_path = out_dir.join(format!("{stem}.prj"));
+                        if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let staged_tile_tmp = match write_staged_tile_temp(
                             &out_dir,
                             &stem,
@@ -10539,11 +11082,7 @@ pub fn execute_open_geodata_query_with_progress(
                         ) {
                             Ok(tmp) => tmp,
                             Err(err) => {
-                                if let Ok(mut guard) = write_error.lock() {
-                                    if guard.is_none() {
-                                        *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
-                                    }
-                                }
+                                record_fatal_error(format!("WRITE_TILE_FAILED: {err}"));
                                 break;
                             }
                         };
@@ -10552,6 +11091,10 @@ pub fn execute_open_geodata_query_with_progress(
                         let mut sub_quadrant_info = None;
                         let mut src_rect = None;
                         if let Some(fb_z) = fallback_zoom_used {
+                            if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                let _ = fs::remove_file(&staged_tile_tmp);
+                                break;
+                            }
                             let shift = z - fb_z;
                             let sub_div = 1u32 << shift;
                             let sub_ix = x & (sub_div - 1);
@@ -10562,22 +11105,30 @@ pub fn execute_open_geodata_query_with_progress(
                                 "sub_ix": sub_ix,
                                 "sub_iy": sub_iy,
                             }));
-                            if shared_native_engine.is_discovered()
-                                && matches!(
-                                    shared_native_engine.crop_and_upsample_subtile(
-                                        &staged_tile_tmp,
-                                        sub_ix,
-                                        sub_iy,
-                                        shift
-                                    ),
-                                    Ok(true)
-                                )
-                            {
-                                subtile_cropped = true;
-                                if let Ok(post_bytes) = fs::read(&staged_tile_tmp) {
-                                    header_info = inspect_xyz_tile_header(&post_bytes);
-                                    if let Some(post_ext) = header_info.detected_ext {
-                                        final_tile_ext = post_ext.to_owned();
+                            if shared_native_engine.is_discovered() {
+                                match shared_native_engine.crop_and_upsample_subtile(
+                                    &staged_tile_tmp,
+                                    sub_ix,
+                                    sub_iy,
+                                    shift,
+                                ) {
+                                    Ok(true) => {
+                                        subtile_cropped = true;
+                                        if let Ok(post_bytes) = fs::read(&staged_tile_tmp) {
+                                            header_info = inspect_xyz_tile_header(&post_bytes);
+                                            if let Some(post_ext) = header_info.detected_ext {
+                                                final_tile_ext = post_ext.to_owned();
+                                            }
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        let _ = fs::remove_file(&staged_tile_tmp);
+                                        record_fatal_error(format!(
+                                            "XYZ_TILE_SUBTILE_FAILED: {}: {err}",
+                                            err.code().as_str()
+                                        ));
+                                        break;
                                     }
                                 }
                             }
@@ -10594,12 +11145,14 @@ pub fn execute_open_geodata_query_with_progress(
                         }
 
                         // Full native GDAL pixel + alpha decode verification on staged temp file BEFORE
-                        // publishing over out_dir/{stem}.{ext} so corrupt bytes never destroy a good cached tile.
+                        // publishing over out_dir/{stem}.{ext} so corrupt or unverified bytes never destroy a good cached tile.
                         if shared_native_engine.is_discovered() {
-                            match shared_native_engine.verify_xyz_tile_decodable(&staged_tile_tmp) {
+                            match handle_xyz_tile_verify_outcome(
+                                shared_native_engine.verify_xyz_tile_decodable(&staged_tile_tmp),
+                                &staged_tile_tmp,
+                            ) {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    let _ = fs::remove_file(&staged_tile_tmp);
                                     let failed = failed_atomic
                                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                                         + 1;
@@ -10632,27 +11185,14 @@ pub fn execute_open_geodata_query_with_progress(
                                     }
                                     continue;
                                 }
-                                Err(_) => {}
+                                Err(fatal_msg) => {
+                                    record_fatal_error(fatal_msg);
+                                    break;
+                                }
                             }
                         }
                         let final_tile_ext = final_tile_ext.to_ascii_lowercase();
                         let img_path = out_dir.join(format!("{stem}.{final_tile_ext}"));
-                        if let Err(err) = atomic_rename_no_symlink(
-                            &staged_tile_tmp,
-                            &img_path,
-                            "XYZ_TILE",
-                        ) {
-                            if let Ok(mut guard) = write_error.lock() {
-                                if guard.is_none() {
-                                    *guard = Some(format!("WRITE_TILE_FAILED: {err}"));
-                                }
-                            }
-                            break;
-                        }
-                        let done = completed_atomic
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                            + 1;
-                        consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
                         let final_world_ext = match final_tile_ext.as_str() {
                             "png" => "pgw",
                             "webp" => "wld",
@@ -10660,29 +11200,73 @@ pub fn execute_open_geodata_query_with_progress(
                             _ => "jgw",
                         };
                         let world_path = out_dir.join(format!("{stem}.{final_world_ext}"));
+                        let [min_x, min_y, max_x, max_y] = tile_to_mercator_bounds(x, y, z);
 
+                        // Hold `write_error` mutex across final abort check + tile/sidecar publish so
+                        // `record_fatal_error` / `record_abort` and sibling tile publication cannot race.
+                        {
+                            let mut fatal_guard =
+                                write_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if fatal_guard.is_some()
+                                || abort_flag.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                drop(fatal_guard);
+                                let _ = fs::remove_file(&staged_tile_tmp);
+                                break;
+                            }
+                            if let Err(err) =
+                                atomic_rename_no_symlink(&staged_tile_tmp, &img_path, "XYZ_TILE")
+                            {
+                                *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
+                                abort_flag.store(true, std::sync::atomic::Ordering::Release);
+                                break;
+                            }
+                            if track_new_out_dir {
+                                if let Ok(mut nf) = newly_created_files.lock() {
+                                    nf.push(img_path.clone());
+                                }
+                            }
+                            if write_sidecars {
+                                let pixel_size_x = (max_x - min_x) / 256.0;
+                                let pixel_size_y = -((max_y - min_y) / 256.0);
+                                let upper_left_x = min_x + pixel_size_x * 0.5;
+                                let upper_left_y = max_y + pixel_size_y * 0.5;
+                                let world_content = format!(
+                                    "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
+                                );
+                                if atomic_write_bytes_exclusive(
+                                    &world_path,
+                                    world_content.as_bytes(),
+                                    "XYZ_WORLD",
+                                )
+                                .is_ok()
+                                    && track_new_out_dir
+                                {
+                                    if let Ok(mut nf) = newly_created_files.lock() {
+                                        nf.push(world_path.clone());
+                                    }
+                                }
+                                if atomic_write_bytes_exclusive(
+                                    &prj_path,
+                                    epsg3857_prj.as_bytes(),
+                                    "XYZ_PRJ",
+                                )
+                                .is_ok()
+                                    && track_new_out_dir
+                                {
+                                    if let Ok(mut nf) = newly_created_files.lock() {
+                                        nf.push(prj_path.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        let done = completed_atomic
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                            + 1;
+                        consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
                         let actual_file_bytes =
                             fs::metadata(&img_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
-                        let [min_x, min_y, max_x, max_y] = tile_to_mercator_bounds(x, y, z);
-                        if write_sidecars {
-                            let pixel_size_x = (max_x - min_x) / 256.0;
-                            let pixel_size_y = -((max_y - min_y) / 256.0);
-                            let upper_left_x = min_x + pixel_size_x * 0.5;
-                            let upper_left_y = max_y + pixel_size_y * 0.5;
-                            let world_content = format!(
-                                "{pixel_size_x:.8}\n0.00000000\n0.00000000\n{pixel_size_y:.8}\n{upper_left_x:.6}\n{upper_left_y:.6}\n"
-                            );
-                            let _ = atomic_write_bytes_exclusive(
-                                &world_path,
-                                world_content.as_bytes(),
-                                "XYZ_WORLD",
-                            );
-                            let _ = atomic_write_bytes_exclusive(
-                                &prj_path,
-                                epsg3857_prj.as_bytes(),
-                                "XYZ_PRJ",
-                            );
-                        }
 
                         let running_bytes = total_bytes_atomic
                             .fetch_add(actual_file_bytes, std::sync::atomic::Ordering::Relaxed)
@@ -10751,6 +11335,13 @@ pub fn execute_open_geodata_query_with_progress(
 
             if let Ok(mut err_guard) = write_error.lock() {
                 if let Some(err) = err_guard.take() {
+                    if track_new_out_dir {
+                        if let Ok(nf) = newly_created_files.lock() {
+                            for f in nf.iter() {
+                                let _ = fs::remove_file(f);
+                            }
+                        }
+                    }
                     for d in &created_out_ancestors {
                         let _ = fs::remove_dir(d);
                     }
@@ -10763,6 +11354,13 @@ pub fn execute_open_geodata_query_with_progress(
                 .into_inner()
                 .map_err(|_| "XYZ_TILE_COLLECTION_POISONED".to_owned())?;
             if tiles_sorted.is_empty() {
+                if track_new_out_dir {
+                    if let Ok(nf) = newly_created_files.lock() {
+                        for f in nf.iter() {
+                            let _ = fs::remove_file(f);
+                        }
+                    }
+                }
                 for d in &created_out_ancestors {
                     let _ = fs::remove_dir(d);
                 }
@@ -11151,6 +11749,7 @@ pub fn execute_open_geodata_query_with_progress(
                 "compression_adjusted_for_alpha": compression_adjusted_for_alpha_out,
                 "jpeg_alpha_flattened": jpeg_alpha_flattened_out,
                 "pyramids_built": effective_pyramids_out,
+                "tile_decode_verified": shared_native_engine.is_discovered(),
                 "bands": effective_bands_out,
                 "has_alpha": effective_has_alpha_out,
                 "requested_bbox_wgs84": bbox,
@@ -11194,18 +11793,33 @@ pub fn execute_open_geodata_query_with_progress(
                 use std::io::Write;
                 let zip_path = Path::new(zip_s);
                 preflight_safe_output_file(zip_path, "XYZ_ZIP")?;
-                let zip_tmp = make_unique_tmp_path(
-                    &out_dir,
-                    &format!("tiles_{source_key}_{zoom_tag}"),
-                    "zip",
-                );
-                let build_zip_res: Result<(), String> = (|| {
+                let zip_stem = format!("tiles_{source_key}_{zoom_tag}");
+                #[cfg(unix)]
+                let (zip_tmp, zfile_initial) = {
+                    use std::os::unix::io::AsRawFd;
+                    let dir_fd =
+                        unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_ZIP")?;
+                    let (tmp_p, _tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+                        dir_fd.as_raw_fd(),
+                        &out_dir,
+                        &zip_stem,
+                        "zip",
+                        "XYZ_ZIP",
+                    )?;
+                    (tmp_p, f)
+                };
+                #[cfg(not(unix))]
+                let (zip_tmp, zfile_initial) = {
+                    let ztmp = make_unique_tmp_path(&out_dir, &zip_stem, "zip");
                     let zfile = fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
-                        .open(&zip_tmp)
+                        .open(&ztmp)
                         .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
-                    let mut zwriter = zip::ZipWriter::new(zfile);
+                    (ztmp, zfile)
+                };
+                let build_zip_res: Result<(), String> = (|| {
+                    let mut zwriter = zip::ZipWriter::new(zfile_initial);
                     let zopts = zip::write::SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Deflated);
 
@@ -28627,5 +29241,104 @@ files = [\n\
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xyz_tile_verify_runtime_error_fails_closed_without_overwriting_existing_tile() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-xyz-verify-failclosed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let existing_good = root.join("tile_z10_x845_y416.png");
+        let good_bytes = b"EXISTING_GOOD_CACHED_TILE_MUST_SURVIVE";
+        fs::write(&existing_good, good_bytes).unwrap();
+
+        let staged_tmp = write_staged_tile_temp(&root, "tile_z10_x845_y416", "png", b"UNVERIFIED")
+            .expect("stage temp tile");
+        assert!(staged_tmp.is_file());
+
+        let runtime_err = insar_gis::NativeGisError::Contract {
+            code: insar_gis::NativeGisErrorCode::GisEngineUnavailable,
+            reason: "simulated GDAL/PROJ decode error".to_owned(),
+        };
+        let outcome = handle_xyz_tile_verify_outcome(Err(runtime_err), &staged_tmp);
+        let err_msg =
+            outcome.expect_err("GDAL runtime Err must fail closed, never Ok(true) or ignore");
+        assert!(
+            err_msg.contains("XYZ_TILE_VERIFY_RUNTIME_FAILED"),
+            "got: {err_msg}"
+        );
+        assert!(
+            !staged_tmp.exists(),
+            "failed staged temp tile must be removed on runtime error"
+        );
+        assert_eq!(
+            fs::read(&existing_good).unwrap(),
+            good_bytes,
+            "existing valid cached tile must remain completely untouched"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_anchored_atomic_write_and_rename_reject_symlinks_across_ancestors_and_parent_dir_traversal(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-geodata-unix-fd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Valid macOS /var/folders/... path works with directory-FD anchoring.
+        let good_nested = root.join("nested").join("tile_ok.json");
+        atomic_write_bytes_exclusive(&good_nested, b"{\"ok\":true}", "UNIX_FD_TEST")
+            .expect("valid macOS temp path must succeed under O_NOFOLLOW");
+        assert_eq!(fs::read(&good_nested).unwrap(), b"{\"ok\":true}");
+
+        // 2. Non-collapsed `..` traversal through symlinked ancestor MUST be rejected.
+        let real_sub = root.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let sym_sub = root.join("sym_sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let tricky_dest = sym_sub.join("..").join("nested").join("pwn.txt");
+        let err_tricky = atomic_write_bytes_exclusive(&tricky_dest, b"x", "TRICKY_TEST")
+            .expect_err("symlinked intermediate component with .. must fail");
+        assert!(
+            err_tricky.contains("UNSAFE_SYMLINK_DIR"),
+            "expected UNSAFE_SYMLINK_DIR, got: {err_tricky}"
+        );
+        assert!(!root.join("nested").join("pwn.txt").exists());
+
+        // 3. `write_staged_tile_temp` rejects symlinked out_dir with zero side effects.
+        let err_stage = write_staged_tile_temp(&sym_sub, "t", "png", b"data")
+            .expect_err("write_staged_tile_temp must reject symlinked dir");
+        assert!(err_stage.contains("UNSAFE_SYMLINK_DIR"), "got: {err_stage}");
+        assert!(fs::read_dir(&real_sub).unwrap().next().is_none());
+
+        // 4. `validate_science_artifact_file_with_ext` rejects symlink pointing to a valid file.
+        let real_json = root.join("real_science.json");
+        fs::write(&real_json, b"{\"ok\":true}").unwrap();
+        let sym_json = root.join("sym_science.json");
+        std::os::unix::fs::symlink(&real_json, &sym_json).unwrap();
+        let sym_art_err = validate_science_artifact_file_with_ext(&sym_json, "json")
+            .expect_err("science artifact validation must reject symlink path");
+        assert!(
+            sym_art_err.contains("symlink"),
+            "expected symlink rejection, got: {sym_art_err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

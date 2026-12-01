@@ -3,9 +3,13 @@ use super::{NativeGisError, NativeGisErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::os::raw::{c_char, c_int, c_short, c_uint, c_void};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2564,8 +2568,438 @@ pub(crate) fn process_raster_window(
     }))
 }
 
+#[cfg(unix)]
+mod unix_dir_io {
+    use super::*;
+    use std::io;
+    use std::path::Component;
+
+    fn cstr_from_os(s: &OsStr) -> Result<CString, NativeGisError> {
+        CString::new(s.as_bytes()).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "输出路径包含空字节，拒绝写入",
+            )
+        })
+    }
+
+    fn cstr_from_os_io(s: &OsStr) -> io::Result<CString> {
+        CString::new(s.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
+    }
+
+    pub(super) fn fstatat_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
+        let cname = cstr_from_os_io(name)?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        let rc =
+            unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            return Ok(Some(st));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        Err(err)
+    }
+
+    pub(super) fn is_symlink_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+
+    pub(super) fn is_dir_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+    }
+
+    pub(super) fn is_reg_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+    }
+
+    pub(super) fn openat_dir_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn mkdirat_anchored(
+        dir_fd: RawFd,
+        name: &OsStr,
+        mode: libc::mode_t,
+    ) -> io::Result<()> {
+        let cname = cstr_from_os_io(name)?;
+        let rc = unsafe { libc::mkdirat(dir_fd, cname.as_ptr(), mode) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn renameat_anchored(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+    ) -> io::Result<()> {
+        let csrc = cstr_from_os_io(src_name)?;
+        let cdst = cstr_from_os_io(dst_name)?;
+        let rc = unsafe { libc::renameat(src_dir_fd, csrc.as_ptr(), dst_dir_fd, cdst.as_ptr()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+        let cname = cstr_from_os_io(name)?;
+        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
+    pub(super) enum StepOutcome {
+        Opened(OwnedFd),
+        MissingStopped,
+    }
+
+    fn step_open_dir(
+        cur_fd: RawFd,
+        name: &OsStr,
+        create_missing: bool,
+        stop_on_missing: bool,
+        cur_path: &mut PathBuf,
+        mut created_tracker: Option<&mut Vec<PathBuf>>,
+    ) -> Result<StepOutcome, NativeGisError> {
+        let cname = cstr_from_os(name)?;
+        let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut fd = unsafe { libc::openat(cur_fd, cname.as_ptr(), open_flags) };
+        if fd < 0 {
+            let mut errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::ENOENT {
+                if stop_on_missing {
+                    return Ok(StepOutcome::MissingStopped);
+                }
+                if create_missing && name != OsStr::new("..") {
+                    let mk_rc = unsafe { libc::mkdirat(cur_fd, cname.as_ptr(), 0o777) };
+                    if mk_rc == 0 {
+                        cur_path.push(name);
+                        if let Some(ref mut tracker) = created_tracker {
+                            tracker.push(cur_path.clone());
+                        }
+                        fd = unsafe { libc::openat(cur_fd, cname.as_ptr(), open_flags) };
+                        if fd < 0 {
+                            errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        }
+                    } else {
+                        let mk_err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if mk_err == libc::EEXIST {
+                            cur_path.push(name);
+                            fd = unsafe { libc::openat(cur_fd, cname.as_ptr(), open_flags) };
+                            if fd < 0 {
+                                errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            }
+                        } else {
+                            return Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "无法创建输出父目录",
+                            ));
+                        }
+                    }
+                }
+            }
+            if fd < 0 {
+                if errno == libc::ELOOP || errno == libc::ENOTDIR {
+                    if let Ok(Some(st)) = fstatat_nofollow(cur_fd, name) {
+                        if is_symlink_stat(&st) {
+                            return Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "目标输出父目录路径包含符号链接，拒绝写入",
+                            ));
+                        }
+                        if !is_dir_stat(&st) {
+                            return Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "目标输出父路径不是目录，拒绝写入",
+                            ));
+                        }
+                    }
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出父目录路径包含符号链接或非目录节点，拒绝写入",
+                    ));
+                }
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "目标输出父目录不可访问或不存在",
+                ));
+            }
+            return Ok(StepOutcome::Opened(unsafe { OwnedFd::from_raw_fd(fd) }));
+        }
+        cur_path.push(name);
+        Ok(StepOutcome::Opened(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    pub(super) fn walk_dir_nofollow(
+        dir: &Path,
+        create_missing: bool,
+        stop_on_missing: bool,
+        mut created_tracker: Option<&mut Vec<PathBuf>>,
+    ) -> Result<Option<OwnedFd>, NativeGisError> {
+        let is_abs = dir.is_absolute();
+        let root_c = CString::new(if is_abs { "/" } else { "." }).expect("static path");
+        let base_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if base_fd < 0 {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法打开输出目录句柄",
+            ));
+        }
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(base_fd) };
+        let mut cur_path = if is_abs {
+            PathBuf::from("/")
+        } else {
+            PathBuf::new()
+        };
+        let mut first_normal_after_root = is_abs;
+
+        for comp in dir.components() {
+            match comp {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    first_normal_after_root = false;
+                    match step_open_dir(
+                        cur_fd.as_raw_fd(),
+                        OsStr::new(".."),
+                        false,
+                        stop_on_missing,
+                        &mut cur_path,
+                        None,
+                    )? {
+                        StepOutcome::Opened(fd) => cur_fd = fd,
+                        StepOutcome::MissingStopped => return Ok(None),
+                    }
+                }
+                Component::Normal(name) => {
+                    // On macOS, /var, /tmp, /etc are OS root symlinks to /private/{var,tmp,etc}.
+                    // Step through /private/<name> with O_NOFOLLOW rather than weakening O_NOFOLLOW.
+                    let is_macos_root_alias = cfg!(target_os = "macos")
+                        && first_normal_after_root
+                        && matches!(name.to_str(), Some("var") | Some("tmp") | Some("etc"));
+                    first_normal_after_root = false;
+                    if is_macos_root_alias {
+                        match step_open_dir(
+                            cur_fd.as_raw_fd(),
+                            OsStr::new("private"),
+                            false,
+                            stop_on_missing,
+                            &mut cur_path,
+                            None,
+                        )? {
+                            StepOutcome::Opened(fd) => cur_fd = fd,
+                            StepOutcome::MissingStopped => return Ok(None),
+                        }
+                    }
+                    match step_open_dir(
+                        cur_fd.as_raw_fd(),
+                        name,
+                        create_missing,
+                        stop_on_missing,
+                        &mut cur_path,
+                        created_tracker.as_deref_mut(),
+                    )? {
+                        StepOutcome::Opened(fd) => cur_fd = fd,
+                        StepOutcome::MissingStopped => return Ok(None),
+                    }
+                }
+                Component::Prefix(_) => {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "不支持的路径前缀",
+                    ));
+                }
+            }
+        }
+        Ok(Some(cur_fd))
+    }
+
+    pub(super) fn open_dir_anchored_nofollow(
+        dir: &Path,
+        create_missing: bool,
+        created_tracker: Option<&mut Vec<PathBuf>>,
+    ) -> Result<OwnedFd, NativeGisError> {
+        walk_dir_nofollow(dir, create_missing, false, created_tracker)?.ok_or_else(|| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "目标输出父目录不可访问或不存在",
+            )
+        })
+    }
+
+    pub(super) fn check_target_not_symlink_or_dir_anchored(
+        dir_fd: RawFd,
+        name: &OsStr,
+    ) -> Result<bool, NativeGisError> {
+        let meta_opt = fstatat_nofollow(dir_fd, name).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法检查目标输出文件状态",
+            )
+        })?;
+        match meta_opt {
+            None => Ok(false),
+            Some(st) => {
+                if is_symlink_stat(&st) {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出文件为符号链接，拒绝覆盖",
+                    ));
+                }
+                if is_dir_stat(&st) {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出路径为目录，拒绝覆盖",
+                    ));
+                }
+                if !is_reg_stat(&st) {
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出路径不是常规文件，拒绝覆盖",
+                    ));
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Move `src_name` (in `src_dir_fd`) to `dst_name` (in `dst_dir_fd`) atomically.
+    /// Rejects symlink/dir destinations via `fstatat(AT_SYMLINK_NOFOLLOW)` on `dst_dir_fd`.
+    /// Only falls back to cross-device staged copy+sync+renameat on `EXDEV`, never overwriting `dst` in-place.
+    pub(super) fn move_anchored_atomic(
+        src_dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_dir_fd: RawFd,
+        dst_name: &OsStr,
+    ) -> io::Result<()> {
+        if let Some(st) = fstatat_nofollow(dst_dir_fd, dst_name)? {
+            if is_symlink_stat(&st) || is_dir_stat(&st) || !is_reg_stat(&st) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "destination is symlink, directory, or non-regular file",
+                ));
+            }
+        }
+        match renameat_anchored(src_dir_fd, src_name, dst_dir_fd, dst_name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let mut src_file = openat_readonly_nofollow(src_dir_fd, src_name)?;
+                let pid = std::process::id();
+                let mut tmp_name_os = None;
+                let mut tmp_file = None;
+                for _ in 0..16 {
+                    let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                    let cand = format!(".eostage_xdev_{pid}_{seq}.tmp");
+                    match openat_exclusive_write(dst_dir_fd, OsStr::new(&cand)) {
+                        Ok(f) => {
+                            tmp_name_os = Some(std::ffi::OsString::from(cand));
+                            tmp_file = Some(f);
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                let tmp_name = tmp_name_os
+                    .ok_or_else(|| io::Error::other("exhausted cross-device temp names"))?;
+                let mut dst_tmp =
+                    tmp_file.ok_or_else(|| io::Error::other("missing cross-device temp file"))?;
+                if let Err(copy_err) =
+                    io::copy(&mut src_file, &mut dst_tmp).and_then(|_| dst_tmp.sync_all())
+                {
+                    drop(dst_tmp);
+                    let _ = unlinkat_anchored(dst_dir_fd, &tmp_name);
+                    return Err(copy_err);
+                }
+                drop(dst_tmp);
+                if let Some(st) = fstatat_nofollow(dst_dir_fd, dst_name)? {
+                    if is_symlink_stat(&st) || is_dir_stat(&st) || !is_reg_stat(&st) {
+                        let _ = unlinkat_anchored(dst_dir_fd, &tmp_name);
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "destination changed to symlink/dir before renameat",
+                        ));
+                    }
+                }
+                if let Err(rn_err) = renameat_anchored(dst_dir_fd, &tmp_name, dst_dir_fd, dst_name)
+                {
+                    let _ = unlinkat_anchored(dst_dir_fd, &tmp_name);
+                    return Err(rn_err);
+                }
+                let _ = unlinkat_anchored(src_dir_fd, src_name);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 struct TileStagingDirGuard {
     dir: PathBuf,
+    preserve: bool,
+    #[cfg(unix)]
+    dir_fd: OwnedFd,
+    #[cfg(unix)]
+    parent_fd: OwnedFd,
+    #[cfg(unix)]
+    parent_dir: PathBuf,
 }
 
 impl TileStagingDirGuard {
@@ -2576,37 +3010,95 @@ impl TileStagingDirGuard {
             parent
         };
         let pid = std::process::id();
-        for _ in 0..64 {
-            let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-            let candidate = base_dir.join(format!(".eostage_{prefix}_{pid}_{seq}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self { dir: candidate }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => {
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        "无法创建隔离暂存目录",
-                    ));
+        #[cfg(unix)]
+        {
+            let parent_fd = unix_dir_io::open_dir_anchored_nofollow(base_dir, false, None)?;
+            for _ in 0..64 {
+                let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                let cand_name = format!(".eostage_{prefix}_{pid}_{seq}");
+                let cand_os = OsStr::new(&cand_name);
+                match unix_dir_io::mkdirat_anchored(parent_fd.as_raw_fd(), cand_os, 0o700) {
+                    Ok(()) => {
+                        let dir_fd =
+                            unix_dir_io::openat_dir_nofollow(parent_fd.as_raw_fd(), cand_os)
+                                .map_err(|_| {
+                                    error(
+                                        NativeGisErrorCode::DemReprojectionFailed,
+                                        "无法打开已创建的隔离暂存目录句柄",
+                                    )
+                                })?;
+                        return Ok(Self {
+                            dir: base_dir.join(cand_name),
+                            preserve: false,
+                            dir_fd,
+                            parent_fd,
+                            parent_dir: base_dir.to_path_buf(),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => {
+                        return Err(error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "无法创建隔离暂存目录",
+                        ));
+                    }
                 }
             }
+            Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法分配唯一隔离暂存目录",
+            ))
         }
-        Err(error(
-            NativeGisErrorCode::DemReprojectionFailed,
-            "无法分配唯一隔离暂存目录",
-        ))
+        #[cfg(not(unix))]
+        {
+            // On Windows, preflight symlink checks + fs::rename govern staging; concurrent
+            // NTFS reparse-point swap between preflight and fs::rename is out of scope.
+            for _ in 0..64 {
+                let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+                let candidate = base_dir.join(format!(".eostage_{prefix}_{pid}_{seq}"));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            dir: candidate,
+                            preserve: false,
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => {
+                        return Err(error(
+                            NativeGisErrorCode::DemReprojectionFailed,
+                            "无法创建隔离暂存目录",
+                        ));
+                    }
+                }
+            }
+            Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "无法分配唯一隔离暂存目录",
+            ))
+        }
     }
 
     fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Disarm automatic cleanup so preserved backups remain durably on disk when rollback fails.
+    fn preserve_for_recovery(&mut self) -> &Path {
+        self.preserve = true;
         &self.dir
     }
 }
 
 impl Drop for TileStagingDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if !self.preserve {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
+#[cfg(not(unix))]
 fn collect_nonexistent_ancestors(dir: &Path) -> Vec<PathBuf> {
     let mut created = Vec::new();
     let mut cur = Some(dir);
@@ -2624,16 +3116,28 @@ struct CreatedDirRollbackGuard(Vec<PathBuf>);
 
 impl CreatedDirRollbackGuard {
     fn arm_for(dir: &Path) -> Result<Self, NativeGisError> {
-        let created = collect_nonexistent_ancestors(dir);
-        if !created.is_empty() {
-            fs::create_dir_all(dir).map_err(|_| {
-                error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    "无法创建拼接 GeoTIFF 输出目录",
-                )
-            })?;
+        #[cfg(unix)]
+        {
+            let mut created = Vec::new();
+            let res = unix_dir_io::open_dir_anchored_nofollow(dir, true, Some(&mut created));
+            created.reverse();
+            let guard = Self(created);
+            let _dir_fd = res?;
+            Ok(guard)
         }
-        Ok(Self(created))
+        #[cfg(not(unix))]
+        {
+            let created = collect_nonexistent_ancestors(dir);
+            if !created.is_empty() {
+                fs::create_dir_all(dir).map_err(|_| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "无法创建拼接 GeoTIFF 输出目录",
+                    )
+                })?;
+            }
+            Ok(Self(created))
+        }
     }
 
     fn disarm(&mut self) {
@@ -2668,41 +3172,81 @@ fn canonical_path_identity(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn is_macos_os_root_symlink(path: &Path) -> bool {
-    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
+#[cfg(not(unix))]
+fn is_macos_os_root_symlink(_path: &Path) -> bool {
+    false
 }
 
 fn check_no_symlink_ancestors(target: &Path, err_msg: &str) -> Result<(), NativeGisError> {
-    for ancestor in target.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() || is_macos_os_root_symlink(ancestor) {
-            break;
-        }
-        if let Ok(meta) = fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() {
-                return Err(error(NativeGisErrorCode::DemReprojectionFailed, err_msg));
+    #[cfg(unix)]
+    {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        unix_dir_io::walk_dir_nofollow(parent, false, true, None)
+            .map(|_| ())
+            .map_err(|e| {
+                let detail = e.to_string();
+                if detail.contains("符号链接") {
+                    error(NativeGisErrorCode::DemReprojectionFailed, err_msg)
+                } else {
+                    e
+                }
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        for ancestor in target.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() || is_macos_os_root_symlink(ancestor) {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(ancestor) {
+                if meta.file_type().is_symlink() {
+                    return Err(error(NativeGisErrorCode::DemReprojectionFailed, err_msg));
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn preflight_output_target(
     target: &Path,
     protected_sources: &HashSet<PathBuf>,
 ) -> Result<(), NativeGisError> {
-    check_no_symlink_ancestors(target, "目标输出父目录路径包含符号链接，拒绝写入")?;
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(error(
+    #[cfg(unix)]
+    {
+        let file_name = target.file_name().ok_or_else(|| {
+            error(
                 NativeGisErrorCode::DemReprojectionFailed,
-                "目标输出文件为符号链接，拒绝覆盖",
-            ));
+                "目标输出路径缺少文件名，拒绝覆盖",
+            )
+        })?;
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Some(dir_fd) = unix_dir_io::walk_dir_nofollow(parent, false, true, None)? {
+            unix_dir_io::check_target_not_symlink_or_dir_anchored(dir_fd.as_raw_fd(), file_name)?;
         }
-        if meta.is_dir() {
-            return Err(error(
-                NativeGisErrorCode::DemReprojectionFailed,
-                "目标输出路径为目录，拒绝覆盖",
-            ));
+    }
+    #[cfg(not(unix))]
+    {
+        check_no_symlink_ancestors(target, "目标输出父目录路径包含符号链接，拒绝写入")?;
+        if let Ok(meta) = fs::symlink_metadata(target) {
+            if meta.file_type().is_symlink() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "目标输出文件为符号链接，拒绝覆盖",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    "目标输出路径为目录，拒绝覆盖",
+                ));
+            }
         }
     }
     if !protected_sources.is_empty() && protected_sources.contains(&canonical_path_identity(target))
@@ -2715,7 +3259,11 @@ fn preflight_output_target(
     Ok(())
 }
 
-fn remove_aux_xml_if_safe(target: &Path, protected_sources: &HashSet<PathBuf>) {
+fn remove_aux_xml_if_safe(
+    target: &Path,
+    protected_sources: &HashSet<PathBuf>,
+    #[cfg(unix)] pinned_parent_fd: Option<RawFd>,
+) {
     let mut aux_os = target.as_os_str().to_os_string();
     aux_os.push(".aux.xml");
     let aux_path = PathBuf::from(aux_os);
@@ -2724,25 +3272,83 @@ fn remove_aux_xml_if_safe(target: &Path, protected_sources: &HashSet<PathBuf>) {
     {
         return;
     }
-    if let Ok(meta) = fs::symlink_metadata(&aux_path) {
-        if meta.file_type().is_file() {
-            let _ = fs::remove_file(&aux_path);
+    #[cfg(unix)]
+    {
+        let Some(aux_name) = aux_path.file_name() else {
+            return;
+        };
+        let owned_parent;
+        let parent_fd = match pinned_parent_fd {
+            Some(fd) => fd,
+            None => {
+                let parent = aux_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let Ok(fd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, None) else {
+                    return;
+                };
+                owned_parent = fd;
+                owned_parent.as_raw_fd()
+            }
+        };
+        if let Ok(Some(st)) = unix_dir_io::fstatat_nofollow(parent_fd, aux_name) {
+            if unix_dir_io::is_reg_stat(&st) {
+                let _ = unix_dir_io::unlinkat_anchored(parent_fd, aux_name);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(&aux_path) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&aux_path);
+            }
         }
     }
 }
 
-fn move_or_copy_file(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+#[cfg(not(unix))]
+fn move_file_same_fs_or_staged_windows(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    if let Ok(meta) = fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "destination is symlink or directory",
+            ));
+        }
     }
-    fs::copy(src, dst)?;
-    Ok(())
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy)]
+#[cfg(test)]
+enum BatchPublishTestFault {
+    FailRestoreForEntry(usize),
 }
 
 fn publish_file_batch_atomically(
     entries: &[(PathBuf, PathBuf)],
-    staging_dir: &Path,
+    staging_dir: &mut TileStagingDirGuard,
     protected_sources: &HashSet<PathBuf>,
+) -> Result<(), NativeGisError> {
+    publish_file_batch_atomically_impl(
+        entries,
+        staging_dir,
+        protected_sources,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn publish_file_batch_atomically_impl(
+    entries: &[(PathBuf, PathBuf)],
+    staging_dir: &mut TileStagingDirGuard,
+    protected_sources: &HashSet<PathBuf>,
+    #[cfg(test)] test_fault: Option<BatchPublishTestFault>,
 ) -> Result<(), NativeGisError> {
     let mut seen_targets = HashSet::with_capacity(entries.len());
     for (_, target_dst) in entries {
@@ -2755,49 +3361,231 @@ fn publish_file_batch_atomically(
         }
     }
 
-    let mut backups: Vec<(usize, PathBuf)> = Vec::new();
-    for (idx, (_, target_dst)) in entries.iter().enumerate() {
-        if fs::symlink_metadata(target_dst).is_ok() {
-            let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-            let bak_path = staging_dir.join(format!("batch_bak_{idx}_{seq}"));
-            let moved_or_copied = if fs::rename(target_dst, &bak_path).is_ok() {
-                true
+    #[cfg(unix)]
+    struct PinnedEntry {
+        src_owned_fd: Option<OwnedFd>,
+        src_fd: RawFd,
+        src_name: std::ffi::OsString,
+        dst_owned_fd: Option<OwnedFd>,
+        dst_fd: RawFd,
+        dst_name: std::ffi::OsString,
+    }
+
+    #[cfg(unix)]
+    let pinned_entries: Vec<PinnedEntry> = {
+        let mut out = Vec::with_capacity(entries.len());
+        for (staged_src, target_dst) in entries {
+            let src_name = staged_src
+                .file_name()
+                .ok_or_else(|| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "暂存源文件路径缺少文件名",
+                    )
+                })?
+                .to_os_string();
+            let dst_name = target_dst
+                .file_name()
+                .ok_or_else(|| {
+                    error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "目标输出文件路径缺少文件名",
+                    )
+                })?
+                .to_os_string();
+            let src_parent = staged_src
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (src_owned_fd, src_fd) = if src_parent == staging_dir.path() {
+                (None, staging_dir.dir_fd.as_raw_fd())
             } else {
-                fs::copy(target_dst, &bak_path).is_ok()
+                let fd = unix_dir_io::open_dir_anchored_nofollow(src_parent, false, None)?;
+                let raw = fd.as_raw_fd();
+                (Some(fd), raw)
             };
-            if !moved_or_copied {
-                for (b_idx, b_path) in backups.iter().rev() {
-                    let _ = move_or_copy_file(b_path, &entries[*b_idx].1);
-                    let _ = fs::remove_file(b_path);
+            let dst_parent = target_dst
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let (dst_owned_fd, dst_fd) = if dst_parent == staging_dir.parent_dir {
+                (None, staging_dir.parent_fd.as_raw_fd())
+            } else {
+                let fd = unix_dir_io::open_dir_anchored_nofollow(dst_parent, false, None)?;
+                let raw = fd.as_raw_fd();
+                (Some(fd), raw)
+            };
+            out.push(PinnedEntry {
+                src_owned_fd,
+                src_fd,
+                src_name,
+                dst_owned_fd,
+                dst_fd,
+                dst_name,
+            });
+        }
+        out
+    };
+
+    // Hold backup file names inside `staging_dir` so rollback uses anchored moves without string path joins.
+    let mut backups: Vec<(usize, PathBuf, std::ffi::OsString)> = Vec::new();
+    for (idx, (_, _target_dst)) in entries.iter().enumerate() {
+        let target_exists = {
+            #[cfg(unix)]
+            {
+                let pe = &pinned_entries[idx];
+                unix_dir_io::check_target_not_symlink_or_dir_anchored(pe.dst_fd, &pe.dst_name)?
+            }
+            #[cfg(not(unix))]
+            {
+                fs::symlink_metadata(_target_dst).is_ok()
+            }
+        };
+        if target_exists {
+            let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let bak_name = format!("batch_bak_{idx}_{seq}");
+            let bak_name_os = std::ffi::OsString::from(&bak_name);
+            let bak_path = staging_dir.path().join(&bak_name);
+            let backup_res = {
+                #[cfg(unix)]
+                {
+                    let pe = &pinned_entries[idx];
+                    unix_dir_io::move_anchored_atomic(
+                        pe.dst_fd,
+                        &pe.dst_name,
+                        staging_dir.dir_fd.as_raw_fd(),
+                        &bak_name_os,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    move_file_same_fs_or_staged_windows(_target_dst, &bak_path)
+                }
+            };
+            if backup_res.is_err() {
+                let mut unrestored_backups: Vec<PathBuf> = Vec::new();
+                for (b_idx, b_path, b_name_os) in backups.iter().rev() {
+                    let restore_res = restore_backup_entry(
+                        #[cfg(test)]
+                        test_fault,
+                        *b_idx,
+                        b_path,
+                        b_name_os,
+                        &entries[*b_idx].1,
+                        staging_dir,
+                        #[cfg(unix)]
+                        pinned_entries[*b_idx].dst_fd,
+                        #[cfg(unix)]
+                        &pinned_entries[*b_idx].dst_name,
+                    );
+                    if restore_res.is_err() {
+                        // NEVER delete an un-restored backup! Keep it safely on disk.
+                        unrestored_backups.push(b_path.clone());
+                    }
+                }
+                if !unrestored_backups.is_empty() {
+                    let recovery_dir = staging_dir.preserve_for_recovery().to_path_buf();
+                    return Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        format!(
+                            "无法备份已有输出文件且回滚恢复失败，原文件备份已保留于: {}",
+                            recovery_dir.display()
+                        ),
+                    ));
                 }
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     "无法备份已有输出文件，已中止覆盖并保持原文件不变",
                 ));
             }
-            backups.push((idx, bak_path));
+            backups.push((idx, bak_path, bak_name_os));
         }
     }
 
     let mut committed: Vec<usize> = Vec::with_capacity(entries.len());
-    for (idx, (staged_src, target_dst)) in entries.iter().enumerate() {
-        if move_or_copy_file(staged_src, target_dst).is_err() {
+    for (idx, (_staged_src, _target_dst)) in entries.iter().enumerate() {
+        let publish_res = {
+            #[cfg(unix)]
+            {
+                let pe = &pinned_entries[idx];
+                let _ = &pe.src_owned_fd;
+                let _ = &pe.dst_owned_fd;
+                unix_dir_io::move_anchored_atomic(pe.src_fd, &pe.src_name, pe.dst_fd, &pe.dst_name)
+            }
+            #[cfg(not(unix))]
+            {
+                move_file_same_fs_or_staged_windows(_staged_src, _target_dst)
+            }
+        };
+        if publish_res.is_err() {
+            let mut unrestored_backups: Vec<PathBuf> = Vec::new();
+            let mut restored_indices: HashSet<usize> = HashSet::new();
+
             for &c_idx in committed.iter().rev() {
-                let c_dst = &entries[c_idx].1;
-                if let Some((_, b_path)) = backups.iter().find(|(bi, _)| *bi == c_idx) {
-                    let _ = move_or_copy_file(b_path, c_dst);
+                if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx)
+                {
+                    let restore_res = restore_backup_entry(
+                        #[cfg(test)]
+                        test_fault,
+                        c_idx,
+                        b_path,
+                        b_name_os,
+                        &entries[c_idx].1,
+                        staging_dir,
+                        #[cfg(unix)]
+                        pinned_entries[c_idx].dst_fd,
+                        #[cfg(unix)]
+                        &pinned_entries[c_idx].dst_name,
+                    );
+                    if restore_res.is_ok() {
+                        restored_indices.insert(c_idx);
+                    } else {
+                        unrestored_backups.push(b_path.clone());
+                    }
                 } else {
-                    let _ = fs::remove_file(c_dst);
+                    #[cfg(unix)]
+                    {
+                        let pe = &pinned_entries[c_idx];
+                        let _ = unix_dir_io::unlinkat_anchored(pe.dst_fd, &pe.dst_name);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fs::remove_file(&entries[c_idx].1);
+                    }
                 }
             }
-            if !backups.iter().any(|(bi, _)| *bi == idx) {
-                let _ = fs::remove_file(target_dst);
-            }
-            for (b_idx, b_path) in backups.iter() {
-                if !committed.contains(b_idx) {
-                    let _ = move_or_copy_file(b_path, &entries[*b_idx].1);
+
+            // Do NOT delete `entries[idx].1`: a failed atomic rename cannot create a partial file.
+            for (b_idx, b_path, b_name_os) in backups.iter().rev() {
+                if !committed.contains(b_idx) && !restored_indices.contains(b_idx) {
+                    let restore_res = restore_backup_entry(
+                        #[cfg(test)]
+                        test_fault,
+                        *b_idx,
+                        b_path,
+                        b_name_os,
+                        &entries[*b_idx].1,
+                        staging_dir,
+                        #[cfg(unix)]
+                        pinned_entries[*b_idx].dst_fd,
+                        #[cfg(unix)]
+                        &pinned_entries[*b_idx].dst_name,
+                    );
+                    if restore_res.is_err() {
+                        unrestored_backups.push(b_path.clone());
+                    }
                 }
-                let _ = fs::remove_file(b_path);
+            }
+
+            if !unrestored_backups.is_empty() {
+                let recovery_dir = staging_dir.preserve_for_recovery().to_path_buf();
+                return Err(error(
+                    NativeGisErrorCode::DemReprojectionFailed,
+                    format!(
+                        "原子发布失败且部分原文件回滚恢复失败，已保留原文件备份于: {}",
+                        recovery_dir.display()
+                    ),
+                ));
             }
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
@@ -2807,13 +3595,80 @@ fn publish_file_batch_atomically(
         committed.push(idx);
     }
 
-    for (_, b_path) in backups {
-        let _ = fs::remove_file(b_path);
+    for (_, b_path, b_name_os) in backups {
+        #[cfg(unix)]
+        let _ = unix_dir_io::unlinkat_anchored(staging_dir.dir_fd.as_raw_fd(), &b_name_os);
+        #[cfg(not(unix))]
+        let _ = (b_name_os, fs::remove_file(b_path));
+        #[cfg(unix)]
+        let _ = b_path;
     }
-    for (_, target_dst) in entries {
-        remove_aux_xml_if_safe(target_dst, protected_sources);
+    for (idx, (_, target_dst)) in entries.iter().enumerate() {
+        #[cfg(unix)]
+        remove_aux_xml_if_safe(
+            target_dst,
+            protected_sources,
+            Some(pinned_entries[idx].dst_fd),
+        );
+        #[cfg(not(unix))]
+        {
+            let _ = idx;
+            remove_aux_xml_if_safe(target_dst, protected_sources);
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn restore_backup_entry(
+    #[cfg(test)] test_fault: Option<BatchPublishTestFault>,
+    entry_idx: usize,
+    _bak_path: &Path,
+    bak_name_os: &OsStr,
+    _target_dst: &Path,
+    staging_dir: &TileStagingDirGuard,
+    dst_fd: RawFd,
+    dst_name: &OsStr,
+) -> Result<(), std::io::Error> {
+    #[cfg(test)]
+    if let Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx)) = test_fault {
+        if fault_idx == entry_idx {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected rollback restore failure",
+            ));
+        }
+    }
+    let _ = entry_idx;
+    unix_dir_io::move_anchored_atomic(
+        staging_dir.dir_fd.as_raw_fd(),
+        bak_name_os,
+        dst_fd,
+        dst_name,
+    )
+}
+
+#[cfg(not(unix))]
+fn restore_backup_entry(
+    #[cfg(test)] test_fault: Option<BatchPublishTestFault>,
+    entry_idx: usize,
+    bak_path: &Path,
+    _bak_name_os: &OsStr,
+    target_dst: &Path,
+    _staging_dir: &TileStagingDirGuard,
+) -> Result<(), std::io::Error> {
+    #[cfg(test)]
+    if let Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx)) = test_fault {
+        if fault_idx == entry_idx {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected rollback restore failure",
+            ));
+        }
+    }
+    let _ = entry_idx;
+    move_file_same_fs_or_staged_windows(bak_path, target_dst)
 }
 
 struct TileGdalOps {
@@ -3402,7 +4257,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             .unwrap_or_else(|| Path::new("."));
         let mut created_dir_guard = CreatedDirRollbackGuard::arm_for(parent_dir)?;
 
-        let staging_dir = TileStagingDirGuard::create_in(parent_dir, "mosaic_stage")?;
+        let mut staging_dir = TileStagingDirGuard::create_in(parent_dir, "mosaic_stage")?;
         let staging_gtiff_path = staging_dir.path().join("mosaic_staging.tif");
         let staging_c = c_path(
             &staging_gtiff_path,
@@ -3581,7 +4436,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
             drop(cog_guard);
             publish_file_batch_atomically(
                 &[(cog_staged_path, output_path.to_path_buf())],
-                staging_dir.path(),
+                &mut staging_dir,
                 &protected_sources,
             )?;
             created_dir_guard.disarm();
@@ -3878,7 +4733,7 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff(
                 exported_extra_path = Some(extra_path.to_string_lossy().to_string());
             }
 
-            publish_file_batch_atomically(&publish_batch, staging_dir.path(), &protected_sources)?;
+            publish_file_batch_atomically(&publish_batch, &mut staging_dir, &protected_sources)?;
             created_dir_guard.disarm();
         }
 
@@ -4082,7 +4937,7 @@ pub(crate) fn crop_and_upsample_subtile(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let staging_dir = TileStagingDirGuard::create_in(tile_parent, "subtile_stage")?;
+        let mut staging_dir = TileStagingDirGuard::create_in(tile_parent, "subtile_stage")?;
         let tmp_tif = staging_dir.path().join("subtile_tmp.tif");
         let tmp_tif_c = c_path(
             &tmp_tif,
@@ -4186,10 +5041,10 @@ pub(crate) fn crop_and_upsample_subtile(
         let wrote_out = if tmp_out.is_file() {
             publish_file_batch_atomically(
                 &[(tmp_out, tile_path.to_path_buf())],
-                staging_dir.path(),
+                &mut staging_dir,
                 &HashSet::new(),
-            )
-            .is_ok()
+            )?;
+            true
         } else {
             false
         };
@@ -4203,8 +5058,29 @@ pub(crate) fn verify_xyz_tile_decodable(
     runtime: &NativeGisRuntime,
     tile_path: &Path,
 ) -> Result<bool, NativeGisError> {
-    if !tile_path.is_file() {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        let Some(fname) = tile_path.file_name() else {
+            return Ok(false);
+        };
+        let parent = tile_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(parent_fd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, None) else {
+            return Ok(false);
+        };
+        match unix_dir_io::fstatat_nofollow(parent_fd.as_raw_fd(), fname) {
+            Ok(Some(st)) if unix_dir_io::is_reg_stat(&st) => {}
+            _ => return Ok(false),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(tile_path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Ok(false),
+        }
     }
     let _proj_context = runtime.create_proj_context()?;
     let tile_c = c_path(
@@ -6534,5 +7410,137 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_file_batch_preserves_unrestored_backup_durably_on_rollback_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_batch_rollback_backup_{}_{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let target_a = root.join("output_a.tif");
+        let sentinel_a = b"ORIGINAL_OUTPUT_A_MUST_NEVER_BE_LOST";
+        fs::write(&target_a, sentinel_a).unwrap();
+
+        let second_parent = root.join("sub_locked");
+        fs::create_dir_all(&second_parent).unwrap();
+        let target_b = second_parent.join("output_b.tif");
+
+        let mut staging = TileStagingDirGuard::create_in(&root, "rollback_test").unwrap();
+        let staged_a = staging.path().join("staged_a.tif");
+        let staged_b = staging.path().join("staged_b.tif");
+        fs::write(&staged_a, b"NEW_STAGED_A").unwrap();
+        fs::write(&staged_b, b"NEW_STAGED_B").unwrap();
+
+        // Trigger Phase 2 publish failure on entry 1 (missing staged_b) AFTER entry 0 committed,
+        // and inject a rollback restore failure for entry 0 so backup preservation must trigger.
+        fs::remove_file(&staged_b).unwrap();
+        let err = publish_file_batch_atomically_impl(
+            &[
+                (staged_a.clone(), target_a.clone()),
+                (staged_b.clone(), target_b.clone()),
+            ],
+            &mut staging,
+            &HashSet::new(),
+            Some(BatchPublishTestFault::FailRestoreForEntry(0)),
+        )
+        .expect_err("failed rollback restore must return explicit recovery error");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("保留")
+                && err_msg.contains(&staging.path().to_string_lossy().to_string()),
+            "error must report preserved recovery directory, got: {err_msg}"
+        );
+        let preserved_dir = staging.path().to_path_buf();
+        drop(staging);
+
+        // Critical invariant (Codex Major 1): even AFTER TileStagingDirGuard is dropped,
+        // the un-restored backup MUST still exist on disk with intact original bytes.
+        assert!(
+            preserved_dir.is_dir(),
+            "preserved recovery dir {:?} must survive guard drop",
+            preserved_dir
+        );
+        let recovered_files: Vec<Vec<u8>> = fs::read_dir(&preserved_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("batch_bak_0_"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(
+            recovered_files,
+            vec![sentinel_a.to_vec()],
+            "un-restored backup must survive with original bytes intact"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_anchored_dir_ops_accept_macos_temp_and_reject_symlink_ancestors_and_leaves() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_unix_fd_guard_{}_{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real_nested = root.join("nested").join("real");
+        let created_guard = CreatedDirRollbackGuard::arm_for(&real_nested)
+            .expect("arm_for must work via /tmp|/var");
+        drop(created_guard);
+        assert!(
+            !real_nested.exists(),
+            "CreatedDirRollbackGuard drop must remove created nested dirs on failure"
+        );
+
+        fs::create_dir_all(&root).unwrap();
+        // Non-existent nested parent under safe ancestors must succeed preflight without creating dirs.
+        assert!(
+            preflight_output_target(
+                &root.join("brand_new_nested").join("out.tif"),
+                &HashSet::new()
+            )
+            .is_ok(),
+            "preflight_output_target must allow non-existent parent dirs before arm_for"
+        );
+        assert!(
+            !root.join("brand_new_nested").exists(),
+            "preflight_output_target must not create missing dirs"
+        );
+        let sym_target_dir = root.join("real_target_dir");
+        fs::create_dir_all(&sym_target_dir).unwrap();
+        let sym_ancestor = root.join("sym_ancestor");
+        std::os::unix::fs::symlink(&sym_target_dir, &sym_ancestor).unwrap();
+
+        // Direct ancestor traversal including `a/sym/../nested` must fail (never collapse `..`).
+        let traversed = sym_ancestor.join("..").join("sym_ancestor").join("out.tif");
+        let mut protected = HashSet::new();
+        protected.insert(root.join("unrelated.tif"));
+        let err = preflight_output_target(&traversed, &protected)
+            .expect_err("symlinked ancestor with .. traversal must be rejected");
+        assert_eq!(err.code(), NativeGisErrorCode::DemReprojectionFailed);
+
+        // Leaf symlink must be rejected by preflight_output_target and verify_xyz_tile_decodable.
+        let secret_file = root.join("do_not_overwrite.txt");
+        fs::write(&secret_file, b"SECRET_DATA").unwrap();
+        let leaf_sym = root.join("leaf_sym.png");
+        std::os::unix::fs::symlink(&secret_file, &leaf_sym).unwrap();
+        let leaf_err = preflight_output_target(&leaf_sym, &HashSet::new())
+            .expect_err("leaf symlink destination must be rejected");
+        assert_eq!(leaf_err.code(), NativeGisErrorCode::DemReprojectionFailed);
+        assert_eq!(fs::read(&secret_file).unwrap(), b"SECRET_DATA");
+
+        // Direct check via anchored helper:
+        let sym_parent_fd = unix_dir_io::open_dir_anchored_nofollow(&root, false, None).unwrap();
+        let leaf_chk = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+            sym_parent_fd.as_raw_fd(),
+            OsStr::new("leaf_sym.png"),
+        );
+        assert!(leaf_chk.is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

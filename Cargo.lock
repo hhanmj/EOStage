@@ -1124,6 +1124,7 @@ dependencies = [
  "insar-gis",
  "insar-provider",
  "keyring",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "plist",
