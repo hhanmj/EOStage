@@ -2660,13 +2660,83 @@ mod unix_dir_io {
         }
     }
 
-    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+    pub(super) fn unlinkat_anchored_flags(
+        dir_fd: RawFd,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> io::Result<()> {
         let cname = cstr_from_os_io(name)?;
-        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+        let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), flags) };
         if rc == 0 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) fn unlinkat_anchored(dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
+        unlinkat_anchored_flags(dir_fd, name, 0)
+    }
+
+    pub(super) fn remove_dir_contents_anchored(dir_fd: RawFd) -> io::Result<()> {
+        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
+        unsafe { libc::rewinddir(dirp) };
+        let mut entries: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            let name_c = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = name_c.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            entries.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+        unsafe { libc::closedir(dirp) };
+
+        let mut first_err: Option<io::Error> = None;
+        for name in entries {
+            match fstatat_nofollow(dir_fd, &name) {
+                Ok(Some(st)) if is_dir_stat(&st) => {
+                    if let Ok(sub_fd) = openat_dir_nofollow(dir_fd, &name) {
+                        let _ = remove_dir_contents_anchored(sub_fd.as_raw_fd());
+                    }
+                    if let Err(e) = unlinkat_anchored_flags(dir_fd, &name, libc::AT_REMOVEDIR) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    if let Err(e) = unlinkat_anchored_flags(dir_fd, &name, 0) {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            Err(e)
+        } else {
+            Ok(())
         }
     }
 
@@ -2686,7 +2756,7 @@ mod unix_dir_io {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+    pub(super) fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
             libc::openat(
@@ -2995,11 +3065,13 @@ struct TileStagingDirGuard {
     dir: PathBuf,
     preserve: bool,
     #[cfg(unix)]
-    dir_fd: OwnedFd,
+    dir_fd: Option<OwnedFd>,
     #[cfg(unix)]
     parent_fd: OwnedFd,
     #[cfg(unix)]
     parent_dir: PathBuf,
+    #[cfg(unix)]
+    dir_name: std::ffi::OsString,
 }
 
 impl TileStagingDirGuard {
@@ -3028,11 +3100,12 @@ impl TileStagingDirGuard {
                                     )
                                 })?;
                         return Ok(Self {
-                            dir: base_dir.join(cand_name),
+                            dir: base_dir.join(&cand_name),
                             preserve: false,
-                            dir_fd,
+                            dir_fd: Some(dir_fd),
                             parent_fd,
                             parent_dir: base_dir.to_path_buf(),
+                            dir_name: cand_os.to_os_string(),
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -3083,6 +3156,14 @@ impl TileStagingDirGuard {
         &self.dir
     }
 
+    #[cfg(unix)]
+    fn dir_fd_raw(&self) -> RawFd {
+        self.dir_fd
+            .as_ref()
+            .expect("staging dir_fd only taken in Drop")
+            .as_raw_fd()
+    }
+
     /// Disarm automatic cleanup so preserved backups remain durably on disk when rollback fails.
     fn preserve_for_recovery(&mut self) -> &Path {
         self.preserve = true;
@@ -3093,7 +3174,22 @@ impl TileStagingDirGuard {
 impl Drop for TileStagingDirGuard {
     fn drop(&mut self) {
         if !self.preserve {
-            let _ = fs::remove_dir_all(&self.dir);
+            #[cfg(unix)]
+            {
+                if let Some(dfd) = self.dir_fd.take() {
+                    let _ = unix_dir_io::remove_dir_contents_anchored(dfd.as_raw_fd());
+                    drop(dfd);
+                }
+                let _ = unix_dir_io::unlinkat_anchored_flags(
+                    self.parent_fd.as_raw_fd(),
+                    &self.dir_name,
+                    libc::AT_REMOVEDIR,
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_dir_all(&self.dir);
+            }
         }
     }
 }
@@ -3177,6 +3273,23 @@ fn is_macos_os_root_symlink(_path: &Path) -> bool {
     false
 }
 
+#[cfg(not(unix))]
+fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn check_no_symlink_ancestors(target: &Path, err_msg: &str) -> Result<(), NativeGisError> {
     #[cfg(unix)]
     {
@@ -3202,7 +3315,7 @@ fn check_no_symlink_ancestors(target: &Path, err_msg: &str) -> Result<(), Native
                 break;
             }
             if let Ok(meta) = fs::symlink_metadata(ancestor) {
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink_meta(&meta) {
                     return Err(error(NativeGisErrorCode::DemReprojectionFailed, err_msg));
                 }
             }
@@ -3235,7 +3348,7 @@ fn preflight_output_target(
     {
         check_no_symlink_ancestors(target, "目标输出父目录路径包含符号链接，拒绝写入")?;
         if let Ok(meta) = fs::symlink_metadata(target) {
-            if meta.file_type().is_symlink() {
+            if is_reparse_or_symlink_meta(&meta) {
                 return Err(error(
                     NativeGisErrorCode::DemReprojectionFailed,
                     "目标输出文件为符号链接，拒绝覆盖",
@@ -3311,23 +3424,114 @@ fn remove_aux_xml_if_safe(
 #[cfg(not(unix))]
 fn move_file_same_fs_or_staged_windows(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if is_reparse_or_symlink_meta(&meta) || meta.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "destination is symlink or directory",
             ));
         }
     }
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(e) => Err(e),
-    }
+    fs::rename(src, dst)
 }
 
 #[derive(Clone, Copy)]
 #[cfg(test)]
 enum BatchPublishTestFault {
     FailRestoreForEntry(usize),
+    FailPhase1CheckForEntry(usize),
+    FailPhase1CheckAndRestoreForEntry {
+        fail_check_idx: usize,
+        fail_restore_idx: usize,
+    },
+}
+
+#[cfg(unix)]
+struct PinnedBatchEntry {
+    src_owned_fd: Option<OwnedFd>,
+    src_fd: RawFd,
+    src_name: std::ffi::OsString,
+    dst_owned_fd: Option<OwnedFd>,
+    dst_fd: RawFd,
+    dst_name: std::ffi::OsString,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_batch_after_error(
+    entries: &[(PathBuf, PathBuf)],
+    backups: &[(usize, PathBuf, std::ffi::OsString)],
+    committed: &[usize],
+    staging_dir: &mut TileStagingDirGuard,
+    #[cfg(unix)] pinned_entries: &[PinnedBatchEntry],
+    #[cfg(test)] test_fault: Option<BatchPublishTestFault>,
+    base_err_msg: &str,
+    partial_restore_err_prefix: &str,
+) -> NativeGisError {
+    let mut unrestored_backups: Vec<PathBuf> = Vec::new();
+    let mut restored_indices: HashSet<usize> = HashSet::new();
+
+    for &c_idx in committed.iter().rev() {
+        if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx) {
+            let restore_res = restore_backup_entry(
+                #[cfg(test)]
+                test_fault,
+                c_idx,
+                b_path,
+                b_name_os,
+                &entries[c_idx].1,
+                staging_dir,
+                #[cfg(unix)]
+                pinned_entries[c_idx].dst_fd,
+                #[cfg(unix)]
+                &pinned_entries[c_idx].dst_name,
+            );
+            if restore_res.is_ok() {
+                restored_indices.insert(c_idx);
+            } else {
+                unrestored_backups.push(b_path.clone());
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                let pe = &pinned_entries[c_idx];
+                let _ = unix_dir_io::unlinkat_anchored(pe.dst_fd, &pe.dst_name);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::remove_file(&entries[c_idx].1);
+            }
+        }
+    }
+
+    for (b_idx, b_path, b_name_os) in backups.iter().rev() {
+        if !committed.contains(b_idx) && !restored_indices.contains(b_idx) {
+            let restore_res = restore_backup_entry(
+                #[cfg(test)]
+                test_fault,
+                *b_idx,
+                b_path,
+                b_name_os,
+                &entries[*b_idx].1,
+                staging_dir,
+                #[cfg(unix)]
+                pinned_entries[*b_idx].dst_fd,
+                #[cfg(unix)]
+                &pinned_entries[*b_idx].dst_name,
+            );
+            if restore_res.is_err() {
+                // NEVER delete an un-restored backup! Keep it safely on disk.
+                unrestored_backups.push(b_path.clone());
+            }
+        }
+    }
+
+    if !unrestored_backups.is_empty() {
+        let recovery_dir = staging_dir.preserve_for_recovery().to_path_buf();
+        return error(
+            NativeGisErrorCode::DemReprojectionFailed,
+            format!("{partial_restore_err_prefix}: {}", recovery_dir.display()),
+        );
+    }
+    error(NativeGisErrorCode::DemReprojectionFailed, base_err_msg)
 }
 
 fn publish_file_batch_atomically(
@@ -3362,17 +3566,7 @@ fn publish_file_batch_atomically_impl(
     }
 
     #[cfg(unix)]
-    struct PinnedEntry {
-        src_owned_fd: Option<OwnedFd>,
-        src_fd: RawFd,
-        src_name: std::ffi::OsString,
-        dst_owned_fd: Option<OwnedFd>,
-        dst_fd: RawFd,
-        dst_name: std::ffi::OsString,
-    }
-
-    #[cfg(unix)]
-    let pinned_entries: Vec<PinnedEntry> = {
+    let pinned_entries: Vec<PinnedBatchEntry> = {
         let mut out = Vec::with_capacity(entries.len());
         for (staged_src, target_dst) in entries {
             let src_name = staged_src
@@ -3398,7 +3592,7 @@ fn publish_file_batch_atomically_impl(
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let (src_owned_fd, src_fd) = if src_parent == staging_dir.path() {
-                (None, staging_dir.dir_fd.as_raw_fd())
+                (None, staging_dir.dir_fd_raw())
             } else {
                 let fd = unix_dir_io::open_dir_anchored_nofollow(src_parent, false, None)?;
                 let raw = fd.as_raw_fd();
@@ -3415,7 +3609,7 @@ fn publish_file_batch_atomically_impl(
                 let raw = fd.as_raw_fd();
                 (Some(fd), raw)
             };
-            out.push(PinnedEntry {
+            out.push(PinnedBatchEntry {
                 src_owned_fd,
                 src_fd,
                 src_name,
@@ -3428,19 +3622,80 @@ fn publish_file_batch_atomically_impl(
     };
 
     // Hold backup file names inside `staging_dir` so rollback uses anchored moves without string path joins.
+    // EVERY error once Phase 1 starts must route through `rollback_batch_after_error` (never early `?`).
     let mut backups: Vec<(usize, PathBuf, std::ffi::OsString)> = Vec::new();
     for (idx, (_, _target_dst)) in entries.iter().enumerate() {
-        let target_exists = {
+        #[cfg(test)]
+        let injected_phase1_fail = match test_fault {
+            Some(BatchPublishTestFault::FailPhase1CheckForEntry(fi))
+            | Some(BatchPublishTestFault::FailPhase1CheckAndRestoreForEntry {
+                fail_check_idx: fi,
+                ..
+            }) => fi == idx,
+            _ => false,
+        };
+        #[cfg(not(test))]
+        let injected_phase1_fail = false;
+
+        let target_exists_res: Result<bool, NativeGisError> = if injected_phase1_fail {
+            Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                "injected phase-1 target verification failure",
+            ))
+        } else {
             #[cfg(unix)]
             {
                 let pe = &pinned_entries[idx];
-                unix_dir_io::check_target_not_symlink_or_dir_anchored(pe.dst_fd, &pe.dst_name)?
+                unix_dir_io::check_target_not_symlink_or_dir_anchored(pe.dst_fd, &pe.dst_name)
             }
             #[cfg(not(unix))]
             {
-                fs::symlink_metadata(_target_dst).is_ok()
+                match fs::symlink_metadata(_target_dst) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink_meta(&meta) {
+                            Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "目标输出文件为符号链接，拒绝覆盖",
+                            ))
+                        } else if meta.is_dir() {
+                            Err(error(
+                                NativeGisErrorCode::DemReprojectionFailed,
+                                "目标输出路径为目录，拒绝覆盖",
+                            ))
+                        } else {
+                            Ok(true)
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(_) => Err(error(
+                        NativeGisErrorCode::DemReprojectionFailed,
+                        "无法检查目标输出文件状态",
+                    )),
+                }
             }
         };
+
+        let target_exists = match target_exists_res {
+            Ok(exists) => exists,
+            Err(check_err) => {
+                if backups.is_empty() {
+                    return Err(check_err);
+                }
+                return Err(rollback_batch_after_error(
+                    entries,
+                    &backups,
+                    &[],
+                    staging_dir,
+                    #[cfg(unix)]
+                    &pinned_entries,
+                    #[cfg(test)]
+                    test_fault,
+                    &check_err.to_string(),
+                    "备份阶段校验失败且回滚恢复失败，原文件备份已保留于",
+                ));
+            }
+        };
+
         if target_exists {
             let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
             let bak_name = format!("batch_bak_{idx}_{seq}");
@@ -3453,7 +3708,7 @@ fn publish_file_batch_atomically_impl(
                     unix_dir_io::move_anchored_atomic(
                         pe.dst_fd,
                         &pe.dst_name,
-                        staging_dir.dir_fd.as_raw_fd(),
+                        staging_dir.dir_fd_raw(),
                         &bak_name_os,
                     )
                 }
@@ -3463,39 +3718,17 @@ fn publish_file_batch_atomically_impl(
                 }
             };
             if backup_res.is_err() {
-                let mut unrestored_backups: Vec<PathBuf> = Vec::new();
-                for (b_idx, b_path, b_name_os) in backups.iter().rev() {
-                    let restore_res = restore_backup_entry(
-                        #[cfg(test)]
-                        test_fault,
-                        *b_idx,
-                        b_path,
-                        b_name_os,
-                        &entries[*b_idx].1,
-                        staging_dir,
-                        #[cfg(unix)]
-                        pinned_entries[*b_idx].dst_fd,
-                        #[cfg(unix)]
-                        &pinned_entries[*b_idx].dst_name,
-                    );
-                    if restore_res.is_err() {
-                        // NEVER delete an un-restored backup! Keep it safely on disk.
-                        unrestored_backups.push(b_path.clone());
-                    }
-                }
-                if !unrestored_backups.is_empty() {
-                    let recovery_dir = staging_dir.preserve_for_recovery().to_path_buf();
-                    return Err(error(
-                        NativeGisErrorCode::DemReprojectionFailed,
-                        format!(
-                            "无法备份已有输出文件且回滚恢复失败，原文件备份已保留于: {}",
-                            recovery_dir.display()
-                        ),
-                    ));
-                }
-                return Err(error(
-                    NativeGisErrorCode::DemReprojectionFailed,
+                return Err(rollback_batch_after_error(
+                    entries,
+                    &backups,
+                    &[],
+                    staging_dir,
+                    #[cfg(unix)]
+                    &pinned_entries,
+                    #[cfg(test)]
+                    test_fault,
                     "无法备份已有输出文件，已中止覆盖并保持原文件不变",
+                    "无法备份已有输出文件且回滚恢复失败，原文件备份已保留于",
                 ));
             }
             backups.push((idx, bak_path, bak_name_os));
@@ -3518,78 +3751,18 @@ fn publish_file_batch_atomically_impl(
             }
         };
         if publish_res.is_err() {
-            let mut unrestored_backups: Vec<PathBuf> = Vec::new();
-            let mut restored_indices: HashSet<usize> = HashSet::new();
-
-            for &c_idx in committed.iter().rev() {
-                if let Some((_, b_path, b_name_os)) = backups.iter().find(|(bi, _, _)| *bi == c_idx)
-                {
-                    let restore_res = restore_backup_entry(
-                        #[cfg(test)]
-                        test_fault,
-                        c_idx,
-                        b_path,
-                        b_name_os,
-                        &entries[c_idx].1,
-                        staging_dir,
-                        #[cfg(unix)]
-                        pinned_entries[c_idx].dst_fd,
-                        #[cfg(unix)]
-                        &pinned_entries[c_idx].dst_name,
-                    );
-                    if restore_res.is_ok() {
-                        restored_indices.insert(c_idx);
-                    } else {
-                        unrestored_backups.push(b_path.clone());
-                    }
-                } else {
-                    #[cfg(unix)]
-                    {
-                        let pe = &pinned_entries[c_idx];
-                        let _ = unix_dir_io::unlinkat_anchored(pe.dst_fd, &pe.dst_name);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = fs::remove_file(&entries[c_idx].1);
-                    }
-                }
-            }
-
             // Do NOT delete `entries[idx].1`: a failed atomic rename cannot create a partial file.
-            for (b_idx, b_path, b_name_os) in backups.iter().rev() {
-                if !committed.contains(b_idx) && !restored_indices.contains(b_idx) {
-                    let restore_res = restore_backup_entry(
-                        #[cfg(test)]
-                        test_fault,
-                        *b_idx,
-                        b_path,
-                        b_name_os,
-                        &entries[*b_idx].1,
-                        staging_dir,
-                        #[cfg(unix)]
-                        pinned_entries[*b_idx].dst_fd,
-                        #[cfg(unix)]
-                        &pinned_entries[*b_idx].dst_name,
-                    );
-                    if restore_res.is_err() {
-                        unrestored_backups.push(b_path.clone());
-                    }
-                }
-            }
-
-            if !unrestored_backups.is_empty() {
-                let recovery_dir = staging_dir.preserve_for_recovery().to_path_buf();
-                return Err(error(
-                    NativeGisErrorCode::DemReprojectionFailed,
-                    format!(
-                        "原子发布失败且部分原文件回滚恢复失败，已保留原文件备份于: {}",
-                        recovery_dir.display()
-                    ),
-                ));
-            }
-            return Err(error(
-                NativeGisErrorCode::DemReprojectionFailed,
+            return Err(rollback_batch_after_error(
+                entries,
+                &backups,
+                &committed,
+                staging_dir,
+                #[cfg(unix)]
+                &pinned_entries,
+                #[cfg(test)]
+                test_fault,
                 "无法将已验证的结果文件原子写入目标路径",
+                "原子发布失败且部分原文件回滚恢复失败，已保留原文件备份于",
             ));
         }
         committed.push(idx);
@@ -3597,7 +3770,7 @@ fn publish_file_batch_atomically_impl(
 
     for (_, b_path, b_name_os) in backups {
         #[cfg(unix)]
-        let _ = unix_dir_io::unlinkat_anchored(staging_dir.dir_fd.as_raw_fd(), &b_name_os);
+        let _ = unix_dir_io::unlinkat_anchored(staging_dir.dir_fd_raw(), &b_name_os);
         #[cfg(not(unix))]
         let _ = (b_name_os, fs::remove_file(b_path));
         #[cfg(unix)]
@@ -3632,21 +3805,21 @@ fn restore_backup_entry(
     dst_name: &OsStr,
 ) -> Result<(), std::io::Error> {
     #[cfg(test)]
-    if let Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx)) = test_fault {
-        if fault_idx == entry_idx {
+    match test_fault {
+        Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx))
+        | Some(BatchPublishTestFault::FailPhase1CheckAndRestoreForEntry {
+            fail_restore_idx: fault_idx,
+            ..
+        }) if fault_idx == entry_idx => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected rollback restore failure",
             ));
         }
+        _ => {}
     }
     let _ = entry_idx;
-    unix_dir_io::move_anchored_atomic(
-        staging_dir.dir_fd.as_raw_fd(),
-        bak_name_os,
-        dst_fd,
-        dst_name,
-    )
+    unix_dir_io::move_anchored_atomic(staging_dir.dir_fd_raw(), bak_name_os, dst_fd, dst_name)
 }
 
 #[cfg(not(unix))]
@@ -3659,13 +3832,18 @@ fn restore_backup_entry(
     _staging_dir: &TileStagingDirGuard,
 ) -> Result<(), std::io::Error> {
     #[cfg(test)]
-    if let Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx)) = test_fault {
-        if fault_idx == entry_idx {
+    match test_fault {
+        Some(BatchPublishTestFault::FailRestoreForEntry(fault_idx))
+        | Some(BatchPublishTestFault::FailPhase1CheckAndRestoreForEntry {
+            fail_restore_idx: fault_idx,
+            ..
+        }) if fault_idx == entry_idx => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "injected rollback restore failure",
             ));
         }
+        _ => {}
     }
     let _ = entry_idx;
     move_file_same_fs_or_staged_windows(bak_path, target_dst)
@@ -5052,49 +5230,95 @@ pub(crate) fn crop_and_upsample_subtile(
     }
 }
 
-/// Strictly decode an image tile through product-owned GDAL to confirm that its compressed
-/// scanlines/bitstream actually decode to pixels cleanly (not merely container headers).
-pub(crate) fn verify_xyz_tile_decodable(
-    runtime: &NativeGisRuntime,
-    tile_path: &Path,
-) -> Result<bool, NativeGisError> {
-    #[cfg(unix)]
-    {
-        let Some(fname) = tile_path.file_name() else {
-            return Ok(false);
-        };
-        let parent = tile_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let Ok(parent_fd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, None) else {
-            return Ok(false);
-        };
-        match unix_dir_io::fstatat_nofollow(parent_fd.as_raw_fd(), fname) {
-            Ok(Some(st)) if unix_dir_io::is_reg_stat(&st) => {}
-            _ => return Ok(false),
+type VsiFileFromMemBuffer = unsafe extern "C" fn(*const c_char, *mut u8, u64, c_int) -> *mut c_void;
+type VsiFCloseL = unsafe extern "C" fn(*mut c_void) -> c_int;
+type VsiUnlink = unsafe extern "C" fn(*const c_char) -> c_int;
+
+struct VsiMemBufferGuard {
+    vsi_c: CString,
+    unlink_fn: VsiUnlink,
+    _buf: Vec<u8>,
+}
+
+impl Drop for VsiMemBufferGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.unlink_fn)(self.vsi_c.as_ptr());
         }
     }
-    #[cfg(not(unix))]
-    {
-        match fs::symlink_metadata(tile_path) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            _ => return Ok(false),
-        }
+}
+
+fn sniff_vsimem_tile_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        "tif"
+    } else {
+        "img"
+    }
+}
+
+/// Strictly decode an image tile payload through product-owned GDAL `/vsimem/` without
+/// reading from a pathname that could be swapped concurrently on disk.
+pub(crate) fn verify_xyz_tile_decodable_bytes(
+    runtime: &NativeGisRuntime,
+    bytes: &[u8],
+) -> Result<bool, NativeGisError> {
+    const MAX_VERIFY_TILE_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_VERIFY_TILE_BYTES {
+        return Ok(false);
     }
     let _proj_context = runtime.create_proj_context()?;
-    let tile_c = c_path(
-        tile_path,
-        NativeGisErrorCode::DemInvalidRaster,
-        "瓦片文件路径编码无效",
-    )?;
+    let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+    let ext = sniff_vsimem_tile_ext(bytes);
+    let vsi_name = format!(
+        "/vsimem/eostage_tile_verify_{}_{}.{}",
+        std::process::id(),
+        seq,
+        ext
+    );
+    let vsi_c = CString::new(vsi_name).map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "内部内存瓦片路径编码无效",
+        )
+    })?;
+    let mut owned_buf = bytes.to_vec();
     unsafe {
         let _tile_gdal_scope = enter_xyz_tile_gdal_scope(runtime)?;
+        let vsi_from_mem =
+            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
         let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
         let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
         let get_x = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_y = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
         let tile_ops = TileGdalOps::load(runtime)?;
+
+        let fp = vsi_from_mem(
+            vsi_c.as_ptr(),
+            owned_buf.as_mut_ptr(),
+            owned_buf.len() as u64,
+            0,
+        );
+        if fp.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "无法挂载内存瓦片缓冲区",
+            ));
+        }
+        let _ = vsi_close(fp);
+        let vsi_guard = VsiMemBufferGuard {
+            vsi_c,
+            unlink_fn: vsi_unlink,
+            _buf: owned_buf,
+        };
+
         let allowed_driver_names = xyz_allowed_tile_driver_cstrings();
         let allowed_driver_ptrs = [
             allowed_driver_names[0].as_ptr(),
@@ -5105,7 +5329,7 @@ pub(crate) fn verify_xyz_tile_decodable(
             std::ptr::null(),
         ];
         let src_ds = open(
-            tile_c.as_ptr(),
+            vsi_guard.vsi_c.as_ptr(),
             GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
             allowed_driver_ptrs.as_ptr(),
             std::ptr::null(),
@@ -5136,6 +5360,77 @@ pub(crate) fn verify_xyz_tile_decodable(
         )
         .is_some())
     }
+}
+
+/// Strictly decode an image tile from a single verified `O_NOFOLLOW` open handle through `/vsimem/`.
+pub(crate) fn verify_xyz_tile_decodable(
+    runtime: &NativeGisRuntime,
+    tile_path: &Path,
+) -> Result<bool, NativeGisError> {
+    use std::io::Read;
+    const MAX_VERIFY_TILE_BYTES: u64 = 64 * 1024 * 1024;
+    let mut file = {
+        #[cfg(unix)]
+        {
+            let Some(fname) = tile_path.file_name() else {
+                return Ok(false);
+            };
+            let parent = tile_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let Ok(parent_fd) = unix_dir_io::open_dir_anchored_nofollow(parent, false, None) else {
+                return Ok(false);
+            };
+            let Ok(f) = unix_dir_io::openat_readonly_nofollow(parent_fd.as_raw_fd(), fname) else {
+                return Ok(false);
+            };
+            let Ok(meta) = f.metadata() else {
+                return Ok(false);
+            };
+            if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_VERIFY_TILE_BYTES
+            {
+                return Ok(false);
+            }
+            f
+        }
+        #[cfg(not(unix))]
+        {
+            if check_no_symlink_ancestors(tile_path, "瓦片父目录包含符号链接，拒绝读取").is_err()
+            {
+                return Ok(false);
+            }
+            let Ok(sym_meta) = fs::symlink_metadata(tile_path) else {
+                return Ok(false);
+            };
+            if is_reparse_or_symlink_meta(&sym_meta) || !sym_meta.file_type().is_file() {
+                return Ok(false);
+            }
+            let Ok(f) = fs::File::open(tile_path) else {
+                return Ok(false);
+            };
+            let Ok(meta) = f.metadata() else {
+                return Ok(false);
+            };
+            if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_VERIFY_TILE_BYTES
+            {
+                return Ok(false);
+            }
+            f
+        }
+    };
+    let mut buf = Vec::new();
+    if (&mut file)
+        .take(MAX_VERIFY_TILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return Ok(false);
+    }
+    if (buf.len() as u64) > MAX_VERIFY_TILE_BYTES {
+        return Ok(false);
+    }
+    verify_xyz_tile_decodable_bytes(runtime, &buf)
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, NativeGisError> {
@@ -7540,6 +7835,105 @@ mod tests {
             OsStr::new("leaf_sym.png"),
         );
         assert!(leaf_chk.is_err());
+
+        // Major B2 regression: TileStagingDirGuard::drop cleans via pinned dir_fd/parent_fd,
+        // NOT pathname remove_dir_all, even if ancestor pathname is renamed + symlink-swapped.
+        let swap_parent = root.join("swap_parent");
+        fs::create_dir_all(&swap_parent).unwrap();
+        let decoy_parent = root.join("decoy_target");
+        fs::create_dir_all(&decoy_parent).unwrap();
+        let pinned_staging = TileStagingDirGuard::create_in(&swap_parent, "fd_drop").unwrap();
+        let stage_name = pinned_staging.dir_name.clone();
+        fs::create_dir_all(pinned_staging.path().join("inner")).unwrap();
+        fs::write(pinned_staging.path().join("inner").join("tmp.bin"), b"x").unwrap();
+        // Create identically named decoy directory in decoy_parent, swap swap_parent -> symlink(decoy_parent)
+        let decoy_same_name = decoy_parent.join(&stage_name);
+        fs::create_dir_all(&decoy_same_name).unwrap();
+        fs::write(decoy_same_name.join("KEEP_ME.txt"), b"DECOY").unwrap();
+        let renamed_real_parent = root.join("moved_real_parent");
+        fs::rename(&swap_parent, &renamed_real_parent).unwrap();
+        std::os::unix::fs::symlink(&decoy_parent, &swap_parent).unwrap();
+        let moved_staging_dir = renamed_real_parent.join(&stage_name);
+        drop(pinned_staging);
+        assert!(
+            !moved_staging_dir.exists(),
+            "Drop must clean real pinned staging dir via FD even after parent rename"
+        );
+        assert_eq!(
+            fs::read(decoy_same_name.join("KEEP_ME.txt")).unwrap(),
+            b"DECOY",
+            "Drop must NEVER delete decoy dir at symlinked swapped pathname"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_file_batch_phase1_check_error_rolls_back_prior_backups_and_preserves_on_restore_fail(
+    ) {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_phase1_rollback_{}_{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let target_a = root.join("a.tif");
+        let orig_a = b"ORIGINAL_A_MUST_BE_RESTORED_ON_PHASE1_ERR";
+        fs::write(&target_a, orig_a).unwrap();
+        let target_b = root.join("b.tif");
+
+        // Case 1: Entry 1 fails Phase 1 check AFTER Entry 0 was backed up -> Entry 0 MUST be restored intact.
+        {
+            let mut staging = TileStagingDirGuard::create_in(&root, "p1_ok_restore").unwrap();
+            let staged_a = staging.path().join("staged_a.tif");
+            let staged_b = staging.path().join("staged_b.tif");
+            fs::write(&staged_a, b"NEW_A").unwrap();
+            fs::write(&staged_b, b"NEW_B").unwrap();
+            let err = publish_file_batch_atomically_impl(
+                &[(staged_a, target_a.clone()), (staged_b, target_b.clone())],
+                &mut staging,
+                &HashSet::new(),
+                Some(BatchPublishTestFault::FailPhase1CheckForEntry(1)),
+            )
+            .expect_err("Phase 1 check failure on entry 1 must fail");
+            assert_eq!(err.code(), NativeGisErrorCode::DemReprojectionFailed);
+        }
+        assert_eq!(
+            fs::read(&target_a).unwrap(),
+            orig_a,
+            "Phase 1 error after backing up entry 0 must roll back entry 0 to its original path"
+        );
+
+        // Case 2: Entry 1 fails Phase 1 check AND restoring Entry 0 fails -> backup MUST survive Drop.
+        let mut staging2 = TileStagingDirGuard::create_in(&root, "p1_fail_restore").unwrap();
+        let staged_a2 = staging2.path().join("staged_a.tif");
+        let staged_b2 = staging2.path().join("staged_b.tif");
+        fs::write(&staged_a2, b"NEW_A2").unwrap();
+        fs::write(&staged_b2, b"NEW_B2").unwrap();
+        let err2 = publish_file_batch_atomically_impl(
+            &[(staged_a2, target_a.clone()), (staged_b2, target_b.clone())],
+            &mut staging2,
+            &HashSet::new(),
+            Some(BatchPublishTestFault::FailPhase1CheckAndRestoreForEntry {
+                fail_check_idx: 1,
+                fail_restore_idx: 0,
+            }),
+        )
+        .expect_err("Phase 1 failure + restore failure must report preserved backup");
+        assert!(
+            err2.to_string().contains("保留"),
+            "must report preserved backup path, got: {err2}"
+        );
+        let preserved_dir = staging2.path().to_path_buf();
+        drop(staging2);
+        let kept: Vec<Vec<u8>> = fs::read_dir(&preserved_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("batch_bak_0_"))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect();
+        assert_eq!(kept, vec![orig_a.to_vec()]);
 
         let _ = fs::remove_dir_all(&root);
     }

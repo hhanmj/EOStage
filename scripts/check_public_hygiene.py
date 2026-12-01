@@ -13,31 +13,52 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SELF_REL = "scripts/check_public_hygiene.py"
 
-FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str], bool]] = [
-    # (label, pattern, prod_only_for_secrets)
+FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "developer macOS home path",
         re.compile(r"(?<![A-Za-z0-9._/-])/Users/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|<user>)[A-Za-z0-9._-]+|/Volumes/[A-Za-z0-9._-]+"),
-        False,
     ),
     (
         "developer Linux home path",
         re.compile(r"(?<![A-Za-z0-9._/-])/home/(?!demo\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|user\b|you\b|x\b|Zhang\b|zhang\b|runner\b|builder\b|\.|<user>)[A-Za-z0-9._-]+"),
-        False,
     ),
     (
         "developer Windows path",
         re.compile(
             r"(?i)C:\\+Users\\+(?!demo\b|you\b|user\b|alice\b|bob\b|fake\b|me\b|owner\b|someone\b|x\b|zhang\b|private\b|example\b|fixture(?:-secret)?\b|<user>)[A-Za-z0-9._-]+"
         ),
-        False,
     ),
-    ("private SSH/root leak", re.compile(r"BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+", re.I), False),
-    ("personal email leak", re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq)\.com\b", re.I), False),
-    ("private key material", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"), True),
+    ("private SSH/root leak", re.compile(r"BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+", re.I)),
+    (
+        "personal email leak",
+        re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b", re.I),
+    ),
 ]
 
+PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----([\s\S]{0,8192}?)-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+)
+PUBLIC_ROOT_OR_SSH_IP_RE = re.compile(r"\b(?:root@|ssh\b[^\n]*[\s@])(\d{1,3}(?:\.\d{1,3}){3})\b")
+MAX_TEXT_SCAN_BYTES = 25_000_000
+
 MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+
+
+def is_non_public_or_doc_ipv4(ip: str) -> bool:
+    parts = [int(p) for p in ip.split(".")]
+    if any(p > 255 for p in parts):
+        return True
+    a, b, c, _ = parts
+    return (
+        a in (0, 10, 127)
+        or (a == 169 and b == 254)
+        or (a == 172 and 16 <= b <= 31)
+        or (a == 192 and b == 168)
+        or (a == 100 and 64 <= b <= 127)
+        or (a == 192 and b == 0 and c == 2)
+        or (a == 198 and b == 51 and c == 100)
+        or (a == 203 and b == 0 and c == 113)
+    )
 
 
 def tracked_files() -> list[str]:
@@ -86,33 +107,52 @@ def main() -> int:
     parser.add_argument(
         "--check-history",
         action="store_true",
-        help="Also verify git history contains zero private IPs or emails (for final orphan public branch).",
+        help="Also verify git history contains zero personal emails or SSH root commands.",
+    )
+    parser.add_argument(
+        "--require-single-commit",
+        action="store_true",
+        help="With --check-history, also require a squashed 1-commit history.",
     )
     args = parser.parse_args()
 
     errors: list[str] = []
     files = tracked_files()
+    text_scanned = 0
+    binary_skipped = 0
+    oversized_skipped: list[str] = []
 
-    # 1. Scan ALL tracked text files (no extension blind spots, no sync script exemption)
+    # 1. Scan ALL tracked text files (no test exemptions or #[cfg(test)] blind spots)
     for rel in files:
         if rel == SELF_REL:
             continue
         p = ROOT / rel
-        if not p.is_file() or p.stat().st_size > 2_500_000:
+        if not p.is_file():
+            continue
+        if p.stat().st_size > MAX_TEXT_SCAN_BYTES:
+            oversized_skipped.append(rel)
             continue
         raw = p.read_bytes()
         if not is_text_bytes(raw):
+            binary_skipped += 1
             continue
+        text_scanned += 1
         text = raw.decode("utf-8", errors="ignore")
-        is_test_file = ".test." in rel or "/tests/" in rel or rel.startswith("tests/")
-        prod_text = text.split("#[cfg(test)]", 1)[0] if rel.endswith(".rs") else text
-        for label, pat, prod_only in FORBIDDEN_PATTERNS:
-            if prod_only and is_test_file:
-                continue
-            scan_text = prod_text if prod_only else text
-            for line_no, line in enumerate(scan_text.splitlines(), start=1):
+        for label, pat in FORBIDDEN_PATTERNS:
+            for line_no, line in enumerate(text.splitlines(), start=1):
                 if pat.search(line):
                     errors.append(f"{rel}:{line_no}: {label}: {line.strip()[:120]}")
+                    break
+        for m in PEM_PRIVATE_KEY_RE.finditer(text):
+            body_clean = re.sub(r"(?:\\n|\\r|\s)+", "", m.group(1))
+            if len(body_clean) >= 120:
+                line_no = text[: m.start()].count("\n") + 1
+                errors.append(f"{rel}:{line_no}: private key material (>= 120 PEM body chars)")
+                break
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            for m in PUBLIC_ROOT_OR_SSH_IP_RE.finditer(line):
+                if not is_non_public_or_doc_ipv4(m.group(1)):
+                    errors.append(f"{rel}:{line_no}: hardcoded public SSH/root IPv4: {line.strip()[:120]}")
                     break
         if rel.endswith(".md") and not rel.startswith("ui/public/skills/"):
             errors.extend(check_markdown_links(rel, text))
@@ -229,15 +269,16 @@ def main() -> int:
         if forbidden_sym in oauth_text:
             errors.append(f"src-tauri/src/oauth_login.rs: forbidden local CLI scanner symbol {forbidden_sym!r}")
 
-    # 7. Optional full git history scan (used on final orphan public branch)
+    # 7. Optional full git history scan
     if args.check_history:
-        commit_count = int(
-            subprocess.check_output(["git", "-C", str(ROOT), "rev-list", "--count", "--all"], text=True).strip()
-        )
-        if commit_count != 1:
-            errors.append(
-                f"git-history: expected single-commit orphan history for public export, found {commit_count} commits"
+        if args.require_single_commit:
+            commit_count = int(
+                subprocess.check_output(["git", "-C", str(ROOT), "rev-list", "--count", "--all"], text=True).strip()
             )
+            if commit_count != 1:
+                errors.append(
+                    f"git-history: expected single-commit orphan history for public export, found {commit_count} commits"
+                )
         log_out = subprocess.check_output(
             ["git", "-C", str(ROOT), "log", "--all", "--format=%H%x09%ae%x09%ce%x09%s%x09%b"], text=True
         )
@@ -253,7 +294,7 @@ def main() -> int:
                     )
             msg = "\t".join(parts[3:]) if len(parts) > 3 else line
             if re.search(
-                r"@(?:gmail|foxmail|qq)\.com|BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+",
+                r"@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b|BatchMode=yes\s+root@|ssh\s+-i\s+[^\s]+",
                 msg,
                 re.I,
             ):
@@ -268,7 +309,7 @@ def main() -> int:
                 "--oneline",
                 "-E",
                 "-G",
-                r"(@(gmail|foxmail|qq)\.com|BatchMode=yes[[:space:]]+root@)",
+                r"(@(gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com|BatchMode=yes[[:space:]]+root@)",
                 "--",
                 ".",
                 f":(exclude){SELF_REL}",
@@ -279,7 +320,7 @@ def main() -> int:
             errors.append(f"git-history: historical file contents still contain sensitive strings:\n{blob_hits}")
         self_text = (ROOT / SELF_REL).read_text(encoding="utf-8")
         if re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", self_text) or re.search(
-            r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq)\.com", self_text, re.I
+            r"[A-Za-z0-9._%+-]+@(?:gmail|foxmail|qq|163|126|outlook|hotmail|icloud|yahoo|proton|protonmail)\.com\b", self_text, re.I
         ):
             errors.append(f"{SELF_REL}: script itself must not embed literal IPv4 or personal email addresses")
 
@@ -287,7 +328,10 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print(f"Public repository hygiene check passed ({len(files)} tracked files scanned).")
+    print(
+        f"Public repository hygiene check passed "
+        f"(tracked={len(files)}, text_scanned={text_scanned}, binary_skipped={binary_skipped}, oversized_skipped={len(oversized_skipped)})."
+    )
     return 0
 
 

@@ -4737,6 +4737,25 @@ mod unix_dir_io {
         (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
     }
 
+    pub(super) fn is_reg_stat(st: &libc::stat) -> bool {
+        (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+    }
+
+    pub(super) fn openat_readonly_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
+        let cname = cstr_from_os_io(name)?;
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    }
+
     pub(super) fn openat_exclusive_write(dir_fd: RawFd, name: &OsStr) -> io::Result<fs::File> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
@@ -4969,6 +4988,83 @@ fn is_macos_os_root_symlink_path(path: &Path) -> bool {
     cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var") | Some("/tmp") | Some("/etc"))
 }
 
+#[cfg(not(unix))]
+fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn open_file_readonly_nofollow(path: &Path, context_tag: &str) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fname = path
+            .file_name()
+            .ok_or_else(|| format!("{context_tag}: invalid file name"))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, false, context_tag)?;
+        if let Some(st) = unix_dir_io::fstatat_nofollow(dir_fd.as_raw_fd(), fname)
+            .map_err(|e| format!("{context_tag}: stat failed ({e})"))?
+        {
+            if unix_dir_io::is_symlink_stat(&st) {
+                return Err(format!("{context_tag}: symlink path is rejected"));
+            }
+            if !unix_dir_io::is_reg_stat(&st) {
+                return Err(format!("{context_tag}: path is not a regular file"));
+            }
+        }
+        let file =
+            unix_dir_io::openat_readonly_nofollow(dir_fd.as_raw_fd(), fname).map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    format!("{context_tag}: symlink path is rejected")
+                } else {
+                    format!("{context_tag}: open failed ({e})")
+                }
+            })?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context_tag}: metadata unavailable ({e})"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{context_tag}: path is not a file"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        check_no_symlink_ancestors_io(path, context_tag)?;
+        let sym_meta =
+            fs::symlink_metadata(path).map_err(|e| format!("{context_tag}: open failed ({e})"))?;
+        if is_reparse_or_symlink_meta(&sym_meta) {
+            return Err(format!("{context_tag}: symlink path is rejected"));
+        }
+        if !sym_meta.file_type().is_file() {
+            return Err(format!("{context_tag}: path is not a file"));
+        }
+        let file = fs::File::open(path).map_err(|e| format!("{context_tag}: open failed ({e})"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context_tag}: metadata unavailable ({e})"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{context_tag}: path is not a file"));
+        }
+        Ok(file)
+    }
+}
+
 fn check_no_symlink_ancestors_io(path: &Path, context_tag: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -4985,7 +5081,7 @@ fn check_no_symlink_ancestors_io(path: &Path, context_tag: &str) -> Result<(), S
                 break;
             }
             if let Ok(meta) = fs::symlink_metadata(ancestor) {
-                if meta.file_type().is_symlink() {
+                if is_reparse_or_symlink_meta(&meta) {
                     return Err(format!("{context_tag}: UNSAFE_SYMLINK_DIR"));
                 }
             }
@@ -5018,7 +5114,7 @@ pub(crate) fn preflight_safe_output_file(dest: &Path, context_tag: &str) -> Resu
     {
         check_no_symlink_ancestors_io(dest, context_tag)?;
         if let Ok(meta) = fs::symlink_metadata(dest) {
-            if meta.file_type().is_symlink() {
+            if is_reparse_or_symlink_meta(&meta) {
                 return Err(format!("{context_tag}: 目标路径为符号链接，拒绝覆写"));
             }
             if meta.is_dir() {
@@ -5451,16 +5547,20 @@ fn stream_http_to_file_verified(
 
 fn handle_xyz_tile_verify_outcome(
     verify_res: Result<bool, insar_gis::NativeGisError>,
-    staged_tile_tmp: &Path,
+    staged_tile_tmp: Option<&Path>,
 ) -> Result<bool, String> {
     match verify_res {
         Ok(true) => Ok(true),
         Ok(false) => {
-            let _ = fs::remove_file(staged_tile_tmp);
+            if let Some(p) = staged_tile_tmp {
+                let _ = fs::remove_file(p);
+            }
             Ok(false)
         }
         Err(err) => {
-            let _ = fs::remove_file(staged_tile_tmp);
+            if let Some(p) = staged_tile_tmp {
+                let _ = fs::remove_file(p);
+            }
             Err(format!(
                 "XYZ_TILE_VERIFY_RUNTIME_FAILED: {}: {err}",
                 err.code().as_str()
@@ -7003,9 +7103,7 @@ fn science_tiff_field_elem_size(field_type: u16) -> Option<u64> {
     }
 }
 
-fn validate_tiff_ifd_structure(path: &Path) -> Result<u64, String> {
-    let mut file = fs::File::open(path)
-        .map_err(|e| format!("INVALID_TIFF_STRUCTURE: failed to open file ({e})"))?;
+fn validate_tiff_ifd_structure_from_file(mut file: &mut fs::File) -> Result<u64, String> {
     let file_len = file
         .metadata()
         .map(|m| m.len())
@@ -7250,9 +7348,12 @@ fn hdf5_undef_addr(off_sz: usize) -> u64 {
     }
 }
 
-fn validate_hdf4_ddh_structure(path: &Path) -> Result<u64, String> {
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("INVALID_HDF4_STRUCTURE: open failed ({e})"))?;
+fn validate_tiff_ifd_structure(path: &Path) -> Result<u64, String> {
+    let mut file = open_file_readonly_nofollow(path, "INVALID_TIFF_STRUCTURE")?;
+    validate_tiff_ifd_structure_from_file(&mut file)
+}
+
+fn validate_hdf4_ddh_structure_from_file(mut f: &mut fs::File) -> Result<u64, String> {
     let file_len = f
         .metadata()
         .map(|m| m.len())
@@ -7386,9 +7487,7 @@ fn hdf5_lookup3_checksum(data: &[u8]) -> u32 {
     c
 }
 
-fn validate_hdf5_superblock(path: &Path) -> Result<u64, String> {
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("INVALID_HDF5_STRUCTURE: open failed ({e})"))?;
+fn validate_hdf5_superblock_from_file(mut f: &mut fs::File) -> Result<u64, String> {
     let file_len = f
         .metadata()
         .map(|m| m.len())
@@ -7621,9 +7720,12 @@ fn validate_hdf5_superblock(path: &Path) -> Result<u64, String> {
     Ok(file_len)
 }
 
-fn validate_netcdf_or_hdf5_structure(path: &Path) -> Result<u64, String> {
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("INVALID_NETCDF_STRUCTURE: open failed ({e})"))?;
+fn validate_hdf5_superblock(path: &Path) -> Result<u64, String> {
+    let mut f = open_file_readonly_nofollow(path, "INVALID_HDF5_STRUCTURE")?;
+    validate_hdf5_superblock_from_file(&mut f)
+}
+
+fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u64, String> {
     let file_len = f
         .metadata()
         .map(|m| m.len())
@@ -7634,7 +7736,7 @@ fn validate_netcdf_or_hdf5_structure(path: &Path) -> Result<u64, String> {
     let mut magic = [0_u8; 8];
     science_read_exact_at(&mut f, 0, &mut magic)?;
     if &magic == b"\x89HDF\r\n\x1a\n" {
-        return validate_hdf5_superblock(path);
+        return validate_hdf5_superblock_from_file(f);
     }
     let (is_cdf5, numrecs_off) = if magic.starts_with(b"CDF\x01") || magic.starts_with(b"CDF\x02") {
         (false, 4_u64)
@@ -7864,10 +7966,13 @@ fn validate_netcdf_or_hdf5_structure(path: &Path) -> Result<u64, String> {
     Ok(file_len)
 }
 
-fn validate_zip_eocd_structure(path: &Path) -> Result<u64, String> {
+fn validate_netcdf_or_hdf5_structure(path: &Path) -> Result<u64, String> {
+    let mut f = open_file_readonly_nofollow(path, "INVALID_NETCDF_STRUCTURE")?;
+    validate_netcdf_or_hdf5_structure_from_file(&mut f)
+}
+
+fn validate_zip_eocd_structure_from_file(mut f: &mut fs::File) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("INVALID_ZIP_STRUCTURE: open failed ({e})"))?;
     let file_len = f
         .metadata()
         .map(|m| m.len())
@@ -8085,9 +8190,12 @@ fn validate_zip_eocd_structure(path: &Path) -> Result<u64, String> {
     Err("INVALID_ZIP_STRUCTURE: missing End of Central Directory record".to_owned())
 }
 
-fn validate_grib2_file(path: &Path) -> Result<u64, String> {
-    let mut f =
-        fs::File::open(path).map_err(|e| format!("INVALID_GRIB2_STRUCTURE: open failed ({e})"))?;
+fn validate_zip_eocd_structure(path: &Path) -> Result<u64, String> {
+    let mut f = open_file_readonly_nofollow(path, "INVALID_ZIP_STRUCTURE")?;
+    validate_zip_eocd_structure_from_file(&mut f)
+}
+
+fn validate_grib2_file_from_file(mut f: &mut fs::File) -> Result<u64, String> {
     let file_len = f
         .metadata()
         .map(|m| m.len())
@@ -8221,13 +8329,29 @@ fn validate_grib2_file(path: &Path) -> Result<u64, String> {
     Ok(file_len)
 }
 
-fn validate_xml_artifact_structure(path: &Path) -> Result<u64, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("INVALID_XML_ARTIFACT: {e}"))?;
+fn validate_grib2_file(path: &Path) -> Result<u64, String> {
+    let mut f = open_file_readonly_nofollow(path, "INVALID_GRIB2_STRUCTURE")?;
+    validate_grib2_file_from_file(&mut f)
+}
+
+fn validate_xml_artifact_structure_from_file(f: &mut fs::File) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("INVALID_XML_ARTIFACT: {e}"))?;
     let file_len = meta.len();
     if file_len <= 64 || file_len > 64 * 1024 * 1024 {
         return Err("INVALID_XML_ARTIFACT: size out of bounds".to_owned());
     }
-    let raw = fs::read(path).map_err(|e| format!("INVALID_XML_ARTIFACT: {e}"))?;
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("INVALID_XML_ARTIFACT: {e}"))?;
+    let mut raw = Vec::with_capacity(file_len as usize);
+    f.take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("INVALID_XML_ARTIFACT: {e}"))?;
+    if (raw.len() as u64) > 64 * 1024 * 1024 {
+        return Err("INVALID_XML_ARTIFACT: size out of bounds".to_owned());
+    }
     let text =
         std::str::from_utf8(&raw).map_err(|_| "INVALID_XML_ARTIFACT: invalid UTF-8".to_owned())?;
     let trimmed = text.trim();
@@ -8371,25 +8495,28 @@ fn validate_xml_artifact_structure(path: &Path) -> Result<u64, String> {
     Ok(file_len)
 }
 
+fn validate_xml_artifact_structure(path: &Path) -> Result<u64, String> {
+    let mut f = open_file_readonly_nofollow(path, "INVALID_XML_ARTIFACT")?;
+    validate_xml_artifact_structure_from_file(&mut f)
+}
+
 fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> Result<u64, String> {
-    check_no_symlink_ancestors_io(path, "INVALID_SCIENCE_ARTIFACT")?;
-    let sym_meta =
-        fs::symlink_metadata(path).map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
-    if sym_meta.file_type().is_symlink() {
-        return Err("INVALID_SCIENCE_ARTIFACT: symlink path is rejected".to_owned());
-    }
-    let meta = fs::metadata(path).map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = open_file_readonly_nofollow(path, "INVALID_SCIENCE_ARTIFACT")?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
     if !meta.is_file() {
         return Err("INVALID_SCIENCE_ARTIFACT: path is not a file".to_owned());
     }
     let file_len = meta.len();
     let head = {
-        use std::io::Read;
-        let mut f = fs::File::open(path).map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: {e}"))?;
         let mut buf = [0_u8; 256];
         let n = f.read(&mut buf).unwrap_or(0);
         buf[..n].to_vec()
     };
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("INVALID_SCIENCE_ARTIFACT: seek failed ({e})"))?;
     let sample = String::from_utf8_lossy(&head)
         .trim_start()
         .to_ascii_lowercase();
@@ -8401,24 +8528,31 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
         .trim_start_matches('.')
         .to_ascii_lowercase();
     match ext.as_str() {
-        "tif" | "tiff" => validate_tiff_ifd_structure(path),
-        "h5" | "hdf5" => validate_hdf5_superblock(path),
+        "tif" | "tiff" => validate_tiff_ifd_structure_from_file(&mut f),
+        "h5" | "hdf5" => validate_hdf5_superblock_from_file(&mut f),
         "hdf" => {
             if head.starts_with(b"\x0e\x03\x13\x01") {
-                validate_hdf4_ddh_structure(path)
+                validate_hdf4_ddh_structure_from_file(&mut f)
             } else {
-                validate_hdf5_superblock(path)
+                validate_hdf5_superblock_from_file(&mut f)
             }
         }
-        "nc" => validate_netcdf_or_hdf5_structure(path),
-        "zip" => validate_zip_eocd_structure(path),
-        "parquet" => validate_parquet_file_magic(path).map(|_| file_len),
-        "grib2" | "grb2" => validate_grib2_file(path),
+        "nc" => validate_netcdf_or_hdf5_structure_from_file(&mut f),
+        "zip" => validate_zip_eocd_structure_from_file(&mut f),
+        "parquet" => validate_parquet_file_magic_from_file(&mut f).map(|_| file_len),
+        "grib2" | "grb2" => validate_grib2_file_from_file(&mut f),
         "json" | "geojson" => {
             if file_len <= 64 || file_len > 64 * 1024 * 1024 {
                 return Err("INVALID_JSON_ARTIFACT: size out of bounds".to_owned());
             }
-            let raw = fs::read(path).map_err(|e| format!("INVALID_JSON_ARTIFACT: {e}"))?;
+            let mut raw = Vec::with_capacity(file_len as usize);
+            (&mut f)
+                .take(64 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("INVALID_JSON_ARTIFACT: {e}"))?;
+            if (raw.len() as u64) > 64 * 1024 * 1024 {
+                return Err("INVALID_JSON_ARTIFACT: size out of bounds".to_owned());
+            }
             let parsed = serde_json::from_slice::<Value>(&raw)
                 .map_err(|e| format!("INVALID_JSON_ARTIFACT: {e}"))?;
             let non_empty = match &parsed {
@@ -8435,7 +8569,14 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             if file_len <= 64 || file_len > 64 * 1024 * 1024 {
                 return Err("INVALID_CSV_ARTIFACT: size out of bounds".to_owned());
             }
-            let raw = fs::read(path).map_err(|e| format!("INVALID_CSV_ARTIFACT: {e}"))?;
+            let mut raw = Vec::with_capacity(file_len as usize);
+            (&mut f)
+                .take(64 * 1024 * 1024 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("INVALID_CSV_ARTIFACT: {e}"))?;
+            if (raw.len() as u64) > 64 * 1024 * 1024 {
+                return Err("INVALID_CSV_ARTIFACT: size out of bounds".to_owned());
+            }
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| "INVALID_CSV_ARTIFACT: invalid UTF-8".to_owned())?;
             let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -8450,13 +8591,11 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             }
             Ok(file_len)
         }
-        "xml" | "eof" => validate_xml_artifact_structure(path),
+        "xml" | "eof" => validate_xml_artifact_structure_from_file(&mut f),
         "png" => {
-            use std::io::{Read, Seek, SeekFrom};
             if file_len < 33 || !head.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err("INVALID_PNG_ARTIFACT: missing PNG signature".to_owned());
             }
-            let mut f = fs::File::open(path).map_err(|e| format!("INVALID_PNG_ARTIFACT: {e}"))?;
             let mut iend = [0_u8; 12];
             f.seek(SeekFrom::End(-12))
                 .map_err(|_| "INVALID_PNG_ARTIFACT: seek failed".to_owned())?;
@@ -8468,7 +8607,6 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             Ok(file_len)
         }
         "jpg" | "jpeg" => {
-            use std::io::{Read, Seek, SeekFrom};
             if file_len < 4
                 || head.len() < 3
                 || head[0] != 0xFF
@@ -8477,7 +8615,6 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             {
                 return Err("INVALID_JPEG_ARTIFACT: missing JPEG SOI signature".to_owned());
             }
-            let mut f = fs::File::open(path).map_err(|e| format!("INVALID_JPEG_ARTIFACT: {e}"))?;
             let mut eoi = [0_u8; 2];
             f.seek(SeekFrom::End(-2))
                 .map_err(|_| "INVALID_JPEG_ARTIFACT: seek failed".to_owned())?;
@@ -8492,17 +8629,32 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             if file_len < 64 || file_len > MAX_IONEX_DECOMPRESSED_BYTES as u64 {
                 return Err("INVALID_IONEX_ARTIFACT: size out of bounds".to_owned());
             }
-            let raw = fs::read(path).map_err(|e| format!("INVALID_IONEX_ARTIFACT: {e}"))?;
+            let mut raw = Vec::with_capacity(file_len as usize);
+            (&mut f)
+                .take(MAX_IONEX_DECOMPRESSED_BYTES as u64 + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("INVALID_IONEX_ARTIFACT: {e}"))?;
+            if raw.len() > MAX_IONEX_DECOMPRESSED_BYTES {
+                return Err("INVALID_IONEX_ARTIFACT: size out of bounds".to_owned());
+            }
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| "INVALID_IONEX_ARTIFACT: invalid UTF-8".to_owned())?;
             validate_ionex_text_for_date(text, None)?;
             Ok(file_len)
         }
         "tenv3" | "txyz2" | "txt" => {
-            if file_len < 32 || file_len > 256 * 1024 * 1024 {
+            const MAX_TEXT_SCI_BYTES: u64 = 256 * 1024 * 1024;
+            if file_len < 32 || file_len > MAX_TEXT_SCI_BYTES {
                 return Err("INVALID_TEXT_SCIENCE_ARTIFACT: size out of bounds".to_owned());
             }
-            let raw = fs::read(path).map_err(|e| format!("INVALID_TEXT_SCIENCE_ARTIFACT: {e}"))?;
+            let mut raw = Vec::with_capacity(file_len as usize);
+            (&mut f)
+                .take(MAX_TEXT_SCI_BYTES + 1)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("INVALID_TEXT_SCIENCE_ARTIFACT: {e}"))?;
+            if (raw.len() as u64) > MAX_TEXT_SCI_BYTES {
+                return Err("INVALID_TEXT_SCIENCE_ARTIFACT: size out of bounds".to_owned());
+            }
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| "INVALID_TEXT_SCIENCE_ARTIFACT: invalid UTF-8".to_owned())?;
             let has_numeric_row = text.lines().any(|line| {
@@ -8521,11 +8673,9 @@ fn validate_science_artifact_file_with_ext(path: &Path, expected_ext: &str) -> R
             Ok(file_len)
         }
         "gz" => {
-            use std::io::Read;
             if file_len < 18 || head.len() < 3 || head[0] != 0x1F || head[1] != 0x8B {
                 return Err("INVALID_GZIP_ARTIFACT: invalid gzip magic".to_owned());
             }
-            let f = fs::File::open(path).map_err(|e| format!("INVALID_GZIP_ARTIFACT: {e}"))?;
             let mut dec = flate2::read::GzDecoder::new(f);
             let mut buf = [0_u8; 65_536];
             let mut total = 0u64;
@@ -11074,27 +11224,13 @@ pub fn execute_open_geodata_query_with_progress(
                         if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
                             break;
                         }
-                        let staged_tile_tmp = match write_staged_tile_temp(
-                            &out_dir,
-                            &stem,
-                            &tile_ext,
-                            &bytes,
-                        ) {
-                            Ok(tmp) => tmp,
-                            Err(err) => {
-                                record_fatal_error(format!("WRITE_TILE_FAILED: {err}"));
-                                break;
-                            }
-                        };
 
                         let mut subtile_cropped = false;
                         let mut sub_quadrant_info = None;
                         let mut src_rect = None;
+                        let mut tile_payload_bytes = bytes;
+
                         if let Some(fb_z) = fallback_zoom_used {
-                            if abort_flag.load(std::sync::atomic::Ordering::Acquire) {
-                                let _ = fs::remove_file(&staged_tile_tmp);
-                                break;
-                            }
                             let shift = z - fb_z;
                             let sub_div = 1u32 << shift;
                             let sub_ix = x & (sub_div - 1);
@@ -11106,6 +11242,18 @@ pub fn execute_open_geodata_query_with_progress(
                                 "sub_iy": sub_iy,
                             }));
                             if shared_native_engine.is_discovered() {
+                                let staged_tile_tmp = match write_staged_tile_temp(
+                                    &out_dir,
+                                    &stem,
+                                    &tile_ext,
+                                    &tile_payload_bytes,
+                                ) {
+                                    Ok(tmp) => tmp,
+                                    Err(err) => {
+                                        record_fatal_error(format!("WRITE_TILE_FAILED: {err}"));
+                                        break;
+                                    }
+                                };
                                 match shared_native_engine.crop_and_upsample_subtile(
                                     &staged_tile_tmp,
                                     sub_ix,
@@ -11113,11 +11261,35 @@ pub fn execute_open_geodata_query_with_progress(
                                     shift,
                                 ) {
                                     Ok(true) => {
-                                        subtile_cropped = true;
-                                        if let Ok(post_bytes) = fs::read(&staged_tile_tmp) {
-                                            header_info = inspect_xyz_tile_header(&post_bytes);
-                                            if let Some(post_ext) = header_info.detected_ext {
-                                                final_tile_ext = post_ext.to_owned();
+                                        use std::io::Read;
+                                        match open_file_readonly_nofollow(
+                                            &staged_tile_tmp,
+                                            "XYZ_TILE",
+                                        ) {
+                                            Ok(mut f) => {
+                                                let mut cropped = Vec::new();
+                                                if (&mut f)
+                                                    .take(64 * 1024 * 1024 + 1)
+                                                    .read_to_end(&mut cropped)
+                                                    .is_ok()
+                                                    && !cropped.is_empty()
+                                                {
+                                                    subtile_cropped = true;
+                                                    header_info =
+                                                        inspect_xyz_tile_header(&cropped);
+                                                    if let Some(post_ext) = header_info.detected_ext
+                                                    {
+                                                        final_tile_ext = post_ext.to_owned();
+                                                    }
+                                                    tile_payload_bytes = cropped;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = fs::remove_file(&staged_tile_tmp);
+                                                record_fatal_error(format!(
+                                                    "WRITE_TILE_FAILED: {err}"
+                                                ));
+                                                break;
                                             }
                                         }
                                     }
@@ -11131,6 +11303,7 @@ pub fn execute_open_geodata_query_with_progress(
                                         break;
                                     }
                                 }
+                                let _ = fs::remove_file(&staged_tile_tmp);
                             }
                             if !subtile_cropped {
                                 let sub_w = (header_info.width.max(1) / sub_div).max(1);
@@ -11144,12 +11317,14 @@ pub fn execute_open_geodata_query_with_progress(
                             }
                         }
 
-                        // Full native GDAL pixel + alpha decode verification on staged temp file BEFORE
-                        // publishing over out_dir/{stem}.{ext} so corrupt or unverified bytes never destroy a good cached tile.
+                        // Full native GDAL `/vsimem/` pixel + alpha decode verification directly on the
+                        // exact `tile_payload_bytes` BEFORE publishing to `out_dir`, so there is zero
+                        // pathname reopen/substitution window between verification and publication.
                         if shared_native_engine.is_discovered() {
                             match handle_xyz_tile_verify_outcome(
-                                shared_native_engine.verify_xyz_tile_decodable(&staged_tile_tmp),
-                                &staged_tile_tmp,
+                                shared_native_engine
+                                    .verify_xyz_tile_decodable_bytes(&tile_payload_bytes),
+                                None,
                             ) {
                                 Ok(true) => {}
                                 Ok(false) => {
@@ -11210,13 +11385,13 @@ pub fn execute_open_geodata_query_with_progress(
                             if fatal_guard.is_some()
                                 || abort_flag.load(std::sync::atomic::Ordering::Acquire)
                             {
-                                drop(fatal_guard);
-                                let _ = fs::remove_file(&staged_tile_tmp);
                                 break;
                             }
-                            if let Err(err) =
-                                atomic_rename_no_symlink(&staged_tile_tmp, &img_path, "XYZ_TILE")
-                            {
+                            if let Err(err) = atomic_write_bytes_exclusive(
+                                &img_path,
+                                &tile_payload_bytes,
+                                "XYZ_TILE",
+                            ) {
                                 *fatal_guard = Some(format!("WRITE_TILE_FAILED: {err}"));
                                 abort_flag.store(true, std::sync::atomic::Ordering::Release);
                                 break;
@@ -11265,8 +11440,7 @@ pub fn execute_open_geodata_query_with_progress(
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                             + 1;
                         consecutive_failures.store(0, std::sync::atomic::Ordering::Release);
-                        let actual_file_bytes =
-                            fs::metadata(&img_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
+                        let actual_file_bytes = tile_payload_bytes.len() as u64;
 
                         let running_bytes = total_bytes_atomic
                             .fetch_add(actual_file_bytes, std::sync::atomic::Ordering::Relaxed)
@@ -11333,28 +11507,25 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             });
 
-            if let Ok(mut err_guard) = write_error.lock() {
-                if let Some(err) = err_guard.take() {
-                    if track_new_out_dir {
+            let cleanup_new_out_dir = || {
+                if track_new_out_dir {
+                    #[cfg(unix)]
+                    if let Ok(dir_fd) =
+                        unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_CLEANUP")
+                    {
+                        use std::os::unix::io::AsRawFd;
                         if let Ok(nf) = newly_created_files.lock() {
                             for f in nf.iter() {
-                                let _ = fs::remove_file(f);
+                                if let Some(fname) = f.file_name() {
+                                    let _ = unix_dir_io::unlinkat_anchored(
+                                        dir_fd.as_raw_fd(),
+                                        fname,
+                                    );
+                                }
                             }
                         }
                     }
-                    for d in &created_out_ancestors {
-                        let _ = fs::remove_dir(d);
-                    }
-                    return Err(err);
-                }
-            }
-            let aborted_reason = abort_reason.lock().ok().and_then(|mut g| g.take());
-
-            let mut tiles_sorted = collected_tiles
-                .into_inner()
-                .map_err(|_| "XYZ_TILE_COLLECTION_POISONED".to_owned())?;
-            if tiles_sorted.is_empty() {
-                if track_new_out_dir {
+                    #[cfg(not(unix))]
                     if let Ok(nf) = newly_created_files.lock() {
                         for f in nf.iter() {
                             let _ = fs::remove_file(f);
@@ -11364,6 +11535,21 @@ pub fn execute_open_geodata_query_with_progress(
                 for d in &created_out_ancestors {
                     let _ = fs::remove_dir(d);
                 }
+            };
+
+            if let Ok(mut err_guard) = write_error.lock() {
+                if let Some(err) = err_guard.take() {
+                    cleanup_new_out_dir();
+                    return Err(err);
+                }
+            }
+            let aborted_reason = abort_reason.lock().ok().and_then(|mut g| g.take());
+
+            let mut tiles_sorted = collected_tiles
+                .into_inner()
+                .map_err(|_| "XYZ_TILE_COLLECTION_POISONED".to_owned())?;
+            if tiles_sorted.is_empty() {
+                cleanup_new_out_dir();
                 return Err(aborted_reason.unwrap_or_else(|| {
                     format!(
                         "XYZ_TILES_ALL_FAILED: 计划下载 {total_planned_tiles} 张瓦片但全部失败（{source_key}）"
@@ -11795,18 +11981,18 @@ pub fn execute_open_geodata_query_with_progress(
                 preflight_safe_output_file(zip_path, "XYZ_ZIP")?;
                 let zip_stem = format!("tiles_{source_key}_{zoom_tag}");
                 #[cfg(unix)]
-                let (zip_tmp, zfile_initial) = {
+                let (zip_dir_fd, zip_tmp_name, _zip_tmp, zfile_initial) = {
                     use std::os::unix::io::AsRawFd;
                     let dir_fd =
                         unix_dir_io::open_dir_anchored_nofollow(&out_dir, false, "XYZ_ZIP")?;
-                    let (tmp_p, _tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+                    let (tmp_p, tmp_n, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
                         dir_fd.as_raw_fd(),
                         &out_dir,
                         &zip_stem,
                         "zip",
                         "XYZ_ZIP",
                     )?;
-                    (tmp_p, f)
+                    (dir_fd, tmp_n, tmp_p, f)
                 };
                 #[cfg(not(unix))]
                 let (zip_tmp, zfile_initial) = {
@@ -11903,11 +12089,46 @@ pub fn execute_open_geodata_query_with_progress(
                         .map_err(|e| format!("ZIP_SYNC_FAILED: {e}"))?;
                     Ok(())
                 })();
-                if let Err(err) = build_zip_res {
-                    let _ = fs::remove_file(&zip_tmp);
-                    return Err(err);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    if let Err(err) = build_zip_res {
+                        let _ =
+                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
+                        return Err(err);
+                    }
+                    let zip_dest_name = zip_path
+                        .file_name()
+                        .ok_or_else(|| "XYZ_ZIP: INVALID_DEST_FILENAME".to_owned())?;
+                    if let Err(err) = unix_dir_io::check_target_not_symlink_or_dir_anchored(
+                        zip_dir_fd.as_raw_fd(),
+                        zip_dest_name,
+                        "XYZ_ZIP",
+                    ) {
+                        let _ =
+                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
+                        return Err(err);
+                    }
+                    unix_dir_io::renameat_anchored(
+                        zip_dir_fd.as_raw_fd(),
+                        &zip_tmp_name,
+                        zip_dir_fd.as_raw_fd(),
+                        zip_dest_name,
+                    )
+                    .map_err(|e| {
+                        let _ =
+                            unix_dir_io::unlinkat_anchored(zip_dir_fd.as_raw_fd(), &zip_tmp_name);
+                        format!("XYZ_ZIP: RENAME_FAILED: {e}")
+                    })?;
                 }
-                atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
+                #[cfg(not(unix))]
+                {
+                    if let Err(err) = build_zip_res {
+                        let _ = fs::remove_file(&zip_tmp);
+                        return Err(err);
+                    }
+                    atomic_rename_no_symlink(&zip_tmp, zip_path, "XYZ_ZIP")?;
+                }
             }
             atomic_write_bytes_exclusive(&manifest_path, manifest_pretty.as_bytes(), "XYZ_MANIFEST")?;
 
@@ -18788,9 +19009,10 @@ pub(crate) fn is_valid_netcdf_or_hdf5_magic(head: &[u8]) -> bool {
     head.starts_with(b"CDF") || head.starts_with(&[0x89, b'H', b'D', b'F', 0x0d, 0x0a, 0x1a, 0x0a])
 }
 
-pub(crate) fn validate_parquet_file_magic(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_parquet_file_magic_from_file(f: &mut fs::File) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = fs::File::open(path).map_err(|e| format!("PARQUET_OPEN_FAILED: {e}"))?;
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("PARQUET_SEEK_FAILED: {e}"))?;
     let file_len = f
         .metadata()
         .map_err(|e| format!("PARQUET_STAT_FAILED: {e}"))?
@@ -18827,6 +19049,11 @@ pub(crate) fn validate_parquet_file_magic(path: &Path) -> Result<(), String> {
         return Err("INVALID_PARQUET_STRUCTURE: Parquet Thrift footer header 无效".to_owned());
     }
     Ok(())
+}
+
+pub(crate) fn validate_parquet_file_magic(path: &Path) -> Result<(), String> {
+    let mut f = open_file_readonly_nofollow(path, "PARQUET_OPEN_FAILED")?;
+    validate_parquet_file_magic_from_file(&mut f)
 }
 
 pub(crate) fn rewrite_sentinel_s1_s3_to_https(href: &str) -> String {
@@ -29267,7 +29494,7 @@ files = [\n\
             code: insar_gis::NativeGisErrorCode::GisEngineUnavailable,
             reason: "simulated GDAL/PROJ decode error".to_owned(),
         };
-        let outcome = handle_xyz_tile_verify_outcome(Err(runtime_err), &staged_tmp);
+        let outcome = handle_xyz_tile_verify_outcome(Err(runtime_err), Some(&staged_tmp));
         let err_msg =
             outcome.expect_err("GDAL runtime Err must fail closed, never Ok(true) or ignore");
         assert!(
