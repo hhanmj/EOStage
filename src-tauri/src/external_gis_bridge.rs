@@ -2325,6 +2325,9 @@ fn verify_expected_output_exists(output_path: Option<&str>) -> Result<Option<Str
 }
 
 fn ensure_non_flag_cli_arg(label: &str, raw: &str) -> Result<(), String> {
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err(format!("{label} 参数包含非法控制字符"));
+    }
     if raw.trim().starts_with('-') {
         return Err(format!("{label} 参数不能以 '-' 开头: {raw}"));
     }
@@ -2646,8 +2649,11 @@ fn execute_conda_action(
         }
     }
 
-    let validated_output_parent =
-        validate_external_gis_output_path_parent(request.output_path.as_deref())?;
+    let validated_output_parent = if action == "run_algorithm" {
+        validate_external_gis_output_path_parent(request.output_path.as_deref())?
+    } else {
+        None
+    };
     let scratch = create_isolated_scratch_dir(app_data_dir, "conda")?;
     let timeout_secs = request
         .timeout_seconds
@@ -2733,6 +2739,34 @@ pub fn execute_external_gis_action(
 ) -> Result<ExternalGisExecuteResult, String> {
     let toolchain = validate_execution_toolchain_id(&request.toolchain)?;
     let action = validate_action_name(&request.action)?;
+    for p in &request.input_paths {
+        if p.contains('\0') || p.contains('\n') || p.contains('\r') {
+            return Err("外部 GIS 输入路径包含非法控制字符".to_string());
+        }
+        if toolchain == "rustgis" && !p.trim().is_empty() {
+            ensure_non_flag_cli_arg("input_paths", p)?;
+        }
+    }
+    for (k, v) in &request.params {
+        let lower_key = k.trim().to_ascii_lowercase();
+        if matches!(
+            lower_key.as_str(),
+            "output"
+                | "out_raster"
+                | "out_feature_class"
+                | "out_table"
+                | "out_layer"
+                | "out_path"
+                | "output_path"
+                | "output_file"
+        ) {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = validate_external_gis_output_path_parent(Some(s))?;
+            } else if !v.is_null() {
+                return Err(format!("外部 GIS 输出参数 '{k}' 必须为有效路径字符串"));
+            }
+        }
+    }
     if action == "deliver_project" && toolchain != "conda" {
         return execute_deliver_project(runtime_root, app_data_dir, &toolchain, request);
     }
@@ -2917,8 +2951,11 @@ pub fn execute_external_gis_action(
         }
     }
 
-    let validated_output_parent =
-        validate_external_gis_output_path_parent(request.output_path.as_deref())?;
+    let validated_output_parent = if action == "run_algorithm" {
+        validate_external_gis_output_path_parent(request.output_path.as_deref())?
+    } else {
+        None
+    };
 
     let scratch = create_isolated_scratch_dir(app_data_dir, &toolchain)?;
     let timeout_secs = request
@@ -3153,9 +3190,14 @@ fn write_atomic_utf8(path: &Path, content: &str) -> Result<(), String> {
         return Err(format!("路径包含非法父目录遍历 '..': {}", path.display()));
     }
     crate::geodata_tools::preflight_safe_output_file(path, "EXTERNAL_GIS_WRITE")?;
-    let parent = path
+    let raw_parent = path
         .parent()
         .ok_or_else(|| format!("缺少父目录: {}", path.display()))?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_parent
+    };
     fs::create_dir_all(parent)
         .map_err(|err| format!("创建交付目录失败 ({}): {err}", parent.display()))?;
     let stem = path
@@ -3259,10 +3301,14 @@ fn execute_deliver_project(
         .map(|ext| ext.eq_ignore_ascii_case("qgs"))
         .unwrap_or(false)
     {
-        let parent = raw_out_path
+        let raw_parent = raw_out_path
             .parent()
-            .ok_or_else(|| format!("无效的工程输出路径: {raw_out}"))?
-            .to_path_buf();
+            .ok_or_else(|| format!("无效的工程输出路径: {raw_out}"))?;
+        let parent = if raw_parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            raw_parent.to_path_buf()
+        };
         (parent, raw_out_path)
     } else {
         (
@@ -5080,5 +5126,88 @@ exit 2
             timeout_seconds: Some(10),
         };
         assert!(build_rustgis_run_command(&mut cmd, "vector.buffer", &run_req).is_err());
+
+        // R9 direct IPC / external bridge negative cases:
+        let test_dir = std::env::temp_dir().join(format!(
+            "eostage_r9_ext_bridge_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&test_dir).unwrap();
+        let non_exist_parent_out = test_dir.join("should_not_exist_dir").join("out.tif");
+
+        // 1. action="version" with non-existent output_path creates 0 directories
+        let ver_req = ExternalGisExecuteRequest {
+            toolchain: "qgis".to_string(),
+            action: "version".to_string(),
+            algorithm: None,
+            conda_env: None,
+            input_paths: Vec::new(),
+            output_path: Some(non_exist_parent_out.to_string_lossy().to_string()),
+            params: BTreeMap::new(),
+            open_gui: false,
+            timeout_seconds: Some(5),
+        };
+        let _ = execute_external_gis_action(&test_dir, &test_dir, &ver_req);
+        assert!(
+            !test_dir.join("should_not_exist_dir").exists(),
+            "action=version must never create output_path parent directory"
+        );
+
+        // 2. NUL byte in input_paths must fail before creating output directory
+        let nul_req = ExternalGisExecuteRequest {
+            toolchain: "qgis".to_string(),
+            action: "run_algorithm".to_string(),
+            algorithm: Some("native:buffer".to_string()),
+            conda_env: None,
+            input_paths: vec!["bad\0path.tif".to_string()],
+            output_path: Some(non_exist_parent_out.to_string_lossy().to_string()),
+            params: BTreeMap::new(),
+            open_gui: false,
+            timeout_seconds: Some(5),
+        };
+        assert!(
+            execute_external_gis_action(&test_dir, &test_dir, &nul_req).is_err(),
+            "input_paths with NUL must fail"
+        );
+        assert!(!test_dir.join("should_not_exist_dir").exists());
+
+        // 3. run_algorithm with output_path=None and traversal params["OUTPUT"] must be rejected
+        let mut bad_params = BTreeMap::new();
+        bad_params.insert("OUTPUT".to_string(), json!("../../escape.tif"));
+        let param_escape_req = ExternalGisExecuteRequest {
+            toolchain: "qgis".to_string(),
+            action: "run_algorithm".to_string(),
+            algorithm: Some("native:buffer".to_string()),
+            conda_env: None,
+            input_paths: vec!["in.tif".to_string()],
+            output_path: None,
+            params: bad_params,
+            open_gui: false,
+            timeout_seconds: Some(5),
+        };
+        assert!(
+            execute_external_gis_action(&test_dir, &test_dir, &param_escape_req).is_err(),
+            "params OUTPUT path traversal must be rejected directly"
+        );
+
+        // 4. Relative single-filename write_atomic_utf8 must normalize empty parent cleanly
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&test_dir).unwrap();
+        let rel_res = write_atomic_utf8(Path::new("rel_note.txt"), "ok");
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        assert!(
+            rel_res.is_ok(),
+            "single filename relative write must succeed: {rel_res:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(test_dir.join("rel_note.txt")).unwrap(),
+            "ok"
+        );
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

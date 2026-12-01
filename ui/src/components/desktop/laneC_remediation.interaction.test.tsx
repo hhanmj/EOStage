@@ -3845,3 +3845,235 @@ test("R8 UI: XYZ PMTiles suppresses stale post-await attach and notices after so
     window.location.hash = "";
   }
 });
+
+test("R9 Major-6: late unrecorded frozen geodata download resolving after source switch must NOT overwrite taskOutcomeNotice", async () => {
+  const fs = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { registerHooks } = await import("node:module");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const s1ResourceId = "science.sentinel-1.standard.v1";
+  const aoiGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+  };
+
+  let resolveLateDownload: ((v: any) => void) | null = null;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: aoiGeom,
+        bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+        crs: "EPSG:4326",
+        display_name: "AOI-R9-Late",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/nisar_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: nisarResourceId,
+            group_id: "nisar",
+            display_name_zh: "NASA NISAR L 波段 SAR（ASF Beta）",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+          {
+            resource_id: s1ResourceId,
+            group_id: "sentinel1",
+            display_name_zh: "Sentinel-1 C波段 SAR",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-r9",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        const isDownload =
+          String(req.tool_name || "") === "download" ||
+          String(req.keyword || "").includes("|download");
+        if (!isDownload) {
+          return {
+            ok: true,
+            dataset: req.dataset,
+            count: 1,
+            items: [
+              {
+                id: "NISAR_L2_R9_001",
+                title: "NISAR_L2_R9_001",
+                datetime: "2026-06-15T00:00:00Z",
+                product_level: "GCOV",
+                product_type: "NISAR_GCOV",
+                href: "https://datapool.asf.alaska.edu/GCOV/NISAR_L2_R9_001.h5",
+                size_bytes: 1024,
+                bbox: [117.1, 31.7, 117.3, 31.9],
+              },
+            ],
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveLateDownload = resolve;
+        });
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+      nisarProductLevel: "GCOV",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${nisarResourceId}"])`);
+      assert.ok(el, "NISAR source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: nisarResourceId } });
+    });
+    const gcovPill = await waitFor(() => {
+      const btn = view.container.querySelector('[data-testid="nisar-level-pill-GCOV"]');
+      assert.ok(btn, "nisar GCOV level pill must mount");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(gcovPill);
+    });
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("AOI-R9-Late"));
+    });
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+
+    const rowDownloadBtn = await waitFor(() => {
+      const btn = view.container.querySelector(
+        '[data-scene-id="NISAR_L2_R9_001"] button[aria-label="下载"]',
+      );
+      assert.ok(btn, "NISAR R9 row download button must mount");
+      return btn as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(rowDownloadBtn);
+    });
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "download confirmation submit button must appear");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    await waitFor(() => {
+      assert.ok(resolveLateDownload !== null, "NISAR frozen download must be in-flight");
+    });
+
+    // Switch source to Sentinel-1 BEFORE late unrecorded NISAR response settles
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: s1ResourceId } });
+    });
+    await act(async () => {
+      resolveLateDownload?.({
+        ok: true,
+        dataset: "nisar",
+        target_item_id: "NISAR_L2_R9_001",
+        downloaded_file: "/opt/eostage_test/nisar_out/LATE_UNRECORDED.h5",
+        downloaded_bytes: 1024,
+        task_recorded: false,
+        task_record_error: "late db write failed",
+        items: [],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const workbenchText = view.getByTestId("manual-workbench").textContent || "";
+    assert.equal(
+      workbenchText.includes("LATE_UNRECORDED.h5"),
+      false,
+      `late unrecorded download after source switch must NOT leak taskOutcomeNotice into Sentinel-1 view: ${workbenchText}`,
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});

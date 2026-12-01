@@ -761,6 +761,16 @@ impl NativeGisEngine {
         optical_clip::execute_optical_derived(runtime, request, interrupted, progress)
     }
 
+    pub fn preflight_geo_vector_prepare(
+        &self,
+        request: &GeoVectorPrepareRequest,
+    ) -> Result<(), NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        geo_vector::preflight_geo_vector_prepare(runtime, request)
+    }
+
     pub fn prepare_geo_vector_job(
         &self,
         request: &GeoVectorPrepareRequest,
@@ -1256,6 +1266,13 @@ impl LazyNativeGisEngine {
         bundle: &[(String, Vec<u8>)],
     ) -> Result<Value, NativeGisError> {
         self.engine()?.import_vector(file_name, bytes, bundle)
+    }
+
+    pub fn preflight_geo_vector_prepare(
+        &self,
+        request: &GeoVectorPrepareRequest,
+    ) -> Result<(), NativeGisError> {
+        self.engine()?.preflight_geo_vector_prepare(request)
     }
 
     pub fn prepare_geo_vector_job(

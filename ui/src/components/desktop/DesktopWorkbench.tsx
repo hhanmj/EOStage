@@ -3797,11 +3797,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         finishSearchBusy();
       }
     };
-    lastTriggerErrorRef.current = null;
-    setSearchError(null);
-    setInlineToolResult(null);
-    if (!isExplicitDownload) {
-      setTaskOutcomeNotice(null);
+    if (!hasFrozenDownload) {
+      lastTriggerErrorRef.current = null;
+      setSearchError(null);
+      setInlineToolResult(null);
+      if (!isExplicitDownload) {
+        setTaskOutcomeNotice(null);
+      }
     }
 
     const resolveConfiguredNonTmpDir = (toolSpecificDir?: string | null): string =>
@@ -4919,7 +4921,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     error: recordErr,
                   });
                   lastTriggerErrorRef.current = warnMsg;
-                  setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
                 return Boolean(savedPath) && taskRecorded;
@@ -5415,7 +5416,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     error: recordErr,
                   });
                   lastTriggerErrorRef.current = warnMsg;
-                  setTaskOutcomeNotice({ tone: "danger", text: warnMsg });
                 }
                 finishCurrentSearchBusy();
                 return Boolean(savedPath) && taskRecorded;

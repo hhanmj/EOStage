@@ -382,7 +382,211 @@ fn validate_geo_vector_prepare_input_core(
     )?;
     // Reject disguised VRT XML header and validate full structural integrity + band count BEFORE persisting approval
     validate_raster_source_for_preflight(&source_path, &requested_bands)?;
+
+    let ov_crs_raw = input
+        .get("override_crs")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "INVALID_OVERRIDE_CRS: override_crs 必须为非空字符串".to_owned())
+        })
+        .transpose()?;
+    let ov_bounds_raw = input
+        .get("override_bounds")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            serde_json::from_value::<[f64; 4]>(v.clone()).map_err(|_| {
+                "INVALID_OVERRIDE_BOUNDS: override_bounds 必须为 4 元数值数组".to_owned()
+            })
+        })
+        .transpose()?;
+    if ov_crs_raw.is_some() != ov_bounds_raw.is_some() {
+        return Err("INVALID_OVERRIDE: override_crs 与 override_bounds 必须成对提供".to_owned());
+    }
+    if let Some(crs_str) = ov_crs_raw {
+        insar_gis::geo_vector::validate_override_crs_syntax(crs_str).map_err(|e| e.to_string())?;
+    }
+
+    let carried_meta = existing_job_dir
+        .as_deref()
+        .and_then(|d| load_geo_vector_job_meta(d).ok())
+        .filter(|m| same_canonical_raster(&m.source_raster_path, &source_path));
+    let (eff_ov_crs, eff_ov_bounds) = if let (Some(c), Some(b)) = (ov_crs_raw, ov_bounds_raw) {
+        (Some(c.to_owned()), Some(b))
+    } else if let Some(prev) = carried_meta.as_ref().filter(|m| m.override_applied) {
+        (Some(prev.crs.clone()), Some(prev.native_bounds))
+    } else {
+        (None, None)
+    };
+
+    let engine = crate::geodata_tools::discover_native_gis_engine();
+    if engine.is_discovered() {
+        let target_type = input
+            .get("target_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                carried_meta
+                    .as_ref()
+                    .map(|m| m.target_profile.profile.clone())
+            })
+            .unwrap_or_else(|| "generic".to_owned());
+        let bands_usize: Option<Vec<usize>> = if !requested_bands.is_empty() {
+            Some(requested_bands.iter().map(|&b| b as usize).collect())
+        } else {
+            carried_meta.as_ref().map(|m| m.selected_bands.clone())
+        };
+        let preflight_req = GeoVectorPrepareRequest {
+            input_path: source_path,
+            job_dir: PathBuf::new(),
+            job_id: String::new(),
+            target_type,
+            bands: bands_usize,
+            max_preview_dim: input
+                .get("max_preview_dim")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32),
+            tile_size: input
+                .get("tile_size")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .or_else(|| carried_meta.as_ref().map(|m| m.tile_size)),
+            overlap: input
+                .get("overlap")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .or_else(|| carried_meta.as_ref().map(|m| m.overlap)),
+            confirm_tiles: input
+                .get("confirm_tiles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            override_crs: eff_ov_crs,
+            override_bounds: eff_ov_bounds,
+            expected_source_sha256: None,
+        };
+        engine
+            .preflight_geo_vector_prepare(&preflight_req)
+            .map_err(|e| e.to_string())?;
+    } else if eff_ov_crs.is_none() || eff_ov_bounds.is_none() {
+        let ext = source_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let has_georef = match ext.as_str() {
+            "tif" | "tiff" => tiff_file_has_georef_tags(&source_path)?,
+            "png" | "jpg" | "jpeg" | "webp" => false,
+            _ => true,
+        };
+        if !has_georef {
+            return Err(
+                "DemCrsMissing: 输入影像缺少有效坐标系或非单位仿射地理变换（已按安全策略拒绝猜测范围）。请提供带地理参考的 GeoTIFF，或显式传入 override_crs 与 override_bounds。"
+                    .to_owned(),
+            );
+        }
+    }
     Ok(())
+}
+
+fn tiff_file_has_georef_tags(path: &Path) -> Result<bool, String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = crate::geodata_tools::open_file_readonly_nofollow(path, "GEO_VECTOR_PREPARE")?;
+    let file_len = f
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    let mut head = [0u8; 16];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    if n < 8 {
+        return Ok(false);
+    }
+    let le = if &head[..2] == b"II" {
+        true
+    } else if &head[..2] == b"MM" {
+        false
+    } else {
+        return Ok(false);
+    };
+    let r_u16 = |b: &[u8]| {
+        if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        }
+    };
+    let r_u32 = |b: &[u8]| {
+        if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        }
+    };
+    let r_u64 = |b: &[u8]| {
+        if le {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        } else {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        }
+    };
+    let ver = r_u16(&head[2..4]);
+    let mut has_geokey = false;
+    let mut has_transform_or_tiepoint = false;
+    if ver == 42 {
+        let ifd_off = u64::from(r_u32(&head[4..8]));
+        if ifd_off >= 8 && ifd_off + 2 <= file_len {
+            f.seek(SeekFrom::Start(ifd_off))
+                .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+            let mut cnt_buf = [0u8; 2];
+            if f.read_exact(&mut cnt_buf).is_ok() {
+                let cnt = usize::from(r_u16(&cnt_buf)).min(1024);
+                let need = cnt * 12;
+                if ifd_off + 2 + need as u64 <= file_len {
+                    let mut entries = vec![0u8; need];
+                    if f.read_exact(&mut entries).is_ok() {
+                        for c in entries.chunks_exact(12) {
+                            let tag = r_u16(&c[0..2]);
+                            if tag == 34735 {
+                                has_geokey = true;
+                            } else if matches!(tag, 33922 | 33550 | 34264) {
+                                has_transform_or_tiepoint = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if ver == 43 && n >= 16 {
+        let ifd_off = r_u64(&head[8..16]);
+        if r_u16(&head[4..6]) == 8 && ifd_off >= 16 && ifd_off + 8 <= file_len {
+            f.seek(SeekFrom::Start(ifd_off))
+                .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+            let mut cnt_buf = [0u8; 8];
+            if f.read_exact(&mut cnt_buf).is_ok() {
+                let cnt = usize::try_from(r_u64(&cnt_buf)).unwrap_or(1024).min(1024);
+                let need = cnt * 20;
+                if ifd_off + 8 + need as u64 <= file_len {
+                    let mut entries = vec![0u8; need];
+                    if f.read_exact(&mut entries).is_ok() {
+                        for c in entries.chunks_exact(20) {
+                            let tag = r_u16(&c[0..2]);
+                            if tag == 34735 {
+                                has_geokey = true;
+                            } else if matches!(tag, 33922 | 33550 | 34264) {
+                                has_transform_or_tiepoint = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(has_geokey && has_transform_or_tiepoint)
 }
 
 fn validate_raster_source_for_preflight(
@@ -922,6 +1126,12 @@ pub(crate) fn handle_geo_vector_prepare(
             (None, None)
         };
 
+    let expected_source_sha256 = input
+        .get("_eostage_validated_source_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let engine = crate::geodata_tools::discover_native_gis_engine();
     let req = GeoVectorPrepareRequest {
         input_path: source_path,
@@ -935,6 +1145,7 @@ pub(crate) fn handle_geo_vector_prepare(
         confirm_tiles,
         override_crs,
         override_bounds,
+        expected_source_sha256,
     };
 
     match engine.prepare_geo_vector_job(&req) {

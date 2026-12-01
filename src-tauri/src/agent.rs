@@ -3775,6 +3775,32 @@ fn validate_gis_external_execute_agent_input(
             params_map.insert(k.clone(), v.clone());
         }
     }
+    if let Some(arr) = input.get("input_paths").and_then(Value::as_array) {
+        for item in arr {
+            let Some(s) = item.as_str() else {
+                return Err("GIS_EXTERNAL_INVALID_ARGS: input_paths 元素必须为字符串".to_owned());
+            };
+            if s.contains('\0') || s.contains('\n') || s.contains('\r') {
+                return Err("GIS_EXTERNAL_INVALID_ARGS: input_paths 包含非法控制字符".to_owned());
+            }
+            if tc_norm == "rustgis" && s.trim().starts_with('-') {
+                return Err(format!(
+                    "GIS_EXTERNAL_INVALID_ARGS: rustgis input_paths 参数不能以 '-' 开头: {s}"
+                ));
+            }
+        }
+    }
+    if tc_norm == "rustgis" {
+        for key in ["input", "data"] {
+            if let Some(s) = params_map.get(key).and_then(Value::as_str) {
+                if s.trim().starts_with('-') {
+                    return Err(format!(
+                        "GIS_EXTERNAL_INVALID_ARGS: rustgis '{key}' 参数不能以 '-' 开头: {s}"
+                    ));
+                }
+            }
+        }
+    }
     if act_norm == "run_algorithm" {
         let alg_opt = input.get("algorithm").and_then(Value::as_str);
         if tc_norm == "conda" {
@@ -10123,7 +10149,9 @@ data: [DONE]
                 arguments: json!({
                     "gis_output_name": "sample_gv.png",
                     "target_type": "buildings",
-                    "bands": [1]
+                    "bands": [1],
+                    "override_crs": "EPSG:4326",
+                    "override_bounds": [117.0, 31.0, 117.1, 31.1]
                 }),
             }],
             ..Completion::default()
@@ -10170,7 +10198,9 @@ data: [DONE]
                         "input": {
                             "gis_output_name": "sample_gv.png",
                             "target_type": "buildings",
-                            "bands": [1]
+                            "bands": [1],
+                            "override_crs": "EPSG:4326",
+                            "override_bounds": [117.0, 31.0, 117.1, 31.1]
                         }
                     }]
                 }),
@@ -10786,6 +10816,240 @@ data: [DONE]
             plans_after, plans_before,
             "rejected raster clip_geojson propose_plan must persist 0 new agent_plans rows"
         );
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r9_geo_vector_unreferenced_png_and_bad_override_and_rustgis_flag_rejected_pre_plan() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let uniq = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-r9-preflight-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let gis_out_dir = root.join("gis_outputs");
+        std::fs::create_dir_all(&gis_out_dir).unwrap();
+        let make_1x1_png = |val: u8| -> Vec<u8> {
+            let mut png_bytes = Vec::new();
+            png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let append_chunk = |buf: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+                buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                buf.extend_from_slice(tag);
+                buf.extend_from_slice(data);
+                let mut c = flate2::Crc::new();
+                c.update(tag);
+                c.update(data);
+                buf.extend_from_slice(&c.sum().to_be_bytes());
+            };
+            append_chunk(
+                &mut png_bytes,
+                b"IHDR",
+                &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0],
+            );
+            let mut comp = flate2::Compress::new(flate2::Compression::default(), true);
+            let mut z = vec![0u8; 32];
+            let _ = comp
+                .compress(&[0u8, val], &mut z, flate2::FlushCompress::Finish)
+                .unwrap();
+            z.truncate(comp.total_out() as usize);
+            append_chunk(&mut png_bytes, b"IDAT", &z);
+            append_chunk(&mut png_bytes, b"IEND", &[]);
+            png_bytes
+        };
+        std::fs::write(gis_out_dir.join("unref_src.png"), make_1x1_png(77)).unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+
+        for (mode_label, perm) in [
+            ("ConfirmChanges", PermissionMode::ConfirmChanges),
+            ("AutoApprove", PermissionMode::AutoApprove),
+        ] {
+            let sid = host
+                .session_create(Some(format!("r9-{mode_label}")))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&sid, Some(perm)).unwrap();
+            let plans_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+                .unwrap();
+            let approvals_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+                .unwrap();
+
+            // 1. Unreferenced PNG without overrides rejected at propose_plan
+            queue.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("unref-{mode_label}"),
+                    name: "propose_plan".to_owned(),
+                    arguments: json!({
+                        "steps": [{
+                            "tool_id": "geo_vector_prepare",
+                            "label_zh": "无坐标PNG预检",
+                            "input": {
+                                "gis_output_name": "unref_src.png",
+                                "target_type": "buildings"
+                            }
+                        }]
+                    }),
+                }],
+                ..Completion::default()
+            });
+            // 2. Invalid override_crs = NOT_A_CRS rejected at propose_plan
+            queue.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("badcrs-{mode_label}"),
+                    name: "propose_plan".to_owned(),
+                    arguments: json!({
+                        "steps": [{
+                            "tool_id": "geo_vector_prepare",
+                            "label_zh": "非法CRS预检",
+                            "input": {
+                                "gis_output_name": "unref_src.png",
+                                "target_type": "buildings",
+                                "override_crs": "NOT_A_CRS",
+                                "override_bounds": [117.0, 31.0, 117.1, 31.1]
+                            }
+                        }]
+                    }),
+                }],
+                ..Completion::default()
+            });
+            // 3. gis_external_execute rustgis flag-like input rejected at propose_plan
+            queue.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("rustgisflag-{mode_label}"),
+                    name: "propose_plan".to_owned(),
+                    arguments: json!({
+                        "steps": [{
+                            "tool_id": "gis_external_execute",
+                            "label_zh": "RustGIS旗标参数",
+                            "input": {
+                                "toolchain": "rustgis",
+                                "action": "run_algorithm",
+                                "algorithm": "info",
+                                "input_paths": ["--help"]
+                            }
+                        }]
+                    }),
+                }],
+                ..Completion::default()
+            });
+            queue.lock().unwrap().push_back(Completion {
+                text: r#"{"text":"all preflight rejections observed","claims":[]}"#.to_owned(),
+                ..Completion::default()
+            });
+
+            let run_id = host
+                .send(&sid, "run r9 rejections", SendContext::default())
+                .unwrap();
+            let mut completed = false;
+            let mut events_str = String::new();
+            for _ in 0..400 {
+                if let Ok(detail) = host.run_open(&run_id) {
+                    if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                        events_str = format!("{:?}", detail.events);
+                        completed = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(completed, "{mode_label} r9 rejection run did not finish");
+            assert!(
+                events_str.contains("DemCrsMissing") || events_str.contains("坐标系"),
+                "{mode_label} must reject unreferenced PNG preflight: {events_str}"
+            );
+            assert!(
+                events_str.contains("INVALID_OVERRIDE_CRS"),
+                "{mode_label} must reject NOT_A_CRS preflight: {events_str}"
+            );
+            assert!(
+                events_str.contains("GIS_EXTERNAL_INVALID_ARGS"),
+                "{mode_label} must reject rustgis --help preflight: {events_str}"
+            );
+            let plans_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+                .unwrap();
+            let approvals_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                plans_after, plans_before,
+                "{mode_label} invalid preflights must persist 0 agent_plans"
+            );
+            assert_eq!(
+                approvals_after, approvals_before,
+                "{mode_label} invalid preflights must persist 0 agent_approvals"
+            );
+        }
 
         let _ = app.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);

@@ -6487,6 +6487,16 @@ where
                     let safe_out = run::safe_value(&summary)
                         .unwrap_or_else(|_| json!({"ok": true, "note": "result_redacted"}));
                     let is_ok = safe_out.get("ok") != Some(&Value::Bool(false));
+                    if (!is_ok || self.truncated.load(Ordering::Acquire))
+                        && approved_plan_id.is_some()
+                    {
+                        if let Some(ref pid) = approved_plan_id {
+                            let _ = self
+                                .host
+                                .service
+                                .with_store(|store| store.expire_agent_plan(pid));
+                        }
+                    }
                     let created_task_id = if is_ok
                         && AgentHost::<S, M>::is_extension_task_creation_tool(&call.name)
                         && safe_out.get("created") != Some(&Value::Bool(false))
@@ -6595,6 +6605,12 @@ where
                 }
                 Err(class) => {
                     self.note_failure();
+                    if let Some(ref pid) = approved_plan_id {
+                        let _ = self
+                            .host
+                            .service
+                            .with_store(|store| store.expire_agent_plan(pid));
+                    }
                     let denial = ToolDenial::of_execution(
                         &ExecutionError::Service(class),
                         &call.name,
@@ -11819,6 +11835,9 @@ where
                                         if val.get("ok").and_then(Value::as_bool)
                                             == Some(false) =>
                                     {
+                                        let _ = self
+                                            .service
+                                            .with_store(|store| store.expire_agent_plan(&plan_id));
                                         Err(ExecutionError::Service(executor::ErrorClass::Business))
                                     }
                                     Ok(safe) => {
@@ -11831,9 +11850,17 @@ where
                                 }
                             }
                             Some(Err(_err)) => {
+                                let _ = self
+                                    .service
+                                    .with_store(|store| store.expire_agent_plan(&plan_id));
                                 Err(ExecutionError::Service(executor::ErrorClass::Business))
                             }
-                            None => Err(ExecutionError::ToolDenied),
+                            None => {
+                                let _ = self
+                                    .service
+                                    .with_store(|store| store.expire_agent_plan(&plan_id));
+                                Err(ExecutionError::ToolDenied)
+                            }
                         }
                     }
                     Ok(Err(error)) => Err(error),

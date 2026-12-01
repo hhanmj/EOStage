@@ -4371,6 +4371,14 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             }
             Ok_unit()
         }
+        fn read_bits(&mut self, mut n: u8) -> Option<u32> {
+            let mut val = 0u32;
+            while n > 0 {
+                val = (val << 1) | self.fill_bit()?;
+                n -= 1;
+            }
+            Some(val)
+        }
         fn decode_huff(&mut self, tbl: &JpegHuffTable) -> Option<u8> {
             let mut code = 0u32;
             for len in 1usize..=16 {
@@ -4432,10 +4440,9 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
     let mut sof_prec = 0u8;
     let mut frame_w = 0u16;
     let mut frame_h = 0u16;
-    let mut is_lossless_sof = false;
-    let mut is_arithmetic_sof = false;
     let mut sof_comps: Vec<SofComp> = Vec::new();
     let mut seen_in_scan: Vec<bool> = Vec::new();
+    let mut prog_nonzero: Option<Vec<Vec<u64>>> = None;
     let mut quant_defined = [false; 4];
     let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
     let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
@@ -4478,21 +4485,13 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
         if next_i > bytes.len() {
             return false;
         }
-        let is_sof = matches!(
+        if matches!(
             marker,
-            0xC0 | 0xC1
-                | 0xC2
-                | 0xC3
-                | 0xC5
-                | 0xC6
-                | 0xC7
-                | 0xC9
-                | 0xCA
-                | 0xCB
-                | 0xCD
-                | 0xCE
-                | 0xCF
-        );
+            0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        ) {
+            return false;
+        }
+        let is_sof = matches!(marker, 0xC0 | 0xC1 | 0xC2);
         if marker == 0xDB {
             let mut off = i + 4;
             if off >= next_i {
@@ -4570,9 +4569,8 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             {
                 return false;
             }
-            let lossless = matches!(marker, 0xC3 | 0xC7 | 0xCB | 0xCF);
-            if lossless {
-                if !(2..=16).contains(&prec) {
+            if marker == 0xC0 {
+                if prec != 8 {
                     return false;
                 }
             } else if !matches!(prec, 8 | 12) {
@@ -4588,7 +4586,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 let v = hv & 0x0F;
                 if !(1..=4).contains(&h)
                     || !(1..=4).contains(&v)
-                    || (!lossless && tq > 3)
+                    || tq > 3
                     || sof_comps.iter().any(|existing| existing.id == cid)
                 {
                     return false;
@@ -4599,9 +4597,8 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             sof_prec = prec;
             frame_w = width;
             frame_h = height;
-            is_lossless_sof = lossless;
-            is_arithmetic_sof = matches!(marker, 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF);
             seen_in_scan = vec![false; sof_comps.len()];
+            prog_nonzero = None;
             saw_sof = true;
         } else if marker == 0xDA {
             if !saw_sof || seg_len < 8 {
@@ -4616,13 +4613,22 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             let ah_al = bytes[i + 7 + 2 * ns];
             let ah = ah_al >> 4;
             let al = ah_al & 0x0F;
-            if !is_lossless_sof {
-                if ss > se || se > 63 || ah > 13 || al > 13 {
+            if ss > se || se > 63 || ah > 13 || al > 13 {
+                return false;
+            }
+            if sof_marker == 0xC2 {
+                if ah > 0 && ah != al + 1 {
                     return false;
                 }
-                if sof_marker == 0xC0 && (ss != 0 || se != 63 || ah != 0 || al != 0) {
+                if ss == 0 {
+                    if se != 0 {
+                        return false;
+                    }
+                } else if ns != 1 {
                     return false;
                 }
+            } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+                return false;
             }
             let mut scan_comps: Vec<(usize, u8, u8)> = Vec::with_capacity(ns);
             for k in 0..ns {
@@ -4636,16 +4642,16 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 if scan_comps.iter().any(|&(idx, _, _)| idx == comp_idx) || td > 3 || ta > 3 {
                     return false;
                 }
-                if !is_lossless_sof && !quant_defined[usize::from(sof_comps[comp_idx].tq)] {
+                if !quant_defined[usize::from(sof_comps[comp_idx].tq)] {
                     return false;
                 }
-                if !is_arithmetic_sof {
-                    if ss == 0 && dc_tables[usize::from(td)].is_none() {
+                if sof_marker != 0xC2 || (ss == 0 && ah == 0) {
+                    if dc_tables[usize::from(td)].is_none() {
                         return false;
                     }
-                    if !is_lossless_sof && se > 0 && ac_tables[usize::from(ta)].is_none() {
-                        return false;
-                    }
+                }
+                if (sof_marker != 0xC2 || ss > 0) && ac_tables[usize::from(ta)].is_none() {
+                    return false;
                 }
                 seen_in_scan[comp_idx] = true;
                 scan_comps.push((comp_idx, td, ta));
@@ -4684,30 +4690,31 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             let Some(next_marker) = resumed_marker_pos else {
                 return false;
             };
-            if sof_marker == 0xC0 && sof_prec == 8 {
-                let scan_slice = &bytes[next_i..next_marker];
-                let max_h = sof_comps
-                    .iter()
-                    .map(|c| usize::from(c.h))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                let max_v = sof_comps
-                    .iter()
-                    .map(|c| usize::from(c.v))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                let (mcu_cols, mcu_rows) = if ns == 1 {
+            let scan_slice = &bytes[next_i..next_marker];
+            let max_h = sof_comps
+                .iter()
+                .map(|c| usize::from(c.h))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let max_v = sof_comps
+                .iter()
+                .map(|c| usize::from(c.v))
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mcu_cols = usize::from(frame_w).div_ceil(8 * max_h).max(1);
+            let mcu_rows = usize::from(frame_h).div_ceil(8 * max_v).max(1);
+            let max_dc_cat = if sof_prec == 12 { 15u8 } else { 11u8 };
+            let max_ac_size = if sof_prec == 12 { 14u8 } else { 10u8 };
+            if sof_marker == 0xC0 || sof_marker == 0xC1 {
+                let (scan_cols, scan_rows) = if ns == 1 {
                     let comp = sof_comps[scan_comps[0].0];
                     let comp_w = (usize::from(frame_w) * usize::from(comp.h)).div_ceil(max_h);
                     let comp_h = (usize::from(frame_h) * usize::from(comp.v)).div_ceil(max_v);
                     (comp_w.div_ceil(8).max(1), comp_h.div_ceil(8).max(1))
                 } else {
-                    (
-                        usize::from(frame_w).div_ceil(8 * max_h).max(1),
-                        usize::from(frame_h).div_ceil(8 * max_v).max(1),
-                    )
+                    (mcu_cols, mcu_rows)
                 };
                 let blocks_per_mcu: usize = if ns == 1 {
                     1
@@ -4722,7 +4729,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 if blocks_per_mcu == 0 || blocks_per_mcu > 10 {
                     return false;
                 }
-                let Some(total_mcus) = mcu_cols.checked_mul(mcu_rows) else {
+                let Some(total_mcus) = scan_cols.checked_mul(scan_rows) else {
                     return false;
                 };
                 let mut reader = JpegBitReader::new(scan_slice);
@@ -4743,7 +4750,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                             let Some(dc_cat) = reader.decode_huff(dc_tbl) else {
                                 return false;
                             };
-                            if dc_cat > 11 || reader.skip_bits(dc_cat).is_none() {
+                            if dc_cat > max_dc_cat || reader.skip_bits(dc_cat).is_none() {
                                 return false;
                             }
                             let mut k = 1usize;
@@ -4763,7 +4770,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                                     }
                                     continue;
                                 }
-                                if size == 0 || size > 10 {
+                                if size == 0 || size > max_ac_size {
                                     return false;
                                 }
                                 k += run;
@@ -4781,6 +4788,217 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                         && reader.consume_restart_marker().is_none()
                     {
                         return false;
+                    }
+                }
+                if !reader.finish_scan_exact() {
+                    return false;
+                }
+            } else if sof_marker == 0xC2 {
+                let comp_nonzero = prog_nonzero.get_or_insert_with(|| {
+                    let mut all_total = 0usize;
+                    let mut vecs = Vec::with_capacity(sof_comps.len());
+                    for comp in &sof_comps {
+                        let bw = mcu_cols.saturating_mul(usize::from(comp.h)).max(1);
+                        let bh = mcu_rows.saturating_mul(usize::from(comp.v)).max(1);
+                        let nblocks = bw.saturating_mul(bh);
+                        all_total = all_total.saturating_add(nblocks);
+                        if all_total > 4_194_304 {
+                            return vec![Vec::new()];
+                        }
+                        vecs.push(vec![0u64; nblocks]);
+                    }
+                    vecs
+                });
+                if comp_nonzero.len() != sof_comps.len() {
+                    return false;
+                }
+                let mut reader = JpegBitReader::new(scan_slice);
+                if ss == 0 {
+                    let (scan_cols, scan_rows) = if ns == 1 {
+                        let comp = sof_comps[scan_comps[0].0];
+                        let comp_w = (usize::from(frame_w) * usize::from(comp.h)).div_ceil(max_h);
+                        let comp_h = (usize::from(frame_h) * usize::from(comp.v)).div_ceil(max_v);
+                        (comp_w.div_ceil(8).max(1), comp_h.div_ceil(8).max(1))
+                    } else {
+                        (mcu_cols, mcu_rows)
+                    };
+                    let Some(total_mcus) = scan_cols.checked_mul(scan_rows) else {
+                        return false;
+                    };
+                    for mcu_idx in 0..total_mcus {
+                        for &(comp_idx, td, _) in &scan_comps {
+                            let repeat = if ns == 1 {
+                                1usize
+                            } else {
+                                usize::from(sof_comps[comp_idx].h)
+                                    * usize::from(sof_comps[comp_idx].v)
+                            };
+                            if ah == 0 {
+                                let Some(ref dc_tbl) = dc_tables[usize::from(td)] else {
+                                    return false;
+                                };
+                                for _ in 0..repeat {
+                                    let Some(dc_cat) = reader.decode_huff(dc_tbl) else {
+                                        return false;
+                                    };
+                                    if dc_cat > max_dc_cat || reader.skip_bits(dc_cat).is_none() {
+                                        return false;
+                                    }
+                                }
+                            } else if reader.skip_bits(repeat as u8).is_none() {
+                                return false;
+                            }
+                        }
+                        let rst_int = usize::from(restart_interval);
+                        if rst_int > 0
+                            && (mcu_idx + 1) % rst_int == 0
+                            && (mcu_idx + 1) < total_mcus
+                            && reader.consume_restart_marker().is_none()
+                        {
+                            return false;
+                        }
+                    }
+                } else {
+                    let (comp_idx, _, ta) = scan_comps[0];
+                    let comp = sof_comps[comp_idx];
+                    let Some(ref ac_tbl) = ac_tables[usize::from(ta)] else {
+                        return false;
+                    };
+                    let comp_w = (usize::from(frame_w) * usize::from(comp.h)).div_ceil(max_h);
+                    let comp_h = (usize::from(frame_h) * usize::from(comp.v)).div_ceil(max_v);
+                    let bx = comp_w.div_ceil(8).max(1);
+                    let by = comp_h.div_ceil(8).max(1);
+                    let pitch = mcu_cols.saturating_mul(usize::from(comp.h)).max(1);
+                    let Some(total_blocks) = bx.checked_mul(by) else {
+                        return false;
+                    };
+                    let ss_u = usize::from(ss);
+                    let se_u = usize::from(se);
+                    let nz_vec = &mut comp_nonzero[comp_idx];
+                    let mut eobrun: u32 = 0;
+                    for blk_i in 0..total_blocks {
+                        let br = blk_i / bx;
+                        let bc = blk_i % bx;
+                        let flat_idx = br * pitch + bc;
+                        let Some(mask) = nz_vec.get_mut(flat_idx) else {
+                            return false;
+                        };
+                        if ah == 0 {
+                            if eobrun > 0 {
+                                eobrun -= 1;
+                            } else {
+                                let mut k = ss_u;
+                                while k <= se_u {
+                                    let Some(rs) = reader.decode_huff(ac_tbl) else {
+                                        return false;
+                                    };
+                                    let r = usize::from(rs >> 4);
+                                    let s = rs & 0x0F;
+                                    if s == 0 {
+                                        if r == 15 {
+                                            k += 16;
+                                            if k > se_u + 1 {
+                                                return false;
+                                            }
+                                        } else {
+                                            let Some(extra) = reader.read_bits(r as u8) else {
+                                                return false;
+                                            };
+                                            eobrun = (1u32 << r) + extra - 1;
+                                            break;
+                                        }
+                                    } else {
+                                        if s > max_ac_size {
+                                            return false;
+                                        }
+                                        k += r;
+                                        if k > se_u || reader.skip_bits(s).is_none() {
+                                            return false;
+                                        }
+                                        *mask |= 1u64 << k;
+                                        k += 1;
+                                    }
+                                }
+                            }
+                        } else {
+                            let mut k = ss_u;
+                            if eobrun == 0 {
+                                while k <= se_u {
+                                    let Some(rs) = reader.decode_huff(ac_tbl) else {
+                                        return false;
+                                    };
+                                    let r = usize::from(rs >> 4);
+                                    let s = rs & 0x0F;
+                                    if s > 1 {
+                                        return false;
+                                    }
+                                    if s == 1 {
+                                        if reader.skip_bits(1).is_none() {
+                                            return false;
+                                        }
+                                        let mut zeros_left = r;
+                                        while k <= se_u {
+                                            let bit = 1u64 << k;
+                                            if (*mask & bit) != 0 {
+                                                if reader.skip_bits(1).is_none() {
+                                                    return false;
+                                                }
+                                            } else {
+                                                if zeros_left == 0 {
+                                                    break;
+                                                }
+                                                zeros_left -= 1;
+                                            }
+                                            k += 1;
+                                        }
+                                        if k > se_u {
+                                            return false;
+                                        }
+                                        *mask |= 1u64 << k;
+                                        k += 1;
+                                    } else if r == 15 {
+                                        let mut zeros_left = 16usize;
+                                        while k <= se_u && zeros_left > 0 {
+                                            let bit = 1u64 << k;
+                                            if (*mask & bit) != 0 {
+                                                if reader.skip_bits(1).is_none() {
+                                                    return false;
+                                                }
+                                            } else {
+                                                zeros_left -= 1;
+                                            }
+                                            k += 1;
+                                        }
+                                        if zeros_left > 0 {
+                                            return false;
+                                        }
+                                    } else {
+                                        let Some(extra) = reader.read_bits(r as u8) else {
+                                            return false;
+                                        };
+                                        eobrun = (1u32 << r) + extra;
+                                        break;
+                                    }
+                                }
+                            }
+                            if eobrun > 0 {
+                                while k <= se_u {
+                                    let bit = 1u64 << k;
+                                    if (*mask & bit) != 0 && reader.skip_bits(1).is_none() {
+                                        return false;
+                                    }
+                                    k += 1;
+                                }
+                                eobrun -= 1;
+                            }
+                        }
+                        let rst_int = usize::from(restart_interval);
+                        if rst_int > 0 && (blk_i + 1) % rst_int == 0 && (blk_i + 1) < total_blocks {
+                            eobrun = 0;
+                            if reader.consume_restart_marker().is_none() {
+                                return false;
+                            }
+                        }
                     }
                 }
                 if !reader.finish_scan_exact() {
@@ -5530,7 +5748,6 @@ struct ClassicTiffMeta {
     photometric: u16,
     has_colormap: bool,
     has_extra_samples: bool,
-    data_offsets_valid: bool,
 }
 
 fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
@@ -5615,11 +5832,6 @@ fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
     if tiff_w == 0 || tiff_h == 0 || tiff_w > 16_384 || tiff_h > 16_384 {
         return None;
     }
-    let data_offsets_valid = validate_tiff_ifd_structure_from_reader(
-        &mut std::io::Cursor::new(bytes),
-        bytes.len() as u64,
-    )
-    .is_ok();
 
     Some(ClassicTiffMeta {
         width: tiff_w,
@@ -5628,7 +5840,6 @@ fn parse_classic_tiff_header(bytes: &[u8]) -> Option<ClassicTiffMeta> {
         photometric,
         has_colormap,
         has_extra_samples,
-        data_offsets_valid,
     })
 }
 
@@ -9096,6 +9307,17 @@ pub(crate) fn unlinkat_anchored_pub(
     unix_dir_io::unlinkat_anchored(dir_fd, name)
 }
 
+#[cfg(unix)]
+pub(crate) fn fstatat_dev_ino_nofollow_pub(
+    dir_fd: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<Option<(u64, u64)>> {
+    match unix_dir_io::fstatat_nofollow(dir_fd, name)? {
+        Some(st) if unix_dir_io::is_reg_stat(&st) => Ok(Some((st.st_dev as u64, st.st_ino as u64))),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -9369,8 +9591,28 @@ fn atomic_replace_verified_file_inner(
             }
         }
 
+        let sync_dir_fd = |fd: std::os::unix::io::RawFd| -> std::io::Result<()> {
+            if unsafe { libc::fsync(fd) } == 0 {
+                Ok(())
+            } else {
+                let err = std::io::Error::last_os_error();
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EROFS) | Some(libc::EOPNOTSUPP)
+                ) {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+        };
+
+        sync_dir_fd(dst_dir_fd.as_raw_fd())
+            .map_err(|e| format!("{context_tag}: SYNC_DIR_FAILED: {e}"))?;
+
         if let Some(ref bak) = backup_name {
             let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
+            let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
         }
         Ok(())
     }
@@ -13022,15 +13264,18 @@ pub(crate) fn validate_tiff_ifd_structure_from_reader<R: std::io::Read + std::io
         _ => return Err("INVALID_TIFF_STRUCTURE: unsupported TIFF version".to_owned()),
     };
 
+    const MAX_IFDS: usize = 1024;
     let mut visited_ifds = std::collections::HashSet::new();
+    let mut enqueued_ifds = std::collections::HashSet::new();
     let mut ifd_worklist: Vec<u64> = if first_ifd_offset == 0 {
         Vec::new()
     } else {
+        enqueued_ifds.insert(first_ifd_offset);
         vec![first_ifd_offset]
     };
     let mut ifd_index = 0usize;
     while let Some(ifd_offset) = ifd_worklist.pop() {
-        if ifd_index >= 1024 || !visited_ifds.insert(ifd_offset) {
+        if ifd_index >= MAX_IFDS || !visited_ifds.insert(ifd_offset) {
             return Err("INVALID_TIFF_STRUCTURE: IFD chain cycle or depth exceeded".to_owned());
         }
         ifd_index += 1;
@@ -13080,6 +13325,12 @@ pub(crate) fn validate_tiff_ifd_structure_from_reader<R: std::io::Read + std::io
             u64::from(endian.read_u32(&table[next_ptr_base..next_ptr_base + 4]))
         };
         if next_ifd != 0 {
+            if !enqueued_ifds.insert(next_ifd) {
+                return Err("INVALID_TIFF_STRUCTURE: IFD chain cycle or depth exceeded".to_owned());
+            }
+            if enqueued_ifds.len() > MAX_IFDS {
+                return Err("INVALID_TIFF_STRUCTURE: IFD chain exceeds safe limit".to_owned());
+            }
             ifd_worklist.push(next_ifd);
         }
 
@@ -13157,6 +13408,11 @@ pub(crate) fn validate_tiff_ifd_structure_from_reader<R: std::io::Read + std::io
                     )?);
                 }
                 330 => {
+                    if count > MAX_IFDS as u64 {
+                        return Err(
+                            "INVALID_TIFF_STRUCTURE: SubIFD count exceeds safe limit".to_owned()
+                        );
+                    }
                     let sub_offsets = science_read_tiff_uint_values(
                         &mut file, endian, is_bigtiff, file_len, field_type, count, val_slice,
                     )?;
@@ -13165,6 +13421,17 @@ pub(crate) fn validate_tiff_ifd_structure_from_reader<R: std::io::Read + std::io
                             return Err(
                                 "INVALID_TIFF_STRUCTURE: SubIFD offset outside file bounds"
                                     .to_owned(),
+                            );
+                        }
+                        if !enqueued_ifds.insert(sub_off) {
+                            return Err(
+                                "INVALID_TIFF_STRUCTURE: duplicate or cyclic SubIFD offset"
+                                    .to_owned(),
+                            );
+                        }
+                        if enqueued_ifds.len() > MAX_IFDS {
+                            return Err(
+                                "INVALID_TIFF_STRUCTURE: IFD chain exceeds safe limit".to_owned()
                             );
                         }
                         ifd_worklist.push(sub_off);
@@ -15142,6 +15409,33 @@ fn validate_proxy_target_url(raw_proxy: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn preview_bytes_to_data_url(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 16 || bytes.len() > 2_500_000 {
+        return None;
+    }
+    if !is_valid_tile_image_bytes(bytes) {
+        return None;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(format!(
+            "data:image/png;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(format!(
+            "data:image/jpeg;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(format!(
+            "data:image/webp;base64,{}",
+            base64_standard_encode(bytes)
+        ))
+    } else {
+        None
+    }
+}
+
 fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> Option<String> {
     use std::io::Read;
     let trimmed = url.trim();
@@ -15197,22 +15491,7 @@ fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> 
     }
     let mut bytes = Vec::with_capacity(65_536);
     resp.take(2_500_001).read_to_end(&mut bytes).ok()?;
-    if bytes.len() < 16 || bytes.len() > 2_500_000 {
-        return None;
-    }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some(format!(
-            "data:image/png;base64,{}",
-            base64_standard_encode(&bytes)
-        ))
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some(format!(
-            "data:image/jpeg;base64,{}",
-            base64_standard_encode(&bytes)
-        ))
-    } else {
-        None
-    }
+    preview_bytes_to_data_url(&bytes)
 }
 
 fn is_trusted_opera_preview_hostname(host: &str) -> bool {
@@ -30047,12 +30326,29 @@ fn execute_noaa_aws_weather_query(
             downloaded_var_count = matched.len();
             let merged = merge_gfs_byte_ranges(&matched);
             let parent_dir = dest.parent().unwrap_or(app_data_dir);
-            let tmp_path = make_unique_tmp_path(parent_dir, &item_id, "grib2");
+            let mut tmp_path = make_unique_tmp_path(parent_dir, &item_id, "grib2");
             let max_bytes: u64 = 512 * 1024 * 1024;
             let range_started = std::time::Instant::now();
             let max_range_elapsed = Duration::from_secs(300);
             let mut total_written: u64 = 0;
             let mut out_f_opt: Option<fs::File> = None;
+            #[cfg(unix)]
+            let mut anchored_gfs_tmp: Option<(
+                std::os::unix::io::OwnedFd,
+                std::ffi::OsString,
+            )> = None;
+            #[cfg(unix)]
+            let cleanup_gfs_tmp =
+                |anchored: &Option<(std::os::unix::io::OwnedFd, std::ffi::OsString)>| {
+                    if let Some((ref dir_fd, ref fname)) = anchored {
+                        use std::os::unix::io::AsRawFd;
+                        let _ = unix_dir_io::unlinkat_anchored(dir_fd.as_raw_fd(), fname);
+                    }
+                };
+            #[cfg(not(unix))]
+            let cleanup_gfs_tmp = |p: &Path| {
+                let _ = fs::remove_file(p);
+            };
             let parse_content_range = |hdr_val: &str| -> Option<(u64, u64)> {
                 let spec = hdr_val.trim().strip_prefix("bytes ")?;
                 let (range_part, _total) = spec.split_once('/')?;
@@ -30078,12 +30374,18 @@ fn execute_noaa_aws_weather_query(
                 )
                 .inspect_err(|_| {
                     drop(out_f_opt.take());
-                    let _ = fs::remove_file(&tmp_path);
+                    #[cfg(unix)]
+                    cleanup_gfs_tmp(&anchored_gfs_tmp);
+                    #[cfg(not(unix))]
+                    cleanup_gfs_tmp(&tmp_path);
                 })?;
                 if resp.status().as_u16() != 206 {
                     let st = resp.status();
                     drop(out_f_opt.take());
-                    let _ = fs::remove_file(&tmp_path);
+                    #[cfg(unix)]
+                    cleanup_gfs_tmp(&anchored_gfs_tmp);
+                    #[cfg(not(unix))]
+                    cleanup_gfs_tmp(&tmp_path);
                     return Err(format!(
                         "NOAA_GFS_RANGE_NOT_206 ({range_hdr}): 服务器未返回 206 Partial Content (HTTP {st})"
                     ));
@@ -30096,14 +30398,20 @@ fn execute_noaa_aws_weather_query(
                         .unwrap_or("");
                     let Some((cr_start, cr_end)) = parse_content_range(cr_hdr) else {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err(format!(
                             "NOAA_GFS_INVALID_CONTENT_RANGE ({range_hdr}): 缺少或无效 Content-Range '{cr_hdr}'"
                         ));
                     };
                     if cr_start != start || cr_end != end_b {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err(format!(
                             "NOAA_GFS_CONTENT_RANGE_MISMATCH: 请求 {start}-{end_b}，响应 {cr_start}-{cr_end}"
                         ));
@@ -30114,19 +30422,55 @@ fn execute_noaa_aws_weather_query(
                 };
                 if let Err(err) = check_response_headers_safe(&resp, "NOAA_GFS_RANGE", false) {
                     drop(out_f_opt.take());
-                    let _ = fs::remove_file(&tmp_path);
+                    #[cfg(unix)]
+                    cleanup_gfs_tmp(&anchored_gfs_tmp);
+                    #[cfg(not(unix))]
+                    cleanup_gfs_tmp(&tmp_path);
                     return Err(err);
                 }
                 if out_f_opt.is_none() {
-                    fs::create_dir_all(parent_dir)
-                        .map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
-                    let f = fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp_path)
-                        .map_err(|e| format!("CREATE_TMP_FAILED: {e}"))?;
-                    out_f_opt = Some(f);
+                    #[cfg(unix)]
+                    {
+                        let dir_fd = unix_dir_io::open_dir_anchored_nofollow(
+                            parent_dir,
+                            true,
+                            "NOAA_GFS_RANGE",
+                        )?;
+                        let stem = tmp_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("grib2");
+                        let (cand, fname, f) = unix_dir_io::create_exclusive_temp_in_dir_fd(
+                            {
+                                use std::os::unix::io::AsRawFd;
+                                dir_fd.as_raw_fd()
+                            },
+                            parent_dir,
+                            stem,
+                            "grib2",
+                            "NOAA_GFS_RANGE",
+                        )?;
+                        tmp_path = cand;
+                        anchored_gfs_tmp = Some((dir_fd, fname));
+                        out_f_opt = Some(f);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        check_no_symlink_ancestors_io(parent_dir, "NOAA_GFS_RANGE")?;
+                        fs::create_dir_all(parent_dir)
+                            .map_err(|e| format!("CREATE_DIR_FAILED: {e}"))?;
+                        let mut opts = fs::OpenOptions::new();
+                        opts.read(true).write(true).create_new(true);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::OpenOptionsExt;
+                            opts.share_mode(0x0000_0007);
+                        }
+                        let f = opts
+                            .open(&tmp_path)
+                            .map_err(|e| format!("CREATE_TMP_FAILED: {e}"))?;
+                        out_f_opt = Some(f);
+                    }
                 }
                 let out_f = out_f_opt.as_mut().expect("temp file handle initialized");
                 use std::io::{Read, Write};
@@ -30135,14 +30479,20 @@ fn execute_noaa_aws_weather_query(
                 loop {
                     if range_started.elapsed() > max_range_elapsed {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err("NOAA_GFS_RANGE_TIMEOUT: Range 下载超时".to_owned());
                     }
                     let n = match resp.read(&mut buf) {
                         Ok(n) => n,
                         Err(e) => {
                             drop(out_f_opt.take());
-                            let _ = fs::remove_file(&tmp_path);
+                            #[cfg(unix)]
+                            cleanup_gfs_tmp(&anchored_gfs_tmp);
+                            #[cfg(not(unix))]
+                            cleanup_gfs_tmp(&tmp_path);
                             return Err(format!("NOAA_GFS_RANGE_READ_FAILED: {e}"));
                         }
                     };
@@ -30153,7 +30503,10 @@ fn execute_noaa_aws_weather_query(
                     if let Some(exp_len) = expected_slice_len {
                         if slice_written > exp_len {
                             drop(out_f_opt.take());
-                            let _ = fs::remove_file(&tmp_path);
+                            #[cfg(unix)]
+                            cleanup_gfs_tmp(&anchored_gfs_tmp);
+                            #[cfg(not(unix))]
+                            cleanup_gfs_tmp(&tmp_path);
                             return Err(format!(
                                 "NOAA_GFS_RANGE_OVERFLOW: 响应字节 ({slice_written}) 超过请求片段长度 ({exp_len})"
                             ));
@@ -30162,39 +30515,54 @@ fn execute_noaa_aws_weather_query(
                     total_written = total_written.saturating_add(n as u64);
                     if total_written > max_bytes {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err(
                             "NOAA_GFS_SUBSET_TOO_LARGE: 裁剪子集超过 512 MiB 上限".to_owned()
                         );
                     }
                     if let Err(e) = out_f.write_all(&buf[..n]) {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err(format!("NOAA_GFS_WRITE_FAILED: {e}"));
                     }
                 }
                 if let Some(exp_len) = expected_slice_len {
                     if slice_written != exp_len {
                         drop(out_f_opt.take());
-                        let _ = fs::remove_file(&tmp_path);
+                        #[cfg(unix)]
+                        cleanup_gfs_tmp(&anchored_gfs_tmp);
+                        #[cfg(not(unix))]
+                        cleanup_gfs_tmp(&tmp_path);
                         return Err(format!(
                             "NOAA_GFS_RANGE_TRUNCATED: 请求 {exp_len} 字节，实际仅读取 {slice_written} 字节"
                         ));
                     }
                 }
             }
-            let mut expected_dev_ino = None;
-            let mut open_grib_keepalive = None;
+            let expected_dev_ino;
+            let open_grib_keepalive;
             if let Some(mut out_f) = out_f_opt {
                 use std::io::Write;
                 if let Err(e) = out_f.flush().and_then(|_| out_f.sync_all()) {
                     drop(out_f);
-                    let _ = fs::remove_file(&tmp_path);
+                    #[cfg(unix)]
+                    cleanup_gfs_tmp(&anchored_gfs_tmp);
+                    #[cfg(not(unix))]
+                    cleanup_gfs_tmp(&tmp_path);
                     return Err(format!("NOAA_GFS_FLUSH_FAILED: {e}"));
                 }
                 if let Err(err) = validate_grib2_file_from_file(&mut out_f) {
                     drop(out_f);
-                    let _ = fs::remove_file(&tmp_path);
+                    #[cfg(unix)]
+                    cleanup_gfs_tmp(&anchored_gfs_tmp);
+                    #[cfg(not(unix))]
+                    cleanup_gfs_tmp(&tmp_path);
                     return Err(format!(
                         "NOAA_GFS_INVALID_GRIB2: {item_id} Range 子集未通过 GRIB2 结构校验 ({err})"
                     ));
@@ -30205,11 +30573,13 @@ fn execute_noaa_aws_weather_query(
                     open_grib_keepalive = Some(out_f);
                 }
                 #[cfg(not(unix))]
-                drop(out_f);
-            } else if let Err(err) = validate_grib2_file(&tmp_path) {
-                let _ = fs::remove_file(&tmp_path);
+                {
+                    open_grib_keepalive = None::<fs::File>;
+                    drop(out_f);
+                }
+            } else {
                 return Err(format!(
-                    "NOAA_GFS_INVALID_GRIB2: {item_id} Range 子集未通过 GRIB2 结构校验 ({err})"
+                    "NOAA_GFS_RANGE_EMPTY: {item_id} Range 子集未写入任何数据"
                 ));
             }
             atomic_replace_verified_file(
@@ -44315,6 +44685,175 @@ files = [\n\
             assert!(
                 !is_valid_tile_image_bytes(&missing_counts),
                 "TIFF missing StripByteCounts must be rejected"
+            );
+        }
+
+        // R9 Adversarial Tests:
+        // 5. TIFF SubIFD count = 2000 & duplicate/looping tag 330 offsets rejected
+        {
+            let mut subifd_over_cap = Vec::new();
+            subifd_over_cap.extend_from_slice(b"II");
+            subifd_over_cap.extend_from_slice(&42u16.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&8u32.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+                                                                    // Tag 330 (SubIFDs), LONG(4), count=2000, offset=26
+            subifd_over_cap.extend_from_slice(&330u16.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&4u16.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&2000u32.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&26u32.to_le_bytes());
+            subifd_over_cap.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            for _ in 0..2000 {
+                subifd_over_cap.extend_from_slice(&8u32.to_le_bytes());
+            }
+            assert!(
+                !is_valid_tile_image_bytes(&subifd_over_cap),
+                "TIFF with SubIFD count=2000 (> MAX_IFDS) must be rejected"
+            );
+
+            // Duplicate / self-looping tag 330 offsets
+            let mut dup_subifd = Vec::new();
+            dup_subifd.extend_from_slice(b"II");
+            dup_subifd.extend_from_slice(&42u16.to_le_bytes());
+            dup_subifd.extend_from_slice(&8u32.to_le_bytes());
+            dup_subifd.extend_from_slice(&1u16.to_le_bytes());
+            dup_subifd.extend_from_slice(&330u16.to_le_bytes());
+            dup_subifd.extend_from_slice(&4u16.to_le_bytes());
+            dup_subifd.extend_from_slice(&2u32.to_le_bytes());
+            dup_subifd.extend_from_slice(&26u32.to_le_bytes());
+            dup_subifd.extend_from_slice(&0u32.to_le_bytes());
+            dup_subifd.extend_from_slice(&8u32.to_le_bytes());
+            dup_subifd.extend_from_slice(&8u32.to_le_bytes());
+            assert!(
+                !is_valid_tile_image_bytes(&dup_subifd),
+                "TIFF with self-referencing/duplicate SubIFD offsets must be rejected"
+            );
+        }
+
+        // 6. JPEG SOF1 / SOF2 / SOF3 & preview_bytes_to_data_url checks
+        {
+            let jpeg_tables = || {
+                let mut v = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+                v.extend(std::iter::repeat_n(1u8, 64));
+                v.extend_from_slice(&[
+                    0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0x00, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0x00,
+                ]);
+                v
+            };
+
+            let mut valid_sof1 = jpeg_tables();
+            valid_sof1.extend_from_slice(&[
+                0xFF, 0xC1, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                is_valid_tile_image_bytes(&valid_sof1),
+                "valid 1x1 SOF1 extended sequential JPEG must pass"
+            );
+
+            let mut trunc_sof1 = jpeg_tables();
+            trunc_sof1.extend_from_slice(&[
+                0xFF, 0xC1, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                !is_valid_tile_image_bytes(&trunc_sof1),
+                "truncated 32x32 SOF1 JPEG scan must be rejected"
+            );
+
+            let mut valid_sof2 = jpeg_tables();
+            valid_sof2.extend_from_slice(&[
+                0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+                0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                is_valid_tile_image_bytes(&valid_sof2),
+                "valid minimal 1x1 SOF2 progressive JPEG must pass"
+            );
+
+            let mut trunc_sof2 = jpeg_tables();
+            trunc_sof2.extend_from_slice(&[
+                0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                !is_valid_tile_image_bytes(&trunc_sof2),
+                "truncated 32x32 SOF2 progressive JPEG scan must be rejected"
+            );
+
+            let mut sof3 = jpeg_tables();
+            sof3.extend_from_slice(&[
+                0xFF, 0xC3, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+            ]);
+            assert!(
+                !is_valid_tile_image_bytes(&sof3),
+                "unsupported SOF3 lossless JPEG must be rejected"
+            );
+
+            // preview_bytes_to_data_url must reject truncated PNG/JPEG and wrap valid WebP
+            assert!(
+                preview_bytes_to_data_url(b"\x89PNG\r\n\x1a\ntruncated123456").is_none(),
+                "truncated PNG preview must be rejected"
+            );
+            assert!(
+                preview_bytes_to_data_url(&trunc_sof1).is_none(),
+                "truncated JPEG preview must be rejected"
+            );
+            assert!(
+                preview_bytes_to_data_url(&valid_sof1)
+                    .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")),
+                "valid JPEG preview must return jpeg data URL"
+            );
+        }
+
+        // 7. WebP VP8X + compressed ALPH (comp=1) valid & corrupt + WebP preview data URL
+        {
+            let wrap_chunks = |body: &[u8]| -> Vec<u8> {
+                let mut v = Vec::new();
+                v.extend_from_slice(b"RIFF");
+                v.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+                v.extend_from_slice(b"WEBP");
+                v.extend_from_slice(body);
+                v
+            };
+            let vp8_payload = &valid_18x27_vp8[12..];
+            let mut good_comp_alph = Vec::new();
+            good_comp_alph.extend_from_slice(b"VP8X");
+            good_comp_alph.extend_from_slice(&10u32.to_le_bytes());
+            good_comp_alph.extend_from_slice(&[0x10, 0, 0, 0]);
+            good_comp_alph.extend_from_slice(&17u32.to_le_bytes()[..3]); // 18px
+            good_comp_alph.extend_from_slice(&26u32.to_le_bytes()[..3]); // 27px
+            good_comp_alph.extend_from_slice(b"ALPH");
+            good_comp_alph.extend_from_slice(&5u32.to_le_bytes()); // 1 hdr + 4 VP8L single-symbol stream
+            good_comp_alph.extend_from_slice(&[0x01, 0x88, 0x88, 0xFE, 0x07, 0x00]); // odd len pad
+            good_comp_alph.extend_from_slice(vp8_payload);
+            let good_webp = wrap_chunks(&good_comp_alph);
+            assert!(
+                is_valid_tile_image_bytes(&good_webp),
+                "valid VP8X + comp=1 ALPH + VP8 WebP must be accepted"
+            );
+            assert!(
+                preview_bytes_to_data_url(&good_webp)
+                    .is_some_and(|u| u.starts_with("data:image/webp;base64,")),
+                "valid WebP preview must return webp data URL"
+            );
+
+            let mut bad_comp_alph = Vec::new();
+            bad_comp_alph.extend_from_slice(b"VP8X");
+            bad_comp_alph.extend_from_slice(&10u32.to_le_bytes());
+            bad_comp_alph.extend_from_slice(&[0x10, 0, 0, 0]);
+            bad_comp_alph.extend_from_slice(&17u32.to_le_bytes()[..3]);
+            bad_comp_alph.extend_from_slice(&26u32.to_le_bytes()[..3]);
+            bad_comp_alph.extend_from_slice(b"ALPH");
+            bad_comp_alph.extend_from_slice(&2u32.to_le_bytes());
+            bad_comp_alph.extend_from_slice(&[0x01, 0xFF]); // truncated VP8L stream
+            bad_comp_alph.extend_from_slice(vp8_payload);
+            assert!(
+                !is_valid_tile_image_bytes(&wrap_chunks(&bad_comp_alph)),
+                "corrupt comp=1 ALPH chunk must be rejected"
             );
         }
 

@@ -12,7 +12,7 @@
 use super::runtime::{NativeGisRuntime, ProjContextGuard};
 use super::stream_ops::{
     check_no_symlink_ancestors, configure_gdal_runtime_for_source, encode_rgba_png,
-    is_wgs84_geographic_crs,
+    is_wgs84_geographic_crs, GlobalMemoryBudgetReservation, SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
 };
 use super::{NativeGisError, NativeGisErrorCode};
 use geo::{Area, BooleanOps, Coord, Intersects, LineString, MultiPolygon, Polygon, Simplify};
@@ -402,7 +402,7 @@ pub struct GeoVectorJobMeta {
     pub tiles: Vec<GeoVectorTileMeta>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GeoVectorPrepareRequest {
     pub input_path: PathBuf,
     pub job_dir: PathBuf,
@@ -423,6 +423,8 @@ pub struct GeoVectorPrepareRequest {
     pub override_crs: Option<String>,
     #[serde(default)]
     pub override_bounds: Option<[f64; 4]>,
+    #[serde(default)]
+    pub expected_source_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2026,6 +2028,201 @@ fn compute_raster_source_fingerprint(
     Ok(hex)
 }
 
+const MAX_STAGED_RASTER_BYTES: u64 = 512 * 1024 * 1024;
+
+struct TempSnapshotGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempSnapshotGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn validate_override_crs_syntax(crs: &str) -> Result<(), NativeGisError> {
+    let trimmed = crs.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "INVALID_OVERRIDE_CRS: override_crs 不能为空、超过 4096 字符或包含控制字符",
+        ));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let valid_epsg = upper
+        .strip_prefix("EPSG:")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()));
+    let valid_prefix = valid_epsg
+        || upper.starts_with("OGC:")
+        || upper.starts_with("PROJCS[")
+        || upper.starts_with("GEOGCS[")
+        || upper.starts_with("PROJCRS[")
+        || upper.starts_with("GEOGCRS[")
+        || upper.starts_with("COMPOUNDCRS[")
+        || upper.starts_with("BOUNDCRS[")
+        || trimmed.starts_with("+proj=");
+    if !valid_prefix {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!(
+                "INVALID_OVERRIDE_CRS: 不支持的 override_crs 格式 ({trimmed})，请使用 EPSG:<id> / WKT / +proj="
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn stage_verified_source_snapshot(
+    input_path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<TempSnapshotGuard, NativeGisError> {
+    reject_symlink_ancestors(
+        input_path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接或符号链接祖先目录读取源栅格",
+    )?;
+    let raw_input_str = input_path.to_string_lossy();
+    let lower_input = raw_input_str.trim().to_ascii_lowercase();
+    if lower_input.starts_with("/vsi")
+        || lower_input.starts_with("http://")
+        || lower_input.starts_with("https://")
+        || input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vrt"))
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 禁止加载 VRT 或 GDAL /vsi* 虚拟路径",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut src_file = opts.open(input_path).map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "待矢量化栅格文件不存在或不可安全读取",
+        )
+    })?;
+    let meta = src_file.metadata().map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取源栅格文件元数据",
+        )
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "待矢量化栅格文件为空或不是普通文件",
+        ));
+    }
+    if meta.len() > MAX_STAGED_RASTER_BYTES {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!(
+                "RASTER_SOURCE_TOO_LARGE: 源栅格文件 ({} bytes) 超出安全快照上限 ({MAX_STAGED_RASTER_BYTES} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+
+    let ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let snap_dir = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let mut snap_opts = OpenOptions::new();
+    snap_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        snap_opts.mode(0o600);
+    }
+    let snap_path = snap_dir.join(format!("eostage_gv_src_{}_{seq}.{ext}", std::process::id()));
+    let mut snap_file = snap_opts.open(&snap_path).map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("无法创建源栅格安全只读快照: {e}"),
+        )
+    })?;
+    let guard = TempSnapshotGuard { path: snap_path };
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    let mut head_prefix = Vec::with_capacity(512);
+    loop {
+        let n = src_file.read(&mut buf).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("读取源栅格快照失败: {e}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_STAGED_RASTER_BYTES {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "RASTER_SOURCE_TOO_LARGE: 源栅格在读取过程中超出安全上限",
+            ));
+        }
+        if head_prefix.len() < 512 {
+            let take = (512 - head_prefix.len()).min(n);
+            head_prefix.extend_from_slice(&buf[..take]);
+        }
+        hasher.update(&buf[..n]);
+        snap_file.write_all(&buf[..n]).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("写入源栅格快照失败: {e}"),
+            )
+        })?;
+    }
+    snap_file.flush().map_err(|e| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("刷新源栅格快照失败: {e}"),
+        )
+    })?;
+    drop(snap_file);
+
+    let sniff = String::from_utf8_lossy(&head_prefix).to_ascii_lowercase();
+    if sniff.contains("<vrtdataset") {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头，已拒绝加载",
+        ));
+    }
+
+    if let Some(expected_raw) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut actual_hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual_hex, "{b:02x}");
+        }
+        if !actual_hex.eq_ignore_ascii_case(expected_raw) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!(
+                    "GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL: 源栅格在预检审批后发生变化（expected={expected_raw}, actual={actual_hex}），已拒绝执行"
+                ),
+            ));
+        }
+    }
+
+    Ok(guard)
+}
+
 fn open_safe_geo_vector_source_dataset(
     runtime: &NativeGisRuntime,
     input_path: &Path,
@@ -2144,25 +2341,101 @@ fn open_safe_geo_vector_source_dataset(
     }
 }
 
-/// Prepare a georeferenced raster for multimodal VLM vector extraction.
-///
-/// - Enforces CRS + non-identity GeoTransform fail-closed (only accepts
-///   explicit `override_crs` + `override_bounds`).
-/// - Computes a single global 2%–98% stretch shared across `overview.png` and
-///   every overlapping tile PNG (eliminating per-tile radiometric drift).
-/// - Enforces `AUTO_TILE_CAP = 16` unless `confirm_tiles == true`.
-pub fn prepare_geo_vector_job(
+fn raster_op_mem_bytes(band_count: usize, out_w: u32, out_h: u32) -> u64 {
+    let per_px = (band_count as u64).saturating_mul(8).saturating_add(16);
+    per_px
+        .saturating_mul(u64::from(out_w))
+        .saturating_mul(u64::from(out_h))
+        .saturating_add(MAX_TILE_PNG_BYTES as u64)
+}
+
+struct PreparedPhase1 {
+    _snapshot: TempSnapshotGuard,
+    guard: DatasetGuard,
+    profile: TargetProfileSpec,
+    max_preview_dim: u32,
+    tile_size: u32,
+    overlap: u32,
+    src_w: c_int,
+    src_h: c_int,
+    src_w_u32: u32,
+    src_h_u32: u32,
+    band_cnt: c_int,
+    selected_bands: Vec<usize>,
+    crs: String,
+    metric_crs: String,
+    geotransform: [f64; 6],
+    native_bounds: [f64; 4],
+    wgs84_bbox: [f64; 4],
+    native_gsd_m: f64,
+    override_applied: bool,
+    to_wgs84: ProjTransformer,
+    estimated_tile_count: usize,
+    confirm_required: bool,
+    init_ov_w: u32,
+    init_ov_h: u32,
+}
+
+fn prepare_phase1_validated(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
-) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+) -> Result<PreparedPhase1, NativeGisError> {
     reject_symlink_ancestors(
         &request.input_path,
         "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
     )?;
-    reject_symlink_ancestors(
-        &request.job_dir,
-        "UNSAFE_JOB_DIR: 拒绝写入符号链接路径下的任务目录",
+    if !request.job_dir.as_os_str().is_empty() {
+        reject_symlink_ancestors(
+            &request.job_dir,
+            "UNSAFE_JOB_DIR: 拒绝写入符号链接路径下的任务目录",
+        )?;
+    }
+
+    let has_ov_crs = request
+        .override_crs
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_ov_bounds = request.override_bounds.is_some();
+    if has_ov_crs != has_ov_bounds {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "INVALID_OVERRIDE: override_crs 与 override_bounds 必须成对提供",
+        ));
+    }
+    if let Some(ov_crs) = request
+        .override_crs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_override_crs_syntax(ov_crs)?;
+    }
+
+    let snapshot = stage_verified_source_snapshot(
+        &request.input_path,
+        request.expected_source_sha256.as_deref(),
     )?;
+    if request
+        .input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("png"))
+    {
+        const MAX_PNG_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+        let png_bytes = read_regular_file_bounded_nofollow(
+            &snapshot.path,
+            MAX_PNG_SOURCE_BYTES,
+            "PNG 源影像不可读取或超出校验上限",
+        )?;
+        validate_png_bytes_strict(&png_bytes).map_err(|reason| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("INVALID_RASTER_SOURCE: {reason}"),
+            )
+        })?;
+    }
+
     let profile = resolve_target_profile(&request.target_type);
     let max_preview_dim = request
         .max_preview_dim
@@ -2177,7 +2450,7 @@ pub fn prepare_geo_vector_job(
         .unwrap_or(profile.default_overlap)
         .min(tile_size / 2);
 
-    let guard = open_safe_geo_vector_source_dataset(runtime, &request.input_path)?;
+    let guard = open_safe_geo_vector_source_dataset(runtime, &snapshot.path)?;
     unsafe {
         let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
@@ -2306,115 +2579,142 @@ pub fn prepare_geo_vector_job(
             ));
         }
         let confirm_required = estimated_tile_count > AUTO_TILE_CAP && !request.confirm_tiles;
-        reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
-
-        if request
-            .input_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.trim().eq_ignore_ascii_case("png"))
-        {
-            const MAX_PNG_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-            let png_bytes = read_regular_file_bounded_nofollow(
-                &request.input_path,
-                MAX_PNG_SOURCE_BYTES,
-                "PNG 源影像不可读取或超出校验上限",
-            )?;
-            validate_png_bytes_strict(&png_bytes).map_err(|reason| {
-                NativeGisError::contract(
-                    NativeGisErrorCode::DemInvalidRaster,
-                    format!("INVALID_RASTER_SOURCE: {reason}"),
-                )
-            })?;
-        }
-
         let ov_scale = ((max_preview_dim as f64) / (src_w_u32.max(src_h_u32) as f64)).min(1.0);
         let init_ov_w = ((f64::from(src_w_u32) * ov_scale).round() as u32).max(1);
         let init_ov_h = ((f64::from(src_h_u32) * ov_scale).round() as u32).max(1);
 
-        // Zero-side-effect preflight: verify readable raster pixels and encode all PNG payloads
-        // BEFORE acquiring `.gv.lock` or creating `request.job_dir` on disk.
-        let (ov_channels, ov_valid) = read_window_bands_f64(
-            runtime,
-            guard.ds,
-            &selected_bands,
-            0,
-            0,
+        Ok(PreparedPhase1 {
+            _snapshot: snapshot,
+            guard,
+            profile,
+            max_preview_dim,
+            tile_size,
+            overlap,
             src_w,
             src_h,
-            init_ov_w as c_int,
-            init_ov_h as c_int,
-        )?;
-        let staged_payload = if confirm_required {
-            None
-        } else {
-            let valid_count = ov_valid.iter().filter(|&&ok| ok).count();
-            let valid_fraction = if ov_valid.is_empty() {
-                0.0
-            } else {
-                (valid_count as f64) / (ov_valid.len() as f64)
-            };
-            let stretch = compute_global_stretch(&ov_channels, &ov_valid);
-            let mut built_tiles = build_tile_grid(
-                src_w_u32,
-                src_h_u32,
-                tile_size,
-                overlap,
-                max_preview_dim,
-                &geotransform,
-                &to_wgs84,
+            src_w_u32,
+            src_h_u32,
+            band_cnt,
+            selected_bands,
+            crs,
+            metric_crs,
+            geotransform,
+            native_bounds,
+            wgs84_bbox,
+            native_gsd_m,
+            override_applied,
+            to_wgs84,
+            estimated_tile_count,
+            confirm_required,
+            init_ov_w,
+            init_ov_h,
+        })
+    }
+}
+
+/// Zero-side-effect semantic preflight for `geo_vector_prepare` before approval persistence.
+pub fn preflight_geo_vector_prepare(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorPrepareRequest,
+) -> Result<(), NativeGisError> {
+    let _phase1 = prepare_phase1_validated(runtime, request)?;
+    Ok(())
+}
+
+/// Prepare a georeferenced raster for multimodal VLM vector extraction.
+///
+/// - Enforces CRS + non-identity GeoTransform fail-closed (only accepts
+///   explicit `override_crs` + `override_bounds`).
+/// - Computes a single global 2%–98% stretch shared across `overview.png` and
+///   every overlapping tile PNG (eliminating per-tile radiometric drift).
+/// - Enforces `AUTO_TILE_CAP = 16` unless `confirm_tiles == true`.
+pub fn prepare_geo_vector_job(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorPrepareRequest,
+) -> Result<GeoVectorPrepareOutput, NativeGisError> {
+    let phase1 = prepare_phase1_validated(runtime, request)?;
+    unsafe {
+        // Zero-side-effect preflight: verify readable overview pixels and encode overview PNG
+        // BEFORE acquiring `.gv.lock` or creating `request.job_dir` on disk.
+        let staged_overview = {
+            let _ov_mem = GlobalMemoryBudgetReservation::try_reserve(
+                raster_op_mem_bytes(
+                    phase1.selected_bands.len(),
+                    phase1.init_ov_w,
+                    phase1.init_ov_h,
+                ),
+                SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
             )?;
-            let ov_rgba = render_channels_to_rgba(&ov_channels, &ov_valid, &stretch);
-            let (final_ov_w, final_ov_h, ov_png) =
-                encode_bounded_png(init_ov_w, init_ov_h, &ov_rgba, MAX_TILE_PNG_BYTES)?;
-            let mut encoded_tiles = Vec::with_capacity(built_tiles.len());
-            for tile in &mut built_tiles {
-                let (t_chans, t_valid) = read_window_bands_f64(
-                    runtime,
-                    guard.ds,
-                    &selected_bands,
-                    tile.x_offset as c_int,
-                    tile.y_offset as c_int,
-                    tile.width as c_int,
-                    tile.height as c_int,
-                    tile.preview_width as c_int,
-                    tile.preview_height as c_int,
+            let (ov_channels, ov_valid) = read_window_bands_f64(
+                runtime,
+                phase1.guard.ds,
+                &phase1.selected_bands,
+                0,
+                0,
+                phase1.src_w,
+                phase1.src_h,
+                phase1.init_ov_w as c_int,
+                phase1.init_ov_h as c_int,
+            )?;
+            if phase1.confirm_required {
+                None
+            } else {
+                let valid_count = ov_valid.iter().filter(|&&ok| ok).count();
+                let valid_fraction = if ov_valid.is_empty() {
+                    0.0
+                } else {
+                    (valid_count as f64) / (ov_valid.len() as f64)
+                };
+                let stretch = compute_global_stretch(&ov_channels, &ov_valid);
+                let built_tiles = build_tile_grid(
+                    phase1.src_w_u32,
+                    phase1.src_h_u32,
+                    phase1.tile_size,
+                    phase1.overlap,
+                    phase1.max_preview_dim,
+                    &phase1.geotransform,
+                    &phase1.to_wgs84,
                 )?;
-                let t_rgba = render_channels_to_rgba(&t_chans, &t_valid, &stretch);
-                let (actual_w, actual_h, t_png) = encode_bounded_png(
-                    tile.preview_width,
-                    tile.preview_height,
-                    &t_rgba,
+                let ov_rgba = render_channels_to_rgba(&ov_channels, &ov_valid, &stretch);
+                let (final_ov_w, final_ov_h, ov_png) = encode_bounded_png(
+                    phase1.init_ov_w,
+                    phase1.init_ov_h,
+                    &ov_rgba,
                     MAX_TILE_PNG_BYTES,
                 )?;
-                tile.preview_width = actual_w;
-                tile.preview_height = actual_h;
-                tile.sx = f64::from(tile.width) / f64::from(actual_w);
-                tile.sy = f64::from(tile.height) / f64::from(actual_h);
-                tile.png_rendered = true;
-                encoded_tiles.push((tile.tile_id.clone(), t_png));
+                Some((
+                    valid_fraction,
+                    stretch,
+                    built_tiles,
+                    final_ov_w,
+                    final_ov_h,
+                    ov_png,
+                ))
             }
-            Some((
-                valid_fraction,
-                stretch,
-                built_tiles,
-                final_ov_w,
-                final_ov_h,
-                ov_png,
-                encoded_tiles,
-            ))
         };
 
         let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
         reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
+        let job_dir_existed = request.job_dir.exists();
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 format!("无法创建任务目录: {e}"),
             )
         })?;
+        let cleanup_new_job_dir = |stage_opt: Option<&Path>| {
+            if let Some(stage_dir) = stage_opt {
+                if !is_symlink_path(stage_dir) {
+                    let _ = fs::remove_dir_all(stage_dir);
+                }
+            }
+            if !job_dir_existed && !is_symlink_path(&request.job_dir) {
+                let _ = fs::remove_dir_all(&request.job_dir);
+            }
+        };
         for guard_sub in ["outputs", "tiles", "overview.png"] {
             if is_symlink_path(&request.job_dir.join(guard_sub)) {
+                cleanup_new_job_dir(None);
                 return Err(NativeGisError::contract(
                     NativeGisErrorCode::DemInvalidRaster,
                     format!("UNSAFE_JOB_DIR: 拒绝访问符号链接 {guard_sub}"),
@@ -2423,6 +2723,7 @@ pub fn prepare_geo_vector_job(
         }
 
         let prepare_revision = next_prepare_revision();
+        let mut rev_stage_to_rollback: Option<PathBuf> = None;
         let (
             valid_pixel_fraction,
             global_stretch,
@@ -2433,48 +2734,81 @@ pub fn prepare_geo_vector_job(
             overview_png,
             overview_rel,
             tiles_rel,
-        ) = match staged_payload {
+        ) = match staged_overview {
             None => (
                 0.0,
                 Vec::new(),
                 Vec::new(),
-                estimated_tile_count,
-                init_ov_w,
-                init_ov_h,
+                phase1.estimated_tile_count,
+                phase1.init_ov_w,
+                phase1.init_ov_h,
                 None,
                 String::new(),
                 String::new(),
             ),
-            Some((
-                valid_fraction,
-                stretch,
-                built_tiles,
-                final_ov_w,
-                final_ov_h,
-                ov_png,
-                encoded_tiles,
-            )) => {
+            Some((valid_fraction, stretch, mut built_tiles, final_ov_w, final_ov_h, ov_png)) => {
                 let rev_stage_rel = format!("prepare_{prepare_revision}");
                 let rev_stage_dir = request.job_dir.join(&rev_stage_rel);
                 let ov_rel = format!("{rev_stage_rel}/overview.png");
                 let t_rel = format!("{rev_stage_rel}/tiles");
                 let tiles_dir = request.job_dir.join(&t_rel);
-                fs::create_dir_all(&tiles_dir).map_err(|e| {
-                    NativeGisError::contract(
+                if let Err(e) = fs::create_dir_all(&tiles_dir) {
+                    cleanup_new_job_dir(Some(&rev_stage_dir));
+                    return Err(NativeGisError::contract(
                         NativeGisErrorCode::DemInvalidRaster,
                         format!("无法创建瓦片暂存目录: {e}"),
-                    )
-                })?;
+                    ));
+                }
                 if let Err(err) = (|| -> Result<(), NativeGisError> {
                     write_file_atomic(&rev_stage_dir.join("overview.png"), &ov_png)?;
-                    for (tile_id, t_png) in &encoded_tiles {
-                        write_file_atomic(&tiles_dir.join(format!("{tile_id}.png")), t_png)?;
+                    // Stream each tile through bounded transient memory: render, encode, atomic-write,
+                    // then release buffers before moving to the next tile.
+                    for tile in &mut built_tiles {
+                        let _tile_mem = GlobalMemoryBudgetReservation::try_reserve(
+                            raster_op_mem_bytes(
+                                phase1.selected_bands.len(),
+                                tile.preview_width,
+                                tile.preview_height,
+                            ),
+                            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+                        )?;
+                        let (t_chans, t_valid) = read_window_bands_f64(
+                            runtime,
+                            phase1.guard.ds,
+                            &phase1.selected_bands,
+                            tile.x_offset as c_int,
+                            tile.y_offset as c_int,
+                            tile.width as c_int,
+                            tile.height as c_int,
+                            tile.preview_width as c_int,
+                            tile.preview_height as c_int,
+                        )?;
+                        let t_rgba = render_channels_to_rgba(&t_chans, &t_valid, &stretch);
+                        drop(t_chans);
+                        drop(t_valid);
+                        let (actual_w, actual_h, t_png) = encode_bounded_png(
+                            tile.preview_width,
+                            tile.preview_height,
+                            &t_rgba,
+                            MAX_TILE_PNG_BYTES,
+                        )?;
+                        drop(t_rgba);
+                        tile.preview_width = actual_w;
+                        tile.preview_height = actual_h;
+                        tile.sx = f64::from(tile.width) / f64::from(actual_w);
+                        tile.sy = f64::from(tile.height) / f64::from(actual_h);
+                        tile.png_rendered = true;
+                        write_file_atomic(
+                            &tiles_dir.join(format!("{}.png", tile.tile_id)),
+                            &t_png,
+                        )?;
                     }
                     Ok(())
                 })() {
-                    let _ = fs::remove_dir_all(&rev_stage_dir);
+                    cleanup_new_job_dir(Some(&rev_stage_dir));
                     return Err(err);
                 }
+                rev_stage_to_rollback = Some(rev_stage_dir);
                 let built_count = built_tiles.len();
                 (
                     valid_fraction,
@@ -2490,33 +2824,39 @@ pub fn prepare_geo_vector_job(
             }
         };
 
-        let source_fingerprint = compute_raster_source_fingerprint(
-            &request.input_path,
-            src_w_u32,
-            src_h_u32,
-            band_cnt as u32,
-        )?;
-        let overview_sx = f64::from(src_w_u32) / f64::from(overview_w);
-        let overview_sy = f64::from(src_h_u32) / f64::from(overview_h);
-        let effective_preview_gsd_m = native_gsd_m * overview_sx.max(overview_sy);
+        let source_fingerprint = match compute_raster_source_fingerprint(
+            &phase1._snapshot.path,
+            phase1.src_w_u32,
+            phase1.src_h_u32,
+            phase1.band_cnt as u32,
+        ) {
+            Ok(fp) => fp,
+            Err(err) => {
+                cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+                return Err(err);
+            }
+        };
+        let overview_sx = f64::from(phase1.src_w_u32) / f64::from(overview_w);
+        let overview_sy = f64::from(phase1.src_h_u32) / f64::from(overview_h);
+        let effective_preview_gsd_m = phase1.native_gsd_m * overview_sx.max(overview_sy);
         let meta = GeoVectorJobMeta {
             job_id: request.job_id.clone(),
             prepare_revision: prepare_revision.clone(),
             source_raster_path: request.input_path.to_string_lossy().into_owned(),
             source_fingerprint,
-            target_profile: profile,
-            width: src_w_u32,
-            height: src_h_u32,
-            band_count: band_cnt as u32,
-            selected_bands,
-            crs_label: short_crs_label(&crs),
-            crs,
-            metric_crs_label: short_crs_label(&metric_crs),
-            metric_crs,
-            geotransform,
-            native_bounds,
-            wgs84_bbox,
-            native_gsd_m,
+            target_profile: phase1.profile,
+            width: phase1.src_w_u32,
+            height: phase1.src_h_u32,
+            band_count: phase1.band_cnt as u32,
+            selected_bands: phase1.selected_bands,
+            crs_label: short_crs_label(&phase1.crs),
+            crs: phase1.crs,
+            metric_crs_label: short_crs_label(&phase1.metric_crs),
+            metric_crs: phase1.metric_crs,
+            geotransform: phase1.geotransform,
+            native_bounds: phase1.native_bounds,
+            wgs84_bbox: phase1.wgs84_bbox,
+            native_gsd_m: phase1.native_gsd_m,
             effective_preview_gsd_m,
             valid_pixel_fraction,
             global_stretch,
@@ -2524,25 +2864,32 @@ pub fn prepare_geo_vector_job(
             overview_height: overview_h,
             overview_sx,
             overview_sy,
-            tile_size,
-            overlap,
+            tile_size: phase1.tile_size,
+            overlap: phase1.overlap,
             tile_count,
             auto_tile_cap: AUTO_TILE_CAP,
-            confirm_required,
-            override_applied,
+            confirm_required: phase1.confirm_required,
+            override_applied: phase1.override_applied,
             overview_rel,
             tiles_rel,
             tiles,
         };
-        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("序列化任务元数据失败: {e}"),
-            )
-        })?;
+        let meta_bytes = match serde_json::to_vec_pretty(&meta) {
+            Ok(b) => b,
+            Err(e) => {
+                cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("序列化任务元数据失败: {e}"),
+                ));
+            }
+        };
         // Commit job_meta.json atomically BEFORE pruning prior outputs/tiles/revisions so a
-        // failed prepare never destroys previous valid artifacts.
-        write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes)?;
+        // failed prepare never destroys previous valid artifacts, and rolls back our staged dir.
+        if let Err(err) = write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes) {
+            cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+            return Err(err);
+        }
 
         let outputs_dir_to_purge = request.job_dir.join("outputs");
         if outputs_dir_to_purge.exists() && !is_symlink_path(&outputs_dir_to_purge) {
@@ -4210,6 +4557,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .unwrap_err();
         assert_eq!(err.code(), NativeGisErrorCode::DemCrsMissing);
@@ -4228,6 +4576,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: Some("EPSG:4326".into()),
                 override_bounds: Some([117.10, 31.80, 117.11, 31.81]),
+                expected_source_sha256: None,
             })
             .expect("explicit override succeeds");
         assert!(ok.meta.override_applied);
@@ -4265,6 +4614,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("preflight returns confirm_required");
         assert!(preflight.meta.confirm_required);
@@ -4346,6 +4696,7 @@ mod tests {
                 confirm_tiles: true,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("confirmed job renders tiles");
         assert!(!confirmed.meta.confirm_required);
@@ -4428,6 +4779,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("prepare geographic raster");
         assert_eq!(prep.meta.metric_crs, "EPSG:32650");
@@ -4863,6 +5215,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect_err("VRT must fail closed");
         assert!(vrt_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
@@ -4886,6 +5239,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect_err("renamed VRT .tif must fail closed");
         assert!(dis_err.to_string().contains("SSRF_REJECTED_VRT_SOURCE"));
@@ -4929,6 +5283,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("prepare with overview.tmp symlink succeeds safely via unique atomic temp");
         assert_eq!(fs::read(&canary).unwrap(), b"CANARY-UNTOUCHED");
@@ -4992,6 +5347,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("re-prepare with same job_id succeeds");
         assert_ne!(prep_a.meta.prepare_revision, prep_b.meta.prepare_revision);
@@ -5032,6 +5388,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("confirm_required succeeds without allocating tile grid");
         assert!(confirm_out.meta.confirm_required);
@@ -5066,6 +5423,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect_err("grid > MAX_TOTAL_TILES must reject pre-allocation");
         assert!(huge_err.to_string().contains("TILE_GRID_LIMIT_EXCEEDED"));
@@ -5095,6 +5453,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("prepare A ok");
         let wrong_rev_err = engine
@@ -5165,6 +5524,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .is_err());
         assert!(job_dir.join("outputs/current.json").is_file());
@@ -5233,6 +5593,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: None,
                 override_bounds: None,
+                expected_source_sha256: None,
             })
             .expect("prepare C ok");
         // Overwrite tif_c with valid raster tif_d (same dimensions, different pixels/fingerprint)
@@ -5324,6 +5685,7 @@ mod tests {
                     confirm_tiles: false,
                     override_crs: None,
                     override_bounds: None,
+                    expected_source_sha256: None,
                 })
                 .expect_err("symlinked ancestor on source raster must fail");
             assert!(
@@ -5347,6 +5709,7 @@ mod tests {
                     confirm_tiles: false,
                     override_crs: None,
                     override_bounds: None,
+                    expected_source_sha256: None,
                 })
                 .expect_err("symlinked ancestor on job_dir must fail");
             assert!(
@@ -5371,6 +5734,7 @@ mod tests {
                     confirm_tiles: false,
                     override_crs: None,
                     override_bounds: None,
+                    expected_source_sha256: None,
                 })
                 .unwrap();
             let probe_lock = dir.join(".job_lock_probe.gv.lock");
@@ -5827,6 +6191,7 @@ mod tests {
                 confirm_tiles: false,
                 override_crs: Some("EPSG:4326".to_owned()),
                 override_bounds: Some([117.0, 31.0, 117.1, 31.1]),
+                expected_source_sha256: None,
             })
             .expect_err("truncated 59-byte PNG MUST fail in prepare_geo_vector_job");
         assert!(
@@ -5841,6 +6206,88 @@ mod tests {
             !lock_file.exists(),
             "rejected prepare_geo_vector_job must not create .gv.lock"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires INSAR_GIS_RUNTIME_ROOT"]
+    fn r9_prepare_sha256_mismatch_and_preflight_zero_side_effects() {
+        let dir = temp_dir("r9_sha_and_preflight");
+        let engine = test_engine();
+
+        // 1. Valid 4x4 RGBA PNG (unreferenced)
+        let (_ov_w, _ov_h, valid_png) =
+            encode_bounded_png(4, 4, &[255u8; 4 * 4 * 4], 65536).unwrap();
+        let png_path = dir.join("unreferenced.png");
+        fs::write(&png_path, &valid_png).unwrap();
+
+        let job_id = "job_r9_zero";
+        let job_dir = dir.join(job_id);
+        let lock_file = dir.join(format!(".{job_id}.gv.lock"));
+
+        // 2. Preflight rejects unreferenced PNG without overrides AND invalid override_crs with zero disk side effects
+        let err_no_crs = engine
+            .preflight_geo_vector_prepare(&GeoVectorPrepareRequest {
+                input_path: png_path.clone(),
+                job_dir: PathBuf::new(),
+                job_id: String::new(),
+                target_type: "buildings".to_owned(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+                expected_source_sha256: None,
+            })
+            .expect_err("unreferenced PNG without overrides must fail preflight");
+        assert!(err_no_crs.to_string().contains("缺少有效坐标系"));
+
+        let err_bad_crs = engine
+            .preflight_geo_vector_prepare(&GeoVectorPrepareRequest {
+                input_path: png_path.clone(),
+                job_dir: PathBuf::new(),
+                job_id: String::new(),
+                target_type: "buildings".to_owned(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: Some("NOT_A_CRS".to_owned()),
+                override_bounds: Some([117.0, 31.0, 117.1, 31.1]),
+                expected_source_sha256: None,
+            })
+            .expect_err("NOT_A_CRS must fail preflight");
+        assert!(err_bad_crs.to_string().contains("INVALID_OVERRIDE_CRS"));
+
+        // 3. expected_source_sha256 mismatch inside prepare_geo_vector_job must fail closed with zero lock/job_dir
+        let err_sha = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: png_path,
+                job_dir: job_dir.clone(),
+                job_id: job_id.to_owned(),
+                target_type: "buildings".to_owned(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: Some("EPSG:4326".to_owned()),
+                override_bounds: Some([117.0, 31.0, 117.1, 31.1]),
+                expected_source_sha256: Some("0".repeat(64)),
+            })
+            .expect_err("sha256 mismatch must fail closed inside prepare_geo_vector_job");
+        assert!(
+            err_sha
+                .to_string()
+                .contains("GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL"),
+            "unexpected sha err: {err_sha}"
+        );
+        assert!(!job_dir.exists(), "sha mismatch must create no job_dir");
+        assert!(!lock_file.exists(), "sha mismatch must create no .gv.lock");
 
         let _ = fs::remove_dir_all(&dir);
     }

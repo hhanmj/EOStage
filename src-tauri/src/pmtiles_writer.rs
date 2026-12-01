@@ -144,6 +144,14 @@ fn open_existing_regular_nofollow(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
     let f = opts
         .open(path)
         .map_err(|e| format!("{err_tag}_OPEN_FAILED: {e}"))?;
@@ -158,9 +166,10 @@ fn open_existing_regular_nofollow(
 
 struct PmTilesTargetLockGuard {
     in_proc_key: PathBuf,
+    #[cfg(not(unix))]
     lock_path: PathBuf,
     #[cfg(unix)]
-    anchored_lock: Option<(Arc<std::os::unix::io::OwnedFd>, OsString)>,
+    anchored_lock: Option<(Arc<std::os::unix::io::OwnedFd>, OsString, (u64, u64))>,
     _lock_file: fs::File,
 }
 
@@ -187,52 +196,113 @@ impl PmTilesTargetLockGuard {
             }
         }
         let lock_path = append_path_suffix(output_path, ".pmtiles.lock");
-        #[cfg(unix)]
-        let anchored_lock = lock_path.parent().and_then(|parent| {
-            let p = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            let fname = lock_path.file_name()?.to_os_string();
-            let fd = crate::geodata_tools::open_dir_anchored_nofollow_pub(p, false, "PMTILES_LOCK")
-                .ok()?;
-            Some((Arc::new(fd), fname))
-        });
-        let open_res = (|| -> Result<fs::File, String> {
-            crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
-            let mut opts = fs::OpenOptions::new();
-            opts.create(true).read(true).write(true);
+        struct AcquiredLock {
+            lock_file: fs::File,
+            #[cfg(unix)]
+            anchored_lock: Option<(Arc<std::os::unix::io::OwnedFd>, OsString, (u64, u64))>,
+        }
+        let open_res = (|| -> Result<AcquiredLock, String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            let f = opts
-                .open(&lock_path)
-                .map_err(|e| format!("PMTILES_LOCK_OPEN_FAILED: {e}"))?;
-            let meta = f
-                .metadata()
-                .map_err(|e| format!("PMTILES_LOCK_STAT_FAILED: {e}"))?;
-            if !meta.file_type().is_file() {
-                return Err("PMTILES_LOCK: lock path is not a regular file".to_owned());
-            }
-            f.try_lock().map_err(|e| {
-                if matches!(e, fs::TryLockError::WouldBlock) {
-                    "PMTILES_CONCURRENT_WRITE_LOCKED: 同一 PMTiles 归档已被其他进程锁定，已拒绝并发覆盖".to_owned()
-                } else {
-                    format!("PMTILES_LOCK_FAILED: {e}")
+                use std::os::unix::io::AsRawFd;
+                let parent = lock_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let fname = lock_path
+                    .file_name()
+                    .ok_or_else(|| "PMTILES_LOCK: INVALID_LOCK_FILENAME".to_owned())?
+                    .to_os_string();
+                let dir_fd = Arc::new(crate::geodata_tools::open_dir_anchored_nofollow_pub(
+                    parent,
+                    false,
+                    "PMTILES_LOCK",
+                )?);
+                for _attempt in 0..8 {
+                    crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.create(true).read(true).write(true);
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                    let f = opts
+                        .open(&lock_path)
+                        .map_err(|e| format!("PMTILES_LOCK_OPEN_FAILED: {e}"))?;
+                    let meta = f
+                        .metadata()
+                        .map_err(|e| format!("PMTILES_LOCK_STAT_FAILED: {e}"))?;
+                    if !meta.file_type().is_file() {
+                        return Err("PMTILES_LOCK: lock path is not a regular file".to_owned());
+                    }
+                    f.try_lock().map_err(|e| {
+                        if matches!(e, fs::TryLockError::WouldBlock) {
+                            "PMTILES_CONCURRENT_WRITE_LOCKED: 同一 PMTiles 归档已被其他进程锁定，已拒绝并发覆盖".to_owned()
+                        } else {
+                            format!("PMTILES_LOCK_FAILED: {e}")
+                        }
+                    })?;
+                    let Some(fd_dev_ino) = crate::geodata_tools::file_dev_ino(&f) else {
+                        return Err(
+                            "PMTILES_LOCK_STAT_FAILED: unable to stat locked file".to_owned()
+                        );
+                    };
+                    let path_dev_ino = crate::geodata_tools::fstatat_dev_ino_nofollow_pub(
+                        dir_fd.as_raw_fd(),
+                        &fname,
+                    )
+                    .map_err(|e| format!("PMTILES_LOCK_STAT_FAILED: {e}"))?;
+                    if path_dev_ino == Some(fd_dev_ino) {
+                        return Ok(AcquiredLock {
+                            lock_file: f,
+                            anchored_lock: Some((dir_fd, fname, fd_dev_ino)),
+                        });
+                    }
+                    drop(f);
                 }
-            })?;
-            Ok(f)
+                Err(
+                    "PMTILES_CONCURRENT_WRITE_LOCKED: 锁文件在竞争中被替换，已拒绝并发覆盖"
+                        .to_owned(),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
+                let mut opts = fs::OpenOptions::new();
+                opts.create(true).read(true).write(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_SHARE_READ: u32 = 0x0000_0001;
+                    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+                    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+                    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+                }
+                let f = opts
+                    .open(&lock_path)
+                    .map_err(|e| format!("PMTILES_LOCK_OPEN_FAILED: {e}"))?;
+                let meta = f
+                    .metadata()
+                    .map_err(|e| format!("PMTILES_LOCK_STAT_FAILED: {e}"))?;
+                if !meta.file_type().is_file() {
+                    return Err("PMTILES_LOCK: lock path is not a regular file".to_owned());
+                }
+                f.try_lock().map_err(|e| {
+                    if matches!(e, fs::TryLockError::WouldBlock) {
+                        "PMTILES_CONCURRENT_WRITE_LOCKED: 同一 PMTiles 归档已被其他进程锁定，已拒绝并发覆盖".to_owned()
+                    } else {
+                        format!("PMTILES_LOCK_FAILED: {e}")
+                    }
+                })?;
+                Ok(AcquiredLock { lock_file: f })
+            }
         })();
         match open_res {
-            Ok(lock_file) => Ok(Self {
+            Ok(acq) => Ok(Self {
                 in_proc_key,
-                lock_path,
                 #[cfg(unix)]
-                anchored_lock,
-                _lock_file: lock_file,
+                anchored_lock: acq.anchored_lock,
+                #[cfg(not(unix))]
+                lock_path,
+                _lock_file: acq.lock_file,
             }),
             Err(err) => {
                 if let Ok(mut set) = active.lock() {
@@ -247,15 +317,20 @@ impl PmTilesTargetLockGuard {
 impl Drop for PmTilesTargetLockGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some((ref dir_fd, ref fname)) = self.anchored_lock {
+        if let Some((ref dir_fd, ref fname, locked_dev_ino)) = self.anchored_lock {
             use std::os::unix::io::AsRawFd;
-            let _ = crate::geodata_tools::unlinkat_anchored_pub(dir_fd.as_raw_fd(), fname);
+            if let Ok(Some(cur_dev_ino)) =
+                crate::geodata_tools::fstatat_dev_ino_nofollow_pub(dir_fd.as_raw_fd(), fname)
+            {
+                if cur_dev_ino == locked_dev_ino {
+                    let _ = crate::geodata_tools::unlinkat_anchored_pub(dir_fd.as_raw_fd(), fname);
+                }
+            }
         }
         #[cfg(not(unix))]
         {
             let _ = fs::remove_file(&self.lock_path);
         }
-        let _ = &self.lock_path;
         static_remove_active_pmtiles_target(&self.in_proc_key);
     }
 }
@@ -976,12 +1051,15 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     blob_guard.remove_now();
     invalidate_local_pmtiles_cache(output_path);
     let (_part_handle, expected_dev_ino) = part_dev_ino;
+    #[cfg(not(unix))]
+    drop(_part_handle);
     crate::geodata_tools::atomic_replace_verified_file(
         &part_path,
         output_path,
         expected_dev_ino,
         "PMTILES_RENAME",
     )?;
+    #[cfg(unix)]
     drop(_part_handle);
     part_guard.disarm();
 
@@ -1283,7 +1361,9 @@ fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
 
 pub struct PmTilesStreamingSession {
     output_path: PathBuf,
+    #[cfg(not(unix))]
     blobs_path: PathBuf,
+    #[cfg(not(unix))]
     ckpt_path: PathBuf,
     #[cfg(unix)]
     parent_dir_fd: Arc<std::os::unix::io::OwnedFd>,
@@ -1644,7 +1724,9 @@ impl PmTilesStreamingSession {
         let resumed_count = completed_tiles.len();
         Ok(Self {
             output_path: output_path.to_path_buf(),
+            #[cfg(not(unix))]
             blobs_path,
+            #[cfg(not(unix))]
             ckpt_path,
             #[cfg(unix)]
             parent_dir_fd,
@@ -1975,14 +2057,18 @@ impl PmTilesStreamingSession {
             (inner, dev_ino)
         };
 
+        drop(blob_file);
         invalidate_local_pmtiles_cache(&self.output_path);
         let (_part_handle, expected_dev_ino) = part_dev_ino;
+        #[cfg(not(unix))]
+        drop(_part_handle);
         crate::geodata_tools::atomic_replace_verified_file(
             &part_path,
             &self.output_path,
             expected_dev_ino,
             "PMTILES_RENAME",
         )?;
+        #[cfg(unix)]
         drop(_part_handle);
         part_guard.disarm();
         self.cleanup_scratch_files_anchored();
@@ -3496,6 +3582,35 @@ mod tests {
                 b"KEEP_VICTIM_CKPT",
                 "abort_and_cleanup_scratch must never delete .ckpt.jsonl via swapped symlink parent"
             );
+        }
+
+        // 6. Unix lockfile unlink-inode race: unlink by Drop only removes the exact locked inode
+        #[cfg(unix)]
+        {
+            let race_dir = dir.join("lock_inode_race");
+            fs::create_dir_all(&race_dir).unwrap();
+            let target = race_dir.join("out.pmtiles");
+            let lock_path = race_dir.join("out.pmtiles.pmtiles.lock");
+            let guard = PmTilesTargetLockGuard::acquire(&target).unwrap();
+            assert!(lock_path.exists());
+            // Another opener attempting lock while guard holds flock sees Contended (or Cannot acquire)
+            let Err(err) = PmTilesTargetLockGuard::acquire(&target) else {
+                panic!("contended lockfile must fail immediately");
+            };
+            assert!(
+                err.contains("PMTILES_CONCURRENT_WRITE_LOCKED"),
+                "unexpected lock error: {err}"
+            );
+            // If path was replaced underneath by an external inode while guard ran, Drop must NOT unlink new inode
+            let replacement = race_dir.join("replacement.lock");
+            fs::write(&replacement, b"NEW_INODE").unwrap();
+            fs::rename(&replacement, &lock_path).unwrap();
+            drop(guard);
+            assert!(
+                lock_path.exists(),
+                "PmTilesTargetLockGuard::drop must NOT unlink replacement inode when dev/ino changed"
+            );
+            let _ = fs::remove_file(&lock_path);
         }
 
         let _ = fs::remove_dir_all(&dir);
