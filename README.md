@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/eostage-logo-dark.svg" />
-  <img src="docs/assets/eostage-logo-light.svg" alt="EOStage" width="300" />
+  <img src="docs/assets/eostage-logo-light.svg" alt="EOStage" width="280" />
 </picture>
 
 <p>

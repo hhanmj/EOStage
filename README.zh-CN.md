@@ -2,12 +2,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/eostage-logo-dark.svg" />
-  <img src="docs/assets/eostage-logo-light.svg" alt="EOStage" width="300" />
+  <img src="docs/assets/eostage-logo-light.svg" alt="EOStage" width="280" />
 </picture>
 
 <p>
-  <strong>全球地球观测数据，安放于一张地图。</strong><br />
-  用 Rust 与 Tauri 构建的原生桌面工作台：一张地图查全球卫星影像，画个框按需裁剪并断点续传，还有陪你找数据、做分析的 GeoAgent。免费且开源。
+  <strong>全球地球观测数据，汇聚于同一张地图。</strong><br />
+  基于 Rust 与 Tauri 打造的免费开源原生桌面工作台——集全球多源影像检索、空间裁剪、断点续传与 GeoAgent 智能分析于一体。
 </p>
 
 <p>
