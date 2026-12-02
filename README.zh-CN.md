@@ -45,7 +45,7 @@
 </p>
 
 > [!NOTE]
-> EOStage 目前处于 **Beta** 阶段，仍在快速演进。如果遇到问题或有想接入的新数据源，欢迎随时提交 [GitHub Issue](https://github.com/hhanmj/EOStage/issues)。
+> EOStage 目前处于 **Beta** 阶段，仍在快速迭代中。如果遇到问题或有想接入的新数据源，欢迎随时提交 [GitHub Issue](https://github.com/hhanmj/EOStage/issues)。
 
 ## 为什么用 EOStage
 
