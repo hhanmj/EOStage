@@ -464,7 +464,7 @@ test("6. AccountsSettingsTab (#account-card-gee) opens portal cleanly with or wi
       fireEvent.click(portalBtn);
     });
     assert.equal(openedUrls.length, 1);
-    assert.equal(openedUrls[0].url, "https://code.earthengine.google.com/");
+    assert.equal(openedUrls[0].url, "https://console.cloud.google.com/earth-engine/configuration");
     assert.equal(openedUrls[0].target, "_blank");
     assert.equal(openedUrls[0].features, "noopener,noreferrer");
 
@@ -485,7 +485,7 @@ test("6. AccountsSettingsTab (#account-card-gee) opens portal cleanly with or wi
       fireEvent.click(portalBtn);
     });
     await settle(20);
-    assert.deepEqual(bridgeOpened, ["https://code.earthengine.google.com/"]);
+    assert.deepEqual(bridgeOpened, ["https://console.cloud.google.com/earth-engine/configuration"]);
     assert.equal(openedUrls.length, 1);
 
     // (c) Real click flow on production #account-card-gee to expand, fill Project ID + JSON, save, and verify

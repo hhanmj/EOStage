@@ -189,7 +189,7 @@ export const settings: Messages["settings"] = {
     credentialUnsupported: "この環境では認証情報管理を利用できません", collapse: "折りたたむ",
     configure: "設定", manage: "管理", clear: "クリア", savingProgress: "保存中…",
     developmentFixture: "開発用デモデータ", statusUnavailable: "アカウントの状態を取得できません",
-    gacosTitle: "GACOS 大気補正", notificationEmail: "通知メールアドレス",
+    gacosTitle: "GACOS 大気補正", tiandituTitle: "天地図（Tianditu）", notificationEmail: "通知メールアドレス",
     gacosNotificationEmail: "GACOS 通知メールアドレス",
   },
   channels: {

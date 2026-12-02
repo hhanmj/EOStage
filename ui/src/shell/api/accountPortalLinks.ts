@@ -18,7 +18,8 @@ export type AccountPortalTarget =
   | "gee"
   | "gee_project_id"
   | "gee_service_account"
-  | "gee_oauth_token";
+  | "gee_oauth_token"
+  | "tianditu";
 
 export interface AccountPortalLinkSpec {
   target: AccountPortalTarget;
@@ -48,7 +49,7 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
   },
   earthdata: {
     target: "earthdata",
-    url: "https://urs.earthdata.nasa.gov/",
+    url: "https://urs.earthdata.nasa.gov/profile",
     get label() {
       return t("accounts.portalLinks.earthdata");
     },
@@ -86,7 +87,7 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
   },
   usgs_m2m: {
     target: "usgs_m2m",
-    url: "https://ers.cr.usgs.gov/",
+    url: "https://ers.cr.usgs.gov/profile",
     get label() {
       return t("accounts.portalLinks.usgs");
     },
@@ -124,7 +125,7 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
   },
   opentopography: {
     target: "opentopography",
-    url: "https://portal.opentopography.org/newUser",
+    url: "https://portal.opentopography.org/requestService?service=api",
     get label() {
       return t("accounts.portalLinks.opentopography");
     },
@@ -141,7 +142,7 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
   },
   gee: {
     target: "gee",
-    url: "https://code.earthengine.google.com/",
+    url: "https://console.cloud.google.com/earth-engine/configuration",
     get label() {
       return t("accounts.portalLinks.gee");
     },
@@ -174,6 +175,13 @@ export const ACCOUNT_PORTAL_LINKS: Readonly<Record<AccountPortalTarget, AccountP
     },
     get shortLabel() {
       return t("accounts.portalLinks.geeOauthTokenShort");
+    },
+  },
+  tianditu: {
+    target: "tianditu",
+    url: "https://console.tianditu.gov.cn/api/key",
+    get label() {
+      return t("accounts.portalLinks.tianditu");
     },
   },
 };

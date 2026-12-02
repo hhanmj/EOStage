@@ -38,7 +38,8 @@ export function AccountPortalLinkButton({
   const displayText = shortLabel ?? spec.shortLabel ?? label;
   const portalUrl = spec.url;
 
-  async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
+  async function handleClick(event: React.MouseEvent<HTMLAnchorElement>) {
+    event.preventDefault();
     event.stopPropagation();
     try {
       const result = await openExternalUrl(portalUrl);
@@ -51,8 +52,10 @@ export function AccountPortalLinkButton({
   }
 
   return (
-    <button
-      type="button"
+    <a
+      href={portalUrl}
+      target="_blank"
+      rel="noopener noreferrer"
       data-testid={testId ?? `account-portal-link-${spec.target}`}
       aria-label={label}
       title={`${label} (${spec.url})`}
@@ -69,6 +72,6 @@ export function AccountPortalLinkButton({
       ) : (
         <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       )}
-    </button>
+    </a>
   );
 }

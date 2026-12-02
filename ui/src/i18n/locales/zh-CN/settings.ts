@@ -229,6 +229,7 @@ export const settings = {
     developmentFixture: "开发演示数据",
     statusUnavailable: "账号状态不可用",
     gacosTitle: "GACOS 大气改正",
+    tiandituTitle: "天地图（Tianditu）",
     notificationEmail: "通知邮箱",
     gacosNotificationEmail: "GACOS 通知邮箱",
   },

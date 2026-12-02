@@ -40,7 +40,7 @@ test.afterEach(() => {
   clearTestDesktopShellBridge();
 });
 
-test("AccountsSettingsTab and provider credential fields expose transparent-background portal icon buttons that open official URLs", async () => {
+test("AccountsSettingsTab unifies registration/token/key portal arrows as semantic links next to channel titles (except GACOS)", async () => {
   const fixture = createAccountSettingsFixture();
   registerTestDesktopShellBridge(fixture.bridge);
 
@@ -53,7 +53,7 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
     />,
   );
 
-  // Every card header has a clickable portal icon button (with svg arrow) and transparent background
+  // Every card header has a semantic <a> portal link (with svg arrow) and transparent background
   for (const target of [
     "cdse",
     "earthdata",
@@ -63,14 +63,17 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
     "mpc",
     "opentopography",
     "gee",
+    "tianditu",
   ]) {
-    const btn = view.getByTestId(`account-portal-link-${target}`);
-    assert.ok(btn.className.includes("bg-transparent"), `Expected bg-transparent on ${target}`);
-    assert.ok(!btn.className.includes("bg-sp-accent"), `Must not use blue fill on ${target}`);
-    assert.ok(btn.querySelector("svg"), `Header link ${target} should keep arrow icon`);
+    const link = view.getByTestId(`account-portal-link-${target}`);
+    assert.equal(link.tagName, "A", `Expected anchor hyperlink on ${target}`);
+    assert.ok((link.getAttribute("href") || "").startsWith("http"), `Expected http/https href on ${target}`);
+    assert.ok(link.className.includes("bg-transparent"), `Expected bg-transparent on ${target}`);
+    assert.ok(!link.className.includes("bg-sp-accent"), `Must not use blue fill on ${target}`);
+    assert.ok(link.querySelector("svg"), `Header link ${target} should keep arrow icon`);
   }
 
-  // Expand USGS, Earthdata, OpenTopography, and GEE cards directly inside AccountsSettingsTab
+  // Expand USGS, Earthdata, OpenTopography, GEE, and Tianditu cards inside AccountsSettingsTab
   const usgsCard = view.container.querySelector("#account-card-usgs_m2m") as HTMLElement;
   fireEvent.click(usgsCard.querySelector("button.cred-action-btn") as HTMLButtonElement);
 
@@ -81,37 +84,42 @@ test("AccountsSettingsTab and provider credential fields expose transparent-back
   fireEvent.click(otgCard.querySelector("button.cred-action-btn") as HTMLButtonElement);
 
   fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
 
-  const usgsTokenBtn = view.getByTestId("account-portal-link-usgs_token");
-  const earthdataTokenBtn = view.getByTestId("account-portal-link-earthdata_token");
-  const otgKeyBtn = view.getByTestId("account-portal-link-opentopography_key");
-  const geeProjectBtn = view.getByTestId("account-portal-link-gee_project_id");
-  const geeSaBtn = view.getByTestId("account-portal-link-gee_service_account");
-  for (const innerBtn of [usgsTokenBtn, earthdataTokenBtn, otgKeyBtn, geeProjectBtn, geeSaBtn]) {
-    assert.ok(innerBtn.className.includes("bg-transparent"));
-    assert.equal(innerBtn.querySelector("svg"), null, "Secondary field link must render text without duplicate arrow icon");
-    assert.ok((innerBtn.textContent || "").trim().length > 0);
+  // Secondary inline registration/token/key links must not duplicate inside expanded forms
+  for (const removedInnerTarget of [
+    "usgs_token",
+    "earthdata_token",
+    "opentopography_key",
+    "gee_project_id",
+    "gee_service_account",
+    "gee_oauth_token",
+  ]) {
+    assert.equal(
+      view.queryByTestId(`account-portal-link-${removedInnerTarget}`),
+      null,
+      `Expected secondary inline link ${removedInnerTarget} to be unified into the header arrow`,
+    );
   }
+  const tiandituCard = view.container.querySelector("#account-card-tianditu") as HTMLElement;
+  assert.equal(tiandituCard.querySelectorAll("a").length, 1, "Tianditu card should only render its unified header hyperlink");
 
-  fireEvent.click(usgsTokenBtn);
-  fireEvent.click(otgKeyBtn);
-  fireEvent.click(geeProjectBtn);
-  fireEvent.click(geeSaBtn);
-
-  // Switch GEE credential mode to OAuth Token and verify oauth link updates dynamically without arrow icon
-  fireEvent.click(view.getByTestId("gee-auth-mode-oauth"));
-  const geeOauthBtn = view.getByTestId("account-portal-link-gee_oauth_token");
-  assert.ok(geeOauthBtn.className.includes("bg-transparent"));
-  assert.equal(geeOauthBtn.querySelector("svg"), null);
-  fireEvent.click(geeOauthBtn);
+  // Header arrows click-through to each channel's registration / token / API key destination (GACOS remains homepage)
+  fireEvent.click(view.getByTestId("account-portal-link-usgs_m2m"));
+  fireEvent.click(view.getByTestId("account-portal-link-earthdata"));
+  fireEvent.click(view.getByTestId("account-portal-link-opentopography"));
+  fireEvent.click(view.getByTestId("account-portal-link-gee"));
+  fireEvent.click(view.getByTestId("account-portal-link-tianditu"));
+  fireEvent.click(view.getByTestId("account-portal-link-gacos"));
 
   await waitFor(() => {
     assert.deepEqual(fixture.state.opened, [
       "https://ers.cr.usgs.gov/profile",
+      "https://urs.earthdata.nasa.gov/profile",
       "https://portal.opentopography.org/requestService?service=api",
       "https://console.cloud.google.com/earth-engine/configuration",
-      "https://console.cloud.google.com/iam-admin/serviceaccounts",
-      "https://developers.google.com/earth-engine/guides/auth",
+      "https://console.tianditu.gov.cn/api/key",
+      "http://www.gacos.net/",
     ]);
   });
 });

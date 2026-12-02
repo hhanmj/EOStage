@@ -28,6 +28,7 @@ test("all account portal targets expose approved HTTP/HTTPS URLs and localize dy
     "gee_project_id",
     "gee_service_account",
     "gee_oauth_token",
+    "tianditu",
   ];
 
   assert.deepEqual(Object.keys(ACCOUNT_PORTAL_LINKS).sort(), [...expectedTargets].sort());

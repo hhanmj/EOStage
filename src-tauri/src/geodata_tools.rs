@@ -18771,7 +18771,7 @@ pub fn execute_open_geodata_query_with_progress(
                 && tianditu_token.trim().is_empty()
             {
                 return Err(
-                    "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 网络与代理」中填写后重试。".to_owned(),
+                    "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 数据服务账号」中填写后重试。".to_owned(),
                 );
             }
             let (sample_z, sample_x, sample_y) = tile_jobs

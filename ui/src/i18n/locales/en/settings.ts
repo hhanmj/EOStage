@@ -189,7 +189,7 @@ export const settings: Messages["settings"] = {
     credentialUnsupported: "Credential management is unavailable in this environment", collapse: "Collapse",
     configure: "Configure", manage: "Manage", clear: "Clear", savingProgress: "Saving…",
     developmentFixture: "Development demo data", statusUnavailable: "Account status unavailable",
-    gacosTitle: "GACOS atmospheric correction", notificationEmail: "Notification email",
+    gacosTitle: "GACOS atmospheric correction", tiandituTitle: "Tianditu", notificationEmail: "Notification email",
     gacosNotificationEmail: "GACOS notification email",
   },
   channels: {

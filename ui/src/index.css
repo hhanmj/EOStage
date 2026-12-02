@@ -1347,6 +1347,10 @@ select optgroup {
   background: var(--sp-canvas, #fafafa);
 }
 
+.eo-settings-card-row.eo-settings-card-row-static:hover {
+  background: transparent;
+}
+
 .eo-settings-card-beard {
   display: flex;
   flex-wrap: wrap;

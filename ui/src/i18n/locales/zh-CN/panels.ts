@@ -68,7 +68,7 @@ export const panels = {
     annotationShown: "已显示",
     annotationHidden: "未显示",
     tiandituNote: "天地图默认使用内置凭据（设置中的个人 Token 优先）；含地名底图会自动暂停叠加额外注记。",
-    tiandituSharedKeyNotice: "当前使用公开共享 Key，可能因额度不足或授权失效而不可用。建议在「设置 → 网络与代理」中填写自己申请的免费天地图 Token。",
+    tiandituSharedKeyNotice: "当前使用公开共享 Key，可能因额度不足或授权失效而不可用。建议在「设置 → 数据服务账号」中填写自己申请的免费天地图 Token。",
     tiandituApplyTokenLink: "申请 Token",
     openTileDownloadWorkbench: "前往底图瓦片下载工作台",
     rasterLayerDefault: "栅格图层",

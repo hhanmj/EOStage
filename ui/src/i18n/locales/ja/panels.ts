@@ -70,7 +70,7 @@ export const panels: Messages["panels"] = {
     annotationShown: "表示中",
     annotationHidden: "非表示",
     tiandituNote: "天地図は既定で内蔵認証を使用します（設定の個人 Token が優先）。地名入りベースマップでは追加注記を自動で一時停止します。",
-    tiandituSharedKeyNotice: "現在、共有公開 Key を使用中のため日次クォータ上限や失効により利用できなくなる場合があります。「設定 → ネットワークとプロキシ」で無料の個人 Token を設定してください。",
+    tiandituSharedKeyNotice: "現在、共有公開 Key を使用中のため日次クォータ上限や失効により利用できなくなる場合があります。「設定 → データサービスアカウント」で無料の個人 Token を設定してください。",
     tiandituApplyTokenLink: "Token を申請",
     openTileDownloadWorkbench: "タイルダウンロード作業台を開く",
     rasterLayerDefault: "ラスタレイヤー",

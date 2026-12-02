@@ -71,7 +71,7 @@ export const panels: Messages["panels"] = {
     annotationShown: "Shown",
     annotationHidden: "Hidden",
     tiandituNote: "Tianditu uses built-in credentials by default (your Settings Token takes precedence); labeled basemaps automatically pause extra annotations.",
-    tiandituSharedKeyNotice: "Using the shared public key right now, which may hit daily quota limits or expire. Configure your own free Tianditu Token in Settings → Network & Proxy.",
+    tiandituSharedKeyNotice: "Using the shared public key right now, which may hit daily quota limits or expire. Configure your own free Tianditu Token in Settings → Data Service Accounts.",
     tiandituApplyTokenLink: "Apply Token",
     openTileDownloadWorkbench: "Open basemap tile download workbench",
     rasterLayerDefault: "Raster layer",

@@ -12,6 +12,7 @@ import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "@/l
 import { createAccountSettingsFixture } from "@/test-utils/account-settings-fixture";
 import { TIANDITU_TOKEN_UPDATED_EVENT } from "@/lib/mapRuntimeCredentials";
 import { NetworkProxySettingsTab } from "./NetworkProxySettingsTab";
+import { StorageSettingsTab } from "./StorageSettingsTab";
 
 const hooks = registerHooks({
   load(url, context, nextLoad) {
@@ -41,11 +42,13 @@ test("account-backed sources (including OpenTopography, GACOS, GEE) precede anon
     "account-card-opentopography",
     "account-card-gacos",
     "account-card-gee",
+    "account-card-tianditu",
     "account-card-mpc",
   ]);
   assert.ok(ids.indexOf("account-card-opentopography") < ids.indexOf("account-card-mpc"));
   assert.ok(ids.indexOf("account-card-gacos") < ids.indexOf("account-card-mpc"));
   assert.ok(ids.indexOf("account-card-gee") < ids.indexOf("account-card-mpc"));
+  assert.ok(ids.indexOf("account-card-tianditu") < ids.indexOf("account-card-mpc"));
 
   // Unconfigured providers render yellow "未配置" warning badge
   const cdseCard = view.container.querySelector("#account-card-cdse") as HTMLElement;
@@ -272,6 +275,8 @@ test("NetworkProxySettingsTab removes manual save button, auto-saves sanitized p
 
   const view = render(<NetworkProxySettingsTab />);
   assert.equal(view.queryByRole("button", { name: "保存网络配置" }), null);
+  assert.equal(view.queryByTestId("network-tianditu-token-input"), null, "Tianditu token must not be placed under NetworkProxySettingsTab");
+  assert.equal(view.queryByTestId("network-tianditu-shared-notice"), null);
 
   // All 9 endpoints including GEE, GACOS, COMET-LiCSAR are rendered
   assert.ok(view.getByText("Google Earth Engine (GEE)"));
@@ -292,7 +297,7 @@ test("NetworkProxySettingsTab removes manual save button, auto-saves sanitized p
   });
 });
 
-test("NetworkProxySettingsTab saves and clears Tianditu token, preserves other network settings, and toggles shared-key warning + event", async () => {
+test("AccountsSettingsTab saves and clears Tianditu token, preserves other network settings, and toggles shared-key warning + event", async () => {
   const fixture = createAccountSettingsFixture();
   const savedPayloads: Record<string, unknown>[] = [];
   let currentToken = "";
@@ -322,7 +327,8 @@ test("NetworkProxySettingsTab saves and clears Tianditu token, preserves other n
   window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
 
   try {
-    const view = render(<NetworkProxySettingsTab />);
+    const view = render(<AccountsSettingsTab />);
+    fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
 
     // Blank token initially shows shared-key warning notice
     const notice = await view.findByTestId("network-tianditu-shared-notice");
@@ -363,7 +369,7 @@ test("NetworkProxySettingsTab saves and clears Tianditu token, preserves other n
   }
 });
 
-test("NetworkProxySettingsTab serializes concurrent saves and re-reads fresh settings to avoid proxy/token/cache_dir clobbering", async () => {
+test("AccountsSettingsTab and NetworkProxySettingsTab serialize concurrent saves and re-read fresh settings to avoid proxy/token/cache_dir clobbering", async () => {
   const fixture = createAccountSettingsFixture();
   let backendState = {
     ok: true as const,
@@ -406,8 +412,14 @@ test("NetworkProxySettingsTab serializes concurrent saves and re-reads fresh set
   };
   registerTestDesktopShellBridge(fixture.bridge);
 
-  const view = render(<NetworkProxySettingsTab />);
+  const view = render(
+    <div>
+      <NetworkProxySettingsTab />
+      <AccountsSettingsTab />
+    </div>,
+  );
   const systemRadio = await view.findByRole("radio", { name: /自动识别系统代理/ });
+  fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
 
   // 1. Trigger proxy mode save (blocks on deferred first save)
   fireEvent.click(systemRadio);
@@ -517,7 +529,7 @@ test("NetworkProxySettingsTab rapid proxy mode toggle/revert (system -> direct -
   assert.equal(systemRadio.checked, true);
 });
 
-test("NetworkProxySettingsTab serializes writes across unmount/remount so an unmounted save-A never overwrites mount-B", async () => {
+test("AccountsSettingsTab serializes writes across unmount/remount so an unmounted save-A never overwrites mount-B", async () => {
   const fixture = createAccountSettingsFixture();
   let backendState = {
     ok: true as const,
@@ -562,7 +574,8 @@ test("NetworkProxySettingsTab serializes writes across unmount/remount so an unm
   registerTestDesktopShellBridge(fixture.bridge);
 
   // Mount #1: save token-A and hold it in flight
-  const view1 = render(<NetworkProxySettingsTab />);
+  const view1 = render(<AccountsSettingsTab />);
+  fireEvent.click(view1.getByTestId("tianditu-account-expand-btn"));
   const input1 = (await view1.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
   fireEvent.change(input1, { target: { value: "token-A" } });
   fireEvent.click(view1.getByTestId("network-tianditu-save-btn"));
@@ -572,7 +585,8 @@ test("NetworkProxySettingsTab serializes writes across unmount/remount so an unm
 
   // Switch category / unmount Mount #1 while token-A save is still held, then mount #2 and save token-B
   view1.unmount();
-  const view2 = render(<NetworkProxySettingsTab />);
+  const view2 = render(<AccountsSettingsTab />);
+  fireEvent.click(view2.getByTestId("tianditu-account-expand-btn"));
   const input2 = (await view2.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
   fireEvent.change(input2, { target: { value: "token-B" } });
   fireEvent.click(view2.getByTestId("network-tianditu-save-btn"));
@@ -658,6 +672,7 @@ test("unified open-direct channels grid merges MPC and 12 public endpoints with 
 
   const view = render(<AccountsSettingsTab />);
   const summaryGrid = view.getByTestId("open-direct-channels-summary");
+  assert.ok(summaryGrid.className.includes("eo-settings-card-row-static"), "Open direct channels container must disable container-wide hover highlight");
   const cards = summaryGrid.querySelectorAll("[data-testid^='open-channel-card-']");
   assert.equal(cards.length, 13, "Expected MPC + 12 open direct endpoints in unified 13-card grid");
   assert.ok(summaryGrid.querySelector("#account-card-mpc"), "MPC must remain inside the unified grid");
@@ -675,7 +690,43 @@ test("unified open-direct channels grid merges MPC and 12 public endpoints with 
   });
 });
 
-test("NetworkProxySettingsTab serializes remount hydration behind pending save and syncs live token without overwriting dirty drafts", async () => {
+test("StorageSettingsTab uses static row containers so hovering cache sub-cards does not highlight the whole block", async () => {
+  const view = render(
+    <StorageSettingsTab
+      onGetCacheSummary={async () => ({
+        ok: true,
+        cache_dir: "/tmp/eostage-cache",
+        sqlite_path: "/tmp/tasks.sqlite3",
+        sqlite_size_bytes: 4096,
+        sqlite_wal_bytes: 0,
+        total_size_bytes: 239000,
+        total_cap_bytes: 134200000,
+        protected_notice_zh: "",
+        categories: [
+          {
+            id: "admin_boundary_cache",
+            label_zh: "行政区边界缓存",
+            description_zh: "已解析的边界缓存",
+            location: "sqlite",
+            size_bytes: 239000,
+            cap_bytes: 67100000,
+            entry_count: 4,
+            max_entries: 256,
+            ttl_seconds: 2592000,
+            clearable: true,
+          },
+        ],
+      })}
+    />,
+  );
+  const cacheList = await view.findByTestId("cache-category-list");
+  assert.ok(cacheList.className.includes("eo-settings-card-row-static"), "Storage cache category container must disable container-wide hover highlight");
+  for (const row of Array.from(view.container.querySelectorAll(".eo-settings-card-row"))) {
+    assert.ok(row.className.includes("eo-settings-card-row-static"), "All static container rows in StorageSettingsTab should use eo-settings-card-row-static");
+  }
+});
+
+test("AccountsSettingsTab serializes remount hydration behind pending save and syncs live token without overwriting dirty drafts", async () => {
   const fixture = createAccountSettingsFixture();
   let backendState = {
     ok: true as const,
@@ -714,7 +765,8 @@ test("NetworkProxySettingsTab serializes remount hydration behind pending save a
   registerTestDesktopShellBridge(fixture.bridge);
 
   // 1. Mount A reads "OLD", edits to "NEW", clicks Save (blocked on releaseSave), then unmounts immediately
-  const viewA = render(<NetworkProxySettingsTab />);
+  const viewA = render(<AccountsSettingsTab />);
+  fireEvent.click(viewA.getByTestId("tianditu-account-expand-btn"));
   const inputA = (await viewA.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
   await waitFor(() => {
     assert.equal(inputA.value, "OLD");
@@ -727,7 +779,8 @@ test("NetworkProxySettingsTab serializes remount hydration behind pending save a
   viewA.unmount();
 
   // 2. Mount B while A's save is still in flight -> hydration waits in mutation queue until A finishes
-  const viewB = render(<NetworkProxySettingsTab />);
+  const viewB = render(<AccountsSettingsTab />);
+  fireEvent.click(viewB.getByTestId("tianditu-account-expand-btn"));
   const inputB = (await viewB.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
 
   await act(async () => {
@@ -749,7 +802,7 @@ test("NetworkProxySettingsTab serializes remount hydration behind pending save a
   assert.equal(inputB.value, "UNSAVED_DRAFT");
 });
 
-test("NetworkProxySettingsTab queues token save synchronously and preserves newer draft edits made before queued save runs", async () => {
+test("AccountsSettingsTab + NetworkProxySettingsTab queue token save synchronously and preserve newer draft edits", async () => {
   const fixture = createAccountSettingsFixture();
   let backendState = {
     ok: true as const,
@@ -787,7 +840,13 @@ test("NetworkProxySettingsTab queues token save synchronously and preserves newe
   };
   registerTestDesktopShellBridge(fixture.bridge);
 
-  const view = render(<NetworkProxySettingsTab />);
+  const view = render(
+    <div>
+      <NetworkProxySettingsTab />
+      <AccountsSettingsTab />
+    </div>,
+  );
+  fireEvent.click(view.getByTestId("tianditu-account-expand-btn"));
   const input = (await view.findByTestId("network-tianditu-token-input")) as HTMLInputElement;
   await waitFor(() => {
     assert.equal(input.value, "TOKEN_A");

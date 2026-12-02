@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n, type MessageKey } from "@/i18n";
 import {
   AlertCircle,
@@ -24,7 +24,15 @@ import {
 } from "../../api/accountLogic.ts";
 import { getAccountStatuses, isAccountStatusesWired, isFixtureBackend } from "../../api";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
-import { queryOpenGeodata } from "@/lib/bridge";
+import {
+  enqueueNetworkSettingsMutation,
+  getNetworkSettings,
+  queryOpenGeodata,
+  saveNetworkSettings,
+  type NetworkSettings,
+  type NetworkSettingsInput,
+} from "@/lib/bridge";
+import { TIANDITU_TOKEN_UPDATED_EVENT } from "@/lib/mapRuntimeCredentials";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { useAutoSaveDraft } from "@/components/desktop/useAutoSaveDraft";
 import { AccountPortalLinkButton } from "@/components/desktop/AccountPortalLinkButton";
@@ -272,6 +280,27 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const [geeQuota, setGeeQuota] = useState<GeeQuotaStatusResponse | null>(null);
   const [geeRefreshingQuota, setGeeRefreshingQuota] = useState(false);
 
+  const [tiandituExpanded, setTiandituExpanded] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return (
+      window.location.hash.includes("expand=tianditu") ||
+      window.location.hash.includes("scroll=tianditu") ||
+      window.location.hash.includes("tianditu-panel")
+    );
+  });
+  const [tiandituTokenDraft, setTiandituTokenDraft] = useState("");
+  const [savedTiandituToken, setSavedTiandituToken] = useState("");
+  const [showTiandituToken, setShowTiandituToken] = useState(false);
+  const [savingTiandituToken, setSavingTiandituToken] = useState(false);
+  const [tiandituTokenFeedback, setTiandituTokenFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
+  const accountsMountedRef = useRef(true);
+  const tiandituDraftDirtyRef = useRef(false);
+  const tiandituDraftRevisionRef = useRef(0);
+  const pendingTiandituSavesRef = useRef(0);
+
   const showOtgRevealSpinner = useDelayedFlag(otgRevealing);
   const showOtgClearSpinner = useDelayedFlag(otgBusy);
   const showGacosClearSpinner = useDelayedFlag(gacosBusy);
@@ -280,6 +309,151 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const showGeeSaveSpinner = useDelayedFlag(geeAction === "save");
   const showGeeVerifySpinner = useDelayedFlag(geeAction === "verify");
   const showGeeClearSpinner = useDelayedFlag(geeAction === "clear");
+  const showTiandituSaveSpinner = useDelayedFlag(savingTiandituToken);
+
+  useEffect(() => {
+    accountsMountedRef.current = true;
+    return () => {
+      accountsMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void enqueueNetworkSettingsMutation(async () => {
+      if (cancelled || !accountsMountedRef.current) return;
+      try {
+        const net = await getNetworkSettings();
+        if (cancelled || !accountsMountedRef.current) return;
+        if (net && net.ok) {
+          const persistedToken = typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
+          setSavedTiandituToken(persistedToken);
+          if (!tiandituDraftDirtyRef.current) {
+            setTiandituTokenDraft(persistedToken);
+          }
+        }
+      } catch {
+        // ignore in browser fixture mode
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onTokenUpdated = (event: Event) => {
+      if (!accountsMountedRef.current) return;
+      const custom = event as CustomEvent<{ token?: unknown }>;
+      const nextToken = typeof custom?.detail?.token === "string" ? custom.detail.token.trim() : "";
+      setSavedTiandituToken(nextToken);
+      if (!tiandituDraftDirtyRef.current) {
+        setTiandituTokenDraft(nextToken);
+      }
+    };
+    window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
+    return () => {
+      window.removeEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
+    };
+  }, []);
+
+  const persistTiandituToken = useCallback(
+    async (nextTokenRaw: string, isClearing = false) => {
+      const nextToken = nextTokenRaw.trim();
+      if (!isClearing && nextToken.length === 0) {
+        if (accountsMountedRef.current) {
+          setTiandituTokenFeedback({
+            kind: "error",
+            message: t("settings.network.tiandituInvalidEmpty"),
+          });
+        }
+        return;
+      }
+
+      const submitRevision = tiandituDraftRevisionRef.current;
+      pendingTiandituSavesRef.current += 1;
+      if (accountsMountedRef.current) {
+        setSavingTiandituToken(true);
+        setTiandituTokenFeedback(null);
+      }
+
+      await enqueueNetworkSettingsMutation(async () => {
+        try {
+          const fresh = await getNetworkSettings();
+          if (!fresh || !fresh.ok) {
+            if (accountsMountedRef.current) {
+              setTiandituTokenFeedback({
+                kind: "error",
+                message: t("settings.network.missingBaseline"),
+              });
+            }
+            return;
+          }
+
+          const payload: NetworkSettingsInput = {
+            proxy_enabled: fresh.proxy_enabled,
+            proxy_url: fresh.proxy_url,
+            cache_enabled: fresh.cache_enabled,
+            cache_dir: fresh.cache_dir,
+            cache_limit_mb: fresh.cache_limit_mb,
+            tianditu_token: nextToken,
+            asf_ssl_verify: fresh.asf_ssl_verify,
+          };
+          const saved = await saveNetworkSettings(payload);
+          if (!saved.ok) {
+            if (accountsMountedRef.current) {
+              setTiandituTokenFeedback({
+                kind: "error",
+                message: t("settings.network.saveFailed", { error: saved.error }),
+              });
+            }
+            return;
+          }
+          const _mergedSaved: NetworkSettings = {
+            ...(saved && typeof saved === "object" ? saved : { ok: true }),
+            ...payload,
+          };
+          void _mergedSaved;
+          const draftUnchangedDuringSave = tiandituDraftRevisionRef.current === submitRevision;
+          if (draftUnchangedDuringSave) {
+            tiandituDraftDirtyRef.current = false;
+          }
+          if (typeof window !== "undefined") {
+            const EventCtor =
+              typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+            window.dispatchEvent(
+              new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
+            );
+            window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+          }
+          if (accountsMountedRef.current) {
+            setSavedTiandituToken(nextToken);
+            if (draftUnchangedDuringSave) {
+              setTiandituTokenDraft(nextToken);
+            }
+            setTiandituTokenFeedback({
+              kind: "success",
+              message: isClearing ? t("settings.network.tiandituCleared") : t("settings.network.tiandituSaved"),
+            });
+          }
+        } catch (err: any) {
+          if (accountsMountedRef.current) {
+            setTiandituTokenFeedback({
+              kind: "error",
+              message: t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") }),
+            });
+          }
+        } finally {
+          pendingTiandituSavesRef.current = Math.max(0, pendingTiandituSavesRef.current - 1);
+          if (accountsMountedRef.current && pendingTiandituSavesRef.current === 0) {
+            setSavingTiandituToken(false);
+          }
+        }
+      });
+    },
+    [t],
+  );
 
   const loadGeeQuota = useCallback(async (forceRefresh = false, manualToast = false) => {
     if (forceRefresh) {
@@ -395,12 +569,14 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       const resolved =
         targetId ||
         pendingStorageId ||
-        (["gee", "opentopography", "gacos", "cdse", "earthdata", "bhoonidhi", "usgs_m2m"].find(
+        (["tianditu", "gee", "opentopography", "gacos", "cdse", "earthdata", "bhoonidhi", "usgs_m2m"].find(
           (id) => hash.includes(`scroll=${id}`) || hash.includes(`expand=${id}`),
         ) ?? "");
       if (!resolved) return;
       if (resolved === "gee") {
         setGeeExpanded(true);
+      } else if (resolved === "tianditu") {
+        setTiandituExpanded(true);
       } else {
         setExpandedAccountIds((prev) => {
           const next = new Set(prev);
@@ -654,11 +830,6 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                   <label htmlFor="opentopography-key" className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary">
                     <span className="whitespace-nowrap">API Key</span>
                   </label>
-                  <AccountPortalLinkButton
-                    target="opentopography_key"
-                    variant="text"
-                    onError={setOtgError}
-                  />
                 </div>
               </div>
               <div className="relative">
@@ -1066,11 +1237,6 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                           </span>
                         )}
                       </label>
-                      <AccountPortalLinkButton
-                        target="gee_project_id"
-                        variant="text"
-                        onError={(message) => setGeeFeedback({ ok: false, message })}
-                      />
                     </div>
                     <input
                       id="gee-project-id"
@@ -1089,11 +1255,6 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                     <div className="mb-1 flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2">
                         <span className="text-[13px] text-sp-text-secondary">{t("accounts.gee.credentialTypeLabel")}</span>
-                        <AccountPortalLinkButton
-                          target={geeAuthMode === "service_account" ? "gee_service_account" : "gee_oauth_token"}
-                          variant="text"
-                          onError={(message) => setGeeFeedback({ ok: false, message })}
-                        />
                       </div>
                       <div className="inline-flex rounded-sp-sm bg-sp-surface-muted p-1">
                         <button
@@ -1331,6 +1492,152 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 </div>
               )}
             </div>
+
+            {/* 天地图（Tianditu）个人 Token 配置 */}
+            <div id="account-card-tianditu" className="eo-settings-card-row">
+              <div
+                onClick={() => setTiandituExpanded((prev) => !prev)}
+                className="flex items-center justify-between gap-4 cursor-pointer"
+              >
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <div className="flex min-w-0 items-center gap-2 flex-wrap">
+                    <span className="text-[13px] font-semibold text-sp-text">
+                      {t("settings.accounts.tiandituTitle")}
+                    </span>
+                    <AccountPortalLinkButton
+                      target="tianditu"
+                      onError={(message) =>
+                        setTiandituTokenFeedback({ kind: "error", message })
+                      }
+                    />
+                    {renderStateBadge(savedTiandituToken.length > 0 ? "logged_in" : "credentials_missing")}
+                  </div>
+                  <p className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
+                    {t("settings.network.tiandituDescription")}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="tianditu-account-expand-btn"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setTiandituExpanded((prev) => !prev);
+                  }}
+                  className="eo-settings-btn-secondary cred-action-btn bg-sp-accent-fill shrink-0"
+                >
+                  {tiandituExpanded
+                    ? t("settings.accounts.collapse")
+                    : savedTiandituToken.length > 0
+                      ? t("settings.accounts.manage")
+                      : t("settings.accounts.configure")}
+                  <ChevronDown
+                    className={`h-3 w-3 text-sp-text-muted transition-transform duration-fast ease-sp${
+                      tiandituExpanded ? " rotate-180" : ""
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {tiandituExpanded && (
+                <div className="mt-2 space-y-3 border-t border-sp-divider pt-3">
+                  {savedTiandituToken.length === 0 ? (
+                    <div
+                      data-testid="network-tianditu-shared-notice"
+                      className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-3 text-xs leading-relaxed text-sp-warning-text"
+                    >
+                      <AlertTriangle className="mt-1 h-4 w-4 shrink-0" />
+                      <span>{t("settings.network.tiandituSharedNotice")}</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs text-sp-success-text">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t("settings.network.tiandituConfiguredStatus")}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-0 flex-1">
+                      <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
+                      <input
+                        id="network-tianditu-token"
+                        data-testid="network-tianditu-token-input"
+                        type={showTiandituToken ? "text" : "password"}
+                        disabled={savingTiandituToken}
+                        aria-label={t("settings.network.tiandituFieldLabel")}
+                        placeholder={t("settings.network.tiandituPlaceholder")}
+                        value={tiandituTokenDraft}
+                        onChange={(e) => {
+                          tiandituDraftDirtyRef.current = true;
+                          tiandituDraftRevisionRef.current += 1;
+                          setTiandituTokenDraft(e.target.value);
+                          if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
+                        }}
+                        className="eo-settings-input w-full pl-8 pr-16 font-mono text-[13px] placeholder:font-sans"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTiandituToken((prev) => !prev)}
+                        aria-label={
+                          showTiandituToken
+                            ? t("settings.network.tiandituHideBtn")
+                            : t("settings.network.tiandituShowBtn")
+                        }
+                        className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 px-2 py-1 text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
+                      >
+                        {showTiandituToken ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid="network-tianditu-save-btn"
+                      disabled={savingTiandituToken}
+                      onClick={() => void persistTiandituToken(tiandituTokenDraft, false)}
+                      className="eo-settings-btn-primary shrink-0 disabled:opacity-50"
+                    >
+                      {showTiandituSaveSpinner && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      <span>{t("settings.network.tiandituSaveBtn")}</span>
+                    </button>
+
+                    {savedTiandituToken.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="network-tianditu-clear-btn"
+                        disabled={savingTiandituToken}
+                        onClick={() => void persistTiandituToken("", true)}
+                        className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        <span>{t("settings.network.tiandituClearBtn")}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {tiandituTokenFeedback && (
+                    <span
+                      role={tiandituTokenFeedback.kind === "error" ? "alert" : "status"}
+                      data-testid="network-tianditu-feedback"
+                      className={`flex items-center gap-1 text-xs ${
+                        tiandituTokenFeedback.kind === "error"
+                          ? "text-sp-danger-text"
+                          : "text-sp-success-text"
+                      }`}
+                    >
+                      {tiandituTokenFeedback.kind === "error" ? (
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{tiandituTokenFeedback.message}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
           <div className="eo-settings-card-beard">
             <span>{t("accounts.gee.localVaultFooterNote")}</span>
@@ -1349,7 +1656,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
           </div>
           <div className="eo-settings-card">
             <div className="eo-settings-card-content">
-              <div data-testid="open-direct-channels-summary" className="eo-settings-card-row">
+              <div data-testid="open-direct-channels-summary" className="eo-settings-card-row eo-settings-card-row-static">
                 <div className="sp-grid-cards-sm">
                   {anonymousMetas.map((meta) => (
                     <div
@@ -1382,16 +1689,21 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                           <span className="text-[13px] font-semibold text-sp-text min-w-0 leading-snug">
                             {sourceName}
                           </span>
-                          <button
-                            type="button"
+                          <a
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
                             data-testid={`open-channel-link-${src.id}`}
                             aria-label={portalTitle}
                             title={`${portalTitle} (${src.url})`}
-                            onClick={() => openExternalUrlSafe(src.url)}
+                            onClick={(event) => {
+                              event.preventDefault();
+                              openExternalUrlSafe(src.url);
+                            }}
                             className="-mt-1 -mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sp-sm bg-transparent text-[13px] text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-pointer"
                           >
                             <ArrowUpRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                          </button>
+                          </a>
                         </div>
                         <span className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
                           {t(`accounts.catalog.openExtra.${src.id}_detail` as MessageKey)}

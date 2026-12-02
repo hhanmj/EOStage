@@ -292,7 +292,7 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
       <div className="eo-settings-card">
         <div className="eo-settings-card-content">
           {/* 统一存储目录配置行（消除路径文本与输入框上下重复展示） */}
-          <div className="eo-settings-card-row">
+          <div className="eo-settings-card-row eo-settings-card-row-static">
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-4">
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -403,7 +403,7 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
       {/* 卡片 2：缓存管理（可重建检索/行政区边界/目录缩略图缓存统计与安全一键清理） */}
       <div data-testid="storage-cache-card" className="eo-settings-card">
         <div className="eo-settings-card-content">
-          <div className="eo-settings-card-row">
+          <div className="eo-settings-card-row eo-settings-card-row-static">
             <div className="flex items-center justify-between gap-3">
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <h4 className="text-[14px] font-normal text-sp-text">{t("settings.storage.cache.title")}</h4>
@@ -440,14 +440,14 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
           </div>
 
           {!canQueryCache ? (
-            <div className="eo-settings-card-row border-t border-sp-divider">
+            <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider">
               <p className="text-xs text-sp-text-muted">
                 {t("settings.storage.cache.desktopOnlyHint")}
               </p>
             </div>
           ) : cacheSummary ? (
             <>
-              <div className="eo-settings-card-row border-t border-sp-divider space-y-2">
+              <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="text-xs text-sp-text-muted">{t("settings.storage.cache.dirLabel")}</div>
@@ -483,7 +483,7 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
               {cacheSummary.categories.length > 0 && (
                 <div
                   data-testid="cache-category-list"
-                  className="eo-settings-card-row border-t border-sp-divider space-y-2"
+                  className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider space-y-2"
                 >
                   {cacheSummary.categories.map((cat) => {
                     const cacheLabel =
@@ -534,7 +534,7 @@ export const StorageSettingsTab: React.FC<StorageSettingsTabProps> = ({
               )}
             </>
           ) : cacheLoading ? (
-            <div className="eo-settings-card-row border-t border-sp-divider">
+            <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider">
               <div className="flex items-center gap-2 text-xs text-sp-text-muted">
                 <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
                 <span>{t("settings.storage.cache.scanning")}</span>

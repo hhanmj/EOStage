@@ -2,20 +2,11 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   CheckCircle2,
   AlertCircle,
-  AlertTriangle,
   Loader2,
   Activity,
   ExternalLink,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Trash2,
 } from "lucide-react";
 import { t, useI18n, type MessageKey } from "@/i18n";
-import {
-  TIANDITU_TOKEN_CONSOLE_URL,
-  TIANDITU_TOKEN_UPDATED_EVENT,
-} from "@/lib/mapRuntimeCredentials";
 import type { GlobalProxyMode } from "../../api/types.ts";
 import {
   DEFAULT_GLOBAL_PROXY_MODE,
@@ -70,14 +61,6 @@ export function NetworkProxySettingsTab() {
 
   const [testingConnection, setTestingConnection] = useState(false);
   const [probeStatus, setProbeStatus] = useState<ProbeStatus | null>(null);
-  const [tiandituTokenDraft, setTiandituTokenDraft] = useState("");
-  const [savedTiandituToken, setSavedTiandituToken] = useState("");
-  const [showTiandituToken, setShowTiandituToken] = useState(false);
-  const [savingTiandituToken, setSavingTiandituToken] = useState(false);
-  const [tiandituTokenFeedback, setTiandituTokenFeedback] = useState<{
-    kind: "success" | "error";
-    message: string;
-  } | null>(null);
   const showSavingSpinner = useDelayedFlag(isSaving);
   const showTestingSpinner = useDelayedFlag(testingConnection);
 
@@ -99,9 +82,6 @@ export function NetworkProxySettingsTab() {
     };
   }, []);
 
-  const tiandituDraftDirtyRef = useRef(false);
-  const tiandituDraftRevisionRef = useRef(0);
-  const pendingTiandituSavesRef = useRef(0);
   const proxyModeDirtyRef = useRef(false);
   const manualProxyDirtyRef = useRef(false);
 
@@ -116,11 +96,6 @@ export function NetworkProxySettingsTab() {
         if (net && net.ok) {
           setLoadedRawSettings(net);
           loadedRawSettingsRef.current = net;
-          const persistedToken = typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
-          setSavedTiandituToken(persistedToken);
-          if (!tiandituDraftDirtyRef.current) {
-            setTiandituTokenDraft(persistedToken);
-          }
           const mode = projectProxyMode(net);
           if (!proxyModeDirtyRef.current) {
             setGlobalMode(mode);
@@ -157,32 +132,6 @@ export function NetworkProxySettingsTab() {
     });
     return () => {
       cancelled = true;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onTokenUpdated = (event: Event) => {
-      if (!mountedRef.current) return;
-      const custom = event as CustomEvent<{ token?: unknown }>;
-      const nextToken =
-        typeof custom?.detail?.token === "string" ? custom.detail.token.trim() : "";
-      setSavedTiandituToken(nextToken);
-      if (loadedRawSettingsRef.current) {
-        const synced: NetworkSettings = {
-          ...loadedRawSettingsRef.current,
-          tianditu_token: nextToken,
-        };
-        loadedRawSettingsRef.current = synced;
-        setLoadedRawSettings(synced);
-      }
-      if (!tiandituDraftDirtyRef.current) {
-        setTiandituTokenDraft(nextToken);
-      }
-    };
-    window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
-    return () => {
-      window.removeEventListener(TIANDITU_TOKEN_UPDATED_EVENT, onTokenUpdated);
     };
   }, []);
 
@@ -280,109 +229,6 @@ export function NetworkProxySettingsTab() {
     [showToast],
   );
 
-  const persistTiandituToken = useCallback(
-    async (nextTokenRaw: string, isClearing = false) => {
-      const nextToken = nextTokenRaw.trim();
-      if (!isClearing && nextToken.length === 0) {
-        if (mountedRef.current) {
-          setTiandituTokenFeedback({
-            kind: "error",
-            message: t("settings.network.tiandituInvalidEmpty"),
-          });
-        }
-        return;
-      }
-
-      const submitRevision = tiandituDraftRevisionRef.current;
-      pendingTiandituSavesRef.current += 1;
-      if (mountedRef.current) {
-        setSavingTiandituToken(true);
-        setTiandituTokenFeedback(null);
-      }
-
-      await enqueueNetworkSettingsMutation(async () => {
-        try {
-          const fresh = await getNetworkSettings();
-          if (!fresh || !fresh.ok) {
-            if (mountedRef.current) {
-              setTiandituTokenFeedback({
-                kind: "error",
-                message: t("settings.network.missingBaseline"),
-              });
-            }
-            return;
-          }
-
-          loadedRawSettingsRef.current = fresh;
-          if (mountedRef.current) {
-            setLoadedRawSettings(fresh);
-          }
-
-          const payload: NetworkSettingsInput = {
-            proxy_enabled: fresh.proxy_enabled,
-            proxy_url: fresh.proxy_url,
-            cache_enabled: fresh.cache_enabled,
-            cache_dir: fresh.cache_dir,
-            cache_limit_mb: fresh.cache_limit_mb,
-            tianditu_token: nextToken,
-            asf_ssl_verify: fresh.asf_ssl_verify,
-          };
-          const saved = await saveNetworkSettings(payload);
-          if (!saved.ok) {
-            if (mountedRef.current) {
-              setTiandituTokenFeedback({
-                kind: "error",
-                message: t("settings.network.saveFailed", { error: saved.error }),
-              });
-            }
-            return;
-          }
-          const mergedSaved: NetworkSettings = {
-            ...(saved && typeof saved === "object" ? saved : { ok: true }),
-            ...payload,
-          };
-          loadedRawSettingsRef.current = mergedSaved;
-          const draftUnchangedDuringSave = tiandituDraftRevisionRef.current === submitRevision;
-          if (draftUnchangedDuringSave) {
-            tiandituDraftDirtyRef.current = false;
-          }
-          if (typeof window !== "undefined") {
-            const EventCtor =
-              typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
-            window.dispatchEvent(
-              new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
-            );
-          }
-          if (mountedRef.current) {
-            setLoadedRawSettings(mergedSaved);
-            setSavedTiandituToken(nextToken);
-            if (draftUnchangedDuringSave) {
-              setTiandituTokenDraft(nextToken);
-            }
-            setLoadError(null);
-            setTiandituTokenFeedback({
-              kind: "success",
-              message: isClearing ? t("settings.network.tiandituCleared") : t("settings.network.tiandituSaved"),
-            });
-          }
-        } catch (err: any) {
-          if (mountedRef.current) {
-            setTiandituTokenFeedback({
-              kind: "error",
-              message: t("settings.network.saveFailed", { error: err?.message || t("settings.channels.backendError") }),
-            });
-          }
-        } finally {
-          pendingTiandituSavesRef.current = Math.max(0, pendingTiandituSavesRef.current - 1);
-          if (mountedRef.current && pendingTiandituSavesRef.current === 0) {
-            setSavingTiandituToken(false);
-          }
-        }
-      });
-    },
-    [],
-  );
-
   const handleSelectMode = (nextMode: GlobalProxyMode) => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
@@ -470,7 +316,7 @@ export function NetworkProxySettingsTab() {
 
         <div className="eo-settings-card">
           <div className="eo-settings-card-content">
-            <div className="eo-settings-card-row">
+            <div className="eo-settings-card-row eo-settings-card-row-static">
               <div className="flex items-center justify-between gap-4">
                 <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">{t("settings.network.outboundModeTitle")}</h4>
 
@@ -498,7 +344,7 @@ export function NetworkProxySettingsTab() {
 
             {/* 手动 HTTP 代理配置区 */}
             {globalMode === "manual" && (
-              <div className="eo-settings-card-row border-t border-sp-divider">
+              <div className="eo-settings-card-row eo-settings-card-row-static border-t border-sp-divider">
                 <div className="text-[12.5px] font-semibold text-sp-text">
                   {t("settings.network.manualTitle")}
                 </div>
@@ -576,151 +422,7 @@ export function NetworkProxySettingsTab() {
         </div>
       </div>
 
-      {/* 2. 地图底图密钥 · 天地图 Token */}
-      <div className="eo-settings-section">
-        <div className="flex flex-col gap-1">
-          <h3 className="text-[13px] font-semibold text-sp-text-secondary">
-            {t("settings.network.tiandituTitle")}
-          </h3>
-          <p className="text-[13px] text-sp-text-secondary">
-            {t("settings.network.tiandituDescription")}
-          </p>
-        </div>
-
-        <div className="eo-settings-card">
-          <div className="eo-settings-card-content space-y-3">
-            <div className="eo-settings-card-row space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <h4 className="min-w-0 flex-1 text-[14px] font-normal text-sp-text">
-                  {t("settings.network.tiandituFieldLabel")}
-                </h4>
-                <a
-                  href={TIANDITU_TOKEN_CONSOLE_URL}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    void handleOpenProviderSite(TIANDITU_TOKEN_CONSOLE_URL);
-                  }}
-                  title={TIANDITU_TOKEN_CONSOLE_URL}
-                  className="inline-flex shrink-0 items-center gap-1 text-xs text-sp-accent-strong hover:underline cursor-pointer"
-                >
-                  <span>{t("settings.network.tiandituApplyLink")}</span>
-                  <ExternalLink className="h-3 w-3 shrink-0" />
-                </a>
-              </div>
-
-              {savedTiandituToken.length === 0 ? (
-                <div
-                  data-testid="network-tianditu-shared-notice"
-                  className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg p-3 text-xs leading-relaxed text-sp-warning-text"
-                >
-                  <AlertTriangle className="mt-1 h-4 w-4 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <span>{t("settings.network.tiandituSharedNotice")} </span>
-                    <a
-                      href={TIANDITU_TOKEN_CONSOLE_URL}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        void handleOpenProviderSite(TIANDITU_TOKEN_CONSOLE_URL);
-                      }}
-                      title={TIANDITU_TOKEN_CONSOLE_URL}
-                      className="inline-flex items-center gap-1 underline hover:opacity-80 cursor-pointer"
-                    >
-                      <span>{t("settings.network.tiandituApplyLink")}</span>
-                      <ExternalLink className="h-3 w-3 shrink-0" />
-                    </a>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 text-xs text-sp-success-text">
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t("settings.network.tiandituConfiguredStatus")}</span>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-sp-text-muted" />
-                  <input
-                    id="network-tianditu-token"
-                    data-testid="network-tianditu-token-input"
-                    type={showTiandituToken ? "text" : "password"}
-                    disabled={savingTiandituToken}
-                    aria-label={t("settings.network.tiandituFieldLabel")}
-                    placeholder={t("settings.network.tiandituPlaceholder")}
-                    value={tiandituTokenDraft}
-                    onChange={(e) => {
-                      tiandituDraftDirtyRef.current = true;
-                      tiandituDraftRevisionRef.current += 1;
-                      setTiandituTokenDraft(e.target.value);
-                      if (tiandituTokenFeedback) setTiandituTokenFeedback(null);
-                    }}
-                    className="eo-settings-input w-full pl-8 pr-16 font-mono text-[13px] placeholder:font-sans"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowTiandituToken((prev) => !prev)}
-                    aria-label={showTiandituToken ? t("settings.network.tiandituHideBtn") : t("settings.network.tiandituShowBtn")}
-                    className="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center gap-1 px-2 py-1 text-[13px] text-sp-text-secondary hover:text-sp-text cursor-pointer"
-                  >
-                    {showTiandituToken ? (
-                      <EyeOff className="h-3.5 w-3.5" />
-                    ) : (
-                      <Eye className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="network-tianditu-save-btn"
-                  disabled={savingTiandituToken}
-                  onClick={() => void persistTiandituToken(tiandituTokenDraft, false)}
-                  className="eo-settings-btn-primary shrink-0 disabled:opacity-50"
-                >
-                  {savingTiandituToken && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  <span>{t("settings.network.tiandituSaveBtn")}</span>
-                </button>
-
-                {savedTiandituToken.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="network-tianditu-clear-btn"
-                    disabled={savingTiandituToken}
-                    onClick={() => void persistTiandituToken("", true)}
-                    className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>{t("settings.network.tiandituClearBtn")}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {tiandituTokenFeedback && (
-            <div className="eo-settings-card-beard">
-              <span
-                role={tiandituTokenFeedback.kind === "error" ? "alert" : "status"}
-                data-testid="network-tianditu-feedback"
-                className={`flex items-center gap-1 text-xs ${
-                  tiandituTokenFeedback.kind === "error"
-                    ? "text-sp-danger-text"
-                    : "text-sp-success-text"
-                }`}
-              >
-                {tiandituTokenFeedback.kind === "error" ? (
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span>{tiandituTokenFeedback.message}</span>
-              </span>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 3. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
+      {/* 2. 真实连通性探测区域（覆盖 9 大遥感与云端平台） */}
       <div className="eo-settings-section">
         <div className="flex items-center justify-between gap-4">
           <div className="flex flex-col gap-1">

@@ -1,7 +1,6 @@
 import { useI18n } from "@/i18n";
 import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import { CheckCircle2, Eye, EyeOff, Loader2, LogIn, Trash2 } from "lucide-react";
-import { AccountPortalLinkButton } from "./AccountPortalLinkButton";
 import {
   checkBhoonidhiAuth,
   checkEarthdataAuth,
@@ -427,7 +426,7 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
     <div className="space-y-3" data-provider-session-panel="usgs">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <CredentialInputField provider="USGS" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={configured} />
-        <CredentialInputField provider="USGS" label="Application Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" labelAccessory={<AccountPortalLinkButton target="usgs_token" variant="text" onError={setActionError} />} />
+        <CredentialInputField provider="USGS" label="Application Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={configured} revealField="usgs_application_token" />
       </div>
       <PanelActions provider="USGS" verifyLabel={t("accounts.login")} verifying={busy === "verify"} clearing={busy === "clear"} onVerify={() => void verify()} onClear={() => void clear()}
         verifyDisabled={locked || autoSave.state.status === "saving" || !configured || (editing && (!complete || autoSave.state.status !== "saved"))}
@@ -643,7 +642,7 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
         ))}
       </div>
       {mode === "token" ? (
-        <CredentialInputField provider="Earthdata" label="Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" labelAccessory={<AccountPortalLinkButton target="earthdata_token" variant="text" onError={setActionError} />} />
+        <CredentialInputField provider="Earthdata" label="Token" value={token} onChange={(value) => { setToken(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} secret saved={hasSavedToken} revealField="earthdata_token" />
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <CredentialInputField provider="Earthdata" label={t("accounts.username")} value={username} onChange={(value) => { setUsername(value); setVerification(null); }} onBlur={() => void autoSave.saveNow()} disabled={locked} autoComplete="username" saved={hasSavedLogin} />
