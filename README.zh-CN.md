@@ -23,6 +23,7 @@
 </p>
 
 <p>
+  <a href="https://eostage.org"><b>官方网站</b></a> ·
   <a href="https://github.com/hhanmj/EOStage/releases"><b>下载发布版</b></a> ·
   <a href="https://earth.eostage.org"><b>3D 地球图集</b></a> ·
   <a href="#核心功能">核心功能</a> ·
@@ -68,7 +69,7 @@ SAR、光学、高程、60 年历史影像与 Google Earth Engine 目录全部�
 ### 按需空间裁剪与离线单文件归档
 
 - 每个任务显式区分交付形态：**原始归档包（`.zip` / `.tar`）**、**展开资产集（按波段与元数据拉取）** 或 **远端空间子集**。
-- 支持 **NISAR** 按研究区、频率与极化发起空间子集裁剪，也支持将光学影像与全球卫星瓦片按精确多边形轮廓裁剪、重投影（如 CGCS2000 / 自动 UTM）并导出为 **GeoTIFF** 或单文件离线 **PMTiles** 在地图中直接预览。
+- 支持 **NISAR** 按研究区、频率与极化发起空间子集裁剪，也支持将光学影像与全球卫星瓦片按精确多边形轮廓裁剪、重投影（如 CGCS2000 / 自动 UTM）并导出为 **GeoTIFF** 或流式单文件离线 **PMTiles**（最高支持 200 万张瓦片与断点续传）在地图中直接预览。
 
 <p align="center">
   <a href="docs/assets/nisar-subset.webp">
@@ -155,7 +156,7 @@ SAR、光学、高程、60 年历史影像与 Google Earth Engine 目录全部�
 - [x] **统一地图与研究区**：行政区检索、手绘框选、矢量导入与历史批次冻结
 - [x] **60+ 地球观测数据源**：覆盖 Sentinel-1、NISAR、Landsat、Sentinel-2、多源 DEM、精密轨道、地震目录与 GNSS
 - [x] **60 年历史影像回溯**：内置 Esri Wayback 时间轴与 USGS 锁眼（KeyHole CORONA / KH-7 / KH-9）解密档案
-- [x] **按需裁剪与离线导出**：NISAR 远端空间子集、光学/瓦片多边形裁剪，支持 GeoTIFF 与离线 PMTiles
+- [x] **按需裁剪与离线导出**：NISAR 远端空间子集、光学/瓦片多边形裁剪，支持 GeoTIFF 与流式离线 PMTiles（单文件最高 200 万瓦片）
 - [x] **可恢复下载引擎**：多任务并发、暂停续传、完整性校验落盘与伴随轨道/DEM 协同
 - [x] **高程基准转换**：搭配按需原生 GDAL/PROJ 组件，支持 EGM96 / EGM2008 转 WGS84 椭球高
 - [x] **GeoAgent 与扩展中心**：自然语言检索与本地空间分析上地图，支持技能包、MCP 连接器与 `.zip` 插件

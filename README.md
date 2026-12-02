@@ -23,6 +23,7 @@
 </p>
 
 <p>
+  <a href="https://eostage.org"><b>Website</b></a> ·
   <a href="https://github.com/hhanmj/EOStage/releases"><b>Releases</b></a> ·
   <a href="https://earth.eostage.org"><b>3D Earth Atlas</b></a> ·
   <a href="#features">Features</a> ·
@@ -68,7 +69,7 @@ Skip complex menus when you want: describe your region and goal in plain languag
 ### AOI Clipping & Offline PMTiles
 
 - Choose explicitly per task: **Native Archive** (`.zip` / `.tar`), **Expanded Asset Sets** (individual bands and metadata), or **Remote Spatial Subsets**.
-- Clip **NISAR** scenes by AOI, frequency, and polarization, or clip optical imagery and global satellite tiles to your AOI polygon, reproject (such as CGCS2000 or auto UTM), and export **GeoTIFF** or offline **PMTiles** for instant map preview.
+- Clip **NISAR** scenes by AOI, frequency, and polarization, or clip optical imagery and global satellite tiles to your AOI polygon, reproject (such as CGCS2000 or auto UTM), and export **GeoTIFF** or streaming single-file offline **PMTiles** (up to 2M tiles with resume support) for instant map preview.
 
 <p align="center">
   <a href="docs/assets/nisar-subset.webp">
@@ -155,7 +156,7 @@ EOStage integrates **60+ Earth observation datasets** across SAR, optical, eleva
 - [x] **Unified map & AOI workbench:** administrative lookup, drawing, vector import, and frozen search batches
 - [x] **60+ Earth observation datasets:** Sentinel-1, NISAR, Landsat, Sentinel-2, multi-source DEMs, precise orbits, earthquakes, and GNSS
 - [x] **60-year historical imagery:** Esri Wayback timeline and USGS KeyHole (CORONA / KH-7 / KH-9) declassified archives
-- [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets, optical/tile polygon clipping, GeoTIFF and offline PMTiles
+- [x] **AOI clipping & offline export:** NISAR remote HTTP Range subsets, optical/tile polygon clipping, GeoTIFF and streaming offline PMTiles (up to 2M tiles)
 - [x] **Resumable download engine:** concurrent tasks, pause/resume, integrity verification, and companion orbit/DEM coordination
 - [x] **DEM datum conversion:** EGM96 / EGM2008 to WGS84 ellipsoidal height via optional staged native GDAL/PROJ runtime
 - [x] **GeoAgent & extensions:** plain-language search and local spatial analysis on the map, plus skills, MCP connectors, and `.zip` plugins
