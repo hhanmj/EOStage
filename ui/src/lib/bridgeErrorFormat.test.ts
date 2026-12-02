@@ -677,3 +677,35 @@ test("Bhoonidhi response invalid surfaces retryable Chinese guidance when contex
   assert.match(genericContext, /Bhoonidhi.*重试/);
   assert.doesNotMatch(genericContext, /查看错误码与诊断/);
 });
+
+test("TIANDITU_TOKEN_REQUIRED, XYZ_*, and Wayback errors preserve guidance cleanly without internal codes or secrets", () => {
+  const wrappedTianditu = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    message_key: "application_service.invalid_request",
+    context:
+      "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 数据服务账号」中填写后重试。",
+  });
+  assert.match(wrappedTianditu, /配置您自己的天地图 Key/);
+  assert.match(wrappedTianditu, /数据服务账号/);
+  assert.doesNotMatch(wrappedTianditu, /V3_OPEN_GEODATA_QUERY_FAILED|TIANDITU_TOKEN_REQUIRED|检索服务响应异常/);
+
+  const rawTianditu = formatBridgeError(
+    new Error("TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key"),
+  );
+  assert.match(rawTianditu, /数据服务账号/);
+  assert.doesNotMatch(rawTianditu, /TIANDITU_TOKEN_REQUIRED/);
+
+  const xyzMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "XYZ_INVALID_URL_TEMPLATE (https://tiles.example.com/secret?tk=abc): bad port from C:\\Users\\bob\\tiles",
+  });
+  assert.match(xyzMsg, /XYZ_INVALID_URL_TEMPLATE\s*:/);
+  assert.doesNotMatch(xyzMsg, /tiles\.example\.com|abc|Users\\bob/);
+
+  const waybackMsg = formatBridgeError({
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    context: "INVALID_WAYBACK_VERSION_ID: 版本号无效",
+  });
+  assert.match(waybackMsg, /INVALID_WAYBACK_VERSION_ID:/);
+  assert.match(waybackMsg, /版本号无效/);
+});

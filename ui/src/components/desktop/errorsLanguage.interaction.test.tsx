@@ -159,3 +159,26 @@ test("formatSourceSearchFailureReason localizes BHOONIDHI_RESPONSE_INVALID acros
 
   assert.equal(formatSourceSearchFailureReason(null, "fallback-error"), "fallback-error");
 });
+
+test("formatBridgeErrorValue localizes TIANDITU_TOKEN_REQUIRED across zh-CN, en, and ja without internal codes", () => {
+  const wrapped = {
+    code: "V3_OPEN_GEODATA_QUERY_FAILED",
+    message_key: "application_service.invalid_request",
+    context: "TIANDITU_TOKEN_REQUIRED: 批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 -> 数据服务账号」中填写后重试。",
+  };
+
+  mount("zh-CN");
+  const zhText = formatBridgeErrorValue(wrapped);
+  assert.equal(zhText, MESSAGES["zh-CN"].errors.bridgeText.tiandituTokenRequired);
+  assert.doesNotMatch(zhText, /V3_OPEN_GEODATA_QUERY_FAILED|TIANDITU_TOKEN_REQUIRED/);
+
+  act(() => setLocale?.("en"));
+  const enText = formatBridgeErrorValue(wrapped);
+  assert.equal(enText, en.bridgeText.tiandituTokenRequired);
+  assert.doesNotMatch(enText, /[\u4e00-\u9fff]|V3_OPEN_GEODATA_QUERY_FAILED|TIANDITU_TOKEN_REQUIRED/);
+
+  act(() => setLocale?.("ja"));
+  const jaText = formatBridgeErrorValue(wrapped);
+  assert.equal(jaText, ja.bridgeText.tiandituTokenRequired);
+  assert.doesNotMatch(jaText, /V3_OPEN_GEODATA_QUERY_FAILED|TIANDITU_TOKEN_REQUIRED/);
+});

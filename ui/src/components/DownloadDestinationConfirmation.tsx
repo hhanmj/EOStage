@@ -1274,7 +1274,26 @@ export function DownloadDestinationConfirmation({
         )}
         {state.error && (
           <div role="alert" className="mt-3 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-sp-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-            {state.error}
+            <span>{state.error}</span>
+            {onOpenAccountSettings
+              && state.draft.acquisition.frozenParameters?.resource_id === "auxiliary.xyz-tiles.v1"
+              && (
+                String(state.draft.acquisition.frozenParameters?.tile_source_label ?? "").startsWith("tianditu")
+                || ["tianditu_cia", "tianditu_cva"].includes(
+                  String(state.draft.acquisition.frozenParameters?.overlay_source ?? ""),
+                )
+              )
+              && /天地图|Tianditu|天地図/.test(state.error) && (
+                <button
+                  type="button"
+                  data-testid="confirm-open-tianditu-account-btn"
+                  disabled={busy}
+                  onClick={() => (onOpenAccountSettings as (accountId?: string) => void)("tianditu")}
+                  className="ml-2 inline-flex items-center font-medium text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                >
+                  {t("errors.bridgeText.openTiandituAccount")}
+                </button>
+              )}
           </div>
         )}
         </div>

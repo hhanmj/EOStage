@@ -321,6 +321,8 @@ export const errors: Messages["errors"] = {
     openGeodataAuth: "このデータソースには有効な認証情報またはアクセス権限（HTTP 401/403）が必要です。「設定 → データサービスアカウント」で状態を確認して再試行してください。",
     openGeodataUpstreamBusy: "データ提供元のサービスが一時的に混雑または利用不可となっています。しばらくしてから再試行してください。",
     dlrEnmapPortalHint: "DLR EOC の公開 STAC カタログが一時的に利用できません。シーン ID を確認後、eoweb.dlr.de にログインしてダウンロードしてください。",
+    tiandituTokenRequired: "天地図タイルのバッチダウンロードにはご自身の天地図 Key が必要です。「設定 → データサービスアカウント」で入力してから再試行してください。",
+    openTiandituAccount: "天地図 Token を設定",
   },
   messageKeys: {
     shell: {

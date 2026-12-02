@@ -319,6 +319,8 @@ export const errors = {
     openGeodataAuth: "该数据源需要有效的认证凭据或访问权限（HTTP 401/403），请在「设置 → 数据服务账号」核对凭据状态后重试。",
     openGeodataUpstreamBusy: "远端数据源服务暂时繁忙或不可用，请稍后重试。",
     dlrEnmapPortalHint: "DLR EOC 公开目录暂不可用；若已确认景号，请前往 eoweb.dlr.de 登录下载。",
+    tiandituTokenRequired: "批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 → 数据服务账号」中填写后重试。",
+    openTiandituAccount: "前往配置天地图 Token",
   },
   messageKeys: {
     shell: {

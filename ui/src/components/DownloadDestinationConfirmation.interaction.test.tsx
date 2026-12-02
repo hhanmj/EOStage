@@ -754,3 +754,55 @@ test("SAR companion checkboxes appear strictly on Sentinel-1 (hidden on Black Ma
   assert.equal(demBox.checked, true);
   s1View.unmount();
 });
+
+test("XYZ Tianditu submission failure keeps modal open, displays error, and offers one-click account shortcut", async () => {
+  const accountTargets: string[] = [];
+  render(
+    <DownloadDestinationConfirmation
+      draft={createDownloadAcquisitionDraft({
+        sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
+        sourceBatchRevision: 0,
+        selectionScope: "exact_item",
+        selectedProductIds: ["xyz-tile-z15"],
+        acquisition: {
+          kind: "generic_sar",
+          frozenParameters: {
+            dedicated_geodata: true,
+            dedicated_action: "xyz_tiles",
+            resource_id: "auxiliary.xyz-tiles.v1",
+            tile_source_label: "tianditu_satellite",
+            dataset_label: "全球高清卫星与底图瓦片 (XYZ Tiles) (Z15)",
+          },
+        },
+        destinationPrefill: "F:/downloads/xyz",
+        layout: "direct",
+        taskPolicy: "default",
+        concurrency: 2,
+      })}
+      activeResourceId="auxiliary.xyz-tiles.v1"
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onOpenAccountSettings={(accountId) => {
+        accountTargets.push(accountId);
+      }}
+      onConfirm={async () => {
+        throw new Error(
+          "批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 → 数据服务账号」中填写后重试。",
+        );
+      }}
+    />,
+  );
+
+  assert.equal(screen.queryByTestId("confirm-open-tianditu-account-btn"), null);
+  fireEvent.click(screen.getByRole("button", { name: "创建下载任务" }));
+
+  await waitFor(() => {
+    const alert = screen.getByRole("alert");
+    assert.match(alert.textContent ?? "", /批量下载天地图瓦片需要配置您自己的天地图 Key/);
+    assert.ok(screen.getByTestId("confirm-open-tianditu-account-btn"));
+  });
+
+  assert.ok(screen.getByRole("dialog", { name: "确认下载任务" }));
+  fireEvent.click(screen.getByTestId("confirm-open-tianditu-account-btn"));
+  assert.deepEqual(accountTargets, ["tianditu"]);
+});

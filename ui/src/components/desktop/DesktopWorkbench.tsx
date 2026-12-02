@@ -1756,6 +1756,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, []);
   const lastTriggerErrorRef = useRef<string | null>(null);
+  const lastXyzProducedOutputRef = useRef(false);
   type FrozenGeodataSnapshot = {
     resourceId: string;
     datasetProvider?: string;
@@ -4516,6 +4517,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           let allAlreadyRecorded = true;
           let allTasksRecorded = true;
           let lastRecordErr = "";
+          lastXyzProducedOutputRef.current = false;
 
           const singleMultiZoomCall = isSingleFileTileArchive || !toolOpts.xyzTileStitchMosaic;
           for (const period of periodList) {
@@ -4707,6 +4709,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           if (lastOkRes) {
+            lastXyzProducedOutputRef.current = true;
             await taskOverviewSource.refreshNow();
             const preActivateCtx = isCurrentSearch() && isCurrentResultContext();
             if (preActivateCtx) {
@@ -6405,8 +6408,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const errorObj = err?.error || err;
       const codeStr = errorObj?.code;
       const code = codeStr ? `[${codeStr}] ` : "";
-      const msg = preferCodeExplanation(errorObj?.message_zh, codeStr) || errorObj?.message || translate("mapWorkbench.desktop.searchServiceFailed");
-      lastTriggerErrorRef.current = `${code}${msg}`;
+      const isOpenGeodataFailure = codeStr === "V3_OPEN_GEODATA_QUERY_FAILED";
+      const formattedGeodataMsg = isOpenGeodataFailure
+        ? formatBridgeErrorValue(errorObj)
+        : "";
+      const msg = isOpenGeodataFailure
+        ? formattedGeodataMsg
+        : preferCodeExplanation(errorObj?.message_zh, codeStr) || errorObj?.message || translate("mapWorkbench.desktop.searchServiceFailed");
+      const fullErrorText = isOpenGeodataFailure ? msg : `${code}${msg}`;
+      lastTriggerErrorRef.current = fullErrorText;
       const isOpticalFailover =
         activeResourceId === "science.sentinel-2.l2a.v1" ||
         activeResourceId === "science.sentinel-2.l1c.v1" ||
@@ -6414,7 +6424,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
         // 静默切换备用光学数据源并重试
       } else {
-        setSearchError(`${code}${msg}`);
+        setSearchError(fullErrorText);
         if (scientificMode === "dem" || scientificMode === "convert") {
           const missing = detectMissingComponentsFromError(err, {
             sourceDatumOrDataset:
@@ -12037,24 +12047,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   updateWorkbenchToolOptions({ openGeodataOutputDir: cleanOut });
                 }
               }
-              setDownloadConfirmationDraft(null);
-              if (
-                dedicatedAction === "xyz_tiles" ||
-                dedicatedAction === "dem_download" ||
-                dedicatedAction === "orbit_download"
-              ) {
-                setDownloadDrawerOpen(true);
+              if (dedicatedAction === "xyz_tiles") {
+                const reqSourceGen = sourceSwitchGenerationRef.current;
+                const reqModeGen = modeSwitchGenerationRef.current;
+                lastTriggerErrorRef.current = null;
+                lastXyzProducedOutputRef.current = false;
                 setDownloadBusy(true);
+                let anySucceeded = false;
+                let anyProducedOutput = false;
                 try {
                   const multiXyzSnaps =
-                    dedicatedAction === "xyz_tiles" &&
                     Array.isArray(frozen?.frozen_xyz_snapshots) &&
                     frozen.frozen_xyz_snapshots.length > 1
                       ? (frozen.frozen_xyz_snapshots as FrozenXyzSnapshot[])
                       : null;
                   if (multiXyzSnaps) {
-                    const reqSourceGen = sourceSwitchGenerationRef.current;
-                    const reqModeGen = modeSwitchGenerationRef.current;
                     for (const snap of multiXyzSnaps) {
                       if (
                         !isMountedRef.current ||
@@ -12064,36 +12071,78 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       ) {
                         break;
                       }
-                      await handleTriggerSearch({
+                      lastXyzProducedOutputRef.current = false;
+                      const ok = Boolean(await handleTriggerSearch({
                         forceDownload: true,
                         overrideOutputDir: cleanOut,
                         explicitWaybackPeriods:
                           snap.waybackPeriods.length > 0 ? snap.waybackPeriods : undefined,
                         frozenXyzSnapshot: snap,
-                      });
+                      }));
+                      anySucceeded = anySucceeded || ok;
+                      anyProducedOutput = anyProducedOutput || lastXyzProducedOutputRef.current;
                     }
                   } else {
-                    await handleTriggerSearch({
+                    anySucceeded = Boolean(await handleTriggerSearch({
                       forceDownload: true,
                       overrideOutputDir: cleanOut,
                       overrideAutoConvertEllipsoid:
                         typeof frozen?.auto_convert_ellipsoid === "boolean"
                           ? frozen.auto_convert_ellipsoid
                           : undefined,
-                      frozenXyzSnapshot:
-                        dedicatedAction === "xyz_tiles"
-                          ? ((frozen?.frozen_xyz_snapshot ?? undefined) as FrozenXyzSnapshot | undefined)
-                          : undefined,
-                      frozenDemSnapshot:
-                        dedicatedAction === "dem_download"
-                          ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
-                          : undefined,
-                      frozenOrbitSnapshot:
-                        dedicatedAction === "orbit_download"
-                          ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
-                          : undefined,
-                    });
+                      frozenXyzSnapshot: (frozen?.frozen_xyz_snapshot ?? undefined) as
+                        | FrozenXyzSnapshot
+                        | undefined,
+                    }));
+                    anyProducedOutput = lastXyzProducedOutputRef.current;
                   }
+                  if (
+                    !isMountedRef.current ||
+                    sourceSwitchGenerationRef.current !== reqSourceGen ||
+                    modeSwitchGenerationRef.current !== reqModeGen
+                  ) {
+                    if (isMountedRef.current) setDownloadConfirmationDraft(null);
+                    return;
+                  }
+                  if (!anySucceeded && !anyProducedOutput) {
+                    throw new Error(
+                      lastTriggerErrorRef.current || translate("mapWorkbench.desktop.actionFailed"),
+                    );
+                  }
+                  setDownloadConfirmationDraft(null);
+                  if (anySucceeded) {
+                    setDownloadDrawerOpen(true);
+                  }
+                  void taskOverviewSource.refreshNow().catch(() => {});
+                } finally {
+                  setDownloadBusy(false);
+                }
+                return;
+              }
+              setDownloadConfirmationDraft(null);
+              if (
+                dedicatedAction === "dem_download" ||
+                dedicatedAction === "orbit_download"
+              ) {
+                setDownloadDrawerOpen(true);
+                setDownloadBusy(true);
+                try {
+                  await handleTriggerSearch({
+                    forceDownload: true,
+                    overrideOutputDir: cleanOut,
+                    overrideAutoConvertEllipsoid:
+                      typeof frozen?.auto_convert_ellipsoid === "boolean"
+                        ? frozen.auto_convert_ellipsoid
+                        : undefined,
+                    frozenDemSnapshot:
+                      dedicatedAction === "dem_download"
+                        ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
+                        : undefined,
+                    frozenOrbitSnapshot:
+                      dedicatedAction === "orbit_download"
+                        ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
+                        : undefined,
+                  });
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } finally {
                   setDownloadBusy(false);

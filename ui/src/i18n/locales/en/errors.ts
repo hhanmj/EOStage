@@ -321,6 +321,8 @@ export const errors: Messages["errors"] = {
     openGeodataAuth: "This data source requires valid credentials or access permission (HTTP 401/403). Check your account status in Settings -> Data Service Accounts and retry.",
     openGeodataUpstreamBusy: "The upstream data service is temporarily busy or unavailable. Please try again later.",
     dlrEnmapPortalHint: "The DLR EOC public STAC catalogue is temporarily unavailable; once you identify a scene ID, sign in and download from eoweb.dlr.de.",
+    tiandituTokenRequired: "Batch downloading Tianditu tiles requires your own Tianditu Key. Configure it in Settings -> Data Service Accounts and retry.",
+    openTiandituAccount: "Configure Tianditu Token",
   },
   messageKeys: {
     shell: {
