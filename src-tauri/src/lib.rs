@@ -2089,7 +2089,7 @@ fn run_desktop_with_application_service(
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
-    builder
+    let builder = builder
         .manage(ui_smoke_state)
         .setup(|app| {
             // L5 recheck 2026-10-19 (experiment C): the configured windows were
@@ -2102,6 +2102,10 @@ fn run_desktop_with_application_service(
             }
             if let Some(main_window) = app.get_webview_window("main") {
                 apply_native_rounded_window_corners(&main_window);
+                #[cfg(target_os = "macos")]
+                if macos_cdp_bridge::is_background_test_mode_requested() {
+                    let _ = main_window.hide();
+                }
             }
             // Downloader enhancement D1c: an external WM_CLOSE must not destroy
             // tao's event target window; since D1d it closes the main window
@@ -2639,8 +2643,31 @@ fn run_desktop_with_application_service(
             commands::ui_smoke_checkpoint,
             commands::ui_smoke_phase_a_complete,
             commands::ui_smoke_captured_search_query,
-        ])
-        .run(tauri::generate_context!())
+        ]);
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let background_test_mode = macos_cdp_bridge::is_background_test_mode_requested();
+    #[cfg(target_os = "macos")]
+    if background_test_mode {
+        for win_cfg in &mut context.config_mut().app.windows {
+            win_cfg.visible = false;
+            win_cfg.focus = false;
+            win_cfg.maximized = false;
+        }
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = builder.build(context)?;
+    #[cfg(target_os = "macos")]
+    if background_test_mode {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        let _ = app.set_dock_visibility(false);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+    }
+    app.run(|_, _| {});
+    Ok(())
 }
 
 #[cfg(test)]

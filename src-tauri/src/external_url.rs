@@ -143,7 +143,15 @@ pub fn spawn_oauth_loopback_listener(window: tauri::WebviewWindow) {
                         "window.__EOSTAGE_LAST_OAUTH_CALLBACK__ = {u}; window.dispatchEvent(new CustomEvent('eostage:oauth-callback', {{ detail: {{ url: {u} }} }}));",
                         u = serialized_url
                     );
-                    let _ = window.set_focus();
+                    #[cfg(target_os = "macos")]
+                    let suppress_focus =
+                        crate::macos_cdp_bridge::is_background_test_mode_requested()
+                            || crate::macos_cdp_bridge::is_active();
+                    #[cfg(not(target_os = "macos"))]
+                    let suppress_focus = false;
+                    if !suppress_focus {
+                        let _ = window.set_focus();
+                    }
                     let _ = window.eval(&js);
                 }
                 break;

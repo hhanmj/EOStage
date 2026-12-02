@@ -187,8 +187,8 @@ pub fn shutdown() {
     let _ = Command::new("pkill").args(["-9", "-f", &pat]).status();
 }
 
-fn parse_cdp_port() -> Option<u16> {
-    let raw = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok()?;
+fn parse_cdp_port_from(raw: Option<&str>) -> Option<u16> {
+    let raw = raw?;
     for token in raw.split_whitespace() {
         if let Some(port_str) = token.strip_prefix("--remote-debugging-port=") {
             if let Ok(port) = port_str.trim().parse::<u16>() {
@@ -197,6 +197,72 @@ fn parse_cdp_port() -> Option<u16> {
         }
     }
     None
+}
+
+fn parse_cdp_port() -> Option<u16> {
+    parse_cdp_port_from(
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn is_truthy_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+pub fn is_background_test_mode_requested_from(
+    bg_env: Option<&str>,
+    webview2_args: Option<&str>,
+) -> bool {
+    is_truthy_flag(bg_env) || parse_cdp_port_from(webview2_args).is_some()
+}
+
+pub fn is_background_test_mode_requested() -> bool {
+    is_background_test_mode_requested_from(
+        std::env::var("EOSTAGE_MAC_BACKGROUND_TEST").ok().as_deref(),
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn is_headed_mode_requested(raw: Option<&str>) -> bool {
+    is_truthy_flag(raw)
+}
+
+fn build_chrome_launch_args(
+    cdp_port: u16,
+    bound_ui_port: u16,
+    profile_dir: &Path,
+    headed: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--remote-debugging-port={cdp_port}"),
+        build_remote_allow_origins_arg(cdp_port, bound_ui_port),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--use-mock-keychain".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--disable-sync".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-popup-blocking".to_owned(),
+        "--disable-background-timer-throttling".to_owned(),
+        "--disable-backgrounding-occluded-windows".to_owned(),
+        "--disable-renderer-backgrounding".to_owned(),
+        "--lang=zh-CN".to_owned(),
+        "--window-size=1320,880".to_owned(),
+    ];
+    if headed {
+        args.push(format!("--app=http://127.0.0.1:{bound_ui_port}/index.html"));
+    } else {
+        args.push("--headless=new".to_owned());
+        args.push(format!("http://127.0.0.1:{bound_ui_port}/index.html"));
+    }
+    args
 }
 
 fn resolve_dist_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -698,12 +764,15 @@ pub fn start_if_requested(app: AppHandle) {
     ACTIVE_CDP_PORT.store(cdp_port, Ordering::SeqCst);
     let _ = bridge_token();
     BRIDGE_ACTIVE.store(true, Ordering::SeqCst);
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    let _ = app.set_dock_visibility(false);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
     let target_ui_port = resolve_cdp_ui_port();
     let profile_dir = resolve_cdp_profile_dir();
     let pkill_pattern = cdp_pkill_pattern(cdp_port);
+    let headed = is_headed_mode_requested(std::env::var("EOSTAGE_MAC_CDP_HEADED").ok().as_deref());
     let dist_dir = resolve_dist_dir(&app);
     std::thread::spawn(move || {
         let mut listener_opt = None;
@@ -731,19 +800,10 @@ pub fn start_if_requested(app: AppHandle) {
 
         let chrome_bin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
         if Path::new(chrome_bin).exists() {
+            let chrome_args =
+                build_chrome_launch_args(cdp_port, bound_ui_port, &profile_dir, headed);
             if let Ok(child) = Command::new(chrome_bin)
-                .arg(format!("--remote-debugging-port={cdp_port}"))
-                .arg(build_remote_allow_origins_arg(cdp_port, bound_ui_port))
-                .arg(format!("--user-data-dir={}", profile_dir.display()))
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-popup-blocking")
-                .arg("--disable-background-timer-throttling")
-                .arg("--disable-backgrounding-occluded-windows")
-                .arg("--disable-renderer-backgrounding")
-                .arg("--lang=zh-CN")
-                .arg("--window-size=1320,880")
-                .arg(format!("--app=http://127.0.0.1:{bound_ui_port}/index.html"))
+                .args(&chrome_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -952,5 +1012,38 @@ mod tests {
         assert_eq!(scoped, "remote-debugging-port=9392");
         assert!(!scoped.contains("eostage-mac-cdp-chrome"));
         assert_eq!(cdp_pkill_pattern(0), "eostage-mac-cdp-chrome");
+    }
+
+    #[test]
+    fn background_test_mode_and_chrome_args_are_headless_and_keychain_free_by_default() {
+        assert!(!is_background_test_mode_requested_from(None, None));
+        assert!(!is_background_test_mode_requested_from(Some("0"), Some("")));
+        assert!(is_background_test_mode_requested_from(Some("1"), None));
+        assert!(is_background_test_mode_requested_from(Some(" true "), None));
+        assert!(is_background_test_mode_requested_from(
+            None,
+            Some("--remote-debugging-port=9396 --force-renderer-accessibility")
+        ));
+
+        assert!(!is_headed_mode_requested(None));
+        assert!(!is_headed_mode_requested(Some("0")));
+        assert!(is_headed_mode_requested(Some("1")));
+        assert!(is_headed_mode_requested(Some("YES")));
+
+        let profile = PathBuf::from("/private/tmp/test-cdp");
+        let headless_args = build_chrome_launch_args(9396, 5173, &profile, false);
+        assert!(headless_args.contains(&"--headless=new".to_owned()));
+        assert!(headless_args.contains(&"--use-mock-keychain".to_owned()));
+        assert!(headless_args.contains(&"--password-store=basic".to_owned()));
+        assert!(headless_args.contains(&"--disable-sync".to_owned()));
+        assert!(headless_args.contains(&"http://127.0.0.1:5173/index.html".to_owned()));
+        assert!(!headless_args.iter().any(|arg| arg.starts_with("--app=")));
+
+        let headed_args = build_chrome_launch_args(9396, 5173, &profile, true);
+        assert!(!headed_args.contains(&"--headless=new".to_owned()));
+        assert!(headed_args.contains(&"--use-mock-keychain".to_owned()));
+        assert!(headed_args.contains(&"--password-store=basic".to_owned()));
+        assert!(headed_args.contains(&"--disable-sync".to_owned()));
+        assert!(headed_args.contains(&"--app=http://127.0.0.1:5173/index.html".to_owned()));
     }
 }
