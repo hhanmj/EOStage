@@ -654,7 +654,7 @@ test("DesktopWelcomeOnboarding separates Page-1 9x4 mosaic setup from Page-2 177
   assert.equal(mosaic.getAttribute("data-eo-distinct-pairs"), "36", "36 distinct places displayed on launch");
   assert.ok(
     (getByTestId("welcome-stage1-foreground").textContent || "").includes(
-      "多源遥感检索、空间预览与智能下载的一站式地球观测工作台。"
+      "面向多源遥感数据发现、空间核验与按需交付的跨平台桌面工作台。"
     ),
     "renders updated precise Stage-1 tagline"
   );

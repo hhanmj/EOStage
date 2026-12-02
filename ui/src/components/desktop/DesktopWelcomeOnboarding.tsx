@@ -87,7 +87,7 @@ const ONBOARDING_COPY: Record<Locale, OnboardingCopy> = {
   "zh-CN": {
     dialogLabel: "EOStage 欢迎引导",
     skip: "跳过",
-    stage1Tagline: "多源遥感检索、空间预览与智能下载的一站式地球观测工作台。",
+    stage1Tagline: "面向多源遥感数据发现、空间核验与按需交付的跨平台桌面工作台。",
     languageTitle: "界面语言",
     languageAutoDesc: (name) => `默认跟随系统（已识别 ${name}）`,
     languageManualDesc: "已手动选择",
@@ -111,7 +111,7 @@ const ONBOARDING_COPY: Record<Locale, OnboardingCopy> = {
   en: {
     dialogLabel: "EOStage Welcome",
     skip: "Skip",
-    stage1Tagline: "An all-in-one Earth observation workbench for multi-source search, spatial preview, and smart downloads.",
+    stage1Tagline: "A cross-platform desktop workbench for discovering, inspecting, and delivering multi-source Earth observation data.",
     languageTitle: "Interface Language",
     languageAutoDesc: (name) => `Follows OS automatically (${name})`,
     languageManualDesc: "Manual preference",
@@ -135,7 +135,7 @@ const ONBOARDING_COPY: Record<Locale, OnboardingCopy> = {
   ja: {
     dialogLabel: "EOStage ようこそ",
     skip: "スキップ",
-    stage1Tagline: "多源衛星データの検索・空間プレビュー・スマートダウンロードを統合した地球観測ワークベンチ。",
+    stage1Tagline: "多源地球観測データの発見・空間検証・オンデマンド配信を担うクロスプラットフォームデスクトップワークベンチ。",
     languageTitle: "表示言語",
     languageAutoDesc: (name) => `システム言語を自動認識（${name}）`,
     languageManualDesc: "手動選択",

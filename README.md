@@ -6,8 +6,8 @@
 </picture>
 
 <p>
-  <strong>A cross-platform desktop workbench for discovering, inspecting, and obtaining Earth observation data.</strong><br />
-  Search SAR, optical imagery, DEMs, and supporting products in one map workspace, with AOI-based access, recoverable downloads, and GeoAgent-assisted workflows.
+  <strong>A cross-platform desktop workbench for discovering, inspecting, and delivering multi-source Earth observation data.</strong><br />
+  Bring global open Earth observation data into one map workspace—enabling multi-source search, AOI subsetting, recoverable downloads, and GeoAgent-driven geospatial workflows.
 </p>
 
 <p>
@@ -48,7 +48,7 @@
 
 **EOStage** is an open-source Rust and Tauri desktop workbench for discovering, inspecting, obtaining, and organizing multi-source Earth observation data across macOS and Windows. It is built for students and researchers learning InSAR and remote-sensing data preparation, practitioners managing repeated multi-provider searches and large transfers, and teams preparing reproducible inputs for downstream scientific pipelines.
 
-EOStage focuses on the **data preparation stage before processing**: defining an area of interest (AOI), evaluating coverage and acquisition geometry, matching auxiliary products, and verifying physical outputs on disk. It is not a replacement for specialized processing suites such as ISCE, MintPy, SNAP, or SARscape, nor is it a general-purpose desktop GIS analysis platform.
+Centered on your area of interest (AOI), EOStage builds a complete loop from data discovery to verified local outputs—covering footprint and acquisition-geometry inspection, companion orbit/DEM matching, spatial subsetting, vertical datum conversion, and disk verification, with GeoAgent directly executing search, planning, and tool orchestration.
 
 ## Statement of Need
 
@@ -58,16 +58,16 @@ EOStage consolidates these preparation steps into a single persistent desktop wo
 
 ## Key Capabilities
 
-### 1. Unified Map & AOI Workbench
+### 1. Unified Map, AOI Workbench & Historical Imagery
 
 - Define an AOI by administrative region lookup, interactive map drawing, or importing local vector boundaries (including multi-feature selection).
-- Switch across SAR, optical, DEM, thematic, atmospheric, and Google Earth Engine (GEE) catalog workflows in one capability-driven interface where filters adapt to the selected dataset.
-- Keep search batches isolated: each completed search freezes its AOI, parameters, and candidate snapshot so new queries never overwrite earlier context.
+- Explore **Esri Wayback historical imagery timelines** alongside **USGS Declassified KeyHole (CORONA / KH-7 / KH-9)** archives in one map workspace to trace land-surface evolution from the 1960s through recent multi-year releases.
+- Switch across SAR, optical, DEM, thematic, atmospheric, and Google Earth Engine (GEE) catalog workflows in one capability-driven interface where filters adapt automatically and each completed search freezes its AOI, parameters, and candidate snapshot.
 
-### 2. Multi-Source Discovery & On-Demand Access
+### 2. Multi-Source Discovery, AOI Clipping & Offline PMTiles
 
 - Distinguish explicitly between **Native Archive** downloads (`.zip` / `.tar`), **Expanded Asset Sets** (per-band or metadata cloud-native assets), and **Remote Spatial Subsets** (AOI-clipped products).
-- Configure NISAR AOI subsets by frequency and polarization, or clip supported optical products by band and output grid before transferring full multi-gigabyte archives.
+- Configure NISAR AOI subsets by frequency and polarization, or clip optical imagery and global satellite tiles precisely to your AOI polygon boundary, reproject to CRS options such as CGCS2000 or auto UTM, and export to **GeoTIFF** or self-contained offline **PMTiles** for instant local map preview.
 
 <p align="center">
   <a href="docs/assets/nisar-subset.webp">
@@ -87,11 +87,10 @@ EOStage consolidates these preparation steps into a single persistent desktop wo
   <em>Optical AOI clipping controls: configuring band selection, output CRS/grid, and per-scene coverage inspection prior to task creation.</em>
 </p>
 
-### 3. Recoverable Transfer Engine & Companion Delivery
+### 3. Recoverable Transfer Engine & Multi-Source Hazard Coordination
 
-- Manage concurrent downloads across isolated tasks bound to explicit output directories, with pause, resume, retry, cancel, and deletion controls.
-- Monitor active transfers either in the dedicated Download Center or via the live drawer alongside the map workbench, with byte-level progress and diagnostic logs.
-- Schedule companion data—Sentinel-1 orbits, reference DEMs, and GACOS atmospheric delay requests—from the same acquisition context.
+- Manage concurrent downloads across isolated tasks bound to explicit output directories, with pause, resume, retry, cancel, and deletion controls via the Download Center or the slide-out map drawer.
+- Switch seamlessly in one AOI across **Sentinel-1 SAR**, **30m DEMs**, **USGS Earthquake catalogs**, **GNSS stations**, and optical scenes, while bundling companion Sentinel-1 orbits (`POEORB`), reference DEMs, and GACOS atmospheric delays.
 
 <p align="center">
   <a href="docs/assets/download-drawer.webp">
@@ -102,15 +101,15 @@ EOStage consolidates these preparation steps into a single persistent desktop wo
   <em>Live download drawer docked beside the map workbench for monitoring progress, pausing, resuming, and reviewing task status.</em>
 </p>
 
-### 4. DEM Datum Conversion & InSAR Preparation
+### 4. DEM Datum Conversion & Analysis-Ready Preparation
 
 - Discover and prepare global elevation datasets including Copernicus DEM (GLO-30 / GLO-90), NASADEM, SRTM, ALOS World 3D, FABDEM, and ASTER GDEM.
-- Convert orthometric heights (EGM96 / EGM2008) to WGS84 ellipsoidal heights and format SARscape-compatible outputs when a reviewed native GDAL/PROJ runtime and vertical grids are staged.
+- Convert orthometric heights (EGM96 / EGM2008) to WGS84 ellipsoidal heights and format structured outputs when a reviewed native GDAL/PROJ runtime and vertical grids are staged.
 
-### 5. GeoAgent & Extension Hub
+### 5. GeoAgent Autonomous Workflows, Local Spatial Analysis & Extension Hub
 
-- Pair natural-language assistance with the live map workbench using `/skill`, `@dataset`, and `#aoi` references to inspect datasets, formulate queries, and stage workflows.
-- Browse and manage modular **geoscience/GIS/InSAR skill packages & core orchestration workflows**, alongside MCP connectors, installable plugin bundles (`.zip`), and local runtime components.
+- Pair natural-language execution directly with the live map workbench: describe your goal in plain language (for example, *"Search all SAR and optical scenes over Hubei from the past three months"*), and GeoAgent autonomously selects tools, invokes matching skills, runs local raster-to-vector analysis, and pushes highlighted vector results onto the map; `#aoi`, `@dataset`, and `/skill` remain available as optional explicit shortcuts for fixed workflows.
+- Browse and manage modular **geoscience/GIS skill packages & orchestration workflows**, alongside MCP connectors, installable plugin bundles (`.zip`), and local runtime components.
 
 <p align="center">
   <a href="docs/assets/extensions.webp">
