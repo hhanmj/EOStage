@@ -57,7 +57,8 @@ import type {
   TypedError,
   ApplicationTask,
 } from "@/shell/api/types";
-import { preferCodeExplanation } from "@/shell/api/errorExplanations";
+import { explainErrorCode, preferCodeExplanation } from "@/shell/api/errorExplanations";
+import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import { possiblyIncompleteLabel } from "@/lib/catalogSearchCountSummary";
 import {
   deliveryCounts,
@@ -150,6 +151,31 @@ export const DEFAULT_SORT_KEYS = [
   { key: "frame", label: "Frame" },
   { key: "size", labelKey: "mapWorkbench.results.size" },
 ] as const;
+
+export function formatSourceSearchFailureReason(
+  lastError: TypedError | null | undefined,
+  fallbackSearchError: string | null | undefined,
+): string | null {
+  if (lastError) {
+    if (lastError.code && explainErrorCode(lastError.code)) {
+      return preferCodeExplanation(lastError.message_zh, lastError.code);
+    }
+    if (lastError.code) {
+      return formatBridgeErrorValue({
+        code: lastError.code,
+        error: lastError.message_zh ?? undefined,
+        context: lastError.message_zh ?? undefined,
+      });
+    }
+    if (lastError.message_zh && lastError.message_zh.trim()) {
+      return lastError.message_zh.trim();
+    }
+  }
+  if (fallbackSearchError && fallbackSearchError.trim()) {
+    return fallbackSearchError.trim();
+  }
+  return null;
+}
 
 export interface ManualWorkbenchProps {
   layoutWidth?: number;
@@ -470,6 +496,10 @@ export function ManualWorkbench({
   const deliveryLoading = isLoading(batchDelivery);
   const hasPreviousBatch = Boolean(activeSourceView?.batch_id) && !deliveryLoading;
   const hasLastErrorWithBatch = Boolean(activeSourceView?.last_error && activeSourceView?.batch_id);
+  const localizedSourceFailureReason = formatSourceSearchFailureReason(
+    activeSourceView?.last_error,
+    searchError,
+  );
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
   const hasMoreResults = scenes.length < totalCount;
@@ -2042,18 +2072,33 @@ export function ManualWorkbench({
         {/* 失败保留上一批横幅 */}
         {hasLastErrorWithBatch && !isSearching && (
           <div
-            title={t("mapWorkbench.results.latestSearchFailed", { reason: preferCodeExplanation(activeSourceView?.last_error?.message_zh, activeSourceView?.last_error?.code) || t("mapWorkbench.results.noReasonReturned") })}
+            data-testid="retained-batch-error-banner"
+            title={t("mapWorkbench.results.latestSearchFailed", { reason: localizedSourceFailureReason || t("mapWorkbench.results.noReasonReturned") })}
             className="flex h-8 shrink-0 items-center justify-between gap-2 bg-sp-warning-bg px-3 text-xs text-sp-warning-text border-b border-sp-line font-medium overflow-hidden"
           >
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
               <span className="truncate whitespace-nowrap">
-                {t("mapWorkbench.results.latestSearchFailed", { reason: preferCodeExplanation(activeSourceView?.last_error?.message_zh, activeSourceView?.last_error?.code) || t("mapWorkbench.results.noReasonReturned") })}
+                {t("mapWorkbench.results.latestSearchFailed", { reason: localizedSourceFailureReason || t("mapWorkbench.results.noReasonReturned") })}
               </span>
             </div>
-            <span className="shrink-0 whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
-              {t("mapWorkbench.results.continueBrowsing")}
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
+                {t("mapWorkbench.results.continueBrowsing")}
+              </span>
+              {onTriggerSearch && (
+                <button
+                  type="button"
+                  data-testid="retained-batch-retry-btn"
+                  disabled={isSearching}
+                  onClick={onTriggerSearch}
+                  className="h-6 shrink-0 whitespace-nowrap px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs font-medium text-sp-warning-text hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3 shrink-0" />
+                  <span>{L.resultsExtra.retryBtn}</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -2148,10 +2193,7 @@ export function ManualWorkbench({
               visual={<EmptyStateIcon name="alert" size={48} />}
               title={L.resultsExtra.searchIncompleteTitle}
               description={
-                preferCodeExplanation(
-                  activeSourceView?.last_error?.message_zh,
-                  activeSourceView?.last_error?.code
-                ) || L.resultsExtra.searchIncompleteFallback
+                localizedSourceFailureReason || L.resultsExtra.searchIncompleteFallback
               }
               primaryAction={{
                 label: L.resultsExtra.retryBtn,

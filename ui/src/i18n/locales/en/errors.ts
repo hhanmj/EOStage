@@ -310,6 +310,7 @@ export const errors: Messages["errors"] = {
     demNativeGisUnavailable: "Local Native GIS Engine (GDAL / PROJ) runtime is not installed, so DEM planning, mosaicking, and download are unavailable. Open Settings -> Runtime Components to install or repair it and retry.",
     demCredentialUnavailable: "This DEM data source requires a configured data service account (such as NASA Earthdata or OpenTopography API Key). Open Settings -> Data Service Accounts to configure it and retry.",
     bhoonidhiAuthDetail: "Bhoonidhi authentication is incomplete: {detail}.",
+    bhoonidhiResponseInvalidRetry: "Bhoonidhi returned an abnormal or incomplete upstream response; no partial results were imported. Please retry shortly or narrow the search range.",
     invalidRequestDetail: "The request parameters are invalid: {detail}.",
     providerOperationDetail: "The data source operation failed: {detail}.",
     footprintMissing: "This result has no scene footprint. Search again and retry.",

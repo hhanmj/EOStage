@@ -308,6 +308,7 @@ export const errors = {
     demNativeGisUnavailable: "当前未安装本地 Native GIS Engine (GDAL / PROJ) 运行组件，暂无法执行 DEM 规划、拼接与下载。请前往「设置 → 运行组件」安装或修复后重试。",
     demCredentialUnavailable: "该 DEM 数据源需要配置对应的数据服务账号（如 NASA Earthdata 或 OpenTopography API Key）。请前往「设置 → 数据服务账号」配置后重试。",
     bhoonidhiAuthDetail: "Bhoonidhi 身份认证未完成：{detail}。",
+    bhoonidhiResponseInvalidRetry: "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试。",
     invalidRequestDetail: "当前请求参数无效：{detail}。",
     providerOperationDetail: "数据源操作失败：{detail}。",
     footprintMissing: "当前结果缺少场景覆盖范围，请重新检索后重试。",

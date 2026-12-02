@@ -841,3 +841,73 @@ test("10. [Wave 6 Item 6] Data source filter contract drives ERA5 single-epoch U
   assert.ok(eqView.getByTestId("usgs-max-depth-input").getAttribute("aria-label"));
   eqView.unmount();
 });
+
+test("10. AOI group renders exactly once with unique #group-aoi-body and valid focus target across modes", async () => {
+  cleanup();
+  const singleAoiCases: Array<{ label: string; props: Partial<ManualConditionsPanelProps> }> = [
+    { label: "SAR Sentinel-1", props: { activeResourceId: "science.sentinel-1.standard.v1" } },
+    { label: "SAR NISAR S-band", props: { activeResourceId: "science.nisar.s.ssar.rslc.v1" } },
+    { label: "Optical Landsat", props: { activeResourceId: "science.landsat.c2-l2.v1" } },
+    { label: "Thematic XYZ/Wayback", props: { activeResourceId: "auxiliary.xyz-tiles.v1" } },
+    { label: "Historical KeyHole", props: { activeResourceId: "science.usgs.declass.v1" } },
+    { label: "Overture Maps", props: { activeResourceId: "science.overture.maps.v1" } },
+    { label: "S1 POEORB current", props: { activeResourceId: "orbit.sentinel-1.poeorb.v1", orbitSourceType: "current" } },
+    { label: "DEM planning", props: { scientificMode: "dem", activeResourceId: "dem.cop30.v1" } },
+  ];
+
+  for (const item of singleAoiCases) {
+    const view = render(<ManualConditionsPanel {...createBaseProps(item.props)} />);
+    assert.strictEqual(
+      view.container.querySelectorAll('[data-condition-group="aoi"]').length,
+      1,
+      `${item.label}: expected exactly one [data-condition-group="aoi"]`,
+    );
+    assert.strictEqual(
+      view.container.querySelectorAll("#group-aoi-body").length,
+      1,
+      `${item.label}: expected exactly one #group-aoi-body`,
+    );
+    view.unmount();
+  }
+
+  // focusCondition targets the single top-pinned AOI card cleanly
+  const focusView = render(
+    <ManualConditionsPanel
+      {...createBaseProps({
+        activeResourceId: "science.sentinel-1.standard.v1",
+        focusCondition: { group: "aoi", requestId: "focus-aoi-unique-1" },
+      })}
+    />,
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  });
+  const focusedAoi = focusView.container.querySelector('[data-condition-group="aoi"]');
+  assert.strictEqual(
+    focusedAoi?.getAttribute("data-condition-focused"),
+    "true",
+    "top AOI group should receive focusCondition attribute",
+  );
+  focusView.unmount();
+
+  // Global/local-folder no-AOI sources render zero AOI cards and suppress global note in local orbit mode
+  const localOrbitAliasView = render(
+    <ManualConditionsPanel
+      {...createBaseProps({
+        activeResourceId: "orbit.sentinel1.poeorb.v1",
+        orbitSourceType: "local",
+        onOrbitSourceTypeChange: () => {},
+      })}
+    />,
+  );
+  assert.strictEqual(localOrbitAliasView.container.querySelectorAll('[data-condition-group="aoi"]').length, 0);
+  assert.strictEqual(localOrbitAliasView.queryByTestId("global-no-aoi-note"), null);
+  localOrbitAliasView.unmount();
+
+  const igsNoAoiView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "ionospheric.igs.gim.v1" })} />,
+  );
+  assert.strictEqual(igsNoAoiView.container.querySelectorAll('[data-condition-group="aoi"]').length, 0);
+  assert.ok(igsNoAoiView.getByTestId("global-no-aoi-note"));
+  igsNoAoiView.unmount();
+});

@@ -659,3 +659,21 @@ test("Open geodata transport, timeout, path scrubbing, and typed prefixes format
   assert.match(noaaStreamMsg, /网络流读取中断/);
   assert.doesNotMatch(noaaStreamMsg, /检索服务响应异常/);
 });
+
+test("Bhoonidhi response invalid surfaces retryable Chinese guidance when contextualized and ignores generic fallback", () => {
+  const detailed = formatBridgeError({
+    code: "BHOONIDHI_RESPONSE_INVALID",
+    context: "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试",
+  });
+  assert.equal(
+    detailed,
+    "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试。",
+  );
+
+  const genericContext = formatBridgeError({
+    code: "BHOONIDHI_RESPONSE_INVALID",
+    context: "检索失败，请查看错误码与诊断",
+  });
+  assert.match(genericContext, /Bhoonidhi.*重试/);
+  assert.doesNotMatch(genericContext, /查看错误码与诊断/);
+});

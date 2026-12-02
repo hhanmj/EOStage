@@ -721,6 +721,22 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
                     .to_owned(),
             )
         }
+        ApplicationServiceError::Provider(source)
+            if source.code == "BHOONIDHI_RESPONSE_INVALID" =>
+        {
+            let msg = match source.debug_context.get("reason").and_then(Value::as_str) {
+                Some("matched_count_drift") => {
+                    "Bhoonidhi 分页检索期间上游总记录数发生变动，为保证结果完整未导入本次结果，请点击重试"
+                }
+                Some("page_size" | "total_overflow" | "count_overflow") => {
+                    "Bhoonidhi 返回的分页记录计数异常，本次未导入不完整结果，请缩小检索范围或稍后重试"
+                }
+                _ => {
+                    "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试"
+                }
+            };
+            Some(msg.to_owned())
+        }
         ApplicationServiceError::Provider(source) if source.code == "ASF_QUERY_INVALID" => {
             asf_query_invalid_guidance(source)
         }
@@ -745,6 +761,10 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
         || code.contains("TIMEOUT")
         || code.ends_with("_SERVER_ERROR")
         || code == "CATALOGUE_HTTP_SERVER_FAILURE";
+    let transient_invalid_response = matches!(
+        code,
+        "BHOONIDHI_RESPONSE_INVALID" | "CDSE_ODATA_JSON_INVALID"
+    );
     let message_zh = if let Some(guidance) = provider_guidance {
         guidance
     } else if account {
@@ -761,7 +781,7 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
     TypedError {
         code: code.to_owned(),
         message_zh,
-        retryable: network && !account,
+        retryable: (network || transient_invalid_response) && !account,
         needs_account: None,
         needs_user_confirmation: false,
     }
@@ -2110,6 +2130,42 @@ mod error_tests {
         .expect("safe generic error");
         let generic_typed = search_error(&ApplicationServiceError::Provider(generic_err));
         assert_eq!(generic_typed.message_zh, "检索失败，请查看错误码与诊断");
+    }
+
+    #[test]
+    fn search_error_surfaces_bhoonidhi_response_invalid_retry_guidance() {
+        let mut ctx_json = serde_json::Map::new();
+        ctx_json.insert(
+            "reason".to_owned(),
+            serde_json::Value::String("json".to_owned()),
+        );
+        let json_err = insar_core::ContractError::new(
+            "BHOONIDHI_RESPONSE_INVALID",
+            "Bhoonidhi 返回的 JSON 无效",
+            ctx_json,
+        )
+        .expect("safe provider error");
+        let typed_json = search_error(&ApplicationServiceError::Provider(json_err));
+        assert_eq!(typed_json.code, "BHOONIDHI_RESPONSE_INVALID");
+        assert!(typed_json.retryable);
+        assert!(typed_json.message_zh.contains("Bhoonidhi"));
+        assert!(typed_json.message_zh.contains("重试"));
+        assert_ne!(typed_json.message_zh, "检索失败，请查看错误码与诊断");
+
+        let mut ctx_drift = serde_json::Map::new();
+        ctx_drift.insert(
+            "reason".to_owned(),
+            serde_json::Value::String("matched_count_drift".to_owned()),
+        );
+        let drift_err = insar_core::ContractError::new(
+            "BHOONIDHI_RESPONSE_INVALID",
+            "Bhoonidhi 响应无效",
+            ctx_drift,
+        )
+        .expect("safe provider error");
+        let typed_drift = search_error(&ApplicationServiceError::Provider(drift_err));
+        assert!(typed_drift.retryable);
+        assert!(typed_drift.message_zh.contains("总记录数发生变动"));
     }
 
     #[test]

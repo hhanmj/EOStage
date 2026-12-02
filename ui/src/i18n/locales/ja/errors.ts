@@ -310,6 +310,7 @@ export const errors: Messages["errors"] = {
     demNativeGisUnavailable: "ローカルの Native GIS Engine (GDAL / PROJ) ランタイムが未インストールのため、DEM の計画・結合・ダウンロードを実行できません。「設定 → ランタイムコンポーネント」からインストールまたは修復してから再試行してください。",
     demCredentialUnavailable: "この DEM データソースを使用するには、対応するデータサービスアカウント（NASA Earthdata や OpenTopography API Key など）の設定が必要です。「設定 → データサービスアカウント」で設定してから再試行してください。",
     bhoonidhiAuthDetail: "Bhoonidhi の認証が完了していません：{detail}。",
+    bhoonidhiResponseInvalidRetry: "Bhoonidhi から異常または不完全な応答が返されたため、不完全な結果は取り込んでいません。しばらくしてから再試行するか、検索範囲を絞ってください。",
     invalidRequestDetail: "リクエストパラメーターが無効です：{detail}。",
     providerOperationDetail: "データソースの操作に失敗しました：{detail}。",
     footprintMissing: "この結果にはシーンのフットプリントがありません。再検索してから再試行してください。",

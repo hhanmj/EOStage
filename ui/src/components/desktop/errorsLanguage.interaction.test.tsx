@@ -12,6 +12,7 @@ import { projectErrorCard } from "../../shell/api/approvalLogic";
 import { explainErrorCode, formatErrorWithCode, preferCodeExplanation } from "../../shell/api/errorExplanations";
 import type { ApplicationTask } from "../../shell/api/types";
 import { TaskCard } from "./DesktopDownloadDrawer";
+import { formatSourceSearchFailureReason } from "./ManualWorkbench";
 
 const en = MESSAGES.en.errors;
 const ja = MESSAGES.ja.errors;
@@ -127,4 +128,34 @@ test("a Tauri ShellError message_key is shown through the current-locale errors 
   messageKey = "unknown.message_key";
   const unknown = await bridge.application.readNisarArchivedRecoveryContextV2("archived-source", "confirmed-successor");
   assert.equal(unknown.ok ? null : unknown.error, "unknown.message_key");
+});
+
+test("formatSourceSearchFailureReason localizes BHOONIDHI_RESPONSE_INVALID across zh-CN, en, and ja without leaking Chinese", () => {
+  const bhoonidhiErr = {
+    code: "BHOONIDHI_RESPONSE_INVALID",
+    message_zh: "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试",
+    retryable: true,
+    needs_account: null,
+    needs_user_confirmation: false,
+  };
+
+  mount("zh-CN");
+  const zhText = formatSourceSearchFailureReason(bhoonidhiErr, null);
+  assert.equal(
+    zhText,
+    "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试。",
+  );
+
+  act(() => setLocale?.("en"));
+  const enText = formatSourceSearchFailureReason(bhoonidhiErr, null);
+  assert.equal(enText, en.bridgeText.bhoonidhiResponseInvalidRetry);
+  assert.doesNotMatch(enText ?? "", /[\u4e00-\u9fff]/);
+  assert.doesNotMatch(enText ?? "", /检索失败，请查看错误码与诊断/);
+
+  act(() => setLocale?.("ja"));
+  const jaText = formatSourceSearchFailureReason(bhoonidhiErr, null);
+  assert.equal(jaText, ja.bridgeText.bhoonidhiResponseInvalidRetry);
+  assert.doesNotMatch(jaText ?? "", /检索失败，请查看错误码与诊断/);
+
+  assert.equal(formatSourceSearchFailureReason(null, "fallback-error"), "fallback-error");
 });

@@ -288,6 +288,16 @@ function formatAsfQueryInvalidDetail(contextValue: string): string | undefined {
     ) {
       return `${safeContext.replace(/[。；]+$/, "")}。`;
     }
+    if (codeText === "BHOONIDHI_RESPONSE_INVALID" && safeContext) {
+      if (
+        showChineseDetail
+        && CJK_TEXT.test(safeContext)
+        && safeContext !== "检索失败，请查看错误码与诊断"
+      ) {
+        return `${safeContext.replace(/[。；]+$/, "")}。`;
+      }
+      return t("errors.bridgeText.bhoonidhiResponseInvalidRetry");
+    }
     const showDetail = safeContext && (showChineseDetail || !CJK_TEXT.test(safeContext));
     if (codeText === "V3_APPLICATION_INVALID_REQUEST" && showDetail) {
       return t("errors.bridgeText.invalidRequestDetail", { detail: safeContext });

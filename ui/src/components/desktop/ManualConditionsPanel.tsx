@@ -4321,19 +4321,20 @@ export function ManualConditionsPanel({
               )}
             </div>
 
-            {/* 2. 空间范围 AOI（按数据源三维契约决定是否需要划定研究区） */}
-            {filterSpec.aoiMode === "none" ? (
-              !(activeResourceId === "orbit.sentinel-1.poeorb.v1" && effectiveOrbitSubMode === "local") ? (
+            {/* 2. 全局无 AOI 数据集提示（需要划定研究区的数据源已在顶部统一渲染 AOI 卡片） */}
+            {filterSpec.aoiMode === "none" &&
+              !(
+                (activeResourceId === "orbit.sentinel-1.poeorb.v1" ||
+                  activeResourceId === "orbit.sentinel1.poeorb.v1") &&
+                effectiveOrbitSubMode === "local"
+              ) && (
                 <div
                   data-testid="global-no-aoi-note"
                   className="rounded-[10px] border border-sp-line bg-sp-surface-muted/60 px-3 py-2 text-xs text-sp-text-secondary leading-snug shrink-0"
                 >
                   {WORKBENCH_LOCALE_TEXT[locale].topicOptions.globalNoAoiHint}
                 </div>
-              ) : null
-            ) : (
-              renderAoiGroup()
-            )}
+              )}
 
             {/* 3. 时间（严格依据 dataSourceFilterContract.timeMode 渲染时间控件，静态与离散型隐藏无效起止日期） */}
             {filterSpec.timeMode !== "none" && filterSpec.timeMode !== "discrete_dates" && (

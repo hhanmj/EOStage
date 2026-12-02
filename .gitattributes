@@ -1,3 +1,17 @@
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
+*.woff2 binary
+*.ttf binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.h5 binary
+*.tif binary
+*.tiff binary
+contracts/taiwan-admin/*.json text eol=lf
+src-tauri/gen/schemas/*.json text eol=lf
 contracts/v3/*.json text eol=lf
 scripts/generate_v3_contracts.mjs text eol=lf
 tests/codegen/*.mjs text eol=lf

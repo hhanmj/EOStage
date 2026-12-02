@@ -624,3 +624,87 @@ test("Admin modal examples/placeholders in en and ja never leak Simplified Chine
   assert.equal(/[云冈东]/.test(jaPlaceholder), false, `ja admin placeholder leaked Simplified Chinese: ${jaPlaceholder}`);
   assert.equal(/[云冈东]/.test(jaRequired), false, `ja admin queryRequired leaked Simplified Chinese: ${jaRequired}`);
 });
+
+test("ManualWorkbench renders actionable localized BHOONIDHI_RESPONSE_INVALID guidance and retry action in empty & retained-batch banners", () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  setCurrentLocale("zh-CN");
+  const bhoonidhiErr = {
+    code: "BHOONIDHI_RESPONSE_INVALID",
+    message_zh: "Bhoonidhi 上游服务返回了异常或未就绪的响应，本次未导入不完整结果，请稍后点击重试",
+    retryable: true,
+    needs_account: null,
+    needs_user_confirmation: false,
+  };
+  let retryClicks = 0;
+
+  try {
+    // 1) Empty result failure state shows clear guidance in zh-CN & en
+    const emptyView = render(
+      <I18nProvider>
+        <ManualWorkbench
+          {...props}
+          layoutWidth={1440}
+          activeResourceId="science.nisar.s.ssar.rslc.v1"
+          activeSourceView={{
+            resource_id: "science.nisar.s.ssar.rslc.v1",
+            batch_id: null,
+            searched_at: null,
+            item_count: 0,
+            last_error: bhoonidhiErr,
+          } as ManualWorkbenchProps["activeSourceView"]}
+          scenes={[]}
+          resultTotalCount={0}
+          onTriggerSearch={() => {
+            retryClicks += 1;
+          }}
+        />
+      </I18nProvider>,
+    );
+    assert.ok(emptyView.getByText(/Bhoonidhi 上游服务返回了异常或未就绪的响应/));
+    assert.equal(emptyView.queryByText(/检索失败，请查看错误码与诊断/), null);
+    emptyView.unmount();
+
+    // 2) Retained previous batch banner exposes retained-batch-retry-btn and localized English error
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    setCurrentLocale("en");
+    const retainedView = render(
+      <I18nProvider>
+        <ManualWorkbench
+          {...props}
+          layoutWidth={1440}
+          activeResourceId="science.nisar.s.ssar.rslc.v1"
+          activeSourceView={{
+            resource_id: "science.nisar.s.ssar.rslc.v1",
+            batch_id: "batch-prev-nisar",
+            searched_at: new Date().toISOString(),
+            item_count: 1,
+            last_error: bhoonidhiErr,
+          } as ManualWorkbenchProps["activeSourceView"]}
+          scenes={[
+            {
+              ...props.scenes[0],
+              scene_id: "NISAR_PREV_1",
+              file_name: "NISAR_S1_PR_RSLC_030_019_TEST.h5",
+              acquisition_datetime: "2026-09-07T12:40:48Z",
+            },
+          ]}
+          resultTotalCount={1}
+          onTriggerSearch={() => {
+            retryClicks += 1;
+          }}
+        />
+      </I18nProvider>,
+    );
+    const banner = retainedView.getByTestId("retained-batch-error-banner");
+    const bannerText = banner.textContent || "";
+    assert.ok(bannerText.includes("Bhoonidhi returned an abnormal or incomplete upstream response"));
+    assert.equal(/[\u4e00-\u9fff]/.test(bannerText), false, `en retained banner leaked CJK: ${bannerText}`);
+    fireEvent.click(retainedView.getByTestId("retained-batch-retry-btn"));
+    assert.equal(retryClicks, 1);
+    retainedView.unmount();
+  } finally {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  }
+});

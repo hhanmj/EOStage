@@ -40,6 +40,8 @@ const MAX_RESULT_RECORDS: u64 = 10_000;
 const MAX_SPATIAL_PARTS: usize = 8;
 const TARGET_TILE_LONGITUDE_SPAN: f64 = 10.0;
 const TARGET_TILE_LATITUDE_SPAN: f64 = 10.0;
+const PRODUCTION_TRANSIENT_PAGE_RETRIES: u32 = 2;
+const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BhoonidhiCatalogLimits {
@@ -83,6 +85,8 @@ pub struct BhoonidhiCatalogClient {
     endpoint: Url,
     token_provider: Arc<dyn BhoonidhiAccessTokenProvider>,
     limits: BhoonidhiCatalogLimits,
+    transient_page_retries: u32,
+    retry_backoff: Duration,
 }
 
 fn error(code: &str, message: &str, reason: &str) -> ContractError {
@@ -369,12 +373,26 @@ impl BhoonidhiCatalogClient {
                     "client_build",
                 )
             })?;
+        let transient_page_retries = if !test_endpoint && endpoint.scheme() == "https" {
+            PRODUCTION_TRANSIENT_PAGE_RETRIES
+        } else {
+            0
+        };
         Ok(Self {
             client,
             endpoint,
             token_provider,
             limits,
+            transient_page_retries,
+            retry_backoff: TRANSIENT_RETRY_BACKOFF,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_transient_page_retries(mut self, retries: u32, backoff: Duration) -> Self {
+        self.transient_page_retries = retries;
+        self.retry_backoff = backoff;
+        self
     }
 
     pub fn endpoint(&self) -> &str {
@@ -719,92 +737,110 @@ impl BhoonidhiCatalogClient {
                 dedup_continuation_filter(filter);
             }
         }
-        let token = self
+        let mut active_token = self
             .token_provider
             .access_token_with_generation()
             .map_err(auth_error)?;
-        let mut response = match self.send_page(&post_url, &body, &token) {
-            Ok(resp) => resp,
-            Err(first_err) if self.endpoint.scheme() == "https" => {
-                let mut recovered = None;
-                let mut last_err = first_err;
-                for _ in 0..2 {
-                    self.check_cancelled(cancelled)?;
-                    std::thread::sleep(Duration::from_millis(600));
-                    self.check_cancelled(cancelled)?;
-                    match self.send_page(&post_url, &body, &token) {
-                        Ok(resp) => {
-                            recovered = Some(resp);
-                            break;
+        let mut refreshed_401 = false;
+        let mut retries_used: u32 = 0;
+
+        loop {
+            self.check_cancelled(cancelled)?;
+            let response = match self.send_page(&post_url, &body, &active_token) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if retries_used < self.transient_page_retries {
+                        retries_used += 1;
+                        self.wait_before_transient_retry(cancelled)?;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            self.check_cancelled(cancelled)?;
+
+            let status = response.status().as_u16();
+            // A catalog 401 may refresh the exact generation used for this
+            // request once.  A second 401 is terminal, and subsequent transient
+            // retries keep carrying the refreshed active_token lease.
+            if status == 401 {
+                drop(response);
+                if refreshed_401 {
+                    return Err(http_error(401));
+                }
+                refreshed_401 = true;
+                let refresh = self
+                    .token_provider
+                    .refresh_after_rejection(active_token.generation())
+                    .map_err(auth_error)?;
+                if matches!(refresh, BhoonidhiRefreshResult::Unsupported) {
+                    return Err(http_error(401));
+                }
+                self.check_cancelled(cancelled)?;
+                active_token = self
+                    .token_provider
+                    .access_token_with_generation()
+                    .map_err(auth_error)?;
+                continue;
+            }
+
+            if (500..=599).contains(&status) {
+                drop(response);
+                if retries_used < self.transient_page_retries {
+                    retries_used += 1;
+                    self.wait_before_transient_retry(cancelled)?;
+                    continue;
+                }
+                return Err(http_error(status));
+            }
+
+            if status != 200 {
+                if status == 404 {
+                    match read_bounded(response, self.limits.max_json_bytes, cancelled) {
+                        Ok(bytes) if is_bhoonidhi_no_results_found(&bytes) => {
+                            return Ok(serde_json::json!({
+                                "type": "FeatureCollection",
+                                "features": [],
+                                "links": []
+                            }));
                         }
-                        Err(err) => last_err = err,
+                        Ok(_) => {}
+                        Err(err) if err.code == "BHOONIDHI_SEARCH_CANCELLED" => return Err(err),
+                        Err(_) => {}
                     }
                 }
-                match recovered {
-                    Some(resp) => resp,
-                    None => return Err(last_err),
+                return Err(http_error(status));
+            }
+
+            // Read bounded bytes once; oversized or cancelled reads fail closed immediately.
+            let bytes = read_bounded(response, self.limits.max_json_bytes, cancelled)?;
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) if value.is_object() => return Ok(value),
+                Ok(_) | Err(_) => {
+                    if retries_used < self.transient_page_retries {
+                        retries_used += 1;
+                        self.wait_before_transient_retry(cancelled)?;
+                        continue;
+                    }
+                    return Err(error(
+                        "BHOONIDHI_RESPONSE_INVALID",
+                        "Bhoonidhi 返回的 JSON 无效",
+                        "json",
+                    ));
                 }
             }
-            Err(err) => return Err(err),
-        };
+        }
+    }
+
+    fn wait_before_transient_retry(
+        &self,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<()> {
         self.check_cancelled(cancelled)?;
-        for _ in 0..2 {
-            if !(self.endpoint.scheme() == "https"
-                && (500..=599).contains(&response.status().as_u16()))
-            {
-                break;
-            }
-            drop(response);
-            std::thread::sleep(Duration::from_millis(600));
-            self.check_cancelled(cancelled)?;
-            response = self.send_page(&post_url, &body, &token)?;
-            self.check_cancelled(cancelled)?;
+        if !self.retry_backoff.is_zero() {
+            std::thread::sleep(self.retry_backoff);
         }
-
-        // A catalog 401 may refresh the exact generation used for this
-        // request once.  A second 401 is terminal, and providers that do not
-        // own a refreshable process session retain the old error behavior.
-        if response.status().as_u16() == 401 {
-            drop(response);
-            let refresh = self
-                .token_provider
-                .refresh_after_rejection(token.generation())
-                .map_err(auth_error)?;
-            if matches!(refresh, BhoonidhiRefreshResult::Unsupported) {
-                return Err(http_error(401));
-            }
-            self.check_cancelled(cancelled)?;
-            let replacement = self
-                .token_provider
-                .access_token_with_generation()
-                .map_err(auth_error)?;
-            response = self.send_page(&post_url, &body, &replacement)?;
-            self.check_cancelled(cancelled)?;
-        }
-
-        let status = response.status().as_u16();
-        if status != 200 {
-            if status == 404 {
-                if let Ok(bytes) = read_bounded(response, self.limits.max_json_bytes, cancelled) {
-                    if is_bhoonidhi_no_results_found(&bytes) {
-                        return Ok(serde_json::json!({
-                            "type": "FeatureCollection",
-                            "features": [],
-                            "links": []
-                        }));
-                    }
-                }
-            }
-            return Err(http_error(status));
-        }
-        let bytes = read_bounded(response, self.limits.max_json_bytes, cancelled)?;
-        serde_json::from_slice(&bytes).map_err(|_| {
-            error(
-                "BHOONIDHI_RESPONSE_INVALID",
-                "Bhoonidhi 返回的 JSON 无效",
-                "json",
-            )
-        })
+        self.check_cancelled(cancelled)
     }
 
     fn send_page(
@@ -2527,5 +2563,372 @@ Connection: close
             .unwrap_err();
         assert_eq!(err.code, "BHOONIDHI_QUERY_INVALID");
         assert_eq!(err.debug_context["reason"], "spatial_plan");
+    }
+
+    fn transient_test_query() -> CatalogSearchQuery {
+        CatalogSearchQuery {
+            logical_dataset: super::super::BHOONIDHI_LOGICAL_DATASET.to_owned(),
+            provider_id: super::super::BHOONIDHI_PROVIDER_ID.to_owned(),
+            native_collection_id: super::super::BHOONIDHI_COLLECTION_ID.to_owned(),
+            aoi_geojson: Some(
+                json!({
+                    "type": "Polygon",
+                    "coordinates": [[[75.0, 5.0], [76.5, 5.0], [76.5, 6.5], [75.0, 6.5], [75.0, 5.0]]]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            filters: Map::new(),
+            cursor: None,
+            result_limit: Some(2),
+        }
+    }
+
+    fn read_http_post_headers_and_body(stream: &mut std::net::TcpStream) -> Vec<(String, String)> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        assert!(request_line.starts_with("POST "));
+        let mut content_length = 0usize;
+        let mut headers = Vec::new();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            assert!(!header.is_empty());
+            if header == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                let name_l = name.trim().to_ascii_lowercase();
+                let val_t = value.trim().to_owned();
+                if name_l == "content-length" {
+                    content_length = val_t.parse().unwrap();
+                }
+                headers.push((name_l, val_t));
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        headers
+    }
+
+    #[test]
+    fn transient_non_json_200_responses_recover_within_retry_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/data/search", listener.local_addr().unwrap());
+        let valid_feature: Value = serde_json::from_str(CATALOGUE_FEATURE_JSON).unwrap();
+        let valid_body = json!({
+            "type": "FeatureCollection",
+            "features": [valid_feature],
+            "links": [],
+            "context": { "matched": 1 }
+        })
+        .to_string();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let _ = read_http_post_headers_and_body(&mut stream);
+                if attempt < 2 {
+                    let html =
+                        "<html><body>502 Bad Gateway Bearer secret-upstream-leak</body></html>";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        valid_body.len(),
+                        valid_body
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let client = BhoonidhiCatalogClient::with_endpoint_for_tests(
+            &endpoint,
+            TokenProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            BhoonidhiCatalogLimits::default(),
+        )
+        .unwrap()
+        .with_transient_page_retries(2, Duration::from_millis(5));
+        let result = client.search(&transient_test_query(), &|| false).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.products.len(), 1);
+    }
+
+    #[test]
+    fn repeated_non_json_200_responses_fail_without_leaking_payload_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/data/search", listener.local_addr().unwrap());
+        let seen_requests = Arc::new(AtomicUsize::new(0));
+        let seen_server = Arc::clone(&seen_requests);
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let _ = read_http_post_headers_and_body(&mut stream);
+                seen_server.fetch_add(1, Ordering::SeqCst);
+                let html = "<html>secret-gateway-cookie=xyz999 Bearer secret-upstream-leak</html>";
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                )
+                .unwrap();
+            }
+        });
+        let client = BhoonidhiCatalogClient::with_endpoint_for_tests(
+            &endpoint,
+            TokenProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            BhoonidhiCatalogLimits::default(),
+        )
+        .unwrap()
+        .with_transient_page_retries(2, Duration::from_millis(5));
+        let err = client
+            .search(&transient_test_query(), &|| false)
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(seen_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(err.code, "BHOONIDHI_RESPONSE_INVALID");
+        assert_eq!(err.debug_context["reason"], "json");
+        let serialized = serde_json::to_string(&err).unwrap();
+        assert!(!serialized.contains("secret-upstream-leak"));
+        assert!(!serialized.contains("secret-gateway-cookie"));
+    }
+
+    #[test]
+    fn non_json_200_retry_obeys_cancellation_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/data/search", listener.local_addr().unwrap());
+        let cancelled_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_on_server = Arc::clone(&cancelled_flag);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_server = Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = read_http_post_headers_and_body(&mut stream);
+            req_server.fetch_add(1, Ordering::SeqCst);
+            cancel_on_server.store(true, Ordering::SeqCst);
+            let html = "<html>transient gateway</html>";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            )
+            .unwrap();
+        });
+        let client = BhoonidhiCatalogClient::with_endpoint_for_tests(
+            &endpoint,
+            TokenProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            BhoonidhiCatalogLimits::default(),
+        )
+        .unwrap()
+        .with_transient_page_retries(2, Duration::from_millis(5));
+        let err = client
+            .search(&transient_test_query(), &|| {
+                cancelled_flag.load(Ordering::SeqCst)
+            })
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(err.code, "BHOONIDHI_SEARCH_CANCELLED");
+    }
+
+    #[test]
+    fn non_json_200_retry_after_401_refresh_keeps_refreshed_token_generation() {
+        struct RotatingTokenProvider {
+            generation: AtomicUsize,
+            refresh_calls: AtomicUsize,
+            rejected_generations: std::sync::Mutex<Vec<u64>>,
+        }
+
+        impl BhoonidhiAccessTokenProvider for RotatingTokenProvider {
+            fn access_token(&self) -> Result<zeroize::Zeroizing<String>, BhoonidhiAuthError> {
+                let gen = self.generation.load(Ordering::SeqCst);
+                Ok(zeroize::Zeroizing::new(format!("token-gen-{gen}")))
+            }
+
+            fn access_token_with_generation(
+                &self,
+            ) -> Result<BhoonidhiAccessTokenLease, BhoonidhiAuthError> {
+                let gen = self.generation.load(Ordering::SeqCst) as u64;
+                BhoonidhiAccessTokenLease::new(
+                    zeroize::Zeroizing::new(format!("token-gen-{gen}")),
+                    gen,
+                )
+            }
+
+            fn refresh_after_rejection(
+                &self,
+                generation: u64,
+            ) -> Result<BhoonidhiRefreshResult, BhoonidhiAuthError> {
+                self.rejected_generations.lock().unwrap().push(generation);
+                self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+                self.generation.store(2, Ordering::SeqCst);
+                Ok(BhoonidhiRefreshResult::Refreshed)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/data/search", listener.local_addr().unwrap());
+        let valid_feature: Value = serde_json::from_str(CATALOGUE_FEATURE_JSON).unwrap();
+        let valid_body = json!({
+            "type": "FeatureCollection",
+            "features": [valid_feature],
+            "links": [],
+            "context": { "matched": 1 }
+        })
+        .to_string();
+        let observed_auths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let auths_server = Arc::clone(&observed_auths);
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let headers = read_http_post_headers_and_body(&mut stream);
+                let auth = headers
+                    .into_iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v)
+                    .unwrap_or_default();
+                auths_server.lock().unwrap().push(auth);
+                if attempt == 0 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else if attempt == 1 {
+                    let html = "<html>temporary HTML after refresh</html>";
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        valid_body.len(),
+                        valid_body
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let provider = Arc::new(RotatingTokenProvider {
+            generation: AtomicUsize::new(1),
+            refresh_calls: AtomicUsize::new(0),
+            rejected_generations: std::sync::Mutex::new(Vec::new()),
+        });
+        struct SharedProvider(Arc<RotatingTokenProvider>);
+        impl BhoonidhiAccessTokenProvider for SharedProvider {
+            fn access_token(&self) -> Result<zeroize::Zeroizing<String>, BhoonidhiAuthError> {
+                self.0.access_token()
+            }
+            fn access_token_with_generation(
+                &self,
+            ) -> Result<BhoonidhiAccessTokenLease, BhoonidhiAuthError> {
+                self.0.access_token_with_generation()
+            }
+            fn refresh_after_rejection(
+                &self,
+                generation: u64,
+            ) -> Result<BhoonidhiRefreshResult, BhoonidhiAuthError> {
+                self.0.refresh_after_rejection(generation)
+            }
+        }
+
+        let client = BhoonidhiCatalogClient::with_endpoint_for_tests(
+            &endpoint,
+            SharedProvider(Arc::clone(&provider)),
+            BhoonidhiCatalogLimits::default(),
+        )
+        .unwrap()
+        .with_transient_page_retries(2, Duration::from_millis(5));
+        let result = client.search(&transient_test_query(), &|| false).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(result.products.len(), 1);
+        assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*provider.rejected_generations.lock().unwrap(), vec![1]);
+        assert_eq!(
+            *observed_auths.lock().unwrap(),
+            vec![
+                "Bearer token-gen-1".to_owned(),
+                "Bearer token-gen-2".to_owned(),
+                "Bearer token-gen-2".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn oversized_200_response_never_retries_and_returns_response_too_large() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/data/search", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let req_server = Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = read_http_post_headers_and_body(&mut stream);
+            req_server.fetch_add(1, Ordering::SeqCst);
+            let big_body = "x".repeat(512);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                big_body.len(),
+                big_body
+            )
+            .unwrap();
+        });
+        let limits = BhoonidhiCatalogLimits {
+            max_json_bytes: 128,
+            ..BhoonidhiCatalogLimits::default()
+        };
+        let client = BhoonidhiCatalogClient::with_endpoint_for_tests(
+            &endpoint,
+            TokenProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            limits,
+        )
+        .unwrap()
+        .with_transient_page_retries(2, Duration::from_millis(5));
+        let err = client
+            .search(&transient_test_query(), &|| false)
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(err.code, "BHOONIDHI_RESPONSE_TOO_LARGE");
     }
 }
