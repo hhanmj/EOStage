@@ -16,6 +16,7 @@ const NISAR_PREVIEW_ORIGIN: &str = "https://nisar.asf.earthdatacloud.nasa.gov";
 const EARTHENGINE_TILE_ORIGIN: &str = "https://earthengine.googleapis.com";
 const PLANETARY_COMPUTER_PREVIEW_ORIGIN: &str = "https://planetarycomputer.microsoft.com";
 const WAYBACK_TILE_ORIGIN: &str = "https://wayback-a.maptiles.arcgis.com";
+const ONBOARDING_ATLAS_CDN_ORIGIN: &str = "https://earth.eostage.org";
 // Result-row Browse/Thumbnail hosts emitted by the provider mappers (including
 // PR #32 ECOSTRESS/EMIT LPDAAC public browse PNGs and Earth Search S2 COG
 // thumbnails); the insar-provider browse_image_policy test keeps this aligned.
@@ -258,6 +259,7 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
             assert!(!directive_sources.contains(EARTHENGINE_TILE_ORIGIN));
             assert!(!directive_sources.contains(PLANETARY_COMPUTER_PREVIEW_ORIGIN));
             assert!(!directive_sources.contains(WAYBACK_TILE_ORIGIN));
+            assert!(!directive_sources.contains(ONBOARDING_ATLAS_CDN_ORIGIN));
             assert!(RESULT_BROWSE_ORIGINS
                 .iter()
                 .all(|origin| !directive_sources.contains(*origin)));
@@ -280,6 +282,7 @@ fn assert_reviewed_image_policy(
         EARTHENGINE_TILE_ORIGIN,
         PLANETARY_COMPUTER_PREVIEW_ORIGIN,
         WAYBACK_TILE_ORIGIN,
+        ONBOARDING_ATLAS_CDN_ORIGIN,
     ]);
     expected_image_sources.extend(expected_strings(&RESULT_BROWSE_ORIGINS));
     expected_image_sources.extend(enabled_map_external_origins());

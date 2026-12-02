@@ -62,7 +62,8 @@
           "https://t6.tianditu.gov.cn",
           "https://t7.tianditu.gov.cn",
           "https://tiles.maps.eox.at",
-          "https://gibs.earthdata.nasa.gov"
+          "https://gibs.earthdata.nasa.gov",
+          "https://earth.eostage.org"
         ],
         "font-src": ["'self'", "data:"],
         "connect-src": ["'self'", "ipc:", "http://ipc.localhost"],
@@ -109,6 +110,9 @@
       "icons/32x32.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    }
   }
 }

@@ -130,4 +130,16 @@ test("desktop CSP check rejects unlisted atlas CDN origins and allows allowliste
   });
   assert.equal(allowlisted.kind, "https");
   assert.equal(allowlisted.origin, "https://sentinel-cogs.s3.us-west-2.amazonaws.com");
+  assert.deepEqual(
+    assertDesktopAtlasCdnCspConsistency({
+      repoRoot: REPO_ROOT,
+      rawBase: "https://earth.eostage.org/atlas-cdn",
+      mode: "all",
+    }),
+    {
+      kind: "https",
+      origin: "https://earth.eostage.org",
+      normalized: "https://earth.eostage.org/atlas-cdn",
+    }
+  );
 });

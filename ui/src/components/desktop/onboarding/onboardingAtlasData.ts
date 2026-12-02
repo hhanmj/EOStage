@@ -1,5 +1,5 @@
 import type { Locale } from "@/i18n";
-import { EO_ATLAS_CDN_CONFIGURED, resolveAtlasCdnUrl } from "./atlasCdnConfig";
+import { EO_ATLAS_CDN_BASE_URL, EO_ATLAS_CDN_CONFIGURED, resolveAtlasCdnUrl } from "./atlasCdnConfig";
 import rawCatalog from "./atlasCatalog.json";
 
 export type ContinentId =
@@ -52,7 +52,7 @@ export const GLOBE_ASSET_URLS = {
 
 export const STAGE1_DECK_LAYERS: readonly (readonly [string, string, string, string])[] = [
   STAGE1_SPRITE_LAYERS,
-  ...(EO_ATLAS_CDN_CONFIGURED
+  ...(EO_ATLAS_CDN_CONFIGURED && EO_ATLAS_CDN_BASE_URL === "/atlas-cdn"
     ? ([
         [
           resolveAtlasCdnUrl("v2/stage1/deck-1-layer-0.webp?v=6"),

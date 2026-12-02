@@ -111,7 +111,7 @@ assert.ok(
 );
 assertDesktopAtlasCdnCspConsistency({
   repoRoot: root,
-  rawBase: process.env.VITE_EO_ATLAS_CDN_BASE_URL ?? "",
+  rawBase: process.env.VITE_EO_ATLAS_CDN_BASE_URL ?? "https://earth.eostage.org/atlas-cdn",
   mode: "build",
 });
 

@@ -139,7 +139,8 @@ export function assertDesktopAtlasCdnCspConsistency({
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const modeIdx = process.argv.indexOf("--mode");
   const mode = modeIdx >= 0 && process.argv[modeIdx + 1] ? process.argv[modeIdx + 1] : "all";
-  const result = assertDesktopAtlasCdnCspConsistency({ mode });
+  const rawBase = process.env.VITE_EO_ATLAS_CDN_BASE_URL ?? "https://earth.eostage.org/atlas-cdn";
+  const result = assertDesktopAtlasCdnCspConsistency({ mode, rawBase });
   console.log(
     result.kind === "empty"
       ? "Atlas CDN disabled (unconfigured); desktop CSP consistency check passed."

@@ -5,6 +5,7 @@ import { loadEnv, type Plugin } from "vite";
 import { assertDesktopAtlasCdnCspConsistency } from "../scripts/check_atlas_cdn_csp.mjs";
 
 export const ATLAS_CDN_PACK_ROOT = path.resolve(import.meta.dirname, "../atlas-cdn-pack");
+export const DEFAULT_PRODUCTION_ATLAS_CDN_BASE_URL = "https://earth.eostage.org/atlas-cdn";
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
 export function hasLocalAtlasPack(): boolean {
@@ -74,7 +75,13 @@ export function createEoAtlasLocalCdnPlugin(enabled: boolean): Plugin {
 
 export function configureAtlasCdnForVite(command: "build" | "serve", mode: string) {
   const env = loadEnv(mode, import.meta.dirname, "VITE_");
-  const rawBase = env.VITE_EO_ATLAS_CDN_BASE_URL ?? process.env.VITE_EO_ATLAS_CDN_BASE_URL ?? "";
+  const explicitBase = env.VITE_EO_ATLAS_CDN_BASE_URL ?? process.env.VITE_EO_ATLAS_CDN_BASE_URL;
+  const rawBase =
+    explicitBase !== undefined
+      ? explicitBase
+      : command === "build"
+        ? DEFAULT_PRODUCTION_ATLAS_CDN_BASE_URL
+        : "";
   assertDesktopAtlasCdnCspConsistency({
     repoRoot: REPO_ROOT,
     rawBase,
@@ -85,6 +92,7 @@ export function configureAtlasCdnForVite(command: "build" | "serve", mode: strin
   return {
     localPackAvailable,
     define: {
+      "import.meta.env.VITE_EO_ATLAS_CDN_BASE_URL": JSON.stringify(rawBase),
       "import.meta.env.VITE_EO_ATLAS_LOCAL_PACK_AVAILABLE": JSON.stringify(
         localPackAvailable ? "true" : "false"
       ),
