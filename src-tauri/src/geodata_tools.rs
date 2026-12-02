@@ -15429,6 +15429,19 @@ pub(crate) fn existing_valid_science_file_bytes(path: &Path) -> Option<u64> {
     validate_science_artifact_file(path).ok()
 }
 
+fn is_tun_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }),
+    }
+}
+
 fn is_forbidden_preview_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -16355,9 +16368,13 @@ where
             vec![std::net::SocketAddr::new(ip, target_port)]
         } else {
             let dns_budget = Duration::from_secs(timeout_secs.min(5));
+            let allow_tun_fake_ip = host_allowlist_fn.is_some();
             match resolver_fn(clean_host, target_port, dns_budget) {
                 Some(addrs) if !addrs.is_empty() => {
-                    if addrs.iter().any(|sa| is_forbidden_preview_ip(sa.ip())) {
+                    if addrs.iter().any(|sa| {
+                        is_forbidden_preview_ip(sa.ip())
+                            && !(allow_tun_fake_ip && is_tun_fake_ip(sa.ip()))
+                    }) {
                         return Err(format!("SSRF_REJECTED_PRIVATE_IP: {host}"));
                     }
                     addrs
@@ -39389,10 +39406,25 @@ files = [\n\
             r#"{"proxy_enabled":false,"proxy_url":""}"#,
         )
         .unwrap();
-        let direct_err = build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None)
-            .expect_err("Direct mode must reject unresolved host without proxy");
+        let direct_unresolved_err = build_ssrf_guarded_hop_client_with_resolver(
+            &root,
+            &nxdomain,
+            None,
+            false,
+            15,
+            None,
+            |_, _, _| None,
+        )
+        .expect_err("Direct mode must reject unresolved host without proxy");
         assert!(
-            direct_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST"),
+            direct_unresolved_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST"),
+            "got: {direct_unresolved_err}"
+        );
+        let direct_err = build_ssrf_guarded_hop_client(&root, &nxdomain, None, false, 15, None)
+            .expect_err("Direct mode must reject unresolved or fake-ip unallowlisted host");
+        assert!(
+            direct_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST")
+                || direct_err.contains("SSRF_REJECTED_PRIVATE_IP"),
             "got: {direct_err}"
         );
 
@@ -43289,19 +43321,71 @@ files = [\n\
             unresolved_proxy_err.contains("SSRF_REJECTED_PRIVATE_OR_UNRESOLVED_HOST"),
             "got: {unresolved_proxy_err}"
         );
-        let placeholder_proxy_err = build_ssrf_guarded_hop_client_with_resolver(
+        let priv_proxy_err = build_ssrf_guarded_hop_client_with_resolver(
             &proxy_dir,
             &allowlisted_url,
             Some(is_trusted_builtin_geodata_host),
             false,
             15,
             None,
+            |_, port, _| Some(vec![SocketAddr::new("10.0.0.5".parse().unwrap(), port)]),
+        )
+        .expect_err("real private IP 10.0.0.5 MUST be rejected even with proxy");
+        assert!(
+            priv_proxy_err.contains("SSRF_REJECTED_PRIVATE_IP"),
+            "got: {priv_proxy_err}"
+        );
+        let direct_dir = root.join("direct_ssrf_fakeip");
+        fs::create_dir_all(&direct_dir).unwrap();
+        fs::write(
+            direct_dir.join("network-settings.json"),
+            r#"{"proxy_enabled":false,"proxy_url":""}"#,
+        )
+        .unwrap();
+        let unallowlisted_url = reqwest::Url::parse("https://example.org/data").unwrap();
+        let unallowlisted_fakeip_err = build_ssrf_guarded_hop_client_with_resolver(
+            &direct_dir,
+            &unallowlisted_url,
+            None,
+            false,
+            15,
+            None,
             |_, port, _| Some(vec![SocketAddr::new("198.18.0.5".parse().unwrap(), port)]),
         )
-        .expect_err("198.18.x.x placeholder IP MUST be rejected even with proxy");
+        .expect_err("unallowlisted host resolving to 198.18.x.x MUST be rejected");
         assert!(
-            placeholder_proxy_err.contains("SSRF_REJECTED_PRIVATE_IP"),
-            "got: {placeholder_proxy_err}"
+            unallowlisted_fakeip_err.contains("SSRF_REJECTED_PRIVATE_IP"),
+            "got: {unallowlisted_fakeip_err}"
+        );
+        let literal_fakeip_url = reqwest::Url::parse("https://198.18.0.5/data").unwrap();
+        let literal_fakeip_err = build_ssrf_guarded_hop_client_with_resolver(
+            &direct_dir,
+            &literal_fakeip_url,
+            Some(is_trusted_builtin_geodata_host),
+            false,
+            15,
+            None,
+            |_, _, _| None,
+        )
+        .expect_err("literal 198.18.x.x URL MUST remain rejected");
+        assert!(
+            literal_fakeip_err.contains("SSRF_REJECTED_PRIVATE_IP")
+                || literal_fakeip_err.contains("SSRF_REJECTED_UNTRUSTED_HOST"),
+            "got: {literal_fakeip_err}"
+        );
+        let tun_fakeip_ok = build_ssrf_guarded_hop_client_with_resolver(
+            &direct_dir,
+            &allowlisted_url,
+            Some(is_trusted_builtin_geodata_host),
+            false,
+            15,
+            None,
+            |_, port, _| Some(vec![SocketAddr::new("198.18.0.22".parse().unwrap(), port)]),
+        );
+        assert!(
+            tun_fakeip_ok.is_ok(),
+            "allowlisted HTTPS domain resolving to TUN Fake-IP 198.18.0.22 must succeed: {:?}",
+            tun_fakeip_ok.err()
         );
 
         // 5. mca_xzqh & datav_bound must reject invalid output_path BEFORE any network I/O or dir creation

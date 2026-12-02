@@ -231,6 +231,19 @@ struct ParsedValidatedUrl {
     is_loopback: bool,
 }
 
+fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(|v4| {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] == 18 || oct[1] == 19)
+        }),
+    }
+}
+
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -838,7 +851,7 @@ where
                 return Err(format!("DNS 解析返回空地址 ({lookup_host})"));
             }
             for addr in &addrs {
-                if is_forbidden_ip(addr.ip()) {
+                if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
                     return Err(format!(
                         "SSRF_FORBIDDEN_RESOLVED_IP: 拒绝连接内网或保留 IP ({})",
                         addr.ip()
