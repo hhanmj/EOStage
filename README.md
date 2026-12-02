@@ -40,7 +40,7 @@
   </a>
 </p>
 <p align="center">
-  <em>EOStage map workbench: AOI selection, Sentinel-1 SLC Burst footprints, sensor filters, and synchronized results. Desktop UI supports <code>zh-CN</code>, <code>en</code>, and <code>ja</code>.</em>
+  <em>EOStage map workbench: AOI selection, Sentinel-1 SLC Burst footprints, sensor filters, and synchronized results.</em>
 </p>
 
 > [!NOTE]

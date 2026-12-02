@@ -40,7 +40,7 @@
   </a>
 </p>
 <p align="center">
-  <em>EOStage 统一地图工作台：绑定研究区、预览 Sentinel-1 Burst 足迹、筛选参数并同步查看结果（界面支持简体中文、英文与日文）。</em>
+  <em>EOStage 统一地图工作台：绑定研究区、预览 Sentinel-1 Burst 足迹、筛选参数并同步查看结果。</em>
 </p>
 
 > [!NOTE]
