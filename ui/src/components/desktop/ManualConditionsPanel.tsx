@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from "react";
+import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import {
   RotateCcw,
   ChevronDown,
@@ -962,6 +962,15 @@ export function ManualConditionsPanel({
     setLocalCollapsed(collapsed);
     onCollapsedChange?.(collapsed);
   };
+  const handleWaybackChangeActiveVersionId = useCallback((versionId: string) => {
+    updateWorkbenchToolOptions({ xyzWaybackVersionId: versionId });
+  }, []);
+  const handleWaybackChangeSelectedPeriods = useCallback((periods: WaybackPeriodSelection[]) => {
+    updateWorkbenchToolOptions({ xyzWaybackSelectedPeriods: periods });
+  }, []);
+  const handleWaybackChangeProbedMaxZoom = useCallback((maxZoom: number | null) => {
+    updateWorkbenchToolOptions({ xyzWaybackProbedMaxZoom: maxZoom });
+  }, []);
   const groupRefs = useRef<Partial<Record<ManualConditionsGroup, HTMLDivElement | null>>>({});
   const expandForFocusRef = useRef(onCollapsedChange);
   expandForFocusRef.current = onCollapsedChange;
@@ -2623,15 +2632,9 @@ export function ManualConditionsPanel({
                           probedMaxZoom={toolOptions.xyzWaybackProbedMaxZoom}
                           previewActive={waybackPreviewActive}
                           onPreviewActiveChange={onWaybackPreviewActiveChange}
-                          onChangeActiveVersionId={(versionId) =>
-                            updateWorkbenchToolOptions({ xyzWaybackVersionId: versionId })
-                          }
-                          onChangeSelectedPeriods={(periods) =>
-                            updateWorkbenchToolOptions({ xyzWaybackSelectedPeriods: periods })
-                          }
-                          onChangeProbedMaxZoom={(maxZoom) =>
-                            updateWorkbenchToolOptions({ xyzWaybackProbedMaxZoom: maxZoom })
-                          }
+                          onChangeActiveVersionId={handleWaybackChangeActiveVersionId}
+                          onChangeSelectedPeriods={handleWaybackChangeSelectedPeriods}
+                          onChangeProbedMaxZoom={handleWaybackChangeProbedMaxZoom}
                           onPreviewWaybackOverlay={onPreviewWaybackOverlay}
                           onTimelineContextChange={onWaybackTimelineChange}
                           onSyncWaybackResults={onSyncWaybackResults}

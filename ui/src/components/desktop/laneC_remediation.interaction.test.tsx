@@ -4516,3 +4516,320 @@ test("R10 Major-11: rejected explicit download settling after source switch must
     window.location.hash = "";
   }
 });
+
+test("R11 Major-3, Major-4 & Minor-8: Wayback render stability, XYZ provider switch cancels stale PMTiles, and XYZ confirmation lists only checked rows", async () => {
+  const fs = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { registerHooks } = await import("node:module");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const xyzResourceId = "auxiliary.xyz-tiles.v1";
+  const aoiGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[117.1, 31.7], [117.2, 31.7], [117.2, 31.8], [117.1, 31.8], [117.1, 31.7]]],
+  };
+  let resolveStalePmTiles: ((info: any) => void) | null = null;
+  const origConsoleError = console.error;
+  const consoleErrors: string[] = [];
+  console.error = (...args: unknown[]) => {
+    consoleErrors.push(args.map(String).join(" "));
+    origConsoleError(...args);
+  };
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: aoiGeom,
+        bbox: { west: 117.1, south: 31.7, east: 117.2, north: 31.8 },
+        crs: "EPSG:4326",
+        display_name: "AOI-R11-XYZ",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/r11_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: xyzResourceId,
+            group_id: "xyz_tiles",
+            display_name_zh: "在线卫星底图瓦片",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      inspectLocalPmTiles: (path: string) => {
+        if (path.includes("r11_stale_pm") && resolveStalePmTiles === null) {
+          return new Promise((resolve) => {
+            resolveStalePmTiles = resolve;
+          });
+        }
+        return Promise.resolve(null);
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "esri_wayback_versions") {
+          return {
+            ok: true,
+            count: 1,
+            cache_source: "mock",
+            fetched_at_epoch_secs: 1700000000,
+            versions: [
+              {
+                release_num: "1001",
+                release_date: "2024-01-01",
+                label: "2024-01-01",
+                item_url: "",
+                metadata_layer_url: "",
+                layer_identifier: "WB_1001",
+                tile_url_template: "https://wayback-a.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/1001/{z}/{y}/{x}",
+              },
+            ],
+          };
+        }
+        if (req.dataset === "xyz_satellite_tiles") {
+          const zoom = Number(req.year ?? req.zoom ?? 10);
+          return {
+            ok: true,
+            dataset: "xyz_satellite_tiles",
+            task_recorded: false,
+            tile_count: 1,
+            output_dir: "/opt/eostage_test/r11_out",
+            pmtiles_path: "/opt/eostage_test/r11_out/r11_stale_pm.pmtiles",
+            items: [
+              {
+                id: `xyz_r11_z${zoom}`,
+                title: `XYZ R11 Z${zoom}`,
+                bbox: [117.1, 31.7, 117.2, 31.8],
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "gtiff",
+      xyzTileStitchMosaic: true,
+      xyzTileClipToAoi: true,
+      xyzTileZoom: 10,
+      xyzTileZooms: [10, 11],
+      xyzTileOutputDir: "/opt/eostage_test/r11_out",
+      openGeodataOutputDir: "/opt/eostage_test/r11_out",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${xyzResourceId}"])`);
+      assert.ok(el, "XYZ source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: xyzResourceId } });
+    });
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("AOI-R11-XYZ"));
+    });
+
+    // Minor-8: populate 2 rows (Z10, Z11), check ONLY row 1, open confirmation, assert "已选景清单（1 景）"
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    const confirmBtnInitial = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "initial confirm button must mount");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtnInitial);
+    });
+    await waitFor(() => {
+      assert.ok(resolveStalePmTiles !== null, "inspectLocalPmTiles must be in-flight");
+    });
+
+    // Major-4: switch xyzTileSource ArcGIS -> EOX while inspectLocalPmTiles is in-flight, then resolve stale inspect
+    await act(async () => {
+      updateWorkbenchToolOptions({ xyzTileSource: "eox_s2cloudless" });
+      resolveStalePmTiles?.({
+        archive_id: "pmt_r11_stale",
+        path: "/opt/eostage_test/r11_out/r11_stale_pm.pmtiles",
+        name: "Stale ArcGIS PMTiles",
+        format: "png",
+        content_type: "image/png",
+        min_zoom: 10,
+        max_zoom: 11,
+        bounds: [117.1, 31.7, 117.2, 31.8],
+        center: [117.15, 31.75, 10],
+        addressed_tiles_count: 1,
+        bytes: 256,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.equal(
+      view.container.querySelector('[data-testid="local-pmtiles-close"]'),
+      null,
+      "stale PMTiles inspect resolving after xyzTileSource switch must NOT attach HUD",
+    );
+
+    // Re-run search on EOX to inspect 2 rows -> check ONLY first row -> open batch confirmation
+    const searchBtn2 = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn2);
+    });
+    const confirmBtn2 = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "second confirm button must mount");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn2);
+    });
+    await waitFor(() => {
+      assert.ok(
+        view.container.querySelector('[data-testid="expand-results-column-btn"]') !== null ||
+          view.container.querySelectorAll("[data-scene-id]").length === 2,
+      );
+    });
+    const expandBtn = view.container.querySelector(
+      '[data-testid="expand-results-column-btn"]',
+    ) as HTMLButtonElement | null;
+    if (expandBtn) {
+      await act(async () => {
+        fireEvent.click(expandBtn);
+      });
+    }
+    const rowCheckboxes = await waitFor(() => {
+      const list = Array.from(
+        view.container.querySelectorAll('[data-scene-id] button[aria-label="勾选"]'),
+      ) as HTMLButtonElement[];
+      assert.equal(list.length, 2, "expected 2 XYZ rows to check");
+      return list;
+    });
+    // Check ONLY the first row (1 of 2)
+    await act(async () => {
+      fireEvent.click(rowCheckboxes[0]);
+    });
+    const batchBtn = await waitFor(() => {
+      const btns = Array.from(view.getByTestId("manual-workbench").querySelectorAll("button"));
+      const match = btns.find(
+        (b) => !b.disabled && /加入下载队列|下载所选/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "batch download button must enable when 1 row is checked");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(batchBtn);
+    });
+    await waitFor(() => {
+      const modalText = document.body.textContent || "";
+      assert.ok(
+        modalText.includes("已选景清单（1 景）"),
+        `confirmation modal must list only the 1 checked row, got: ${modalText.slice(-400)}`,
+      );
+    });
+    const cancelModalBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+      /取消/.test((b.textContent || "").trim()),
+    );
+    if (cancelModalBtn) {
+      await act(async () => {
+        fireEvent.click(cancelModalBtn);
+      });
+    }
+
+    // Major-3: enter Esri Wayback and verify zero "Maximum update depth exceeded" errors
+    await act(async () => {
+      updateWorkbenchToolOptions({ xyzTileSource: "esri_wayback" });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    const loopErrors = consoleErrors.filter((msg) => msg.includes("Maximum update depth exceeded"));
+    assert.equal(
+      loopErrors.length,
+      0,
+      `entering Esri Wayback must emit 0 render loop errors, got: ${JSON.stringify(loopErrors)}`,
+    );
+  } finally {
+    console.error = origConsoleError;
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});

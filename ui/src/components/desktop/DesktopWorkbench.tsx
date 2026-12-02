@@ -1623,6 +1623,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return subscribeWorkbenchToolOptions(() => {
       const snap = getWorkbenchToolOptions();
       setToolOptionsNonce((n) => n + 1);
+      if (snap.xyzTileSource !== prevSource) {
+        localPmTilesGenRef.current += 1;
+        if (activeResourceIdRef.current === "auxiliary.xyz-tiles.v1") {
+          sourceSwitchGenerationRef.current += 1;
+          geodataResultVersionRef.current += 1;
+          searchRunTokenRef.current += 1;
+          searchingRef.current = false;
+          setSearching(false);
+          setActiveLocalPmTiles(null);
+          setGeodataRasterOverlay(null);
+        }
+      }
       if (snap.xyzTileSource !== "esri_wayback") {
         setWaybackPreviewActive(false);
         setWaybackPreviewOverlay(null);
@@ -3687,7 +3699,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenSelectedScenes?: SceneRow[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
     const frozenSnap = execOpts?.frozenGeodataSnapshot;
     const frozenXyz = execOpts?.frozenXyzSnapshot;
     const frozenDem = execOpts?.frozenDemSnapshot;
@@ -4454,7 +4466,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               frozenResourceId: effectiveResourceId,
               frozenAoiBbox: { ...xyzAoi },
               frozenAoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
-              frozenSelectedScenes: [...scenesRef.current],
+              frozenSelectedScenes: execOpts?.frozenSelectedScenes
+                ? [...execOpts.frozenSelectedScenes]
+                : [...scenesRef.current],
               acquisition: {
                 kind: "generic_sar",
                 frozenParameters: {
@@ -8197,6 +8211,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetItemId: itemId,
               explicitWaybackPeriods: frozenPeriod ? [frozenPeriod] : undefined,
               frozenXyzSnapshot: rowProvenance,
+              frozenSelectedScenes: rowScene ? [rowScene] : undefined,
             });
             void taskOverviewSource.refreshNow().catch(() => {});
           } finally {
@@ -8637,11 +8652,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           periods: Map<string, WaybackPeriodSelection>;
         };
         const groups = new Map<string, XyzGroup>();
+        const selectedSceneRows: SceneRow[] = [];
         const periodKeyOf = (p: WaybackPeriodSelection) => `${p.releaseNum}:${p.dateLabel}`;
         for (const id of checkedSceneIds) {
           const sc =
             scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
             checkedScenesRef.current.get(id);
+          if (sc) selectedSceneRows.push(sc);
           const rawProv = (sc?.native_metadata as Record<string, any> | undefined)?.xyz_row_provenance;
           const prov =
             rawProv && typeof rawProv === "object"
@@ -8698,6 +8715,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             explicitWaybackPeriods: firstPeriods.length > 0 ? firstPeriods : undefined,
             frozenXyzSnapshot: firstSnap,
             frozenXyzSnapshots: groupedSnapshots.length > 1 ? groupedSnapshots : undefined,
+            frozenSelectedScenes: selectedSceneRows,
           });
         } finally {
           setDownloadBusy(false);

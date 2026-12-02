@@ -2416,8 +2416,11 @@ fn raster_op_mem_bytes(band_count: usize, out_w: u32, out_h: u32) -> u64 {
 }
 
 struct PreparedPhase1 {
-    _snapshot: Option<TempSnapshotGuard>,
+    // Declare GDAL DatasetGuard BEFORE TempSnapshotGuard so GDALClose runs
+    // before unlinking the snapshot (required on Windows where GDAL opens
+    // files without FILE_SHARE_DELETE).
     guard: DatasetGuard,
+    _snapshot: Option<TempSnapshotGuard>,
     profile: TargetProfileSpec,
     max_preview_dim: u32,
     tile_size: u32,
@@ -2904,7 +2907,7 @@ pub fn prepare_geo_vector_job(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
 ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
-    let precheck_sha = preflight_source_file_no_write(request)?;
+    let precheck_sha = preflight_geo_vector_prepare_with_sha256(runtime, request)?;
     let snapshot = stage_verified_source_snapshot(&request.input_path, Some(&precheck_sha))?;
     let snap_path = snapshot.path.clone();
     let phase1 = prepare_phase1_with_open_ds(runtime, request, &snap_path, Some(snapshot))?;
@@ -3842,6 +3845,7 @@ fn render_qa_overlay_rgba(
         let rgba = render_channels_to_rgba(&chans, &valid, &meta.global_stretch);
         (rgba, meta.overview_width, meta.overview_height)
     };
+    drop(guard);
 
     let to_ov_px = |gx: f64, gy: f64| -> Option<(f64, f64)> {
         let (col, row) = affine_geo_to_pixel(&meta.geotransform, gx, gy)?;
@@ -3970,6 +3974,29 @@ pub(crate) fn preflight_vectorize_public_without_runtime(
     let preflight_meta = load_geo_vector_job_meta(&request.job_dir)?;
     let _ = validate_vectorize_preflight(request, &preflight_meta)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn remove_anchored_rev_dir(
+    parent_fd: std::os::unix::io::RawFd,
+    dir_name: &std::ffi::OsStr,
+    expected_dev_ino: (u64, u64),
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let child_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(parent_fd, dir_name)?;
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if (st.st_dev as u64, st.st_ino as u64) != expected_dev_ino {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rev dir dev/ino mismatch",
+        ));
+    }
+    crate::stream_ops::unix_dir_io::remove_dir_contents_anchored(child_fd.as_raw_fd())?;
+    drop(child_fd);
+    crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(parent_fd, dir_name, libc::AT_REMOVEDIR)
 }
 
 /// Vectorize multimodal vision model annotations into native-CRS & WGS84 GeoJSONs,
@@ -4525,26 +4552,96 @@ pub fn vectorize_geo_vector_annotations(
     let rev_dir_name = format!("rev_{artifact_revision}");
     let outputs_dir = outputs_root.join(&rev_dir_name);
     reject_symlink_ancestors(&outputs_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录")?;
-    struct RevDirRollbackGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-    impl Drop for RevDirRollbackGuard {
-        fn drop(&mut self) {
-            if self.armed && !is_symlink_path(&self.path) {
-                let _ = fs::remove_dir_all(&self.path);
+    #[cfg(unix)]
+    let mut rev_rollback = {
+        use std::os::unix::io::{AsRawFd, OwnedFd};
+        let parent_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&outputs_root, false, None)?;
+        match crate::stream_ops::unix_dir_io::mkdirat_anchored(
+            parent_fd.as_raw_fd(),
+            std::ffi::OsStr::new(&rev_dir_name),
+            0o755,
+        ) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("无法创建 outputs 修订目录: {e}"),
+                ));
             }
         }
-    }
-    fs::create_dir_all(&outputs_dir).map_err(|e| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("无法创建 outputs 修订目录: {e}"),
+        let child_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+            parent_fd.as_raw_fd(),
+            std::ffi::OsStr::new(&rev_dir_name),
         )
-    })?;
-    let mut rev_rollback = RevDirRollbackGuard {
-        path: outputs_dir.clone(),
-        armed: true,
+        .map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法安全打开 outputs 修订目录: {e}"),
+            )
+        })?;
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!(
+                    "无法读取 outputs 修订目录元数据: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        drop(child_fd);
+        struct RevDirRollbackGuard {
+            parent_fd: OwnedFd,
+            dir_name: std::ffi::OsString,
+            expected_dev_ino: (u64, u64),
+            armed: bool,
+        }
+        impl Drop for RevDirRollbackGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = remove_anchored_rev_dir(
+                        self.parent_fd.as_raw_fd(),
+                        &self.dir_name,
+                        self.expected_dev_ino,
+                    );
+                }
+            }
+        }
+        RevDirRollbackGuard {
+            parent_fd,
+            dir_name: std::ffi::OsString::from(&rev_dir_name),
+            expected_dev_ino: (st.st_dev as u64, st.st_ino as u64),
+            armed: true,
+        }
+    };
+    #[cfg(not(unix))]
+    let mut rev_rollback = {
+        struct RevDirRollbackGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for RevDirRollbackGuard {
+            fn drop(&mut self) {
+                if self.armed
+                    && reject_symlink_ancestors(&self.path, "UNSAFE_JOB_DIR").is_ok()
+                    && !is_symlink_path(&self.path)
+                {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+        fs::create_dir_all(&outputs_dir).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法创建 outputs 修订目录: {e}"),
+            )
+        })?;
+        RevDirRollbackGuard {
+            path: outputs_dir.clone(),
+            armed: true,
+        }
     };
 
     let fc = |features: Vec<Value>, crs_name: &str| -> Value {
@@ -6813,6 +6910,123 @@ mod tests {
                 "failed vectorize must leave zero lingering rev_* dirs, found: {lingering:?}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r11_anchored_rev_dir_rollback_ignores_ancestor_symlink_swap() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::AsRawFd;
+
+        let dir = temp_dir("r11_anchored_rev_rollback");
+        let real_parent = dir.join("real_parent");
+        let real_outputs = real_parent.join("outputs");
+        let real_rev = real_outputs.join("rev_42");
+        fs::create_dir_all(&real_rev).unwrap();
+        fs::write(real_rev.join("partial.json"), b"{}").unwrap();
+
+        let outside_parent = dir.join("outside");
+        let outside_rev = outside_parent.join("outputs").join("rev_42");
+        fs::create_dir_all(&outside_rev).unwrap();
+        fs::write(outside_rev.join("keep.txt"), b"DO_NOT_DELETE").unwrap();
+
+        let parent_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&real_outputs, false, None)
+                .unwrap();
+        let child_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+            parent_fd.as_raw_fd(),
+            std::ffi::OsStr::new("rev_42"),
+        )
+        .unwrap();
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        assert_eq!(unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) }, 0);
+        let expected_dev_ino = (st.st_dev as u64, st.st_ino as u64);
+        drop(child_fd);
+
+        // Move real_parent aside and replace it with a symlink pointing at outside_parent
+        let moved_parent = dir.join("moved_parent");
+        fs::rename(&real_parent, &moved_parent).unwrap();
+        symlink(&outside_parent, &real_parent).unwrap();
+
+        remove_anchored_rev_dir(
+            parent_fd.as_raw_fd(),
+            std::ffi::OsStr::new("rev_42"),
+            expected_dev_ino,
+        )
+        .expect("anchored rollback must clean the original directory via parent_fd");
+
+        assert!(
+            !moved_parent.join("outputs").join("rev_42").exists(),
+            "original staged rev_42 directory must be cleaned"
+        );
+        assert_eq!(
+            fs::read(outside_rev.join("keep.txt")).unwrap(),
+            b"DO_NOT_DELETE",
+            "anchored rollback must never follow post-staging ancestor symlinks into outside dirs"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn r11_prepare_invalid_band_zero_temp_writes() {
+        let engine = test_engine();
+        let dir = temp_dir("r11_zero_write_bad_band");
+        let tif = dir.join("valid_1band.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif,
+            4326,
+            [117.0, 0.0001, 0.0, 31.8, 0.0, -0.0001],
+            128,
+            128,
+        );
+        let job_dir = dir.join("job_bad_band");
+        let lock_file = dir.join("job_bad_band.gv.lock");
+        let snaps_before: std::collections::BTreeSet<_> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("eostage_gv_src_").then_some(n)
+            })
+            .collect();
+
+        let err = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif,
+                job_dir: job_dir.clone(),
+                job_id: "job_bad_band".to_owned(),
+                target_type: "buildings".to_owned(),
+                bands: Some(vec![0]),
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+                expected_source_sha256: None,
+            })
+            .expect_err("invalid bands=[0] must fail inside prepare_geo_vector_job preflight");
+        assert!(!err.to_string().is_empty());
+        assert!(!job_dir.exists(), "invalid band must create no job_dir");
+        assert!(!lock_file.exists(), "invalid band must create no .gv.lock");
+
+        let snaps_after: std::collections::BTreeSet<_> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("eostage_gv_src_").then_some(n)
+            })
+            .collect();
+        assert_eq!(
+            snaps_after, snaps_before,
+            "prepare_geo_vector_job invalid band rejection must leave zero snapshot files"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

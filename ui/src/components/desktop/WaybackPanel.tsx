@@ -326,84 +326,93 @@ export function WaybackPanel({
     [selectedPeriods],
   );
 
-  const togglePeriodSelection = useCallback(
-    (entry: WaybackPeriodSelection) => {
-      const exists = selectedPeriodIds.has(entry.releaseNum);
-      if (exists) {
-        onChangeSelectedPeriods(selectedPeriods.filter((p) => p.releaseNum !== entry.releaseNum));
-      } else {
-        onChangeSelectedPeriods([...selectedPeriods, entry]);
-      }
-    },
-    [selectedPeriodIds, selectedPeriods, onChangeSelectedPeriods],
-  );
+  const latestPropsRef = useRef({
+    versions,
+    scanResult,
+    selectedPeriods,
+    selectedPeriodIds,
+    onChangeActiveVersionId,
+    onChangeProbedMaxZoom,
+    onChangeSelectedPeriods,
+    onTimelineContextChange,
+    setPreviewEnabled,
+  });
+  latestPropsRef.current = {
+    versions,
+    scanResult,
+    selectedPeriods,
+    selectedPeriodIds,
+    onChangeActiveVersionId,
+    onChangeProbedMaxZoom,
+    onChangeSelectedPeriods,
+    onTimelineContextChange,
+    setPreviewEnabled,
+  };
 
-  const handleSelectDropdownVersion = useCallback(
-    (nextId: string) => {
-      probeGenRef.current += 1;
-      onChangeProbedMaxZoom(null);
-      onChangeActiveVersionId(nextId);
-      if (!isValidWaybackVersionId(nextId)) return;
-      const ver = versions.find((v) => v.release_num === nextId);
-      const nextPeriod: WaybackPeriodSelection = {
-        releaseNum: nextId,
-        dateLabel: ver?.release_date || nextId,
-        label: ver?.label,
-      };
-      if (selectedPeriods.length <= 1) {
-        onChangeSelectedPeriods([nextPeriod]);
-      } else if (!selectedPeriodIds.has(nextId)) {
-        onChangeSelectedPeriods([nextPeriod, ...selectedPeriods]);
-      }
-    },
-    [
-      versions,
-      selectedPeriods,
-      selectedPeriodIds,
-      onChangeActiveVersionId,
-      onChangeProbedMaxZoom,
-      onChangeSelectedPeriods,
-    ],
-  );
+  const togglePeriodSelection = useCallback((entry: WaybackPeriodSelection) => {
+    const cur = latestPropsRef.current;
+    const exists = cur.selectedPeriodIds.has(entry.releaseNum);
+    if (exists) {
+      cur.onChangeSelectedPeriods(cur.selectedPeriods.filter((p) => p.releaseNum !== entry.releaseNum));
+    } else {
+      cur.onChangeSelectedPeriods([...cur.selectedPeriods, entry]);
+    }
+  }, []);
 
-  const handleTimelineSelectVersion = useCallback(
-    (nextId: string) => {
-      probeGenRef.current += 1;
-      onChangeProbedMaxZoom(null);
-      onChangeActiveVersionId(nextId);
-      if (isValidWaybackVersionId(nextId)) {
-        setPreviewEnabled(true);
-      }
-    },
-    [onChangeActiveVersionId, onChangeProbedMaxZoom, setPreviewEnabled],
-  );
+  const handleSelectDropdownVersion = useCallback((nextId: string) => {
+    const cur = latestPropsRef.current;
+    probeGenRef.current += 1;
+    cur.onChangeProbedMaxZoom(null);
+    cur.onChangeActiveVersionId(nextId);
+    if (!isValidWaybackVersionId(nextId)) return;
+    const ver = cur.versions.find((v) => v.release_num === nextId);
+    const nextPeriod: WaybackPeriodSelection = {
+      releaseNum: nextId,
+      dateLabel: ver?.release_date || nextId,
+      label: ver?.label,
+    };
+    if (cur.selectedPeriods.length <= 1) {
+      cur.onChangeSelectedPeriods([nextPeriod]);
+    } else if (!cur.selectedPeriodIds.has(nextId)) {
+      cur.onChangeSelectedPeriods([nextPeriod, ...cur.selectedPeriods]);
+    }
+  }, []);
 
-  const handleTimelineTogglePeriod = useCallback(
-    (releaseNum: string) => {
-      const clean = String(releaseNum ?? "").trim();
-      if (!isValidWaybackVersionId(clean)) return;
-      const fromScan = scanResult?.release_summaries.find((r) => r.release_num === clean);
-      const fromVersions = versions.find((v) => v.release_num === clean);
-      togglePeriodSelection({
-        releaseNum: clean,
-        dateLabel:
-          fromScan?.capture_dates[0] ||
-          fromScan?.release_date ||
-          fromVersions?.release_date ||
-          clean,
-        label: fromScan?.label || fromVersions?.label,
-      });
-    },
-    [scanResult, versions, togglePeriodSelection],
-  );
+  const handleTimelineSelectVersion = useCallback((nextId: string) => {
+    const cur = latestPropsRef.current;
+    probeGenRef.current += 1;
+    cur.onChangeProbedMaxZoom(null);
+    cur.onChangeActiveVersionId(nextId);
+    if (isValidWaybackVersionId(nextId)) {
+      cur.setPreviewEnabled(true);
+    }
+  }, []);
+
+  const handleTimelineTogglePeriod = useCallback((releaseNum: string) => {
+    const cur = latestPropsRef.current;
+    const clean = String(releaseNum ?? "").trim();
+    if (!isValidWaybackVersionId(clean)) return;
+    const fromScan = cur.scanResult?.release_summaries.find((r) => r.release_num === clean);
+    const fromVersions = cur.versions.find((v) => v.release_num === clean);
+    togglePeriodSelection({
+      releaseNum: clean,
+      dateLabel:
+        fromScan?.capture_dates[0] ||
+        fromScan?.release_date ||
+        fromVersions?.release_date ||
+        clean,
+      label: fromScan?.label || fromVersions?.label,
+    });
+  }, [togglePeriodSelection]);
 
   const handleToggleOnlyChanged = useCallback(() => {
     setOnlyChangedReleases((prev) => !prev);
   }, []);
 
   useEffect(() => {
-    if (!onTimelineContextChange) return;
-    onTimelineContextChange({
+    const publish = latestPropsRef.current.onTimelineContextChange;
+    if (!publish) return;
+    publish({
       activeVersionId,
       versions,
       scanResult,
@@ -415,7 +424,6 @@ export function WaybackPanel({
       onToggleOnlyChanged: handleToggleOnlyChanged,
     });
   }, [
-    onTimelineContextChange,
     activeVersionId,
     versions,
     scanResult,

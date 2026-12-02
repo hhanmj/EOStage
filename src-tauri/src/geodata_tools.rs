@@ -4475,6 +4475,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 && total_scans > 0
                 && !seen_in_scan.is_empty()
                 && seen_in_scan.iter().all(|&b| b)
+                && (sof_marker != 0xC2 || prog_coef_bits.iter().all(|bits| bits[0] >= 0))
                 && marker_pos + 1 == bytes.len();
         }
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
@@ -4668,6 +4669,9 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 }
                 seen_in_scan[comp_idx] = true;
                 if sof_marker == 0xC2 {
+                    if ss > 0 && prog_coef_bits[comp_idx][0] < 0 {
+                        return false;
+                    }
                     for coef_idx in usize::from(ss)..=usize::from(se) {
                         let expected_bit = prog_coef_bits[comp_idx][coef_idx];
                         if ah == 0 {
@@ -9661,8 +9665,17 @@ fn atomic_replace_verified_file_inner(
             }
         };
 
-        sync_dir_fd(dst_dir_fd.as_raw_fd())
-            .map_err(|e| format!("{context_tag}: SYNC_DIR_FAILED: {e}"))?;
+        if let Err(e) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
+            let restored = restore_or_unlink_on_mismatch();
+            let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
+            return Err(if !restored && backup_name.is_some() {
+                format!(
+                    "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination replaced; backup preserved): {e}"
+                )
+            } else {
+                format!("{context_tag}: SYNC_DIR_FAILED (reverted): {e}")
+            });
+        }
 
         if let Some(ref bak) = backup_name {
             let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), bak);
@@ -45116,6 +45129,45 @@ files = [\n\
         assert!(
             !validate_png_tile_structure(&png_crit_bad),
             "PNG with unknown critical chunk AbCd must be rejected"
+        );
+    }
+
+    #[test]
+    fn r11_progressive_jpeg_requires_dc_before_ac_and_eoi() {
+        let mut dqt0 = vec![0xFFu8, 0xDB, 0x00, 0x43, 0x00];
+        dqt0.extend_from_slice(&[1u8; 64]);
+        let build_prog_jpg = |scans: &[&[u8]]| -> Vec<u8> {
+            let mut v = vec![0xFF, 0xD8];
+            v.extend_from_slice(&dqt0);
+            v.extend_from_slice(&[
+                0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xFF,
+                0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            ]);
+            for s in scans {
+                v.extend_from_slice(s);
+            }
+            v.extend_from_slice(&[0xFF, 0xD9]);
+            v
+        };
+        let scan_dc_init = [
+            0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let scan_ac_init = [
+            0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x00,
+        ];
+
+        assert!(
+            !is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_ac_init])),
+            "AC-only progressive SOF2 scan without DC initialization must be rejected"
+        );
+        assert!(
+            !is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_ac_init, &scan_dc_init])),
+            "AC scan before DC scan in progressive SOF2 must be rejected"
+        );
+        assert!(
+            is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_dc_init, &scan_ac_init])),
+            "DC scan followed by AC scan in progressive SOF2 must be accepted"
         );
     }
 }

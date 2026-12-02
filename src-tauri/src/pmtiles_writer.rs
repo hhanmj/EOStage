@@ -1882,6 +1882,11 @@ impl PmTilesStreamingSession {
         self.finalize_with_quota_reserve(meta, max_root_bytes, |_| Ok(()))
     }
 
+    pub(crate) fn should_preserve_scratch_on_finalize_err(err: &str) -> bool {
+        err.contains("POST_PROMOTE_SYNC_DIR_UNCERTAIN")
+            || err.contains("DEST_INODE_MISMATCH_AFTER_PROMOTE")
+    }
+
     pub fn finalize_with_quota_reserve<F>(
         mut self,
         meta: &PmTilesWriteMetadata<'_>,
@@ -1894,7 +1899,9 @@ impl PmTilesStreamingSession {
         match self.finalize_inner(meta, max_root_bytes, reserve_overhead) {
             Ok(summary) => Ok(summary),
             Err(err) => {
-                self.abort_and_cleanup_scratch();
+                if !Self::should_preserve_scratch_on_finalize_err(&err) {
+                    self.abort_and_cleanup_scratch();
+                }
                 Err(err)
             }
         }
@@ -3669,5 +3676,29 @@ mod tests {
         assert_ne!(fs::read(&target).unwrap(), b"PREEXISTING_ARCHIVE");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r11_finalize_preserves_scratch_on_post_promote_uncertain_error() {
+        assert!(PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+            "PMTILES_RENAME: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination replaced; backup preserved): EIO"
+        ));
+        assert!(
+            PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "PMTILES_RENAME: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)"
+            )
+        );
+        assert!(
+            !PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "PMTILES_RENAME: RENAME_FAILED: ENOENT"
+            ),
+            "pre-promote rename failures must still clean scratch files"
+        );
+        assert!(
+            !PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "PMTILES_RENAME: SYNC_DIR_FAILED (reverted): EIO"
+            ),
+            "reverted directory sync failures do not preserve dirty scratch"
+        );
     }
 }

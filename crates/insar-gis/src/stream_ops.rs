@@ -3326,7 +3326,7 @@ pub(crate) mod unix_dir_io {
         (st.st_mode & libc::S_IFMT) == libc::S_IFREG
     }
 
-    pub(super) fn openat_dir_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+    pub(crate) fn openat_dir_nofollow(dir_fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
         let cname = cstr_from_os_io(name)?;
         let fd = unsafe {
             libc::openat(
@@ -3341,7 +3341,7 @@ pub(crate) mod unix_dir_io {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    pub(super) fn mkdirat_anchored(
+    pub(crate) fn mkdirat_anchored(
         dir_fd: RawFd,
         name: &OsStr,
         mode: libc::mode_t,
@@ -3407,7 +3407,7 @@ pub(crate) mod unix_dir_io {
         unlinkat_anchored_flags(dir_fd, name, 0)
     }
 
-    pub(super) fn remove_dir_contents_anchored(dir_fd: RawFd) -> io::Result<()> {
+    pub(crate) fn remove_dir_contents_anchored(dir_fd: RawFd) -> io::Result<()> {
         let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
             return Err(io::Error::last_os_error());
