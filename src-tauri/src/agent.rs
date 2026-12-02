@@ -3818,7 +3818,7 @@ fn validate_gis_external_execute_agent_input(
         }
         let _ = crate::external_gis_bridge::validate_param_entries(&params_map, false)?;
     }
-    if let Some(raw_name) = input
+    let resolved_output_path = if let Some(raw_name) = input
         .get("output_filename")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -3829,13 +3829,51 @@ fn validate_gis_external_execute_agent_input(
         } else {
             "geojson"
         };
-        let _ = allocate_safe_gis_agent_output_path(
+        let p = allocate_safe_gis_agent_output_path(
             configured_root,
             app_data_dir,
             raw_name,
             ext,
             false,
         )?;
+        Some(p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    if tc_norm == "rustgis" && act_norm == "run_algorithm" {
+        let alg = input
+            .get("algorithm")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let input_paths_vec: Vec<String> = input
+            .get("input_paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req = crate::external_gis_bridge::ExternalGisExecuteRequest {
+            toolchain: tc_norm.clone(),
+            action: act_norm.clone(),
+            algorithm: Some(alg.to_owned()),
+            conda_env: input
+                .get("conda_env")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            params: params_map,
+            input_paths: input_paths_vec,
+            output_path: resolved_output_path,
+            open_gui: input
+                .get("open_gui")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            timeout_seconds: None,
+        };
+        crate::external_gis_bridge::validate_rustgis_run_request(alg, &req)
+            .map_err(|e| format!("GIS_EXTERNAL_INVALID_ARGS: {e}"))?;
     }
     Ok(())
 }
@@ -11026,6 +11064,193 @@ data: [DONE]
             assert_eq!(
                 approvals_after, approvals_before,
                 "{mode_label} invalid preflights must persist 0 agent_approvals"
+            );
+        }
+
+        let _ = app.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r10_rustgis_missing_required_args_rejected_before_plan_persistence() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel(Arc<Mutex<VecDeque<Completion>>>);
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                _tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                let next = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Completion {
+                        text: r#"{"text":"ok","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel(Arc::clone(&self.0))),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let uniq = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("eostage-r10-rustgis-{uniq}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let gis_out_dir = root.join("gis_outputs");
+        std::fs::create_dir_all(&gis_out_dir).unwrap();
+        std::fs::write(gis_out_dir.join("src.tif"), b"stub-raster").unwrap();
+
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        svc_inner.startup().expect("startup");
+        let app = AgentApplication(Arc::new(svc_inner));
+        let svc = DesktopGeeAgentService { inner: app.clone() };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
+        let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+
+        for (mode_label, perm) in [
+            ("ConfirmChanges", PermissionMode::ConfirmChanges),
+            ("AutoApprove", PermissionMode::AutoApprove),
+            ("FullAccess", PermissionMode::FullAccess),
+        ] {
+            let sid = host
+                .session_create(Some(format!("r10-{mode_label}")))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&sid, Some(perm)).unwrap();
+            let plans_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+                .unwrap();
+            let approvals_before: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+                .unwrap();
+
+            // 1. rustgis info without input_paths must fail before plan persistence
+            queue.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("rg-info-missing-{mode_label}"),
+                    name: "propose_plan".to_owned(),
+                    arguments: json!({
+                        "steps": [{
+                            "tool_id": "gis_external_execute",
+                            "label_zh": "缺输入info",
+                            "input": {
+                                "toolchain": "rustgis",
+                                "action": "run_algorithm",
+                                "algorithm": "info",
+                                "input_paths": []
+                            }
+                        }]
+                    }),
+                }],
+                ..Completion::default()
+            });
+            // 2. rustgis render without output_filename must fail before plan persistence
+            queue.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("rg-render-noout-{mode_label}"),
+                    name: "propose_plan".to_owned(),
+                    arguments: json!({
+                        "steps": [{
+                            "tool_id": "gis_external_execute",
+                            "label_zh": "缺输出render",
+                            "input": {
+                                "toolchain": "rustgis",
+                                "action": "run_algorithm",
+                                "algorithm": "render",
+                                "input_paths": [gis_out_dir.join("src.tif").to_string_lossy().to_string()]
+                            }
+                        }]
+                    }),
+                }],
+                ..Completion::default()
+            });
+            queue.lock().unwrap().push_back(Completion {
+                text: r#"{"text":"rejected","claims":[]}"#.to_owned(),
+                ..Completion::default()
+            });
+
+            let run_id = host
+                .send(
+                    &sid,
+                    "reject invalid rustgis propose_plan",
+                    SendContext::default(),
+                )
+                .unwrap();
+            let mut completed = false;
+            let mut events_str = String::new();
+            for _ in 0..300 {
+                if let Ok(detail) = host.run_open(&run_id) {
+                    if matches!(detail.run.status.as_str(), "completed" | "failed") {
+                        events_str = format!("{:?}", detail.events);
+                        completed = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(completed, "{mode_label} r10 rejection run did not finish");
+            assert_eq!(
+                events_str.matches("GIS_EXTERNAL_INVALID_ARGS").count(),
+                2,
+                "{mode_label} must reject both rustgis info (missing input) and render (missing output) pre-plan: {events_str}"
+            );
+            let plans_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_plans", [], |r| r.get(0))
+                .unwrap();
+            let approvals_after: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_approvals", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                plans_after, plans_before,
+                "{mode_label} invalid rustgis preflights must persist 0 agent_plans"
+            );
+            assert_eq!(
+                approvals_after, approvals_before,
+                "{mode_label} invalid rustgis preflights must persist 0 agent_approvals"
             );
         }
 

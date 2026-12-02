@@ -4077,3 +4077,442 @@ test("R9 Major-6: late unrecorded frozen geodata download resolving after source
     window.location.hash = "";
   }
 });
+
+test("R10 Major-10: checking XYZ rows across multiple zooms dispatches distinct frozen provenance downloads for every zoom", async () => {
+  const fs = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { registerHooks } = await import("node:module");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const xyzResourceId = "auxiliary.xyz-tiles.v1";
+  const aoiGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[117.1, 31.7], [117.2, 31.7], [117.2, 31.8], [117.1, 31.8], [117.1, 31.7]]],
+  };
+  const capturedReqs: Array<Record<string, unknown>> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: aoiGeom,
+        bbox: { west: 117.1, south: 31.7, east: 117.2, north: 31.8 },
+        crs: "EPSG:4326",
+        display_name: "AOI-XYZ-MultiZoom",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/xyz_multi_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: xyzResourceId,
+            group_id: "xyz_tiles",
+            display_name_zh: "在线卫星底图瓦片",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "xyz_satellite_tiles") {
+          capturedReqs.push(req);
+          const zoom = Number(req.year ?? req.zoom ?? 10);
+          return {
+            ok: true,
+            dataset: "xyz_satellite_tiles",
+            task_recorded: false,
+            tile_count: 1,
+            output_dir: "/opt/eostage_test/xyz_multi_out",
+            items: [
+              {
+                id: `xyz_row_z${zoom}`,
+                title: `XYZ Tile Z${zoom}`,
+                bbox: [117.1, 31.7, 117.2, 31.8],
+              },
+            ],
+          };
+        }
+        return { ok: true };
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "gtiff",
+      xyzTileStitchMosaic: true,
+      xyzTileClipToAoi: true,
+      xyzTileZoom: 10,
+      xyzTileZooms: [10, 11],
+      xyzTileOutputDir: "/opt/eostage_test/xyz_multi_out",
+      openGeodataOutputDir: "/opt/eostage_test/xyz_multi_out",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${xyzResourceId}"])`);
+      assert.ok(el, "XYZ source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: xyzResourceId } });
+    });
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("AOI-XYZ-MultiZoom"));
+    });
+
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "confirm download button must exist");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+
+    await waitFor(() => {
+      assert.equal(capturedReqs.length, 2, "initial Z10+Z11 search must invoke openGeodataQuery twice");
+      assert.ok(
+        view.container.querySelector('[data-testid="expand-results-column-btn"]') !== null ||
+          view.container.querySelectorAll("[data-scene-id]").length === 2,
+        "results column toggle or Z10+Z11 rows must mount after initial search",
+      );
+    });
+    const expandResultsBtn = view.container.querySelector(
+      '[data-testid="expand-results-column-btn"]',
+    ) as HTMLButtonElement | null;
+    if (expandResultsBtn) {
+      await act(async () => {
+        fireEvent.click(expandResultsBtn);
+      });
+    }
+    await waitFor(() => {
+      const rows = view.container.querySelectorAll("[data-scene-id]");
+      assert.equal(
+        rows.length,
+        2,
+        `both Z10 and Z11 rows must appear in result list; text=${(view.container.textContent || "").slice(-500)}`,
+      );
+    });
+
+    // Clear captured reqs, check BOTH Z10 and Z11 rows, and click batch download
+    capturedReqs.length = 0;
+    const rowCheckboxes = Array.from(
+      view.container.querySelectorAll('[data-scene-id] button[aria-label="勾选"]'),
+    ) as HTMLButtonElement[];
+    assert.equal(rowCheckboxes.length, 2, "each XYZ row must render an enabled selection checkbox");
+    for (const cb of rowCheckboxes) {
+      await act(async () => {
+        fireEvent.click(cb);
+      });
+    }
+
+    const batchDownloadBtn = await waitFor(() => {
+      const btns = Array.from(view.getByTestId("manual-workbench").querySelectorAll("button"));
+      const match = btns.find(
+        (b) => !b.disabled && /加入下载队列|下载所选/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "batch download button must be enabled when both rows are checked");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(batchDownloadBtn);
+    });
+
+    const batchConfirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "batch XYZ confirmation modal download button must exist");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(batchConfirmBtn);
+    });
+
+    await waitFor(() => {
+      assert.equal(
+        capturedReqs.length,
+        2,
+        `batch XYZ download must dispatch both Z10 and Z11 provenance groups, got ${capturedReqs.length}: ${JSON.stringify(capturedReqs)}`,
+      );
+    });
+    const dispatchedZooms = capturedReqs.map((r) => Number(r.year ?? r.zoom)).sort((a, b) => a - b);
+    assert.deepEqual(
+      dispatchedZooms,
+      [10, 11],
+      `both Z10 and Z11 zooms must be dispatched, got: ${JSON.stringify(dispatchedZooms)}`,
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});
+
+test("R10 Major-11: rejected explicit download settling after source switch must NOT mutate new source searchError", async () => {
+  const fs = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { registerHooks } = await import("node:module");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const xyzResourceId = "auxiliary.xyz-tiles.v1";
+  const s1ResourceId = "science.sentinel-1.standard.v1";
+  const aoiGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[117.1, 31.7], [117.2, 31.7], [117.2, 31.8], [117.1, 31.8], [117.1, 31.7]]],
+  };
+  let rejectLateDownload: ((reason: Error) => void) | null = null;
+  const base = createWorkbenchTestDesktopShellBridge();
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: aoiGeom,
+        bbox: { west: 117.1, south: 31.7, east: 117.2, north: 31.8 },
+        crs: "EPSG:4326",
+        display_name: "AOI-XYZ-Reject-Race",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "/opt/eostage_test/xyz_reject_out",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: xyzResourceId,
+            group_id: "xyz_tiles",
+            display_name_zh: "在线卫星底图瓦片",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+          {
+            resource_id: s1ResourceId,
+            group_id: "sentinel1",
+            display_name_zh: "Sentinel-1 C波段 SAR",
+            family: "sar",
+            source_family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 50,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          } as unknown as SourceDescriptor,
+        ],
+        sourceViews: async () => [],
+        batchPage: async () => ({
+          batch_id: "b-0",
+          revision: 0,
+          page: 0,
+          page_size: 50,
+          total_count: 0,
+          items: [],
+          rows: [],
+        }),
+      },
+      openGeodataQuery: (req: Record<string, unknown>) => {
+        if (req.dataset === "xyz_satellite_tiles") {
+          return new Promise((_resolve, reject) => {
+            rejectLateDownload = reject;
+          });
+        }
+        return Promise.resolve({ ok: true });
+      },
+    } as typeof base.application,
+  });
+
+  const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+
+  try {
+    setCurrentLocale("zh-CN");
+    updateWorkbenchToolOptions({
+      xyzTileSource: "arcgis_satellite",
+      xyzTileExportFormat: "tiles_dir",
+      xyzTileStitchMosaic: false,
+      xyzTileClipToAoi: true,
+      xyzTileZoom: 12,
+      xyzTileZooms: [12],
+      xyzTileOutputDir: "/opt/eostage_test/xyz_reject_out",
+      openGeodataOutputDir: "/opt/eostage_test/xyz_reject_out",
+    });
+    window.location.hash = "#/workbench";
+    const view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+
+    const sourceSelect = await waitFor(() => {
+      const el = view
+        .getByTestId("manual-workbench")
+        .querySelector(`select:has(option[value="${xyzResourceId}"])`);
+      assert.ok(el, "XYZ source select must mount");
+      return el as HTMLSelectElement;
+    });
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: xyzResourceId } });
+    });
+    await waitFor(() => {
+      assert.ok(view.container.textContent?.includes("AOI-XYZ-Reject-Race"));
+    });
+
+    const searchBtn = await waitFor(() => {
+      const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => {
+      fireEvent.click(searchBtn);
+    });
+    const confirmBtn = await waitFor(() => {
+      const btns = Array.from(document.querySelectorAll("button"));
+      const match = btns.find((b) =>
+        /创建下载任务|开始下载|确认下载|创建任务/.test((b.textContent || "").trim()),
+      );
+      assert.ok(match, "confirm download button must exist");
+      return match as HTMLButtonElement;
+    });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+    await waitFor(() => {
+      assert.ok(rejectLateDownload !== null, "XYZ openGeodataQuery promise must be in-flight");
+    });
+
+    // Switch to Sentinel-1 BEFORE rejecting the stale XYZ promise
+    await act(async () => {
+      fireEvent.change(sourceSelect, { target: { value: s1ResourceId } });
+    });
+    await act(async () => {
+      rejectLateDownload?.(new Error("LATE_XYZ_THROWN_ERROR_AFTER_SWITCH"));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const workbenchText = view.getByTestId("manual-workbench").textContent || "";
+    assert.equal(
+      workbenchText.includes("LATE_XYZ_THROWN_ERROR_AFTER_SWITCH"),
+      false,
+      `late rejected download after source switch must NOT leak searchError into Sentinel-1 view: ${workbenchText}`,
+    );
+  } finally {
+    if (origScrollIntoView === undefined) {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    } else {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    }
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.location.hash = "";
+  }
+});

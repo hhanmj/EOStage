@@ -293,7 +293,7 @@ pub(crate) fn validate_geo_vector_prepare_input(
             "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段".to_owned(),
         );
     }
-    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
+    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input).map(|_| ())
 }
 
 pub(crate) fn compute_validated_prepare_source_sha256(
@@ -301,30 +301,19 @@ pub(crate) fn compute_validated_prepare_source_sha256(
     default_output_root: Option<&str>,
     input: &Value,
 ) -> Result<String, String> {
-    validate_geo_vector_prepare_input(app_data_dir, default_output_root, input)?;
-    let requested_job_id = input
-        .get("job_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let existing_job_dir = match requested_job_id {
-        Some(id) => Some(resolve_contained_job_dir(app_data_dir, id)?),
-        None => None,
-    };
-    let source_path = resolve_prepare_source_path(
-        app_data_dir,
-        default_output_root,
-        input,
-        existing_job_dir.as_deref(),
-    )?;
-    compute_streaming_file_sha256(&source_path)
+    if input.get("_eostage_validated_source_sha256").is_some() {
+        return Err(
+            "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段".to_owned(),
+        );
+    }
+    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
 }
 
 fn validate_geo_vector_prepare_input_core(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(ov_bounds_val) = input.get("override_bounds") {
         let bounds = serde_json::from_value::<[f64; 4]>(ov_bounds_val.clone()).map_err(|_| {
             "INVALID_OVERRIDE_BOUNDS: override_bounds 必须为 4 元数值数组".to_owned()
@@ -380,8 +369,9 @@ fn validate_geo_vector_prepare_input_core(
         input,
         existing_job_dir.as_deref(),
     )?;
-    // Reject disguised VRT XML header and validate full structural integrity + band count BEFORE persisting approval
-    validate_raster_source_for_preflight(&source_path, &requested_bands)?;
+    // Reject disguised VRT XML header, validate structural integrity + band count, and compute SHA-256
+    // from ONE single O_NOFOLLOW open file handle BEFORE persisting approval.
+    let preflight_sha = validate_raster_source_for_preflight(&source_path, &requested_bands)?;
 
     let ov_crs_raw = input
         .get("override_crs")
@@ -466,11 +456,17 @@ fn validate_geo_vector_prepare_input_core(
                 .unwrap_or(false),
             override_crs: eff_ov_crs,
             override_bounds: eff_ov_bounds,
-            expected_source_sha256: None,
+            expected_source_sha256: Some(preflight_sha.clone()),
         };
-        engine
-            .preflight_geo_vector_prepare(&preflight_req)
+        let verified_sha = engine
+            .preflight_geo_vector_prepare_with_sha256(&preflight_req)
             .map_err(|e| e.to_string())?;
+        if verified_sha != preflight_sha {
+            return Err(
+                "GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL: 源栅格在预检期间发生变化，已拒绝审批"
+                    .to_owned(),
+            );
+        }
     } else if eff_ov_crs.is_none() || eff_ov_bounds.is_none() {
         let ext = source_path
             .extension()
@@ -489,7 +485,7 @@ fn validate_geo_vector_prepare_input_core(
             );
         }
     }
-    Ok(())
+    Ok(preflight_sha)
 }
 
 fn tiff_file_has_georef_tags(path: &Path) -> Result<bool, String> {
@@ -592,7 +588,8 @@ fn tiff_file_has_georef_tags(path: &Path) -> Result<bool, String> {
 fn validate_raster_source_for_preflight(
     source_path: &Path,
     requested_bands: &[u64],
-) -> Result<(), String> {
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
     use std::io::{Seek, SeekFrom};
     const MAX_RASTER_PREFLIGHT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -744,7 +741,26 @@ fn validate_raster_source_for_preflight(
             }
         }
     }
-    Ok(())
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("GEO_VECTOR_READ_SOURCE_FAILED: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 fn inspect_jpeg_sof_bands(jpg: &[u8]) -> Option<u32> {

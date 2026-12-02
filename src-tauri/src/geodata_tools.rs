@@ -4085,6 +4085,13 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
             if !saw_ihdr {
                 return false;
             }
+            if !ctype.iter().all(|b| b.is_ascii_alphabetic()) {
+                return false;
+            }
+            // Reject unrecognized critical chunks (bit 5 of first byte == 0); ignore ancillary only.
+            if (ctype[0] & 0x20) == 0 {
+                return false;
+            }
             if saw_idat {
                 idat_closed = true;
             }
@@ -4312,6 +4319,10 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 code <<= 1;
                 idx += cnt as usize;
             }
+            // ITU-T T.81 / libjpeg: reject completely filled code spaces (rem == 0) that include the all-1s codeword.
+            if rem == 0 {
+                return None;
+            }
             Some(Self {
                 bits,
                 first_code,
@@ -4443,6 +4454,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
     let mut sof_comps: Vec<SofComp> = Vec::new();
     let mut seen_in_scan: Vec<bool> = Vec::new();
     let mut prog_nonzero: Option<Vec<Vec<u64>>> = None;
+    let mut prog_coef_bits: Vec<[i8; 64]> = Vec::new();
     let mut quant_defined = [false; 4];
     let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
     let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
@@ -4599,6 +4611,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             frame_h = height;
             seen_in_scan = vec![false; sof_comps.len()];
             prog_nonzero = None;
+            prog_coef_bits = vec![[-1i8; 64]; sof_comps.len()];
             saw_sof = true;
         } else if marker == 0xDA {
             if !saw_sof || seg_len < 8 {
@@ -4654,6 +4667,19 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                     return false;
                 }
                 seen_in_scan[comp_idx] = true;
+                if sof_marker == 0xC2 {
+                    for coef_idx in usize::from(ss)..=usize::from(se) {
+                        let expected_bit = prog_coef_bits[comp_idx][coef_idx];
+                        if ah == 0 {
+                            if expected_bit != -1 {
+                                return false;
+                            }
+                        } else if expected_bit != (ah as i8) || al + 1 != ah {
+                            return false;
+                        }
+                        prog_coef_bits[comp_idx][coef_idx] = al as i8;
+                    }
+                }
                 scan_comps.push((comp_idx, td, ta));
             }
             total_scans += 1;
@@ -4765,7 +4791,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                                 let size = rs & 0x0F;
                                 if rs == 0xF0 {
                                     k += 16;
-                                    if k >= 64 {
+                                    if k > 64 {
                                         return false;
                                     }
                                     continue;
@@ -5178,7 +5204,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         }
         let cl_table = build_huff_table(&cl_code_lengths)?;
         let use_length = br.read_bits(1)?;
-        let max_symbol = if use_length == 0 {
+        let mut max_symbol = if use_length == 0 {
             alphabet_size
         } else {
             let length_nbits = 2 + 2 * (br.read_bits(3)? as u8);
@@ -5191,7 +5217,11 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         let mut lengths = vec![0u8; alphabet_size];
         let mut symbol = 0usize;
         let mut prev_nonzero = 8u8;
-        while symbol < max_symbol {
+        while symbol < alphabet_size {
+            if max_symbol == 0 {
+                break;
+            }
+            max_symbol -= 1;
             let code_sym = decode_huff_symbol(br, &cl_table)?;
             match code_sym {
                 0..=15 => {
@@ -5203,7 +5233,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 }
                 16 => {
                     let repeat = (br.read_bits(2)? as usize) + 3;
-                    if symbol + repeat > max_symbol {
+                    if symbol + repeat > alphabet_size {
                         return None;
                     }
                     for k in 0..repeat {
@@ -5213,14 +5243,14 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 }
                 17 => {
                     let repeat = (br.read_bits(3)? as usize) + 3;
-                    if symbol + repeat > max_symbol {
+                    if symbol + repeat > alphabet_size {
                         return None;
                     }
                     symbol += repeat;
                 }
                 18 => {
                     let repeat = (br.read_bits(7)? as usize) + 11;
-                    if symbol + repeat > max_symbol {
+                    if symbol + repeat > alphabet_size {
                         return None;
                     }
                     symbol += repeat;
@@ -5455,14 +5485,14 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return None;
         }
         let use_color_cache = br.read_bits(1)?;
-        let color_cache_size = if use_color_cache == 1 {
+        let (color_cache_bits, color_cache_size) = if use_color_cache == 1 {
             let cache_bits = br.read_bits(4)?;
             if !(1..=11).contains(&cache_bits) {
                 return None;
             }
-            1usize << cache_bits
+            (cache_bits as u32, 1usize << cache_bits)
         } else {
-            0
+            (0u32, 0usize)
         };
         let mut meta_info: Option<(usize, usize, Vec<u16>)> = None;
         if read_transforms {
@@ -5493,6 +5523,27 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
         } else {
             Vec::new()
         };
+        let mut meta_argb = if collect_meta {
+            Vec::with_capacity(total_pixels)
+        } else {
+            Vec::new()
+        };
+        let mut meta_cache = if collect_meta && color_cache_bits > 0 {
+            vec![0u32; color_cache_size]
+        } else {
+            Vec::new()
+        };
+        let insert_meta_argb = |argb: u32,
+                                meta_out: &mut Vec<u16>,
+                                meta_argb: &mut Vec<u32>,
+                                meta_cache: &mut [u32]| {
+            meta_argb.push(argb);
+            meta_out.push(((argb >> 8) & 0xFFFF) as u16);
+            if color_cache_bits > 0 {
+                let c_idx = ((argb.wrapping_mul(0x1e35_a7bd)) >> (32 - color_cache_bits)) as usize;
+                meta_cache[c_idx] = argb;
+            }
+        };
         let mut px = 0usize;
         while px < total_pixels {
             let group_idx = match meta_info.as_ref() {
@@ -5508,10 +5559,12 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             let sym = decode_huff_symbol(br, &grp[0])?;
             if sym < 256 {
                 let r = decode_huff_symbol(br, &grp[1])?;
-                let _b = decode_huff_symbol(br, &grp[2])?;
-                let _a = decode_huff_symbol(br, &grp[3])?;
+                let b = decode_huff_symbol(br, &grp[2])?;
+                let a = decode_huff_symbol(br, &grp[3])?;
                 if collect_meta {
-                    meta_out.push((((r as u16) & 0xFF) << 8) | ((sym as u16) & 0xFF));
+                    let argb =
+                        ((a as u32) << 24) | ((r as u32) << 16) | ((sym as u32) << 8) | (b as u32);
+                    insert_meta_argb(argb, &mut meta_out, &mut meta_argb, &mut meta_cache);
                 }
                 px += 1;
             } else if sym < 280 {
@@ -5524,8 +5577,8 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                 }
                 if collect_meta {
                     for _ in 0..len {
-                        let val = meta_out[meta_out.len() - dist];
-                        meta_out.push(val);
+                        let argb = meta_argb[meta_argb.len() - dist];
+                        insert_meta_argb(argb, &mut meta_out, &mut meta_argb, &mut meta_cache);
                     }
                 }
                 px += len;
@@ -5535,7 +5588,8 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
                     return None;
                 }
                 if collect_meta {
-                    meta_out.push(0);
+                    let argb = meta_cache[cache_idx];
+                    insert_meta_argb(argb, &mut meta_out, &mut meta_argb, &mut meta_cache);
                 }
                 px += 1;
             }
@@ -44858,5 +44912,210 @@ files = [\n\
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r10_remediation_huffman_zrl_prog_vp8l_and_png_critical_guards() {
+        let mut dqt0 = vec![0xFFu8, 0xDB, 0x00, 0x43, 0x00];
+        dqt0.extend_from_slice(&[1u8; 64]);
+
+        // 1. Filled 1-bit JPEG Huffman table (rem == 0) must be rejected (Major 8)
+        let build_basic_jpg = |dc_bits: [u8; 16], dc_syms: &[u8]| -> Vec<u8> {
+            let mut v = vec![0xFF, 0xD8];
+            v.extend_from_slice(&dqt0);
+            v.extend_from_slice(&[
+                0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+            ]);
+            let dht_len = (19 + dc_syms.len()) as u16;
+            v.extend_from_slice(&[0xFF, 0xC4]);
+            v.extend_from_slice(&dht_len.to_be_bytes());
+            v.push(0x00); // DC0
+            v.extend_from_slice(&dc_bits);
+            v.extend_from_slice(dc_syms);
+            v.extend_from_slice(&[
+                0xFF, 0xC4, 0x00, 0x14, 0x10, // AC0
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, // EOB
+                0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+                0x00, // DC(0) + AC(EOB=0)
+                0xFF, 0xD9,
+            ]);
+            v
+        };
+        let mut filled_bits = [0u8; 16];
+        filled_bits[0] = 2;
+        assert!(
+            !is_valid_tile_image_bytes(&build_basic_jpg(filled_bits, &[0x00, 0x01])),
+            "completely filled Huffman tree (rem == 0) must be rejected"
+        );
+        let mut open_bits = [0u8; 16];
+        open_bits[0] = 1;
+        assert!(
+            is_valid_tile_image_bytes(&build_basic_jpg(open_bits, &[0x00])),
+            "non-filled Huffman baseline JPEG must be accepted"
+        );
+
+        // 2. Sequential 0xC0 ZRL 0xF0 reaching k == 64 exactly must be accepted (Minor 12)
+        // AC symbols: 1 code at len 1 (code 0 -> 0xF0 ZRL), 1 code at len 3 (code 100 -> 0xE1 run=14 size=1)
+        // Bitstream: DC=0 | 0xE1=100 + extra=1 -> k=16 | ZRL=0 -> k=32 | ZRL=0 -> k=48 | ZRL=0 -> k=64 => 0100_1000 = 0x48
+        let mut jpg_zrl_k64 = vec![0xFF, 0xD8];
+        jpg_zrl_k64.extend_from_slice(&dqt0);
+        jpg_zrl_k64.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+            0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xFF,
+            0xC4, 0x00, 0x15, 0x10, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xF0, 0xE1,
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x48, 0xFF, 0xD9,
+        ]);
+        assert!(
+            is_valid_tile_image_bytes(&jpg_zrl_k64),
+            "sequential 0xC0 JPEG reaching k == 64 via ZRL 0xF0 must be accepted"
+        );
+
+        // 3. Progressive 0xC2 scan order & refinement checks (Minor 13)
+        let build_prog_jpg = |scans: &[&[u8]]| -> Vec<u8> {
+            let mut v = vec![0xFF, 0xD8];
+            v.extend_from_slice(&dqt0);
+            v.extend_from_slice(&[
+                0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF,
+                0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0xFF,
+                0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+            ]);
+            for s in scans {
+                v.extend_from_slice(s);
+            }
+            v.extend_from_slice(&[0xFF, 0xD9]);
+            v
+        };
+        let scan_dc_init = [
+            0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let scan_ac_init = [
+            0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x00, 0x00,
+        ];
+        let scan_ac_bad_refine = [
+            0xFFu8, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3F, 0x21, 0x00,
+        ];
+
+        assert!(
+            is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_dc_init, &scan_ac_init])),
+            "valid progressive SOF2 DC+AC initial scan pair must be accepted"
+        );
+        assert!(
+            !is_valid_tile_image_bytes(&build_prog_jpg(&[
+                &scan_dc_init,
+                &scan_dc_init,
+                &scan_ac_init
+            ])),
+            "duplicate progressive DC initial scan must be rejected"
+        );
+        assert!(
+            !is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_dc_init, &scan_ac_bad_refine])),
+            "out-of-order progressive AC refinement scan must be rejected"
+        );
+
+        // 4. WebP VP8L with use_length=1, max_symbol=3 ops producing 8 symbols (Major 9)
+        let vp8l_rle_ops = {
+            let mut bits: Vec<u8> = Vec::new();
+            let push_bits = |bits: &mut Vec<u8>, val: u32, count: u8| {
+                for b in 0..count {
+                    bits.push(((val >> b) & 1) as u8);
+                }
+            };
+            push_bits(&mut bits, 0, 1); // transform = 0
+            push_bits(&mut bits, 0, 1); // color_cache = 0
+            push_bits(&mut bits, 0, 1); // meta_huff = 0
+                                        // Prefix 0 (green alphabet 280): normal prefix code with num_code_len_codes = 9 (5 + 4)
+            push_bits(&mut bits, 0, 1); // is_simple = 0
+            push_bits(&mut bits, 5, 4); // 9 code len codes: [17,18,0,1,2,3,4,5,16]
+            for idx in 0..9 {
+                let len = if idx == 5 || idx == 8 { 1 } else { 0 }; // sym 3 and sym 16 get len 1
+                push_bits(&mut bits, len, 3);
+            }
+            push_bits(&mut bits, 1, 1); // use_length = 1
+            push_bits(&mut bits, 0, 3); // length_nbits = 2 + 2*0 = 2
+            push_bits(&mut bits, 1, 2); // max_symbol = 1 + 2 = 3 encoded ops
+                                        // 3 ops expanding to 8 symbols of length 3:
+            push_bits(&mut bits, 0, 1); // sym 3 -> lengths[0] = 3 (symbol=1)
+            push_bits(&mut bits, 1, 1); // sym 16 -> repeat 3
+            push_bits(&mut bits, 0, 2); // repeat = 3 -> lengths[1..4] = 3 (symbol=4)
+            push_bits(&mut bits, 1, 1); // sym 16 -> repeat 4
+            push_bits(&mut bits, 1, 2); // repeat = 4 -> lengths[4..8] = 3 (symbol=8 > max_symbol=3)
+                                        // Prefix 1..4 (red, blue, alpha, distance): simple single-symbol sym0 = 0 (0 bits per pixel)
+            for _ in 0..4 {
+                push_bits(&mut bits, 1, 1); // is_simple = 1
+                push_bits(&mut bits, 0, 1); // num_syms_minus1 = 0
+                push_bits(&mut bits, 0, 1); // is_first_8bits = 0
+                push_bits(&mut bits, 0, 1); // sym0 = 0
+            }
+            // 1x1 pixel: green sym 0 (3 bits = 000), red/blue/alpha single=0 (0 bits)
+            push_bits(&mut bits, 0, 3);
+            while bits.len() % 8 != 0 {
+                bits.push(0);
+            }
+            let mut stream = vec![0x2Fu8, 0x00, 0x00, 0x00, 0x00]; // VP8L magic + 1x1, no alpha, ver 0
+            for chunk in bits.chunks(8) {
+                let mut byte = 0u8;
+                for (i, &bit) in chunk.iter().enumerate() {
+                    byte |= bit << i;
+                }
+                stream.push(byte);
+            }
+            let mut webp = Vec::new();
+            webp.extend_from_slice(b"RIFF");
+            webp.extend_from_slice(&((12 + stream.len()) as u32).to_le_bytes());
+            webp.extend_from_slice(b"WEBP");
+            webp.extend_from_slice(b"VP8L");
+            webp.extend_from_slice(&(stream.len() as u32).to_le_bytes());
+            webp.extend_from_slice(&stream);
+            if webp.len() % 2 != 0 {
+                webp.push(0);
+            }
+            webp
+        };
+        assert!(
+            is_valid_tile_image_bytes(&vp8l_rle_ops),
+            "valid 1x1 VP8L WebP with use_length=1 RLE ops expanding beyond max_symbol ops must be accepted"
+        );
+
+        // 5. PNG unknown critical chunk (AbCd) must be rejected while ancillary (tEXt) is accepted (Minor 15)
+        let make_png_chunk = |ctype: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            use flate2::Crc;
+            let mut out = Vec::with_capacity(12 + payload.len());
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(payload);
+            let mut crc = Crc::new();
+            crc.update(ctype);
+            crc.update(payload);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+            out
+        };
+        let zlib_1x1_rgb = {
+            use flate2::{write::ZlibEncoder, Compression};
+            use std::io::Write;
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&[0, 10, 20, 30]).unwrap();
+            enc.finish().unwrap()
+        };
+        let ihdr_rgb = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+
+        let mut png_anc_ok = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png_anc_ok.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_anc_ok.extend_from_slice(&make_png_chunk(b"tEXt", b"k\0v"));
+        png_anc_ok.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb));
+        png_anc_ok.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert!(
+            validate_png_tile_structure(&png_anc_ok),
+            "PNG with valid ancillary tEXt chunk must be accepted"
+        );
+
+        let mut png_crit_bad = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png_crit_bad.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr_rgb));
+        png_crit_bad.extend_from_slice(&make_png_chunk(b"AbCd", b"payload"));
+        png_crit_bad.extend_from_slice(&make_png_chunk(b"IDAT", &zlib_1x1_rgb));
+        png_crit_bad.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        assert!(
+            !validate_png_tile_structure(&png_crit_bad),
+            "PNG with unknown critical chunk AbCd must be rejected"
+        );
     }
 }

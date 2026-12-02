@@ -2334,6 +2334,14 @@ fn ensure_non_flag_cli_arg(label: &str, raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_rustgis_run_request(
+    alg: &str,
+    request: &ExternalGisExecuteRequest,
+) -> Result<(), String> {
+    let mut cmd = Command::new("rustgis");
+    build_rustgis_run_command(&mut cmd, alg, request)
+}
+
 fn build_rustgis_run_command(
     cmd: &mut Command,
     alg: &str,

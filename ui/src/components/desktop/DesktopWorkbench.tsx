@@ -3687,7 +3687,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
     const frozenSnap = execOpts?.frozenGeodataSnapshot;
     const frozenXyz = execOpts?.frozenXyzSnapshot;
     const frozenDem = execOpts?.frozenDemSnapshot;
@@ -4408,16 +4408,44 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (!explicitOverrideOutputDir) {
             const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
-            const zoomLabel = zoomList.map((z) => `Z${z}`).join(",");
+            const multiSnaps =
+              execOpts?.frozenXyzSnapshots && execOpts.frozenXyzSnapshots.length > 1
+                ? execOpts.frozenXyzSnapshots
+                : undefined;
+            const combinedZooms = multiSnaps
+              ? Array.from(new Set(multiSnaps.flatMap((s) => s.zoomList))).sort((a, b) => a - b)
+              : zoomList;
+            const zoomLabel = combinedZooms.map((z) => `Z${z}`).join(",");
             const scaledBatch = isWayback
               ? scaleWaybackEstimateForPeriods(precheck, waybackPeriods.length)
               : null;
-            const confirmProductIds = isWayback
-              ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
-              : zoomList.map((z) => `xyz-tile-z${z}`);
+            const confirmProductIds = multiSnaps
+              ? multiSnaps.flatMap((snap, idx) =>
+                  snap.isWayback && snap.waybackPeriods.length > 0
+                    ? snap.waybackPeriods.flatMap((p) => snap.zoomList.map((z) => `wayback-${p.releaseNum}-z${z}-${idx}`))
+                    : snap.zoomList.map((z) => `xyz-tile-z${z}-${idx}`),
+                )
+              : isWayback
+                ? waybackPeriods.flatMap((p) => zoomList.map((z) => `wayback-${p.releaseNum}-z${z}`))
+                : zoomList.map((z) => `xyz-tile-z${z}`);
             const confirmLabel = isWayback
               ? `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${waybackPeriods.length} 期 · ${zoomLabel})`
               : `${humanPreparationTitle("auxiliary.xyz-tiles.v1")} (${zoomLabel})`;
+            const singleSnapshot: FrozenXyzSnapshot = {
+              resourceId: "auxiliary.xyz-tiles.v1",
+              aoi: { ...xyzAoi },
+              aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
+              endDate: xyzEndDate,
+              zoomList: [...zoomList],
+              isWayback,
+              waybackPeriods: waybackPeriods.map((p) => ({ ...p })),
+              isCustom,
+              customUrl,
+              srcPart,
+              modeFlag,
+              pyrFlag,
+              toolOptions: { ...toolOpts },
+            };
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-auxiliary.xyz-tiles.v1",
               sourceBatchRevision: 0,
@@ -4432,21 +4460,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 frozenParameters: {
                   dedicated_geodata: true,
                   dedicated_action: "xyz_tiles",
-                  frozen_xyz_snapshot: {
-                    resourceId: "auxiliary.xyz-tiles.v1",
-                    aoi: { ...xyzAoi },
-                    aoiGeometry: xyzGeometry ? structuredClone(xyzGeometry) : null,
-                    endDate: xyzEndDate,
-                    zoomList: [...zoomList],
-                    isWayback,
-                    waybackPeriods: waybackPeriods.map((p) => ({ ...p })),
-                    isCustom,
-                    customUrl,
-                    srcPart,
-                    modeFlag,
-                    pyrFlag,
-                    toolOptions: { ...toolOpts },
-                  } satisfies FrozenXyzSnapshot,
+                  frozen_xyz_snapshot: singleSnapshot,
+                  ...(multiSnaps ? { frozen_xyz_snapshots: multiSnaps } : {}),
                   dataset_label: confirmLabel,
                   resource_id: "auxiliary.xyz-tiles.v1",
                   tile_source_label: toolOpts.xyzTileSource,
@@ -4785,8 +4800,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           } else {
             const errText = lastErr || "当前区域未返回可用瓦片";
-            lastTriggerErrorRef.current = errText;
-            if (isCurrentSearch() && isCurrentResultContext()) {
+            if (canUpdateActiveView() && isCurrentResultContext()) {
+              lastTriggerErrorRef.current = errText;
               setInlineToolResult({ ok: false, message: errText });
               setSearchError(errText);
             }
@@ -5811,8 +5826,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           } else {
             const errMsg = String(res?.error || `GEE 高程提取失败`);
-            lastTriggerErrorRef.current = errMsg;
-            if (isCurrentSearch() && isCurrentResultContext()) {
+            if (canUpdateActiveView() && isCurrentResultContext()) {
+              lastTriggerErrorRef.current = errMsg;
               setInlineToolResult({ ok: false, message: errMsg });
               setSearchError(errMsg);
             }
@@ -6108,7 +6123,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               targetScenes.map((s) => s.scene_id),
               sarDownloadPolicy?.max_concurrent_items ?? getTransferEnginePrefs().max_concurrent_tasks,
             );
-            const activeOrbitCtx = isCurrentSearch() && isCurrentResultContext();
+            const activeOrbitCtx = canUpdateActiveView() && isCurrentResultContext();
             if (startRes && startRes.ok) {
               const okMsg = orbitDownloadResultLine(startRes as Record<string, unknown>, targetScenes.length);
               if (activeOrbitCtx) {
@@ -6120,8 +6135,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               return true;
             }
             const failMsg = orbitDownloadResultLine((startRes ?? {}) as Record<string, unknown>, targetScenes.length);
-            lastTriggerErrorRef.current = failMsg;
             if (activeOrbitCtx) {
+              lastTriggerErrorRef.current = failMsg;
               setInlineToolResult({ ok: false, message: failMsg });
             }
             finishSearchBusy();
@@ -6369,8 +6384,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         finishSearchBusy();
       }
     } catch (err: any) {
-      if (!isCurrentSearch()) {
-        finishSearchBusy();
+      if (!canUpdateActiveView() || !isCurrentResultContext()) {
+        finishCurrentSearchBusy();
         return false;
       }
       const errorObj = err?.error || err;
@@ -6378,37 +6393,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const code = codeStr ? `[${codeStr}] ` : "";
       const msg = preferCodeExplanation(errorObj?.message_zh, codeStr) || errorObj?.message || translate("mapWorkbench.desktop.searchServiceFailed");
       lastTriggerErrorRef.current = `${code}${msg}`;
-      if (isCurrentResultContext()) {
-        const isOpticalFailover =
-          activeResourceId === "science.sentinel-2.l2a.v1" ||
-          activeResourceId === "science.sentinel-2.l1c.v1" ||
-          activeResourceId === "science.landsat.c2-l2.v1";
-        if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
-          // 静默切换备用光学数据源并重试
-        } else {
-          setSearchError(`${code}${msg}`);
-          if (scientificMode === "dem" || scientificMode === "convert") {
-            const missing = detectMissingComponentsFromError(err, {
-              sourceDatumOrDataset:
-                scientificMode === "dem"
-                  ? demSource
-                  : resolveEffectiveDemSourceDatum(localDemPath, getWorkbenchToolOptions().convertSourceDatum).datum,
+      const isOpticalFailover =
+        activeResourceId === "science.sentinel-2.l2a.v1" ||
+        activeResourceId === "science.sentinel-2.l1c.v1" ||
+        activeResourceId === "science.landsat.c2-l2.v1";
+      if (isOpticalFailover && trySilentOpticalFallback(activeResourceId)) {
+        // 静默切换备用光学数据源并重试
+      } else {
+        setSearchError(`${code}${msg}`);
+        if (scientificMode === "dem" || scientificMode === "convert") {
+          const missing = detectMissingComponentsFromError(err, {
+            sourceDatumOrDataset:
+              scientificMode === "dem"
+                ? demSource
+                : resolveEffectiveDemSourceDatum(localDemPath, getWorkbenchToolOptions().convertSourceDatum).datum,
+          });
+          if (missing.length > 0) {
+            setRuntimeComponentPrompt({
+              open: true,
+              missingComponents: missing,
+              reason:
+                scientificMode === "convert"
+                  ? "local_dem_convert"
+                  : workingAoi && workingAoi.west > workingAoi.east
+                    ? "dem_antimeridian"
+                    : "dem_download_convert",
+              onInstalledContinue: async () => {
+                await handleTriggerSearch(execOpts);
+              },
             });
-            if (missing.length > 0) {
-              setRuntimeComponentPrompt({
-                open: true,
-                missingComponents: missing,
-                reason:
-                  scientificMode === "convert"
-                    ? "local_dem_convert"
-                    : workingAoi && workingAoi.west > workingAoi.east
-                      ? "dem_antimeridian"
-                      : "dem_download_convert",
-                onInstalledContinue: async () => {
-                  await handleTriggerSearch(execOpts);
-                },
-              });
-            }
           }
         }
       }
@@ -8619,27 +8632,72 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       if (activeResourceId === "auxiliary.xyz-tiles.v1") {
-        const checkedPeriods: WaybackPeriodSelection[] = [];
-        let firstProvenance: FrozenXyzSnapshot | undefined;
+        type XyzGroup = {
+          provenance?: FrozenXyzSnapshot;
+          periods: Map<string, WaybackPeriodSelection>;
+        };
+        const groups = new Map<string, XyzGroup>();
+        const periodKeyOf = (p: WaybackPeriodSelection) => `${p.releaseNum}:${p.dateLabel}`;
         for (const id of checkedSceneIds) {
           const sc =
             scenesRef.current.find((s) => s.scene_id === id || s.product_key === id) ??
             checkedScenesRef.current.get(id);
-          if (!firstProvenance) {
-            const prov = (sc?.native_metadata as Record<string, any> | undefined)?.xyz_row_provenance;
-            if (prov && typeof prov === "object") {
-              firstProvenance = prov as FrozenXyzSnapshot;
-            }
+          const rawProv = (sc?.native_metadata as Record<string, any> | undefined)?.xyz_row_provenance;
+          const prov =
+            rawProv && typeof rawProv === "object"
+              ? (rawProv as FrozenXyzSnapshot)
+              : undefined;
+          const groupKey = prov
+            ? JSON.stringify({ ...prov, waybackPeriods: [] })
+            : "__default_xyz_group__";
+          let group = groups.get(groupKey);
+          if (!group) {
+            group = {
+              provenance: prov ? { ...prov, waybackPeriods: [] } : undefined,
+              periods: new Map(),
+            };
+            groups.set(groupKey, group);
           }
           const p = extractWaybackPeriodFromScene(sc);
-          if (p) checkedPeriods.push(p);
+          if (p) {
+            group.periods.set(periodKeyOf(p), p);
+          } else if (prov && Array.isArray(prov.waybackPeriods)) {
+            for (const wp of prov.waybackPeriods) {
+              group.periods.set(periodKeyOf(wp), wp);
+            }
+          }
+        }
+        const reqSourceGen = sourceSwitchGenerationRef.current;
+        const reqModeGen = modeSwitchGenerationRef.current;
+        const groupedSnapshots: FrozenXyzSnapshot[] = [];
+        const fallbackPeriods = new Map<string, WaybackPeriodSelection>();
+        for (const group of groups.values()) {
+          const periodsArr = Array.from(group.periods.values());
+          for (const wp of periodsArr) {
+            fallbackPeriods.set(periodKeyOf(wp), wp);
+          }
+          if (group.provenance) {
+            groupedSnapshots.push({ ...group.provenance, waybackPeriods: periodsArr });
+          }
+        }
+        if (
+          sourceSwitchGenerationRef.current !== reqSourceGen ||
+          modeSwitchGenerationRef.current !== reqModeGen ||
+          activeResourceIdRef.current !== "auxiliary.xyz-tiles.v1"
+        ) {
+          return;
         }
         setDownloadBusy(true);
         try {
+          const firstSnap = groupedSnapshots[0];
+          const firstPeriods = firstSnap
+            ? firstSnap.waybackPeriods
+            : Array.from(fallbackPeriods.values());
           await handleTriggerSearch({
             forceDownload: true,
-            explicitWaybackPeriods: checkedPeriods.length > 0 ? checkedPeriods : undefined,
-            frozenXyzSnapshot: firstProvenance,
+            explicitWaybackPeriods: firstPeriods.length > 0 ? firstPeriods : undefined,
+            frozenXyzSnapshot: firstSnap,
+            frozenXyzSnapshots: groupedSnapshots.length > 1 ? groupedSnapshots : undefined,
           });
         } finally {
           setDownloadBusy(false);
@@ -11970,26 +12028,54 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
                 try {
-                  await handleTriggerSearch({
-                    forceDownload: true,
-                    overrideOutputDir: cleanOut,
-                    overrideAutoConvertEllipsoid:
-                      typeof frozen?.auto_convert_ellipsoid === "boolean"
-                        ? frozen.auto_convert_ellipsoid
-                        : undefined,
-                    frozenXyzSnapshot:
-                      dedicatedAction === "xyz_tiles"
-                        ? ((frozen?.frozen_xyz_snapshot ?? undefined) as FrozenXyzSnapshot | undefined)
-                        : undefined,
-                    frozenDemSnapshot:
-                      dedicatedAction === "dem_download"
-                        ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
-                        : undefined,
-                    frozenOrbitSnapshot:
-                      dedicatedAction === "orbit_download"
-                        ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
-                        : undefined,
-                  });
+                  const multiXyzSnaps =
+                    dedicatedAction === "xyz_tiles" &&
+                    Array.isArray(frozen?.frozen_xyz_snapshots) &&
+                    frozen.frozen_xyz_snapshots.length > 1
+                      ? (frozen.frozen_xyz_snapshots as FrozenXyzSnapshot[])
+                      : null;
+                  if (multiXyzSnaps) {
+                    const reqSourceGen = sourceSwitchGenerationRef.current;
+                    const reqModeGen = modeSwitchGenerationRef.current;
+                    for (const snap of multiXyzSnaps) {
+                      if (
+                        !isMountedRef.current ||
+                        sourceSwitchGenerationRef.current !== reqSourceGen ||
+                        modeSwitchGenerationRef.current !== reqModeGen ||
+                        activeResourceIdRef.current !== snap.resourceId
+                      ) {
+                        break;
+                      }
+                      await handleTriggerSearch({
+                        forceDownload: true,
+                        overrideOutputDir: cleanOut,
+                        explicitWaybackPeriods:
+                          snap.waybackPeriods.length > 0 ? snap.waybackPeriods : undefined,
+                        frozenXyzSnapshot: snap,
+                      });
+                    }
+                  } else {
+                    await handleTriggerSearch({
+                      forceDownload: true,
+                      overrideOutputDir: cleanOut,
+                      overrideAutoConvertEllipsoid:
+                        typeof frozen?.auto_convert_ellipsoid === "boolean"
+                          ? frozen.auto_convert_ellipsoid
+                          : undefined,
+                      frozenXyzSnapshot:
+                        dedicatedAction === "xyz_tiles"
+                          ? ((frozen?.frozen_xyz_snapshot ?? undefined) as FrozenXyzSnapshot | undefined)
+                          : undefined,
+                      frozenDemSnapshot:
+                        dedicatedAction === "dem_download"
+                          ? ((frozen?.frozen_dem_snapshot ?? undefined) as FrozenDemSnapshot | undefined)
+                          : undefined,
+                      frozenOrbitSnapshot:
+                        dedicatedAction === "orbit_download"
+                          ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
+                          : undefined,
+                    });
+                  }
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } finally {
                   setDownloadBusy(false);

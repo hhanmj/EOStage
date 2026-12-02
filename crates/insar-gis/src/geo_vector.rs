@@ -748,7 +748,18 @@ pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
                     }
                     saw_iend = true;
                 }
-                _ => {}
+                _ => {
+                    if !ctype.iter().all(|b| b.is_ascii_alphabetic()) {
+                        return Err("INVALID_PNG: 检测到非法块类型标识".to_owned());
+                    }
+                    // Reject unrecognized critical chunks (bit 5 of first byte == 0); ignore ancillary only.
+                    if (ctype[0] & 0x20) == 0 {
+                        return Err(format!(
+                            "INVALID_PNG: 存在未识别的关键 PNG 数据块 ({})",
+                            String::from_utf8_lossy(ctype)
+                        ));
+                    }
+                }
             }
         }
         offset = chunk_end;
@@ -1396,11 +1407,36 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
             }
         }
 
+        let sync_dir_fd = |fd: std::os::unix::io::RawFd| -> Result<(), NativeGisError> {
+            let rc = unsafe { libc::fsync(fd) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let io_err = std::io::Error::last_os_error();
+            if matches!(
+                io_err.raw_os_error(),
+                Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP)
+            ) {
+                return Ok(());
+            }
+            Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("目录元数据刷盘失败: {io_err}"),
+            ))
+        };
+
+        if let Err(err) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
+            restore_backup(&backup_name);
+            drop(handle);
+            let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
+            return Err(err);
+        }
+
         if let Some(ref b) = backup_name {
             let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
         }
         drop(handle);
-        let _ = unsafe { libc::fsync(dst_dir_fd.as_raw_fd()) };
+        let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
         Ok(())
     }
 
@@ -1961,19 +1997,21 @@ fn build_tile_grid(
     Ok(tiles)
 }
 
-fn compute_raster_source_fingerprint(
+fn compute_streaming_file_sha256_bounded_nofollow(
     path: &Path,
-    width: u32,
-    height: u32,
-    band_count: u32,
-) -> Result<String, NativeGisError> {
-    if is_symlink_path(path) {
-        return Err(NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
-        ));
+) -> Result<([u8; 32], u64), NativeGisError> {
+    reject_symlink_ancestors(
+        path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+    )?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut f = fs::File::open(path).map_err(|_| {
+    let mut f = opts.open(path).map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             "无法读取源栅格文件校验指纹",
@@ -1985,47 +2023,75 @@ fn compute_raster_source_fingerprint(
             "无法读取源栅格文件元数据",
         )
     })?;
-    let len = meta.len();
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_STAGED_RASTER_BYTES {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "源栅格文件体积越界或非普通文件",
+        ));
+    }
     let mut hasher = Sha256::new();
-    hasher.update(len.to_le_bytes());
-    hasher.update(width.to_le_bytes());
-    hasher.update(height.to_le_bytes());
-    hasher.update(band_count.to_le_bytes());
-    let mut buf = vec![0u8; (len.min(65_536)) as usize];
-    if !buf.is_empty() {
-        f.read_exact(&mut buf).map_err(|_| {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut head_prefix = Vec::with_capacity(512);
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|_| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                "读取源栅格头部校验数据失败",
+                "读取源栅格完整校验数据失败",
             )
         })?;
-        hasher.update(&buf);
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_STAGED_RASTER_BYTES {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "源栅格文件在读取过程中超出安全上限",
+            ));
+        }
+        if head_prefix.len() < 512 {
+            let take = (512 - head_prefix.len()).min(n);
+            head_prefix.extend_from_slice(&buf[..take]);
+        }
+        hasher.update(&buf[..n]);
     }
-    if len > 65_536 {
-        let tail_len = (len - 65_536).min(65_536) as usize;
-        let tail_off = len - tail_len as u64;
-        f.seek(SeekFrom::Start(tail_off)).map_err(|_| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "定位源栅格尾部校验数据失败",
-            )
-        })?;
-        let mut tail = vec![0u8; tail_len];
-        f.read_exact(&mut tail).map_err(|_| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "读取源栅格尾部校验数据失败",
-            )
-        })?;
-        hasher.update(&tail);
+    if String::from_utf8_lossy(&head_prefix)
+        .to_ascii_lowercase()
+        .contains("<vrtdataset")
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头，已拒绝加载",
+        ));
     }
-    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((hasher.finalize().into(), total))
+}
+
+fn sha256_hex(digest: &[u8; 32]) -> String {
     let mut hex = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Ok(hex)
+    hex
+}
+
+fn compute_raster_source_fingerprint(
+    path: &Path,
+    width: u32,
+    height: u32,
+    band_count: u32,
+) -> Result<String, NativeGisError> {
+    let (content_sha, len) = compute_streaming_file_sha256_bounded_nofollow(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(band_count.to_le_bytes());
+    hasher.update(content_sha);
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(sha256_hex(&digest))
 }
 
 const MAX_STAGED_RASTER_BYTES: u64 = 512 * 1024 * 1024;
@@ -2350,7 +2416,7 @@ fn raster_op_mem_bytes(band_count: usize, out_w: u32, out_h: u32) -> u64 {
 }
 
 struct PreparedPhase1 {
-    _snapshot: TempSnapshotGuard,
+    _snapshot: Option<TempSnapshotGuard>,
     guard: DatasetGuard,
     profile: TargetProfileSpec,
     max_preview_dim: u32,
@@ -2376,10 +2442,9 @@ struct PreparedPhase1 {
     init_ov_h: u32,
 }
 
-fn prepare_phase1_validated(
-    runtime: &NativeGisRuntime,
+fn preflight_source_file_no_write(
     request: &GeoVectorPrepareRequest,
-) -> Result<PreparedPhase1, NativeGisError> {
+) -> Result<String, NativeGisError> {
     reject_symlink_ancestors(
         &request.input_path,
         "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
@@ -2389,6 +2454,23 @@ fn prepare_phase1_validated(
             &request.job_dir,
             "UNSAFE_JOB_DIR: 拒绝写入符号链接路径下的任务目录",
         )?;
+    }
+
+    let raw_input_str = request.input_path.to_string_lossy();
+    let lower_input = raw_input_str.trim().to_ascii_lowercase();
+    if lower_input.starts_with("/vsi")
+        || lower_input.starts_with("http://")
+        || lower_input.starts_with("https://")
+        || request
+            .input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vrt"))
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 禁止加载 VRT 或 GDAL /vsi* 虚拟路径",
+        ));
     }
 
     let has_ov_crs = request
@@ -2411,23 +2493,148 @@ fn prepare_phase1_validated(
     {
         validate_override_crs_syntax(ov_crs)?;
     }
+    if let Some(ov_bounds) = request.override_bounds {
+        if !ov_bounds.iter().all(|v| v.is_finite())
+            || ov_bounds[0] >= ov_bounds[2]
+            || ov_bounds[1] >= ov_bounds[3]
+        {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "override_bounds 必须为有效的 [min_x, min_y, max_x, max_y]（且 min < max）",
+            ));
+        }
+    }
 
-    let snapshot = stage_verified_source_snapshot(
-        &request.input_path,
-        request.expected_source_sha256.as_deref(),
-    )?;
-    if request
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut src_file = opts.open(&request.input_path).map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "待矢量化栅格文件不存在或不可安全读取",
+        )
+    })?;
+    let meta = src_file.metadata().map_err(|_| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取源栅格文件元数据",
+        )
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "待矢量化栅格文件为空或不是普通文件",
+        ));
+    }
+    if meta.len() > MAX_STAGED_RASTER_BYTES {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!(
+                "RASTER_SOURCE_TOO_LARGE: 源栅格文件 ({} bytes) 超出安全快照上限 ({MAX_STAGED_RASTER_BYTES} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+
+    let is_png_ext = request
         .input_path
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|e| e.trim().eq_ignore_ascii_case("png"))
-    {
-        const MAX_PNG_SOURCE_BYTES: usize = 64 * 1024 * 1024;
-        let png_bytes = read_regular_file_bounded_nofollow(
-            &snapshot.path,
-            MAX_PNG_SOURCE_BYTES,
-            "PNG 源影像不可读取或超出校验上限",
-        )?;
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("png"));
+    const MAX_PNG_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+    if is_png_ext && meta.len() > MAX_PNG_SOURCE_BYTES as u64 {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "PNG 源影像超出校验上限",
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut head_prefix = Vec::with_capacity(512);
+    let mut png_bytes = if is_png_ext {
+        Vec::with_capacity(meta.len().min(MAX_PNG_SOURCE_BYTES as u64) as usize)
+    } else {
+        Vec::new()
+    };
+    let mut total: u64 = 0;
+    loop {
+        let n = src_file.read(&mut buf).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("读取源栅格失败: {e}"),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_STAGED_RASTER_BYTES {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "RASTER_SOURCE_TOO_LARGE: 源栅格在读取过程中超出安全上限",
+            ));
+        }
+        if head_prefix.len() < 512 {
+            let take = (512 - head_prefix.len()).min(n);
+            head_prefix.extend_from_slice(&buf[..take]);
+        }
+        if is_png_ext {
+            if total > MAX_PNG_SOURCE_BYTES as u64 {
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "PNG 源影像超出校验上限",
+                ));
+            }
+            png_bytes.extend_from_slice(&buf[..n]);
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let sniff = String::from_utf8_lossy(&head_prefix).to_ascii_lowercase();
+    if sniff.contains("<vrtdataset") {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SSRF_REJECTED_VRT_SOURCE: 检测到伪装的 GDAL VRT XML 文件头，已拒绝加载",
+        ));
+    }
+    if is_png_ext || head_prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if !is_png_ext {
+            if total <= MAX_PNG_SOURCE_BYTES as u64 {
+                src_file.seek(SeekFrom::Start(0)).map_err(|e| {
+                    NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        format!("重置 PNG 源影像读取游标失败: {e}"),
+                    )
+                })?;
+                png_bytes.clear();
+                png_bytes.reserve(total as usize);
+                let n = (&mut src_file)
+                    .take((MAX_PNG_SOURCE_BYTES as u64).saturating_add(1))
+                    .read_to_end(&mut png_bytes)
+                    .map_err(|e| {
+                        NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            format!("PNG 源影像不可读取: {e}"),
+                        )
+                    })?;
+                if n > MAX_PNG_SOURCE_BYTES {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "PNG 源影像超出校验上限",
+                    ));
+                }
+            } else {
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "PNG 源影像超出校验上限",
+                ));
+            }
+        }
         validate_png_bytes_strict(&png_bytes).map_err(|reason| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -2436,6 +2643,31 @@ fn prepare_phase1_validated(
         })?;
     }
 
+    let actual_hex = sha256_hex(&hasher.finalize().into());
+    if let Some(expected_raw) = request
+        .expected_source_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !actual_hex.eq_ignore_ascii_case(expected_raw) {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!(
+                    "GEO_VECTOR_SOURCE_CHANGED_AFTER_APPROVAL: 源栅格在预检审批后发生变化（expected={expected_raw}, actual={actual_hex}），已拒绝执行"
+                ),
+            ));
+        }
+    }
+    Ok(actual_hex)
+}
+
+fn prepare_phase1_with_open_ds(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorPrepareRequest,
+    path_for_gdal: &Path,
+    snapshot: Option<TempSnapshotGuard>,
+) -> Result<PreparedPhase1, NativeGisError> {
     let profile = resolve_target_profile(&request.target_type);
     let max_preview_dim = request
         .max_preview_dim
@@ -2450,7 +2682,7 @@ fn prepare_phase1_validated(
         .unwrap_or(profile.default_overlap)
         .min(tile_size / 2);
 
-    let guard = open_safe_geo_vector_source_dataset(runtime, &snapshot.path)?;
+    let guard = open_safe_geo_vector_source_dataset(runtime, path_for_gdal)?;
     unsafe {
         let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
@@ -2612,13 +2844,53 @@ fn prepare_phase1_validated(
     }
 }
 
+/// Zero-side-effect semantic and pixel-decode preflight for `geo_vector_prepare` before approval persistence.
+/// Creates zero files on disk and returns the verified SHA-256 of the source file.
+pub fn preflight_geo_vector_prepare_with_sha256(
+    runtime: &NativeGisRuntime,
+    request: &GeoVectorPrepareRequest,
+) -> Result<String, NativeGisError> {
+    let sha_before = preflight_source_file_no_write(request)?;
+    let phase1 = prepare_phase1_with_open_ds(runtime, request, &request.input_path, None)?;
+    unsafe {
+        let _ov_mem = GlobalMemoryBudgetReservation::try_reserve(
+            raster_op_mem_bytes(
+                phase1.selected_bands.len(),
+                phase1.init_ov_w,
+                phase1.init_ov_h,
+            ),
+            SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+        )?;
+        let _ = read_window_bands_f64(
+            runtime,
+            phase1.guard.ds,
+            &phase1.selected_bands,
+            0,
+            0,
+            phase1.src_w,
+            phase1.src_h,
+            phase1.init_ov_w as c_int,
+            phase1.init_ov_h as c_int,
+        )?;
+    }
+    drop(phase1);
+    let sha_after =
+        sha256_hex(&compute_streaming_file_sha256_bounded_nofollow(&request.input_path)?.0);
+    if sha_after != sha_before {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "GEO_VECTOR_SOURCE_CHANGED_DURING_PREFLIGHT: 源栅格在预检期间发生变化，已拒绝继续",
+        ));
+    }
+    Ok(sha_before)
+}
+
 /// Zero-side-effect semantic preflight for `geo_vector_prepare` before approval persistence.
 pub fn preflight_geo_vector_prepare(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
 ) -> Result<(), NativeGisError> {
-    let _phase1 = prepare_phase1_validated(runtime, request)?;
-    Ok(())
+    preflight_geo_vector_prepare_with_sha256(runtime, request).map(|_| ())
 }
 
 /// Prepare a georeferenced raster for multimodal VLM vector extraction.
@@ -2632,7 +2904,10 @@ pub fn prepare_geo_vector_job(
     runtime: &NativeGisRuntime,
     request: &GeoVectorPrepareRequest,
 ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
-    let phase1 = prepare_phase1_validated(runtime, request)?;
+    let precheck_sha = preflight_source_file_no_write(request)?;
+    let snapshot = stage_verified_source_snapshot(&request.input_path, Some(&precheck_sha))?;
+    let snap_path = snapshot.path.clone();
+    let phase1 = prepare_phase1_with_open_ds(runtime, request, &snap_path, Some(snapshot))?;
     unsafe {
         // Zero-side-effect preflight: verify readable overview pixels and encode overview PNG
         // BEFORE acquiring `.gv.lock` or creating `request.job_dir` on disk.
@@ -2825,7 +3100,7 @@ pub fn prepare_geo_vector_job(
         };
 
         let source_fingerprint = match compute_raster_source_fingerprint(
-            &phase1._snapshot.path,
+            &snap_path,
             phase1.src_w_u32,
             phase1.src_h_u32,
             phase1.band_cnt as u32,
@@ -3515,7 +3790,28 @@ fn render_qa_overlay_rgba(
     native_points: &[(f64, f64)],
 ) -> Result<(u32, u32, Vec<u8>), NativeGisError> {
     let source_path = Path::new(&meta.source_raster_path);
-    let guard = open_safe_geo_vector_source_dataset(runtime, source_path)?;
+    let pre_snapshot_fp =
+        compute_raster_source_fingerprint(source_path, meta.width, meta.height, meta.band_count)?;
+    if meta.source_fingerprint.trim().is_empty() || pre_snapshot_fp != meta.source_fingerprint {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SOURCE_RASTER_MUTATED: 源栅格文件在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
+        ));
+    }
+    let snapshot = stage_verified_source_snapshot(source_path, None)?;
+    let actual_fp = compute_raster_source_fingerprint(
+        &snapshot.path,
+        meta.width,
+        meta.height,
+        meta.band_count,
+    )?;
+    if actual_fp != meta.source_fingerprint {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "SOURCE_RASTER_MUTATED: 源栅格文件在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
+        ));
+    }
+    let guard = open_safe_geo_vector_source_dataset(runtime, &snapshot.path)?;
     let (mut rgba, ov_w, ov_h) = unsafe {
         let get_w = *runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?;
         let get_h = *runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?;
@@ -3530,18 +3826,6 @@ fn render_qa_overlay_rgba(
             return Err(NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 "SOURCE_RASTER_MUTATED: 源栅格尺寸或波段数在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
-            ));
-        }
-        let actual_fp = compute_raster_source_fingerprint(
-            source_path,
-            meta.width,
-            meta.height,
-            meta.band_count,
-        )?;
-        if meta.source_fingerprint.trim().is_empty() || actual_fp != meta.source_fingerprint {
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "SOURCE_RASTER_MUTATED: 源栅格文件在 geo_vector_prepare 后发生变更，请重新执行 geo_vector_prepare",
             ));
         }
         let (chans, valid) = read_window_bands_f64(
@@ -3612,6 +3896,14 @@ fn render_qa_overlay_png(
     native_lines: &[LineString<f64>],
     native_points: &[(f64, f64)],
 ) -> Result<Vec<u8>, NativeGisError> {
+    let _qa_mem = GlobalMemoryBudgetReservation::try_reserve(
+        raster_op_mem_bytes(
+            meta.selected_bands.len(),
+            meta.overview_width,
+            meta.overview_height,
+        ),
+        SINGLE_OP_PEAK_MEMORY_BUDGET_BYTES,
+    )?;
     let (ov_w, ov_h, rgba) =
         render_qa_overlay_rgba(runtime, meta, native_polygons, native_lines, native_points)?;
     let (_, _, png) = encode_bounded_png(ov_w, ov_h, &rgba, MAX_TILE_PNG_BYTES)?;
@@ -4233,12 +4525,27 @@ pub fn vectorize_geo_vector_annotations(
     let rev_dir_name = format!("rev_{artifact_revision}");
     let outputs_dir = outputs_root.join(&rev_dir_name);
     reject_symlink_ancestors(&outputs_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录")?;
+    struct RevDirRollbackGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+    impl Drop for RevDirRollbackGuard {
+        fn drop(&mut self) {
+            if self.armed && !is_symlink_path(&self.path) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+    }
     fs::create_dir_all(&outputs_dir).map_err(|e| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
             format!("无法创建 outputs 修订目录: {e}"),
         )
     })?;
+    let mut rev_rollback = RevDirRollbackGuard {
+        path: outputs_dir.clone(),
+        armed: true,
+    };
 
     let fc = |features: Vec<Value>, crs_name: &str| -> Value {
         json!({
@@ -4378,6 +4685,7 @@ pub fn vectorize_geo_vector_annotations(
         )
     })?;
     write_file_atomic(&outputs_root.join("current.json"), &current_bytes)?;
+    rev_rollback.armed = false;
 
     if let Ok(rd) = fs::read_dir(&outputs_root) {
         for entry in rd.flatten() {
@@ -6288,6 +6596,223 @@ mod tests {
         );
         assert!(!job_dir.exists(), "sha mismatch must create no job_dir");
         assert!(!lock_file.exists(), "sha mismatch must create no .gv.lock");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_png_strict_chunk_validation_rejects_unknown_critical_and_allows_ancillary() {
+        let crc32_ieee = |tag: &[u8; 4], payload: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in tag.iter().chain(payload.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+        let append_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&crc32_ieee(tag, payload).to_be_bytes());
+        };
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        let raw_scan = [0u8, 10, 20, 30];
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for &b in &raw_scan {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = ((s2 << 16) | s1).to_be_bytes();
+        let mut zlib_1x1 = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+        zlib_1x1.extend_from_slice(&raw_scan);
+        zlib_1x1.extend_from_slice(&adler);
+
+        let mut ancillary_ok = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        append_chunk(&mut ancillary_ok, b"IHDR", &ihdr);
+        append_chunk(&mut ancillary_ok, b"tEXt", b"note\0ok");
+        append_chunk(&mut ancillary_ok, b"IDAT", &zlib_1x1);
+        append_chunk(&mut ancillary_ok, b"IEND", &[]);
+        assert_eq!(
+            validate_png_bytes_strict(&ancillary_ok).expect("ancillary tEXt chunk must be allowed"),
+            (1, 1)
+        );
+
+        let mut unknown_critical = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        append_chunk(&mut unknown_critical, b"IHDR", &ihdr);
+        append_chunk(&mut unknown_critical, b"AbCd", b"payload");
+        append_chunk(&mut unknown_critical, b"IDAT", &zlib_1x1);
+        append_chunk(&mut unknown_critical, b"IEND", &[]);
+        let err = validate_png_bytes_strict(&unknown_critical)
+            .expect_err("unknown critical PNG chunk AbCd must be rejected");
+        assert!(
+            err.contains("AbCd"),
+            "unexpected critical chunk error: {err}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires optional native GIS runtime (run scripts/run_native_gis_tests.sh with INSAR_GIS_RUNTIME_ROOT)"]
+    fn r10_preflight_pixel_corruption_same_len_sha_and_vectorize_rollback() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let engine = test_engine();
+        let dir = temp_dir("r10_preflight_sha_rollback");
+        let job_dir = dir.join("job_r10");
+        let lock_file = dir.join("job_r10.gv.lock");
+
+        // 1. Valid Classic LE TIFF header/IFD (PackBits 16x16 1-band) + truncated compressed strip
+        let bad_packbits_tif = dir.join("corrupt_packbits.tif");
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2a\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD at offset 8
+        let push_ifd_short = |buf: &mut Vec<u8>, tag: u16, val: u16| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+        };
+        let push_ifd_long = |buf: &mut Vec<u8>, tag: u16, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes()); // LONG
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        tiff.extend_from_slice(&9u16.to_le_bytes()); // 9 IFD entries -> 2 + 9*12 + 4 = 114 -> offset 122
+        push_ifd_short(&mut tiff, 256, 16); // ImageWidth
+        push_ifd_short(&mut tiff, 257, 16); // ImageLength
+        push_ifd_short(&mut tiff, 258, 8); // BitsPerSample
+        push_ifd_short(&mut tiff, 259, 32773); // Compression = PackBits
+        push_ifd_short(&mut tiff, 262, 1); // Photometric = MinIsBlack
+        push_ifd_long(&mut tiff, 273, 122); // StripOffsets
+        push_ifd_short(&mut tiff, 277, 1); // SamplesPerPixel
+        push_ifd_short(&mut tiff, 278, 16); // RowsPerStrip
+        push_ifd_long(&mut tiff, 279, 4); // StripByteCounts
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0
+        assert_eq!(tiff.len(), 122);
+        tiff.extend_from_slice(&[0x0F, 0xAA, 0xBB, 0xCC]); // PackBits asks for 16 bytes, only 3 remain
+        fs::write(&bad_packbits_tif, &tiff).unwrap();
+
+        let corrupt_err = engine
+            .preflight_geo_vector_prepare_with_sha256(&GeoVectorPrepareRequest {
+                input_path: bad_packbits_tif,
+                job_dir: job_dir.clone(),
+                job_id: "job_r10".to_owned(),
+                target_type: "buildings".to_owned(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: Some("EPSG:4326".to_owned()),
+                override_bounds: Some([117.0, 31.0, 117.1, 31.1]),
+                expected_source_sha256: None,
+            })
+            .expect_err(
+                "corrupt PackBits pixel data must fail preflight_geo_vector_prepare_with_sha256",
+            );
+        assert!(
+            !corrupt_err.to_string().is_empty(),
+            "expected non-empty error for corrupt compressed TIFF pixels"
+        );
+        assert!(!job_dir.exists(), "failed preflight must create no job_dir");
+        assert!(
+            !lock_file.exists(),
+            "failed preflight must create no .gv.lock"
+        );
+
+        // 2. Same-length middle-byte mutation after prepare must fail vectorize with SOURCE_RASTER_MUTATED and clean up rev_*
+        let tif_valid = dir.join("valid_src.tif");
+        write_synthetic_geotiff(
+            &engine,
+            &tif_valid,
+            4326,
+            [117.0, 0.0001, 0.0, 31.8, 0.0, -0.0001],
+            256,
+            256,
+        );
+        let valid_job_dir = dir.join("job_r10_mut");
+        let prep = engine
+            .prepare_geo_vector_job(&GeoVectorPrepareRequest {
+                input_path: tif_valid.clone(),
+                job_dir: valid_job_dir.clone(),
+                job_id: "job_r10_mut".to_owned(),
+                target_type: "buildings".to_owned(),
+                bands: None,
+                max_preview_dim: None,
+                tile_size: None,
+                overlap: None,
+                confirm_tiles: false,
+                override_crs: None,
+                override_bounds: None,
+                expected_source_sha256: None,
+            })
+            .expect("valid prepare ok");
+
+        // Flip 1 byte near file midpoint (far outside first/last 64 KiB if large, same file length)
+        let orig_len = fs::metadata(&tif_valid).unwrap().len();
+        let mid_off = orig_len / 2;
+        let orig_byte = {
+            let mut buf = [0u8; 1];
+            let mut f = fs::File::open(&tif_valid).unwrap();
+            f.seek(SeekFrom::Start(mid_off)).unwrap();
+            use std::io::Read as _;
+            f.read_exact(&mut buf).unwrap();
+            buf[0]
+        };
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&tif_valid).unwrap();
+            f.seek(SeekFrom::Start(mid_off)).unwrap();
+            f.write_all(&[orig_byte ^ 0xFF]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert_eq!(fs::metadata(&tif_valid).unwrap().len(), orig_len);
+
+        let vec_err = engine
+            .vectorize_geo_vector_annotations(&GeoVectorVectorizeRequest {
+                job_dir: valid_job_dir.clone(),
+                tile_id: Some("tile_0_0".into()),
+                expected_prepare_revision: Some(prep.meta.prepare_revision.clone()),
+                coordinate_space: "pixel".into(),
+                annotations: vec![GeoVectorAnnotationInput {
+                    id: Some("b_mut".into()),
+                    tile_id: None,
+                    geometry_type: "bbox".into(),
+                    label: "building".into(),
+                    confidence: 0.9,
+                    vertices: vec![],
+                    holes: vec![],
+                    bbox: Some([20.0, 20.0, 100.0, 100.0]),
+                    point: None,
+                    notes: None,
+                }],
+                min_area_m2: Some(1.0),
+                simplify_m: Some(0.0),
+                stitch_touching: Some(false),
+                ..Default::default()
+            })
+            .expect_err("middle-byte mutation must fail vectorize with SOURCE_RASTER_MUTATED");
+        assert!(
+            vec_err.to_string().contains("SOURCE_RASTER_MUTATED"),
+            "unexpected middle-byte mutation err: {vec_err}"
+        );
+        let outputs_root = valid_job_dir.join("outputs");
+        if outputs_root.exists() {
+            let lingering: Vec<_> = fs::read_dir(&outputs_root)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("rev_"))
+                .collect();
+            assert!(
+                lingering.is_empty(),
+                "failed vectorize must leave zero lingering rev_* dirs, found: {lingering:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

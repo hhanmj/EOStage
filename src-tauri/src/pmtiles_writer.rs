@@ -883,6 +883,7 @@ pub(crate) fn write_pmtiles_v3_with_root_limit<P: AsRef<Path>>(
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("PMTILES_CREATE_DIR_FAILED: {e}"))?;
     }
+    let _target_lock = PmTilesTargetLockGuard::acquire(output_path)?;
     indexed.sort_unstable_by_key(|item| item.0);
     indexed.dedup_by_key(|item| item.0);
 
@@ -3613,6 +3614,59 @@ mod tests {
             );
             let _ = fs::remove_file(&lock_path);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r10_write_pmtiles_v3_acquires_target_lock_and_blocks_contended_writer() {
+        let dir = test_temp_dir("r10_write_pmtiles_v3_lock");
+        let tile_path = dir.join("0_0_0.png");
+        let tiny_png = [
+            0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, b'I', b'H', b'D',
+            b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xDE, 0, 0, 0, 0, b'I',
+            b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(&tile_path, tiny_png).unwrap();
+
+        let target = dir.join("locked.pmtiles");
+        fs::write(&target, b"PREEXISTING_ARCHIVE").unwrap();
+        let meta = PmTilesWriteMetadata {
+            name: "LockCheck",
+            description: "lock contention check",
+            bounds_wgs84: [117.0, 31.5, 117.5, 32.0],
+            center_zoom: 2,
+            fallback_ext: "png",
+        };
+
+        let guard = PmTilesTargetLockGuard::acquire(&target).unwrap();
+        let err = write_pmtiles_v3_with_root_limit(
+            &[(0, 0, 0, tile_path.as_path())],
+            &target,
+            &meta,
+            PMTILES_MAX_ROOT_DIR_BYTES,
+        )
+        .expect_err("write_pmtiles_v3_with_root_limit must fail while target lock is held");
+        assert!(
+            err.contains("PMTILES_CONCURRENT_WRITE_LOCKED"),
+            "unexpected contended error: {err}"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"PREEXISTING_ARCHIVE",
+            "contended write must not alter preexisting PMTiles target"
+        );
+
+        drop(guard);
+        let summary = write_pmtiles_v3_with_root_limit(
+            &[(0, 0, 0, tile_path.as_path())],
+            &target,
+            &meta,
+            PMTILES_MAX_ROOT_DIR_BYTES,
+        )
+        .expect("write_pmtiles_v3_with_root_limit must succeed once lock guard is released");
+        assert_eq!(summary.addressed_tiles_count, 1);
+        assert_ne!(fs::read(&target).unwrap(), b"PREEXISTING_ARCHIVE");
 
         let _ = fs::remove_dir_all(&dir);
     }
