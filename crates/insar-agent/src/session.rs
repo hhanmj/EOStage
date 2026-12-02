@@ -11846,7 +11846,12 @@ where
                                         }
                                         Ok(safe)
                                     }
-                                    Err(e) => Err(e),
+                                    Err(e) => {
+                                        let _ = self
+                                            .service
+                                            .with_store(|store| store.expire_agent_plan(&plan_id));
+                                        Err(e)
+                                    }
                                 }
                             }
                             Some(Err(_err)) => {
@@ -11863,8 +11868,18 @@ where
                             }
                         }
                     }
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(ExecutionError::ToolDenied),
+                    Ok(Err(error)) => {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.expire_agent_plan(&plan_id));
+                        Err(error)
+                    }
+                    Err(_) => {
+                        let _ = self
+                            .service
+                            .with_store(|store| store.expire_agent_plan(&plan_id));
+                        Err(ExecutionError::ToolDenied)
+                    }
                 }
             } else {
                 let authorized = self.service.with_store(|store| {

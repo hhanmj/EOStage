@@ -5689,10 +5689,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? { ok: true as const, sql: frozenDem.geeRouteSql }
             : await resolveGeeSqlRouteMode(true);
           if (!geeRoute.ok) {
-            lastTriggerErrorRef.current = geeRoute.error;
-            setInlineToolResult({ ok: false, message: geeRoute.error });
-            setSearchError(geeRoute.error);
-            finishSearchBusy();
+            if (isCurrentSearch() && isCurrentResultContext()) {
+              lastTriggerErrorRef.current = geeRoute.error;
+              setInlineToolResult({ ok: false, message: geeRoute.error });
+              setSearchError(geeRoute.error);
+            }
+            finishCurrentSearchBusy();
             return false;
           }
           const toolOpts = getWorkbenchToolOptions();

@@ -3422,48 +3422,7 @@ fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
 }
 
 fn is_forbidden_gis_external_output_param(lower_key: &str) -> bool {
-    matches!(
-        lower_key,
-        "output"
-            | "output_path"
-            | "output_dir"
-            | "output_root"
-            | "output_file"
-            | "output_folder"
-            | "output_raster"
-            | "output_rasterdataset"
-            | "output_vector"
-            | "output_layer"
-            | "output_table"
-            | "output_dataset"
-            | "output_feature_class"
-            | "output_workspace"
-            | "output_location"
-            | "output_name"
-            | "out_feature_class"
-            | "out_raster"
-            | "out_rasterdataset"
-            | "out_raster_dataset"
-            | "out_dataset"
-            | "out_table"
-            | "out_file"
-            | "out_folder"
-            | "out_workspace"
-            | "out_path"
-            | "out_name"
-            | "out_dir"
-            | "out_location"
-            | "raster_dataset_name_with_extension"
-            | "out_layer"
-            | "out_polygon_features"
-            | "out_point_features"
-            | "out_polyline_features"
-            | "out_fc"
-            | "out_shp"
-            | "out_tif"
-            | "out_tiff"
-            | "out_geojson"
-    )
+    crate::external_gis_bridge::is_external_gis_output_param_key(lower_key)
 }
 
 fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Result<(), String> {
@@ -3819,6 +3778,25 @@ fn validate_gis_external_execute_agent_input(
             }
         } else {
             let _ = crate::external_gis_bridge::validate_algorithm_symbol(&tc_norm, alg_opt)?;
+        }
+        if tc_norm == "rustgis" && alg_opt.map(str::trim) == Some("render") {
+            for key in ["basemap", "tiles", "width", "height", "dpi", "worldview"] {
+                if let Some(val) = params_map.get(key) {
+                    let rendered = match val {
+                        Value::String(s) => Some(s.trim().to_owned()),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    };
+                    if let Some(s) = rendered {
+                        if s.starts_with('-') {
+                            return Err(format!(
+                                "GIS_EXTERNAL_INVALID_ARGS: rustgis '{key}' 参数不能以 '-' 开头: {s}"
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let _ = crate::external_gis_bridge::validate_param_entries(
             &params_map,

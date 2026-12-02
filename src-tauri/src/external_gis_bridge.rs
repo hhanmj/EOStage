@@ -2732,6 +2732,51 @@ fn execute_conda_action(
     })
 }
 
+pub(crate) fn is_external_gis_output_param_key(lower_key: &str) -> bool {
+    matches!(
+        lower_key,
+        "output"
+            | "output_path"
+            | "output_dir"
+            | "output_root"
+            | "output_file"
+            | "output_folder"
+            | "output_raster"
+            | "output_rasterdataset"
+            | "output_vector"
+            | "output_layer"
+            | "output_table"
+            | "output_dataset"
+            | "output_feature_class"
+            | "output_workspace"
+            | "output_location"
+            | "output_name"
+            | "out_feature_class"
+            | "out_raster"
+            | "out_rasterdataset"
+            | "out_raster_dataset"
+            | "out_dataset"
+            | "out_table"
+            | "out_file"
+            | "out_folder"
+            | "out_workspace"
+            | "out_path"
+            | "out_name"
+            | "out_dir"
+            | "out_location"
+            | "raster_dataset_name_with_extension"
+            | "out_layer"
+            | "out_polygon_features"
+            | "out_point_features"
+            | "out_polyline_features"
+            | "out_fc"
+            | "out_shp"
+            | "out_tif"
+            | "out_tiff"
+            | "out_geojson"
+    )
+}
+
 pub fn execute_external_gis_action(
     runtime_root: &Path,
     app_data_dir: &Path,
@@ -2749,17 +2794,7 @@ pub fn execute_external_gis_action(
     }
     for (k, v) in &request.params {
         let lower_key = k.trim().to_ascii_lowercase();
-        if matches!(
-            lower_key.as_str(),
-            "output"
-                | "out_raster"
-                | "out_feature_class"
-                | "out_table"
-                | "out_layer"
-                | "out_path"
-                | "output_path"
-                | "output_file"
-        ) {
+        if is_external_gis_output_param_key(&lower_key) {
             if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 let _ = validate_external_gis_output_path_parent(Some(s))?;
             } else if !v.is_null() {

@@ -4803,7 +4803,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                         let nblocks = bw.saturating_mul(bh);
                         all_total = all_total.saturating_add(nblocks);
                         if all_total > 4_194_304 {
-                            return vec![Vec::new()];
+                            return Vec::new();
                         }
                         vecs.push(vec![0u64; nblocks]);
                     }

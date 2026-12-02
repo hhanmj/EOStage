@@ -170,7 +170,7 @@ struct PmTilesTargetLockGuard {
     lock_path: PathBuf,
     #[cfg(unix)]
     anchored_lock: Option<(Arc<std::os::unix::io::OwnedFd>, OsString, (u64, u64))>,
-    _lock_file: fs::File,
+    _lock_file: Option<fs::File>,
 }
 
 impl PmTilesTargetLockGuard {
@@ -302,7 +302,7 @@ impl PmTilesTargetLockGuard {
                 anchored_lock: acq.anchored_lock,
                 #[cfg(not(unix))]
                 lock_path,
-                _lock_file: acq.lock_file,
+                _lock_file: Some(acq.lock_file),
             }),
             Err(err) => {
                 if let Ok(mut set) = active.lock() {
@@ -329,6 +329,7 @@ impl Drop for PmTilesTargetLockGuard {
         }
         #[cfg(not(unix))]
         {
+            let _ = self._lock_file.take();
             let _ = fs::remove_file(&self.lock_path);
         }
         static_remove_active_pmtiles_target(&self.in_proc_key);
