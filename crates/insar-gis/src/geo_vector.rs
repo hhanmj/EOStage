@@ -566,31 +566,78 @@ fn reject_symlink_ancestors(path: &Path, msg: &str) -> Result<(), NativeGisError
     Ok(())
 }
 
+fn open_regular_file_readonly_nofollow(
+    path: &Path,
+    symlink_err: &str,
+    open_err: &str,
+) -> Result<fs::File, NativeGisError> {
+    if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            open_err.to_owned(),
+        ));
+    }
+    reject_symlink_ancestors(path, symlink_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, open_err.to_owned())
+            })?;
+        let name = path.file_name().ok_or_else(|| {
+            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, open_err.to_owned())
+        })?;
+        let dir_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(parent, false, None)
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if msg.contains("SYMLINK") || msg.contains("符号链接") {
+                        NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            symlink_err.to_owned(),
+                        )
+                    } else {
+                        NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            open_err.to_owned(),
+                        )
+                    }
+                })?;
+        crate::stream_ops::unix_dir_io::openat_readonly_nofollow(dir_fd.as_raw_fd(), name).map_err(
+            |_| NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, open_err.to_owned()),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new().read(true).open(path).map_err(|_| {
+            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, open_err.to_owned())
+        })?;
+        let meta = file.metadata().map_err(|_| {
+            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, open_err.to_owned())
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                open_err.to_owned(),
+            ));
+        }
+        Ok(file)
+    }
+}
+
 fn read_regular_file_bounded_nofollow(
     path: &Path,
     max_bytes: usize,
     missing_or_err_msg: &str,
 ) -> Result<Vec<u8>, NativeGisError> {
-    reject_symlink_ancestors(
-        path,
-        &format!(
-            "UNSAFE_JOB_DIR: 拒绝读取包含符号链接路径的文件 ({})",
-            path.display()
-        ),
-    )?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).map_err(|_| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            missing_or_err_msg.to_owned(),
-        )
-    })?;
+    let symlink_msg = format!(
+        "UNSAFE_JOB_DIR: 拒绝读取包含符号链接路径的文件 ({})",
+        path.display()
+    );
+    let file = open_regular_file_readonly_nofollow(path, &symlink_msg, missing_or_err_msg)?;
     let meta = file.metadata().map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -1175,6 +1222,315 @@ pub fn validate_geo_vector_annotations_input(
     Ok(())
 }
 
+fn is_uncertain_publish_err(err: &NativeGisError) -> bool {
+    err.to_string().contains("POST_PROMOTE_PUBLISH_UNCERTAIN")
+}
+
+#[cfg(unix)]
+fn write_file_atomic_in_dir_fd(
+    dst_dir_fd: std::os::unix::io::RawFd,
+    dst_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> Result<(), NativeGisError> {
+    use crate::stream_ops::unix_dir_io;
+    use std::os::unix::io::AsRawFd;
+
+    let dst_existed =
+        unix_dir_io::check_target_not_symlink_or_dir_anchored(dst_dir_fd.as_raw_fd(), dst_name)?;
+    write_file_atomic_in_dir_fd_inner(dst_dir_fd.as_raw_fd(), dst_name, dst_existed, bytes)
+}
+
+#[cfg(unix)]
+fn write_file_atomic_in_dir_fd_inner(
+    dst_dir_fd: std::os::unix::io::RawFd,
+    dst_name: &std::ffi::OsStr,
+    dst_existed: bool,
+    bytes: &[u8],
+) -> Result<(), NativeGisError> {
+    use crate::stream_ops::unix_dir_io;
+    use std::ffi::OsString;
+    use std::os::unix::io::AsRawFd;
+
+    let file_name = dst_name.to_str().unwrap_or("artifact");
+    let pid = std::process::id();
+    let mut tmp_name: Option<OsString> = None;
+    let mut handle_opt: Option<fs::File> = None;
+    for _ in 0..16 {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let cand = OsString::from(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+        match unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), &cand) {
+            Ok(f) => {
+                tmp_name = Some(cand);
+                handle_opt = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("独占创建临时产物失败: {e}"),
+                ));
+            }
+        }
+    }
+    let tmp_name = tmp_name.ok_or_else(|| {
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "独占创建临时产物重试耗尽",
+        )
+    })?;
+    let mut handle = handle_opt.ok_or_else(|| {
+        NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, "临时产物句柄缺失")
+    })?;
+
+    if let Err(e) = handle
+        .write_all(bytes)
+        .and_then(|_| handle.flush())
+        .and_then(|_| handle.sync_all())
+    {
+        drop(handle);
+        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("写入临时产物失败: {e}"),
+        ));
+    }
+
+    let st_handle = unix_dir_io::fstat_fd(handle.as_raw_fd()).map_err(|e| {
+        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+        NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("读取临时产物 inode 失败: {e}"),
+        )
+    })?;
+    let exp_dev = st_handle.st_dev as u64;
+    let exp_ino = st_handle.st_ino as u64;
+
+    let backup_name: Option<OsString> = if dst_existed {
+        let mut chosen: Option<OsString> = None;
+        for _ in 0..16 {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand = OsString::from(format!(".{file_name}.{pid}.{seq}.bak.tmp"));
+            match unix_dir_io::linkat_anchored(
+                dst_dir_fd.as_raw_fd(),
+                dst_name,
+                dst_dir_fd.as_raw_fd(),
+                &cand,
+            ) {
+                Ok(()) => {
+                    chosen = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EPERM)
+                    ) =>
+                {
+                    let mut orig = match unix_dir_io::openat_readonly_nofollow(
+                        dst_dir_fd.as_raw_fd(),
+                        dst_name,
+                    ) {
+                        Ok(f) => f,
+                        Err(open_err) => {
+                            drop(handle);
+                            let _ =
+                                unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+                            return Err(NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("备份原目标产物失败: {open_err}"),
+                            ));
+                        }
+                    };
+                    let mut bak_f =
+                        match unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), &cand) {
+                            Ok(f) => f,
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                            Err(ce) => {
+                                drop(handle);
+                                let _ = unix_dir_io::unlinkat_anchored(
+                                    dst_dir_fd.as_raw_fd(),
+                                    &tmp_name,
+                                );
+                                return Err(NativeGisError::contract(
+                                    NativeGisErrorCode::DemInvalidRaster,
+                                    format!("创建原目标产物备份失败: {ce}"),
+                                ));
+                            }
+                        };
+                    if let Err(cp_err) =
+                        std::io::copy(&mut orig, &mut bak_f).and_then(|_| bak_f.sync_all())
+                    {
+                        drop(bak_f);
+                        drop(handle);
+                        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &cand);
+                        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+                        return Err(NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            format!("写入原目标产物备份失败: {cp_err}"),
+                        ));
+                    }
+                    chosen = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    drop(handle);
+                    let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        format!("硬链接备份原目标产物失败: {e}"),
+                    ));
+                }
+            }
+        }
+        if chosen.is_none() {
+            drop(handle);
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "创建原目标产物备份名重试耗尽",
+            ));
+        }
+        chosen
+    } else {
+        None
+    };
+
+    #[derive(Clone, Copy)]
+    enum RestoreOutcome {
+        RevertedDurably,
+        RestoreSucceededSyncUncertain,
+        RestoreFailed,
+    }
+
+    let sync_dir_fd = |fd: std::os::unix::io::RawFd| -> Result<(), NativeGisError> {
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let io_err = std::io::Error::last_os_error();
+        if matches!(
+            io_err.raw_os_error(),
+            Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP)
+        ) {
+            return Ok(());
+        }
+        Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("目录元数据刷盘失败: {io_err}"),
+        ))
+    };
+
+    let restore_backup = |bak: &Option<OsString>| -> RestoreOutcome {
+        let reverted = if let Some(ref b) = bak {
+            unix_dir_io::renameat_anchored(
+                dst_dir_fd.as_raw_fd(),
+                b,
+                dst_dir_fd.as_raw_fd(),
+                dst_name,
+            )
+            .is_ok()
+        } else {
+            match unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        };
+        if !reverted {
+            RestoreOutcome::RestoreFailed
+        } else if sync_dir_fd(dst_dir_fd.as_raw_fd()).is_ok() {
+            RestoreOutcome::RevertedDurably
+        } else {
+            RestoreOutcome::RestoreSucceededSyncUncertain
+        }
+    };
+
+    let format_uncertain_or_reverted = |kind: &str,
+                                        outcome: RestoreOutcome,
+                                        detail: Option<&str>|
+     -> NativeGisError {
+        let suffix = detail.map(|d| format!(": {d}")).unwrap_or_default();
+        let msg = match (outcome, backup_name.is_some()) {
+            (RestoreOutcome::RevertedDurably, _) => format!("{kind} (已回滚){suffix}"),
+            (RestoreOutcome::RestoreSucceededSyncUncertain, true) => {
+                format!("POST_PROMOTE_PUBLISH_UNCERTAIN: {kind} (backup restored; dir sync uncertain){suffix}")
+            }
+            (RestoreOutcome::RestoreSucceededSyncUncertain, false) => {
+                format!(
+                    "POST_PROMOTE_PUBLISH_UNCERTAIN: {kind} (unlinked; dir sync uncertain){suffix}"
+                )
+            }
+            (RestoreOutcome::RestoreFailed, true) => {
+                format!("POST_PROMOTE_PUBLISH_UNCERTAIN: {kind} (backup preserved){suffix}")
+            }
+            (RestoreOutcome::RestoreFailed, false) => {
+                format!(
+                    "POST_PROMOTE_PUBLISH_UNCERTAIN: {kind} (destination state uncertain){suffix}"
+                )
+            }
+        };
+        NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, msg)
+    };
+
+    if let Err(e) = unix_dir_io::renameat_anchored(
+        dst_dir_fd.as_raw_fd(),
+        &tmp_name,
+        dst_dir_fd.as_raw_fd(),
+        dst_name,
+    ) {
+        drop(handle);
+        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
+        if let Some(ref b) = backup_name {
+            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
+        }
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            format!("原子落盘产物失败: {e}"),
+        ));
+    }
+
+    match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
+        Ok(Some(st))
+            if unix_dir_io::is_reg_stat(&st)
+                && st.st_dev as u64 == exp_dev
+                && st.st_ino as u64 == exp_ino => {}
+        _ => {
+            let outcome = restore_backup(&backup_name);
+            drop(handle);
+            return Err(format_uncertain_or_reverted(
+                "原子替换后检测到目标文件 inode 不一致",
+                outcome,
+                None,
+            ));
+        }
+    }
+
+    if let Err(err) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
+        let outcome = restore_backup(&backup_name);
+        drop(handle);
+        return Err(format_uncertain_or_reverted(
+            "目录元数据刷盘失败",
+            outcome,
+            Some(&err.to_string()),
+        ));
+    }
+
+    if let Some(ref b) = backup_name {
+        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
+    }
+    drop(handle);
+    let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
     if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(NativeGisError::contract(
@@ -1198,246 +1554,9 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), NativeGisError> {
     #[cfg(unix)]
     {
         use crate::stream_ops::unix_dir_io;
-        use std::ffi::OsString;
         use std::os::unix::io::AsRawFd;
-
         let dst_dir_fd = unix_dir_io::open_dir_anchored_nofollow(parent, true, None)?;
-        let dst_existed = unix_dir_io::check_target_not_symlink_or_dir_anchored(
-            dst_dir_fd.as_raw_fd(),
-            dst_name,
-        )?;
-        let file_name = dst_name.to_str().unwrap_or("artifact");
-        let pid = std::process::id();
-        let mut tmp_name: Option<OsString> = None;
-        let mut handle_opt: Option<fs::File> = None;
-        for _ in 0..16 {
-            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let cand = OsString::from(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
-            match unix_dir_io::openat_exclusive_write(dst_dir_fd.as_raw_fd(), &cand) {
-                Ok(f) => {
-                    tmp_name = Some(cand);
-                    handle_opt = Some(f);
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(NativeGisError::contract(
-                        NativeGisErrorCode::DemInvalidRaster,
-                        format!("独占创建临时产物失败: {e}"),
-                    ));
-                }
-            }
-        }
-        let tmp_name = tmp_name.ok_or_else(|| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "独占创建临时产物重试耗尽",
-            )
-        })?;
-        let mut handle = handle_opt.ok_or_else(|| {
-            NativeGisError::contract(NativeGisErrorCode::DemInvalidRaster, "临时产物句柄缺失")
-        })?;
-
-        if let Err(e) = handle
-            .write_all(bytes)
-            .and_then(|_| handle.flush())
-            .and_then(|_| handle.sync_all())
-        {
-            drop(handle);
-            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("写入临时产物失败: {e}"),
-            ));
-        }
-
-        let st_handle = unix_dir_io::fstat_fd(handle.as_raw_fd()).map_err(|e| {
-            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("读取临时产物 inode 失败: {e}"),
-            )
-        })?;
-        let exp_dev = st_handle.st_dev as u64;
-        let exp_ino = st_handle.st_ino as u64;
-
-        let backup_name: Option<OsString> = if dst_existed {
-            let mut chosen: Option<OsString> = None;
-            for _ in 0..16 {
-                let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let cand = OsString::from(format!(".{file_name}.{pid}.{seq}.bak.tmp"));
-                match unix_dir_io::linkat_anchored(
-                    dst_dir_fd.as_raw_fd(),
-                    dst_name,
-                    dst_dir_fd.as_raw_fd(),
-                    &cand,
-                ) {
-                    Ok(()) => {
-                        chosen = Some(cand);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e)
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::ENOTSUP) | Some(libc::ENOSYS) | Some(libc::EPERM)
-                        ) =>
-                    {
-                        let mut orig = match unix_dir_io::openat_readonly_nofollow(
-                            dst_dir_fd.as_raw_fd(),
-                            dst_name,
-                        ) {
-                            Ok(f) => f,
-                            Err(open_err) => {
-                                drop(handle);
-                                let _ = unix_dir_io::unlinkat_anchored(
-                                    dst_dir_fd.as_raw_fd(),
-                                    &tmp_name,
-                                );
-                                return Err(NativeGisError::contract(
-                                    NativeGisErrorCode::DemInvalidRaster,
-                                    format!("备份原目标产物失败: {open_err}"),
-                                ));
-                            }
-                        };
-                        let mut bak_f = match unix_dir_io::openat_exclusive_write(
-                            dst_dir_fd.as_raw_fd(),
-                            &cand,
-                        ) {
-                            Ok(f) => f,
-                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                            Err(ce) => {
-                                drop(handle);
-                                let _ = unix_dir_io::unlinkat_anchored(
-                                    dst_dir_fd.as_raw_fd(),
-                                    &tmp_name,
-                                );
-                                return Err(NativeGisError::contract(
-                                    NativeGisErrorCode::DemInvalidRaster,
-                                    format!("创建原目标产物备份失败: {ce}"),
-                                ));
-                            }
-                        };
-                        if let Err(cp_err) =
-                            std::io::copy(&mut orig, &mut bak_f).and_then(|_| bak_f.sync_all())
-                        {
-                            drop(bak_f);
-                            drop(handle);
-                            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &cand);
-                            let _ =
-                                unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-                            return Err(NativeGisError::contract(
-                                NativeGisErrorCode::DemInvalidRaster,
-                                format!("写入原目标产物备份失败: {cp_err}"),
-                            ));
-                        }
-                        chosen = Some(cand);
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => {
-                        drop(handle);
-                        let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-                        return Err(NativeGisError::contract(
-                            NativeGisErrorCode::DemInvalidRaster,
-                            format!("硬链接备份原目标产物失败: {e}"),
-                        ));
-                    }
-                }
-            }
-            if chosen.is_none() {
-                drop(handle);
-                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-                return Err(NativeGisError::contract(
-                    NativeGisErrorCode::DemInvalidRaster,
-                    "创建原目标产物备份名重试耗尽",
-                ));
-            }
-            chosen
-        } else {
-            None
-        };
-
-        let restore_backup = |bak: &Option<OsString>| {
-            if let Some(ref b) = bak {
-                let _ = unix_dir_io::renameat_anchored(
-                    dst_dir_fd.as_raw_fd(),
-                    b,
-                    dst_dir_fd.as_raw_fd(),
-                    dst_name,
-                );
-            } else {
-                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
-            }
-        };
-
-        if let Err(e) = unix_dir_io::renameat_anchored(
-            dst_dir_fd.as_raw_fd(),
-            &tmp_name,
-            dst_dir_fd.as_raw_fd(),
-            dst_name,
-        ) {
-            drop(handle);
-            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), &tmp_name);
-            if let Some(ref b) = backup_name {
-                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
-            }
-            return Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("原子落盘产物失败: {e}"),
-            ));
-        }
-
-        match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
-            Ok(Some(st))
-                if unix_dir_io::is_reg_stat(&st)
-                    && st.st_dev as u64 == exp_dev
-                    && st.st_ino as u64 == exp_ino => {}
-            _ => {
-                restore_backup(&backup_name);
-                drop(handle);
-                return Err(NativeGisError::contract(
-                    NativeGisErrorCode::DemInvalidRaster,
-                    "原子替换后检测到目标文件 inode 不一致",
-                ));
-            }
-        }
-
-        let sync_dir_fd = |fd: std::os::unix::io::RawFd| -> Result<(), NativeGisError> {
-            let rc = unsafe { libc::fsync(fd) };
-            if rc == 0 {
-                return Ok(());
-            }
-            let io_err = std::io::Error::last_os_error();
-            if matches!(
-                io_err.raw_os_error(),
-                Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP)
-            ) {
-                return Ok(());
-            }
-            Err(NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                format!("目录元数据刷盘失败: {io_err}"),
-            ))
-        };
-
-        if let Err(err) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
-            restore_backup(&backup_name);
-            drop(handle);
-            let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
-            return Err(err);
-        }
-
-        if let Some(ref b) = backup_name {
-            let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), b);
-        }
-        drop(handle);
-        let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
-        Ok(())
+        write_file_atomic_in_dir_fd(dst_dir_fd.as_raw_fd(), dst_name, bytes)
     }
 
     #[cfg(not(unix))]
@@ -2000,23 +2119,11 @@ fn build_tile_grid(
 fn compute_streaming_file_sha256_bounded_nofollow(
     path: &Path,
 ) -> Result<([u8; 32], u64), NativeGisError> {
-    reject_symlink_ancestors(
+    let mut f = open_regular_file_readonly_nofollow(
         path,
         "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+        "无法读取源栅格文件校验指纹",
     )?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).map_err(|_| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "无法读取源栅格文件校验指纹",
-        )
-    })?;
     let meta = f.metadata().map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2161,19 +2268,11 @@ fn stage_verified_source_snapshot(
             "SSRF_REJECTED_VRT_SOURCE: 禁止加载 VRT 或 GDAL /vsi* 虚拟路径",
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut src_file = opts.open(input_path).map_err(|_| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "待矢量化栅格文件不存在或不可安全读取",
-        )
-    })?;
+    let mut src_file = open_regular_file_readonly_nofollow(
+        input_path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+        "待矢量化栅格文件不存在或不可安全读取",
+    )?;
     let meta = src_file.metadata().map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2320,19 +2419,11 @@ fn open_safe_geo_vector_source_dataset(
     }
     {
         let mut head_buf = [0u8; 512];
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(input_path).map_err(|_| {
-            NativeGisError::contract(
-                NativeGisErrorCode::DemInvalidRaster,
-                "无法读取待矢量化栅格文件头",
-            )
-        })?;
+        let mut f = open_regular_file_readonly_nofollow(
+            input_path,
+            "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+            "无法读取待矢量化栅格文件头",
+        )?;
         let n = f.read(&mut head_buf).unwrap_or(0);
         let sniff = String::from_utf8_lossy(&head_buf[..n]).to_ascii_lowercase();
         if sniff.contains("<vrtdataset") {
@@ -2448,11 +2539,38 @@ struct PreparedPhase1 {
 fn preflight_source_file_no_write(
     request: &GeoVectorPrepareRequest,
 ) -> Result<String, NativeGisError> {
+    if request.input_path.as_os_str().is_empty()
+        || request
+            .input_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_RASTER_PATH: 源栅格路径包含非法或相对父级组件",
+        ));
+    }
     reject_symlink_ancestors(
         &request.input_path,
         "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
     )?;
     if !request.job_dir.as_os_str().is_empty() {
+        if request
+            .job_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+            || request.job_dir.file_name().is_none()
+            || request
+                .job_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_none()
+        {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: 任务目录路径包含非法组件",
+            ));
+        }
         reject_symlink_ancestors(
             &request.job_dir,
             "UNSAFE_JOB_DIR: 拒绝写入符号链接路径下的任务目录",
@@ -2508,19 +2626,11 @@ fn preflight_source_file_no_write(
         }
     }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut src_file = opts.open(&request.input_path).map_err(|_| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            "待矢量化栅格文件不存在或不可安全读取",
-        )
-    })?;
+    let mut src_file = open_regular_file_readonly_nofollow(
+        &request.input_path,
+        "SSRF_REJECTED_RASTER_SYMLINK: 拒绝通过符号链接读取源栅格",
+        "待矢量化栅格文件不存在或不可安全读取",
+    )?;
     let meta = src_file.metadata().map_err(|_| {
         NativeGisError::contract(
             NativeGisErrorCode::DemInvalidRaster,
@@ -2908,6 +3018,24 @@ pub fn prepare_geo_vector_job(
     request: &GeoVectorPrepareRequest,
 ) -> Result<GeoVectorPrepareOutput, NativeGisError> {
     let precheck_sha = preflight_geo_vector_prepare_with_sha256(runtime, request)?;
+    if request.job_dir.as_os_str().is_empty()
+        || request
+            .job_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        || request.job_dir.file_name().is_none()
+        || request
+            .job_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_none()
+    {
+        return Err(NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "UNSAFE_JOB_DIR: 任务目录路径为空或包含非法组件",
+        ));
+    }
+    reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
     let snapshot = stage_verified_source_snapshot(&request.input_path, Some(&precheck_sha))?;
     let snap_path = snapshot.path.clone();
     let phase1 = prepare_phase1_with_open_ds(runtime, request, &snap_path, Some(snapshot))?;
@@ -3070,11 +3198,24 @@ pub fn prepare_geo_vector_job(
                         );
                     }
                     if !ctx.job_dir_existed {
-                        let _ = remove_anchored_rev_dir(
+                        // Never recursively delete `job_dir`: creation ownership cannot be proven
+                        // across a race between mkdirat and openat, so only unlink an empty dir
+                        // whose pinned dev/ino still matches.
+                        if let Ok(Some(cur_st)) = crate::stream_ops::unix_dir_io::fstatat_nofollow(
                             ctx.parent_fd.as_raw_fd(),
                             &ctx.job_dir_name,
-                            ctx.job_dir_dev_ino,
-                        );
+                        ) {
+                            if crate::stream_ops::unix_dir_io::is_dir_stat(&cur_st)
+                                && (cur_st.st_dev as u64, cur_st.st_ino as u64)
+                                    == ctx.job_dir_dev_ino
+                            {
+                                let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(
+                                    ctx.parent_fd.as_raw_fd(),
+                                    &ctx.job_dir_name,
+                                    libc::AT_REMOVEDIR,
+                                );
+                            }
+                        }
                     }
                 }
                 #[cfg(not(unix))]
@@ -3090,7 +3231,7 @@ pub fn prepare_geo_vector_job(
                         && reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR").is_ok()
                         && !is_symlink_path(&request.job_dir)
                     {
-                        let _ = fs::remove_dir_all(&request.job_dir);
+                        let _ = fs::remove_dir(&request.job_dir);
                     }
                 }
             };
@@ -3147,15 +3288,24 @@ pub fn prepare_geo_vector_job(
             ),
             Some((valid_fraction, stretch, mut built_tiles, final_ov_w, final_ov_h, ov_png)) => {
                 let rev_stage_rel = format!("prepare_{prepare_revision}");
+                #[cfg(not(unix))]
                 let rev_stage_dir = request.job_dir.join(&rev_stage_rel);
                 let ov_rel = format!("{rev_stage_rel}/overview.png");
                 let t_rel = format!("{rev_stage_rel}/tiles");
+                #[cfg(not(unix))]
                 let tiles_dir = request.job_dir.join(&t_rel);
                 #[cfg(unix)]
-                {
+                let (stage_fd_unix, tiles_fd_unix) = {
                     use std::os::unix::io::AsRawFd;
                     let stage_os = std::ffi::OsString::from(&rev_stage_rel);
-                    let res = (|| -> Result<(u64, u64), NativeGisError> {
+                    let res = (|| -> Result<
+                        (
+                            (u64, u64),
+                            std::os::unix::io::OwnedFd,
+                            std::os::unix::io::OwnedFd,
+                        ),
+                        NativeGisError,
+                    > {
                         crate::stream_ops::unix_dir_io::mkdirat_anchored(
                             prepare_ctx.job_dir_fd.as_raw_fd(),
                             &stage_os,
@@ -3195,18 +3345,29 @@ pub fn prepare_geo_vector_job(
                                 format!("无法创建瓦片暂存目录: {e}"),
                             )
                         })?;
-                        Ok((st.st_dev as u64, st.st_ino as u64))
+                        let tiles_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+                            stage_fd.as_raw_fd(),
+                            std::ffi::OsStr::new("tiles"),
+                        )
+                        .map_err(|e| {
+                            NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("无法安全打开瓦片暂存目录: {e}"),
+                            )
+                        })?;
+                        Ok(((st.st_dev as u64, st.st_ino as u64), stage_fd, tiles_fd))
                     })();
                     match res {
-                        Ok(dev_ino) => {
+                        Ok((dev_ino, sfd, tfd)) => {
                             prepare_ctx.stage_dir = Some((stage_os, dev_ino));
+                            (sfd, tfd)
                         }
                         Err(err) => {
                             rollback_prepare(&prepare_ctx);
                             return Err(err);
                         }
                     }
-                }
+                };
                 #[cfg(not(unix))]
                 {
                     if let Err(e) = fs::create_dir_all(&tiles_dir) {
@@ -3219,6 +3380,16 @@ pub fn prepare_geo_vector_job(
                     stage_path_fallback = Some(rev_stage_dir.clone());
                 }
                 if let Err(err) = (|| -> Result<(), NativeGisError> {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        write_file_atomic_in_dir_fd(
+                            stage_fd_unix.as_raw_fd(),
+                            std::ffi::OsStr::new("overview.png"),
+                            &ov_png,
+                        )?;
+                    }
+                    #[cfg(not(unix))]
                     write_file_atomic(&rev_stage_dir.join("overview.png"), &ov_png)?;
                     // Stream each tile through bounded transient memory: render, encode, atomic-write,
                     // then release buffers before moving to the next tile.
@@ -3257,10 +3428,18 @@ pub fn prepare_geo_vector_job(
                         tile.sx = f64::from(tile.width) / f64::from(actual_w);
                         tile.sy = f64::from(tile.height) / f64::from(actual_h);
                         tile.png_rendered = true;
-                        write_file_atomic(
-                            &tiles_dir.join(format!("{}.png", tile.tile_id)),
-                            &t_png,
-                        )?;
+                        let tile_filename = format!("{}.png", tile.tile_id);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::io::AsRawFd;
+                            write_file_atomic_in_dir_fd(
+                                tiles_fd_unix.as_raw_fd(),
+                                std::ffi::OsStr::new(&tile_filename),
+                                &t_png,
+                            )?;
+                        }
+                        #[cfg(not(unix))]
+                        write_file_atomic(&tiles_dir.join(&tile_filename), &t_png)?;
                     }
                     Ok(())
                 })() {
@@ -3355,13 +3534,56 @@ pub fn prepare_geo_vector_job(
                 ));
             }
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let verify_res = (|| -> Result<(), NativeGisError> {
+                let cur_fd = crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(
+                    &request.job_dir,
+                    false,
+                    None,
+                )?;
+                let cur_st =
+                    crate::stream_ops::unix_dir_io::fstat_fd(cur_fd.as_raw_fd()).map_err(|e| {
+                        NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            format!("无法校验任务目录身份: {e}"),
+                        )
+                    })?;
+                if (cur_st.st_dev as u64, cur_st.st_ino as u64) != prepare_ctx.job_dir_dev_ino {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "UNSAFE_JOB_DIR: 任务目录在准备期间被替换",
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(err) = verify_res {
+                rollback_prepare(&prepare_ctx);
+                return Err(err);
+            }
+        }
         // Commit job_meta.json atomically BEFORE pruning prior outputs/tiles/revisions so a
-        // failed prepare never destroys previous valid artifacts, and rolls back our staged dir.
-        if let Err(err) = write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes) {
-            #[cfg(unix)]
-            rollback_prepare(&prepare_ctx);
-            #[cfg(not(unix))]
-            rollback_prepare(rev_stage_to_rollback.as_deref());
+        // failed prepare never destroys previous valid artifacts, and rolls back our staged dir
+        // unless publication state is uncertain.
+        #[cfg(unix)]
+        let meta_write_res = {
+            use std::os::unix::io::AsRawFd;
+            write_file_atomic_in_dir_fd(
+                prepare_ctx.job_dir_fd.as_raw_fd(),
+                std::ffi::OsStr::new("job_meta.json"),
+                &meta_bytes,
+            )
+        };
+        #[cfg(not(unix))]
+        let meta_write_res = write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes);
+        if let Err(err) = meta_write_res {
+            if !is_uncertain_publish_err(&err) {
+                #[cfg(unix)]
+                rollback_prepare(&prepare_ctx);
+                #[cfg(not(unix))]
+                rollback_prepare(rev_stage_to_rollback.as_deref());
+            }
             return Err(err);
         }
 
@@ -4818,21 +5040,33 @@ pub fn vectorize_geo_vector_annotations(
         &outputs_root,
         "UNSAFE_JOB_DIR: 拒绝写入符号链接 outputs 目录",
     )?;
-    fs::create_dir_all(&outputs_root).map_err(|e| {
-        NativeGisError::contract(
-            NativeGisErrorCode::DemInvalidRaster,
-            format!("无法创建 outputs 目录: {e}"),
-        )
-    })?;
     let artifact_revision = next_artifact_revision();
     let rev_dir_name = format!("rev_{artifact_revision}");
-    let outputs_dir = outputs_root.join(&rev_dir_name);
-    reject_symlink_ancestors(&outputs_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录")?;
+    #[cfg(not(unix))]
+    let outputs_dir = {
+        fs::create_dir_all(&outputs_root).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法创建 outputs 目录: {e}"),
+            )
+        })?;
+        let dir = outputs_root.join(&rev_dir_name);
+        reject_symlink_ancestors(&dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接修订目录")?;
+        dir
+    };
     #[cfg(unix)]
-    let mut rev_rollback = {
+    let (mut rev_rollback, rev_dir_fd_unix) = {
         use std::os::unix::io::{AsRawFd, OwnedFd};
         let parent_fd =
-            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&outputs_root, false, None)?;
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&outputs_root, true, None)?;
+        let parent_st =
+            crate::stream_ops::unix_dir_io::fstat_fd(parent_fd.as_raw_fd()).map_err(|e| {
+                NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("无法读取 outputs 目录元数据: {e}"),
+                )
+            })?;
+        let parent_dev_ino = (parent_st.st_dev as u64, parent_st.st_ino as u64);
         match crate::stream_ops::unix_dir_io::mkdirat_anchored(
             parent_fd.as_raw_fd(),
             std::ffi::OsStr::new(&rev_dir_name),
@@ -4857,19 +5091,15 @@ pub fn vectorize_geo_vector_annotations(
                 format!("无法安全打开 outputs 修订目录: {e}"),
             )
         })?;
-        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
-        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut st) } != 0 {
-            return Err(NativeGisError::contract(
+        let st = crate::stream_ops::unix_dir_io::fstat_fd(child_fd.as_raw_fd()).map_err(|e| {
+            NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
-                format!(
-                    "无法读取 outputs 修订目录元数据: {}",
-                    std::io::Error::last_os_error()
-                ),
-            ));
-        }
-        drop(child_fd);
+                format!("无法读取 outputs 修订目录元数据: {e}"),
+            )
+        })?;
         struct RevDirRollbackGuard {
             parent_fd: OwnedFd,
+            parent_dev_ino: (u64, u64),
             dir_name: std::ffi::OsString,
             expected_dev_ino: (u64, u64),
             armed: bool,
@@ -4885,12 +5115,16 @@ pub fn vectorize_geo_vector_annotations(
                 }
             }
         }
-        RevDirRollbackGuard {
-            parent_fd,
-            dir_name: std::ffi::OsString::from(&rev_dir_name),
-            expected_dev_ino: (st.st_dev as u64, st.st_ino as u64),
-            armed: true,
-        }
+        (
+            RevDirRollbackGuard {
+                parent_fd,
+                parent_dev_ino,
+                dir_name: std::ffi::OsString::from(&rev_dir_name),
+                expected_dev_ino: (st.st_dev as u64, st.st_ino as u64),
+                armed: true,
+            },
+            child_fd,
+        )
     };
     #[cfg(not(unix))]
     let mut rev_rollback = {
@@ -4948,6 +5182,16 @@ pub fn vectorize_geo_vector_annotations(
                 format!("序列化 {name} 失败: {e}"),
             )
         })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            write_file_atomic_in_dir_fd(
+                rev_dir_fd_unix.as_raw_fd(),
+                std::ffi::OsStr::new(name),
+                &bytes,
+            )
+        }
+        #[cfg(not(unix))]
         write_file_atomic(&outputs_dir.join(name), &bytes)
     };
 
@@ -4967,9 +5211,20 @@ pub fn vectorize_geo_vector_annotations(
         }),
     )?;
     let remove_stale = |name: &str| {
-        let path = outputs_dir.join(name);
-        if path.exists() || path.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored(
+                rev_dir_fd_unix.as_raw_fd(),
+                std::ffi::OsStr::new(name),
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let path = outputs_dir.join(name);
+            if path.exists() || path.symlink_metadata().is_ok() {
+                let _ = fs::remove_file(&path);
+            }
         }
     };
     if !poly_features_native.is_empty() {
@@ -5013,6 +5268,16 @@ pub fn vectorize_geo_vector_annotations(
         "boundaries_4326.geojson",
         &fc(boundary_features_4326, "EPSG:4326"),
     )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        write_file_atomic_in_dir_fd(
+            rev_dir_fd_unix.as_raw_fd(),
+            std::ffi::OsStr::new("qa_overlay.png"),
+            &qa_overlay_png,
+        )?;
+    }
+    #[cfg(not(unix))]
     write_file_atomic(&outputs_dir.join("qa_overlay.png"), &qa_overlay_png)?;
 
     let metric_crs_display = if meta.metric_crs_label.trim().is_empty() {
@@ -5057,7 +5322,41 @@ pub fn vectorize_geo_vector_annotations(
             format!("序列化 current.json 失败: {e}"),
         )
     })?;
-    write_file_atomic(&outputs_root.join("current.json"), &current_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let cur_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&outputs_root, false, None)?;
+        let cur_st = crate::stream_ops::unix_dir_io::fstat_fd(cur_fd.as_raw_fd()).map_err(|e| {
+            NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                format!("无法校验 outputs 目录身份: {e}"),
+            )
+        })?;
+        if (cur_st.st_dev as u64, cur_st.st_ino as u64) != rev_rollback.parent_dev_ino {
+            return Err(NativeGisError::contract(
+                NativeGisErrorCode::DemInvalidRaster,
+                "UNSAFE_JOB_DIR: outputs 目录在矢量化期间被替换",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    let cur_write_res = {
+        use std::os::unix::io::AsRawFd;
+        write_file_atomic_in_dir_fd(
+            rev_rollback.parent_fd.as_raw_fd(),
+            std::ffi::OsStr::new("current.json"),
+            &current_bytes,
+        )
+    };
+    #[cfg(not(unix))]
+    let cur_write_res = write_file_atomic(&outputs_root.join("current.json"), &current_bytes);
+    if let Err(err) = cur_write_res {
+        if is_uncertain_publish_err(&err) {
+            rev_rollback.armed = false;
+        }
+        return Err(err);
+    }
     rev_rollback.armed = false;
 
     #[cfg(unix)]
@@ -5093,23 +5392,26 @@ pub fn vectorize_geo_vector_annotations(
     }
     #[cfg(not(unix))]
     {
-        let _ = reject_symlink_ancestors(&outputs_root);
-        if let Ok(rd) = fs::read_dir(&outputs_root) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let p = entry.path();
-                if name.starts_with("rev_")
-                    && name != rev_dir_name
-                    && p.is_dir()
-                    && !is_symlink_path(&p)
-                {
-                    let _ = fs::remove_dir_all(&p);
-                } else if name != "current.json"
-                    && name != rev_dir_name
-                    && p.is_file()
-                    && !is_symlink_path(&p)
-                {
-                    let _ = fs::remove_file(&p);
+        if reject_symlink_ancestors(&outputs_root, "UNSAFE_JOB_DIR: 拒绝清理符号链接输出目录")
+            .is_ok()
+        {
+            if let Ok(rd) = fs::read_dir(&outputs_root) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let p = entry.path();
+                    if name.starts_with("rev_")
+                        && name != rev_dir_name
+                        && p.is_dir()
+                        && !is_symlink_path(&p)
+                    {
+                        let _ = fs::remove_dir_all(&p);
+                    } else if name != "current.json"
+                        && name != rev_dir_name
+                        && p.is_file()
+                        && !is_symlink_path(&p)
+                    {
+                        let _ = fs::remove_file(&p);
+                    }
                 }
             }
         }
@@ -7071,7 +7373,7 @@ mod tests {
         let engine = test_engine();
         let dir = temp_dir("r10_preflight_sha_rollback");
         let job_dir = dir.join("job_r10");
-        let lock_file = dir.join("job_r10.gv.lock");
+        let lock_file = dir.join(".job_r10.gv.lock");
 
         // 1. Valid Classic LE TIFF header/IFD (PackBits 16x16 1-band) + truncated compressed strip
         let bad_packbits_tif = dir.join("corrupt_packbits.tif");
@@ -7296,7 +7598,7 @@ mod tests {
             128,
         );
         let job_dir = dir.join("job_bad_band");
-        let lock_file = dir.join("job_bad_band.gv.lock");
+        let lock_file = dir.join(".job_bad_band.gv.lock");
         let snaps_before: std::collections::BTreeSet<_> = fs::read_dir(std::env::temp_dir())
             .unwrap()
             .flatten()
@@ -7420,6 +7722,150 @@ mod tests {
             fs::read(victim_outputs.join("rev_0002/secret.txt")).unwrap(),
             b"keep2"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r13_fifo_nonblocking_rejection_parent_dir_zero_side_effects_and_uncertain_publish_token() {
+        use std::ffi::{CString, OsStr};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("geo_vector_r13_{}_{}", std::process::id(), nonce));
+        fs::create_dir_all(&root).unwrap();
+
+        let mkfifo_at = |p: &Path| {
+            let c = CString::new(p.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed at {}", p.display());
+        };
+
+        // 1. M4: FIFO named `job_meta.json` and FIFO source fail without blocking.
+        let fifo_job_dir = root.join("fifo_job");
+        fs::create_dir_all(&fifo_job_dir).unwrap();
+        let meta_fifo = fifo_job_dir.join("job_meta.json");
+        mkfifo_at(&meta_fifo);
+        let (tx_meta, rx_meta) = mpsc::channel();
+        let fifo_job_clone = fifo_job_dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx_meta.send(load_geo_vector_job_meta(&fifo_job_clone).is_err());
+        });
+        assert_eq!(
+            rx_meta.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "load_geo_vector_job_meta must reject FIFO without blocking"
+        );
+
+        let src_fifo = root.join("source.tif");
+        mkfifo_at(&src_fifo);
+        let req_fifo = GeoVectorPrepareRequest {
+            input_path: src_fifo,
+            job_dir: root.join("out_fifo"),
+            job_id: "fifo_src".to_owned(),
+            target_type: "buildings".to_owned(),
+            bands: None,
+            max_preview_dim: None,
+            tile_size: None,
+            overlap: None,
+            confirm_tiles: false,
+            override_crs: None,
+            override_bounds: None,
+            expected_source_sha256: None,
+        };
+        let (tx_src, rx_src) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_src.send(preflight_source_file_no_write(&req_fifo).is_err());
+        });
+        assert_eq!(
+            rx_src.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "preflight_source_file_no_write must reject FIFO source without blocking"
+        );
+
+        // 2. m4: ParentDir `..` in job_dir rejects before creating ancestors or `.gv.lock`.
+        let valid_dummy = root.join("dummy.tif");
+        fs::write(&valid_dummy, b"not-empty").unwrap();
+        let new_ancestor = root.join("new_ancestor");
+        let trav_job_dir = new_ancestor.join("../job_traverse");
+        let err_trav = preflight_source_file_no_write(&GeoVectorPrepareRequest {
+            input_path: valid_dummy,
+            job_dir: trav_job_dir,
+            job_id: "job_traverse".to_owned(),
+            target_type: "buildings".to_owned(),
+            bands: None,
+            max_preview_dim: None,
+            tile_size: None,
+            overlap: None,
+            confirm_tiles: false,
+            override_crs: None,
+            override_bounds: None,
+            expected_source_sha256: None,
+        })
+        .expect_err("ParentDir in job_dir must fail preflight");
+        assert!(err_trav.to_string().contains("UNSAFE_JOB_DIR"));
+        assert!(!new_ancestor.exists());
+        assert!(!root.join(".job_traverse.gv.lock").exists());
+
+        // 3. M3: Uncertain publish errors are distinguishable from reverted errors.
+        assert!(is_uncertain_publish_err(&NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "POST_PROMOTE_PUBLISH_UNCERTAIN: sync failed"
+        )));
+        assert!(!is_uncertain_publish_err(&NativeGisError::contract(
+            NativeGisErrorCode::DemInvalidRaster,
+            "原子替换后检测到目标文件 inode 不一致 (已回滚)"
+        )));
+
+        // 4. M1: Non-recursive AT_REMOVEDIR fails safely and preserves non-empty directory contents.
+        let swap_parent = root.join("swap_parent");
+        let swap_victim = swap_parent.join("job_swap");
+        fs::create_dir_all(&swap_victim).unwrap();
+        fs::write(swap_victim.join("victim.txt"), b"preserve-me").unwrap();
+        let swap_parent_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&swap_parent, false, None)
+                .expect("open swap_parent");
+        assert!(crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(
+            swap_parent_fd.as_raw_fd(),
+            OsStr::new("job_swap"),
+            libc::AT_REMOVEDIR,
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(swap_victim.join("victim.txt")).unwrap(),
+            b"preserve-me"
+        );
+
+        // 5. M2: write_file_atomic_in_dir_fd writes strictly into pinned fd even after path swap.
+        let pin_parent = root.join("pin_parent");
+        let pin_dir = pin_parent.join("job_a");
+        let decoy_parent = root.join("decoy_parent");
+        let decoy_dir = decoy_parent.join("job_a");
+        fs::create_dir_all(&pin_dir).unwrap();
+        fs::create_dir_all(&decoy_dir).unwrap();
+        let pin_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&pin_dir, false, None)
+                .expect("open pin_dir");
+        let pin_parent_moved = root.join("pin_parent_moved");
+        fs::rename(&pin_parent, &pin_parent_moved).unwrap();
+        symlink(&decoy_parent, &pin_parent).unwrap();
+        write_file_atomic_in_dir_fd(
+            pin_fd.as_raw_fd(),
+            OsStr::new("job_meta.json"),
+            br#"{"pinned":true}"#,
+        )
+        .expect("anchored publish into pinned fd");
+        assert!(pin_parent_moved.join("job_a/job_meta.json").exists());
+        assert!(!decoy_dir.join("job_meta.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

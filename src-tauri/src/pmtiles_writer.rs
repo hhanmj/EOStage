@@ -1884,7 +1884,10 @@ impl PmTilesStreamingSession {
 
     pub(crate) fn should_preserve_scratch_on_finalize_err(err: &str) -> bool {
         err.contains("POST_PROMOTE_SYNC_DIR_UNCERTAIN")
-            || err.contains("DEST_INODE_MISMATCH_AFTER_PROMOTE")
+            || (err.contains("DEST_INODE_MISMATCH_AFTER_PROMOTE")
+                && (err.contains("backup preserved")
+                    || err.contains("dir sync uncertain")
+                    || err.contains("destination state uncertain")))
     }
 
     pub fn finalize_with_quota_reserve<F>(

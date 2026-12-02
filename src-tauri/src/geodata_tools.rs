@@ -9622,7 +9622,14 @@ fn atomic_replace_verified_file_inner(
             }
         };
 
-        let restore_or_unlink_on_mismatch = || -> bool {
+        #[derive(Clone, Copy)]
+        enum RestoreOutcome {
+            RevertedDurably,
+            RestoreSucceededSyncUncertain,
+            RestoreFailed,
+        }
+
+        let restore_or_unlink_on_mismatch = || -> RestoreOutcome {
             let revert_ok = if let Some(ref bak) = backup_name {
                 unix_dir_io::renameat_anchored(
                     dst_dir_fd.as_raw_fd(),
@@ -9638,7 +9645,33 @@ fn atomic_replace_verified_file_inner(
                     Err(_) => false,
                 }
             };
-            revert_ok && sync_dir_fd(dst_dir_fd.as_raw_fd()).is_ok()
+            if !revert_ok {
+                RestoreOutcome::RestoreFailed
+            } else if sync_dir_fd(dst_dir_fd.as_raw_fd()).is_ok() {
+                RestoreOutcome::RevertedDurably
+            } else {
+                RestoreOutcome::RestoreSucceededSyncUncertain
+            }
+        };
+
+        let format_inode_mismatch_err = |outcome: RestoreOutcome| -> String {
+            match (outcome, backup_name.is_some()) {
+                (RestoreOutcome::RevertedDurably, _) => {
+                    format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (reverted)")
+                }
+                (RestoreOutcome::RestoreSucceededSyncUncertain, true) => format!(
+                    "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup restored; dir sync uncertain)"
+                ),
+                (RestoreOutcome::RestoreSucceededSyncUncertain, false) => format!(
+                    "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (unlinked; dir sync uncertain)"
+                ),
+                (RestoreOutcome::RestoreFailed, true) => {
+                    format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)")
+                }
+                (RestoreOutcome::RestoreFailed, false) => format!(
+                    "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain)"
+                ),
+            }
         };
 
         if let Some((exp_dev, exp_ino)) = expected_dev_ino {
@@ -9648,45 +9681,35 @@ fn atomic_replace_verified_file_inner(
                     let actual_dev = st.st_dev as u64;
                     let actual_ino = st.st_ino as u64;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
-                        let restored = restore_or_unlink_on_mismatch();
-                        return Err(if !restored && backup_name.is_some() {
-                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)")
-                        } else if !restored {
-                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain)")
-                        } else {
-                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
-                        });
+                        let outcome = restore_or_unlink_on_mismatch();
+                        return Err(format_inode_mismatch_err(outcome));
                     }
                 }
                 Ok(None) | Err(_) => {
-                    let restored = restore_or_unlink_on_mismatch();
-                    return Err(if !restored && backup_name.is_some() {
-                        format!(
-                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)"
-                        )
-                    } else if !restored {
-                        format!(
-                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain)"
-                        )
-                    } else {
-                        format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
-                    });
+                    let outcome = restore_or_unlink_on_mismatch();
+                    return Err(format_inode_mismatch_err(outcome));
                 }
             }
         }
 
         if let Err(e) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
-            let restored = restore_or_unlink_on_mismatch();
-            return Err(if !restored && backup_name.is_some() {
-                format!(
+            let outcome = restore_or_unlink_on_mismatch();
+            return Err(match (outcome, backup_name.is_some()) {
+                (RestoreOutcome::RevertedDurably, _) => {
+                    format!("{context_tag}: SYNC_DIR_FAILED (reverted): {e}")
+                }
+                (RestoreOutcome::RestoreSucceededSyncUncertain, true) => format!(
+                    "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (backup restored; dir sync uncertain): {e}"
+                ),
+                (RestoreOutcome::RestoreSucceededSyncUncertain, false) => format!(
+                    "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (unlinked; dir sync uncertain): {e}"
+                ),
+                (RestoreOutcome::RestoreFailed, true) => format!(
                     "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination replaced; backup preserved): {e}"
-                )
-            } else if !restored {
-                format!(
+                ),
+                (RestoreOutcome::RestoreFailed, false) => format!(
                     "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination state uncertain): {e}"
-                )
-            } else {
-                format!("{context_tag}: SYNC_DIR_FAILED (reverted): {e}")
+                ),
             });
         }
 
@@ -20212,10 +20235,14 @@ pub fn execute_open_geodata_query_with_progress(
                             &mut err,
                             &mut staging_guard_opt,
                         );
-                        let _ = reconcile_xyz_recovery_quota(
+                        if let Err(rec_err) = reconcile_xyz_recovery_quota(
                             Some(&recovery_registry_path),
                             Some(&out_dir),
-                        );
+                        ) {
+                            if !err.contains("恢复目录配额同步失败:") {
+                                err = format!("{err}（恢复目录配额同步失败: {rec_err}）");
+                            }
+                        }
                         cleanup_xyz_uncommitted_export(
                             &mut staging_guard_opt,
                             &created_out_ancestors,
@@ -21451,10 +21478,14 @@ pub fn execute_open_geodata_query_with_progress(
                                 &mut err,
                                 &mut staging_guard_opt,
                             );
-                            let _ = reconcile_xyz_recovery_quota(
+                            if let Err(rec_err) = reconcile_xyz_recovery_quota(
                                 Some(&recovery_registry_path),
                                 Some(&out_dir),
-                            );
+                            ) {
+                                if !err.contains("恢复目录配额同步失败:") {
+                                    err = format!("{err}（恢复目录配额同步失败: {rec_err}）");
+                                }
+                            }
                             return Err(err);
                         }
                     };
@@ -45233,6 +45264,21 @@ files = [\n\
         assert!(
             crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
                 "DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain): mismatch"
+            )
+        );
+        assert!(
+            crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "DEST_INODE_MISMATCH_AFTER_PROMOTE (backup restored; dir sync uncertain)"
+            )
+        );
+        assert!(
+            !crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "DEST_INODE_MISMATCH_AFTER_PROMOTE (reverted)"
+            )
+        );
+        assert!(
+            !crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "DEST_INODE_MISMATCH_AFTER_PROMOTE"
             )
         );
         assert!(
