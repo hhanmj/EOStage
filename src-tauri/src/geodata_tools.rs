@@ -9606,49 +9606,6 @@ fn atomic_replace_verified_file_inner(
             return Err(format!("{context_tag}: RENAME_FAILED: {e}"));
         }
 
-        let restore_or_unlink_on_mismatch = || -> bool {
-            if let Some(ref bak) = backup_name {
-                unix_dir_io::renameat_anchored(
-                    dst_dir_fd.as_raw_fd(),
-                    bak,
-                    dst_dir_fd.as_raw_fd(),
-                    dst_name,
-                )
-                .is_ok()
-            } else {
-                let _ = unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name);
-                true
-            }
-        };
-
-        if let Some((exp_dev, exp_ino)) = expected_dev_ino {
-            match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
-                Ok(Some(st)) => {
-                    let is_reg = unix_dir_io::is_reg_stat(&st);
-                    let actual_dev = st.st_dev as u64;
-                    let actual_ino = st.st_ino as u64;
-                    if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
-                        let restored = restore_or_unlink_on_mismatch();
-                        return Err(if !restored && backup_name.is_some() {
-                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)")
-                        } else {
-                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
-                        });
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    let restored = restore_or_unlink_on_mismatch();
-                    return Err(if !restored && backup_name.is_some() {
-                        format!(
-                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)"
-                        )
-                    } else {
-                        format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
-                    });
-                }
-            }
-        }
-
         let sync_dir_fd = |fd: std::os::unix::io::RawFd| -> std::io::Result<()> {
             if unsafe { libc::fsync(fd) } == 0 {
                 Ok(())
@@ -9665,12 +9622,68 @@ fn atomic_replace_verified_file_inner(
             }
         };
 
+        let restore_or_unlink_on_mismatch = || -> bool {
+            let revert_ok = if let Some(ref bak) = backup_name {
+                unix_dir_io::renameat_anchored(
+                    dst_dir_fd.as_raw_fd(),
+                    bak,
+                    dst_dir_fd.as_raw_fd(),
+                    dst_name,
+                )
+                .is_ok()
+            } else {
+                match unix_dir_io::unlinkat_anchored(dst_dir_fd.as_raw_fd(), dst_name) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            };
+            revert_ok && sync_dir_fd(dst_dir_fd.as_raw_fd()).is_ok()
+        };
+
+        if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+            match unix_dir_io::fstatat_nofollow(dst_dir_fd.as_raw_fd(), dst_name) {
+                Ok(Some(st)) => {
+                    let is_reg = unix_dir_io::is_reg_stat(&st);
+                    let actual_dev = st.st_dev as u64;
+                    let actual_ino = st.st_ino as u64;
+                    if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
+                        let restored = restore_or_unlink_on_mismatch();
+                        return Err(if !restored && backup_name.is_some() {
+                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)")
+                        } else if !restored {
+                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain)")
+                        } else {
+                            format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
+                        });
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let restored = restore_or_unlink_on_mismatch();
+                    return Err(if !restored && backup_name.is_some() {
+                        format!(
+                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (backup preserved)"
+                        )
+                    } else if !restored {
+                        format!(
+                            "{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain)"
+                        )
+                    } else {
+                        format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE")
+                    });
+                }
+            }
+        }
+
         if let Err(e) = sync_dir_fd(dst_dir_fd.as_raw_fd()) {
             let restored = restore_or_unlink_on_mismatch();
-            let _ = sync_dir_fd(dst_dir_fd.as_raw_fd());
             return Err(if !restored && backup_name.is_some() {
                 format!(
                     "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination replaced; backup preserved): {e}"
+                )
+            } else if !restored {
+                format!(
+                    "{context_tag}: POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination state uncertain): {e}"
                 )
             } else {
                 format!("{context_tag}: SYNC_DIR_FAILED (reverted): {e}")
@@ -11238,6 +11251,23 @@ fn remove_empty_xyz_ancestors(created_out_ancestors: &[PathBuf]) {
         #[cfg(not(unix))]
         {
             let _ = fs::remove_dir(d);
+        }
+    }
+}
+
+fn maybe_preserve_xyz_staging_for_finalize_err(
+    err: &mut String,
+    sg_opt: &mut Option<XyzExportStagingGuard>,
+) {
+    if crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(err)
+    {
+        if let Some(sg) = sg_opt.as_mut() {
+            let (_, reg_err_opt) = sg.preserve_for_recovery();
+            if let Some(reg_err) = reg_err_opt {
+                if !err.contains("恢复目录登记失败:") {
+                    *err = format!("{err}（恢复目录登记失败: {reg_err}）");
+                }
+            }
         }
     }
 }
@@ -20171,13 +20201,17 @@ pub fn execute_open_geodata_query_with_progress(
                     },
                 ) {
                     Ok(s) => s,
-                    Err(err) => {
+                    Err(mut err) => {
                         if reserved_overhead > 0 {
                             if let Ok(mut q) = staging_quota_mutex.lock() {
                                 q.release(reserved_overhead);
                             }
                         }
                         drop(staging_quota_mutex);
+                        maybe_preserve_xyz_staging_for_finalize_err(
+                            &mut err,
+                            &mut staging_guard_opt,
+                        );
                         let _ = reconcile_xyz_recovery_quota(
                             Some(&recovery_registry_path),
                             Some(&out_dir),
@@ -21407,12 +21441,16 @@ pub fn execute_open_geodata_query_with_progress(
                         },
                     ) {
                         Ok(s) => s,
-                        Err(err) => {
+                        Err(mut err) => {
                             if reserved_overhead > 0 {
                                 if let Ok(mut q) = staging_quota_mutex.lock() {
                                     q.release(reserved_overhead);
                                 }
                             }
+                            maybe_preserve_xyz_staging_for_finalize_err(
+                                &mut err,
+                                &mut staging_guard_opt,
+                            );
                             let _ = reconcile_xyz_recovery_quota(
                                 Some(&recovery_registry_path),
                                 Some(&out_dir),
@@ -21803,6 +21841,10 @@ pub fn execute_open_geodata_query_with_progress(
                 }
                 Err(err) => {
                     let mut out_err = err;
+                    maybe_preserve_xyz_staging_for_finalize_err(
+                        &mut out_err,
+                        &mut staging_guard_opt,
+                    );
                     if let Some(sg) = staging_guard_opt.as_ref() {
                         if sg.is_preserved() {
                             if let Err(reg_err) = register_xyz_recovery_dir(
@@ -45169,5 +45211,72 @@ files = [\n\
             is_valid_tile_image_bytes(&build_prog_jpg(&[&scan_dc_init, &scan_ac_init])),
             "DC scan followed by AC scan in progressive SOF2 must be accepted"
         );
+    }
+
+    #[test]
+    fn r12_post_promote_uncertain_error_preserves_xyz_staging_guard_and_scratch() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("xyz_r12_preserve_{}_{}", std::process::id(), nonce));
+        let out_dir = root.join("out");
+        let reg_path = root.join("recovery_registry.json");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        assert!(
+            crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination state uncertain): EIO"
+            )
+        );
+        assert!(
+            crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "DEST_INODE_MISMATCH_AFTER_PROMOTE (destination state uncertain): mismatch"
+            )
+        );
+        assert!(
+            !crate::pmtiles_writer::PmTilesStreamingSession::should_preserve_scratch_on_finalize_err(
+                "PMTILES_RENAME_FAILED: EXDEV"
+            )
+        );
+
+        // Ordinary finalize error must NOT preserve scratch/staging.
+        let sg_ordinary = XyzExportStagingGuard::create_in_with_registry(&out_dir, Some(&reg_path))
+            .expect("create staging guard (ordinary)");
+        let ordinary_dir = sg_ordinary.stage_dir().to_path_buf();
+        fs::write(ordinary_dir.join("tiles.pmtiles.blobs.tmp"), b"blob").unwrap();
+        fs::write(ordinary_dir.join("tiles.pmtiles.ckpt.jsonl"), b"{}\n").unwrap();
+        let mut sg_ordinary_opt = Some(sg_ordinary);
+        let mut err_ordinary = "PMTILES_RENAME_FAILED: EXDEV".to_owned();
+        maybe_preserve_xyz_staging_for_finalize_err(&mut err_ordinary, &mut sg_ordinary_opt);
+        assert!(!sg_ordinary_opt.as_ref().unwrap().is_preserved());
+        cleanup_xyz_uncommitted_export(&mut sg_ordinary_opt, &[]);
+        assert!(
+            !ordinary_dir.exists(),
+            "ordinary finalize failure must clean up staging scratch dir"
+        );
+
+        // Post-promote uncertain finalize error MUST preserve scratch/staging.
+        let sg_uncertain =
+            XyzExportStagingGuard::create_in_with_registry(&out_dir, Some(&reg_path))
+                .expect("create staging guard (uncertain)");
+        let uncertain_dir = sg_uncertain.stage_dir().to_path_buf();
+        let blobs = uncertain_dir.join("tiles.pmtiles.blobs.tmp");
+        let ckpt = uncertain_dir.join("tiles.pmtiles.ckpt.jsonl");
+        fs::write(&blobs, b"blob-keep").unwrap();
+        fs::write(&ckpt, b"{\"z\":1}\n").unwrap();
+        let mut sg_uncertain_opt = Some(sg_uncertain);
+        let mut err_uncertain =
+            "POST_PROMOTE_SYNC_DIR_UNCERTAIN (destination state uncertain): EIO".to_owned();
+        maybe_preserve_xyz_staging_for_finalize_err(&mut err_uncertain, &mut sg_uncertain_opt);
+        assert!(sg_uncertain_opt.as_ref().unwrap().is_preserved());
+        cleanup_xyz_uncommitted_export(&mut sg_uncertain_opt, &[]);
+        assert!(
+            uncertain_dir.exists() && blobs.exists() && ckpt.exists(),
+            "post-promote uncertain error must preserve staging dir and scratch files"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

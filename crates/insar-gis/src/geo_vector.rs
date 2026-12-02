@@ -2973,26 +2973,146 @@ pub fn prepare_geo_vector_job(
 
         let _job_lock = acquire_geo_vector_job_lock(&request.job_dir)?;
         reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR: 拒绝写入符号链接任务目录")?;
+        #[cfg(not(unix))]
         let job_dir_existed = request.job_dir.exists();
+        #[cfg(unix)]
+        struct PrepareJobDirCtx {
+            parent_fd: std::os::unix::io::OwnedFd,
+            job_dir_name: std::ffi::OsString,
+            job_dir_dev_ino: (u64, u64),
+            job_dir_existed: bool,
+            job_dir_fd: std::os::unix::io::OwnedFd,
+            stage_dir: Option<(std::ffi::OsString, (u64, u64))>,
+        }
+        #[cfg(unix)]
+        let mut prepare_ctx = {
+            use std::os::unix::io::AsRawFd;
+            let parent_path = request.job_dir.parent().ok_or_else(|| {
+                NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "UNSAFE_JOB_DIR: 无法定位任务父目录",
+                )
+            })?;
+            let job_name = request
+                .job_dir
+                .file_name()
+                .ok_or_else(|| {
+                    NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "UNSAFE_JOB_DIR: 任务目录名为空",
+                    )
+                })?
+                .to_os_string();
+            let parent_fd = crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(
+                parent_path,
+                true,
+                None,
+            )?;
+            let job_dir_existed = match crate::stream_ops::unix_dir_io::mkdirat_anchored(
+                parent_fd.as_raw_fd(),
+                &job_name,
+                0o755,
+            ) {
+                Ok(()) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+                Err(e) => {
+                    return Err(NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        format!("无法创建任务目录: {e}"),
+                    ));
+                }
+            };
+            let job_dir_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+                parent_fd.as_raw_fd(),
+                &job_name,
+            )
+            .map_err(|e| {
+                NativeGisError::contract(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    format!("无法安全打开任务目录: {e}"),
+                )
+            })?;
+            let st =
+                crate::stream_ops::unix_dir_io::fstat_fd(job_dir_fd.as_raw_fd()).map_err(|e| {
+                    NativeGisError::contract(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        format!("无法读取任务目录元数据: {e}"),
+                    )
+                })?;
+            PrepareJobDirCtx {
+                parent_fd,
+                job_dir_name: job_name,
+                job_dir_dev_ino: (st.st_dev as u64, st.st_ino as u64),
+                job_dir_existed,
+                job_dir_fd,
+                stage_dir: None,
+            }
+        };
+        #[cfg(not(unix))]
+        let mut stage_path_fallback: Option<PathBuf> = None;
+        #[cfg(not(unix))]
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
                 format!("无法创建任务目录: {e}"),
             )
         })?;
-        let cleanup_new_job_dir = |stage_opt: Option<&Path>| {
-            if let Some(stage_dir) = stage_opt {
-                if !is_symlink_path(stage_dir) {
-                    let _ = fs::remove_dir_all(stage_dir);
+        let rollback_prepare =
+            |#[cfg(unix)] ctx: &PrepareJobDirCtx, #[cfg(not(unix))] stage_opt: Option<&Path>| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    if let Some((ref st_name, st_dev_ino)) = ctx.stage_dir {
+                        let _ = remove_anchored_rev_dir(
+                            ctx.job_dir_fd.as_raw_fd(),
+                            st_name,
+                            st_dev_ino,
+                        );
+                    }
+                    if !ctx.job_dir_existed {
+                        let _ = remove_anchored_rev_dir(
+                            ctx.parent_fd.as_raw_fd(),
+                            &ctx.job_dir_name,
+                            ctx.job_dir_dev_ino,
+                        );
+                    }
                 }
-            }
-            if !job_dir_existed && !is_symlink_path(&request.job_dir) {
-                let _ = fs::remove_dir_all(&request.job_dir);
-            }
-        };
+                #[cfg(not(unix))]
+                {
+                    if let Some(stage_dir) = stage_opt {
+                        if reject_symlink_ancestors(stage_dir, "UNSAFE_JOB_DIR").is_ok()
+                            && !is_symlink_path(stage_dir)
+                        {
+                            let _ = fs::remove_dir_all(stage_dir);
+                        }
+                    }
+                    if !job_dir_existed
+                        && reject_symlink_ancestors(&request.job_dir, "UNSAFE_JOB_DIR").is_ok()
+                        && !is_symlink_path(&request.job_dir)
+                    {
+                        let _ = fs::remove_dir_all(&request.job_dir);
+                    }
+                }
+            };
         for guard_sub in ["outputs", "tiles", "overview.png"] {
-            if is_symlink_path(&request.job_dir.join(guard_sub)) {
-                cleanup_new_job_dir(None);
+            #[cfg(unix)]
+            let is_sym = {
+                use std::os::unix::io::AsRawFd;
+                matches!(
+                    crate::stream_ops::unix_dir_io::fstatat_nofollow(
+                        prepare_ctx.job_dir_fd.as_raw_fd(),
+                        std::ffi::OsStr::new(guard_sub),
+                    ),
+                    Ok(Some(ref st)) if crate::stream_ops::unix_dir_io::is_symlink_stat(st)
+                )
+            };
+            #[cfg(not(unix))]
+            let is_sym = is_symlink_path(&request.job_dir.join(guard_sub));
+            if is_sym {
+                #[cfg(unix)]
+                rollback_prepare(&prepare_ctx);
+                #[cfg(not(unix))]
+                rollback_prepare(None);
                 return Err(NativeGisError::contract(
                     NativeGisErrorCode::DemInvalidRaster,
                     format!("UNSAFE_JOB_DIR: 拒绝访问符号链接 {guard_sub}"),
@@ -3001,6 +3121,7 @@ pub fn prepare_geo_vector_job(
         }
 
         let prepare_revision = next_prepare_revision();
+        #[cfg(not(unix))]
         let mut rev_stage_to_rollback: Option<PathBuf> = None;
         let (
             valid_pixel_fraction,
@@ -3030,12 +3151,72 @@ pub fn prepare_geo_vector_job(
                 let ov_rel = format!("{rev_stage_rel}/overview.png");
                 let t_rel = format!("{rev_stage_rel}/tiles");
                 let tiles_dir = request.job_dir.join(&t_rel);
-                if let Err(e) = fs::create_dir_all(&tiles_dir) {
-                    cleanup_new_job_dir(Some(&rev_stage_dir));
-                    return Err(NativeGisError::contract(
-                        NativeGisErrorCode::DemInvalidRaster,
-                        format!("无法创建瓦片暂存目录: {e}"),
-                    ));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    let stage_os = std::ffi::OsString::from(&rev_stage_rel);
+                    let res = (|| -> Result<(u64, u64), NativeGisError> {
+                        crate::stream_ops::unix_dir_io::mkdirat_anchored(
+                            prepare_ctx.job_dir_fd.as_raw_fd(),
+                            &stage_os,
+                            0o755,
+                        )
+                        .map_err(|e| {
+                            NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("无法创建准备暂存目录: {e}"),
+                            )
+                        })?;
+                        let stage_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+                            prepare_ctx.job_dir_fd.as_raw_fd(),
+                            &stage_os,
+                        )
+                        .map_err(|e| {
+                            NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("无法安全打开准备暂存目录: {e}"),
+                            )
+                        })?;
+                        let st = crate::stream_ops::unix_dir_io::fstat_fd(stage_fd.as_raw_fd())
+                            .map_err(|e| {
+                                NativeGisError::contract(
+                                    NativeGisErrorCode::DemInvalidRaster,
+                                    format!("无法读取准备暂存目录元数据: {e}"),
+                                )
+                            })?;
+                        crate::stream_ops::unix_dir_io::mkdirat_anchored(
+                            stage_fd.as_raw_fd(),
+                            std::ffi::OsStr::new("tiles"),
+                            0o755,
+                        )
+                        .map_err(|e| {
+                            NativeGisError::contract(
+                                NativeGisErrorCode::DemInvalidRaster,
+                                format!("无法创建瓦片暂存目录: {e}"),
+                            )
+                        })?;
+                        Ok((st.st_dev as u64, st.st_ino as u64))
+                    })();
+                    match res {
+                        Ok(dev_ino) => {
+                            prepare_ctx.stage_dir = Some((stage_os, dev_ino));
+                        }
+                        Err(err) => {
+                            rollback_prepare(&prepare_ctx);
+                            return Err(err);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Err(e) = fs::create_dir_all(&tiles_dir) {
+                        rollback_prepare(Some(&rev_stage_dir));
+                        return Err(NativeGisError::contract(
+                            NativeGisErrorCode::DemInvalidRaster,
+                            format!("无法创建瓦片暂存目录: {e}"),
+                        ));
+                    }
+                    stage_path_fallback = Some(rev_stage_dir.clone());
                 }
                 if let Err(err) = (|| -> Result<(), NativeGisError> {
                     write_file_atomic(&rev_stage_dir.join("overview.png"), &ov_png)?;
@@ -3083,10 +3264,16 @@ pub fn prepare_geo_vector_job(
                     }
                     Ok(())
                 })() {
-                    cleanup_new_job_dir(Some(&rev_stage_dir));
+                    #[cfg(unix)]
+                    rollback_prepare(&prepare_ctx);
+                    #[cfg(not(unix))]
+                    rollback_prepare(stage_path_fallback.as_deref());
                     return Err(err);
                 }
-                rev_stage_to_rollback = Some(rev_stage_dir);
+                #[cfg(not(unix))]
+                {
+                    rev_stage_to_rollback = Some(rev_stage_dir);
+                }
                 let built_count = built_tiles.len();
                 (
                     valid_fraction,
@@ -3110,7 +3297,10 @@ pub fn prepare_geo_vector_job(
         ) {
             Ok(fp) => fp,
             Err(err) => {
-                cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+                #[cfg(unix)]
+                rollback_prepare(&prepare_ctx);
+                #[cfg(not(unix))]
+                rollback_prepare(rev_stage_to_rollback.as_deref());
                 return Err(err);
             }
         };
@@ -3155,7 +3345,10 @@ pub fn prepare_geo_vector_job(
         let meta_bytes = match serde_json::to_vec_pretty(&meta) {
             Ok(b) => b,
             Err(e) => {
-                cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+                #[cfg(unix)]
+                rollback_prepare(&prepare_ctx);
+                #[cfg(not(unix))]
+                rollback_prepare(rev_stage_to_rollback.as_deref());
                 return Err(NativeGisError::contract(
                     NativeGisErrorCode::DemInvalidRaster,
                     format!("序列化任务元数据失败: {e}"),
@@ -3165,30 +3358,68 @@ pub fn prepare_geo_vector_job(
         // Commit job_meta.json atomically BEFORE pruning prior outputs/tiles/revisions so a
         // failed prepare never destroys previous valid artifacts, and rolls back our staged dir.
         if let Err(err) = write_file_atomic(&request.job_dir.join("job_meta.json"), &meta_bytes) {
-            cleanup_new_job_dir(rev_stage_to_rollback.as_deref());
+            #[cfg(unix)]
+            rollback_prepare(&prepare_ctx);
+            #[cfg(not(unix))]
+            rollback_prepare(rev_stage_to_rollback.as_deref());
             return Err(err);
         }
 
-        let outputs_dir_to_purge = request.job_dir.join("outputs");
-        if outputs_dir_to_purge.exists() && !is_symlink_path(&outputs_dir_to_purge) {
-            let _ = fs::remove_dir_all(&outputs_dir_to_purge);
-        }
-        let legacy_ov = request.job_dir.join("overview.png");
-        if legacy_ov.exists() && !is_symlink_path(&legacy_ov) {
-            let _ = fs::remove_file(&legacy_ov);
-        }
-        let legacy_tiles = request.job_dir.join("tiles");
-        if legacy_tiles.exists() && !is_symlink_path(&legacy_tiles) {
-            let _ = fs::remove_dir_all(&legacy_tiles);
-        }
         let current_stage_name = format!("prepare_{prepare_revision}");
-        if let Ok(rd) = fs::read_dir(&request.job_dir) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("prepare_rev-") && name != current_stage_name {
-                    let p = entry.path();
-                    if !is_symlink_path(&p) && p.is_dir() {
-                        let _ = fs::remove_dir_all(&p);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let job_fd_raw = prepare_ctx.job_dir_fd.as_raw_fd();
+            if let Ok(entries) = list_anchored_dir_entries(job_fd_raw) {
+                for entry_os in entries {
+                    let name = entry_os.to_string_lossy();
+                    let is_old_stage =
+                        name.starts_with("prepare_rev-") && name != current_stage_name;
+                    let should_prune_dir = name == "outputs" || name == "tiles" || is_old_stage;
+                    if should_prune_dir {
+                        if let Ok(Some(st)) =
+                            crate::stream_ops::unix_dir_io::fstatat_nofollow(job_fd_raw, &entry_os)
+                        {
+                            if crate::stream_ops::unix_dir_io::is_dir_stat(&st) {
+                                let _ = remove_anchored_subdir_by_name(job_fd_raw, &entry_os);
+                            }
+                        }
+                    } else if name == "overview.png" {
+                        if let Ok(Some(st)) =
+                            crate::stream_ops::unix_dir_io::fstatat_nofollow(job_fd_raw, &entry_os)
+                        {
+                            if crate::stream_ops::unix_dir_io::is_reg_stat(&st) {
+                                let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored(
+                                    job_fd_raw, &entry_os,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let outputs_dir_to_purge = request.job_dir.join("outputs");
+            if outputs_dir_to_purge.exists() && !is_symlink_path(&outputs_dir_to_purge) {
+                let _ = fs::remove_dir_all(&outputs_dir_to_purge);
+            }
+            let legacy_ov = request.job_dir.join("overview.png");
+            if legacy_ov.exists() && !is_symlink_path(&legacy_ov) {
+                let _ = fs::remove_file(&legacy_ov);
+            }
+            let legacy_tiles = request.job_dir.join("tiles");
+            if legacy_tiles.exists() && !is_symlink_path(&legacy_tiles) {
+                let _ = fs::remove_dir_all(&legacy_tiles);
+            }
+            if let Ok(rd) = fs::read_dir(&request.job_dir) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("prepare_rev-") && name != current_stage_name {
+                        let p = entry.path();
+                        if !is_symlink_path(&p) && p.is_dir() {
+                            let _ = fs::remove_dir_all(&p);
+                        }
                     }
                 }
             }
@@ -3974,6 +4205,51 @@ pub(crate) fn preflight_vectorize_public_without_runtime(
     let preflight_meta = load_geo_vector_job_meta(&request.job_dir)?;
     let _ = validate_vectorize_preflight(request, &preflight_meta)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn remove_anchored_subdir_by_name(
+    parent_fd: std::os::unix::io::RawFd,
+    dir_name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let child_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(parent_fd, dir_name)?;
+    crate::stream_ops::unix_dir_io::remove_dir_contents_anchored(child_fd.as_raw_fd())?;
+    drop(child_fd);
+    crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(parent_fd, dir_name, libc::AT_REMOVEDIR)
+}
+
+#[cfg(unix)]
+fn list_anchored_dir_entries(
+    dir_fd: std::os::unix::io::RawFd,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStrExt;
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    unsafe { libc::rewinddir(dirp) };
+    let mut entries = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_c = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = name_c.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        entries.push(std::ffi::OsStr::from_bytes(bytes).to_os_string());
+    }
+    unsafe { libc::closedir(dirp) };
+    Ok(entries)
 }
 
 #[cfg(unix)]
@@ -4784,22 +5060,57 @@ pub fn vectorize_geo_vector_annotations(
     write_file_atomic(&outputs_root.join("current.json"), &current_bytes)?;
     rev_rollback.armed = false;
 
-    if let Ok(rd) = fs::read_dir(&outputs_root) {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let p = entry.path();
-            if name.starts_with("rev_")
-                && name != rev_dir_name
-                && p.is_dir()
-                && !is_symlink_path(&p)
-            {
-                let _ = fs::remove_dir_all(&p);
-            } else if name != "current.json"
-                && name != rev_dir_name
-                && p.is_file()
-                && !is_symlink_path(&p)
-            {
-                let _ = fs::remove_file(&p);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if let Ok(entries) = list_anchored_dir_entries(rev_rollback.parent_fd.as_raw_fd()) {
+            for name in entries {
+                if name == "current.json" || name == rev_dir_name.as_str() {
+                    continue;
+                }
+                let starts_rev = name.to_str().is_some_and(|s| s.starts_with("rev_"));
+                if let Ok(Some(st)) = crate::stream_ops::unix_dir_io::fstatat_nofollow(
+                    rev_rollback.parent_fd.as_raw_fd(),
+                    name.as_os_str(),
+                ) {
+                    if crate::stream_ops::unix_dir_io::is_symlink_stat(&st) {
+                        continue;
+                    }
+                    if starts_rev && crate::stream_ops::unix_dir_io::is_dir_stat(&st) {
+                        let _ = remove_anchored_subdir_by_name(
+                            rev_rollback.parent_fd.as_raw_fd(),
+                            name.as_os_str(),
+                        );
+                    } else if !crate::stream_ops::unix_dir_io::is_dir_stat(&st) {
+                        let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored(
+                            rev_rollback.parent_fd.as_raw_fd(),
+                            name.as_os_str(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = reject_symlink_ancestors(&outputs_root);
+        if let Ok(rd) = fs::read_dir(&outputs_root) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let p = entry.path();
+                if name.starts_with("rev_")
+                    && name != rev_dir_name
+                    && p.is_dir()
+                    && !is_symlink_path(&p)
+                {
+                    let _ = fs::remove_dir_all(&p);
+                } else if name != "current.json"
+                    && name != rev_dir_name
+                    && p.is_file()
+                    && !is_symlink_path(&p)
+                {
+                    let _ = fs::remove_file(&p);
+                }
             }
         }
     }
@@ -7029,5 +7340,87 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r12_anchored_prepare_job_dir_rollback_and_prune_ignores_ancestor_symlink_swap() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::AsRawFd;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "geo_vector_r12_anchored_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let real_parent = root.join("real_parent");
+        let real_outputs = real_parent.join("outputs");
+        let victim_parent = root.join("victim_parent");
+        let victim_outputs = victim_parent.join("outputs");
+
+        fs::create_dir_all(real_outputs.join("rev_0001")).unwrap();
+        fs::create_dir_all(real_outputs.join("rev_0002")).unwrap();
+        fs::write(real_outputs.join("rev_0001/payload.txt"), b"real1").unwrap();
+        fs::write(real_outputs.join("rev_0002/payload.txt"), b"real2").unwrap();
+
+        fs::create_dir_all(victim_outputs.join("rev_0001")).unwrap();
+        fs::create_dir_all(victim_outputs.join("rev_0002")).unwrap();
+        fs::write(victim_outputs.join("rev_0001/secret.txt"), b"keep1").unwrap();
+        fs::write(victim_outputs.join("rev_0002/secret.txt"), b"keep2").unwrap();
+
+        let parent_fd =
+            crate::stream_ops::unix_dir_io::open_dir_anchored_nofollow(&real_outputs, false, None)
+                .expect("open anchored real_outputs");
+        let rev1_fd = crate::stream_ops::unix_dir_io::openat_dir_nofollow(
+            parent_fd.as_raw_fd(),
+            OsStr::new("rev_0001"),
+        )
+        .expect("open rev_0001");
+        let rev1_st =
+            crate::stream_ops::unix_dir_io::fstat_fd(rev1_fd.as_raw_fd()).expect("stat rev_0001");
+        let rev1_dev_ino = (rev1_st.st_dev as u64, rev1_st.st_ino as u64);
+        drop(rev1_fd);
+
+        // Wrong inode mismatch must fail closed without deleting rev_0001.
+        let mismatch_err = remove_anchored_rev_dir(
+            parent_fd.as_raw_fd(),
+            OsStr::new("rev_0001"),
+            (rev1_dev_ino.0, rev1_dev_ino.1.wrapping_add(1)),
+        )
+        .expect_err("dev/ino mismatch must be rejected");
+        assert_eq!(mismatch_err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(real_outputs.join("rev_0001/payload.txt").exists());
+
+        // Swap ancestor directory to a symlink pointing at victim_parent.
+        let moved_parent = root.join("real_parent_moved");
+        fs::rename(&real_parent, &moved_parent).unwrap();
+        symlink(&victim_parent, &real_parent).unwrap();
+
+        // Anchored rollback and post-commit pruning act strictly on the held fd, never via swapped path.
+        remove_anchored_rev_dir(parent_fd.as_raw_fd(), OsStr::new("rev_0001"), rev1_dev_ino)
+            .expect("anchored rev_0001 rollback should succeed on held parent_fd");
+        let entries =
+            list_anchored_dir_entries(parent_fd.as_raw_fd()).expect("list anchored entries");
+        assert!(entries.iter().any(|n| n == "rev_0002"));
+        remove_anchored_subdir_by_name(parent_fd.as_raw_fd(), OsStr::new("rev_0002"))
+            .expect("anchored rev_0002 prune should succeed on held parent_fd");
+
+        assert!(!moved_parent.join("outputs/rev_0001").exists());
+        assert!(!moved_parent.join("outputs/rev_0002").exists());
+        assert_eq!(
+            fs::read(victim_outputs.join("rev_0001/secret.txt")).unwrap(),
+            b"keep1"
+        );
+        assert_eq!(
+            fs::read(victim_outputs.join("rev_0002/secret.txt")).unwrap(),
+            b"keep2"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

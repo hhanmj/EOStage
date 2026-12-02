@@ -3314,11 +3314,11 @@ pub(crate) mod unix_dir_io {
         Err(err)
     }
 
-    pub(super) fn is_symlink_stat(st: &libc::stat) -> bool {
+    pub(crate) fn is_symlink_stat(st: &libc::stat) -> bool {
         (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
     }
 
-    pub(super) fn is_dir_stat(st: &libc::stat) -> bool {
+    pub(crate) fn is_dir_stat(st: &libc::stat) -> bool {
         (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
     }
 
