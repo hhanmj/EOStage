@@ -4715,6 +4715,7 @@ fn move_file_noreplace_non_unix(src: &Path, dst: &Path) -> Result<(), std::io::E
 
 #[derive(Clone, Copy)]
 #[cfg(test)]
+#[allow(clippy::enum_variant_names)]
 enum BatchPublishTestFault {
     FailRestoreForEntry(usize),
     FailPhase1CheckForEntry(usize),

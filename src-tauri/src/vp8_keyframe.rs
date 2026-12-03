@@ -548,15 +548,15 @@ pub(crate) fn validate_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u
                 let y_mode = dec0.read_tree(&VP8_KF_YMODE_TREE, &VP8_KF_YMODE_PROBS)?;
                 if y_mode == 4 {
                     // B_PRED: read 16 4x4 subblock intra modes
-                    for sy in 0..4 {
+                    for left_mode in &mut left_b_modes {
                         for sx in 0..4 {
                             let above = above_b_modes[c * 4 + sx];
-                            let left = left_b_modes[sy];
+                            let left = *left_mode;
                             let bmode = dec0
                                 .read_tree(&VP8_BMODE_TREE, &VP8_KF_BMODE_PROBS[above][left])?
                                 as usize;
                             above_b_modes[c * 4 + sx] = bmode;
-                            left_b_modes[sy] = bmode;
+                            *left_mode = bmode;
                         }
                     }
                 } else {
@@ -606,12 +606,12 @@ pub(crate) fn validate_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u
                     3usize
                 };
                 let y_first = if y_type == 0 { 1usize } else { 0usize };
-                for sy in 0..4 {
-                    for sx in 0..4 {
-                        let ctx = usize::from(above_nz[c][sx] + left_nz[sy]);
+                for left_y in left_nz.iter_mut().take(4) {
+                    for above_x in above_nz[c].iter_mut().take(4) {
+                        let ctx = usize::from(*above_x + *left_y);
                         let nz = decode_block_tokens(dec_tok, &coeff_probs[y_type], y_first, ctx)?;
-                        above_nz[c][sx] = nz;
-                        left_nz[sy] = nz;
+                        *above_x = nz;
+                        *left_y = nz;
                     }
                 }
                 for plane_off in [4usize, 6usize] {

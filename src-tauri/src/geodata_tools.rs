@@ -5205,8 +5205,8 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return None;
         }
         let mut cl_code_lengths = [0u8; 19];
-        for idx in 0..num_code_len_codes {
-            cl_code_lengths[CODE_LEN_ORDER[idx]] = br.read_bits(3)? as u8;
+        for &order_idx in CODE_LEN_ORDER.iter().take(num_code_len_codes) {
+            cl_code_lengths[order_idx] = br.read_bits(3)? as u8;
         }
         let cl_table = build_huff_table(&cl_code_lengths)?;
         let use_length = br.read_bits(1)?;

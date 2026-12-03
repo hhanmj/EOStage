@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::fs;
 use std::path::{Component, Path};
 
