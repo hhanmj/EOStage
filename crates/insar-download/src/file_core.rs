@@ -1116,21 +1116,12 @@ pub fn is_slow_target_volume(destination: &Path) -> bool {
         return true;
     }
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("/mnt/")
+    let is_mount_prefix = lower.starts_with("/mnt/")
         || lower.starts_with("/media/")
         || lower.starts_with("/net/")
         || lower.starts_with("/smb/")
-        || lower.starts_with("/cifs/")
-    {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if lower.starts_with("/volumes/") {
-            return true;
-        }
-    }
-    false
+        || lower.starts_with("/cifs/");
+    is_mount_prefix || (cfg!(target_os = "macos") && lower.starts_with("/volumes/"))
 }
 
 /// Sequentially copies the verified `.part` under `staged_destination` into `final_destination`'s

@@ -1500,10 +1500,7 @@ pub fn is_plugin_active(app_data_dir: Option<&Path>, plugin_id: &str) -> bool {
     let Some(declared_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
-    if declared_id.is_empty() || declared_id != trimmed_id {
-        return false;
-    }
-    true
+    !declared_id.is_empty() && declared_id == trimmed_id
 }
 
 pub fn is_gee_plugin_active(app_data_dir: Option<&Path>) -> bool {
