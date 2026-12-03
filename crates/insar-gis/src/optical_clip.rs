@@ -3325,8 +3325,7 @@ pub(crate) fn execute_optical_derived_with_disk_override(
             if single_native_fast {
                 let ps = &prepared_scenes[0];
                 let mut valid_in_band0 = 0usize;
-                for b_pos in 0..band_count {
-                    let ob = &ps.bands[b_pos];
+                for (b_pos, ob) in ps.bands.iter().enumerate().take(band_count) {
                     let col_off = ((out_gt[0] - ob.header.geotransform[0])
                         / ob.header.geotransform[1])
                         .round() as i32;
@@ -3422,8 +3421,7 @@ pub(crate) fn execute_optical_derived_with_disk_override(
                     }
                 }
                 let mut valid_in_band0 = 0usize;
-                for b_pos in 0..band_count {
-                    let ob = &ps.bands[b_pos];
+                for (b_pos, ob) in ps.bands.iter().enumerate().take(band_count) {
                     let col_off = ((out_gt[0] - ob.header.geotransform[0])
                         / ob.header.geotransform[1])
                         .round() as i32;

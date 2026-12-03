@@ -2367,8 +2367,7 @@ fn run_scaled_scenario(scenario: &str, candidate: &Candidate) -> Result<Value, S
         ),
         "multi_origin_mixed_rate" => {
             let mut specs = Vec::new();
-            for origin in 0..4 {
-                let delay = [12, 14, 16, 20][origin];
+            for (origin, delay) in [12, 14, 16, 20].into_iter().enumerate() {
                 specs.push(scaled_spec(
                     origin,
                     80 + origin as u8 * 2,

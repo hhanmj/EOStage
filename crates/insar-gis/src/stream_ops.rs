@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::{c_char, c_int, c_short, c_uint, c_void};
 #[cfg(unix)]
@@ -4026,6 +4028,7 @@ impl NonUnixDirPublishLockGuard {
                 }
                 let file = fs::OpenOptions::new()
                     .create(true)
+                    .truncate(false)
                     .read(true)
                     .write(true)
                     .open(&lock_path)

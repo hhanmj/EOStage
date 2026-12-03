@@ -8023,8 +8023,8 @@ fn hex_to_oid20(hex: &str) -> Result<[u8; 20], String> {
         return Err(format!("GIT_WIRE_INVALID_OID_HEX: {trimmed}"));
     }
     let mut out = [0u8; 20];
-    for i in 0..20 {
-        out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
             .map_err(|_| format!("GIT_WIRE_INVALID_OID_HEX: {trimmed}"))?;
     }
     Ok(out)

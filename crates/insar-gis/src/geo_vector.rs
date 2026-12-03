@@ -1077,7 +1077,11 @@ fn acquire_geo_vector_job_lock(job_dir: &Path) -> Result<GeoVectorJobLockGuard, 
     };
     let in_process_guard = per_job_mtx.lock().unwrap_or_else(|e| e.into_inner());
     let mut lock_opts = OpenOptions::new();
-    lock_opts.create(true).read(true).write(true);
+    lock_opts
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3177,8 +3181,6 @@ pub fn prepare_geo_vector_job(
             }
         };
         #[cfg(not(unix))]
-        let mut stage_path_fallback: Option<PathBuf> = None;
-        #[cfg(not(unix))]
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -3376,7 +3378,6 @@ pub fn prepare_geo_vector_job(
                             format!("无法创建瓦片暂存目录: {e}"),
                         ));
                     }
-                    stage_path_fallback = Some(rev_stage_dir.clone());
                 }
                 if let Err(err) = (|| -> Result<(), NativeGisError> {
                     #[cfg(unix)]
@@ -3445,7 +3446,7 @@ pub fn prepare_geo_vector_job(
                     #[cfg(unix)]
                     rollback_prepare(&prepare_ctx);
                     #[cfg(not(unix))]
-                    rollback_prepare(stage_path_fallback.as_deref());
+                    rollback_prepare(Some(&rev_stage_dir));
                     return Err(err);
                 }
                 #[cfg(not(unix))]

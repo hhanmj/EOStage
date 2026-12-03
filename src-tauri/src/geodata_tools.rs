@@ -1825,6 +1825,7 @@ impl XyzRegistryFileLock {
                 .map_err(|e| format!("XYZ_REC_LOCK: CREATE_PARENT_FAILED: {e}"))?;
             let file = fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&lock_path)
@@ -42066,9 +42067,9 @@ files = [\n\
         let gcj_box = box_wgs84_to_gcj02(wgs_box);
         assert!((gcj_box[0] - wgs_box[0]).abs() > 0.003);
         let inv_box = box_gcj02_to_wgs84(gcj_box);
-        for i in 0..4 {
+        for (i, (&inv, &wgs)) in inv_box.iter().zip(&wgs_box).enumerate() {
             assert!(
-                (inv_box[i] - wgs_box[i]).abs() < 1e-4,
+                (inv - wgs).abs() < 1e-4,
                 "box roundtrip mismatch at idx {i}: {:?} vs {:?}",
                 inv_box,
                 wgs_box

@@ -1381,33 +1381,30 @@ pub fn default_user_runtime_root() -> std::path::PathBuf {
             std::env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
-        })
-        .or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .map(|home| home.join("Library").join("Application Support"))
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                std::env::var_os("XDG_DATA_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .filter(|v| !v.is_empty())
-                            .map(std::path::PathBuf::from)
-                            .map(|home| home.join(".local").join("share"))
-                    })
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
-        .unwrap_or_else(std::env::temp_dir);
+        });
+    #[cfg(unix)]
+    let base = base.or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join("Library").join("Application Support"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .map(|home| home.join(".local").join("share"))
+                })
+        }
+    });
+    let base = base.unwrap_or_else(std::env::temp_dir);
     base.join("EOStage")
 }
 
