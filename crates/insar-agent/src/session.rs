@@ -3678,7 +3678,7 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                             | "band_math"
                     );
                     let has_clip_geojson = args.get("clip_geojson").is_some_and(|v| {
-                        !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+                        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
                     });
                     if has_sources && op_supported && has_clip_geojson {
                         return Some(json!({
@@ -3921,7 +3921,7 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                         .or_else(|| low.strip_prefix("hour:"))
                     {
                         let hr = hr_raw.trim().parse::<u32>().ok();
-                        if !hr.is_some_and(|h| h <= 23) {
+                        if hr.is_none_or(|h| h > 23) {
                             return Some(json!({
                                 "ok": false,
                                 "tool_id": tool_id,
@@ -4091,18 +4091,12 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                         let sy = if sy_s.trim().is_empty() {
                             None
                         } else {
-                            match parse_clcd_date_or_year(sy_s) {
-                                Ok(y) => Some(y),
-                                Err(_) => None,
-                            }
+                            parse_clcd_date_or_year(sy_s).ok()
                         };
                         let ey = if ey_s.trim().is_empty() {
                             None
                         } else {
-                            match parse_clcd_date_or_year(ey_s) {
-                                Ok(y) => Some(y),
-                                Err(_) => None,
-                            }
+                            parse_clcd_date_or_year(ey_s).ok()
                         };
                         if !matches!((sy, ey), (Some(a), Some(b)) if a <= b) {
                             return Some(json!({

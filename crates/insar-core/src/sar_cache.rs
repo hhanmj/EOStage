@@ -485,10 +485,9 @@ fn parse_sar_bound(raw: Option<&str>, is_end: bool) -> Result<Option<DateTime<Ut
         .map_err(|_| ())
 }
 
-fn parse_sar_window(
-    start: Option<&str>,
-    end: Option<&str>,
-) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>), ()> {
+type SarTimeWindow = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
+fn parse_sar_window(start: Option<&str>, end: Option<&str>) -> Result<SarTimeWindow, ()> {
     let start = parse_sar_bound(start, false)?;
     let end = parse_sar_bound(end, true)?;
     if let (Some(s), Some(e)) = (start, end) {
@@ -499,10 +498,7 @@ fn parse_sar_window(
     Ok((start, end))
 }
 
-fn sar_windows_cover(
-    cached: (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
-    requested: (Option<DateTime<Utc>>, Option<DateTime<Utc>>),
-) -> bool {
+fn sar_windows_cover(cached: SarTimeWindow, requested: SarTimeWindow) -> bool {
     let start_ok = match (cached.0, requested.0) {
         (None, _) => true,
         (Some(_), None) => false,
@@ -2067,6 +2063,7 @@ mod superset_cache_tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sar_item(
         id: &str,
         acquired: &str,

@@ -4049,6 +4049,7 @@ fn normalize_external_dedup_path(raw: &std::path::Path) -> std::path::PathBuf {
 }
 
 impl TaskStore {
+    #[allow(clippy::too_many_arguments)]
     pub fn record_completed_external_download_task_atomic(
         &mut self,
         provider_id: &str,

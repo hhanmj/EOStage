@@ -10370,6 +10370,7 @@ impl ApplicationService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_reused_sar_cache_batch<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,

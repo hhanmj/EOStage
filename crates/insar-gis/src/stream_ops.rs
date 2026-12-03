@@ -4050,7 +4050,7 @@ impl NonUnixDirPublishLockGuard {
                 let mut ov: Overlapped = unsafe { std::mem::zeroed() };
                 let ok = unsafe {
                     LockFileEx(
-                        file.as_raw_handle() as *mut c_void,
+                        file.as_raw_handle(),
                         LOCKFILE_EXCLUSIVE_LOCK,
                         0,
                         1,
@@ -4117,7 +4117,7 @@ impl Drop for NonUnixDirPublishLockGuard {
                 let mut ov: Overlapped = unsafe { std::mem::zeroed() };
                 unsafe {
                     let _ = UnlockFileEx(
-                        file.as_raw_handle() as *mut c_void,
+                        file.as_raw_handle(),
                         0,
                         1,
                         0,
@@ -4429,7 +4429,7 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -4609,7 +4609,7 @@ fn read_non_unix_file_id(f: &fs::File) -> Result<NonUnixFileId, std::io::Error> 
             ) -> i32;
         }
         let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
-        let rc = unsafe { GetFileInformationByHandle(f.as_raw_handle() as *mut c_void, &mut info) };
+        let rc = unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) };
         if rc == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -4688,9 +4688,10 @@ fn move_file_noreplace_non_unix(src: &Path, dst: &Path) -> Result<(), std::io::E
         // Omit MOVEFILE_REPLACE_EXISTING so MoveFileExW fails atomically if `dst` exists.
         let rc = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
         if rc != 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        return Err(std::io::Error::last_os_error());
     }
     #[cfg(not(windows))]
     {
@@ -4799,9 +4800,7 @@ fn rollback_batch_after_error(
         let still_owns_committed = {
             let pe = &pinned_entries[c_idx];
             let stat_matches = match unix_dir_io::fstatat_nofollow(pe.dst_fd, &pe.dst_name) {
-                Ok(Some(cur_st)) => {
-                    (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
-                }
+                Ok(Some(cur_st)) => (cur_st.st_dev as u64, cur_st.st_ino) == (ce.dev, ce.ino),
                 _ => false,
             };
             let hash_matches = unix_dir_io::hash_file_sha256(&mut ce.file)
@@ -4842,9 +4841,7 @@ fn rollback_batch_after_error(
                 {
                     let probe_stat_matches =
                         match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                            Ok(Some(st)) => {
-                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                            }
+                            Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                             _ => false,
                         };
                     let probe_matches = probe_stat_matches
@@ -4936,9 +4933,7 @@ fn rollback_batch_after_error(
                 {
                     let probe_stat_matches =
                         match unix_dir_io::fstatat_nofollow(stage_fd, &probe_name) {
-                            Ok(Some(st)) => {
-                                (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                            }
+                            Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                             _ => false,
                         };
                     let probe_matches = probe_stat_matches
@@ -5342,7 +5337,7 @@ fn publish_file_batch_atomically_impl(
                     unix_dir_io::fstatat_nofollow(staging_dir.dir_fd_raw(), &bak_name_os)
                         .ok()
                         .flatten()
-                        .is_some_and(|st| (st.st_dev as u64, st.st_ino as u64) == orig_id)
+                        .is_some_and(|st| (st.st_dev as u64, st.st_ino) == orig_id)
                 }
                 #[cfg(not(unix))]
                 {
@@ -5666,6 +5661,7 @@ unsafe fn set_mosaic_band_color_interps(ops: &TileGdalOps, ds: Dataset, bands: c
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn decode_gdal_dataset_rgba(
     ops: &TileGdalOps,
     ds: Dataset,
@@ -5763,9 +5759,9 @@ unsafe fn decode_gdal_dataset_rgba(
 
     let mut bufs = vec![vec![0u8; px_len]; out_bands];
     if src_bands >= 3 {
-        for b in 0..3usize {
+        for (b, buf) in bufs.iter_mut().enumerate().take(3) {
             let sb = (ops.get_band)(ds, (b + 1) as c_int);
-            if sb.is_null() || !read_band_into(sb, &mut bufs[b]) {
+            if sb.is_null() || !read_band_into(sb, buf) {
                 return None;
             }
         }
@@ -6772,14 +6768,15 @@ pub(crate) fn stitch_xyz_tiles_to_geotiff_anchored_with_quota_and_clip_crs(
 
         let mut jpeg_alpha_flattened = false;
         let mut cog_vsi_c_opt: Option<CString> = None;
-        let mut extra_vsi_info: Option<(
+        type ExtraVsiExportInfo = (
             &'static str,
             CString,
             Option<(CString, CString)>,
             PathBuf,
             Option<&'static str>,
             String,
-        )> = None;
+        );
+        let mut extra_vsi_info: Option<ExtraVsiExportInfo> = None;
 
         if let Some(cog_drv) = cog_driver {
             let create_copy = *runtime.gdal_symbol::<GdalCreateCopy>(b"GDALCreateCopy\0")?;
@@ -8351,7 +8348,7 @@ pub(crate) fn transcode_xyz_tile_to_png_bytes(
 
         let mut out_len: u64 = 0;
         let ptr = vsi_get_mem_buf(out_vsi_guard.vsi_c.as_ptr(), &mut out_len, 0);
-        if ptr.is_null() || out_len < 8 || out_len > MAX_VERIFY_TILE_BYTES {
+        if ptr.is_null() || !(8..=MAX_VERIFY_TILE_BYTES).contains(&out_len) {
             return Err(error(
                 NativeGisErrorCode::DemReprojectionFailed,
                 "PNG 转码输出缓冲区无效或超出限制",
@@ -8590,6 +8587,7 @@ pub(crate) fn composite_xyz_tile_overlay_bytes(
         let mem_ds_guard = GdalDatasetGuard::new(mem_ds, close);
         let npx = 256usize * 256usize;
         let mut planes = [vec![0u8; npx], vec![0u8; npx], vec![0u8; npx]];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..npx {
             let off = i * 4;
             planes[0][i] = out_rgba[off];
@@ -8841,6 +8839,7 @@ pub(crate) fn decode_xyz_tile_rgba_bytes_reserved(
         })?;
         let n_px = (w as usize) * (h as usize);
         let mut rgba = Vec::with_capacity(n_px * 4);
+        #[allow(clippy::needless_range_loop)]
         for i in 0..n_px {
             rgba.push(decoded[0][i]);
             rgba.push(decoded[1][i]);
@@ -10997,10 +10996,7 @@ mod tests {
         // C. crop_and_upsample_subtile on paletted+tRNS & RGBA preserves colors, alpha & does not delete tile_path!
         let sub_pal = dir.join("sub_pal.png");
         fs::copy(&tile_pal, &sub_pal).unwrap();
-        assert_eq!(
-            crop_and_upsample_subtile(&runtime, &sub_pal, 1, 1, 1).expect("crop paletted tile"),
-            true
-        );
+        assert!(crop_and_upsample_subtile(&runtime, &sub_pal, 1, 1, 1).expect("crop paletted tile"));
         assert!(
             sub_pal.is_file(),
             "crop_and_upsample_subtile must preserve output file"
@@ -11018,10 +11014,7 @@ mod tests {
 
         let sub_rgba = dir.join("sub_rgba.png");
         fs::copy(&tile_rgba, &sub_rgba).unwrap();
-        assert_eq!(
-            crop_and_upsample_subtile(&runtime, &sub_rgba, 0, 0, 1).expect("crop rgba tile"),
-            true
-        );
+        assert!(crop_and_upsample_subtile(&runtime, &sub_rgba, 0, 0, 1).expect("crop rgba tile"));
         assert!(sub_rgba.is_file());
         let (srb, _, sr_bufs) = read_rgba_band_pixels(&sub_rgba);
         assert_eq!(srb, 4);
@@ -11238,10 +11231,7 @@ mod tests {
         );
 
         // J. Codex R4 Major 1: GDAL verify_xyz_tile_decodable accepts valid PNG & rejects filter-byte-5 PNG
-        assert_eq!(
-            verify_xyz_tile_decodable(&runtime, &tile_rgba).expect("verify valid RGBA"),
-            true
-        );
+        assert!(verify_xyz_tile_decodable(&runtime, &tile_rgba).expect("verify valid RGBA"));
         let mut raw_bad_scanline = Vec::new();
         {
             use flate2::write::ZlibEncoder;
@@ -11273,11 +11263,8 @@ mod tests {
         }
         let bad_scanline_path = col_dir.join("filter5_bad.png");
         fs::write(&bad_scanline_path, &raw_bad_scanline).unwrap();
-        assert_eq!(
-            verify_xyz_tile_decodable(&runtime, &bad_scanline_path)
-                .expect("verify filter-byte-5 PNG"),
-            false
-        );
+        assert!(!verify_xyz_tile_decodable(&runtime, &bad_scanline_path)
+            .expect("verify filter-byte-5 PNG"));
 
         #[cfg(unix)]
         {
@@ -11337,10 +11324,9 @@ mod tests {
             unsafe {
                 configure_gdal_runtime_for_source(&runtime, true).expect("set remote retry=3");
             }
-            assert_eq!(
-                verify_xyz_tile_decodable(&runtime, &warn_jpg)
+            assert!(
+                !verify_xyz_tile_decodable(&runtime, &warn_jpg)
                     .expect("verify warn_jpg in tile mode"),
-                false,
                 "strict thread-local tile mode must reject JPEG triggering libjpeg warning"
             );
             unsafe {
@@ -11416,11 +11402,8 @@ mod tests {
                 let fifo_c = CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
                 let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
                 assert_eq!(rc, 0, "mkfifo must succeed in test dir");
-                assert_eq!(
-                    verify_xyz_tile_decodable(&runtime, &fifo_path)
-                        .expect("verify FIFO must reject without blocking"),
-                    false
-                );
+                assert!(!verify_xyz_tile_decodable(&runtime, &fifo_path)
+                    .expect("verify FIFO must reject without blocking"));
                 assert_eq!(fast_tile_has_alpha_probe(&fifo_path), None);
                 let fifo_stitch_err = stitch_xyz_tiles_to_geotiff(
                     &runtime,

@@ -381,6 +381,7 @@ const VP8_KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
     ],
 ];
 
+#[allow(clippy::needless_range_loop)]
 pub(crate) fn validate_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u32)> {
     let mut dims: Option<(u32, u32)> = None;
     let mut inner = || -> Option<()> {
@@ -517,8 +518,8 @@ pub(crate) fn validate_vp8_keyframe_dimensions(payload: &[u8]) -> Option<(u32, u
             None
         };
 
-        let mb_cols = (usize::from(w) + 15) / 16;
-        let mb_rows = (usize::from(h) + 15) / 16;
+        let mb_cols = usize::from(w).div_ceil(16);
+        let mb_rows = usize::from(h).div_ceil(16);
         let mut above_b_modes = vec![0usize; mb_cols * 4];
         let mut mb_rows_info: Vec<(u8, bool)> = Vec::with_capacity(mb_cols * mb_rows);
 

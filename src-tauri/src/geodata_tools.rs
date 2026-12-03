@@ -1132,9 +1132,7 @@ fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len()
-            && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase())
-        {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -3824,15 +3822,14 @@ impl TiandituTokenPool {
     }
 }
 
+pub(crate) type ValidatedCustomTileHeaders = (
+    Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    Vec<String>,
+);
+
 pub(crate) fn validate_custom_tile_headers(
     raw: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<
-    (
-        Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-        Vec<String>,
-    ),
-    String,
-> {
+) -> Result<ValidatedCustomTileHeaders, String> {
     let Some(map) = raw else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -4055,7 +4052,7 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
             if !saw_ihdr || saw_plte || saw_idat || matches!(color_type, 0 | 4) {
                 return false;
             }
-            if chunk_len < 3 || chunk_len > 768 || chunk_len % 3 != 0 {
+            if !(3..=768).contains(&chunk_len) || !chunk_len.is_multiple_of(3) {
                 return false;
             }
             if color_type == 3 && (chunk_len / 3) > (1usize << bit_depth) {
@@ -4408,9 +4405,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             self.bit_buf = 0;
             self.bit_cnt = 0;
             while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
-                let Some(&m) = self.data.get(self.pos + 1) else {
-                    return None;
-                };
+                let &m = self.data.get(self.pos + 1)?;
                 if m == 0xFF {
                     self.pos += 1;
                     continue;
@@ -4504,7 +4499,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
         ) {
             return false;
         }
-        let is_sof = matches!(marker, 0xC0 | 0xC1 | 0xC2);
+        let is_sof = matches!(marker, 0xC0..=0xC2);
         if marker == 0xDB {
             let mut off = i + 4;
             if off >= next_i {
@@ -4659,10 +4654,10 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 if !quant_defined[usize::from(sof_comps[comp_idx].tq)] {
                     return false;
                 }
-                if sof_marker != 0xC2 || (ss == 0 && ah == 0) {
-                    if dc_tables[usize::from(td)].is_none() {
-                        return false;
-                    }
+                if (sof_marker != 0xC2 || (ss == 0 && ah == 0))
+                    && dc_tables[usize::from(td)].is_none()
+                {
+                    return false;
                 }
                 if (sof_marker != 0xC2 || ss > 0) && ac_tables[usize::from(ta)].is_none() {
                     return false;
@@ -4672,8 +4667,14 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                     if ss > 0 && prog_coef_bits[comp_idx][0] < 0 {
                         return false;
                     }
-                    for coef_idx in usize::from(ss)..=usize::from(se) {
-                        let expected_bit = prog_coef_bits[comp_idx][coef_idx];
+                    for (coef_idx, slot) in prog_coef_bits[comp_idx]
+                        .iter_mut()
+                        .enumerate()
+                        .take(usize::from(se) + 1)
+                        .skip(usize::from(ss))
+                    {
+                        let _ = coef_idx;
+                        let expected_bit = *slot;
                         if ah == 0 {
                             if expected_bit != -1 {
                                 return false;
@@ -4681,7 +4682,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                         } else if expected_bit != (ah as i8) || al + 1 != ah {
                             return false;
                         }
-                        prog_coef_bits[comp_idx][coef_idx] = al as i8;
+                        *slot = al as i8;
                     }
                 }
                 scan_comps.push((comp_idx, td, ta));
@@ -5098,7 +5099,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return false;
         }
         if nonzero_syms == 1 {
-            return code_lengths.iter().any(|&l| l == 1) || kraft_sum == (1 << 15);
+            return code_lengths.contains(&1) || kraft_sum == (1 << 15);
         }
         kraft_sum == (1 << 15)
     }
@@ -5494,7 +5495,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             if !(1..=11).contains(&cache_bits) {
                 return None;
             }
-            (cache_bits as u32, 1usize << cache_bits)
+            (cache_bits, 1usize << cache_bits)
         } else {
             (0u32, 0usize)
         };
@@ -6259,7 +6260,7 @@ pub(crate) fn inspect_xyz_tile_header(bytes: &[u8]) -> XyzTileHeaderInfo {
                 detected_ext: Some("webp"),
             };
         }
-        if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && &bytes[23..26] == [0x9D, 0x01, 0x2A] {
+        if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && bytes[23..26] == [0x9D, 0x01, 0x2A] {
             let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF).max(1);
             let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF).max(1);
             return XyzTileHeaderInfo {
@@ -6485,7 +6486,7 @@ fn fetch_xyz_tile_bytes(
 
 fn hash_update_len_prefixed(h: &mut sha2::Sha256, bytes: &[u8]) {
     use sha2::Digest;
-    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
 
@@ -6508,7 +6509,7 @@ fn xyz_canonical_source_tag(
             })
             .unwrap_or_default();
         hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        h.update(&(hdr_pairs.len() as u64).to_le_bytes());
+        h.update((hdr_pairs.len() as u64).to_le_bytes());
         for (k, v) in hdr_pairs {
             hash_update_len_prefixed(&mut h, k.as_bytes());
             hash_update_len_prefixed(&mut h, &v);
@@ -6543,26 +6544,26 @@ fn xyz_variant_tag(
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     hash_update_len_prefixed(&mut h, canonical_source_tag.as_bytes());
-    h.update(&(zooms.len() as u64).to_le_bytes());
+    h.update((zooms.len() as u64).to_le_bytes());
     for &z in zooms {
-        h.update(&z.to_le_bytes());
+        h.update(z.to_le_bytes());
     }
     hash_update_len_prefixed(&mut h, export_format.as_bytes());
     for coord in norm_bbox {
-        h.update(&coord.to_bits().to_le_bytes());
+        h.update(coord.to_bits().to_le_bytes());
     }
-    h.update(&[
+    h.update([
         u8::from(clip_to_aoi),
         u8::from(stitch_mosaic),
         u8::from(build_pyramids),
         u8::from(is_gcj02),
     ]);
-    h.update(&(aoi_rings.len() as u64).to_le_bytes());
+    h.update((aoi_rings.len() as u64).to_le_bytes());
     for ring in aoi_rings {
-        h.update(&(ring.len() as u64).to_le_bytes());
+        h.update((ring.len() as u64).to_le_bytes());
         for pt in ring {
-            h.update(&pt[0].to_bits().to_le_bytes());
-            h.update(&pt[1].to_bits().to_le_bytes());
+            h.update(pt[0].to_bits().to_le_bytes());
+            h.update(pt[1].to_bits().to_le_bytes());
         }
     }
     hash_update_len_prefixed(&mut h, output_crs.as_bytes());
@@ -9168,7 +9169,7 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -9371,7 +9372,7 @@ pub(crate) fn fstatat_dev_ino_nofollow_pub(
     name: &std::ffi::OsStr,
 ) -> std::io::Result<Option<(u64, u64)>> {
     match unix_dir_io::fstatat_nofollow(dir_fd, name)? {
-        Some(st) if unix_dir_io::is_reg_stat(&st) => Ok(Some((st.st_dev as u64, st.st_ino as u64))),
+        Some(st) if unix_dir_io::is_reg_stat(&st) => Ok(Some((st.st_dev as u64, st.st_ino))),
         _ => Ok(None),
     }
 }
@@ -9382,17 +9383,16 @@ pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
         use std::os::unix::io::AsRawFd;
         unix_dir_io::fstat_fd(file.as_raw_fd())
             .ok()
-            .map(|st| (st.st_dev as u64, st.st_ino as u64))
+            .map(|st| (st.st_dev as u64, st.st_ino))
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
         };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok != 0 && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
             Some((info.dwVolumeSerialNumber as u64, file_index))
@@ -9456,7 +9456,7 @@ fn atomic_replace_verified_file_inner(
                 Ok(Some(st)) => {
                     let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
-                    let actual_ino = st.st_ino as u64;
+                    let actual_ino = st.st_ino;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
                         let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
                         return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
@@ -9679,7 +9679,7 @@ fn atomic_replace_verified_file_inner(
                 Ok(Some(st)) => {
                     let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
-                    let actual_ino = st.st_ino as u64;
+                    let actual_ino = st.st_ino;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
                         let outcome = restore_or_unlink_on_mismatch();
                         return Err(format_inode_mismatch_err(outcome));
@@ -9725,7 +9725,6 @@ fn atomic_replace_verified_file_inner(
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
             FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -9762,8 +9761,7 @@ fn atomic_replace_verified_file_inner(
             .open(tmp)
             .map_err(|e| format!("{context_tag}: OPEN_TMP_FAILED: {e}"))?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(tmp_file.as_raw_handle() as HANDLE, &mut info) } == 0
-        {
+        if unsafe { GetFileInformationByHandle(tmp_file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
         }
         if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
@@ -9793,7 +9791,7 @@ fn atomic_replace_verified_file_inner(
         }
         let ok = unsafe {
             SetFileInformationByHandle(
-                tmp_file.as_raw_handle() as HANDLE,
+                tmp_file.as_raw_handle(),
                 FileRenameInfo,
                 buf.as_ptr() as *const core::ffi::c_void,
                 buf_bytes as u32,
@@ -9892,7 +9890,7 @@ pub(crate) fn write_bytes_exclusive_anchored_no_overwrite(
                 Ok(Some(st))
                     if unix_dir_io::is_reg_stat(&st)
                         && st.st_dev as u64 == exp_dev
-                        && st.st_ino as u64 == exp_ino => {}
+                        && st.st_ino == exp_ino => {}
                 _ => {
                     drop(file);
                     return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
@@ -10298,12 +10296,13 @@ fn move_file_noreplace_non_unix(src: &Path, dst: &Path, context_tag: &str) -> Re
             .collect();
         let rc = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
         if rc != 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(format!(
+                "{context_tag}: MOVE_NOREPLACE_FAILED: {}",
+                std::io::Error::last_os_error()
+            ))
         }
-        return Err(format!(
-            "{context_tag}: MOVE_NOREPLACE_FAILED: {}",
-            std::io::Error::last_os_error()
-        ));
     }
     #[cfg(not(windows))]
     {
@@ -10697,9 +10696,7 @@ fn publish_xyz_staged_batch_atomically(
             for mut ce in committed.into_iter().rev() {
                 let idx = ce.idx;
                 let stat_matches = match unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]) {
-                    Ok(Some(cur_st)) => {
-                        (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
-                    }
+                    Ok(Some(cur_st)) => (cur_st.st_dev as u64, cur_st.st_ino) == (ce.dev, ce.ino),
                     _ => false,
                 };
                 let still_owns_committed = stat_matches
@@ -10726,9 +10723,7 @@ fn publish_xyz_staged_batch_atomically(
                     {
                         let probe_stat_matches =
                             match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
+                                Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                                 _ => false,
                             };
                         let probe_matches = probe_stat_matches
@@ -10778,9 +10773,7 @@ fn publish_xyz_staged_batch_atomically(
                     {
                         let probe_stat_matches =
                             match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
+                                Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                                 _ => false,
                             };
                         let probe_matches = probe_stat_matches
@@ -11069,12 +11062,7 @@ fn publish_xyz_staged_batch_atomically(
                         .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))
                         .and_then(|st_opt| {
                             st_opt
-                                .map(|st| {
-                                    (
-                                        st.st_size.max(0) as u64,
-                                        (st.st_dev as u64, st.st_ino as u64),
-                                    )
-                                })
+                                .map(|st| (st.st_size.max(0) as u64, (st.st_dev as u64, st.st_ino)))
                                 .ok_or_else(|| "XYZ_COMMIT_BACKUP: BACKUP_MISSING".to_owned())
                         })
                 }
@@ -11322,6 +11310,16 @@ fn normalize_mbtiles_tile_fmt(ext: &str) -> Option<&'static str> {
     }
 }
 
+type XyzTileVrtEntry = (
+    u32,
+    u32,
+    PathBuf,
+    XyzTilePixelLayout,
+    u32,
+    u32,
+    Option<[u32; 4]>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn build_xyz_mosaic_vrt_xml(
     total_w: u32,
@@ -11331,15 +11329,7 @@ fn build_xyz_mosaic_vrt_xml(
     vrt_has_alpha: bool,
     actual_x_min: u32,
     actual_y_min: u32,
-    tile_vrt_entries: &[(
-        u32,
-        u32,
-        PathBuf,
-        XyzTilePixelLayout,
-        u32,
-        u32,
-        Option<[u32; 4]>,
-    )],
+    tile_vrt_entries: &[XyzTileVrtEntry],
     zip_tile_zoom: Option<u32>,
 ) -> String {
     let mut vrt_xml = format!(
@@ -11566,10 +11556,9 @@ where
     let expected_dev_ino = file_dev_ino(&open_file);
     #[cfg(not(unix))]
     drop(open_file);
-    atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).map_err(
-        |e| {
+    atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
             let _ = fs::remove_file(&staging_path);
-            e
         },
     )?;
     #[cfg(unix)]
@@ -11609,10 +11598,11 @@ where
     let expected_dev_ino = file_dev_ino(&open_file);
     #[cfg(not(unix))]
     drop(open_file);
-    atomic_replace_verified_file(tmp_path, dest, expected_dev_ino, context_tag).map_err(|e| {
-        let _ = fs::remove_file(tmp_path);
-        e
-    })?;
+    atomic_replace_verified_file(tmp_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
+            let _ = fs::remove_file(tmp_path);
+        },
+    )?;
     #[cfg(unix)]
     drop(open_file);
     Ok(file_len)
@@ -11674,7 +11664,6 @@ fn stream_http_to_file_verified(
 
     #[cfg(not(unix))]
     let (tmp_path_cleanup, mut file) = {
-        use std::io::Write;
         preflight_safe_output_file(out_file, context_tag)?;
         fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
         let mut tmp_path = None;
@@ -12782,7 +12771,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最小震级 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 最小震级 {v} 超出 0..10"));
                 }
                 min_mag = Some(v);
@@ -12794,7 +12783,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最大震级 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 最大震级 {v} 超出 0..10"));
                 }
                 max_mag = Some(v);
@@ -12807,7 +12796,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最大深度 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 1000.0 {
+                if !v.is_finite() || !(0.0..=1000.0).contains(&v) {
                     return Err(format!(
                         "USGS_EQ_INVALID_FILTER: 最大深度 {v} 超出 0..1000 km"
                     ));
@@ -12818,7 +12807,7 @@ fn parse_usgs_earthquake_filters(
                 .trim_start_matches('m')
                 .parse::<f64>()
             {
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 震级 {v} 超出 0..10"));
                 }
                 if min_mag.is_none() {
@@ -13833,8 +13822,7 @@ fn validate_hdf5_superblock_from_file(mut f: &mut fs::File) -> Result<u64, Strin
                 || num_msgs == 0
                 || num_msgs > 4096
                 || obj_ref_count == 0
-                || obj_hdr_bytes < 8
-                || obj_hdr_bytes > 16 * 1024 * 1024
+                || !(8..=16 * 1024 * 1024).contains(&obj_hdr_bytes)
                 || root_obj_hdr
                     .checked_add(16 + obj_hdr_bytes)
                     .is_none_or(|end| end > file_len)
@@ -14121,7 +14109,7 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
         }
     };
 
-    let numrecs = read_cnt(&mut f, &mut pos)?;
+    let numrecs = read_cnt(f, &mut pos)?;
     let numrecs_unbounded = if is_cdf5 {
         u64::MAX
     } else {
@@ -14129,8 +14117,8 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
     };
 
     // 1. dim_list
-    let dim_tag = read_u32(&mut f, &mut pos)?;
-    let dim_count = read_cnt(&mut f, &mut pos)?;
+    let dim_tag = read_u32(f, &mut pos)?;
+    let dim_count = read_cnt(f, &mut pos)?;
     let mut dim_lengths: Vec<u64> = Vec::new();
     match dim_tag {
         0 => {
@@ -14146,8 +14134,8 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
             }
             dim_lengths.reserve(dim_count as usize);
             for _ in 0..dim_count {
-                skip_padded_name(&mut f, &mut pos)?;
-                let dim_len = read_cnt(&mut f, &mut pos)?;
+                skip_padded_name(f, &mut pos)?;
+                let dim_len = read_cnt(f, &mut pos)?;
                 dim_lengths.push(dim_len);
             }
         }
@@ -14155,11 +14143,11 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
     }
 
     // 2. gatt_list
-    skip_att_list(&mut f, &mut pos)?;
+    skip_att_list(f, &mut pos)?;
 
     // 3. var_list
-    let var_tag = read_u32(&mut f, &mut pos)?;
-    let var_count = read_cnt(&mut f, &mut pos)?;
+    let var_tag = read_u32(f, &mut pos)?;
+    let var_count = read_cnt(f, &mut pos)?;
     let mut record_vars: Vec<(u64, u64)> = Vec::new();
     let mut record_slab_sum: u64 = 0;
     match var_tag {
@@ -14175,14 +14163,14 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
                 return Err("INVALID_NETCDF_STRUCTURE: NC_VARIABLE count exceeded".to_owned());
             }
             for _ in 0..var_count {
-                skip_padded_name(&mut f, &mut pos)?;
-                let ndims = read_cnt(&mut f, &mut pos)?;
+                skip_padded_name(f, &mut pos)?;
+                let ndims = read_cnt(f, &mut pos)?;
                 if ndims > 1024 {
                     return Err("INVALID_NETCDF_STRUCTURE: variable ndims too large".to_owned());
                 }
                 let mut is_record_var = false;
                 for dim_idx in 0..ndims {
-                    let dim_id = read_cnt(&mut f, &mut pos)?;
+                    let dim_id = read_cnt(f, &mut pos)?;
                     if dim_id >= dim_count {
                         return Err(
                             "INVALID_NETCDF_STRUCTURE: variable dimid exceeds dim_list".to_owned()
@@ -14192,16 +14180,16 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
                         is_record_var = true;
                     }
                 }
-                skip_att_list(&mut f, &mut pos)?;
-                let var_type = read_u32(&mut f, &mut pos)?;
+                skip_att_list(f, &mut pos)?;
+                let var_type = read_u32(f, &mut pos)?;
                 if !matches!(var_type, 1..=11) {
                     return Err("INVALID_NETCDF_STRUCTURE: invalid variable nc_type".to_owned());
                 }
-                let vsize = read_cnt(&mut f, &mut pos)?;
+                let vsize = read_cnt(f, &mut pos)?;
                 let begin = if is_64bit_off {
-                    read_u64_be(&mut f, &mut pos)?
+                    read_u64_be(f, &mut pos)?
                 } else {
-                    u64::from(read_u32(&mut f, &mut pos)?)
+                    u64::from(read_u32(f, &mut pos)?)
                 };
                 if is_record_var {
                     if numrecs > 0 && numrecs != numrecs_unbounded {
@@ -15288,8 +15276,7 @@ pub(crate) fn validate_science_artifact_open_file(
         "xml" | "eof" => validate_xml_artifact_structure_from_file(f),
         "png" => {
             const MAX_PNG_FULL_CHECK_BYTES: u64 = 64 * 1024 * 1024;
-            if file_len < 45
-                || file_len > MAX_PNG_FULL_CHECK_BYTES
+            if !(45..=MAX_PNG_FULL_CHECK_BYTES).contains(&file_len)
                 || !head.starts_with(b"\x89PNG\r\n\x1a\n")
             {
                 return Err("INVALID_PNG_ARTIFACT: invalid PNG size or signature".to_owned());
@@ -15308,8 +15295,7 @@ pub(crate) fn validate_science_artifact_open_file(
             Ok(file_len)
         }
         "jpg" | "jpeg" => {
-            if file_len < 16
-                || file_len > 64 * 1024 * 1024
+            if !(16..=64 * 1024 * 1024).contains(&file_len)
                 || head.len() < 3
                 || head[0] != 0xFF
                 || head[1] != 0xD8
@@ -15348,7 +15334,7 @@ pub(crate) fn validate_science_artifact_open_file(
         }
         "tenv3" | "txyz2" | "txt" => {
             const MAX_TEXT_SCI_BYTES: u64 = 256 * 1024 * 1024;
-            if file_len < 32 || file_len > MAX_TEXT_SCI_BYTES {
+            if !(32..=MAX_TEXT_SCI_BYTES).contains(&file_len) {
                 return Err("INVALID_TEXT_SCIENCE_ARTIFACT: size out of bounds".to_owned());
             }
             let mut raw = Vec::with_capacity(file_len as usize);
@@ -15618,7 +15604,7 @@ fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> 
         }
     }
     if let Some(len) = resp.content_length() {
-        if len < 16 || len > 2_500_000 {
+        if !(16..=2_500_000).contains(&len) {
             return None;
         }
     }
@@ -16411,6 +16397,7 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_request(
     app_data_dir: &Path,
     method: reqwest::Method,
@@ -16436,6 +16423,7 @@ fn execute_ssrf_guarded_request(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_request_with_headers(
     app_data_dir: &Path,
     method: reqwest::Method,
@@ -16508,6 +16496,7 @@ fn execute_ssrf_guarded_request_with_headers(
     Err(format!("{context_tag}_TOO_MANY_REDIRECTS"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_ssrf_guarded_get(
     app_data_dir: &Path,
     raw_url: &str,
@@ -16531,6 +16520,7 @@ pub(crate) fn execute_ssrf_guarded_get(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_get_with_headers(
     app_data_dir: &Path,
     raw_url: &str,
@@ -16581,6 +16571,7 @@ fn execute_ssrf_guarded_post_form(
         .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({raw_url}): {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_post_json(
     app_data_dir: &Path,
     raw_url: &str,
@@ -19041,7 +19032,7 @@ pub fn execute_open_geodata_query_with_progress(
                     })
                     .unwrap_or_default();
                 hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                h.update(&(hdr_pairs.len() as u64).to_le_bytes());
+                h.update((hdr_pairs.len() as u64).to_le_bytes());
                 for (k, v) in hdr_pairs {
                     hash_update_len_prefixed(&mut h, k.as_bytes());
                     hash_update_len_prefixed(&mut h, &v);
@@ -20801,15 +20792,7 @@ pub fn execute_open_geodata_query_with_progress(
             let mut all_tile_files: Vec<(u32, u32, u32, PathBuf, PathBuf, String)> =
                 Vec::with_capacity(tiles_sorted.len());
             let mut tile_files_for_stitch: Vec<(u32, u32, PathBuf)> = Vec::new();
-            let mut tile_vrt_entries: Vec<(
-                u32,
-                u32,
-                PathBuf,
-                XyzTilePixelLayout,
-                u32,
-                u32,
-                Option<[u32; 4]>,
-            )> = Vec::new();
+            let mut tile_vrt_entries: Vec<XyzTileVrtEntry> = Vec::new();
             let mut total_bytes: u64 = 0;
 
             for item in tiles_sorted {
@@ -25374,9 +25357,8 @@ pub fn execute_open_geodata_query_with_progress(
                     #[cfg(not(unix))]
                     drop(open_file);
                     atomic_replace_verified_file(&tmp_path, &final_path, expected_dev_ino, "CDSE_POD")
-                        .map_err(|e| {
+                        .inspect_err(|_e| {
                             let _ = fs::remove_file(&tmp_path);
-                            e
                         })?;
                     #[cfg(unix)]
                     drop(open_file);
@@ -26595,7 +26577,9 @@ pub fn execute_open_geodata_query_with_progress(
 
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
             let tmp_tiff = make_unique_tmp_path(&out_dir, &scoped_item_id, "tif");
-            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<(fs::File, u64), (u16, String)>, String> {
+            type GeeComputePixelsAttempt = Result<(fs::File, u64), (u16, String)>;
+            let post_compute_pixels =
+                |payload: &Value, err_tag: &str| -> Result<GeeComputePixelsAttempt, String> {
                 let r = execute_ssrf_guarded_gee_post_json(
                     app_data_dir,
                     &compute_url,
@@ -28996,7 +28980,7 @@ pub(crate) fn validate_parquet_structure_file(file: &mut fs::File) -> Result<u64
                 *pos += 1;
                 Ok(())
             }
-            4 | 5 | 6 => {
+            4..=6 => {
                 let _ = read_varint(buf, pos)?;
                 Ok(())
             }
@@ -30745,9 +30729,8 @@ fn execute_noaa_aws_weather_query(
                 expected_dev_ino,
                 &format!("NOAA_GFS ({item_id})"),
             )
-            .map_err(|e| {
+            .inspect_err(|_e| {
                 let _ = fs::remove_file(&tmp_path);
-                e
             })?;
             drop(open_grib_keepalive);
             downloaded_bytes = total_written;
@@ -36965,10 +36948,7 @@ files = [\n\
         let ter_url = build_xyz_tile_url("tianditu_terrain", "", 10, 845, 416, "my_secret");
         assert!(ter_url.contains("tianditu.gov.cn/ter_w/wmts"));
         assert!(ter_url.contains("LAYER=ter"));
-        assert_eq!(
-            redact_tile_url_secrets(&ter_url).contains("my_secret"),
-            false
-        );
+        assert!(!redact_tile_url_secrets(&ter_url).contains("my_secret"));
 
         let cta_url = build_xyz_tile_url("tianditu_terrain_label", "", 10, 845, 416, "my_secret");
         assert!(cta_url.contains("tianditu.gov.cn/cta_w/wmts"));
@@ -39946,7 +39926,7 @@ files = [\n\
                                 .next()
                                 .and_then(|s| s.parse::<u32>().ok())
                                 .unwrap_or(0);
-                            if x_val % 2 == 0 {
+                            if x_val.is_multiple_of(2) {
                                 &pal_srv
                             } else {
                                 &rgba_srv
@@ -40811,7 +40791,7 @@ files = [\n\
                             .next()
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(0);
-                        let (ctype, body): (&str, &[u8]) = if x_val % 2 == 0 {
+                        let (ctype, body): (&str, &[u8]) = if x_val.is_multiple_of(2) {
                             ("image/png", &png_tile)
                         } else {
                             ("image/jpeg", &jpg_tile)
@@ -40977,7 +40957,7 @@ files = [\n\
         let pre_existing_dir = out_dir.join("untouched_dir");
         fs::create_dir_all(&pre_existing_dir).unwrap();
         let mut no_sg: Option<XyzExportStagingGuard> = None;
-        cleanup_xyz_uncommitted_export(&mut no_sg, &[pre_existing_dir.clone()]);
+        cleanup_xyz_uncommitted_export(&mut no_sg, std::slice::from_ref(&pre_existing_dir));
         assert!(pre_existing_dir.is_dir());
 
         // 4. Phase-2 rollback must NOT unlink a file concurrently replaced by an external writer,
@@ -42441,13 +42421,12 @@ files = [\n\
         fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
             use flate2::{write::ZlibEncoder, Compression, Crc};
             use std::io::Write;
-            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            let mut row = Vec::with_capacity(1 + 256 * 4);
+            row.push(0);
             for _ in 0..256 {
-                raw_rows.push(0);
-                for _ in 0..256 {
-                    raw_rows.extend_from_slice(&[r, g, b, a]);
-                }
+                row.extend_from_slice(&[r, g, b, a]);
             }
+            let raw_rows = row.repeat(256);
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&raw_rows).unwrap();
             let idat = enc.finish().unwrap();
@@ -43003,13 +42982,12 @@ files = [\n\
 
         fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
             use flate2::{write::ZlibEncoder, Compression, Crc};
-            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            let mut row = Vec::with_capacity(1 + 256 * 4);
+            row.push(0);
             for _ in 0..256 {
-                raw_rows.push(0);
-                for _ in 0..256 {
-                    raw_rows.extend_from_slice(&[r, g, b, 255]);
-                }
+                row.extend_from_slice(&[r, g, b, 255]);
             }
+            let raw_rows = row.repeat(256);
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&raw_rows).unwrap();
             let idat = enc.finish().unwrap();
@@ -45218,7 +45196,7 @@ files = [\n\
             }
             // 1x1 pixel: green sym 0 (3 bits = 000), red/blue/alpha single=0 (0 bits)
             push_bits(&mut bits, 0, 3);
-            while bits.len() % 8 != 0 {
+            while !bits.len().is_multiple_of(8) {
                 bits.push(0);
             }
             let mut stream = vec![0x2Fu8, 0x00, 0x00, 0x00, 0x00]; // VP8L magic + 1x1, no alpha, ver 0

@@ -2060,7 +2060,7 @@ fn apply_native_rounded_window_corners(window: &tauri::WebviewWindow) {
             let preference: u32 = windows_sys::Win32::Graphics::Dwm::DWMWCP_ROUND as u32;
             let _ = unsafe {
                 windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-                    hwnd.0 as windows_sys::Win32::Foundation::HWND,
+                    hwnd.0,
                     windows_sys::Win32::Graphics::Dwm::DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                     (&preference as *const u32).cast(),
                     std::mem::size_of::<u32>() as u32,
@@ -2660,8 +2660,8 @@ fn run_desktop_with_application_service(
     let mut app = builder.build(context)?;
     #[cfg(target_os = "macos")]
     if background_test_mode {
-        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-        let _ = app.set_dock_visibility(false);
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        app.set_dock_visibility(false);
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
         }

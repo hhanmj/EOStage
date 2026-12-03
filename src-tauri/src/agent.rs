@@ -3022,7 +3022,7 @@ impl DesktopGeeAgentService {
 
                 let result = if domain == "raster" {
                     if input.get("clip_geojson").is_some_and(|v| {
-                        !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+                        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
                     }) {
                         return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                             "ok": false,
@@ -3087,7 +3087,6 @@ impl DesktopGeeAgentService {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         preserve_dtype: input.get("preserve_dtype").and_then(Value::as_bool),
-                        ..Default::default()
                     };
                     crate::geodata_tools::execute_gis_raster_process(&app_data_dir, &req)
                 } else {
@@ -3548,7 +3547,7 @@ fn validate_gis_local_process_agent_input(
             }
             if input
                 .get("clip_geojson")
-                .is_some_and(|v| !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty()))
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
             {
                 return Err(
                     "GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON: 栅格局部处理不支持 clip_geojson，请改用 crop_bbox"
@@ -3573,10 +3572,10 @@ fn validate_gis_local_process_agent_input(
                 return Err("INVALID_CROP_BBOX: 栅格 clip 操作必须提供有效的 crop_bbox".to_owned());
             }
             if op_lc == "reproject"
-                && !input
+                && input
                     .get("target_crs")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
+                    .is_none_or(|s| s.trim().is_empty())
             {
                 return Err("GIS_LOCAL_INVALID_ARGS: reproject 缺少 target_crs".to_owned());
             }

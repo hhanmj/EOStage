@@ -985,7 +985,7 @@ fn declass_entity_hash6(alias: &str, entity_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     for part in [alias.trim(), entity_id.trim()] {
-        h.update(&(part.len() as u64).to_le_bytes());
+        h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
     let digest: [u8; 32] = h.finalize().into();
@@ -997,7 +997,7 @@ fn declass_identity_hash8(alias: &str, entity_id: &str, product_code: &str) -> S
     let entity_h6 = declass_entity_hash6(alias, entity_id);
     let mut h = Sha256::new();
     for part in [alias.trim(), entity_id.trim(), product_code.trim()] {
-        h.update(&(part.len() as u64).to_le_bytes());
+        h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
     let digest: [u8; 32] = h.finalize().into();
@@ -1198,9 +1198,8 @@ fn download_declass_url_verified(
         expected_dev_ino,
         &format!("USGS_DECLASS_DOWNLOAD ({entity_id})"),
     )
-    .map_err(|e| {
+    .inspect_err(|_e| {
         let _ = fs::remove_file(&staging_path);
-        e
     })?;
     #[cfg(unix)]
     drop(open_file);
@@ -1826,9 +1825,11 @@ mod tests {
 
     #[test]
     fn parse_keyword_extracts_collections_filter_and_action() {
-        let mut req = super::super::OpenGeodataQueryRequest::default();
-        req.dataset = "usgs_declass".to_owned();
-        req.keyword = Some("1965-01-01..1972-12-31|corona2|downloadable_only|search".to_owned());
+        let mut req = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            keyword: Some("1965-01-01..1972-12-31|corona2|downloadable_only|search".to_owned()),
+            ..Default::default()
+        };
         let parsed = parse_usgs_declass_keyword(&req);
         assert_eq!(parsed.start_date.as_deref(), Some("1965-01-01"));
         assert_eq!(parsed.end_date.as_deref(), Some("1972-12-31"));
@@ -2210,10 +2211,12 @@ mod tests {
         });
 
         // 0. Invalid bbox rejects before initiating network login-token
-        let mut req_invalid_bbox = super::super::OpenGeodataQueryRequest::default();
-        req_invalid_bbox.dataset = "usgs_declass".to_owned();
-        req_invalid_bbox.bbox = Some([118.0, 31.0, 117.0, 32.0]);
-        req_invalid_bbox.keyword = Some("1960-01-01..1984-12-31|ALL|search".to_owned());
+        let req_invalid_bbox = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            bbox: Some([118.0, 31.0, 117.0, 32.0]),
+            keyword: Some("1960-01-01..1984-12-31|ALL|search".to_owned()),
+            ..Default::default()
+        };
         let bad_bbox_err = execute_usgs_declass_query_with_origin(
             &tmp_dir,
             &req_invalid_bbox,
@@ -2228,10 +2231,12 @@ mod tests {
 
         // 1. Parallel ALL search returns ascending dates, lazy browse/thumbnail URLs (0 sync browse HTTP fetches),
         // skips exists:false entries, and populates batched file_size_bytes accurately by entityId
-        let mut req_search = super::super::OpenGeodataQueryRequest::default();
-        req_search.dataset = "usgs_declass".to_owned();
-        req_search.bbox = Some([117.0, 31.5, 117.5, 32.0]);
-        req_search.keyword = Some("1960-01-01..1984-12-31|ALL|search".to_owned());
+        let mut req_search = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            bbox: Some([117.0, 31.5, 117.5, 32.0]),
+            keyword: Some("1960-01-01..1984-12-31|ALL|search".to_owned()),
+            ..Default::default()
+        };
         let search_res = execute_usgs_declass_query_with_origin(
             &tmp_dir,
             &req_search,
@@ -2293,12 +2298,14 @@ mod tests {
 
         // 3. Un-digitized scene fails closed on download with USGS_DECLASS_ORDER_REQUIRED and creates ZERO directories
         let rejected_dir = tmp_dir.join("never_created_on_reject");
-        let mut req_order_dl = super::super::OpenGeodataQueryRequest::default();
-        req_order_dl.dataset = "usgs_declass".to_owned();
-        req_order_dl.code = Some("corona2".to_owned());
-        req_order_dl.osm_tag = Some("DS1104-2130DF012".to_owned());
-        req_order_dl.keyword = Some("download".to_owned());
-        req_order_dl.output_path = Some(rejected_dir.to_string_lossy().to_string());
+        let req_order_dl = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            code: Some("corona2".to_owned()),
+            osm_tag: Some("DS1104-2130DF012".to_owned()),
+            keyword: Some("download".to_owned()),
+            output_path: Some(rejected_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
         let order_err = execute_usgs_declass_query_with_origin(
             &tmp_dir,
             &req_order_dl,
@@ -2341,12 +2348,14 @@ mod tests {
         .is_err());
 
         // 4. Digitized scene prepares -> retrieves -> redirects -> verifies gzip -> never leaks X-Auth-Token
-        let mut req_dl = super::super::OpenGeodataQueryRequest::default();
-        req_dl.dataset = "usgs_declass".to_owned();
-        req_dl.code = Some("corona2".to_owned());
-        req_dl.osm_tag = Some("DS1025-103310F035".to_owned());
-        req_dl.keyword = Some("download".to_owned());
-        req_dl.output_path = Some(tmp_dir.to_string_lossy().to_string());
+        let req_dl = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            code: Some("corona2".to_owned()),
+            osm_tag: Some("DS1025-103310F035".to_owned()),
+            keyword: Some("download".to_owned()),
+            output_path: Some(tmp_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
         let dl_res = execute_usgs_declass_query_with_origin(
             &tmp_dir,
             &req_dl,
@@ -2380,10 +2389,12 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).expect("create live scratch dir");
 
-        let mut req_all = super::super::OpenGeodataQueryRequest::default();
-        req_all.dataset = "usgs_declass".to_owned();
-        req_all.bbox = Some([116.1, 39.7, 116.7, 40.1]);
-        req_all.keyword = Some("1960-01-01..1984-12-31|ALL|search".to_owned());
+        let req_all = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            bbox: Some([116.1, 39.7, 116.7, 40.1]),
+            keyword: Some("1960-01-01..1984-12-31|ALL|search".to_owned()),
+            ..Default::default()
+        };
 
         let res_all = execute_usgs_declass_query(&base_dir, &req_all)
             .expect("live USGS declass ALL search should succeed");
@@ -2460,12 +2471,14 @@ mod tests {
 
         // If any Film · Paid scene exists, verify download fails closed with USGS_DECLASS_ORDER_REQUIRED
         if let Some(paid) = paid_items.first() {
-            let mut req_paid_dl = super::super::OpenGeodataQueryRequest::default();
-            req_paid_dl.dataset = "usgs_declass".to_owned();
-            req_paid_dl.code = paid["dataset_alias"].as_str().map(str::to_owned);
-            req_paid_dl.osm_tag = paid["entity_id"].as_str().map(str::to_owned);
-            req_paid_dl.keyword = Some("download".to_owned());
-            req_paid_dl.output_path = Some(base_dir.to_string_lossy().to_string());
+            let req_paid_dl = super::super::OpenGeodataQueryRequest {
+                dataset: "usgs_declass".to_owned(),
+                code: paid["dataset_alias"].as_str().map(str::to_owned),
+                osm_tag: paid["entity_id"].as_str().map(str::to_owned),
+                keyword: Some("download".to_owned()),
+                output_path: Some(base_dir.to_string_lossy().to_string()),
+                ..Default::default()
+            };
             let err = execute_usgs_declass_query(&base_dir, &req_paid_dl).unwrap_err();
             assert!(
                 err.starts_with("USGS_DECLASS_ORDER_REQUIRED:")
@@ -2483,12 +2496,14 @@ mod tests {
             .expect("expected at least one Digital · Free KeyHole scene to verify download");
         let target_id = free_pick["entity_id"].as_str().expect("entity_id");
         let target_alias = free_pick["dataset_alias"].as_str().expect("dataset_alias");
-        let mut req_dl = super::super::OpenGeodataQueryRequest::default();
-        req_dl.dataset = "usgs_declass".to_owned();
-        req_dl.code = Some(target_alias.to_owned());
-        req_dl.osm_tag = Some(target_id.to_owned());
-        req_dl.keyword = Some("download".to_owned());
-        req_dl.output_path = Some(base_dir.to_string_lossy().to_string());
+        let req_dl = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            code: Some(target_alias.to_owned()),
+            osm_tag: Some(target_id.to_owned()),
+            keyword: Some("download".to_owned()),
+            output_path: Some(base_dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
 
         let dl_res = execute_usgs_declass_query(&base_dir, &req_dl)
             .expect("live Digital · Free scene download should succeed");
@@ -2514,10 +2529,12 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).expect("create live scratch dir");
 
-        let mut req_hefei = super::super::OpenGeodataQueryRequest::default();
-        req_hefei.dataset = "usgs_declass".to_owned();
-        req_hefei.bbox = Some([116.7, 31.4, 117.9, 32.5]);
-        req_hefei.keyword = Some("1960-01-01..1984-12-31|ALL|downloadable_only|search".to_owned());
+        let req_hefei = super::super::OpenGeodataQueryRequest {
+            dataset: "usgs_declass".to_owned(),
+            bbox: Some([116.7, 31.4, 117.9, 32.5]),
+            keyword: Some("1960-01-01..1984-12-31|ALL|downloadable_only|search".to_owned()),
+            ..Default::default()
+        };
 
         let started = std::time::Instant::now();
         let res = execute_usgs_declass_query(&base_dir, &req_hefei)
