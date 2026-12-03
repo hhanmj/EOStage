@@ -142,7 +142,7 @@ pub(crate) fn bhoonidhi_credential_revision() -> u64 {
 fn mark_bhoonidhi_credential_revision() -> Result<(), DesktopCredentialError> {
     bhoonidhi_credential_mutation_state()
         .revision
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
             revision.checked_add(1)
         })
         .map(|_| ())
@@ -391,8 +391,10 @@ mod chunked_secret {
     pub fn decode_password_bytes(bytes: &[u8]) -> Result<String, DesktopCredentialError> {
         if bytes.len().is_multiple_of(2) {
             let units = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
                 .collect::<Vec<_>>();
             if let Ok(value) = String::from_utf16(&units) {
                 return Ok(value

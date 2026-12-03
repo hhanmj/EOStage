@@ -898,7 +898,7 @@ impl Read for ZeroizingReader {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write};
+    use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};

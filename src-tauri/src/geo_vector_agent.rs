@@ -545,7 +545,7 @@ fn tiff_file_has_georef_tags(path: &Path) -> Result<bool, String> {
                 if ifd_off + 2 + need as u64 <= file_len {
                     let mut entries = vec![0u8; need];
                     if f.read_exact(&mut entries).is_ok() {
-                        for c in entries.chunks_exact(12) {
+                        for c in entries.as_chunks::<12>().0 {
                             let tag = r_u16(&c[0..2]);
                             if tag == 34735 {
                                 has_geokey = true;
@@ -569,7 +569,7 @@ fn tiff_file_has_georef_tags(path: &Path) -> Result<bool, String> {
                 if ifd_off + 8 + need as u64 <= file_len {
                     let mut entries = vec![0u8; need];
                     if f.read_exact(&mut entries).is_ok() {
-                        for c in entries.chunks_exact(20) {
+                        for c in entries.as_chunks::<20>().0 {
                             let tag = r_u16(&c[0..2]);
                             if tag == 34735 {
                                 has_geokey = true;
@@ -856,7 +856,7 @@ fn inspect_tiff_samples_per_pixel(
                     if ifd_off + 2 + need as u64 <= file_len {
                         let mut entries = vec![0u8; need];
                         if f.read_exact(&mut entries).is_ok() {
-                            for chunk in entries.chunks_exact(12) {
+                            for chunk in entries.as_chunks::<12>().0 {
                                 let tag = r_u16(&chunk[0..2]);
                                 if tag == 0x0115 {
                                     let ftype = r_u16(&chunk[2..4]);
@@ -891,7 +891,7 @@ fn inspect_tiff_samples_per_pixel(
                     if ifd_off + 8 + need as u64 <= file_len {
                         let mut entries = vec![0u8; need];
                         if f.read_exact(&mut entries).is_ok() {
-                            for chunk in entries.chunks_exact(20) {
+                            for chunk in entries.as_chunks::<20>().0 {
                                 let tag = r_u16(&chunk[0..2]);
                                 if tag == 0x0115 {
                                     let ftype = r_u16(&chunk[2..4]);

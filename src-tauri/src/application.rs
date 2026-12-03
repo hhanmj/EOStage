@@ -1088,7 +1088,7 @@ fn read_tiff_f64_values(
         inline_slice,
     )?;
     let mut out = Vec::with_capacity(count as usize);
-    for chunk in raw.chunks_exact(8) {
+    for chunk in raw.as_chunks::<8>().0 {
         let value = endian.read_f64(chunk);
         if !value.is_finite() {
             return Err(

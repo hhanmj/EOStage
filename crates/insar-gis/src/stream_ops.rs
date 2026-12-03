@@ -8716,7 +8716,7 @@ pub fn encode_rgba_png_bytes(
             row_slice
         } else {
             rgb_row.clear();
-            for px in row_slice.chunks_exact(4) {
+            for px in row_slice.as_chunks::<4>().0 {
                 rgb_row.extend_from_slice(&px[..3]);
             }
             &rgb_row
@@ -10819,7 +10819,7 @@ mod tests {
 
         // 4. Tile (1,1): 3-band opaque RGB PNG (90,100,110) — wait: put this at (2,0) so (1,1) stays missing!
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 90;
             px[1] = 100;
             px[2] = 110;
@@ -11704,7 +11704,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 42;
             px[1] = 128;
             px[2] = 210;
@@ -11915,7 +11915,7 @@ mod tests {
 
         let make_tile = |tx: u32, ty: u32| -> std::sync::Arc<ReservedByteBuffer> {
             let mut rgba = vec![0u8; 256 * 256 * 4];
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = 10;
                 px[1] = 20;
                 px[2] = 30;
@@ -12195,7 +12195,7 @@ mod tests {
     fn composite_xyz_tile_overlay_blends_rgba_to_png_and_jpeg() {
         let runtime = require_runtime();
         let mut base_rgba = vec![0u8; 256 * 256 * 4];
-        for px in base_rgba.chunks_exact_mut(4) {
+        for px in base_rgba.as_chunks_mut::<4>().0 {
             px[2] = 200;
             px[3] = 255;
         }
@@ -12258,7 +12258,7 @@ mod tests {
         let tx = 6763u32;
         let ty = 3356u32;
         let mut rgba = vec![0u8; 256 * 256 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 64;
             px[1] = 128;
             px[2] = 192;

@@ -13668,7 +13668,7 @@ fn validate_hdf4_ddh_structure_from_file(mut f: &mut fs::File) -> Result<u64, St
         }
         let mut dds = vec![0_u8; dd_table_bytes as usize];
         science_read_exact_at(&mut f, table_start, &mut dds)?;
-        for chunk in dds.chunks_exact(12) {
+        for chunk in dds.as_chunks::<12>().0 {
             let tag = u16::from_be_bytes([chunk[0], chunk[1]]);
             if tag == 0 || tag == 1 {
                 continue;
@@ -40595,7 +40595,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 30;
             px[1] = 150;
             px[2] = 220;
@@ -40729,7 +40729,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 60;
             px[1] = 170;
             px[2] = 90;
@@ -41134,7 +41134,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_512 = vec![0u8; 512 * 512 * 3];
-        for px in rgb_512.chunks_exact_mut(3) {
+        for px in rgb_512.as_chunks_mut::<3>().0 {
             px[0] = 40;
             px[1] = 120;
             px[2] = 200;
@@ -41198,7 +41198,7 @@ files = [\n\
                                 / 2.0
                                 * n_tiles;
                             let mut rgba = vec![0u8; 256 * 256 * 4];
-                            for p in rgba.chunks_exact_mut(4) {
+                            for p in rgba.as_chunks_mut::<4>().0 {
                                 p[0] = 15;
                                 p[1] = 25;
                                 p[2] = 35;
@@ -44188,7 +44188,7 @@ files = [\n\
 
         let make_tile = |has_marker: bool| -> Vec<u8> {
             let mut rgba = vec![30u8; 256 * 256 * 4];
-            for p in rgba.chunks_exact_mut(4) {
+            for p in rgba.as_chunks_mut::<4>().0 {
                 p[0] = 20;
                 p[1] = 40;
                 p[2] = 60;

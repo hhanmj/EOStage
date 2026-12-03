@@ -2050,7 +2050,7 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     let mut has_nonempty_section = false;
     let mut max_raw_end = size_of_headers;
 
-    for sec in sec_buf.chunks_exact(40) {
+    for sec in sec_buf.as_chunks::<40>().0 {
         let virt_size = u32::from_le_bytes([sec[8], sec[9], sec[10], sec[11]]) as u64;
         let virt_addr = u32::from_le_bytes([sec[12], sec[13], sec[14], sec[15]]) as u64;
         let size_of_raw = u32::from_le_bytes([sec[16], sec[17], sec[18], sec[19]]) as u64;
@@ -2651,7 +2651,7 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
             let mut next_sector = 0u64;
             let mut payload_chunks = 0usize;
             let mut terminator_seen = false;
-            for chunk_rec in mish_bytes[204..expected_mish_len].chunks_exact(40) {
+            for chunk_rec in mish_bytes[204..expected_mish_len].as_chunks::<40>().0 {
                 if terminator_seen {
                     return Err("INSTALLER_INVALID_DMG: mish 终止块后存在额外块记录".to_owned());
                 }
