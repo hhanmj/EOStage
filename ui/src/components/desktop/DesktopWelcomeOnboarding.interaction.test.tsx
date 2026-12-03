@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 
 const { I18nProvider, LOCALE_STORAGE_KEY } = await import("../../i18n/index.ts");
 const { DesktopWelcomeOnboarding, SmoothEoPhoto } = await import("./DesktopWelcomeOnboarding.tsx");
+const { prewarmStage1Deck0, Stage1MosaicCanvas } = await import("./onboarding/Stage1MosaicCanvas.tsx");
 const { STAGE1_DECK_LAYERS } = await import("./onboarding/onboardingAtlasData.ts");
 
 test.afterEach(() => {
@@ -49,4 +50,42 @@ test("SmoothEoPhoto exposes load_error fallback and working retry action on imag
 
   assert.equal(view.queryByTestId("welcome-atlas-photo-fallback"), null);
   assert.ok(view.getByAltText("Tile"));
+});
+
+test("Stage1MosaicCanvas prewarmStage1Deck0 resolves safely in headless DOM and exposes 36 bundled slots", async () => {
+  const OrigImage = window.Image;
+  const loadedUrls: string[] = [];
+  class MockImage {
+    decoding = "async";
+    complete = false;
+    naturalWidth = 0;
+    naturalHeight = 0;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    set src(value: string) {
+      loadedUrls.push(value);
+      queueMicrotask(() => {
+        this.complete = true;
+        this.naturalWidth = value.includes("hero-tile") ? 800 : 1800;
+        this.naturalHeight = 800;
+        this.onload?.();
+      });
+    }
+  }
+  window.Image = MockImage as unknown as typeof window.Image;
+  const origGlobalImage = globalThis.Image;
+  globalThis.Image = MockImage as unknown as typeof globalThis.Image;
+  try {
+    await prewarmStage1Deck0();
+    assert.equal(loadedUrls.length, 5);
+    assert.ok(loadedUrls.every((url) => url.startsWith("/onboarding-stage1/")));
+    const view = render(<Stage1MosaicCanvas active={true} />);
+    const canvas = view.getByTestId("welcome-eo-tile-mosaic");
+    assert.equal(canvas.tagName, "CANVAS");
+    assert.equal(canvas.getAttribute("data-eo-slots"), "36");
+    assert.equal(canvas.getAttribute("data-eo-distinct-pairs"), "36");
+  } finally {
+    window.Image = OrigImage;
+    globalThis.Image = origGlobalImage;
+  }
 });

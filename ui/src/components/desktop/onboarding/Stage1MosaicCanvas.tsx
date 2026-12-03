@@ -23,9 +23,15 @@ import {
 } from "./stage1MosaicEngine";
 
 type DecodedStage1Source = ImageBitmap | HTMLImageElement;
+type Stage1BitmapRole = "hero" | "sprite";
 
-const BITMAP_CACHE = new Map<string, DecodedStage1Source>();
-const BITMAP_INFLIGHT = new Map<string, Promise<DecodedStage1Source | null>>();
+interface CachedStage1Bitmap {
+  source: DecodedStage1Source;
+  baked: boolean;
+}
+
+const BITMAP_CACHE = new Map<string, CachedStage1Bitmap>();
+const BITMAP_INFLIGHT = new Map<string, Promise<CachedStage1Bitmap | null>>();
 const LOADED_DECKS = new Set<number>();
 
 function isSourceUsable(src: DecodedStage1Source | undefined): src is DecodedStage1Source {
@@ -37,6 +43,14 @@ function isSourceUsable(src: DecodedStage1Source | undefined): src is DecodedSta
   return Boolean(img.complete && img.naturalWidth > 0);
 }
 
+function getSourceDimensions(src: DecodedStage1Source): { width: number; height: number } {
+  if (typeof ImageBitmap !== "undefined" && src instanceof ImageBitmap) {
+    return { width: src.width, height: src.height };
+  }
+  const img = src as HTMLImageElement;
+  return { width: img.naturalWidth, height: img.naturalHeight };
+}
+
 function getImageConstructor(): typeof Image | null {
   if (typeof Image === "function") return Image;
   if (typeof window !== "undefined" && typeof window.Image === "function") {
@@ -45,9 +59,130 @@ function getImageConstructor(): typeof Image | null {
   return null;
 }
 
-function loadStage1Bitmap(url: string): Promise<DecodedStage1Source | null> {
+async function bakeRoundedStage1Bitmap(
+  img: HTMLImageElement,
+  role: Stage1BitmapRole
+): Promise<CachedStage1Bitmap> {
+  const width = img.naturalWidth;
+  const height = img.naturalHeight;
+  if (width <= 0 || height <= 0 || typeof document === "undefined") {
+    return { source: img, baked: false };
+  }
+
+  let offCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
+  let offCtx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+  try {
+    if (typeof OffscreenCanvas !== "undefined") {
+      offCanvas = new OffscreenCanvas(width, height);
+      offCtx = offCanvas.getContext("2d");
+    } else {
+      const el = document.createElement("canvas");
+      el.width = width;
+      el.height = height;
+      offCanvas = el;
+      offCtx = el.getContext("2d");
+    }
+  } catch {
+    offCanvas = null;
+    offCtx = null;
+  }
+
+  if (!offCanvas || !offCtx || typeof createImageBitmap !== "function") {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const plainBmp = await createImageBitmap(img);
+        return { source: plainBmp, baked: false };
+      } catch {
+        return { source: img, baked: false };
+      }
+    }
+    return { source: img, baked: false };
+  }
+
+  try {
+    offCtx.clearRect(0, 0, width, height);
+    if (role === "hero") {
+      const r = Math.round(width * 0.046);
+      offCtx.save();
+      offCtx.beginPath();
+      if (typeof offCtx.roundRect === "function") {
+        offCtx.roundRect(0, 0, width, height, r);
+      } else {
+        offCtx.rect(0, 0, width, height);
+      }
+      offCtx.clip();
+      offCtx.fillStyle = "#060b14";
+      offCtx.fillRect(0, 0, width, height);
+      offCtx.drawImage(img, 0, 0, width, height);
+      offCtx.restore();
+
+      offCtx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+      offCtx.lineWidth = 2;
+      offCtx.beginPath();
+      if (typeof offCtx.roundRect === "function") {
+        offCtx.roundRect(1, 1, width - 2, height - 2, r);
+      } else {
+        offCtx.rect(1, 1, width - 2, height - 2);
+      }
+      offCtx.stroke();
+    } else {
+      const cellW = width / 9;
+      const cellH = height / 4;
+      const ixPad = 1;
+      const iw = Math.max(4, cellW - ixPad * 2);
+      const ih = Math.max(4, cellH - ixPad * 2);
+      const r = Math.round(iw * 0.046);
+
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 9; col++) {
+          const cx = col * cellW;
+          const cy = row * cellH;
+          const ix = cx + ixPad;
+          const iy = cy + ixPad;
+          offCtx.save();
+          offCtx.beginPath();
+          if (typeof offCtx.roundRect === "function") {
+            offCtx.roundRect(ix, iy, iw, ih, r);
+          } else {
+            offCtx.rect(ix, iy, iw, ih);
+          }
+          offCtx.clip();
+          offCtx.fillStyle = "#060b14";
+          offCtx.fillRect(ix, iy, iw, ih);
+          offCtx.drawImage(img, cx, cy, cellW, cellH, ix, iy, iw, ih);
+          offCtx.restore();
+
+          offCtx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+          offCtx.lineWidth = 1;
+          offCtx.beginPath();
+          if (typeof offCtx.roundRect === "function") {
+            offCtx.roundRect(ix + 0.5, iy + 0.5, iw - 1, ih - 1, r);
+          } else {
+            offCtx.rect(ix + 0.5, iy + 0.5, iw - 1, ih - 1);
+          }
+          offCtx.stroke();
+        }
+      }
+    }
+
+    const bmp = await createImageBitmap(offCanvas);
+    return { source: bmp, baked: true };
+  } catch {
+    try {
+      const plainBmp = await createImageBitmap(img);
+      return { source: plainBmp, baked: false };
+    } catch {
+      return { source: img, baked: false };
+    }
+  }
+}
+
+function loadStage1Bitmap(
+  url: string,
+  role: Stage1BitmapRole = "sprite"
+): Promise<CachedStage1Bitmap | null> {
   const cached = BITMAP_CACHE.get(url);
-  if (isSourceUsable(cached)) {
+  if (cached && isSourceUsable(cached.source)) {
     return Promise.resolve(cached);
   }
   const existing = BITMAP_INFLIGHT.get(url);
@@ -58,29 +193,53 @@ function loadStage1Bitmap(url: string): Promise<DecodedStage1Source | null> {
     return Promise.resolve(null);
   }
 
-  const task = new Promise<DecodedStage1Source | null>((resolve) => {
+  const task = new Promise<CachedStage1Bitmap | null>((resolve) => {
+    let safetyTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const img = new ImageCtor();
       img.decoding = "async";
-      img.onload = () => {
-        if (typeof createImageBitmap === "function") {
-          void createImageBitmap(img)
-            .then((bmp) => {
-              BITMAP_CACHE.set(url, bmp);
-              resolve(bmp);
-            })
-            .catch(() => {
-              BITMAP_CACHE.set(url, img);
-              resolve(img);
-            });
-        } else {
-          BITMAP_CACHE.set(url, img);
-          resolve(img);
+      let settled = false;
+      const clearSafety = () => {
+        if (safetyTimer !== null) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
         }
       };
-      img.onerror = () => resolve(null);
+      const finalizeReady = () => {
+        if (settled) return;
+        settled = true;
+        clearSafety();
+        void bakeRoundedStage1Bitmap(img, role)
+          .then((entry) => {
+            BITMAP_CACHE.set(url, entry);
+            resolve(entry);
+          })
+          .catch(() => {
+            const fallback = { source: img, baked: false };
+            BITMAP_CACHE.set(url, fallback);
+            resolve(fallback);
+          });
+      };
+      const finalizeError = () => {
+        if (settled) return;
+        settled = true;
+        clearSafety();
+        resolve(null);
+      };
+      safetyTimer = setTimeout(finalizeError, 4000);
+      img.onload = finalizeReady;
+      img.onerror = finalizeError;
       img.src = url;
+      if (typeof img.decode === "function") {
+        void img.decode().then(finalizeReady).catch(() => {
+          // Wait for onload/onerror if decode rejects on incomplete state in mocks
+          if (img.complete && img.naturalWidth > 0) {
+            finalizeReady();
+          }
+        });
+      }
     } catch {
+      if (safetyTimer !== null) clearTimeout(safetyTimer);
       resolve(null);
     }
   }).finally(() => {
@@ -89,6 +248,34 @@ function loadStage1Bitmap(url: string): Promise<DecodedStage1Source | null> {
 
   BITMAP_INFLIGHT.set(url, task);
   return task;
+}
+
+let prewarmPromise: Promise<void> | null = null;
+
+export function prewarmStage1Deck0(): Promise<void> {
+  if (prewarmPromise) return prewarmPromise;
+  prewarmPromise = Promise.all([
+    loadStage1Bitmap(STAGE1_HERO_TILE_SRC, "hero"),
+    ...STAGE1_SPRITE_LAYERS.map((u) => loadStage1Bitmap(u, "sprite")),
+  ]).then((res) => {
+    if (res.slice(1).every(Boolean)) {
+      LOADED_DECKS.add(0);
+    }
+  });
+  return prewarmPromise;
+}
+
+if (
+  typeof window !== "undefined" &&
+  !window.navigator?.userAgent?.includes("jsdom")
+) {
+  try {
+    if (window.localStorage?.getItem("eostage.onboarding.welcomeCompleted") !== "1") {
+      void prewarmStage1Deck0();
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function prefersReducedMotion(): boolean {
@@ -106,11 +293,11 @@ function drawSpriteTile(
   dy: number,
   tileSize: number,
   alpha: number,
-  heroHighRes: DecodedStage1Source | undefined
+  heroEntry: CachedStage1Bitmap | undefined
 ): void {
   if (alpha <= 0.005) return;
   const spriteUrl = (STAGE1_DECK_LAYERS[frame.deckIdx] ?? STAGE1_SPRITE_LAYERS)[frame.layerIdx];
-  const bmp = BITMAP_CACHE.get(spriteUrl);
+  const entry = BITMAP_CACHE.get(spriteUrl);
   ctx.globalAlpha = alpha;
 
   // Use crisp 800x800 hero image when slot 13 is zoomed larger than a 200x200 sprite cell
@@ -119,22 +306,55 @@ function drawSpriteTile(
     frame.deckIdx === 0 &&
     frame.placeSlotIdx === STAGE1_HERO_SLOT_INDEX &&
     frame.layerIdx === 0 &&
-    isSourceUsable(heroHighRes)
+    heroEntry &&
+    isSourceUsable(heroEntry.source)
   ) {
-    const sw = heroHighRes instanceof HTMLImageElement ? heroHighRes.naturalWidth : heroHighRes.width;
-    const sh = heroHighRes instanceof HTMLImageElement ? heroHighRes.naturalHeight : heroHighRes.height;
-    ctx.drawImage(heroHighRes, 0, 0, sw, sh, dx, dy, tileSize, tileSize);
+    const { width: sw, height: sh } = getSourceDimensions(heroEntry.source);
+    ctx.drawImage(heroEntry.source, 0, 0, sw, sh, dx, dy, tileSize, tileSize);
     return;
   }
 
-  if (!isSourceUsable(bmp)) return;
+  if (!entry || !isSourceUsable(entry.source)) return;
   const col = frame.placeSlotIdx % 9;
   const row = Math.floor(frame.placeSlotIdx / 9);
-  const fullW = bmp instanceof HTMLImageElement ? bmp.naturalWidth : bmp.width;
-  const fullH = bmp instanceof HTMLImageElement ? bmp.naturalHeight : bmp.height;
+  const { width: fullW, height: fullH } = getSourceDimensions(entry.source);
   const cellW = fullW / 9;
   const cellH = fullH / 4;
-  ctx.drawImage(bmp, col * cellW, row * cellH, cellW, cellH, dx, dy, tileSize, tileSize);
+  if (entry.baked) {
+    ctx.drawImage(
+      entry.source,
+      col * cellW + 1,
+      row * cellH + 1,
+      cellW - 2,
+      cellH - 2,
+      dx,
+      dy,
+      tileSize,
+      tileSize
+    );
+  } else {
+    ctx.drawImage(entry.source, col * cellW, row * cellH, cellW, cellH, dx, dy, tileSize, tileSize);
+  }
+}
+
+function isTileClipBaked(
+  frame: Stage1TileFrame,
+  tileSize: number,
+  heroEntry: CachedStage1Bitmap | undefined
+): boolean {
+  if (
+    tileSize > 220 &&
+    frame.deckIdx === 0 &&
+    frame.placeSlotIdx === STAGE1_HERO_SLOT_INDEX &&
+    frame.layerIdx === 0 &&
+    heroEntry &&
+    isSourceUsable(heroEntry.source)
+  ) {
+    return heroEntry.baked;
+  }
+  const spriteUrl = (STAGE1_DECK_LAYERS[frame.deckIdx] ?? STAGE1_SPRITE_LAYERS)[frame.layerIdx];
+  const entry = BITMAP_CACHE.get(spriteUrl);
+  return Boolean(entry && entry.baked && isSourceUsable(entry.source));
 }
 
 function syncCanvasDataset(
@@ -314,47 +534,65 @@ export const Stage1MosaicCanvas: React.FC<Stage1MosaicCanvasProps> = ({ active }
         const ty = dy + (cam.tileSize - drawSize) * 0.5;
         const tileRadius = radius * emergence.scale;
 
-        ctx.save();
-        if (useClip) {
-          ctx.beginPath();
-          if (typeof ctx.roundRect === "function") {
-            ctx.roundRect(tx, ty, drawSize, drawSize, tileRadius);
-          } else {
-            ctx.rect(tx, ty, drawSize, drawSize);
-          }
-          ctx.clip();
-        }
-
-        ctx.fillStyle = "#060b14";
-        ctx.fillRect(tx, ty, drawSize, drawSize);
-
         const fadeRaw = (nowMs - cell.fadeStartMs) / STAGE1_DISSOLVE_MS;
-        if (cell.prev && !forceStatic && fadeRaw < 1) {
-          const blend = easeInOutSine(fadeRaw);
-          drawSpriteTile(ctx, cell.prev, tx, ty, drawSize, tileAlpha, heroBmp);
-          drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha * blend, heroBmp);
-        } else {
-          if (cell.prev && fadeRaw >= 1) {
-            cell.prev = null;
-          }
-          drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha, heroBmp);
-        }
+        const isDissolving = Boolean(cell.prev && !forceStatic && fadeRaw < 1);
+        const currBaked = isTileClipBaked(cell.curr, drawSize, heroBmp);
+        const prevBaked = !isDissolving || (cell.prev ? isTileClipBaked(cell.prev, drawSize, heroBmp) : true);
+        const bakedCellReady = currBaked && prevBaked;
 
-        ctx.restore();
-
-        if (drawStroke) {
-          ctx.save();
-          ctx.globalAlpha = tileAlpha;
-          ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          if (typeof ctx.roundRect === "function") {
-            ctx.roundRect(tx + 0.5, ty + 0.5, drawSize - 1, drawSize - 1, tileRadius);
+        if (bakedCellReady) {
+          if (isDissolving && cell.prev) {
+            const blend = easeInOutSine(fadeRaw);
+            drawSpriteTile(ctx, cell.prev, tx, ty, drawSize, tileAlpha, heroBmp);
+            drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha * blend, heroBmp);
           } else {
-            ctx.rect(tx + 0.5, ty + 0.5, drawSize - 1, drawSize - 1);
+            if (cell.prev && fadeRaw >= 1) {
+              cell.prev = null;
+            }
+            drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha, heroBmp);
           }
-          ctx.stroke();
+        } else {
+          ctx.save();
+          if (useClip) {
+            ctx.beginPath();
+            if (typeof ctx.roundRect === "function") {
+              ctx.roundRect(tx, ty, drawSize, drawSize, tileRadius);
+            } else {
+              ctx.rect(tx, ty, drawSize, drawSize);
+            }
+            ctx.clip();
+          }
+
+          ctx.fillStyle = "#060b14";
+          ctx.fillRect(tx, ty, drawSize, drawSize);
+
+          if (isDissolving && cell.prev) {
+            const blend = easeInOutSine(fadeRaw);
+            drawSpriteTile(ctx, cell.prev, tx, ty, drawSize, tileAlpha, heroBmp);
+            drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha * blend, heroBmp);
+          } else {
+            if (cell.prev && fadeRaw >= 1) {
+              cell.prev = null;
+            }
+            drawSpriteTile(ctx, cell.curr, tx, ty, drawSize, tileAlpha, heroBmp);
+          }
+
           ctx.restore();
+
+          if (drawStroke) {
+            ctx.save();
+            ctx.globalAlpha = tileAlpha;
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            if (typeof ctx.roundRect === "function") {
+              ctx.roundRect(tx + 0.5, ty + 0.5, drawSize - 1, drawSize - 1, tileRadius);
+            } else {
+              ctx.rect(tx + 0.5, ty + 0.5, drawSize - 1, drawSize - 1);
+            }
+            ctx.stroke();
+            ctx.restore();
+          }
         }
       }
 
@@ -389,11 +627,25 @@ export const Stage1MosaicCanvas: React.FC<Stage1MosaicCanvasProps> = ({ active }
       ctx.restore();
     };
 
+    const paintBackdrop = () => {
+      if (!ctx) return;
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = bgGrad ?? "#020409";
+      ctx.fillRect(0, 0, cssW, cssH);
+      ctx.restore();
+    };
+
     rebuildSize();
+    paintBackdrop();
     syncCanvasDataset(canvas, currentPhase, cells, stepCount);
 
     const onResize = () => {
       rebuildSize();
+      if (!clockStarted) {
+        paintBackdrop();
+      }
       if (reduced) {
         drawFrame(performance.now(), true);
       }
@@ -408,15 +660,8 @@ export const Stage1MosaicCanvas: React.FC<Stage1MosaicCanvasProps> = ({ active }
       };
     }
 
-    // Kick off immediate load of hero-tile + Deck 0 sprites (capped at 250ms wait so animation never stalls)
-    const deck0Ready = Promise.all([
-      loadStage1Bitmap(STAGE1_HERO_TILE_SRC),
-      ...STAGE1_SPRITE_LAYERS.map((u) => loadStage1Bitmap(u)),
-    ]).then((res) => {
-      if (res.slice(1).every(Boolean)) {
-        LOADED_DECKS.add(0);
-      }
-    });
+    // Reuse module-level Deck 0 prewarm or kick off immediate load/decode/rounded-bake
+    const deck0Ready = prewarmStage1Deck0();
 
     if (reduced) {
       void deck0Ready.then(() => {
@@ -521,11 +766,32 @@ export const Stage1MosaicCanvas: React.FC<Stage1MosaicCanvasProps> = ({ active }
         drawFrame(nowMs, false);
       };
 
-      drawFrame(introStartMs, false);
-      rafId = window.requestAnimationFrame(tick);
+      const warmUploadTextures = () => {
+        if (!ctx) return;
+        ctx.save();
+        ctx.scale(dpr, dpr);
+        ctx.globalAlpha = 0.002;
+        for (const url of [STAGE1_HERO_TILE_SRC, ...STAGE1_SPRITE_LAYERS]) {
+          const cached = BITMAP_CACHE.get(url);
+          if (cached && isSourceUsable(cached.source)) {
+            ctx.drawImage(cached.source, 0, 0, 16, 16);
+          }
+        }
+        ctx.restore();
+        paintBackdrop();
+      };
+
+      warmUploadTextures();
+      rafId = window.requestAnimationFrame((frameZeroMs) => {
+        if (cancelled) return;
+        introStartMs = frameZeroMs;
+        lastTickMs = frameZeroMs;
+        drawFrame(frameZeroMs, false);
+        rafId = window.requestAnimationFrame(tick);
+      });
     };
 
-    const maxWaitTimer = window.setTimeout(startLoop, 250);
+    const maxWaitTimer = window.setTimeout(startLoop, 1200);
     void deck0Ready.then(() => {
       window.clearTimeout(maxWaitTimer);
       startLoop();

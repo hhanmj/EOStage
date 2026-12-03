@@ -10514,6 +10514,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     return !isTauriDesktopHost();
   });
+  const [workbenchMountReady, setWorkbenchMountReady] = useState<boolean>(
+    () => onboardingResolved && !welcomeOnboardingOpen
+  );
+
+  useEffect(() => {
+    if (onboardingResolved && !welcomeOnboardingOpen && !workbenchMountReady) {
+      setWorkbenchMountReady(true);
+    }
+  }, [onboardingResolved, welcomeOnboardingOpen, workbenchMountReady]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -11300,7 +11309,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           )}
 
           {/* 按路由装载页面 */}
-          {effectivePageRoute === "agent" && (
+          {!workbenchMountReady && (
+            <div className="flex flex-1 min-w-0 h-full overflow-hidden bg-sp-surface" aria-hidden="true" />
+          )}
+          {workbenchMountReady && effectivePageRoute === "agent" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
               <DesktopAgentWorkbench
                 sidebarWidth={sidebarExpanded ? sidebarWidth : 52}
@@ -11450,7 +11462,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             </div>
           )}
 
-          {effectivePageRoute === "workbench" && (
+          {workbenchMountReady && effectivePageRoute === "workbench" && (
             <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden flex-col", route === "settings" && "hidden")}>
               {/* Failover Banner */}
               {failoverBanner && (

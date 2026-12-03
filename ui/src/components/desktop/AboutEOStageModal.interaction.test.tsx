@@ -128,12 +128,18 @@ test("AboutEOStageModal opens from ? button in both expanded and collapsed rail,
   assert.ok(qrImg?.getAttribute("src")?.includes("/contact/wechat_story.jpg"));
   fireEvent.click(view.getByTestId("about-back-btn"));
 
-  // First 3 cards have no external URLs yet and do not trigger openExternalUrl
-  assert.ok(!modal.textContent?.includes("github.com/hhanmj"));
+  // Quick tiles open author GitHub profile, repository, and GitHub Issues
+  assert.ok(!modal.textContent?.includes("即将开放"));
+  assert.ok(!modal.textContent?.includes("即将公开"));
   fireEvent.click(view.getByTestId("about-author-btn"));
   fireEvent.click(view.getByTestId("about-github-btn"));
   fireEvent.click(view.getByTestId("about-open-feedback-btn"));
-  assert.equal(openedUrls.length, 0);
+  await waitFor(() => assert.equal(openedUrls.length, 3));
+  assert.deepEqual(openedUrls, [
+    "https://github.com/hhanmj",
+    "https://github.com/hhanmj/EOStage",
+    "https://github.com/hhanmj/EOStage/issues",
+  ]);
 
   // Welcome page replay button sits beside onboarding replay and invokes handler
   const welcomeBtn = view.getByTestId("rail-replay-welcome-btn");

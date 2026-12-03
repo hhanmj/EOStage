@@ -22,6 +22,10 @@ import {
   isCoordinatedUpdateOutcome,
 } from "@/shell/api/appUpdateUi";
 
+const AUTHOR_GITHUB_URL = "https://github.com/hhanmj";
+const GITHUB_REPO_URL = "https://github.com/hhanmj/EOStage";
+const GITHUB_ISSUES_URL = "https://github.com/hhanmj/EOStage/issues";
+
 export interface AboutEOStageModalProps {
   open: boolean;
   onClose: () => void;
@@ -353,7 +357,8 @@ export function AboutEOStageModal({
                 <button
                   type="button"
                   data-testid="about-author-btn"
-                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center"
+                  onClick={() => void openExternalUrl(AUTHOR_GITHUB_URL)}
+                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center transition-colors hover:bg-sp-hover cursor-pointer"
                 >
                   <User className="h-5 w-5 text-sp-text" strokeWidth={1.75} />
                   <span className="text-[13px] font-semibold text-sp-text">{t("shell.about.authorTitle")}</span>
@@ -363,7 +368,8 @@ export function AboutEOStageModal({
                 <button
                   type="button"
                   data-testid="about-github-btn"
-                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center"
+                  onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
+                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center transition-colors hover:bg-sp-hover cursor-pointer"
                 >
                   <GitHubCatOutlineIcon className="h-5 w-5 text-sp-text" />
                   <span className="text-[13px] font-semibold text-sp-text">{t("shell.about.githubTitle")}</span>
@@ -373,7 +379,8 @@ export function AboutEOStageModal({
                 <button
                   type="button"
                   data-testid="about-open-feedback-btn"
-                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center"
+                  onClick={() => void openExternalUrl(GITHUB_ISSUES_URL)}
+                  className="flex flex-col items-center justify-center gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-4 text-center transition-colors hover:bg-sp-hover cursor-pointer"
                 >
                   <MessageSquare className="h-5 w-5 text-sp-text" strokeWidth={1.75} />
                   <span className="text-[13px] font-semibold text-sp-text">{t("shell.about.feedbackTitle")}</span>
