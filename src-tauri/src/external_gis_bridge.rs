@@ -967,6 +967,7 @@ pub fn save_external_gis_prefs(
 }
 
 fn find_in_system_path(candidates: &[&str]) -> Option<PathBuf> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
             std::env::split_paths(&p)
@@ -1686,7 +1687,7 @@ fn discover_cli_first_toolchain(
         mcp_supported,
     } = spec;
     let mut executable_path: Option<PathBuf> = None;
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut gui_path: Option<PathBuf> = None;
     let mut source = "missing".to_string();
     let mut custom_err: Option<String> = None;

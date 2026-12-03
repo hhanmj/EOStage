@@ -130,6 +130,7 @@ fn find_shared_rtk_candidate() -> Option<(PathBuf, &'static str)> {
     #[cfg(not(windows))]
     let bin_names: &[&str] = &["rtk"];
 
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| {
             std::env::split_paths(&p)

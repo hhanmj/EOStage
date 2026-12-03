@@ -7415,58 +7415,60 @@ data: [DONE]
         )
         .unwrap();
 
-        let Some(sys_py) = ["python3", "python"].into_iter().find(|cand| {
-            std::process::Command::new(cand)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }) else {
-            let _ = svc.inner.0.shutdown();
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        };
-
-        let venv_dir = root.join("gee_python_env");
-        let venv_bin = if cfg!(windows) {
-            venv_dir.join("Scripts")
-        } else {
-            venv_dir.join("bin")
-        };
-        std::fs::create_dir_all(&venv_bin).unwrap();
-        std::fs::write(venv_dir.join(".ee_ready_v1"), b"ok\n").unwrap();
-        let stub_pkg = venv_dir.join("stub_pkgs");
-        std::fs::create_dir_all(stub_pkg.join("google").join("oauth2")).unwrap();
-        std::fs::write(stub_pkg.join("google").join("__init__.py"), b"").unwrap();
-        std::fs::write(
-            stub_pkg.join("google").join("oauth2").join("__init__.py"),
-            b"",
-        )
-        .unwrap();
-        std::fs::write(
-            stub_pkg.join("google").join("oauth2").join("credentials.py"),
-            b"class Credentials:\n    def __init__(self, token=None):\n        self.token = token\n",
-        )
-        .unwrap();
-        std::fs::write(stub_pkg.join("requests.py"), b"").unwrap();
-        std::fs::write(
-            stub_pkg.join("ee.py"),
-            b"class _Geom:\n    @staticmethod\n    def Rectangle(b):\n        return {'rect': b}\nGeometry = _Geom\ndef Initialize(credentials=None, project=None):\n    pass\n",
-        )
-        .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let wrapper = venv_bin.join("python");
+            let Some(sys_py) = ["python3", "python"].into_iter().find(|cand| {
+                std::process::Command::new(cand)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }) else {
+                let _ = svc.inner.0.shutdown();
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            };
+
+            let venv_dir = root.join("gee_python_env");
+            let venv_bin = if cfg!(windows) {
+                venv_dir.join("Scripts")
+            } else {
+                venv_dir.join("bin")
+            };
+            std::fs::create_dir_all(&venv_bin).unwrap();
+            std::fs::write(venv_dir.join(".ee_ready_v1"), b"ok\n").unwrap();
+            let stub_pkg = venv_dir.join("stub_pkgs");
+            std::fs::create_dir_all(stub_pkg.join("google").join("oauth2")).unwrap();
+            std::fs::write(stub_pkg.join("google").join("__init__.py"), b"").unwrap();
             std::fs::write(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\nPYTHONPATH=\"{}\" exec {sys_py} \"$@\"\n",
-                    stub_pkg.display()
-                ),
+                stub_pkg.join("google").join("oauth2").join("__init__.py"),
+                b"",
             )
             .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                stub_pkg.join("google").join("oauth2").join("credentials.py"),
+                b"class Credentials:\n    def __init__(self, token=None):\n        self.token = token\n",
+            )
+            .unwrap();
+            std::fs::write(stub_pkg.join("requests.py"), b"").unwrap();
+            std::fs::write(
+                stub_pkg.join("ee.py"),
+                b"class _Geom:\n    @staticmethod\n    def Rectangle(b):\n        return {'rect': b}\nGeometry = _Geom\ndef Initialize(credentials=None, project=None):\n    pass\n",
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let wrapper = venv_bin.join("python");
+                std::fs::write(
+                    &wrapper,
+                    format!(
+                        "#!/bin/sh\nPYTHONPATH=\"{}\" exec {sys_py} \"$@\"\n",
+                        stub_pkg.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
 
         let original_script =
@@ -7508,22 +7510,25 @@ data: [DONE]
         );
 
         // Even if UI fallback sends scrubbed_preview, verify_and_consume_approval executes canonical script cleanly
-        let exec_ipc = crate::geodata_tools::execute_open_geodata_query(
-            &root,
-            &crate::geodata_tools::OpenGeodataQueryRequest {
-                dataset: "gee_script_execute".to_owned(),
-                bbox: Some([117.2, 31.8, 117.3, 31.9]),
-                gee_params: Some(json!({
-                    "approval_id": approval_id,
-                    "script": scrubbed_preview,
-                })),
-                ..Default::default()
-            },
-        )
-        .expect("gee_script_execute must succeed without GEE_SCRIPT_HASH_MISMATCH");
-        assert_eq!(exec_ipc["ok"], true);
-        let ndvi = exec_ipc["result"]["ndvi"].as_f64().unwrap();
-        assert!((ndvi - 0.6316).abs() < 1e-3, "expected ~0.6316, got {ndvi}");
+        #[cfg(unix)]
+        {
+            let exec_ipc = crate::geodata_tools::execute_open_geodata_query(
+                &root,
+                &crate::geodata_tools::OpenGeodataQueryRequest {
+                    dataset: "gee_script_execute".to_owned(),
+                    bbox: Some([117.2, 31.8, 117.3, 31.9]),
+                    gee_params: Some(json!({
+                        "approval_id": approval_id,
+                        "script": scrubbed_preview,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect("gee_script_execute must succeed without GEE_SCRIPT_HASH_MISMATCH");
+            assert_eq!(exec_ipc["ok"], true);
+            let ndvi = exec_ipc["result"]["ndvi"].as_f64().unwrap();
+            assert!((ndvi - 0.6316).abs() < 1e-3, "expected ~0.6316, got {ndvi}");
+        }
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);

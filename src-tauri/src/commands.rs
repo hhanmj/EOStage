@@ -208,6 +208,7 @@ pub fn ui_smoke_phase_a_complete(
 }
 
 #[derive(Default)]
+#[cfg_attr(windows, allow(dead_code))]
 pub struct SavedWindowBounds(
     pub std::sync::Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
 );

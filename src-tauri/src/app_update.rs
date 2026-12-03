@@ -1629,6 +1629,7 @@ fn remove_regular_file_if_present(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() && meta.file_type().is_file() {
             #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
             {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
@@ -3692,6 +3693,7 @@ fn download_and_apply_app_update_inner(
     #[cfg(windows)]
     let mut win_ro_restore = WindowsReadonlyRestoreGuard(None);
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     if let Ok(existing_meta) = fs::symlink_metadata(&final_path) {
         if !existing_meta.file_type().is_symlink() && existing_meta.permissions().readonly() {
             let mut perms = existing_meta.permissions();

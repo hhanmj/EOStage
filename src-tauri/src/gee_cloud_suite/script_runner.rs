@@ -1350,6 +1350,7 @@ mod tests {
 
     #[test]
     fn mock_venv_runner_pops_token_injects_bbox_and_picks_up_direct_preview_png() {
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let Ok(host_py) = find_host_python3() else {
             return;
         };

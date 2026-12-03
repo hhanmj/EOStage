@@ -5162,10 +5162,10 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return Some(sym as usize);
         }
         let mut acc = 0u16;
-        for bit_len in 1..=15usize {
+        for (bit_len, bucket) in table.buckets.iter().enumerate().skip(1) {
             let bit = br.read_bits(1)? as u16;
             acc |= bit << (bit_len - 1);
-            for &(rev, sym) in &table.buckets[bit_len] {
+            for &(rev, sym) in bucket {
                 if rev == acc {
                     return Some(sym as usize);
                 }
@@ -11488,6 +11488,7 @@ pub(crate) fn stream_http_to_verified_open_file(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("{context_tag}: 无效暂存输出路径"))?;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let staging_name = staging_path
         .file_name()
         .ok_or_else(|| format!("{context_tag}: 无效暂存文件名"))?;
@@ -30468,6 +30469,7 @@ fn execute_noaa_aws_weather_query(
             downloaded_var_count = matched.len();
             let merged = merge_gfs_byte_ranges(&matched);
             let parent_dir = dest.parent().unwrap_or(app_data_dir);
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut tmp_path = make_unique_tmp_path(parent_dir, &item_id, "grib2");
             let max_bytes: u64 = 512 * 1024 * 1024;
             let range_started = std::time::Instant::now();
@@ -41498,6 +41500,7 @@ files = [\n\
                 state.retained_bytes = 0;
             }
             let _ = reconcile_xyz_recovery_quota(Some(&ipc_reg), None).unwrap();
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let after_dead_prune: XyzRecoveryRegistryFile =
                 serde_json::from_str(&fs::read_to_string(&ipc_reg).unwrap()).unwrap();
             #[cfg(unix)]
