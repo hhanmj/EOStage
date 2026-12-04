@@ -29,8 +29,9 @@ EOStage 已支持在同一研究区（AOI）下协同检索与交付 **EMIT**、
 
 1. **坏波段与强水汽吸收带剔除**：统一至 216 波段 EnMAP-like 基准前，须按权威中心波长与半高宽（FWHM）表剔除传感器无效波段及强大气水汽吸收区间，禁止仅按波段索引硬切。
 2. **光谱重采样方法**：跨传感器统一波段时，优先基于目标传感器的中心波长与 FWHM 构建**高斯光谱响应函数（Gaussian SRF）**进行加权卷积，而非简单最近邻抽取（除非下游特定模型如低波段生成模型显式要求）。
-3. **反射率缩放与 NoData 约定**：
-   - 地表反射率常用整数缩放系数为 `10,000`（`uint16` / `int16` 存储时需在元数据中显式写明 `scale_factor`）；
+3. **反射率整数打包与解码元数据约定（区分打包倍率与 `scale_factor`）**：
+   - 将地表反射率（物理值域通常为 `[0, 1]`）以 `uint16` / `int16` 整数打包存储时，打包公式为 `stored_value = round(reflectance * 10000)`；
+   - 按 NetCDF / CF 约定，解码公式为 `reflectance = stored_value * scale_factor + add_offset`，因此元数据中必须显式写为 `scale_factor = 0.0001`、`add_offset = 0`（严禁将打包倍率 `10000` 误写入 `scale_factor`）；
    - 输出无效值 `NoData` 统一显式声明（例如 `65535`），严禁将 `0` 或 `NaN` 静默混入有效像元统计。
 4. **像元级有效掩膜（Quality Control Mask）**：交付前须排除云污染、无数据（NoData）、非有限值（`NaN`/`Inf`）与背景填充像元，并在产物侧保留对应掩膜或有效像元比例。
 
@@ -54,7 +55,7 @@ EOStage 已支持在同一研究区（AOI）下协同检索与交付 **EMIT**、
 
 ```text
 <aoi_project_export>/
-├── manifest.json                 # 数据源、产品 ID、采集时间、CRS、scale_factor、NoData、SHA-256
+├── manifest.json                 # 数据源、产品 ID、采集时间、CRS、scale_factor、add_offset、NoData、SHA-256
 ├── acquisitions.csv              # 各模态景列表与时间差分级 (strict / relaxed / long-gap)
 ├── hsi/                          # 原始或统一后的高光谱 GeoTIFF/NetCDF + 有效像元掩膜
 ├── msi/                          # 伴随 Sentinel-2 等多光谱对齐子集
