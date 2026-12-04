@@ -5347,7 +5347,14 @@ fn is_safe_raster_file_path_candidate(raw: &str) -> bool {
 /// user's message. Runs exclusively inside the host (`LocalContext.user_text`);
 /// the extracted path is NEVER logged to `trace.jsonl` or sent to the model.
 /// Returns `None` if zero or multiple distinct raster paths appear (fail-closed).
+fn is_local_path_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|ch| ch.is_whitespace() || !ch.is_ascii() || matches!(ch, '"' | '\'' | '`'))
+}
+
 fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
+    if text.contains("://") || text.contains("\\\\") {
+        return None;
+    }
     const QUOTES: [(char, char); 7] = [
         ('"', '"'),
         ('\'', '\''),
@@ -5369,17 +5376,9 @@ fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
             && chars
                 .get(i + 2)
                 .is_some_and(|(_, c)| matches!(*c, '\\' | '/'))
-            && !prev.is_some_and(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | ':' | '.' | '~')
-            });
+            && is_local_path_boundary(prev);
         let is_unix = ch == '/'
-            && prev.is_none_or(|p| {
-                !p.is_ascii_alphanumeric()
-                    && !matches!(
-                        p,
-                        '.' | '~' | ':' | '/' | '\\' | '?' | '#' | '&' | '=' | '%'
-                    )
-            })
+            && is_local_path_boundary(prev)
             && chars
                 .get(i + 1)
                 .is_some_and(|(_, c)| *c != '/' && !c.is_whitespace() && c.is_alphabetic());
@@ -13859,6 +13858,44 @@ mod tests {
         );
         assert_eq!(
             extract_single_raster_path_from_text("请检查 https://example.com/?/tmp/private.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "请检查 https://example.com/?D:/private/scene.tif"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "请检查 https://example.com/#D:/private/scene.tif"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "请检查 https://example.com/foo-D:/private/scene.tif"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("请检查 https://example.com/foo-/tmp/private.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "请检查 https://example.com/?file=D:/private/scene.tif"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(r"检查 D:\private\a.tif 和 \\server\share\b.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(
+                "检查 D:/private/a.tif 和 https://example.com/b.tif"
+            ),
             None
         );
         assert_eq!(
