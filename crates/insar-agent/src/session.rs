@@ -5352,7 +5352,7 @@ fn is_local_path_boundary(prev: Option<char>) -> bool {
 }
 
 fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
-    if text.contains("://") || text.contains("\\\\") {
+    if text.contains("://") || text.contains("//") || text.contains("\\\\") {
         return None;
     }
     const QUOTES: [(char, char); 7] = [
@@ -13890,6 +13890,10 @@ mod tests {
         );
         assert_eq!(
             extract_single_raster_path_from_text(r"检查 D:\private\a.tif 和 \\server\share\b.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("检查 D:/private/a.tif 和 //server/share/b.tif"),
             None
         );
         assert_eq!(
