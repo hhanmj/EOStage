@@ -12,7 +12,15 @@
 - Implementation branch: `feat/59-agent-data-prep`。
 - Base: `3b0934e`（公开 EOStage `main@430bd9b` 之上的 issue #59 分支）。
 - Initial worktree: clean。
-- Status: `verified-offline`；实现、聚焦/受影响测试和静态门禁通过；内部最终只读复审 `PASS`（0 Blocker / 0 Major）。Codex 外部异构复审两轮发现已全部修复，按治理上限未开第三轮。归档产品运行时的动态 PROJ ABI 冒烟测试通过（含恶意 `PROJ_AUX_DB` / `PROJ_DATA` 环境）；尚无带合格正式操作的打包运行时，因此真实跨 CRS 成功、打包和桌面点击验收未做。
+- Status: `verified-packaged`；实现、聚焦/受影响测试和静态门禁通过；内部最终只读复审 `PASS`（0 Blocker / 0 Major）。Codex 外部异构复审两轮发现已全部修复，按治理上限未开第三轮。归档产品运行时的动态 PROJ ABI 冒烟测试通过（含恶意 `PROJ_AUX_DB` / `PROJ_DATA` 环境）；打包 IPC 与桌面 Agent 点击级 E2E 通过。当前 EPSG 数据只有 unknown-accuracy 的 ballpark WGS84↔CGCS2000 操作，因此真实跨 CRS 成功不可验收，工具按设计明确失败。
+
+## Packaged acceptance evidence (2026-12-05)
+
+- 使用 folder-portable 包（非安装包）验证产品运行时；DD/DMS 同 CRS 身份转换通过，原始数值保留，显示值按纬度与操作精度保守舍入。
+- 打包 IPC E2E 覆盖 WGS84/CGCS2000 身份转换、1 m 与 1000 m 跨 CRS 请求、显式轴序和非法精度拒绝；跨 CRS 均返回 `TRANSFORMATION_PARAMETERS_REQUIRED`。
+- 桌面 Agent 点击级 E2E 通过真实「全部对话 → 打开会话」和「新对话 → 输入 → 发送」完成；界面渲染 `coordinate_convert` 工具行与结论卡，`session.json` / `run.json` 真实落盘。
+- 身份转换结论为 `identity_same_crs`，原始输出 `31.82, 116.39666666666668`，显示值 `31.820, 116.397`；跨 CRS 结论明确为 `TRANSFORMATION_PARAMETERS_REQUIRED`，未编造转换坐标。
+- 已知无关原生回归：归档 GDAL COG 运行时不支持 WEBP 压缩，既有 `native_cog_driver_webp_compression_and_overview_decimation_work` 失败；坐标 ABI 冒烟测试仍通过。
 
 ## Non-goals
 
