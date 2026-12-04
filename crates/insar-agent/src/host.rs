@@ -404,7 +404,7 @@ pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
             json!([]),
             json!({
                 "admin_code": {"type": "string", "minLength": 1, "maxLength": 160,
-                    "description": "行政区代码或边界标识：优先填写 admin_boundary_search 返回的 admin_code（例如四川省为 510000，或 Nominatim 与 GeoBoundaries 候选标识），主机将解析真实行政区多边形边界并设为当前工作区"},
+                    "description": "行政区代码或边界标识：只能填写 admin_boundary_search 返回的精确 admin_code（例如 datav:510000 或 nominatim:relation:123）；不要猜测编码，也不要在多个候选未经用户选择时绑定第一条"},
                 "country_code": {"type": "string", "minLength": 2, "maxLength": 16,
                     "description": "可选国家或地区代码，例如 CN 或 CHN"},
                 "bbox": {"type": "array", "minItems": 4, "maxItems": 4,

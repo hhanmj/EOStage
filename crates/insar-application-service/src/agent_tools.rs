@@ -318,7 +318,7 @@ impl AgentApplication {
         } else {
             AdminBoundarySearchRequest {
                 query: code.to_owned(),
-                limit: Some(1),
+                limit: Some(8),
                 ..Default::default()
             }
         };
@@ -326,11 +326,14 @@ impl AgentApplication {
             .0
             .admin_boundary_search(&search_req)
             .map_err(service_error)?;
-        let candidate = search
-            .results
-            .into_iter()
-            .next()
-            .ok_or(ErrorClass::InvalidParameters)?;
+        let mut matches = search.results.into_iter();
+        let candidate = matches.next().ok_or(ErrorClass::InvalidParameters)?;
+        if matches.next().is_some() {
+            // A free-text name is not an administrative identity. The model
+            // must return the candidates to the user and bind only the exact
+            // provider-scoped admin_code selected from that result.
+            return Err(ErrorClass::InvalidParameters);
+        }
         if candidate.geometry.is_some() {
             return Ok(candidate);
         }
@@ -1030,8 +1033,25 @@ impl UnifiedApplication for AgentApplication {
         let limit = input
             .get("limit")
             .and_then(Value::as_u64)
-            .map(|n| (n as usize).clamp(1, 10))
+            .map(|n| (n as usize).clamp(1, 20))
             .unwrap_or(8);
+        let country_filter = input
+            .get("country_code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_uppercase());
+        let level_filter = input
+            .get("level")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let request_limit = if country_filter.is_some() || level_filter.is_some() {
+            20
+        } else {
+            limit
+        };
         let request = AdminBoundarySearchRequest {
             query: str_field("query"),
             province: str_field("province"),
@@ -1043,7 +1063,7 @@ impl UnifiedApplication for AgentApplication {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            limit: Some(limit),
+            limit: Some(request_limit),
         };
         let response = self
             .0
@@ -1052,33 +1072,56 @@ impl UnifiedApplication for AgentApplication {
         let candidates: Vec<Value> = response
             .results
             .into_iter()
-            .take(10)
+            .filter(|item| {
+                country_filter.as_ref().is_none_or(|code| {
+                    item.country_code
+                        .as_deref()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(code))
+                })
+            })
+            .filter(|item| {
+                level_filter.as_ref().is_none_or(|level| {
+                    item.admin_level
+                        .as_deref()
+                        .unwrap_or(item.level.as_str())
+                        .eq_ignore_ascii_case(level)
+                })
+            })
+            .take(limit)
             .map(|item| {
-                let admin_code = if item.provider == "nominatim"
-                    && !item.provider_object_id.starts_with("nominatim:")
-                {
-                    format!("nominatim:{}", item.provider_object_id)
+                let parent_status = if item.parent.is_some() {
+                    "provided"
                 } else {
-                    item.provider_object_id.clone()
+                    "not_provided"
                 };
                 json!({
-                    "admin_code": admin_code,
+                    "admin_code": item.boundary_id.clone(),
                     "code": item.id,
+                    "boundary_id": item.boundary_id,
                     "name": item.name,
-                    "full_name": item.display_name,
+                    "full_name": item.display_name.clone(),
                     "display_name": item.display_name,
                     "level": item.level,
+                    "admin_level": item.admin_level,
+                    "parent": item.parent,
+                    "parent_status": parent_status,
                     "country_code": item.country_code,
                     "provider": item.provider,
+                    "provider_object_id": item.provider_object_id,
+                    "source": item.source,
+                    "attribution": item.attribution,
+                    "cache_status": item.cache_status,
                     "bbox": [item.bbox.west, item.bbox.south, item.bbox.east, item.bbox.north],
                 })
             })
             .collect();
+        let selection_required = candidates.len() > 1;
         Ok(json!({
             "ok": response.ok,
             "provider": response.provider,
             "warning": response.warning,
             "count": candidates.len(),
+            "selection_required": selection_required,
             "candidates": candidates,
         }))
     }

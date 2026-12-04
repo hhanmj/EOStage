@@ -1199,7 +1199,7 @@ fn input_schema(tool_id: &str) -> Value {
             json!([]),
             json!({
                 "query": {"type": "string", "minLength": 1, "maxLength": 160,
-                    "description": "检索地名或行政区名称，例如 四川省、成都市 或 Paris"},
+                    "description": "检索地名或行政区名称，例如 四川省、成都市 或 Paris；返回多个候选时先请用户选择，不要默认使用第一条"},
                 "province": {"type": "string", "maxLength": 160, "description": "可选省级名称"},
                 "city": {"type": "string", "maxLength": 160, "description": "可选市级名称"},
                 "district": {"type": "string", "maxLength": 160, "description": "可选区县级名称"},

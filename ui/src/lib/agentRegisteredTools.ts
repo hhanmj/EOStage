@@ -72,7 +72,7 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
   {
     tool_id: "admin_boundary_search",
     name_zh: "查询行政区边界候选",
-    description_zh: "按省/市/区县关键词查询内置权威离线行政区名录及精确外接矩形候选列表。",
+    description_zh: "按地名或精确编码查询行政区划候选，返回来源、层级、上级区划与精确候选标识；多个候选需用户选择。",
     target_command: "application_admin_boundary_search",
     input_ref: "AdminBoundarySearchRequest",
     output_ref: "AdminBoundarySearchResult",
@@ -82,8 +82,9 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: true,
     requiresRuntime: ["EOStage 核心服务"],
     paramFields: [
-      { name: "query", type: "string", required: true, description_zh: "省/市/区县行政区名称或行政区划代码关键词" },
-      { name: "limit", type: "integer", required: false, description_zh: "最大候选返回条数（1 至 50）" },
+      { name: "query", type: "string", required: false, description_zh: "省/市/区县行政区名称或代码关键词" },
+      { name: "provider_object_id", type: "string", required: false, description_zh: "可选精确提供方对象标识" },
+      { name: "limit", type: "integer", required: false, description_zh: "最大候选返回条数（1 至 20）" },
     ],
   },
   {
@@ -99,7 +100,7 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: true,
     requiresRuntime: ["地图工作台状态", "本地 Store"],
     paramFields: [
-      { name: "adcode", type: "string", required: false, description_zh: "6 位行政区划代码（与 bbox 二选一，优先精确边界）" },
+      { name: "admin_code", type: "string", required: false, description_zh: "admin_boundary_search 返回的精确候选标识（与 bbox 二选一）" },
       { name: "bbox", type: "array", required: false, description_zh: "地理外接矩形 [west, south, east, north]" },
       { name: "display_name", type: "string", required: false, description_zh: "工作区显示名称（如安徽省合肥市）" },
     ],

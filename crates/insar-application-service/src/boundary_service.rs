@@ -1100,6 +1100,25 @@ fn normalize_candidates(
         .collect()
 }
 
+fn boundary_parent(name: &str, display_name: &str) -> Option<String> {
+    let name = name.trim();
+    let display_name = display_name.trim();
+    if name.is_empty() || display_name.is_empty() || display_name == name {
+        return None;
+    }
+    if let Some(prefix) = display_name.strip_suffix(name) {
+        let parent = prefix.trim_end_matches(['/', ',', '，', ' ']).trim();
+        if !parent.is_empty() {
+            return Some(parent.to_owned());
+        }
+    }
+    display_name
+        .split_once(',')
+        .map(|(_, parent)| parent.trim())
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_owned)
+}
+
 fn normalize_candidate(
     provider: &str,
     candidate: ProviderBoundaryCandidate,
@@ -1134,12 +1153,13 @@ fn normalize_candidate(
     }
     let boundary_id = format!("{provider}:{provider_object_id}");
     let admin_level = candidate.admin_level;
+    let parent = boundary_parent(&candidate.name, &candidate.display_name);
     Ok(AdminBoundaryResult {
         id: boundary_id.clone(),
         label: display_name.to_owned(),
-        name: name.to_owned(),
+        name: candidate.name,
         level: admin_level.clone().unwrap_or_default(),
-        parent: None,
+        parent,
         boundary_id,
         provider: provider.to_owned(),
         provider_object_id: provider_object_id.to_owned(),
@@ -1195,12 +1215,13 @@ pub(crate) fn normalize_feature(
     let boundary_id = format!("{provider}:{provider_object_id}");
     let admin_level = feature.admin_level;
     let level = admin_level.clone().unwrap_or_default();
+    let parent = boundary_parent(&feature.name, &feature.display_name);
     Ok(AdminBoundaryResult {
         id: boundary_id.clone(),
-        label: display_name.to_owned(),
-        name: name.to_owned(),
+        label: feature.display_name.clone(),
+        name: feature.name,
         level,
-        parent: None,
+        parent,
         boundary_id,
         provider: provider.to_owned(),
         provider_object_id: provider_object_id.to_owned(),

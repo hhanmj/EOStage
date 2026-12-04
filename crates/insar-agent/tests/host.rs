@@ -108,7 +108,21 @@ impl UnifiedApplication for FakeService {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(json!({
             "query": input.get("query").and_then(Value::as_str).unwrap_or(""),
-            "items": [{"admin_code": "510000", "display_name": "四川省", "bbox": [97.35, 26.05, 108.55, 34.32]}]
+            "items": [{
+                "admin_code": "datav:510000",
+                "boundary_id": "datav:510000",
+                "provider": "datav",
+                "provider_object_id": "510000",
+                "display_name": "四川省",
+                "level": "province",
+                "admin_level": "province",
+                "parent": null,
+                "parent_status": "not_provided",
+                "source": "DataV areas_v3",
+                "attribution": "DataV.GeoAtlas",
+                "cache_status": "miss",
+                "bbox": [97.35, 26.05, 108.55, 34.32]
+            }]
         }))
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
@@ -475,12 +489,18 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
             &json!({"query": "四川省", "limit": 5}),
         )
         .unwrap();
-    assert_eq!(candidates.summary["items"][0]["admin_code"], "510000");
+    assert_eq!(candidates.summary["items"][0]["admin_code"], "datav:510000");
+    assert_eq!(candidates.summary["items"][0]["provider"], "datav");
+    assert_eq!(candidates.summary["items"][0]["source"], "DataV areas_v3");
+    assert_eq!(
+        candidates.summary["items"][0]["parent_status"],
+        "not_provided"
+    );
 
     let bound = port
         .submit(
             "application_set_working_aoi",
-            &json!({"admin_code": "510000"}),
+            &json!({"admin_code": "datav:510000"}),
         )
         .unwrap()
         .summary;
@@ -495,6 +515,16 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
         .as_str()
         .is_some_and(|w| w.contains("km²")));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn working_aoi_schema_requires_an_exact_search_candidate() {
+    let schema = insar_agent::host::plan_input_schema("working_aoi_set").unwrap();
+    let description = schema["properties"]["admin_code"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("精确 admin_code"), "{description}");
+    assert!(description.contains("不要猜测编码"), "{description}");
 }
 
 #[test]
