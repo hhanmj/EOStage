@@ -500,6 +500,50 @@ impl UnifiedApplication for Fake {
                 ]
             }));
         }
+        if query == "__ambiguous_same_label__" {
+            return Ok(json!({
+                "query": query,
+                "selection_required": true,
+                "items": [
+                    {
+                        "admin_code": "nominatim:relation:1",
+                        "boundary_id": "nominatim:relation:1",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:1",
+                        "display_name": "Springfield",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-89.65, 39.70, -89.60, 39.78]
+                    },
+                    {
+                        "admin_code": "nominatim:relation:2",
+                        "boundary_id": "nominatim:relation:2",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:2",
+                        "display_name": "Springfield",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-93.32, 37.19, -93.28, 37.23]
+                    }
+                ]
+            }));
+        }
+        if query == "__ambiguous_exact__" {
+            return Ok(json!({
+                "query": query,
+                "selection_required": false,
+                "items": [{
+                    "admin_code": "nominatim:relation:2",
+                    "boundary_id": "nominatim:relation:2",
+                    "provider": "nominatim",
+                    "provider_object_id": "relation:2",
+                    "display_name": "Springfield, Missouri, United States",
+                    "level": "state",
+                    "admin_level": "state",
+                    "bbox": [-93.32, 37.19, -93.28, 37.23]
+                }]
+            }));
+        }
         let items = if query.contains("四川") || query == "510000" {
             json!([{
                 "admin_code": "datav:510000",
@@ -12048,6 +12092,45 @@ fn unverified_admin_code_is_refused_before_preview_even_when_name_matches() {
 }
 
 #[test]
+fn legacy_unversioned_admin_verification_state_is_invalidated() {
+    let f = fixture("admin-legacy-state", vec![]);
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    fs::write(
+        session_dir.join("verified_admin_codes.json"),
+        json!({"codes": ["510000", "nominatim:relation:1"]}).to_string(),
+    )
+    .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "p-legacy",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "510000"}
+                }]
+            }),
+        ),
+        raw_turn("旧核验状态不能继续使用。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "用编码 510000 设置研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
 fn boundary_search_rejects_unknown_fields_before_a_warm_cache_hit() {
     let f = fixture("admin-warm-cache-validation", vec![]);
     f.replay.turns.lock().unwrap().extend([
@@ -12099,6 +12182,21 @@ fn ambiguous_admin_candidate_requires_question_choice_before_bind() {
                 "steps": [{
                     "tool_id": "working_aoi_set",
                     "input": {"admin_code": "nominatim:relation:1"}
+                }]
+            }),
+        ),
+        tool_turn(
+            "adm-exact-requery",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-requery",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
                 }]
             }),
         ),
@@ -12167,6 +12265,89 @@ fn ambiguous_admin_candidate_requires_question_choice_before_bind() {
 
     assert!(f.fake.boundary_previews.load(Ordering::SeqCst) >= 1);
     assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "active");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "plan_refused"
+            && event
+                .payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail.contains("尚未通过 admin_boundary_search 核验"))
+    }));
+}
+
+#[test]
+fn duplicate_labels_do_not_verify_an_unselected_candidate() {
+    let f = fixture("admin-duplicate-label-choice", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-same-label",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_same_label__", "limit": 20}),
+        ),
+        tool_turn(
+            "q-same-label",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择要使用的 Springfield：",
+                "options": [
+                    {"label_zh": "Springfield", "value": "nominatim:relation:1"},
+                    {"label_zh": "Springfield", "value": "nominatim:relation:2"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "p-unselected",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:1"}
+                }]
+            }),
+        ),
+        raw_turn("未选择候选不能绑定。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "查询 Springfield 并选择研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let question_id = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(event) = page.events.into_iter().find(|event| {
+            event.kind == "question_card"
+                && event.payload["run_id"] == json!(run)
+                && event.payload["status"] == json!("waiting")
+        }) {
+            break event.payload["question_id"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting question_card not emitted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    f.host
+        .question_answer(
+            &question_id,
+            json!([{
+                "question_id": "q1",
+                "values": ["nominatim:relation:2"],
+                "labels_zh": ["Springfield"]
+            }]),
+            false,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
     let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
     assert!(trace.iter().any(|event| {
         event.kind == "plan_refused"

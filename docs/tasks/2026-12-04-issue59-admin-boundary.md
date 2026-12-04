@@ -43,8 +43,8 @@
 ## Acceptance
 
 1. `admin_boundary_search` 的每个候选返回精确 `admin_code`、`provider`、`provider_object_id`、`source`、`attribution`、`admin_level`、`parent`（未知时为显式空值）、`cache_status` 和 bbox。
-2. 多个候选返回 `selection_required: true` 和 `matched_count`；宿主把候选置于待选择状态，只有 `ask_user_question` 返回精确 `admin_code` 或唯一对应显示名后才核验，禁止默认绑定第一条。
-3. `working_aoi_set` 使用检索返回的精确 `admin_code` 时，通过现有 AOI 设置流程绑定真实几何；未核验编码在解析/提供方请求/缓存写入之前拒绝。
+2. 多个候选返回 `selection_required: true` 和 `matched_count`；宿主把候选置于待选择状态，只有 `ask_user_question` 返回精确 `admin_code` 或唯一对应显示名后才核验，禁止默认绑定第一条。精确代码优先于显示名；同名显示名不得一次核验多个候选，重查单个候选也不得绕过用户选择。
+3. `working_aoi_set` 使用检索返回的精确 `admin_code` 时，通过现有 AOI 设置流程绑定真实几何；未核验编码在解析/提供方请求/缓存写入之前拒绝。旧版无策略版本的核验状态文件作废，裸编码不得作为已验证身份。
 4. 自由文本重名且无法唯一确定时返回明确失败，不修改 AOI；候选检索本身允许发生，但不得持久化边界几何。
 5. 现有单候选、手动入口、权限模式和会话隔离测试继续通过。
 6. 不新增 UI 入口；工具展示镜像与实际契约一致。

@@ -524,9 +524,12 @@ const VERIFIED_ADMIN_CODES_FILE: &str = "verified_admin_codes.json";
 const VERIFIED_ADMIN_CODES_TMP_FILE: &str = "verified_admin_codes.json.tmp";
 const MAX_VERIFIED_ADMIN_CODES: usize = 256;
 const MAX_ADMIN_CODE_CHARS: usize = 128;
+const VERIFIED_ADMIN_CODES_POLICY_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SessionVerifiedAdminCodesState {
+    #[serde(default)]
+    policy_version: u32,
     #[serde(default)]
     codes: Vec<String>,
 }
@@ -547,7 +550,10 @@ fn normalize_admin_code(raw: &str) -> Option<String> {
             return Some(format!("{}{}", prefix, &trimmed[prefix.len()..]));
         }
     }
-    Some(trimmed.to_owned())
+    if trimmed.contains('|') {
+        return Some(trimmed.to_owned());
+    }
+    None
 }
 
 fn extract_verified_admin_codes_from_value(tool_name: &str, summary: &Value) -> Vec<String> {
@@ -5697,12 +5703,17 @@ where
                 let mut changed = false;
                 for (code, name) in candidates {
                     if selection_required {
-                        pending.entry(code).or_insert(name);
-                    } else {
-                        if codes.insert(code.clone()) {
+                        if pending.len() < MAX_VERIFIED_ADMIN_CODES {
+                            pending.entry(code).or_insert(name);
+                        }
+                    } else if !pending.contains_key(&code) {
+                        if codes.contains(&code) {
+                            names.insert(code, name);
+                        } else if codes.len() < MAX_VERIFIED_ADMIN_CODES {
+                            codes.insert(code.clone());
+                            names.insert(code, name);
                             changed = true;
                         }
-                        names.insert(code, name);
                     }
                 }
                 changed.then(|| codes.clone())
@@ -8940,6 +8951,9 @@ where
         let Ok(parsed) = serde_json::from_slice::<SessionVerifiedAdminCodesState>(&bytes) else {
             return std::collections::HashSet::new();
         };
+        if parsed.policy_version != VERIFIED_ADMIN_CODES_POLICY_VERSION {
+            return std::collections::HashSet::new();
+        }
         let mut out = std::collections::HashSet::new();
         for raw in parsed.codes.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
             if let Some(code) = normalize_admin_code(&raw) {
@@ -8974,7 +8988,10 @@ where
         if clean.len() > MAX_VERIFIED_ADMIN_CODES {
             clean.truncate(MAX_VERIFIED_ADMIN_CODES);
         }
-        let state = SessionVerifiedAdminCodesState { codes: clean };
+        let state = SessionVerifiedAdminCodesState {
+            policy_version: VERIFIED_ADMIN_CODES_POLICY_VERSION,
+            codes: clean,
+        };
         let Ok(value) = serde_json::to_value(&state) else {
             return;
         };
@@ -12407,30 +12424,50 @@ where
                 self.restore_parked(parked);
                 return Err(HostError::Invalid);
             }
-            let selected_candidates: Vec<(String, String)> = parked
-                .state
-                .pending_admin_candidates
+            let exact_codes: std::collections::HashSet<String> = normalized
                 .iter()
-                .filter(|(code, name)| {
-                    normalized.iter().any(|answer| {
-                        answer.values.iter().any(|value| {
-                            normalize_admin_code(value).as_deref() == Some(code.as_str())
-                        }) || answer.labels_zh.iter().any(|label| label == *name)
-                            || answer
-                                .custom_text
-                                .as_deref()
-                                .and_then(normalize_admin_code)
-                                .as_deref()
-                                == Some(code.as_str())
-                    })
+                .flat_map(|answer| {
+                    answer
+                        .values
+                        .iter()
+                        .chain(answer.custom_text.iter())
+                        .filter_map(|value| normalize_admin_code(value))
                 })
-                .map(|(code, name)| (code.clone(), name.clone()))
+                .filter(|code| parked.state.pending_admin_candidates.contains_key(code))
                 .collect();
+            let selected_candidates: Vec<(String, String)> = if !exact_codes.is_empty() {
+                parked
+                    .state
+                    .pending_admin_candidates
+                    .iter()
+                    .filter(|(code, _)| exact_codes.contains(*code))
+                    .map(|(code, name)| (code.clone(), name.clone()))
+                    .collect()
+            } else {
+                let label_matches: Vec<(String, String)> = parked
+                    .state
+                    .pending_admin_candidates
+                    .iter()
+                    .filter(|(_, name)| {
+                        normalized
+                            .iter()
+                            .any(|answer| answer.labels_zh.iter().any(|label| label == *name))
+                    })
+                    .map(|(code, name)| (code.clone(), name.clone()))
+                    .collect();
+                if label_matches.len() == 1 {
+                    label_matches
+                } else {
+                    Vec::new()
+                }
+            };
             if !selected_candidates.is_empty() {
                 for (code, name) in selected_candidates {
                     parked.state.pending_admin_candidates.remove(&code);
-                    parked.state.verified_admin_codes.insert(code.clone());
-                    parked.state.verified_admin_names.insert(code, name);
+                    if parked.state.verified_admin_codes.len() < MAX_VERIFIED_ADMIN_CODES {
+                        parked.state.verified_admin_codes.insert(code.clone());
+                        parked.state.verified_admin_names.insert(code, name);
+                    }
                 }
                 let snapshot = parked.state.verified_admin_codes.clone();
                 self.save_session_verified_admin_codes_for_run(
@@ -13631,6 +13668,12 @@ mod tests {
             Some("nominatim:relation-123")
         );
         assert_eq!(normalize_admin_code(" "), None);
+        assert_eq!(normalize_admin_code("510000"), None);
+        assert_eq!(normalize_admin_code("relation:1"), None);
+        assert_eq!(
+            normalize_admin_code("gbOpen|layer|unit").as_deref(),
+            Some("gbOpen|layer|unit")
+        );
 
         let (_leaf, en_stem) = extract_leaf_admin_stem("Hefei, Anhui, China");
         assert_eq!(en_stem, "Hefei");

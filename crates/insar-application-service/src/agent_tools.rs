@@ -259,6 +259,10 @@ impl AgentApplication {
         .then(|| bare.to_owned())
     }
 
+    fn normalize_provider_object_identity(raw: &str) -> Option<String> {
+        Self::taiwan_adcode_from_tianditu(raw).or_else(|| Some(raw.to_owned()))
+    }
+
     fn resolve_admin_boundary_code(
         &self,
         raw_code: &str,
@@ -1097,12 +1101,15 @@ impl UnifiedApplication for AgentApplication {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
+        let provider_search_filter = provider_object_filter
+            .as_deref()
+            .and_then(Self::normalize_provider_object_identity);
         let request = AdminBoundarySearchRequest {
             query: str_field("query"),
             province: str_field("province"),
             city: str_field("city"),
             district: str_field("district"),
-            provider_object_id: provider_object_filter.clone(),
+            provider_object_id: provider_search_filter,
             // Always ask for the bounded maximum so `selection_required`
             // reflects real ambiguity even when the caller asks for one row.
             limit: Some(20),
@@ -1134,6 +1141,9 @@ impl UnifiedApplication for AgentApplication {
                     item.provider_object_id == *identity
                         || item.boundary_id == *identity
                         || item.id == *identity
+                        || Self::taiwan_adcode_from_tianditu(identity).as_deref()
+                            == Some(item.provider_object_id.as_str())
+                        || *identity == format!("156{}", item.provider_object_id)
                 })
             })
             .collect();
@@ -1366,6 +1376,22 @@ mod tests {
         assert_eq!(
             AgentApplication::taiwan_adcode_from_tianditu("156510000"),
             None
+        );
+    }
+
+    #[test]
+    fn tianditu_search_identity_accepts_six_and_nine_digit_gb_codes() {
+        assert_eq!(
+            AgentApplication::normalize_provider_object_identity("156710100").as_deref(),
+            Some("710100")
+        );
+        assert_eq!(
+            AgentApplication::normalize_provider_object_identity("710100").as_deref(),
+            Some("710100")
+        );
+        assert_eq!(
+            AgentApplication::normalize_provider_object_identity("relation:2").as_deref(),
+            Some("relation:2")
         );
     }
 
