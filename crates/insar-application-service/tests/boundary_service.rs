@@ -783,10 +783,7 @@ fn china_selector_uses_china_provider_and_returns_canonical_geometry() {
         result.results[0].display_name,
         "湖北省 / 恩施土家族苗族自治州 / 巴东县"
     );
-    assert_eq!(
-        result.results[0].parent.as_deref(),
-        Some("湖北省 / 恩施土家族苗族自治州")
-    );
+    assert_eq!(result.results[0].parent, None);
 }
 
 #[test]

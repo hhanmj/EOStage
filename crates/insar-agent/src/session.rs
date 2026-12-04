@@ -496,6 +496,8 @@ struct RunState<S> {
     circuit_breaker: SearchCircuitBreaker,
     consecutive_failures: u8,
     verified_admin_codes: std::collections::HashSet<String>,
+    verified_admin_names: std::collections::HashMap<String, String>,
+    pending_admin_candidates: std::collections::HashMap<String, String>,
     goal_manifest: Option<goal_manifest::GoalManifest>,
     casual_fast_path: bool,
     session_epoch: u64,
@@ -529,27 +531,23 @@ struct SessionVerifiedAdminCodesState {
     codes: Vec<String>,
 }
 
-fn normalize_admin_code_variants(raw: &str) -> Vec<String> {
+fn normalize_admin_code(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_ADMIN_CODE_CHARS
         || trimmed.chars().any(char::is_control)
     {
-        return Vec::new();
+        return None;
     }
-    let mut out = vec![trimmed.to_owned()];
-    for prefix in ["datav:", "nominatim:", "osm:"] {
+    for prefix in ["datav:", "nominatim:", "tianditu:", "osm:"] {
         if trimmed.len() >= prefix.len()
             && trimmed.is_char_boundary(prefix.len())
             && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
         {
-            let bare = trimmed[prefix.len()..].trim();
-            if !bare.is_empty() && !out.iter().any(|existing| existing == bare) {
-                out.push(bare.to_owned());
-            }
+            return Some(format!("{}{}", prefix, &trimmed[prefix.len()..]));
         }
     }
-    out
+    Some(trimmed.to_owned())
 }
 
 fn extract_verified_admin_codes_from_value(tool_name: &str, summary: &Value) -> Vec<String> {
@@ -562,12 +560,55 @@ fn extract_verified_admin_codes_from_value(tool_name: &str, summary: &Value) -> 
     let mut collect_obj = |obj: &serde_json::Map<String, Value>| {
         for field in fields {
             if let Some(raw) = obj.get(*field).and_then(Value::as_str) {
-                for variant in normalize_admin_code_variants(raw) {
-                    if !out.iter().any(|existing| existing == &variant) {
-                        out.push(variant);
+                if let Some(code) = normalize_admin_code(raw) {
+                    if !out.contains(&code) {
+                        out.push(code);
                     }
                 }
             }
+        }
+    };
+    if let Some(obj) = summary.as_object() {
+        collect_obj(obj);
+    } else if let Some(items) = summary.as_array() {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                collect_obj(obj);
+            }
+        }
+    }
+    for arr_key in ["candidates", "items", "results", "matches"] {
+        if let Some(items) = summary.get(arr_key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    collect_obj(obj);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_admin_boundary_candidates_from_value(summary: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut collect_obj = |obj: &serde_json::Map<String, Value>| {
+        let Some(code) = obj
+            .get("admin_code")
+            .or_else(|| obj.get("boundary_id"))
+            .and_then(Value::as_str)
+            .and_then(normalize_admin_code)
+        else {
+            return;
+        };
+        let name = ["display_name", "full_name", "name", "label"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&code)
+            .to_owned();
+        if !out.iter().any(|(existing, _)| existing == &code) {
+            out.push((code, name));
         }
     };
     if let Some(obj) = summary.as_object() {
@@ -5553,6 +5594,8 @@ struct TurnDispatcher<'h, S, M> {
     current_step: Arc<AtomicU64>,
     max_steps: usize,
     verified_admin_codes: Mutex<std::collections::HashSet<String>>,
+    verified_admin_names: Mutex<std::collections::HashMap<String, String>>,
+    pending_admin_candidates: Mutex<std::collections::HashMap<String, String>>,
     goal_manifest: Mutex<Option<goal_manifest::GoalManifest>>,
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
@@ -5638,6 +5681,42 @@ where
         if self.truncated.load(Ordering::Acquire) {
             return;
         }
+        if tool_name == "admin_boundary_search" {
+            let candidates = extract_admin_boundary_candidates_from_value(summary);
+            if candidates.is_empty() {
+                return;
+            }
+            let selection_required = summary
+                .get("selection_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(candidates.len() > 1);
+            let snapshot_to_save = {
+                let mut codes = lock(&self.verified_admin_codes);
+                let mut names = lock(&self.verified_admin_names);
+                let mut pending = lock(&self.pending_admin_candidates);
+                let mut changed = false;
+                for (code, name) in candidates {
+                    if selection_required {
+                        pending.entry(code).or_insert(name);
+                    } else {
+                        if codes.insert(code.clone()) {
+                            changed = true;
+                        }
+                        names.insert(code, name);
+                    }
+                }
+                changed.then(|| codes.clone())
+            };
+            if let Some(snapshot) = snapshot_to_save {
+                self.host.save_session_verified_admin_codes_for_run(
+                    &self.session_id,
+                    self.run_epoch,
+                    &self.truncated,
+                    &snapshot,
+                );
+            }
+            return;
+        }
         let extracted = extract_verified_admin_codes_from_value(tool_name, summary);
         if extracted.is_empty() {
             return;
@@ -5699,6 +5778,7 @@ where
             let mut writer = lock(&self.writer);
             let mut breaker = lock(&self.circuit_breaker);
             let verified_codes = lock(&self.verified_admin_codes).clone();
+            let verified_names = lock(&self.verified_admin_names).clone();
             return match self.host.propose(
                 &self.run_id,
                 &self.session_id,
@@ -5708,6 +5788,7 @@ where
                 &call.arguments,
                 &self.local,
                 &verified_codes,
+                &verified_names,
                 &mut breaker,
                 &mut writer,
             ) {
@@ -5864,6 +5945,20 @@ where
                         obj.insert("bbox".into(), candidate);
                     }
                 }
+            }
+        }
+        if catalog::resolve(&call.name)
+            .map(|tool| tool.effect == "read" && tool.confirmation == "none")
+            .unwrap_or(false)
+        {
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                let mut writer = lock(&self.writer);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
             }
         }
         let read_cache_key = is_cacheable_read_tool(&call.name)
@@ -8847,11 +8942,11 @@ where
         };
         let mut out = std::collections::HashSet::new();
         for raw in parsed.codes.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
-            for variant in normalize_admin_code_variants(&raw) {
+            if let Some(code) = normalize_admin_code(&raw) {
                 if out.len() >= MAX_VERIFIED_ADMIN_CODES {
                     break;
                 }
-                out.insert(variant);
+                out.insert(code);
             }
         }
         out
@@ -8872,7 +8967,7 @@ where
         };
         let mut clean: Vec<String> = codes
             .iter()
-            .flat_map(|code| normalize_admin_code_variants(code))
+            .filter_map(|code| normalize_admin_code(code))
             .collect();
         clean.sort();
         clean.dedup();
@@ -9578,6 +9673,8 @@ where
             circuit_breaker: SearchCircuitBreaker::default(),
             consecutive_failures: 0,
             verified_admin_codes,
+            verified_admin_names: std::collections::HashMap::new(),
+            pending_admin_candidates: std::collections::HashMap::new(),
             goal_manifest: None,
             casual_fast_path,
             session_epoch: run_epoch,
@@ -9616,6 +9713,8 @@ where
             circuit_breaker,
             consecutive_failures,
             verified_admin_codes,
+            verified_admin_names,
+            pending_admin_candidates,
             goal_manifest,
             casual_fast_path,
             session_epoch,
@@ -9654,6 +9753,8 @@ where
             current_step: Arc::clone(&current_step),
             max_steps,
             verified_admin_codes: Mutex::new(verified_admin_codes),
+            verified_admin_names: Mutex::new(verified_admin_names),
+            pending_admin_candidates: Mutex::new(pending_admin_candidates),
             goal_manifest: Mutex::new(goal_manifest),
             read_call_cache: Mutex::new(HashMap::new()),
             active_toolsets: Arc::clone(&active_toolsets),
@@ -9896,6 +9997,8 @@ where
             circuit_breaker,
             consecutive_failures,
             verified_admin_codes,
+            verified_admin_names,
+            pending_admin_candidates,
             goal_manifest,
             ..
         } = dispatcher;
@@ -9909,6 +10012,12 @@ where
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let verified_admin_codes = verified_admin_codes
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let verified_admin_names = verified_admin_names
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending_admin_candidates = pending_admin_candidates
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let goal_manifest = goal_manifest
@@ -9935,6 +10044,8 @@ where
             circuit_breaker,
             consecutive_failures,
             verified_admin_codes,
+            verified_admin_names,
+            pending_admin_candidates,
             goal_manifest,
             casual_fast_path,
             session_epoch,
@@ -10237,6 +10348,7 @@ where
         arguments: &Value,
         local: &LocalContext,
         verified_admin_codes: &std::collections::HashSet<String>,
+        verified_admin_names: &std::collections::HashMap<String, String>,
         circuit_breaker: &mut SearchCircuitBreaker,
         writer: &mut RunWriter,
     ) -> Result<ProposedPlan, PlanRefusal> {
@@ -10332,6 +10444,38 @@ where
                     return Err(refuse("input_invalid").detail(problem));
                 }
                 let raw_admin_code = input.get("admin_code").and_then(Value::as_str);
+                if let Some(raw_code) = raw_admin_code {
+                    let trimmed_code = raw_code.trim();
+                    let verified_by_search = normalize_admin_code(trimmed_code)
+                        .as_deref()
+                        .is_some_and(|code| verified_admin_codes.contains(code));
+                    if !verified_by_search {
+                        let user_lower = local.user_text.to_lowercase();
+                        let mismatched_verified_name = verified_admin_names.iter().find_map(
+                            |(verified_code, verified_name)| {
+                                if verified_code == trimmed_code {
+                                    return None;
+                                }
+                                let (_leaf, stem) = extract_leaf_admin_stem(verified_name);
+                                (stem.chars().count() >= 2
+                                    && user_lower.contains(&stem.to_lowercase()))
+                                .then_some(verified_name)
+                            },
+                        );
+                        let safe_code = history::outbound_text(trimmed_code);
+                        let detail = if let Some(verified_name) = mismatched_verified_name {
+                            format!(
+                                "admin_code {safe_code} 与当前请求地名不匹配（已检索到 {}），且本会话尚未通过 admin_boundary_search 核验",
+                                history::outbound_text(verified_name)
+                            )
+                        } else {
+                            format!(
+                                "admin_code {safe_code} 在本会话中不存在或无法解析的已验证记录，尚未通过 admin_boundary_search 核验，请先调用 admin_boundary_search 查询"
+                            )
+                        };
+                        return Err(refuse("admin_code_unverified").detail(detail));
+                    }
+                }
                 let preview = self
                     .service
                     .application_preview_working_aoi_set(&input)
@@ -10347,50 +10491,6 @@ where
                         };
                         refuse("aoi_unavailable").detail(detail)
                     })?;
-                if let Some(raw_code) = raw_admin_code {
-                    let trimmed_code = raw_code.trim();
-                    let code_variants = normalize_admin_code_variants(trimmed_code);
-                    let verified_by_search = code_variants
-                        .iter()
-                        .any(|variant| verified_admin_codes.contains(variant));
-                    if !verified_by_search {
-                        if let Some(resolved_name) = aoi::name(&preview) {
-                            let (_leaf, stem) = extract_leaf_admin_stem(&resolved_name);
-                            let user_lower = local.user_text.to_lowercase();
-                            let stem_lower = stem.to_lowercase();
-                            if stem.chars().count() >= 2 && !user_lower.contains(&stem_lower) {
-                                let safe_code = history::outbound_text(trimmed_code);
-                                let safe_name = history::outbound_text(resolved_name.trim());
-                                let has_other_place_hint = [
-                                    "省",
-                                    "市",
-                                    "区",
-                                    "县",
-                                    "自治区",
-                                    "特别行政区",
-                                    "自治州",
-                                    "province",
-                                    "city",
-                                    "county",
-                                    "district",
-                                ]
-                                .iter()
-                                .any(|kw| user_lower.contains(kw))
-                                    && !user_lower.contains(&trimmed_code.to_ascii_lowercase());
-                                let detail = if has_other_place_hint {
-                                    format!(
-                                        "admin_code {safe_code} 解析为 {safe_name}，与当前请求地名不匹配，且本会话未通过 admin_boundary_search 核验"
-                                    )
-                                } else {
-                                    format!(
-                                        "admin_code {safe_code}（解析为 {safe_name}）在本会话中尚未通过 admin_boundary_search 核验，请先调用 admin_boundary_search 查询"
-                                    )
-                                };
-                                return Err(refuse("admin_code_unverified").detail(detail));
-                            }
-                        }
-                    }
-                }
                 staged_working_aoi = Some(preview);
             }
             if tool_id == "search_start" {
@@ -12307,6 +12407,39 @@ where
                 self.restore_parked(parked);
                 return Err(HostError::Invalid);
             }
+            let selected_candidates: Vec<(String, String)> = parked
+                .state
+                .pending_admin_candidates
+                .iter()
+                .filter(|(code, name)| {
+                    normalized.iter().any(|answer| {
+                        answer.values.iter().any(|value| {
+                            normalize_admin_code(value).as_deref() == Some(code.as_str())
+                        }) || answer.labels_zh.iter().any(|label| label == *name)
+                            || answer
+                                .custom_text
+                                .as_deref()
+                                .and_then(normalize_admin_code)
+                                .as_deref()
+                                == Some(code.as_str())
+                    })
+                })
+                .map(|(code, name)| (code.clone(), name.clone()))
+                .collect();
+            if !selected_candidates.is_empty() {
+                for (code, name) in selected_candidates {
+                    parked.state.pending_admin_candidates.remove(&code);
+                    parked.state.verified_admin_codes.insert(code.clone());
+                    parked.state.verified_admin_names.insert(code, name);
+                }
+                let snapshot = parked.state.verified_admin_codes.clone();
+                self.save_session_verified_admin_codes_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &snapshot,
+                );
+            }
             let summary = sanitize_user_question_text(&summary_parts.join(" | "), 240);
             let result = json!({
                 "question_id": question_id,
@@ -13484,22 +13617,20 @@ mod tests {
     }
 
     #[test]
-    fn admin_code_variant_case_and_leaf_stem_handles_english_nominatim_names() {
+    fn admin_code_normalization_keeps_provider_scope_exact() {
         assert_eq!(
-            normalize_admin_code_variants("DataV:341200"),
-            vec!["DataV:341200".to_owned(), "341200".to_owned()]
+            normalize_admin_code("DataV:341200").as_deref(),
+            Some("datav:341200")
         );
         assert_eq!(
-            normalize_admin_code_variants("OSM:999001"),
-            vec!["OSM:999001".to_owned(), "999001".to_owned()]
+            normalize_admin_code("OSM:999001").as_deref(),
+            Some("osm:999001")
         );
         assert_eq!(
-            normalize_admin_code_variants("  NOMINATIM:relation-123  "),
-            vec![
-                "NOMINATIM:relation-123".to_owned(),
-                "relation-123".to_owned(),
-            ]
+            normalize_admin_code("  NOMINATIM:relation-123  ").as_deref(),
+            Some("nominatim:relation-123")
         );
+        assert_eq!(normalize_admin_code(" "), None);
 
         let (_leaf, en_stem) = extract_leaf_admin_stem("Hefei, Anhui, China");
         assert_eq!(en_stem, "Hefei");

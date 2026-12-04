@@ -231,10 +231,36 @@ fn admin_boundary_candidates_preserve_provenance_and_require_explicit_selection(
     assert_eq!(candidates[0]["source"], "OpenStreetMap Nominatim");
     assert_eq!(candidates[0]["attribution"], "© OpenStreetMap contributors");
     assert_eq!(candidates[0]["admin_level"], "state");
-    assert_eq!(candidates[0]["parent"], "Illinois, United States");
+    assert_eq!(candidates[0]["parent"], Value::Null);
+    assert_eq!(candidates[0]["parent_status"], "not_provided");
     assert_eq!(candidates[0]["cache_status"], "miss");
     assert_eq!(candidates[0]["bbox"], json!([-89.65, 39.70, -89.60, 39.78]));
     assert!(candidates[0].get("geometry").is_none());
+}
+
+#[test]
+fn boundary_limit_one_still_reports_ambiguity_and_exact_filter_is_enforced() {
+    let (service, _store, _searches, _resolves) = fixture();
+    let mut port = HostPort::new(AgentApplication(Arc::new(service)));
+
+    let limited = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Springfield", "limit": 1}),
+    );
+    assert_eq!(limited["count"], 1);
+    assert_eq!(limited["matched_count"], 2);
+    assert_eq!(limited["selection_required"], true);
+
+    let exact = read(
+        &mut port,
+        "application_admin_boundary_search",
+        json!({"query": "Springfield", "provider_object_id": "relation:2", "limit": 20}),
+    );
+    assert_eq!(exact["count"], 1);
+    assert_eq!(exact["matched_count"], 1);
+    assert_eq!(exact["selection_required"], false);
+    assert_eq!(exact["candidates"][0]["admin_code"], "nominatim:relation:2");
 }
 
 #[test]

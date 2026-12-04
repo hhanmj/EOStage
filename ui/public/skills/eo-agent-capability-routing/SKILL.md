@@ -23,3 +23,11 @@ license: Apache-2.0
 | 要解决的问题 | 配方 |
 |---|---|
 | 逐步核对工具能力和上游产物 | [check-capability-prerequisites.md](references/check-capability-prerequisites.md) |
+
+## Administrative boundary candidate selection
+
+1. Use `admin_boundary_search` for place-name or exact administrative-code lookup. Treat its `candidates` as discoveries, not as a bound AOI.
+2. If `selection_required` is `true`, call `ask_user_question` and put each candidate's exact `admin_code` in the option `value`. Show the candidate `display_name`, `level`, `provider`, and `source` so the user can disambiguate.
+3. Only after the user's answer, pass the selected exact `admin_code` to `working_aoi_set`. Never guess a code, strip its provider prefix, or bind the first candidate without a user choice.
+4. If `parent` is `null`, report the parent as unknown. Do not infer administrative hierarchy from display text.
+5. A rejected or unverified code must not trigger another boundary lookup or cache write; call `admin_boundary_search` first and let the user choose when needed.

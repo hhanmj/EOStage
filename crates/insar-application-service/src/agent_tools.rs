@@ -251,27 +251,31 @@ impl AgentApplication {
         }
     }
 
+    fn taiwan_adcode_from_tianditu(raw: &str) -> Option<String> {
+        let bare = raw.strip_prefix("156").unwrap_or(raw);
+        (bare.len() == 6
+            && bare.starts_with("71")
+            && bare.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| bare.to_owned())
+    }
+
     fn resolve_admin_boundary_code(
         &self,
         raw_code: &str,
     ) -> Result<AdminBoundaryResult, ErrorClass> {
-        let code = raw_code
-            .trim()
-            .strip_prefix("datav:")
-            .unwrap_or(raw_code.trim())
-            .trim();
-        if code.is_empty() {
+        let raw = raw_code.trim();
+        if raw.is_empty() {
             return Err(ErrorClass::InvalidParameters);
         }
-        if code.contains('|') {
+        if raw.contains('|') {
             return self
                 .0
                 .geo_boundary_resolve(&GeoBoundaryResolveRequest {
-                    provider_object_id: code.to_owned(),
+                    provider_object_id: raw.to_owned(),
                 })
                 .map_err(service_error);
         }
-        if let Some(nominatim_id) = code.strip_prefix("nominatim:") {
+        if let Some(nominatim_id) = raw.strip_prefix("nominatim:") {
             return self
                 .0
                 .admin_boundary_resolve(&AdminBoundaryResolveRequest {
@@ -280,6 +284,46 @@ impl AgentApplication {
                 })
                 .map_err(service_error);
         }
+        if let Some(tianditu_id) = raw.strip_prefix("tianditu:") {
+            let adcode = Self::taiwan_adcode_from_tianditu(tianditu_id)
+                .ok_or(ErrorClass::InvalidParameters)?;
+            let city = Self::taiwan_city_for_adcode(&adcode)
+                .ok_or(ErrorClass::InvalidParameters)?
+                .to_owned();
+            let search = self
+                .0
+                .admin_boundary_search(&AdminBoundarySearchRequest {
+                    province: "台湾省".to_owned(),
+                    city,
+                    provider_object_id: Some(adcode.clone()),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .map_err(service_error)?;
+            let mut matches = search.results.into_iter();
+            let candidate = matches.next().ok_or(ErrorClass::InvalidParameters)?;
+            if matches.next().is_some()
+                || candidate.provider != "tianditu"
+                || !matches!(
+                    candidate.provider_object_id.as_str(),
+                    id if id == adcode || id == format!("156{adcode}")
+                )
+            {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            if candidate.geometry.is_none() {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            return Ok(candidate);
+        }
+        let code = if let Some(datav_id) = raw.strip_prefix("datav:") {
+            if datav_id.len() != 6 || !datav_id.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            datav_id
+        } else {
+            raw
+        };
         if code.starts_with("relation:")
             || code.starts_with("way:")
             || code.starts_with("node:")
@@ -1047,29 +1091,27 @@ impl UnifiedApplication for AgentApplication {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let request_limit = if country_filter.is_some() || level_filter.is_some() {
-            20
-        } else {
-            limit
-        };
+        let provider_object_filter = input
+            .get("provider_object_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let request = AdminBoundarySearchRequest {
             query: str_field("query"),
             province: str_field("province"),
             city: str_field("city"),
             district: str_field("district"),
-            provider_object_id: input
-                .get("provider_object_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            limit: Some(request_limit),
+            provider_object_id: provider_object_filter.clone(),
+            // Always ask for the bounded maximum so `selection_required`
+            // reflects real ambiguity even when the caller asks for one row.
+            limit: Some(20),
         };
         let response = self
             .0
             .admin_boundary_search(&request)
             .map_err(service_error)?;
-        let candidates: Vec<Value> = response
+        let matched: Vec<AdminBoundaryResult> = response
             .results
             .into_iter()
             .filter(|item| {
@@ -1087,6 +1129,18 @@ impl UnifiedApplication for AgentApplication {
                         .eq_ignore_ascii_case(level)
                 })
             })
+            .filter(|item| {
+                provider_object_filter.as_ref().is_none_or(|identity| {
+                    item.provider_object_id == *identity
+                        || item.boundary_id == *identity
+                        || item.id == *identity
+                })
+            })
+            .collect();
+        let matched_count = matched.len();
+        let selection_required = matched_count > 1;
+        let candidates: Vec<Value> = matched
+            .into_iter()
             .take(limit)
             .map(|item| {
                 let parent_status = if item.parent.is_some() {
@@ -1115,12 +1169,12 @@ impl UnifiedApplication for AgentApplication {
                 })
             })
             .collect();
-        let selection_required = candidates.len() > 1;
         Ok(json!({
             "ok": response.ok,
             "provider": response.provider,
             "warning": response.warning,
             "count": candidates.len(),
+            "matched_count": matched_count,
             "selection_required": selection_required,
             "candidates": candidates,
         }))
@@ -1292,6 +1346,26 @@ mod tests {
         assert_eq!(
             filter_keys,
             vec!["spacecraft", "processing_levels", "cloud_cover_lte"]
+        );
+    }
+
+    #[test]
+    fn tianditu_taiwan_codes_normalize_to_the_verified_six_digit_identity() {
+        assert_eq!(
+            AgentApplication::taiwan_adcode_from_tianditu("710100").as_deref(),
+            Some("710100")
+        );
+        assert_eq!(
+            AgentApplication::taiwan_adcode_from_tianditu("156710100").as_deref(),
+            Some("710100")
+        );
+        assert_eq!(
+            AgentApplication::taiwan_adcode_from_tianditu("510000"),
+            None
+        );
+        assert_eq!(
+            AgentApplication::taiwan_adcode_from_tianditu("156510000"),
+            None
         );
     }
 

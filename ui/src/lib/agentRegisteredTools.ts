@@ -72,7 +72,7 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
   {
     tool_id: "admin_boundary_search",
     name_zh: "查询行政区边界候选",
-    description_zh: "按地名或精确编码查询行政区划候选，返回来源、层级、上级区划与精确候选标识；多个候选需用户选择。",
+    description_zh: "按地名或精确编码查询行政区划候选，返回来源、层级、上级区划（未知时明确为空）与精确候选标识；多个候选需用户选择。",
     target_command: "application_admin_boundary_search",
     input_ref: "AdminBoundarySearchRequest",
     output_ref: "AdminBoundarySearchResult",

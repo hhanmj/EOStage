@@ -2,7 +2,7 @@
 
 ## Objective
 
-让用户通过现有 GeoAgent 行政区划工具查询 AOI 候选时，得到可审计的来源、层级、上级区划和精确候选标识；存在多个候选时必须明确要求选择，绑定 AOI 只能使用本次会话检索返回的精确候选，不能静默采用第一条自由文本匹配。
+让用户通过现有 GeoAgent 行政区划工具查询 AOI 候选时，得到可审计的来源、层级、上级区划（提供方未给出时显式为空）和精确候选标识；存在多个候选时必须通过用户选择确定，绑定 AOI 只能使用本次会话检索返回并由用户选定的精确候选，不能静默采用第一条自由文本匹配。
 
 本切片是 Owner 2026-12-04 数据准备能力任务（私有研究 issue #59）的第一个 P0 纵向切片。
 
@@ -12,13 +12,13 @@
 - Implementation branch: `feat/59-agent-data-prep`。
 - Base: public `hhanmj/EOStage` `main@430bd9b98be7cff880e7ccfa2ed712009ab70402`。
 - Initial worktree: clean；无保留 WIP。
-- Status: `reported`；本文件只记录任务边界，不代表运行时验收。
+- Status: `verified-offline`；实现、聚焦/受影响测试和静态门禁通过，独立复审整改后的第二轮只读验收待完成。
 
 ## Non-goals
 
 - 不新增独立 UI、工作台或 Agent 循环。
 - 不新增坐标转换、文件元数据检查、矢量转换或 DEM 地形算子。
-- 不改变行政区划提供方路由、缓存策略或权限模式。
+- 不改变行政区划提供方路由或权限模式；Tianditu 仅跳过当前 Store schema 不支持的缓存写入，不改 schema。
 - 不承诺乡村级覆盖，不把 bbox 当作行政区边界。
 - 不修改 P1 范围、发布流程或远端分支。
 
@@ -43,21 +43,22 @@
 ## Acceptance
 
 1. `admin_boundary_search` 的每个候选返回精确 `admin_code`、`provider`、`provider_object_id`、`source`、`attribution`、`admin_level`、`parent`（未知时为显式空值）、`cache_status` 和 bbox。
-2. 多个候选返回 `selection_required: true`；技能/schema 明确要求用户选择精确候选，禁止默认绑定第一条。
-3. `working_aoi_set` 使用检索返回的精确 `admin_code` 时，通过现有 AOI 设置流程绑定真实几何。
-4. 自由文本重名且无法唯一确定时返回明确失败，不修改 AOI，不产生额外提供方/缓存副作用。
+2. 多个候选返回 `selection_required: true` 和 `matched_count`；宿主把候选置于待选择状态，只有 `ask_user_question` 返回精确 `admin_code` 或唯一对应显示名后才核验，禁止默认绑定第一条。
+3. `working_aoi_set` 使用检索返回的精确 `admin_code` 时，通过现有 AOI 设置流程绑定真实几何；未核验编码在解析/提供方请求/缓存写入之前拒绝。
+4. 自由文本重名且无法唯一确定时返回明确失败，不修改 AOI；候选检索本身允许发生，但不得持久化边界几何。
 5. 现有单候选、手动入口、权限模式和会话隔离测试继续通过。
 6. 不新增 UI 入口；工具展示镜像与实际契约一致。
 
 ## Required verification
 
 - 先添加失败测试，证明当前投影缺少来源/上级区划、精确标识和重名拒收。
-- `cargo test --locked --offline -p insar-application-service --test agent_boundary_tools --test boundary_service`
-- `cargo test --locked --offline -p insar-agent --test host --test session --test catalog`
-- `cargo fmt --all -- --check`（若 Windows 路径长度阻止单次调用，按包执行并记录原因）。
+- `cargo test --locked --offline -p insar-application-service --test agent_boundary_tools --test boundary_service --test agent_tools --test boundary_source_policy`
+- `cargo test --locked --offline -p insar-agent --lib --test host --test session --test catalog --test permission`
+- `cargo fmt -p insar-agent -p insar-application-service -- --check`（完整 `--all` 在长 Windows 路径下触发 error 206，按包检查并记录原因）。
+- `cargo clippy --locked --offline -p insar-agent -p insar-application-service --all-targets -- -D warnings`
 - `node scripts/generate_v3_contracts.mjs --check`
-- `npm --prefix ui run check` 及受影响 UI 单测。
-- `python scripts/check_public_hygiene.py`
+- `npm --prefix ui run check`、`npm --prefix ui run test:unit`、`npm --prefix ui run build:tauri`
+- `python scripts/check_public_hygiene.py`、`python scripts/check_ascii_quotes.py`
 - `git diff --check`
 - 实现与聚焦测试通过后，派独立只读审查从 `agent_send` 最外层入口追踪到候选投影、会话核验和 AOI 绑定。
 
