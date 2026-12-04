@@ -39,6 +39,7 @@ struct Fake {
     submits: Arc<AtomicUsize>,
     boundary_previews: Arc<AtomicUsize>,
     boundary_searches: Arc<AtomicUsize>,
+    raster_inspections: Arc<Mutex<Vec<PathBuf>>>,
     /// Makes the next Store critical sections fail as if the Store were gone.
     store_down: Arc<std::sync::atomic::AtomicBool>,
     /// Runs once at the first failing Store access (e.g. a concurrent cancel).
@@ -589,6 +590,24 @@ impl UnifiedApplication for Fake {
         };
         Ok(json!({"query": query, "items": items}))
     }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        self.raster_inspections
+            .lock()
+            .unwrap()
+            .push(path.to_path_buf());
+        Ok(json!({
+            "ok": true,
+            "format": "GTiff",
+            "size_bytes": 2048,
+            "width": 32,
+            "height": 16,
+            "band_count": 2,
+            "band_dtypes": ["UInt16", "UInt16"],
+            "crs": {"status": "declared", "value": "EPSG:32650"},
+            "runtime": {"status": "available"},
+            "limitations": ["local_read_only", "metadata_only"]
+        }))
+    }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.boundary_previews.fetch_add(1, Ordering::SeqCst);
         if input.get("clear") == Some(&json!(true)) {
@@ -840,6 +859,7 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
         submits: Arc::new(AtomicUsize::new(0)),
         boundary_previews: Arc::new(AtomicUsize::new(0)),
         boundary_searches: Arc::new(AtomicUsize::new(0)),
+        raster_inspections: Arc::new(Mutex::new(Vec::new())),
         store_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         on_store_down: Arc::new(Mutex::new(None)),
         before_store: Arc::new(Mutex::new(None)),
@@ -6206,7 +6226,10 @@ fn a_local_path_in_the_message_is_replaced_and_the_run_goes_on() {
     f.wait_for("conclusion");
     let body = first_outbound(&f, &run_id).to_string();
     assert!(!body.contains("C:/Users"), "{body}");
-    assert!(body.contains("看看 [local-reference]"), "{body}");
+    assert!(
+        body.contains("看看 [local-reference:message_file]"),
+        "{body}"
+    );
     assert_eq!(f.run_status(&run_id), "completed");
 }
 
@@ -12052,6 +12075,92 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
             .any(|d| d.contains("与当前请求地名不匹配")),
         "wrong city in same province must report mismatch: {refused_details2:?}"
     );
+}
+
+#[test]
+fn local_raster_inspect_uses_message_file_reference_without_leaking_path() {
+    let f = fixture("local-raster-message-file", vec![]);
+    let path = r"D:\fixtures\scene.tif";
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-1", "local_raster_inspect", json!({})),
+        raw_turn("栅格元数据已读取。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            &format!("请检查文件 {path} 的元数据"),
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(
+        f.fake.raster_inspections.lock().unwrap().as_slice(),
+        &[PathBuf::from(path)]
+    );
+    let outbound = first_outbound(&f, &run).to_string();
+    assert!(
+        outbound.contains("[local-reference:message_file]"),
+        "{outbound}"
+    );
+    assert!(!outbound.contains(path), "{outbound}");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    let trace_text = serde_json::to_string(&trace).unwrap();
+    assert!(!trace_text.contains(path), "{trace_text}");
+    assert!(trace_text.contains("local_raster_inspect"), "{trace_text}");
+}
+
+#[test]
+fn local_raster_inspect_rejects_model_supplied_paths_before_native_io() {
+    let f = fixture("local-raster-model-path", vec![]);
+    let path = r"D:\fixtures\scene.tif";
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "raster-invalid",
+            "local_raster_inspect",
+            json!({"source": path}),
+        ),
+        raw_turn("路径参数不被接受。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "检查栅格文件", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload.get("tool_id").and_then(Value::as_str) == Some("local_raster_inspect")
+            && event.payload.get("reason").and_then(Value::as_str) == Some("input_invalid")
+    }));
+}
+
+#[test]
+fn local_raster_inspect_fails_closed_for_multiple_message_files() {
+    let f = fixture("local-raster-multiple-files", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-multi", "local_raster_inspect", json!({})),
+        raw_turn("多个文件不能一次检查。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            r"检查 D:\fixtures\a.tif 和 D:\fixtures\b.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
 }
 
 #[test]

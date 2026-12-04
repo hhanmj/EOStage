@@ -1822,7 +1822,7 @@
         "评估当前可用工具链能否直接完成某县月度无云 NDVI 栅格交付并列出缺失前提"
       ],
       "fileCount": 2,
-      "totalBytes": 4015,
+      "totalBytes": 4865,
       "files": [
         {
           "path": "references/check-capability-prerequisites.md",
@@ -1831,7 +1831,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 2792,
+          "sizeBytes": 3642,
           "kind": "skill_md"
         }
       ]

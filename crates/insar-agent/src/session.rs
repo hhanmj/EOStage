@@ -785,6 +785,9 @@ struct LocalContext {
     /// A directory named in the message text (W3g); the model sees
     /// `message_dir::PLACEHOLDER`.
     message_dir: Option<String>,
+    /// A raster file named in the message text; the model sees
+    /// `[local-reference:message_file]` and never the path.
+    message_file: Option<PathBuf>,
     /// User message text (kept local) so guardrails can check whether the user
     /// explicitly asked for polarizations such as HH.
     user_text: String,
@@ -1254,6 +1257,7 @@ fn input_schema(tool_id: &str) -> Value {
                 "page": index, "page_size": page_size}),
         ),
         "search_progress" => (json!(["request_id"]), json!({"request_id": id})),
+        "local_raster_inspect" => (json!([]), json!({})),
         "admin_boundary_search" => (
             json!([]),
             json!({
@@ -5411,6 +5415,14 @@ fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
     }
 }
 
+const MESSAGE_FILE_PLACEHOLDER: &str = "[local-reference:message_file]";
+
+fn extract_message_file(text: &str) -> Option<(PathBuf, String)> {
+    let path = extract_single_raster_path_from_text(text)?;
+    let scrubbed = text.replace(&path, MESSAGE_FILE_PLACEHOLDER);
+    Some((PathBuf::from(path), scrubbed))
+}
+
 /// Removes `_vision_images` from a raw extension tool result BEFORE trace
 /// sanitization, validates each image payload via `normalize_image_attachment`,
 /// and produces a bounded `[host-vision]` `user_multimodal` message.
@@ -6820,7 +6832,15 @@ where
         let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
             Some(denial) => Err(denial),
             None => {
-                match lock(&self.executor).call_read(&call.name, &call.arguments, &mut writer) {
+                let read_context = crate::executor::ReadContext {
+                    message_file: self.local.message_file.clone(),
+                };
+                match lock(&self.executor).call_read_with_context(
+                    &call.name,
+                    &call.arguments,
+                    &mut writer,
+                    &read_context,
+                ) {
                     Ok(summary) => Ok(summary),
                     Err(ExecutionError::Stalled) => {
                         let stall_summary = json!({
@@ -9387,6 +9407,16 @@ where
             Some((dir, scrubbed)) => (Some(dir), scrubbed),
             None => (None, text.to_owned()),
         };
+        let (message_file, outbound_text) = match extract_message_file(text) {
+            Some((path, _)) => {
+                let raw = path.to_string_lossy().into_owned();
+                (
+                    Some(path),
+                    outbound_text.replace(&raw, MESSAGE_FILE_PLACEHOLDER),
+                )
+            }
+            None => (None, outbound_text),
+        };
         // Earlier turns of this session, read before this message is added.
         let (earlier, history_turns_count, compacted_toolsets) =
             self.load_earlier_messages(&session_id, &summary.run_ids);
@@ -9504,6 +9534,10 @@ where
             });
             if let Some(dir) = &message_dir {
                 request["message_dir_sha256"] = json!(path_digest(run_id, dir));
+            }
+            if let Some(file) = &message_file {
+                request["message_file_sha256"] =
+                    json!(path_digest(run_id, &file.to_string_lossy()));
             }
             // Sizes only: what history went with this message.
             request["history_turns"] = json!(history_turns_count);
@@ -9751,6 +9785,7 @@ where
             local: LocalContext {
                 aoi: resolved_context_aoi,
                 message_dir,
+                message_file,
                 user_text: text.to_owned(),
                 resumed_from,
             },
@@ -13807,6 +13842,11 @@ mod tests {
             extract_single_raster_path_from_text("对比 /data/a.tif 和 /data/b.tif 两个影像"),
             None
         );
+        let (path, scrubbed) =
+            extract_message_file("分析 \"/Users/alice/my rasters/site a.tif\" 里的农田").unwrap();
+        assert_eq!(path, PathBuf::from("/Users/alice/my rasters/site a.tif"));
+        assert_eq!(scrubbed, "分析 \"[local-reference:message_file]\" 里的农田");
+        assert!(extract_message_file("对比 /data/a.tif 和 /data/b.tif 两个影像").is_none());
     }
 
     #[test]

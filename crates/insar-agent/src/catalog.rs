@@ -55,6 +55,7 @@ const REGISTERED_READ_COMMANDS: &[&str] = &[
     "application_task_overview",
     "application_batch_page",
     "application_search_progress",
+    "application_gis_raster_inspect",
 ];
 // Provider requests or disclosed workspace mutations: disclosed per plan, never silent.
 const REGISTERED_DISCLOSE_COMMANDS: &[&str] =

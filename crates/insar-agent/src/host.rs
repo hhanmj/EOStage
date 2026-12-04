@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// C1 method signatures: all identities refer to the existing Store/ResourceRegistry.
 /// The desktop implementation must use its already-owned ApplicationService,
@@ -98,6 +99,9 @@ pub trait UnifiedApplication: Send {
         Ok(false)
     }
     fn application_admin_boundary_search(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_local_raster_inspect(&self, _path: &Path) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
     /// Resolves the AOI state and geometry that `application_set_working_aoi`
@@ -224,7 +228,8 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
         | "credential_readiness"
         | "source_list"
         | "account_readiness"
-        | "task_overview" => require(
+        | "task_overview"
+        | "local_raster_inspect" => require(
             input.as_object().is_some_and(serde_json::Map::is_empty),
             "input must be an empty object",
         ),
@@ -578,6 +583,31 @@ fn observed_now() -> Result<String, ErrorClass> {
 }
 
 impl<S: UnifiedApplication> ToolPort for HostPort<S> {
+    fn read_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &crate::executor::ReadContext,
+    ) -> Result<ToolResult, ErrorClass> {
+        if target_command == "application_gis_raster_inspect" {
+            if !bounded_input("local_raster_inspect", input) {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            let path = context
+                .message_file
+                .as_deref()
+                .ok_or(ErrorClass::InvalidParameters)?;
+            let summary = self.service.application_local_raster_inspect(path)?;
+            return Ok(ToolResult {
+                summary: crate::run::safe_value(&sanitize(&summary))
+                    .map_err(|_| ErrorClass::Permission)?,
+                observed_at: observed_now()?,
+                source: "native_gis".into(),
+            });
+        }
+        self.read(target_command, input)
+    }
+
     fn read(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
         let tool = catalog::catalog()
             .tools

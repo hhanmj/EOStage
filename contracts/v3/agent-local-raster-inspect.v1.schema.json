@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eostage.local/contracts/v3/agent-local-raster-inspect.v1.schema.json",
+  "title": "EOStage Agent local raster inspection output v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "format", "size_bytes", "width", "height", "band_count", "band_dtypes", "crs", "runtime", "limitations"],
+      "properties": {
+        "ok": {"const": true},
+        "format": {"type": "string", "minLength": 1},
+        "size_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "width": {"type": ["integer", "null"], "minimum": 1},
+        "height": {"type": ["integer", "null"], "minimum": 1},
+        "band_count": {"type": ["integer", "null"], "minimum": 1},
+        "band_dtypes": {"type": "array", "items": {"type": "string"}},
+        "crs": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "value"],
+          "properties": {
+            "status": {"enum": ["declared", "unknown"]},
+            "value": {"type": ["string", "null"]}
+          }
+        },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {"status": {"const": "available"}}
+        },
+        "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error", "runtime", "message_zh"],
+      "properties": {
+        "ok": {"const": false},
+        "error": {"const": "GIS_RUNTIME_UNAVAILABLE"},
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {"status": {"const": "unavailable"}}
+        },
+        "message_zh": {"type": "string", "minLength": 1}
+      }
+    }
+  ]
+}

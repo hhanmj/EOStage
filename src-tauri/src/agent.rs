@@ -275,6 +275,41 @@ fn slim_agent_page_value(mut val: Value) -> Value {
     val
 }
 
+fn local_raster_runtime_unavailable(error: &str) -> Option<Value> {
+    error.starts_with("GIS_ENGINE_UNAVAILABLE").then(|| {
+        json!({
+            "ok": false,
+            "error": "GIS_RUNTIME_UNAVAILABLE",
+            "runtime": {"status": "unavailable"},
+            "message_zh": "原生 GIS 运行时不可用，无法读取栅格元数据。"
+        })
+    })
+}
+
+fn project_local_raster_inspection(raw: &Value) -> Value {
+    let metadata = raw.get("metadata").unwrap_or(&Value::Null);
+    let declared_crs = metadata
+        .get("crs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|crs| !crs.is_empty());
+    json!({
+        "ok": raw.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        "format": metadata.get("driver").and_then(Value::as_str).unwrap_or("unknown"),
+        "size_bytes": raw.get("size_bytes").cloned().unwrap_or(Value::Null),
+        "width": metadata.get("width").cloned().unwrap_or(Value::Null),
+        "height": metadata.get("height").cloned().unwrap_or(Value::Null),
+        "band_count": metadata.get("count").cloned().unwrap_or(Value::Null),
+        "band_dtypes": metadata.get("dtype").cloned().unwrap_or(json!([])),
+        "crs": {
+            "status": if declared_crs.is_some() { "declared" } else { "unknown" },
+            "value": declared_crs
+        },
+        "runtime": {"status": "available"},
+        "limitations": ["local_read_only", "metadata_only"]
+    })
+}
+
 impl StoreAccess for DesktopGeeAgentService {
     fn with_store<T>(&self, operation: impl FnOnce(&mut TaskStore) -> T) -> Result<T, HostError> {
         self.inner.with_store(operation)
@@ -407,6 +442,26 @@ impl UnifiedApplication for DesktopGeeAgentService {
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_admin_boundary_search(input)
+    }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        let raw_path = path.to_string_lossy();
+        let (source, is_remote) = insar_gis::normalize_gdal_source_string(&raw_path)
+            .map_err(|_| ErrorClass::InvalidParameters)?;
+        if is_remote {
+            return Err(ErrorClass::Unsupported);
+        }
+        let app_data_dir = self.inner.data_root().ok_or(ErrorClass::Internal)?;
+        let request = crate::geodata_tools::GisRasterInspectRequest { source };
+        match crate::geodata_tools::execute_gis_raster_inspect(&app_data_dir, &request) {
+            Ok(raw) => Ok(project_local_raster_inspection(&raw)),
+            Err(error) => {
+                if let Some(unavailable) = local_raster_runtime_unavailable(&error) {
+                    Ok(unavailable)
+                } else {
+                    Err(ErrorClass::Unsupported)
+                }
+            }
+        }
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_preview_working_aoi_set(input)
@@ -5516,6 +5571,63 @@ impl AgentChannelTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_raster_projection_keeps_metadata_and_removes_paths() {
+        let raw = json!({
+            "ok": true,
+            "source": r"D:\private\scene.tif",
+            "resolved_gdal_path": r"D:\private\scene.tif",
+            "size_bytes": 2048,
+            "metadata": {
+                "driver": "GTiff",
+                "width": 32,
+                "height": 16,
+                "count": 2,
+                "dtype": ["UInt16", "UInt16"],
+                "crs": "EPSG:32650"
+            }
+        });
+        let projected = project_local_raster_inspection(&raw);
+        assert_eq!(projected["format"], "GTiff");
+        assert_eq!(projected["band_count"], 2);
+        assert_eq!(projected["crs"]["status"], "declared");
+        assert_eq!(projected["crs"]["value"], "EPSG:32650");
+        assert!(!projected.to_string().contains("private"));
+        assert!(!projected.to_string().contains("scene.tif"));
+    }
+
+    #[test]
+    fn local_raster_projection_marks_missing_crs_unknown() {
+        let raw = json!({
+            "ok": true,
+            "size_bytes": 10,
+            "metadata": {
+                "driver": "PNG",
+                "width": 1,
+                "height": 1,
+                "count": 1,
+                "dtype": ["Byte"],
+                "crs": null
+            }
+        });
+        let projected = project_local_raster_inspection(&raw);
+        assert_eq!(projected["crs"]["status"], "unknown");
+        assert_eq!(projected["crs"]["value"], Value::Null);
+    }
+
+    #[test]
+    fn local_raster_runtime_unavailable_is_structured_and_path_free() {
+        let value = local_raster_runtime_unavailable(
+            "GIS_ENGINE_UNAVAILABLE: product-owned native GIS runtime is unavailable",
+        )
+        .unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "GIS_RUNTIME_UNAVAILABLE");
+        assert_eq!(value["runtime"]["status"], "unavailable");
+        assert!(!value.to_string().contains("GIS_ENGINE_UNAVAILABLE"));
+        assert!(local_raster_runtime_unavailable("DEM_INVALID_RASTER: bad").is_none());
+    }
 
     struct NoKeys;
     impl ChannelKeys for NoKeys {

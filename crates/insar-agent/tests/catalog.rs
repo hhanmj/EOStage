@@ -21,6 +21,7 @@ fn catalog_read_tools_are_safe_registered_and_tier_zero() {
         "application_batch_page",
         "application_search_progress",
         "application_admin_boundary_search",
+        "application_gis_raster_inspect",
     ]
     .into_iter()
     .collect();
@@ -142,6 +143,7 @@ fn no_tool_runs_commands_deletes_results_or_the_store_or_writes_credentials() {
             "create_task",
             "task_action",
             "admin_boundary_search",
+            "local_raster_inspect",
             "working_aoi_set",
         ],
         "a new tool must be reviewed against the permission-mode floor"

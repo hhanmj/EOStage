@@ -1,11 +1,14 @@
 use insar_agent::{
-    executor::{ErrorClass, ToolPort},
+    executor::{ErrorClass, ReadContext, ToolPort},
     host::{HostPort, UnifiedApplication},
 };
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 struct FakeService(Arc<AtomicUsize>);
@@ -123,6 +126,30 @@ impl UnifiedApplication for FakeService {
                 "cache_status": "miss",
                 "bbox": [97.35, 26.05, 108.55, 34.32]
             }]
+        }))
+    }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let format = if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("tif"))
+        {
+            "GTiff"
+        } else {
+            "PNG"
+        };
+        Ok(json!({
+            "ok": true,
+            "format": format,
+            "size_bytes": 1234,
+            "width": 10,
+            "height": 20,
+            "band_count": 1,
+            "band_dtypes": ["Byte"],
+            "crs": {"status": "unknown", "value": null},
+            "runtime": {"status": "available"},
+            "limitations": ["local_read_only", "metadata_only"]
         }))
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
@@ -515,6 +542,38 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
         .as_str()
         .is_some_and(|w| w.contains("km²")));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn local_raster_inspect_uses_typed_host_path_and_never_accepts_model_paths() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
+    let context = ReadContext {
+        message_file: Some(PathBuf::from("fixture.tif")),
+    };
+    let result = port
+        .read_with_context("application_gis_raster_inspect", &json!({}), &context)
+        .unwrap();
+    assert_eq!(result.summary["format"], "GTiff");
+    assert_eq!(result.summary["crs"]["status"], "unknown");
+    assert!(!result.summary.to_string().contains("fixture.tif"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert!(port
+        .read_with_context(
+            "application_gis_raster_inspect",
+            &json!({}),
+            &ReadContext::default()
+        )
+        .is_err());
+    assert!(port
+        .read_with_context(
+            "application_gis_raster_inspect",
+            &json!({"source": "fixture.tif"}),
+            &context
+        )
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

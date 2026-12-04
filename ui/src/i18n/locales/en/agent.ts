@@ -321,6 +321,7 @@ export const agent: Messages["agent"] = {
     createTask: "Create download task",
     taskAction: "Task action",
     adminBoundarySearch: "Search administrative boundaries",
+    localRasterInspect: "Inspect local raster metadata",
     globalDisasterSearch: "Search global live disasters",
     aoiValidateBoundary: "Validate AOI boundary safety",
     workingAoiSet: "Set workspace AOI",
