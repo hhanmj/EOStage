@@ -158,3 +158,30 @@ test("Bhoonidhi stale product 403 maps to non-auth guidance without account butt
   assert.equal(staleFailure.cause, stale403Msg);
   assert.equal(staleFailure.guidance, null);
 });
+
+test("Extended science.isro.* Bhoonidhi session/credential errors map to bhoonidhi account action", () => {
+  for (const raw of [
+    "BHOONIDHI_CREDENTIALS_REQUIRED: 请先在「设置 -> 数据服务账号」配置 ISRO Bhoonidhi 账号与密码",
+    "BHOONIDHI_LOGIN_FAILED: invalid grant",
+    "BHOONIDHI_REFRESH_FAILED: session expired",
+  ]) {
+    const resolved = resolveAccountActionFromError(new Error(raw), "science.isro.eos04.mrs-l2b.v1");
+    assert.deepEqual(resolved, {
+      actionAccountId: "bhoonidhi",
+      actionLabel: defaultAccountActionLabel("bhoonidhi"),
+    });
+  }
+});
+
+test("science.opera.rtc-s1.v1 auth errors map cleanly to earthdata account action", () => {
+  for (const raw of [
+    "EARTHDATA_AUTH_REQUIRED: 下载 NASA OPERA RTC-S1 原始 COG 需先登录 NASA Earthdata 账号",
+    "OPERA_RTC_AUTH_REQUIRED: sign in to NASA Earthdata",
+  ]) {
+    const resolved = resolveAccountActionFromError(new Error(raw), "science.opera.rtc-s1.v1");
+    assert.deepEqual(resolved, {
+      actionAccountId: "earthdata",
+      actionLabel: defaultAccountActionLabel("earthdata"),
+    });
+  }
+});

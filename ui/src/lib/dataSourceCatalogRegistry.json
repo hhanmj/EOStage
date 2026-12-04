@@ -928,6 +928,32 @@
       "LOS 视线向投影"
     ]
   },
+  "geodesy.gem.active-faults.v1": {
+    "name": "GEM 全球活动断层参考层 (GAF-DB)",
+    "subtitle": "全球 13,600+ 活动断层矢量与滑移速率 · GeoJSON · CC BY-SA 4.0 · 免账号",
+    "band": "活动构造矢量与形变解释参考",
+    "bandTag": "other",
+    "era": "全新世/第四纪活动构造",
+    "provider": "GEM Foundation (GAF-DB)",
+    "group": "auxiliary",
+    "category": "auxiliary-geodesy",
+    "subcategories": [
+      "primary-all",
+      "auxiliary-all",
+      "auxiliary-geodesy"
+    ],
+    "defaultStatus": "available",
+    "description": "全球地震模型基金会 (GEM Foundation) 协调发布的全球活动断层数据库（GAF-DB），提供标准化 GeoJSON 断层迹线（LineString）、滑动类型、净滑移速率、平均倾角与编目来源（CC BY-SA 4.0），适合与地震目录、GNSS 及 InSAR 形变足迹联合叠加判读。",
+    "satellites": "GEM GAF-DB Harmonized",
+    "timeRange": "静态构造参考层（无时相）",
+    "accountRequirement": "free",
+    "accountText": "免账号",
+    "filters": [
+      "研究区 AOI 空间相交",
+      "滑动类型 (逆冲/正断/走滑/俯冲/扩张)",
+      "最小滑移速率 (mm/yr)"
+    ]
+  },
   "atmospheric.gacos.ztd.v1": {
     "name": "GACOS 大气延迟改正",
     "subtitle": "对流层水汽延迟改正 · 主动按 AOI/日期申请 · 也支持配套自动附带 · 需邮箱",
@@ -1872,6 +1898,192 @@
     "usageNotes": [
       "列表中标为 Free 的景可直接免费拉取高分黑白扫描归档；标为 Paid 的景尚未扫描，需前往 USGS EarthExplorer 下按景付费扫描订单。",
       "早期胶片扫描原始图像通常不包含现代高精度自动坐标网格，下载后若需与现代底图或 DEM 精确叠加对比，建议使用控制点进行地理配准。"
+    ]
+  },
+  "science.isro.eos04.mrs-l2b.v1": {
+    "name": "EOS-04 MRS L2B 雷达归一化后向散射 (ARD)",
+    "subtitle": "C 波段地形归一化 NRB · 局部入射角 / 叠掩阴影掩膜 · Bhoonidhi",
+    "band": "C 波段 (5.4 GHz · MRS L2B ARD)",
+    "bandTag": "C",
+    "era": "2022–至今",
+    "provider": "Bhoonidhi",
+    "group": "orbiting",
+    "category": "primary-sar",
+    "subcategories": [
+      "primary-all",
+      "primary-sar"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "ISRO EOS-04 (RISAT-1A) 中分辨率 ScanSAR L2B 地形归一化后向散射（NRB）分析就绪数据（EOS-04_SAR-MRS_L2B），附带局部入射角与官方叠掩/阴影掩膜，适合洪水与地表变化预览及山地 SAR 可视性判别对照。",
+    "satellites": "EOS-04 (RISAT-1A)",
+    "timeRange": "2022 至今",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "bhoonidhi"
+    ],
+    "accountText": "Bhoonidhi（已接入）",
+    "filters": [
+      "轨道方向 (Node)",
+      "极化方式 (Polarization)",
+      "侧视方向 (Look Direction)"
+    ],
+    "usageNotes": [
+      "本产品为 L2B 辐射地形归一化后向散射幅度与掩膜产品，并非 InSAR 复数相位输入（Bhoonidhi 公开 API 未开放 EOS-04 L1A SLC）。",
+      "产品包通常包含地形归一化后向散射、局部入射角与官方叠掩/阴影掩膜图层，适合对照验证山地几何畸变范围。"
+    ]
+  },
+  "science.isro.resourcesat.liss4.v1": {
+    "name": "ResourceSat-2/2A LISS-4 高分多光谱",
+    "subtitle": "约 5.8 m 多光谱 L2 · 优于 Sentinel-2 10 m · Bhoonidhi",
+    "band": "绿 / 红 / 近红外 3 波段 (约 5.8 m)",
+    "bandTag": "optical",
+    "era": "2011–至今",
+    "provider": "Bhoonidhi",
+    "group": "orbiting",
+    "category": "primary-optical",
+    "subcategories": [
+      "primary-all",
+      "primary-optical"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "ISRO ResourceSat-2 与 ResourceSat-2A 搭载的 LISS-4 多光谱 L2 影像（MX70），空间分辨率约 5.8 米，比 Sentinel-2 的 10 米波段更精细，适合补充印度及周边区域高分辨率光学细节。",
+    "satellites": "ResourceSat-2 · ResourceSat-2A",
+    "timeRange": "2011 至今",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "bhoonidhi"
+    ],
+    "accountText": "Bhoonidhi（已接入）",
+    "filters": [
+      "卫星平台 (ResourceSat-2A / ResourceSat-2)",
+      "空间范围与起止日期"
+    ]
+  },
+  "science.isro.irs1a.liss.v1": {
+    "name": "IRS-1A 历史光学正射档案 (LISS-1/2)",
+    "subtitle": "1988–1996 历史正射影像 · Bhoonidhi",
+    "band": "可见光与近红外 4 波段 (LISS-1 / LISS-2 L2)",
+    "bandTag": "optical",
+    "era": "1988–1996",
+    "provider": "Bhoonidhi",
+    "group": "historical",
+    "category": "primary-optical",
+    "subcategories": [
+      "primary-all",
+      "primary-optical"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "ISRO 首个业务化遥感卫星 IRS-1A 开放的历史 LISS-1（约 72.5 m）与 LISS-2（约 36.25 m）L2 正射影像档案，覆盖 1988 年起的历史地表状态，适合长期地表变化回溯案例。",
+    "satellites": "IRS-1A (LISS-1 / LISS-2)",
+    "timeRange": "1988–1996",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "bhoonidhi"
+    ],
+    "accountText": "Bhoonidhi（已接入）",
+    "filters": [
+      "传感器 (LISS-2 / LISS-1)",
+      "历史时间窗口 (1988–1996)"
+    ],
+    "usageNotes": [
+      "IRS-1A 服役期为 1988–1996 年；检索时建议先使用 1 年以内时间窗口并避免高频连点（Bhoonidhi 搜索限速每分钟 2 次）。"
+    ]
+  },
+  "science.isro.eos04.sm.v1": {
+    "name": "EOS-04 500 m 区域土壤湿度专题",
+    "subtitle": "500 m 表层土壤湿度 · 区域水文背景 · Bhoonidhi",
+    "band": "C 波段主动/被动联合反演 (500 m)",
+    "bandTag": "other",
+    "era": "2022–至今",
+    "provider": "Bhoonidhi",
+    "group": "orbiting",
+    "category": "primary-thematic",
+    "subcategories": [
+      "primary-all",
+      "primary-thematic"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "ISRO 发布的 EOS-04 SAR-MRS 500 米分辨率业务化表层土壤湿度专题产品（EOS-04_SAR-MRS_SM），适合作为区域水文背景参考。",
+    "satellites": "EOS-04 (RISAT-1A)",
+    "timeRange": "2022 至今",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "bhoonidhi"
+    ],
+    "accountText": "Bhoonidhi（已接入）",
+    "filters": [
+      "空间范围与起止日期"
+    ],
+    "usageNotes": [
+      "该产品空间分辨率为 500 m，适合区域水文背景分析，不适合作为单体滑坡体含水量的局部直接观测。"
+    ]
+  },
+  "science.opera.rtc-s1.v1": {
+    "name": "NASA OPERA RTC-S1 辐射地形校正雷达 (COG)",
+    "subtitle": "C 波段 30 m Gamma0 NRB · 按波段 COG 与静态入射角/掩膜 · ASF / Earthdata",
+    "band": "C 波段 (5.405 GHz · Gamma0 辐射地形校正)",
+    "bandTag": "C",
+    "era": "2016–至今",
+    "provider": "ASF / Earthdata",
+    "group": "orbiting",
+    "category": "primary-sar",
+    "subcategories": [
+      "primary-all",
+      "primary-sar"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": false,
+    "description": "NASA JPL OPERA 官方基于 Sentinel-1 生产的 30 m 分辨率辐射地形校正（Gamma0 NRB）云优化 GeoTIFF（COG）与静态几何参考层（局部入射角、椭球入射角、叠掩/阴影掩膜及辐射面积归一化因子 ANF），支持按图层独立直下。",
+    "satellites": "S1A · S1B · S1C (OPERA L2 RTC-S1)",
+    "timeRange": "2016 至今",
+    "accountRequirement": "account_required",
+    "requiredAccountIds": [
+      "earthdata"
+    ],
+    "accountText": "Earthdata（已接入）",
+    "filters": [
+      "COG 图层 (VV / VH / HH / HV / Mask / 静态几何)",
+      "轨道方向 (Asc / Desc)",
+      "Track / Burst ID"
+    ],
+    "usageNotes": [
+      "本产品交付地理编码后向散射（Gamma0）与静态几何参考 COG，不包含 InSAR 复数相位信息（如需配准相位或形变产品，请选择 CSLC-S1 / DISP-S1）。",
+      "静态几何参考层（LOCAL_INCIDENCE / INCIDENCE / STATIC_MASK / ANF）为单期基准产物，检索时自动忽略起止日期过滤。"
+    ]
+  },
+  "science.mpc.sentinel-1-rtc.v1": {
+    "name": "Sentinel-1 RTC 辐射地形校正雷达 (MPC COG)",
+    "subtitle": "C 波段 10 m Gamma0 RTC · VV/VH/HH/HV 云原生 COG · 免账号 AOI 裁剪",
+    "band": "C 波段 (5.405 GHz · 10 m Gamma0 辐射地形校正)",
+    "bandTag": "C",
+    "era": "2014–至今",
+    "provider": "Microsoft Planetary Computer",
+    "group": "orbiting",
+    "category": "primary-sar",
+    "subcategories": [
+      "primary-all",
+      "primary-sar"
+    ],
+    "defaultStatus": "available",
+    "supportsOnlineCropping": true,
+    "description": "Microsoft Planetary Computer 提供的全球 10 m 分辨率 Sentinel-1 辐射地形校正（Gamma0 RTC）云优化 GeoTIFF (COG) 影像集，覆盖 VV/VH/HH/HV 极化及 Sentinel-1A/1B/1C/1D 全时段归档；免账号即可检索与预览，并支持内置 GDAL 在线按 AOI 局部裁剪下载。",
+    "satellites": "Sentinel-1A / 1B / 1C / 1D (IW GRD RTC)",
+    "timeRange": "2014-10 至今",
+    "accountRequirement": "free",
+    "accountText": "MPC 免账号",
+    "filters": [
+      "极化图层 (VV / VH / HH / HV)",
+      "轨道方向 (Asc / Desc)",
+      "Track 相对轨道号",
+      "卫星平台 (S1A–S1D)"
+    ],
+    "usageNotes": [
+      "本产品交付地理编码 10 m Gamma0 后向散射强度 COG，不包含 InSAR 复数相位信息（如需干涉或形变监测，请选择 Sentinel-1 SLC / OPERA CSLC-S1 / DISP-S1）。",
+      "已启用内置 GDAL 引擎按研究区 AOI 在线局部裁剪（通常数 MB）；也可显式下载单极化整景 COG（约 1.5–1.9 GB）。"
     ]
   }
 }

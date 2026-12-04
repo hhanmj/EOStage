@@ -932,7 +932,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if open_geodata_active {
             tools.push(ToolDescription {
                 name: "open_geodata_query".into(),
-                description: "免账号直连开放地学数据源检索与下载工具，支持白名单公开数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
+                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -940,7 +940,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "dataset": {
                             "type": "string",
-                            "description": "白名单数据源标识：aws_sentinel1_grd | noaa_aws_weather | overture_maps | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | xyz_satellite_tiles"
+                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
                         },
                         "bbox": {
                             "type": "array",
@@ -3084,6 +3084,7 @@ impl DesktopGeeAgentService {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         preserve_dtype: input.get("preserve_dtype").and_then(Value::as_bool),
+                        preserve_native_resolution: None,
                     };
                     crate::geodata_tools::execute_gis_raster_process(&app_data_dir, &req)
                 } else {
@@ -3414,6 +3415,13 @@ fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
             | "xyz_satellite_tiles"
             | "xyz_tiles"
             | "satellite_tiles"
+            | "bhoonidhi_eos04_mrs_l2b"
+            | "bhoonidhi_resourcesat_liss4"
+            | "bhoonidhi_irs1a_liss"
+            | "bhoonidhi_eos04_sm"
+            | "opera_rtc_s1"
+            | "mpc_s1_rtc"
+            | "gem_active_faults"
     )
 }
 
@@ -3450,7 +3458,6 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     if is_xyz_tiles {
         validate_agent_xyz_tile_request(&mut req)?;
     }
-    crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     let keyword_has_download = req.keyword.as_deref().is_some_and(|kw| {
         kw.split(['|', ',', ';'])
             .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
@@ -3478,12 +3485,14 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
                 == Some(true)
     };
     if wants_download {
-        let _ = confine_open_geodata_agent_output_path(
+        let confined = confine_open_geodata_agent_output_path(
             app_data_dir,
             &req.dataset,
             req.output_path.as_deref(),
         )?;
+        req.output_path = Some(confined.to_string_lossy().to_string());
     }
+    crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     Ok(())
 }
 
@@ -7910,6 +7919,135 @@ data: [DONE]
         assert!(og.description.contains("overture_maps"));
         assert!(og.description.contains("esri_wayback_versions"));
         assert!(og.description.contains("xyz_satellite_tiles"));
+        assert!(og.description.contains("bhoonidhi_eos04_mrs_l2b"));
+        assert!(og.description.contains("bhoonidhi_resourcesat_liss4"));
+        assert!(og.description.contains("bhoonidhi_irs1a_liss"));
+        assert!(og.description.contains("bhoonidhi_eos04_sm"));
+        assert!(og.description.contains("opera_rtc_s1"));
+        assert!(og.description.contains("mpc_s1_rtc"));
+        assert!(og.description.contains("gem_active_faults"));
+
+        // Unsupported crop and invalid filters on gem_active_faults via outer entrypoint must reject with zero disk side effects
+        for bad_gem in [
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "crop",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "output_path": "evil.geojson"
+            }),
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "min_slip_rate:600",
+                "output_path": "evil.geojson"
+            }),
+        ] {
+            let gem_rej = svc
+                .application_call_extension_tool(
+                    "open_geodata_query",
+                    &approve_test_extension_call(&svc, "open_geodata_query", bad_gem),
+                )
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(gem_rej["ok"], false);
+            assert!(!root.join("geodata_downloads").exists());
+        }
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "slip_type:Reverse",
+                "output_path": "sichuan_faults.geojson"
+            }),
+        )
+        .expect("bare suggested gem geojson filename must confine before preflight");
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Invalid keyword smuggling and missing-bbox crop on mpc_s1_rtc via outer entrypoint must reject with zero disk side effects
+        for bad_mpc in [
+            json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "search",
+                "bbox": [-122.5, 37.4, -121.9, 37.9],
+                "keyword": "pol:VV|crop",
+                "output_path": "evil.tif"
+            }),
+            json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "crop",
+                "osm_tag": "S1C_IW_GRDH_1SDV_test_rtc",
+                "output_path": "evil.tif"
+            }),
+        ] {
+            let mpc_rej = svc
+                .application_call_extension_tool(
+                    "open_geodata_query",
+                    &approve_test_extension_call(&svc, "open_geodata_query", bad_mpc),
+                )
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(mpc_rej["ok"], false);
+            assert!(!root.join("geodata_downloads").exists());
+        }
+        // Valid bare suggested filename in output_path must pass pre-approval validation & confinement
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "full",
+                "bbox": [-122.5, 37.4, -121.9, 37.9],
+                "output_path": "sf_rtc.tif"
+            }),
+        )
+        .expect("bare suggested filename must confine before preflight");
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Unsupported crop on opera_rtc_s1 via outer extension entrypoint must reject with zero disk side effects
+        let opera_rtc_crop_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "opera_rtc_s1",
+                        "tool_name": "crop",
+                        "bbox": [-122.6, 37.4, -121.8, 38.0],
+                        "start_date": "2025-10-01",
+                        "end_date": "2025-12-01",
+                        "output_path": "evil.tif"
+                    }),
+                ),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(opera_rtc_crop_res["ok"], false);
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Unsupported crop on new Bhoonidhi dataset via outer extension entrypoint must reject with zero disk side effects
+        let bhoonidhi_crop_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "bhoonidhi_eos04_mrs_l2b",
+                        "tool_name": "crop",
+                        "bbox": [76.0, 28.0, 77.0, 29.0],
+                        "start_date": "2024-01-01",
+                        "end_date": "2024-02-01",
+                        "output_path": "evil.zip"
+                    }),
+                ),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(bhoonidhi_crop_res["ok"], false);
+        assert!(!root.join("geodata_downloads").exists());
 
         let confined = confine_open_geodata_agent_output_path(
             &root,

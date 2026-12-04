@@ -31,11 +31,11 @@ function makeScene(overrides: Partial<SceneRow> = {}): SceneRow {
   };
 }
 
-test("all 69 entries in dataSourceCatalogRegistry.json map without bogus Path/Frame/Same-Frame leaks", () => {
+test("all 76 entries in dataSourceCatalogRegistry.json map without bogus Path/Frame/Same-Frame leaks", () => {
   const registryPath = new URL("../../lib/dataSourceCatalogRegistry.json", import.meta.url);
   const registry = JSON.parse(readFileSync(registryPath, "utf8")) as Record<string, { family?: string }>;
   const resourceIds = Object.keys(registry);
-  assert.equal(resourceIds.length, 69);
+  assert.equal(resourceIds.length, 76);
 
   for (const rid of resourceIds) {
     const family = registry[rid]?.family ?? null;
@@ -72,6 +72,8 @@ test("resolveResultListDomain resolves canonical IDs, projected dataset strings,
   assert.equal(resolveResultListDomain("usgs_declass", "sar"), "keyhole_archive");
   assert.equal(resolveResultListDomain("usgs_earthquake", "sar"), "earthquake");
   assert.equal(resolveResultListDomain("ngl_gnss", "sar"), "geodesy");
+  assert.equal(resolveResultListDomain("gem_active_faults", "sar"), "geodesy");
+  assert.equal(resolveResultListDomain("geodesy.gem.active-faults.v1", "sar"), "geodesy");
   assert.equal(resolveResultListDomain("dem.cop30.v1"), "dem");
   assert.equal(resolveResultListDomain("science.gebco.bathymetry-2026.v1"), "dem");
   assert.equal(resolveResultListDomain("orbit.sentinel-1.poeorb.v1"), "orbit");
@@ -82,6 +84,14 @@ test("resolveResultListDomain resolves canonical IDs, projected dataset strings,
   assert.equal(resolveResultListDomain("science.overture.maps.v1"), "static_thematic");
   assert.equal(resolveResultListDomain("science.gee.s2-sr.v1"), "gee");
   assert.equal(resolveResultListDomain("science.sentinel-1.standard.v1", "sar", "gee"), "gee");
+  assert.equal(resolveResultListDomain("science.isro.eos04.mrs-l2b.v1"), "sar_orbital");
+  assert.equal(resolveResultListDomain("science.isro.resourcesat.liss4.v1"), "optical_swath");
+  assert.equal(resolveResultListDomain("science.isro.irs1a.liss.v1"), "optical_swath");
+  assert.equal(resolveResultListDomain("science.isro.eos04.sm.v1"), "static_thematic");
+  assert.equal(resolveResultListDomain("science.opera.rtc-s1.v1"), "sar_orbital");
+  assert.equal(resolveResultListDomain("opera_rtc_s1"), "sar_orbital");
+  assert.equal(resolveResultListDomain("science.mpc.sentinel-1-rtc.v1"), "sar_orbital");
+  assert.equal(resolveResultListDomain("mpc_s1_rtc"), "sar_orbital");
   assert.equal(resolveResultListDomain("unknown.custom.open.v1", null, null), "static_thematic");
 });
 

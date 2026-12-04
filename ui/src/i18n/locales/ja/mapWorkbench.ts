@@ -456,6 +456,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     authHintDlrEnmap: " · 公開カタログ検索のみ（原画像は DLR EOC CAS 保護のため https://eoweb.dlr.de から取得してください）",
     authHintNisarOrbit: " · 行のダウンロードから .xml 軌道暦を取得できます（NASA Earthdata アカウントが必要）",
     authHintCdsePod: " · 行のダウンロードから精密軌道ファイルを取得できます（CDSE アカウントが必要）",
+    authHintBhoonidhiScience: " · 行のダウンロードから ISRO Bhoonidhi 公式アーカイブを取得できます（Bhoonidhi アカウントが必要）",
     authHintUsgsDeclass: " · Free は USGS アカウントで直接取得可、Paid は EarthExplorer でスキャン注文が必要です",
     usgsDeclassOrderNotice: "対象シーン（{id}）は Paid（未スキャン）です。USGS EarthExplorer（{url}）から有料スキャンをご注文ください。",
     usgsDeclassSkippedOrderCount: "Paid の {skipped} シーン（EarthExplorer での注文が必要）をスキップしました。",

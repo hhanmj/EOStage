@@ -516,6 +516,18 @@ const READABLE_DATASET_NAMES: Readonly<Record<string, string>> = {
   "dlr_enmap": "DLR EnMAP L2A",
   "science.usgs.declass.v1": "USGS Declass KeyHole",
   "usgs_declass": "USGS Declass KeyHole",
+  "science.isro.eos04.mrs-l2b.v1": "EOS-04 MRS L2B ARD",
+  "bhoonidhi_eos04_mrs_l2b": "EOS-04 MRS L2B ARD",
+  "science.isro.resourcesat.liss4.v1": "ResourceSat LISS-4",
+  "bhoonidhi_resourcesat_liss4": "ResourceSat LISS-4",
+  "science.isro.irs1a.liss.v1": "IRS-1A LISS",
+  "bhoonidhi_irs1a_liss": "IRS-1A LISS",
+  "science.isro.eos04.sm.v1": "EOS-04 Soil Moisture",
+  "bhoonidhi_eos04_sm": "EOS-04 Soil Moisture",
+  "science.opera.rtc-s1.v1": "NASA OPERA RTC-S1",
+  "opera_rtc_s1": "NASA OPERA RTC-S1",
+  "science.mpc.sentinel-1-rtc.v1": "MPC Sentinel-1 RTC",
+  "mpc_s1_rtc": "MPC Sentinel-1 RTC",
   "atmospheric.sentinel-5p.l2.v1": "Sentinel-5P TROPOMI",
   "sentinel_5p": "Sentinel-5P TROPOMI",
   "science.esa.worldcover.v1": "ESA WorldCover 10m",
@@ -554,6 +566,8 @@ const READABLE_DATASET_NAMES: Readonly<Record<string, string>> = {
   "usgs_earthquake": "USGS Earthquake",
   "geodesy.ngl.gnss.v1": "NGL GNSS",
   "ngl_gnss": "NGL GNSS",
+  "geodesy.gem.active-faults.v1": "GEM Active Faults",
+  "gem_active_faults": "GEM Active Faults",
   "science.gee.catalog.v1": "Google Earth Engine",
   "gee_catalog": "Google Earth Engine",
 };
@@ -568,6 +582,8 @@ const READABLE_PROVIDER_NAMES: Readonly<Record<string, string>> = {
   "microsoft.planetary-computer": "Planetary Computer",
   "planetary-computer": "Planetary Computer",
   "mpc.stac": "Planetary Computer",
+  "gem_gaf_db": "GEM Foundation",
+  "gem foundation (gaf-db)": "GEM Foundation",
   "usgs.eros.m2m": "USGS EarthExplorer",
   "earth-search.aws": "AWS Earth Search",
   "aws.earth-search": "AWS Earth Search",
@@ -869,7 +885,7 @@ export function classifySceneCategory(
   if (ds === "event.usgs.earthquake.v1" || ds === "usgs_earthquake") {
     return "event";
   }
-  if (ds === "geodesy.ngl.gnss.v1" || ds === "ngl_gnss") {
+  if (ds === "geodesy.ngl.gnss.v1" || ds === "ngl_gnss" || ds === "geodesy.gem.active-faults.v1" || ds === "gem_active_faults") {
     return "geodesy";
   }
   if (
@@ -888,9 +904,13 @@ export function classifySceneCategory(
       "science.nasa.emit.l2a.v1",
       "science.dlr.enmap.l2a.v1",
       "science.usgs.declass.v1",
+      "science.isro.resourcesat.liss4.v1",
+      "science.isro.irs1a.liss.v1",
       "nasa_emit",
       "dlr_enmap",
       "usgs_declass",
+      "bhoonidhi_resourcesat_liss4",
+      "bhoonidhi_irs1a_liss",
     ].includes(ds)
   ) {
     return "optical";
@@ -925,6 +945,8 @@ export function classifySceneCategory(
       "gebco_2026",
       "science.noaa.etopo-2022.v1",
       "noaa_etopo_2022",
+      "science.isro.eos04.sm.v1",
+      "bhoonidhi_eos04_sm",
     ].includes(ds)
   ) {
     return "thematic";
@@ -1133,8 +1155,13 @@ export function buildSceneRowMetaDisplay(
       scaleOrSpanText = `${scaleM}m`;
     }
   } else if (category === "geodesy") {
-    const span = cleanString(readSceneField(scene, "time_span"));
-    if (span) scaleOrSpanText = span;
+    const slipRate = optionalFiniteNumber(readSceneField(scene, "slip_rate_mm_yr"));
+    if (Number.isFinite(slipRate)) {
+      scaleOrSpanText = `${slipRate!.toFixed(2)} mm/yr`;
+    } else {
+      const span = cleanString(readSceneField(scene, "time_span"));
+      if (span) scaleOrSpanText = span;
+    }
   } else if (category === "thematic") {
     const res = cleanString(readSceneField(scene, "resolution", "spatial_resolution"));
     if (res) scaleOrSpanText = res;
@@ -1150,8 +1177,14 @@ export function buildSceneRowMetaDisplay(
     ].filter(Boolean);
     if (parts.length > 0) placeOrStation = parts.join(" · ");
   } else if (category === "geodesy") {
-    const station = cleanString(readSceneField(scene, "station_id", "site", "code"));
-    if (station) placeOrStation = t("mapWorkbench.sceneSummary.geodesyStation", { station });
+    const faultCatalog = cleanString(readSceneField(scene, "catalog_name"));
+    const dsNorm = cleanString(scene.dataset).toLowerCase();
+    if (dsNorm.includes("active-fault") || dsNorm === "gem_active_faults") {
+      if (faultCatalog) placeOrStation = faultCatalog;
+    } else {
+      const station = cleanString(readSceneField(scene, "station_id", "site", "code"));
+      if (station) placeOrStation = t("mapWorkbench.sceneSummary.geodesyStation", { station });
+    }
   }
 
   return {
@@ -1326,9 +1359,18 @@ export function buildSceneFullCopyText(scene: SceneRow): string {
     if (Number.isFinite(depth)) append(lines, "Depth", `${depth.toFixed(1)} km`);
     append(lines, "Place", readSceneField(scene, "place"));
   } else if (category === "geodesy") {
-    append(lines, "Station", readSceneField(scene, "station_id", "site", "code"));
-    append(lines, "Product Type", levelStr);
-    append(lines, "Time Span", readSceneField(scene, "time_span"));
+    const dsNorm = cleanString(scene.dataset).toLowerCase();
+    if (dsNorm.includes("active-fault") || dsNorm === "gem_active_faults") {
+      append(lines, "Slip Type", cleanString(readSceneField(scene, "slip_type")) || levelStr);
+      const slipRate = optionalFiniteNumber(readSceneField(scene, "slip_rate_mm_yr"));
+      append(lines, "Slip Rate", Number.isFinite(slipRate) ? `${slipRate!.toFixed(2)} mm/yr` : cleanString(readSceneField(scene, "net_slip_rate")));
+      append(lines, "Average Dip", readSceneField(scene, "average_dip"));
+      append(lines, "Catalog", readSceneField(scene, "catalog_name"));
+    } else {
+      append(lines, "Station", readSceneField(scene, "station_id", "site", "code"));
+      append(lines, "Product Type", levelStr);
+      append(lines, "Time Span", readSceneField(scene, "time_span"));
+    }
   } else {
     append(lines, "Product Type", levelStr);
     append(lines, "Polarization", polStr);

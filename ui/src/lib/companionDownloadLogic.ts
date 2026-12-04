@@ -48,7 +48,13 @@ const DERIVED_SAR_INTERFEROGRAM_RESOURCE_IDS = new Set([
 export function isSentinel1Resource(resourceId?: string | null): boolean {
   if (!resourceId) return false;
   const s = resourceId.toLowerCase().trim();
-  if (s === "science.aws.sentinel-1-grd.v1") return false;
+  if (
+    s === "science.aws.sentinel-1-grd.v1" ||
+    s === "science.opera.rtc-s1.v1" ||
+    s === "science.mpc.sentinel-1-rtc.v1"
+  ) {
+    return false;
+  }
   if (DERIVED_SAR_INTERFEROGRAM_RESOURCE_IDS.has(s)) return false;
   return s.includes("sentinel-1") || s.includes("sentinel1") || s.includes("s1");
 }
@@ -68,6 +74,9 @@ export function isSarCompanionResource(
     s.startsWith("auxiliary.") ||
     s.startsWith("orbit.") ||
     s.startsWith("open.") ||
+    s.startsWith("geodesy.") ||
+    s.startsWith("event.") ||
+    s === "gem_active_faults" ||
     s.startsWith("science.gee.")
   ) {
     return false;

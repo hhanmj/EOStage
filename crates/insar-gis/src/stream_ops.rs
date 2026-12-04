@@ -566,6 +566,8 @@ pub struct RasterProcessRequest {
     pub output_format: Option<String>,
     #[serde(default)]
     pub preserve_dtype: Option<bool>,
+    #[serde(default)]
+    pub preserve_native_resolution: Option<bool>,
 }
 
 fn error(code: NativeGisErrorCode, reason: impl Into<String>) -> NativeGisError {
@@ -2072,6 +2074,27 @@ fn resolve_crop_window(
     projection: &str,
     crop_bbox: Option<[f64; 4]>,
 ) -> Result<(c_int, c_int, c_int, c_int, c_int, c_int, [f64; 6]), NativeGisError> {
+    resolve_crop_window_with_policy(
+        runtime,
+        full_width,
+        full_height,
+        transform,
+        projection,
+        crop_bbox,
+        false,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_crop_window_with_policy(
+    runtime: &NativeGisRuntime,
+    full_width: c_int,
+    full_height: c_int,
+    transform: &[f64; 6],
+    projection: &str,
+    crop_bbox: Option<[f64; 4]>,
+    preserve_native_resolution: bool,
+) -> Result<(c_int, c_int, c_int, c_int, c_int, c_int, [f64; 6]), NativeGisError> {
     let (xoff, yoff, win_w, win_h, win_transform) = if let Some(bbox) = crop_bbox {
         if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
             return Err(error(
@@ -2155,6 +2178,30 @@ fn resolve_crop_window(
         (0, 0, full_width, full_height, *transform)
     };
 
+    let (out_w, out_h, out_transform) =
+        compute_output_window_dims(win_w, win_h, win_transform, preserve_native_resolution)?;
+    Ok((xoff, yoff, win_w, win_h, out_w, out_h, out_transform))
+}
+
+const MAX_NATIVE_CROP_DIM: i64 = 8192;
+
+fn compute_output_window_dims(
+    win_w: c_int,
+    win_h: c_int,
+    win_transform: [f64; 6],
+    preserve_native_resolution: bool,
+) -> Result<(c_int, c_int, [f64; 6]), NativeGisError> {
+    if preserve_native_resolution {
+        if i64::from(win_w) > MAX_NATIVE_CROP_DIM || i64::from(win_h) > MAX_NATIVE_CROP_DIM {
+            return Err(error(
+                NativeGisErrorCode::DemReprojectionFailed,
+                format!(
+                    "CROP_EXCEEDS_NATIVE_LIMIT: 所选区域像元尺寸 ({win_w}×{win_h}) 超出单次原生分辨率在线裁剪上限 ({MAX_NATIVE_CROP_DIM}×{MAX_NATIVE_CROP_DIM})，请缩小研究区或显式下载整景 (full)"
+                ),
+            ));
+        }
+        return Ok((win_w, win_h, win_transform));
+    }
     let max_out_dim: i64 = 4096;
     let (out_w, out_h) = if i64::from(win_w) > max_out_dim || i64::from(win_h) > max_out_dim {
         let scale = (max_out_dim as f64) / (win_w.max(win_h) as f64);
@@ -2171,7 +2218,7 @@ fn resolve_crop_window(
     if out_h != win_h {
         out_transform[5] = win_transform[5] * (f64::from(win_h) / f64::from(out_h));
     }
-    Ok((xoff, yoff, win_w, win_h, out_w, out_h, out_transform))
+    Ok((out_w, out_h, out_transform))
 }
 
 #[allow(clippy::type_complexity)]
@@ -2482,20 +2529,22 @@ fn execute_exact_dtype_clip_or_translate(
                     return Err(err);
                 }
             };
-        let (xoff, yoff, win_w, win_h, out_w, out_h, mut out_transform) = match resolve_crop_window(
-            runtime,
-            full_width,
-            full_height,
-            &transform,
-            &projection,
-            request.crop_bbox,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = configure_gdal_runtime_for_source(runtime, false);
-                return Err(err);
-            }
-        };
+        let (xoff, yoff, win_w, win_h, out_w, out_h, mut out_transform) =
+            match resolve_crop_window_with_policy(
+                runtime,
+                full_width,
+                full_height,
+                &transform,
+                &projection,
+                request.crop_bbox,
+                request.preserve_native_resolution.unwrap_or(false),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = configure_gdal_runtime_for_source(runtime, false);
+                    return Err(err);
+                }
+            };
 
         let selected_bands: Vec<c_int> = if let Some(b) = request.band_a {
             if b == 0 || b > src_band_count as usize {
@@ -9753,6 +9802,17 @@ mod tests {
             assert!(is_forbidden_gdal_ip(bad_ip), "must block {bad_ip}");
         }
         assert!(normalize_gdal_source_string("/tmp/evil_external.vrt").is_err());
+
+        // Scientific native-resolution crop mode preserves >4096 windows up to 8192 and fails closed above.
+        let tf = [500000.0, 10.0, 0.0, 4200000.0, 0.0, -10.0];
+        let (nw, nh, ntf) = compute_output_window_dims(5000, 6000, tf, true).unwrap();
+        assert_eq!((nw, nh), (5000, 6000));
+        assert_eq!(ntf, tf);
+        let oversized = compute_output_window_dims(8193, 5000, tf, true).unwrap_err();
+        assert!(oversized.to_string().contains("CROP_EXCEEDS_NATIVE_LIMIT"));
+        let (dw, dh, dtf) = compute_output_window_dims(8000, 6000, tf, false).unwrap();
+        assert_eq!((dw, dh), (4096, 3072));
+        assert!((dtf[1] - 10.0 * (8000.0 / 4096.0)).abs() < 1e-9);
     }
 
     #[test]

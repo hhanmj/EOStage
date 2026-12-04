@@ -708,4 +708,19 @@ test("TIANDITU_TOKEN_REQUIRED, XYZ_*, and Wayback errors preserve guidance clean
   });
   assert.match(waybackMsg, /INVALID_WAYBACK_VERSION_ID:/);
   assert.match(waybackMsg, /版本号无效/);
+
+  for (const code of [
+    "BHOONIDHI_CREDENTIALS_REQUIRED",
+    "BHOONIDHI_CONCURRENT_LIMIT",
+    "BHOONIDHI_LOGIN_FAILED",
+    "OPERA_RTC_INVALID_BURST_ID",
+    "OPERA_RTC_INVALID_LAYER",
+  ]) {
+    const wrapped = formatBridgeError({
+      code: "V3_OPEN_GEODATA_QUERY_FAILED",
+      context: `${code}: 测试说明文本`,
+    });
+    assert.match(wrapped, new RegExp(`${code}:`));
+    assert.match(wrapped, /测试说明文本/);
+  }
 });

@@ -253,6 +253,32 @@ impl ApplicationService {
             })
         })
     }
+
+    pub fn find_completed_external_download_task_id(
+        &self,
+        dataset: &str,
+        saved_file_path: &Path,
+    ) -> Result<Option<String>, ApplicationServiceError> {
+        if !saved_file_path.is_absolute()
+            || saved_file_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(None);
+        }
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
+        let provider_id = format!("open_geodata.{clean_dataset}");
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            store
+                .find_completed_external_download_task_id(&provider_id, saved_file_path)
+                .map_err(ApplicationServiceError::from)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -318,6 +344,17 @@ mod tests {
             })
             .expect("resolve output directory");
         assert_eq!(resolved_dir.output_root, output_root);
+
+        let found_first = service
+            .find_completed_external_download_task_id("comet_licsar", &req.saved_file_path)
+            .expect("lookup recorded external task");
+        assert_eq!(found_first.as_deref(), Some(first.task_id.as_str()));
+        let unrecorded_probe = output_root.join("never_recorded_file.tif");
+        std::fs::write(&unrecorded_probe, b"II*\0orphan_file").expect("write orphan");
+        let found_orphan = service
+            .find_completed_external_download_task_id("comet_licsar", &unrecorded_probe)
+            .expect("lookup unrecorded file");
+        assert_eq!(found_orphan, None);
 
         let second = service
             .record_external_download_task(&req)
@@ -554,6 +591,20 @@ mod tests {
         let first = service
             .record_external_download_task(&req_vv)
             .expect("first VV record");
+        let found_first = service
+            .find_completed_external_download_task_id("aws_sentinel1_grd", &req_vv.saved_file_path)
+            .expect("lookup recorded external task");
+        assert_eq!(found_first.as_deref(), Some(first.task_id.as_str()));
+        assert_eq!(
+            service
+                .find_completed_external_download_task_id(
+                    "aws_sentinel1_grd",
+                    &req_vh.saved_file_path
+                )
+                .expect("lookup unrecorded VH path"),
+            None
+        );
+
         let second = service
             .record_external_download_task(&req_vh)
             .expect("second VH distinct path record");

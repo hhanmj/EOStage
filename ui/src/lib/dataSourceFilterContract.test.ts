@@ -90,11 +90,25 @@ test("SAR/Optical temporal sources and GACOS discrete dates preserve expected mo
     "science.sentinel-2.l2a.v1",
     "science.usgs.declass.v1",
     "science.dlr.enmap.l2a.v1",
+    "science.isro.eos04.mrs-l2b.v1",
+    "science.isro.resourcesat.liss4.v1",
+    "science.isro.irs1a.liss.v1",
+    "science.isro.eos04.sm.v1",
+    "science.opera.rtc-s1.v1",
+    "science.mpc.sentinel-1-rtc.v1",
   ]) {
     const spec = getDataSourceFilterSpec(id);
     assert.equal(spec.aoiMode, "required");
     assert.equal(spec.timeMode, "range");
   }
+
+  const operaRtc = getDataSourceFilterSpec("science.opera.rtc-s1.v1");
+  assert.equal(operaRtc.supportsTrackFrame, true);
+
+  const mpcS1Rtc = getDataSourceFilterSpec("science.mpc.sentinel-1-rtc.v1");
+  assert.equal(mpcS1Rtc.supportsTrack, true);
+  assert.equal(mpcS1Rtc.supportsFrame, false);
+  assert.equal(mpcS1Rtc.supportsTrackFrame, false);
 
   const s1 = getDataSourceFilterSpec("sar.sentinel-1.slc.v1");
   assert.equal(s1.aoiMode, "required");
@@ -145,4 +159,9 @@ test("Every catalog resource ID is explicitly registered and unknown IDs fail cl
     assert.equal(protoSpec.unregistered, true, `${protoKey} must fail closed`);
     assert.equal(protoSpec.timeMode, "none");
   }
+
+  const gemSpec = getDataSourceFilterSpec("geodesy.gem.active-faults.v1");
+  assert.notEqual(gemSpec.unregistered, true);
+  assert.equal(gemSpec.aoiMode, "required");
+  assert.equal(gemSpec.timeMode, "none");
 });
