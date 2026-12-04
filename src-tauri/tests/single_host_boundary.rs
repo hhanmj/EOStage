@@ -295,6 +295,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_external_gis_execute",
         "application_conda_install_geo_package",
         "application_lbs_coord_transform",
+        "application_coordinate_convert",
         "application_mapgis_inspect",
         "application_mapgis_convert",
         "application_open_geodata_query",
