@@ -3426,7 +3426,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               currentSessionId,
               picked.batch_id,
               safeRevision,
-              picked.resource_id
+              picked.resource_id,
+              null,
+              true
             );
           }
           return;
@@ -10311,17 +10313,46 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return localizedSourceDisplayName(activeResourceId, locale) || agentSourceNames[activeResourceId] || canonicalSourceDisplayName(activeResourceId);
   }, [scientificMode, demSource, activeResourceId, agentSourceNames, locale]);
 
+  const agentProjectedBatchCollection = useMemo(() => {
+    if (!agentIsIsolated) return null;
+    const projected = projectAgentSessionBatchCollection(
+      agentSessionWorkspace?.batches ?? [],
+      agentSessionWorkspace?.activeBatchFilter ?? "all"
+    );
+    return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
+  }, [
+    agentIsIsolated,
+    agentSessionWorkspace?.batches,
+    agentSessionWorkspace?.activeBatchFilter,
+    agentEffectiveAoi,
+  ]);
+
+  const agentTitlebarSceneCount = useMemo(() => {
+    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
+      return agentProjectedBatchCollection.totalCount;
+    }
+    const filtered = agentEffectiveScenes.filter((s) =>
+      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
+    );
+    if (filtered.length !== agentEffectiveScenes.length) {
+      return filtered.length;
+    }
+    return agentEffectiveBatchTotalCount;
+  }, [
+    agentProjectedBatchCollection,
+    agentEffectiveScenes,
+    agentEffectiveAoi,
+    agentEffectiveBatchTotalCount,
+  ]);
+
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
       return activeWorkbenchSourceLabel;
     }
-    const projected = filterBatchCollectionByAoi(
-      projectAgentSessionBatchCollection(
-        agentIsIsolated ? (agentSessionWorkspace?.batches ?? []) : [],
-        agentIsIsolated ? (agentSessionWorkspace?.activeBatchFilter ?? "all") : "all"
-      ),
-      agentEffectiveAoi
-    );
+    const projected = agentProjectedBatchCollection ?? {
+      batches: [],
+      activeFilter: "all" as const,
+    };
     return resolveAgentSessionSourceLabel({
       batches: projected.batches,
       activeFilter: projected.activeFilter,
@@ -10334,10 +10365,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [
     effectivePageRoute,
     activeWorkbenchSourceLabel,
-    agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
-    agentEffectiveAoi,
+    agentProjectedBatchCollection,
     agentEffectiveScenes,
     agentEffectiveSourceId,
     agentSourceNames,
@@ -11185,7 +11213,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? {
                 open: agentPanelOpen,
                 onToggle: () => setAgentPanelOpen((prev) => !prev),
-                sceneCount: agentEffectiveScenes.length,
+                sceneCount: agentTitlebarSceneCount,
               }
             : undefined
         }
