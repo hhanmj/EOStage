@@ -12,7 +12,7 @@
 - Implementation branch: `feat/59-agent-data-prep`。
 - Base: `3f3bf18`（公开 EOStage `main@430bd9b` 之上的 issue #59 分支）。
 - Initial worktree: clean。
-- Status: `verified-offline`；工具、路径引用、元数据投影、正反测试和静态门禁通过；独立只读复审待完成。尚未做真实 GIS 运行时、打包或桌面点击验收。
+- Status: `verified-offline`；工具、路径引用、元数据投影、正反测试和静态门禁通过；内部最终定点复审 `PASS`（0 Blocker / 0 Major / 0 Minor / 0 Nit）。外部异构复审两轮发现已全部修复，按治理上限未开第三轮。尚未做真实 GIS 运行时、打包或桌面点击验收。
 
 ## Non-goals
 
