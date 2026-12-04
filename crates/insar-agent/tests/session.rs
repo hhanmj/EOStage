@@ -12277,6 +12277,158 @@ fn ambiguous_admin_candidate_requires_question_choice_before_bind() {
 }
 
 #[test]
+fn pending_ambiguity_survives_into_the_next_turn() {
+    let f = fixture("admin-pending-next-turn", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-turn1",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous__", "limit": 20}),
+        ),
+        raw_turn("请选择候选。"),
+    ]);
+    f.host
+        .send(&f.session, "查询 Springfield", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-turn2",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-turn2",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("仍须先选择候选。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "使用第二个候选", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn open_geodata_query_cannot_verify_a_pending_candidate() {
+    let f = fixture("admin-pending-extension", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "open_geodata_query".into(),
+        description: "open geodata search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "admin_code": "nominatim:relation:2",
+        "display_name": "Springfield, Missouri, United States"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-pending",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous__", "limit": 20}),
+        ),
+        tool_turn(
+            "og-pending",
+            "open_geodata_query",
+            json!({"dataset": "admin_boundary", "keyword": "Springfield"}),
+        ),
+        tool_turn(
+            "p-pending",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("待选候选不能被扩展查询直接核验。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "查询 Springfield 并设置研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn pending_overflow_fails_closed_for_new_exact_candidates() {
+    let f = fixture("admin-pending-overflow", vec![]);
+    let mut pending = serde_json::Map::new();
+    for index in 0..256 {
+        pending.insert(
+            format!("nominatim:relation:{}", 1000 + index),
+            json!(format!("Candidate {index}")),
+        );
+    }
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    fs::write(
+        session_dir.join("verified_admin_codes.json"),
+        json!({
+            "policy_version": 3,
+            "codes": [],
+            "pending": pending,
+            "pending_overflow": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-overflow",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-overflow",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("待选状态已满，必须新开会话。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "使用第二个候选", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
 fn duplicate_labels_do_not_verify_an_unselected_candidate() {
     let f = fixture("admin-duplicate-label-choice", vec![]);
     f.replay.turns.lock().unwrap().extend([

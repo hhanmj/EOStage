@@ -498,6 +498,7 @@ struct RunState<S> {
     verified_admin_codes: std::collections::HashSet<String>,
     verified_admin_names: std::collections::HashMap<String, String>,
     pending_admin_candidates: std::collections::HashMap<String, String>,
+    pending_admin_overflow: bool,
     goal_manifest: Option<goal_manifest::GoalManifest>,
     casual_fast_path: bool,
     session_epoch: u64,
@@ -524,7 +525,7 @@ const VERIFIED_ADMIN_CODES_FILE: &str = "verified_admin_codes.json";
 const VERIFIED_ADMIN_CODES_TMP_FILE: &str = "verified_admin_codes.json.tmp";
 const MAX_VERIFIED_ADMIN_CODES: usize = 256;
 const MAX_ADMIN_CODE_CHARS: usize = 128;
-const VERIFIED_ADMIN_CODES_POLICY_VERSION: u32 = 2;
+const VERIFIED_ADMIN_CODES_POLICY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct SessionVerifiedAdminCodesState {
@@ -532,6 +533,17 @@ struct SessionVerifiedAdminCodesState {
     policy_version: u32,
     #[serde(default)]
     codes: Vec<String>,
+    #[serde(default)]
+    pending: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pending_overflow: bool,
+}
+
+#[derive(Default)]
+struct LoadedAdminVerification {
+    codes: std::collections::HashSet<String>,
+    pending: std::collections::HashMap<String, String>,
+    pending_overflow: bool,
 }
 
 fn normalize_admin_code(raw: &str) -> Option<String> {
@@ -5602,6 +5614,7 @@ struct TurnDispatcher<'h, S, M> {
     verified_admin_codes: Mutex<std::collections::HashSet<String>>,
     verified_admin_names: Mutex<std::collections::HashMap<String, String>>,
     pending_admin_candidates: Mutex<std::collections::HashMap<String, String>>,
+    pending_admin_overflow: Mutex<bool>,
     goal_manifest: Mutex<Option<goal_manifest::GoalManifest>>,
     read_call_cache: Mutex<HashMap<(String, String), Value>>,
     active_toolsets: Arc<Mutex<BTreeSet<String>>>,
@@ -5700,30 +5713,44 @@ where
                 let mut codes = lock(&self.verified_admin_codes);
                 let mut names = lock(&self.verified_admin_names);
                 let mut pending = lock(&self.pending_admin_candidates);
+                let mut overflow = lock(&self.pending_admin_overflow);
                 let mut changed = false;
                 for (code, name) in candidates {
-                    if selection_required {
-                        if pending.len() < MAX_VERIFIED_ADMIN_CODES {
-                            pending.entry(code).or_insert(name);
+                    if codes.contains(&code) {
+                        continue;
+                    }
+                    if selection_required || *overflow {
+                        if pending.contains_key(&code) {
+                            continue;
                         }
-                    } else if !pending.contains_key(&code) {
-                        if codes.contains(&code) {
-                            names.insert(code, name);
-                        } else if codes.len() < MAX_VERIFIED_ADMIN_CODES {
-                            codes.insert(code.clone());
-                            names.insert(code, name);
+                        if pending.len() >= MAX_VERIFIED_ADMIN_CODES {
+                            *overflow = true;
+                            changed = true;
+                        } else {
+                            pending.insert(code, name);
                             changed = true;
                         }
+                    } else if pending.contains_key(&code) {
+                        continue;
+                    } else if codes.len() < MAX_VERIFIED_ADMIN_CODES {
+                        codes.insert(code.clone());
+                        names.insert(code, name);
+                        changed = true;
+                    } else {
+                        *overflow = true;
+                        changed = true;
                     }
                 }
-                changed.then(|| codes.clone())
+                changed.then(|| (codes.clone(), pending.clone(), *overflow))
             };
-            if let Some(snapshot) = snapshot_to_save {
+            if let Some((codes, pending, overflow)) = snapshot_to_save {
                 self.host.save_session_verified_admin_codes_for_run(
                     &self.session_id,
                     self.run_epoch,
                     &self.truncated,
-                    &snapshot,
+                    &codes,
+                    &pending,
+                    overflow,
                 );
             }
             return;
@@ -5734,20 +5761,31 @@ where
         }
         let snapshot_to_save = {
             let mut codes = lock(&self.verified_admin_codes);
+            let pending = lock(&self.pending_admin_candidates);
+            let mut overflow = lock(&self.pending_admin_overflow);
             let mut changed = false;
             for code in extracted {
-                if codes.len() < MAX_VERIFIED_ADMIN_CODES && codes.insert(code) {
+                if *overflow || pending.contains_key(&code) || codes.contains(&code) {
+                    continue;
+                }
+                if codes.len() < MAX_VERIFIED_ADMIN_CODES {
+                    codes.insert(code);
+                    changed = true;
+                } else {
+                    *overflow = true;
                     changed = true;
                 }
             }
-            changed.then(|| codes.clone())
+            changed.then(|| (codes.clone(), pending.clone(), *overflow))
         };
-        if let Some(snapshot) = snapshot_to_save {
+        if let Some((codes, pending, overflow)) = snapshot_to_save {
             self.host.save_session_verified_admin_codes_for_run(
                 &self.session_id,
                 self.run_epoch,
                 &self.truncated,
-                &snapshot,
+                &codes,
+                &pending,
+                overflow,
             );
         }
     }
@@ -8937,33 +8975,42 @@ where
         }
     }
 
-    fn load_session_verified_admin_codes(
-        &self,
-        session_id: &str,
-    ) -> std::collections::HashSet<String> {
+    fn load_session_verified_admin_codes(&self, session_id: &str) -> LoadedAdminVerification {
         let Ok(dir) = self.session_dir(session_id) else {
-            return std::collections::HashSet::new();
+            return LoadedAdminVerification::default();
         };
         let _files = lock(&self.files);
         let Ok(bytes) = fs::read(dir.join(VERIFIED_ADMIN_CODES_FILE)) else {
-            return std::collections::HashSet::new();
+            return LoadedAdminVerification::default();
         };
         let Ok(parsed) = serde_json::from_slice::<SessionVerifiedAdminCodesState>(&bytes) else {
-            return std::collections::HashSet::new();
+            return LoadedAdminVerification::default();
         };
         if parsed.policy_version != VERIFIED_ADMIN_CODES_POLICY_VERSION {
-            return std::collections::HashSet::new();
+            return LoadedAdminVerification::default();
         }
-        let mut out = std::collections::HashSet::new();
+        let mut loaded = LoadedAdminVerification {
+            pending_overflow: parsed.pending_overflow,
+            ..LoadedAdminVerification::default()
+        };
         for raw in parsed.codes.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
             if let Some(code) = normalize_admin_code(&raw) {
-                if out.len() >= MAX_VERIFIED_ADMIN_CODES {
+                if loaded.codes.len() >= MAX_VERIFIED_ADMIN_CODES {
                     break;
                 }
-                out.insert(code);
+                loaded.codes.insert(code);
             }
         }
-        out
+        for (raw, name) in parsed.pending.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
+            if let Some(code) = normalize_admin_code(&raw) {
+                if loaded.pending.len() >= MAX_VERIFIED_ADMIN_CODES {
+                    loaded.pending_overflow = true;
+                    break;
+                }
+                loaded.pending.insert(code, name);
+            }
+        }
+        loaded
     }
 
     fn save_session_verified_admin_codes_for_run(
@@ -8972,6 +9019,8 @@ where
         run_epoch: u64,
         truncated: &AtomicBool,
         codes: &std::collections::HashSet<String>,
+        pending: &std::collections::HashMap<String, String>,
+        pending_overflow: bool,
     ) {
         if truncated.load(Ordering::Acquire) {
             return;
@@ -8988,9 +9037,21 @@ where
         if clean.len() > MAX_VERIFIED_ADMIN_CODES {
             clean.truncate(MAX_VERIFIED_ADMIN_CODES);
         }
+        let mut clean_pending: std::collections::BTreeMap<String, String> = pending
+            .iter()
+            .filter_map(|(code, name)| normalize_admin_code(code).map(|code| (code, name.clone())))
+            .collect();
+        let pending_overflow = pending_overflow || clean_pending.len() > MAX_VERIFIED_ADMIN_CODES;
+        if clean_pending.len() > MAX_VERIFIED_ADMIN_CODES {
+            while clean_pending.len() > MAX_VERIFIED_ADMIN_CODES {
+                clean_pending.pop_last();
+            }
+        }
         let state = SessionVerifiedAdminCodesState {
             policy_version: VERIFIED_ADMIN_CODES_POLICY_VERSION,
             codes: clean,
+            pending: clean_pending,
+            pending_overflow,
         };
         let Ok(value) = serde_json::to_value(&state) else {
             return;
@@ -9668,7 +9729,7 @@ where
                 return Err(error);
             }
         };
-        let verified_admin_codes = self.load_session_verified_admin_codes(&session_id);
+        let admin_verification = self.load_session_verified_admin_codes(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
             session_id,
@@ -9689,9 +9750,10 @@ where
             origin: "in_app",
             circuit_breaker: SearchCircuitBreaker::default(),
             consecutive_failures: 0,
-            verified_admin_codes,
+            verified_admin_codes: admin_verification.codes,
             verified_admin_names: std::collections::HashMap::new(),
-            pending_admin_candidates: std::collections::HashMap::new(),
+            pending_admin_candidates: admin_verification.pending,
+            pending_admin_overflow: admin_verification.pending_overflow,
             goal_manifest: None,
             casual_fast_path,
             session_epoch: run_epoch,
@@ -9732,6 +9794,7 @@ where
             verified_admin_codes,
             verified_admin_names,
             pending_admin_candidates,
+            pending_admin_overflow,
             goal_manifest,
             casual_fast_path,
             session_epoch,
@@ -9772,6 +9835,7 @@ where
             verified_admin_codes: Mutex::new(verified_admin_codes),
             verified_admin_names: Mutex::new(verified_admin_names),
             pending_admin_candidates: Mutex::new(pending_admin_candidates),
+            pending_admin_overflow: Mutex::new(pending_admin_overflow),
             goal_manifest: Mutex::new(goal_manifest),
             read_call_cache: Mutex::new(HashMap::new()),
             active_toolsets: Arc::clone(&active_toolsets),
@@ -10016,6 +10080,7 @@ where
             verified_admin_codes,
             verified_admin_names,
             pending_admin_candidates,
+            pending_admin_overflow,
             goal_manifest,
             ..
         } = dispatcher;
@@ -10035,6 +10100,9 @@ where
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let pending_admin_candidates = pending_admin_candidates
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending_admin_overflow = pending_admin_overflow
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
         let goal_manifest = goal_manifest
@@ -10063,6 +10131,7 @@ where
             verified_admin_codes,
             verified_admin_names,
             pending_admin_candidates,
+            pending_admin_overflow,
             goal_manifest,
             casual_fast_path,
             session_epoch,
@@ -12462,20 +12531,31 @@ where
                 }
             };
             if !selected_candidates.is_empty() {
+                let mut changed = false;
                 for (code, name) in selected_candidates {
-                    parked.state.pending_admin_candidates.remove(&code);
                     if parked.state.verified_admin_codes.len() < MAX_VERIFIED_ADMIN_CODES {
+                        parked.state.pending_admin_candidates.remove(&code);
                         parked.state.verified_admin_codes.insert(code.clone());
                         parked.state.verified_admin_names.insert(code, name);
+                        changed = true;
+                    } else {
+                        parked.state.pending_admin_overflow = true;
+                        changed = true;
                     }
                 }
-                let snapshot = parked.state.verified_admin_codes.clone();
-                self.save_session_verified_admin_codes_for_run(
-                    &session_id,
-                    session_epoch,
-                    &truncated,
-                    &snapshot,
-                );
+                if changed {
+                    let snapshot = parked.state.verified_admin_codes.clone();
+                    let pending = parked.state.pending_admin_candidates.clone();
+                    let overflow = parked.state.pending_admin_overflow;
+                    self.save_session_verified_admin_codes_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        &snapshot,
+                        &pending,
+                        overflow,
+                    );
+                }
             }
             let summary = sanitize_user_question_text(&summary_parts.join(" | "), 240);
             let result = json!({
