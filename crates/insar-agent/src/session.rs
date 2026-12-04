@@ -5314,7 +5314,7 @@ const MAX_TOOL_VISION_BASE64_BYTES: usize = 2 * 1024 * 1024;
 
 const RASTER_FILE_EXTENSIONS: [&str; 7] = ["tif", "tiff", "img", "vrt", "png", "jpg", "jpeg"];
 
-fn is_raster_file_path_candidate(raw: &str) -> bool {
+fn looks_like_raster_file_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() < 5
         || trimmed.len() > 1024
@@ -5323,9 +5323,6 @@ fn is_raster_file_path_candidate(raw: &str) -> bool {
         return false;
     }
     let normalized = trimmed.replace('\\', "/");
-    if normalized.split('/').any(|seg| seg == "..") {
-        return false;
-    }
     let file_name = normalized.rsplit('/').next().unwrap_or("");
     let Some((stem, ext)) = file_name.rsplit_once('.') else {
         return false;
@@ -5334,6 +5331,16 @@ fn is_raster_file_path_candidate(raw: &str) -> bool {
         && RASTER_FILE_EXTENSIONS
             .iter()
             .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
+fn is_safe_raster_file_path_candidate(raw: &str) -> bool {
+    let normalized = raw.trim().replace('\\', "/");
+    looks_like_raster_file_path(raw)
+        && !normalized.split('/').any(|seg| seg == "..")
+        && !normalized.starts_with("/dev/")
+        && !normalized.starts_with("/proc/")
+        && !normalized.starts_with("/sys/")
+        && !normalized.starts_with("/vsi")
 }
 
 /// Host-only extractor for a single local raster file path mentioned in the
@@ -5362,10 +5369,17 @@ fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
             && chars
                 .get(i + 2)
                 .is_some_and(|(_, c)| matches!(*c, '\\' | '/'))
-            && !prev.is_some_and(|c| c.is_ascii_alphanumeric());
+            && !prev.is_some_and(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | ':' | '.' | '~')
+            });
         let is_unix = ch == '/'
-            && prev
-                .is_none_or(|p| !p.is_ascii_alphanumeric() && !matches!(p, '.' | '~' | ':' | '/'))
+            && prev.is_none_or(|p| {
+                !p.is_ascii_alphanumeric()
+                    && !matches!(
+                        p,
+                        '.' | '~' | ':' | '/' | '\\' | '?' | '#' | '&' | '=' | '%'
+                    )
+            })
             && chars
                 .get(i + 1)
                 .is_some_and(|(_, c)| *c != '/' && !c.is_whitespace() && c.is_alphabetic());
@@ -5403,8 +5417,13 @@ fn extract_single_raster_path_from_text(text: &str) -> Option<String> {
             let trimmed = text[byte_start..byte_end].trim_end_matches(TRAILING_PUNCT);
             (trimmed, end_idx)
         };
-        if is_raster_file_path_candidate(candidate) && !found.iter().any(|p| p == candidate) {
-            found.push(candidate.to_owned());
+        if looks_like_raster_file_path(candidate) {
+            if !is_safe_raster_file_path_candidate(candidate) {
+                return None;
+            }
+            if !found.iter().any(|p| p == candidate) {
+                found.push(candidate.to_owned());
+            }
         }
         i = next_i.max(i + 1);
     }
@@ -13835,6 +13854,26 @@ mod tests {
             None
         );
         assert_eq!(
+            extract_single_raster_path_from_text("请检查 https://example.com/D:/private/scene.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text("请检查 https://example.com/?/tmp/private.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(r"请检查 \\?\D:\private\scene.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(r"请检查 \\.\D:\private\scene.tif"),
+            None
+        );
+        assert_eq!(
+            extract_single_raster_path_from_text(r"检查 D:\private\a.tif 和 D:\private\..\b.tif"),
+            None
+        );
+        assert_eq!(
             extract_single_raster_path_from_text("查看 /data/notes.txt"),
             None
         );
@@ -13847,6 +13886,7 @@ mod tests {
         assert_eq!(path, PathBuf::from("/Users/alice/my rasters/site a.tif"));
         assert_eq!(scrubbed, "分析 \"[local-reference:message_file]\" 里的农田");
         assert!(extract_message_file("对比 /data/a.tif 和 /data/b.tif 两个影像").is_none());
+        assert!(!is_cacheable_read_tool("local_raster_inspect"));
     }
 
     #[test]

@@ -29,7 +29,7 @@
 - 桌面原生检查与白名单投影：`src-tauri/src/agent.rs`、`src-tauri/src/geodata_tools.rs`。
 - 原生栅格检查与路径校验：`crates/insar-gis/src/stream_ops.rs`、`crates/insar-gis/src/lib.rs`。
 - 技能发现：`ui/public/skills/eo-agent-capability-routing/SKILL.md`、`ui/public/skills/manifest.json`、`ui/src/lib/geoscienceSkillsCatalog.ts`。
-- 回归测试：`crates/insar-agent/tests/session.rs`、`crates/insar-agent/tests/host.rs`、`crates/insar-agent/tests/catalog.rs`、`crates/insar-application-service/tests/agent_file_inspect.rs`。
+- 回归测试：`crates/insar-agent/tests/session.rs`、`crates/insar-agent/tests/host.rs`、`crates/insar-agent/tests/catalog.rs`、`crates/insar-agent/tests/executor.rs`、`src-tauri/src/agent.rs`。
 
 ## Must preserve
 
@@ -44,7 +44,7 @@
 ## Acceptance
 
 1. 用户消息包含一个受支持的本地文件路径时，模型只看到固定文件引用；调用固定 Tier-0 工具后返回结构化元数据。
-2. 结果包含格式、字节大小、声明 CRS 或 `crs_status: "unknown"`；栅格包含宽、高、波段数和数据类型；不包含任何本机路径。
+2. 结果包含格式、字节大小、声明 CRS（`crs.status: "declared"`，无法安全识别标识时 `value: null`）或 `crs.status: "unknown"`；栅格包含宽、高、波段数和数据类型；不包含任何本机路径。
 3. 原生运行时不可用时返回明确 `GIS_RUNTIME_UNAVAILABLE`，不得伪装成文件无 CRS 或零波段。
 4. 不存在、目录、symlink/reparse、`..`、VRT、远程/UNC/设备路径、多个路径、未授权根目录和损坏文件均被拒绝，且无写入。
 5. 模型不能通过伪造 host-only 路径字段或 warm-cache 绕过输入门禁。
@@ -53,10 +53,10 @@
 ## Required verification
 
 - 先添加失败测试，证明当前没有固定文件检查工具、路径引用和元数据投影。
-- `cargo test --locked --offline -p insar-application-service --test agent_file_inspect`
-- `cargo test --locked --offline -p insar-agent --lib --test host --test catalog --test session`
-- `cargo fmt -p insar-agent -p insar-application-service -p insar-gis -- --check`
-- `cargo clippy --locked --offline -p insar-agent -p insar-application-service -p insar-gis --all-targets -- -D warnings`
+- `cargo test --locked --offline -p insar-agent --lib --test host --test catalog --test executor --test session`
+- `cargo test --locked --offline -p eostage-desktop --lib local_raster_`
+- `cargo fmt -p insar-agent -p eostage-desktop -- --check`
+- `cargo clippy --locked --offline -p insar-agent -p eostage-desktop --all-targets -- -D warnings`
 - `node scripts/generate_v3_contracts.mjs --check`
 - `npm --prefix ui run check`、受影响 UI 单测与 `npm --prefix ui run build:tauri`
 - `python scripts/check_public_hygiene.py`、`git diff --check`

@@ -36,6 +36,6 @@ license: Apache-2.0
 
 1. When the user's current message names one local raster file, call `local_raster_inspect` with an empty object. The host resolves the file from the message; never ask for or invent a path.
 2. Report only the returned format, byte size, CRS status/value, width, height, band count, band data types, runtime status, and limitations.
-3. If `crs.status` is `unknown`, say the CRS is unknown. If `runtime.status` is `unavailable`, say the native GIS runtime is unavailable; do not describe the file as having no CRS or zero bands.
+3. If `crs.status` is `unknown`, say the CRS is unknown. If `crs.identifier_status` is `withheld`, say a CRS is declared but its identifier cannot be safely shown. If `runtime.status` is `unavailable`, say the native GIS runtime is unavailable; do not describe the file as having no CRS or zero bands.
 4. Zero or multiple file paths, remote URLs, VRT, directories, symlinks/reparse points, corrupt files, and unsupported formats must fail without retrying through another tool.
 5. This tool is metadata-only and read-only. It does not create outputs, tasks, caches, or converted files.

@@ -12113,6 +12113,61 @@ fn local_raster_inspect_uses_message_file_reference_without_leaking_path() {
 }
 
 #[test]
+fn local_raster_inspect_rejects_url_embedded_local_paths() {
+    let f = fixture("local-raster-url-spoof", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-url", "local_raster_inspect", json!({})),
+        raw_turn("URL 中的路径不能作为本地文件。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "检查 https://example.com/D:/fixtures/scene.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
+}
+
+#[test]
+fn local_raster_inspect_does_not_reuse_a_previous_turn_file_reference() {
+    let f = fixture("local-raster-cross-turn", vec![]);
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(raw_turn("已记住文件。"));
+    f.host
+        .send(
+            &f.session,
+            r"请记住 D:\fixtures\scene.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-next-turn", "local_raster_inspect", json!({})),
+        raw_turn("本轮没有文件引用。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "检查刚才的文件", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
+}
+
+#[test]
 fn local_raster_inspect_rejects_model_supplied_paths_before_native_io() {
     let f = fixture("local-raster-model-path", vec![]);
     let path = r"D:\fixtures\scene.tif";

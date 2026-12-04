@@ -18,10 +18,11 @@
         "crs": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["status", "value"],
+          "required": ["status", "value", "identifier_status"],
           "properties": {
             "status": {"enum": ["declared", "unknown"]},
-            "value": {"type": ["string", "null"]}
+            "value": {"type": ["string", "null"]},
+            "identifier_status": {"enum": ["available", "withheld", "not_declared"]}
           }
         },
         "runtime": {
@@ -47,6 +48,23 @@
           "properties": {"status": {"const": "unavailable"}}
         },
         "message_zh": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "code", "reason", "message_zh", "hint_zh", "tool_id", "unknown_fields", "missing_fields"],
+      "properties": {
+        "error": {"const": "tool_denied"},
+        "code": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+        "message_zh": {"type": "string", "minLength": 1},
+        "hint_zh": {"type": "string"},
+        "tool_id": {"const": "local_raster_inspect"},
+        "unknown_fields": {"type": "array", "items": {"type": "string"}},
+        "missing_fields": {"type": "array", "items": {"type": "string"}},
+        "detail": {"type": ["string", "null"]},
+        "expected_input": {"type": ["object", "null"]}
       }
     }
   ]
