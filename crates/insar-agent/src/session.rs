@@ -5719,7 +5719,8 @@ where
                     if codes.contains(&code) {
                         continue;
                     }
-                    if selection_required || *overflow {
+                    if selection_required || *overflow || pending.len() >= MAX_VERIFIED_ADMIN_CODES
+                    {
                         if pending.contains_key(&code) {
                             continue;
                         }
@@ -5765,7 +5766,12 @@ where
             let mut overflow = lock(&self.pending_admin_overflow);
             let mut changed = false;
             for code in extracted {
-                if *overflow || pending.contains_key(&code) || codes.contains(&code) {
+                if codes.contains(&code) || pending.contains_key(&code) {
+                    continue;
+                }
+                if *overflow || pending.len() >= MAX_VERIFIED_ADMIN_CODES {
+                    *overflow = true;
+                    changed = true;
                     continue;
                 }
                 if codes.len() < MAX_VERIFIED_ADMIN_CODES {
@@ -8989,8 +8995,9 @@ where
         if parsed.policy_version != VERIFIED_ADMIN_CODES_POLICY_VERSION {
             return LoadedAdminVerification::default();
         }
+        let pending_at_capacity = parsed.pending.len() >= MAX_VERIFIED_ADMIN_CODES;
         let mut loaded = LoadedAdminVerification {
-            pending_overflow: parsed.pending_overflow,
+            pending_overflow: parsed.pending_overflow || pending_at_capacity,
             ..LoadedAdminVerification::default()
         };
         for raw in parsed.codes.into_iter().take(MAX_VERIFIED_ADMIN_CODES) {
@@ -9041,7 +9048,7 @@ where
             .iter()
             .filter_map(|(code, name)| normalize_admin_code(code).map(|code| (code, name.clone())))
             .collect();
-        let pending_overflow = pending_overflow || clean_pending.len() > MAX_VERIFIED_ADMIN_CODES;
+        let pending_overflow = pending_overflow || clean_pending.len() >= MAX_VERIFIED_ADMIN_CODES;
         if clean_pending.len() > MAX_VERIFIED_ADMIN_CODES {
             while clean_pending.len() > MAX_VERIFIED_ADMIN_CODES {
                 clean_pending.pop_last();

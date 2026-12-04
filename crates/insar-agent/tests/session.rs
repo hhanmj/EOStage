@@ -12392,7 +12392,7 @@ fn pending_overflow_fails_closed_for_new_exact_candidates() {
             "policy_version": 3,
             "codes": [],
             "pending": pending,
-            "pending_overflow": true
+            "pending_overflow": false
         })
         .to_string(),
     )
