@@ -12,7 +12,7 @@
 - Implementation branch: `feat/59-agent-data-prep`。
 - Base: public `hhanmj/EOStage` `main@430bd9b98be7cff880e7ccfa2ed712009ab70402`。
 - Initial worktree: clean；无保留 WIP。
-- Status: `verified-offline`；实现、聚焦/受影响测试和静态门禁通过，独立复审整改后的第二轮只读验收待完成。
+- Status: `verified-offline`；实现、聚焦/受影响测试和静态门禁通过；内部最终定点复审 `PASS`（0 Blocker / 0 Major / 0 Minor / 0 Nit）。外部异构复审两轮发现已全部修复，按治理上限未开第三轮。尚未做真实提供方、打包或桌面点击验收。
 
 ## Non-goals
 
