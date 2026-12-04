@@ -152,6 +152,39 @@ impl UnifiedApplication for FakeService {
             "limitations": ["local_read_only", "metadata_only"]
         }))
     }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let same_crs = input.get("source_crs") == input.get("target_crs");
+        Ok(json!({
+            "ok": true,
+            "method": if same_crs { "identity_same_crs" } else { "proj_crs_to_crs" },
+            "basis": if same_crs {
+                json!({"same_crs": true, "ballpark": false, "epoch_used": false})
+            } else {
+                json!({
+                    "operation_name": "test non-ballpark operation",
+                    "operation_accuracy_m": 0.5,
+                    "ballpark": false,
+                    "epoch_used": false,
+                    "proj_version": "9.6.2",
+                    "runtime_id": "test-runtime",
+                    "runtime_manifest_sha256": "0".repeat(64),
+                    "area_of_use": {
+                        "west_lon_degree": -180.0,
+                        "south_lat_degree": -90.0,
+                        "east_lon_degree": 180.0,
+                        "north_lat_degree": 90.0
+                    }
+                })
+            },
+            "input": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat"},
+            "output": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat", "formatted": "116.40000, 31.80000"},
+            "requested_precision_m": 1.0,
+            "operation_accuracy_m": if same_crs { 0.0 } else { 0.5 },
+            "ballpark": false,
+            "epoch_used": false
+        }))
+    }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.application_set_working_aoi(input)
     }
@@ -572,6 +605,37 @@ fn local_raster_inspect_uses_typed_host_path_and_never_accepts_model_paths() {
             &json!({"source": "fixture.tif"}),
             &context
         )
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn coordinate_convert_uses_bounded_input_and_explicit_crs_contract() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
+    let input = json!({
+        "coordinate": ["116.4", "31.8"],
+        "format": "dd",
+        "source_crs": "EPSG:4326",
+        "source_axis_order": "lon_lat",
+        "target_crs": "EPSG:4326",
+        "target_axis_order": "lon_lat",
+        "requested_precision_m": 1.0
+    });
+    let result = port.read("application_coordinate_convert", &input).unwrap();
+    assert_eq!(result.summary["method"], "identity_same_crs");
+    assert_eq!(result.summary["ballpark"], false);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut invalid = input.clone();
+    invalid["requested_precision_m"] = json!(0.0);
+    assert!(port
+        .read("application_coordinate_convert", &invalid)
+        .is_err());
+    let mut unknown = input;
+    unknown["pipeline"] = json!("+proj=noop");
+    assert!(port
+        .read("application_coordinate_convert", &unknown)
         .is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

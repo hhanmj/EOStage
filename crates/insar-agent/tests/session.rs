@@ -40,6 +40,7 @@ struct Fake {
     boundary_previews: Arc<AtomicUsize>,
     boundary_searches: Arc<AtomicUsize>,
     raster_inspections: Arc<Mutex<Vec<PathBuf>>>,
+    coordinate_calls: Arc<AtomicUsize>,
     /// Makes the next Store critical sections fail as if the Store were gone.
     store_down: Arc<std::sync::atomic::AtomicBool>,
     /// Runs once at the first failing Store access (e.g. a concurrent cancel).
@@ -608,6 +609,39 @@ impl UnifiedApplication for Fake {
             "limitations": ["local_read_only", "metadata_only"]
         }))
     }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.coordinate_calls.fetch_add(1, Ordering::SeqCst);
+        let same_crs = input.get("source_crs") == input.get("target_crs");
+        Ok(json!({
+            "ok": true,
+            "method": if same_crs { "identity_same_crs" } else { "proj_crs_to_crs" },
+            "basis": if same_crs {
+                json!({"same_crs": true, "ballpark": false, "epoch_used": false})
+            } else {
+                json!({
+                    "operation_name": "test non-ballpark operation",
+                    "operation_accuracy_m": 0.5,
+                    "ballpark": false,
+                    "epoch_used": false,
+                    "proj_version": "9.6.2",
+                    "runtime_id": "test-runtime",
+                    "runtime_manifest_sha256": "0".repeat(64),
+                    "area_of_use": {
+                        "west_lon_degree": -180.0,
+                        "south_lat_degree": -90.0,
+                        "east_lon_degree": 180.0,
+                        "north_lat_degree": 90.0
+                    }
+                })
+            },
+            "input": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat"},
+            "output": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat", "formatted": "116.40000, 31.80000"},
+            "requested_precision_m": 1.0,
+            "operation_accuracy_m": if same_crs { 0.0 } else { 0.5 },
+            "ballpark": false,
+            "epoch_used": false
+        }))
+    }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.boundary_previews.fetch_add(1, Ordering::SeqCst);
         if input.get("clear") == Some(&json!(true)) {
@@ -860,6 +894,7 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
         boundary_previews: Arc::new(AtomicUsize::new(0)),
         boundary_searches: Arc::new(AtomicUsize::new(0)),
         raster_inspections: Arc::new(Mutex::new(Vec::new())),
+        coordinate_calls: Arc::new(AtomicUsize::new(0)),
         store_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         on_store_down: Arc::new(Mutex::new(None)),
         before_store: Arc::new(Mutex::new(None)),
@@ -12075,6 +12110,76 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
             .any(|d| d.contains("与当前请求地名不匹配")),
         "wrong city in same province must report mismatch: {refused_details2:?}"
     );
+}
+
+#[test]
+fn coordinate_convert_reaches_the_fixed_tool_with_explicit_schema() {
+    let f = fixture("coordinate-convert-e2e", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "coord-1",
+            "coordinate_convert",
+            json!({
+                "coordinate": ["116°23′48″E", "31°49′12″N"],
+                "format": "dms",
+                "source_crs": "EPSG:4326",
+                "source_axis_order": "lon_lat",
+                "target_crs": "EPSG:4326",
+                "target_axis_order": "lon_lat",
+                "requested_precision_m": 1.0
+            }),
+        ),
+        raw_turn("坐标已按显式轴序解析。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "把 116°23′48″E, 31°49′12″N 按 WGS84 经纬度解析",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.coordinate_calls.load(Ordering::SeqCst), 1);
+    let outbound = first_outbound(&f, &run).to_string();
+    assert!(outbound.contains("coordinate_convert"), "{outbound}");
+    assert!(outbound.contains("source_axis_order"), "{outbound}");
+}
+
+#[test]
+fn coordinate_convert_rejects_invalid_precision_before_service() {
+    let f = fixture("coordinate-convert-invalid", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "coord-invalid",
+            "coordinate_convert",
+            json!({
+                "coordinate": ["116.4", "31.8"],
+                "format": "dd",
+                "source_crs": "EPSG:4326",
+                "source_axis_order": "lon_lat",
+                "target_crs": "EPSG:4490",
+                "target_axis_order": "lon_lat",
+                "requested_precision_m": 0.0
+            }),
+        ),
+        raw_turn("精度参数无效。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "转换坐标", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.coordinate_calls.load(Ordering::SeqCst), 0);
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload.get("tool_id").and_then(Value::as_str) == Some("coordinate_convert")
+    }));
 }
 
 #[test]

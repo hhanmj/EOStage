@@ -1258,6 +1258,37 @@ fn input_schema(tool_id: &str) -> Value {
         ),
         "search_progress" => (json!(["request_id"]), json!({"request_id": id})),
         "local_raster_inspect" => (json!([]), json!({})),
+        "coordinate_convert" => (
+            json!([
+                "coordinate",
+                "format",
+                "source_crs",
+                "source_axis_order",
+                "target_crs",
+                "target_axis_order",
+                "requested_precision_m"
+            ]),
+            json!({
+                "coordinate": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {"type": "string", "maxLength": 128},
+                    "description": "按 source_axis_order 排列的两个坐标分量；dd 使用十进制度，dms 使用带 N/S/E/W 半球且按 ° ′ ″ 或 : 分隔的度分秒"
+                },
+                "format": {"type": "string", "enum": ["dd", "dms"]},
+                "source_crs": {"type": "string", "enum": ["EPSG:4326", "EPSG:4490"]},
+                "source_axis_order": {"type": "string", "enum": ["lon_lat", "lat_lon"]},
+                "target_crs": {"type": "string", "enum": ["EPSG:4326", "EPSG:4490"]},
+                "target_axis_order": {"type": "string", "enum": ["lon_lat", "lat_lon"]},
+                "requested_precision_m": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1000,
+                    "description": "用户声明的米制精度；跨 CRS 转换只接受满足该精度的非 ballpark PROJ 操作"
+                }
+            }),
+        ),
         "admin_boundary_search" => (
             json!([]),
             json!({

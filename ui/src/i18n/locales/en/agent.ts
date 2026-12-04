@@ -322,6 +322,7 @@ export const agent: Messages["agent"] = {
     taskAction: "Task action",
     adminBoundarySearch: "Search administrative boundaries",
     localRasterInspect: "Inspect local raster metadata",
+    coordinateConvert: "Convert coordinates and CRS",
     globalDisasterSearch: "Search global live disasters",
     aoiValidateBoundary: "Validate AOI boundary safety",
     workingAoiSet: "Set workspace AOI",

@@ -104,6 +104,9 @@ pub trait UnifiedApplication: Send {
     fn application_local_raster_inspect(&self, _path: &Path) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
+    fn application_coordinate_convert(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
     /// Resolves the AOI state and geometry that `application_set_working_aoi`
     /// would persist without mutating the Store yet, so `propose` can stage
     /// `working_aoi` across steps in a single plan.
@@ -233,6 +236,8 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
             input.as_object().is_some_and(serde_json::Map::is_empty),
             "input must be an empty object",
         ),
+        "coordinate_convert" => parse::<insar_core::AgentCoordinateConvertInput>(input)
+            .and_then(|request| request.validate().map(|_| ()).map_err(|error| error.to_string())),
         "workbench_page" => parse::<insar_core::AgentWorkbenchPageInput>(input)
             .and_then(|request| request.validate()),
         "task_page" => {
@@ -636,6 +641,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             "admin_boundary_search" => normalize_boundary_search_output(
                 self.service.application_admin_boundary_search(input)?,
             ),
+            "coordinate_convert" => self.service.application_coordinate_convert(input)?,
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => self
                 .service

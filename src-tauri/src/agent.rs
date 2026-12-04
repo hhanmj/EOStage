@@ -530,6 +530,9 @@ impl UnifiedApplication for DesktopGeeAgentService {
             }
         }
     }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        crate::geodata_tools::execute_coordinate_convert(input).map_err(|_| ErrorClass::Unsupported)
+    }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_preview_working_aoi_set(input)
     }

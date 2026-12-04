@@ -3,7 +3,7 @@
  * Agent 真实注册工具清单
  * 权威来源：contracts/v3/agent-tool-catalog.v1.json 与 crates/insar-agent/src/catalog.rs
  *
- * 遵循事实优先原则：只读展示真实注册的 18 个工具，不使用已废弃的假套壳执行注册表。
+ * 遵循事实优先原则：只读展示真实注册的 20 个工具，不使用已废弃的假套壳执行注册表。
  */
 
 export interface RegisteredAgentTool {
@@ -100,6 +100,28 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: true,
     requiresRuntime: ["Native GIS Runtime (GDAL)"],
     paramFields: [],
+  },
+  {
+    tool_id: "coordinate_convert",
+    name_zh: "坐标与 CRS 转换",
+    description_zh: "严格解析十进制度/度分秒，并在 WGS84 与 CGCS2000 间执行显式轴序、精度和转换依据可审计的非 ballpark 转换。",
+    target_command: "application_coordinate_convert",
+    input_ref: "AgentCoordinateConvertInput",
+    output_ref: "AgentCoordinateConvertOutput",
+    effect: "read",
+    confirmation: "none",
+    job: "inspect",
+    deterministic: true,
+    requiresRuntime: ["Native GIS Runtime (PROJ) for cross-CRS"],
+    paramFields: [
+      { name: "coordinate", type: "array", required: true, description_zh: "按源轴序排列的两个坐标分量" },
+      { name: "format", type: "string", required: true, description_zh: "dd 或 dms" },
+      { name: "source_crs", type: "string", required: true, description_zh: "EPSG:4326 或 EPSG:4490" },
+      { name: "source_axis_order", type: "string", required: true, description_zh: "lon_lat 或 lat_lon" },
+      { name: "target_crs", type: "string", required: true, description_zh: "EPSG:4326 或 EPSG:4490" },
+      { name: "target_axis_order", type: "string", required: true, description_zh: "lon_lat 或 lat_lon" },
+      { name: "requested_precision_m", type: "number", required: true, description_zh: "米制精度，0.01 至 1000" },
+    ],
   },
   {
     tool_id: "working_aoi_set",

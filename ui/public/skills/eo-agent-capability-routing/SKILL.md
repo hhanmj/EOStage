@@ -39,3 +39,11 @@ license: Apache-2.0
 3. If `crs.status` is `unknown`, say the CRS is unknown. If `crs.identifier_status` is `withheld`, say a CRS is declared but its identifier cannot be safely shown. If `runtime.status` is `unavailable`, say the native GIS runtime is unavailable; do not describe the file as having no CRS or zero bands.
 4. Zero or multiple file paths, remote URLs, VRT, directories, symlinks/reparse points, corrupt files, and unsupported formats must fail without retrying through another tool.
 5. This tool is metadata-only and read-only. It does not create outputs, tasks, caches, or converted files.
+
+## Coordinate and CRS conversion
+
+1. Use `coordinate_convert` only with explicit `format`, `source_crs`, `source_axis_order`, `target_crs`, `target_axis_order`, and `requested_precision_m`. Supported CRS values are `EPSG:4326` and `EPSG:4490`; supported formats are `dd` and `dms`.
+2. Never infer GCJ-02, BD-09, a projected CRS, a UTM zone, an epoch, or a datum shift. Never strip an axis order or silently swap coordinates.
+3. Same-CRS requests may return `identity_same_crs`; do not describe that as a datum transformation.
+4. Cross-CRS conversion must return `method: "proj_crs_to_crs"`, `ballpark: false`, `epoch_used: false`, operation name/accuracy, PROJ version, runtime ID, runtime manifest hash, and operation area of use. Numeric output preserves the raw transform result; only `formatted` is rounded for display. Do not claim more precision than `operation_accuracy_m`.
+5. `COORDINATE_CRS_UNAVAILABLE` means the runtime lacks a required CRS definition. `TRANSFORMATION_PARAMETERS_REQUIRED` means no non-ballpark operation met the requested precision or local parameters/grids are missing. `COORDINATE_ACCURACY_UNKNOWN` means PROJ did not publish operation accuracy. `GIS_RUNTIME_UNAVAILABLE` means the native runtime is unavailable. `COORDINATE_EPOCH_REQUIRED` means P0 cannot safely perform the operation. `COORDINATE_TRANSFORM_FAILED` means execution failed or returned invalid coordinates. Report these states directly; never substitute an identity result.
