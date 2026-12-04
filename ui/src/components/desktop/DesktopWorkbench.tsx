@@ -307,6 +307,10 @@ import {
   loadTransferEnginePrefsFromDesktop,
 } from "@/lib/transferEnginePrefs";
 import {
+  DEM_CODE_TO_RESOURCE_ID,
+  DEM_RESOURCE_ID_TO_CODE,
+} from "@/lib/demSources";
+import {
   getWorkingAoi,
   setWorkingAoi,
   clearWorkingAoi,
@@ -546,25 +550,7 @@ const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
 
-const DEM_RESOURCE_ID_TO_CODE: Record<string, string> = {
-  "dem.cop30.v1": "COP30",
-  "dem.cop90.v1": "COP90",
-  "dem.nasadem.v1": "NASADEM",
-  "dem.aw3d30.v1": "AW3D30",
-  "dem.aw3d30-ellipsoidal.v1": "AW3D30_E",
-  "dem.nisar-dem.v1": "NISAR_DEM",
-  "dem.fabdem.v1": "FABDEM",
-  "dem.gem15-dtm.v1": "GEM15_DTM",
-  "dem.gem15-dsm.v1": "GEM15_DSM",
-  "dem.srtm-gl1.v1": "SRTM_GL1",
-  "dem.srtm-gl1-ellipsoidal.v1": "SRTM_GL1_E",
-  "dem.srtm-gl3.v1": "SRTM_GL3",
-  "dem.aster-gdem.v3": "ASTER_GDEM_V3",
-};
-
-const DEM_CODE_TO_RESOURCE_ID: Record<string, string> = Object.fromEntries(
-  Object.entries(DEM_RESOURCE_ID_TO_CODE).map(([resId, code]) => [code, resId]),
-);
+// DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
 const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.esa.worldcover.v1": "esa_worldcover",
@@ -4148,6 +4134,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan" };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit",
               sourceBatchRevision: 0,
@@ -4423,6 +4415,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (!explicitOverrideOutputDir) {
             const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
+            if (!prefillOut) {
+              pendingStorageResumeRef.current = { type: "dem_plan" };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             const multiSnaps =
               execOpts?.frozenXyzSnapshots && execOpts.frozenXyzSnapshots.length > 1
                 ? execOpts.frozenXyzSnapshots
@@ -5734,6 +5732,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
             const prefillDemDir = resolveConfiguredNonTmpDir(toolOpts.demOutputDir) || "";
+            if (!prefillDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan" };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-dem-gee",
               sourceBatchRevision: 0,
@@ -6176,6 +6180,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan" };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit-mode",
               sourceBatchRevision: 0,
