@@ -1819,8 +1819,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       .filter((scene): scene is SceneRow => scene !== undefined);
   }, [checkedSceneIds, scenes]);
   const [storageRequiredPrompt, setStorageRequiredPrompt] = useState<boolean>(false);
+  type TriggerSearchExecOpts = {
+    forceDownload?: boolean;
+    targetItemId?: string;
+    isSilentFallback?: boolean;
+    overrideOutputDir?: string;
+    bypassCache?: boolean;
+    overrideAutoConvertEllipsoid?: boolean;
+    explicitWaybackPeriods?: WaybackPeriodSelection[];
+    frozenGeodataSnapshot?: FrozenGeodataSnapshot;
+    frozenXyzSnapshot?: FrozenXyzSnapshot;
+    frozenXyzSnapshots?: FrozenXyzSnapshot[];
+    frozenSelectedScenes?: SceneRow[];
+    frozenDemSnapshot?: FrozenDemSnapshot;
+    frozenOrbitSnapshot?: FrozenOrbitSnapshot;
+  };
   const pendingStorageResumeRef = useRef<
-    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan" }
+    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan"; execOpts?: TriggerSearchExecOpts }
   >(null);
 
   // 开放科学栅格与 GEE 数据源：仅在非单景行快视图场景下挂载 geodataRasterOverlay（如 GEE 合成层 / DEM 拼图 / XYZ 瓦片）；
@@ -3688,7 +3703,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenSelectedScenes?: SceneRow[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: TriggerSearchExecOpts) => {
     const frozenSnap = execOpts?.frozenGeodataSnapshot;
     const frozenXyz = execOpts?.frozenXyzSnapshot;
     const frozenDem = execOpts?.frozenDemSnapshot;
@@ -4135,7 +4150,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(storageRootPath) ||
               "";
             if (!prefillOrbitDir) {
-              pendingStorageResumeRef.current = { type: "dem_plan" };
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishCurrentSearchBusy();
               return false;
@@ -4416,7 +4431,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (!explicitOverrideOutputDir) {
             const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
             if (!prefillOut) {
-              pendingStorageResumeRef.current = { type: "dem_plan" };
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishCurrentSearchBusy();
               return false;
@@ -5733,7 +5748,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           if (!explicitOverrideOutputDir) {
             const prefillDemDir = resolveConfiguredNonTmpDir(toolOpts.demOutputDir) || "";
             if (!prefillDemDir) {
-              pendingStorageResumeRef.current = { type: "dem_plan" };
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishSearchBusy();
               return false;
@@ -5862,7 +5877,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const toolOpts = getWorkbenchToolOptions();
         let targetDemDir = explicitOverrideOutputDir || resolveConfiguredNonTmpDir(toolOpts.demOutputDir);
         if (!explicitOverrideOutputDir && !targetDemDir) {
-          pendingStorageResumeRef.current = { type: "dem_plan" };
+          pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
           setStorageRequiredPrompt(true);
           finishSearchBusy();
           return false;
@@ -6181,7 +6196,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(storageRootPath) ||
               "";
             if (!prefillOrbitDir) {
-              pendingStorageResumeRef.current = { type: "dem_plan" };
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
               finishCurrentSearchBusy();
               return false;
@@ -9311,7 +9326,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (pending.type === "row") {
       void handleRowAction(pending.itemId, "download");
     } else if (pending.type === "dem_plan") {
-      void handleTriggerSearch();
+      void handleTriggerSearch(pending.execOpts);
     } else {
       void handleDownloadChecked();
     }
