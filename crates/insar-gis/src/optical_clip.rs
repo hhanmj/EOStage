@@ -3750,6 +3750,48 @@ pub(crate) fn execute_optical_derived_with_disk_override(
         stac_features.push(redacted_stac);
     }
 
+    let output_corners = [
+        [out_gt[0], out_gt[3]],
+        [
+            out_gt[0] + out_width as f64 * out_gt[1],
+            out_gt[3] + out_width as f64 * out_gt[4],
+        ],
+        [
+            out_gt[0] + out_width as f64 * out_gt[1] + out_height as f64 * out_gt[2],
+            out_gt[3] + out_width as f64 * out_gt[4] + out_height as f64 * out_gt[5],
+        ],
+        [
+            out_gt[0] + out_height as f64 * out_gt[2],
+            out_gt[3] + out_height as f64 * out_gt[5],
+        ],
+    ];
+    let output_bbox_native = [
+        output_corners
+            .iter()
+            .map(|point| point[0])
+            .fold(f64::INFINITY, f64::min),
+        output_corners
+            .iter()
+            .map(|point| point[1])
+            .fold(f64::INFINITY, f64::min),
+        output_corners
+            .iter()
+            .map(|point| point[0])
+            .fold(f64::NEG_INFINITY, f64::max),
+        output_corners
+            .iter()
+            .map(|point| point[1])
+            .fold(f64::NEG_INFINITY, f64::max),
+    ];
+    let output_bbox_wgs84 = transform_points_bbox(
+        runtime,
+        &proj_ctx,
+        &target_wkt,
+        "EPSG:4326",
+        output_bbox_native,
+        Some(&[output_corners.to_vec()]),
+    );
+
     let provenance_json = json!({
         "schema_version": 1,
         "product": "EOStage",
@@ -3779,6 +3821,7 @@ pub(crate) fn execute_optical_derived_with_disk_override(
             "nodata": out_nodata,
             "crs": target_crs_label,
             "geotransform": out_gt,
+            "bbox_wgs84": output_bbox_wgs84,
             "is_bigtiff": use_bigtiff,
             "valid_pixel_fraction": (total_valid_output_pixels as f64) / (total_output_pixels.max(1) as f64),
             "fallback_pixels": fallback_pixels,
@@ -4604,6 +4647,72 @@ mod tests {
         // Verify zero SAS/secret leak in provenance and source stac JSON
         let prov_raw = fs::read_to_string(&result.provenance_path).expect("prov");
         let stac_raw = fs::read_to_string(&result.source_stac_path).expect("stac");
+        let provenance: Value = serde_json::from_str(&prov_raw).expect("provenance json");
+        assert_eq!(
+            provenance["output"]["bbox_wgs84"].as_array().map(Vec::len),
+            Some(4)
+        );
+        let output_bbox: [f64; 4] = std::array::from_fn(|index| {
+            provenance["output"]["bbox_wgs84"][index]
+                .as_f64()
+                .expect("output bbox_wgs84 number")
+        });
+        // The provenance bbox is the artifact extent (outer edges of the
+        // native-grid output window read back from the GeoTIFF), not the
+        // requested AOI: it contains the AOI and is larger here because the AOI
+        // was inset 1 m from the pixel edges.
+        let gt_out = hdr_out.geotransform;
+        let (w_out, h_out) = (hdr_out.width as f64, hdr_out.height as f64);
+        let corners = [
+            [gt_out[0], gt_out[3]],
+            [gt_out[0] + w_out * gt_out[1], gt_out[3] + w_out * gt_out[4]],
+            [gt_out[0] + h_out * gt_out[2], gt_out[3] + h_out * gt_out[5]],
+            [
+                gt_out[0] + w_out * gt_out[1] + h_out * gt_out[2],
+                gt_out[3] + w_out * gt_out[4] + h_out * gt_out[5],
+            ],
+        ];
+        let extent = [
+            corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+            corners.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+            corners
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max),
+            corners
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max),
+        ];
+        let expected_bbox = transform_points_bbox(
+            &runtime,
+            &ctx,
+            "EPSG:32650",
+            "EPSG:4326",
+            extent,
+            Some(&[corners.to_vec()]),
+        )
+        .expect("wgs84 output extent");
+        for index in 0..4 {
+            assert!(
+                (output_bbox[index] - expected_bbox[index]).abs() < 1e-7,
+                "output bbox_wgs84 {output_bbox:?} must match the output raster extent {expected_bbox:?}"
+            );
+        }
+        assert!(
+            output_bbox[0] <= wgs[0]
+                && output_bbox[1] <= wgs[1]
+                && output_bbox[2] >= wgs[2]
+                && output_bbox[3] >= wgs[3],
+            "output bbox_wgs84 {output_bbox:?} must contain the requested AOI {wgs:?}"
+        );
+        assert!(
+            output_bbox[0] < wgs[0]
+                && output_bbox[1] < wgs[1]
+                && output_bbox[2] > wgs[2]
+                && output_bbox[3] > wgs[3],
+            "output bbox_wgs84 {output_bbox:?} must not collapse to the requested AOI {wgs:?}"
+        );
         assert!(!prov_raw.contains("LEAK_FORBIDDEN"));
         assert!(!prov_raw.contains("sig="));
         assert!(!stac_raw.contains("SECRET_XYZ"));

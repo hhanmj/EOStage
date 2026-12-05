@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use insar_application_service::{ApplicationService, ApplicationServiceConfig};
+use insar_application_service::{
+    ApplicationService, ApplicationServiceConfig, ExperimentProjectQuery,
+};
 use insar_core::{
     DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SnapshotItem,
     StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest,
@@ -44,6 +46,17 @@ fn seed_completed_task(
     fs::create_dir_all(output_root).unwrap();
     let artifact_path = output_root.join(artifact_name);
     fs::write(&artifact_path, content).unwrap();
+    let artifact_bbox = [117.16, 31.81, 117.17, 31.82];
+    fs::write(
+        output_root.join(format!("{artifact_name}.provenance.json")),
+        serde_json::to_vec(&json!({
+            "output": {
+                "bbox_wgs84": artifact_bbox
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     let batch_id = format!("batch-{idx}");
     let item_id = format!("item-{idx}");
@@ -74,8 +87,16 @@ fn seed_completed_task(
             item_id: item_id.clone(),
             provider_id: provider_id.to_owned(),
             display_name: artifact_name.to_owned(),
-            acquisition_datetime: None,
-            footprint_geojson: None,
+            acquisition_datetime: Some(format!("2026-11-14T00:{:02}:00Z", idx % 60)),
+            footprint_geojson: Some(
+                json!({
+                    "type": "Polygon",
+                    "coordinates": [[[117.15, 31.80], [117.28, 31.80], [117.28, 31.88], [117.15, 31.88], [117.15, 31.80]]]
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
             metadata: Map::<String, Value>::new(),
             payload: Map::<String, Value>::new(),
             asset_access: None,
@@ -222,6 +243,13 @@ fn experiment_project_manages_tasks_verifies_sha256_enforces_cap_and_exports_bun
     assert_eq!(s1.item_count, 1);
     assert!(!s1.has_noncommercial_restricted_data);
     assert_eq!(s1.items[0].integrity_status, "verified");
+    assert_eq!(s1.items[0].bbox, Some([117.16, 31.81, 117.17, 31.82]));
+    assert_eq!(s1.items[0].coverage_status, "artifact_bbox");
+    assert_eq!(s1.items[0].source_item_id.as_deref(), Some("item-0"));
+    assert_eq!(
+        s1.items[0].acquisition_datetime.as_deref(),
+        Some("2026-11-14T00:00:00Z")
+    );
 
     let s1_repeat = service.experiment_project_add_task("task-0").unwrap();
     assert_eq!(s1_repeat.item_count, 1);
@@ -231,7 +259,40 @@ fn experiment_project_manages_tasks_verifies_sha256_enforces_cap_and_exports_bun
     assert_eq!(s2.item_count, 2);
     assert!(s2.has_noncommercial_restricted_data);
 
-    // Export 4 files
+    let matching = service
+        .experiment_project_query(&ExperimentProjectQuery {
+            aoi_geojson: Some(json!({
+                "type": "Polygon",
+                "coordinates": [[[117.161, 31.811], [117.169, 31.811], [117.169, 31.819], [117.161, 31.819], [117.161, 31.811]]]
+            })),
+            time_start: Some("2026-11-14T00:00:00Z".to_owned()),
+            time_end: Some("2026-11-14T00:01:00Z".to_owned()),
+        })
+        .unwrap();
+    assert_eq!(matching.item_count, 2);
+
+    let outside_artifact = service
+        .experiment_project_query(&ExperimentProjectQuery {
+            aoi_geojson: Some(json!({
+                "type": "Polygon",
+                "coordinates": [[[117.20, 31.85], [117.21, 31.85], [117.21, 31.86], [117.20, 31.86], [117.20, 31.85]]]
+            })),
+            time_start: None,
+            time_end: None,
+        })
+        .unwrap();
+    assert_eq!(outside_artifact.item_count, 0);
+
+    let outside_time = service
+        .experiment_project_query(&ExperimentProjectQuery {
+            aoi_geojson: None,
+            time_start: Some("2027-01-01T00:00:00Z".to_owned()),
+            time_end: None,
+        })
+        .unwrap();
+    assert_eq!(outside_time.item_count, 0);
+
+    // Export manifest, AOI, footprints, STAC and README.
     let export_dir = root.0.join("exported_bundle");
     let exported = service
         .experiment_project_export(Some(export_dir.clone()))
@@ -242,8 +303,31 @@ fn experiment_project_manages_tasks_verifies_sha256_enforces_cap_and_exports_bun
     assert!(export_dir.join("experiment-project.v1.json").is_file());
     assert!(export_dir.join("study_area.aoi.geojson").is_file());
     assert!(export_dir.join("scene_footprints.geojson").is_file());
+    assert!(export_dir.join("stac-items.json").is_file());
+    assert_eq!(exported.stac_exported_count, 2);
+    assert_eq!(exported.stac_skipped_count, 0);
+    let manifest = fs::read_to_string(export_dir.join("experiment-project.v1.json")).unwrap();
+    assert!(!manifest.contains(&root.0.to_string_lossy().to_string()));
+    assert!(!manifest.contains("primary_artifact_path"));
+    assert!(!manifest.contains("output_root"));
+    let footprints = fs::read_to_string(export_dir.join("scene_footprints.geojson")).unwrap();
+    assert!(!footprints.contains("primary_artifact_path"));
+    let stac = fs::read_to_string(export_dir.join("stac-items.json")).unwrap();
+    assert!(stac.contains("\"stac_version\": \"1.0.0\""));
+    assert!(stac.contains("\"eoStage:local_reference\": true"));
     let readme = fs::read_to_string(export_dir.join("README_EXPERIMENT.md")).unwrap();
     assert!(readme.contains("CC BY-NC-SA 4.0"));
+
+    let selected_dir = root.0.join("exported_selected");
+    let selected = service
+        .experiment_project_export_selected(
+            Some(selected_dir.clone()),
+            &[s1.items[0].item_id.clone()],
+        )
+        .unwrap();
+    assert_eq!(selected.verified_count, 1);
+    assert_eq!(selected.stac_exported_count, 1);
+    assert_eq!(selected.stac_skipped_count, 0);
 
     // Tamper task-0 file on disk -> integrity becomes missing_or_modified
     fs::write(root.0.join("out-0/s2_clip.tif"), b"tampered-bytes!!").unwrap();
