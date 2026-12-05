@@ -6605,7 +6605,7 @@
           ],
           "minLength": 1,
           "default": null,
-          "description": "Administrative boundary code returned by admin_boundary_search (for example 510000 for Sichuan)."
+          "description": "Exact provider-scoped administrative candidate code returned by admin_boundary_search (for example datav:510000 or nominatim:relation:123)."
         },
         "country_code": {
           "type": [

@@ -19,6 +19,26 @@ type ProjContextCreate = unsafe extern "C" fn() -> ProjContext;
 type ProjContextDestroy = unsafe extern "C" fn(ProjContext);
 type ProjContextSetEnableNetwork = unsafe extern "C" fn(ProjContext, c_int);
 type ProjContextSetSearchPaths = unsafe extern "C" fn(ProjContext, c_int, *const *const c_char);
+type ProjContextSetDatabasePath = unsafe extern "C" fn(
+    ProjContext,
+    *const c_char,
+    *const *const c_char,
+    *const *const c_char,
+) -> c_int;
+
+#[repr(C)]
+struct ProjInfo {
+    major: c_int,
+    minor: c_int,
+    patch: c_int,
+    release: *const c_char,
+    version: *const c_char,
+    searchpath: *const c_char,
+    paths: *const *const c_char,
+    path_count: usize,
+}
+
+type ProjInfoFn = unsafe extern "C" fn() -> ProjInfo;
 
 pub(crate) struct ProjContextGuard {
     context: ProjContext,
@@ -82,6 +102,22 @@ impl NativeGisRuntimeIdentity {
         let manifest: NativeGisRuntimeManifest = serde_json::from_slice(&raw)
             .map_err(|_| unavailable("product-owned native GIS manifest is invalid"))?;
         validate_manifest_identity(&manifest)?;
+        let mut digest = Sha256::new();
+        digest.update(&raw);
+        Ok(Self {
+            root,
+            manifest,
+            manifest_sha256: format!("{:x}", digest.finalize()),
+        })
+    }
+
+    pub fn from_product_root_for_proj(root: impl AsRef<Path>) -> Result<Self, NativeGisError> {
+        let root = root.as_ref().to_path_buf();
+        let raw = fs::read(root.join("manifest.json"))
+            .map_err(|_| unavailable("product-owned native GIS manifest is missing"))?;
+        let manifest: NativeGisRuntimeManifest = serde_json::from_slice(&raw)
+            .map_err(|_| unavailable("product-owned native GIS manifest is invalid"))?;
+        validate_manifest_identity_for_proj(&manifest)?;
         let mut digest = Sha256::new();
         digest.update(&raw);
         Ok(Self {
@@ -157,11 +193,11 @@ impl Drop for ThreadLocalGdalConfigGuard {
 struct LoadedGisLibraries {
     #[cfg(windows)]
     _dll_directory: ProductDllDirectory,
-    gdal: Library,
+    gdal: Option<Library>,
     proj: Library,
 }
 
-type LoadedGisLibraryCache = HashMap<(PathBuf, PathBuf), Arc<LoadedGisLibraries>>;
+type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), Arc<LoadedGisLibraries>>;
 
 static LOADED_GIS_LIBRARIES: OnceLock<Mutex<LoadedGisLibraryCache>> = OnceLock::new();
 static GDAL_REGISTERED_HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -169,6 +205,7 @@ static GDAL_REGISTERED_HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new(
 pub struct NativeGisRuntime {
     root: PathBuf,
     manifest: NativeGisRuntimeManifest,
+    manifest_sha256: String,
     libraries: Arc<LoadedGisLibraries>,
 }
 
@@ -180,7 +217,7 @@ impl NativeGisRuntime {
         let gdal_path = root.join(&manifest.gdal_library);
         let proj_path = root.join(&manifest.proj_library);
         let canonical_key = (
-            fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone()),
+            Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
             fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
         );
         let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -201,7 +238,7 @@ impl NativeGisRuntime {
             let loaded = Arc::new(LoadedGisLibraries {
                 #[cfg(windows)]
                 _dll_directory: dll_directory,
-                gdal,
+                gdal: Some(gdal),
                 proj,
             });
             guard.insert(canonical_key, Arc::clone(&loaded));
@@ -211,8 +248,54 @@ impl NativeGisRuntime {
         Ok(Self {
             root: root.to_path_buf(),
             manifest,
+            manifest_sha256: identity.manifest_sha256().to_owned(),
             libraries,
         })
+    }
+
+    pub fn load_identity_for_proj(
+        identity: &NativeGisRuntimeIdentity,
+    ) -> Result<Self, NativeGisError> {
+        let root = identity.root();
+        let manifest = identity.manifest().clone();
+        validate_manifest_for_proj(root, &manifest)?;
+        let proj_path = root.join(&manifest.proj_library);
+        let canonical_key = (
+            None,
+            fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
+        );
+        let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let libraries = if let Some(existing) = guard.get(&canonical_key) {
+            Arc::clone(existing)
+        } else {
+            #[cfg(windows)]
+            let dll_directory = ProductDllDirectory::add(
+                proj_path
+                    .parent()
+                    .ok_or_else(|| unavailable("product-owned PROJ DLL directory is invalid"))?,
+            )?;
+            let proj = load_library(&proj_path, "PROJ")?;
+            let loaded = Arc::new(LoadedGisLibraries {
+                #[cfg(windows)]
+                _dll_directory: dll_directory,
+                gdal: None,
+                proj,
+            });
+            guard.insert(canonical_key, Arc::clone(&loaded));
+            loaded
+        };
+        drop(guard);
+        let runtime = Self {
+            root: root.to_path_buf(),
+            manifest,
+            manifest_sha256: identity.manifest_sha256().to_owned(),
+            libraries,
+        };
+        runtime.verify_proj_version()?;
+        Ok(runtime)
     }
 
     pub fn root(&self) -> &Path {
@@ -221,6 +304,36 @@ impl NativeGisRuntime {
 
     pub fn manifest(&self) -> &NativeGisRuntimeManifest {
         &self.manifest
+    }
+
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
+    pub(crate) fn verify_proj_version(&self) -> Result<(), NativeGisError> {
+        let info = unsafe { self.proj_symbol::<ProjInfoFn>(b"proj_info\0")?() };
+        let version = if info.version.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(info.version) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        if version != self.manifest.proj_version {
+            return Err(error(
+                NativeGisErrorCode::GisEngineUnavailable,
+                format!(
+                    "实际 PROJ runtime 版本 {} 与 manifest 版本 {} 不一致",
+                    if version.is_empty() {
+                        "<missing>"
+                    } else {
+                        &version
+                    },
+                    self.manifest.proj_version
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn supports_driver(&self, driver: &str) -> bool {
@@ -237,11 +350,15 @@ impl NativeGisRuntime {
         let symbol_name = String::from_utf8_lossy(name)
             .trim_end_matches('\0')
             .to_owned();
-        self.libraries.gdal.get(name).map_err(|_| {
-            unavailable(format!(
-                "required GDAL runtime symbol is unavailable: {symbol_name}"
-            ))
-        })
+        self.libraries
+            .gdal
+            .as_ref()
+            .and_then(|library| library.get(name).ok())
+            .ok_or_else(|| {
+                unavailable(format!(
+                    "required GDAL runtime symbol is unavailable: {symbol_name}"
+                ))
+            })
     }
 
     pub(crate) unsafe fn proj_symbol<T>(
@@ -386,6 +503,16 @@ impl NativeGisRuntime {
             .iter()
             .map(|path| path.as_ptr())
             .collect::<Vec<_>>();
+        let database_path = CString::new(
+            self.root
+                .join(&self.manifest.proj_data_dir)
+                .join("proj.db")
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .map_err(|_| unavailable("PROJ 数据库路径编码无效"))?;
+        let empty_auxiliary_path = CString::new("").expect("static empty PROJ auxiliary path");
+        let auxiliary_paths = [empty_auxiliary_path.as_ptr(), std::ptr::null()];
         unsafe {
             let create = *self.proj_symbol::<ProjContextCreate>(b"proj_context_create\0")?;
             let destroy = *self.proj_symbol::<ProjContextDestroy>(b"proj_context_destroy\0")?;
@@ -393,19 +520,37 @@ impl NativeGisRuntime {
                 .proj_symbol::<ProjContextSetEnableNetwork>(b"proj_context_set_enable_network\0")?;
             let set_search_paths = *self
                 .proj_symbol::<ProjContextSetSearchPaths>(b"proj_context_set_search_paths\0")?;
+            let set_database_path = *self
+                .proj_symbol::<ProjContextSetDatabasePath>(b"proj_context_set_database_path\0")?;
             let context = create();
             if context.is_null() {
                 return Err(unavailable(
                     "product-owned PROJ context could not be created",
                 ));
             }
+            let guard = ProjContextGuard { context, destroy };
             set_search_paths(
                 context,
                 search_path_ptrs.len() as c_int,
                 search_path_ptrs.as_ptr(),
             );
+            // Pin the packaged database. PROJ treats an empty auxiliary list as
+            // "inherit PROJ_AUX_DB", so pass one empty filename instead: SQLite
+            // opens it as an empty temporary database and the inherited path is
+            // never consulted or attached.
+            if set_database_path(
+                context,
+                database_path.as_ptr(),
+                auxiliary_paths.as_ptr(),
+                std::ptr::null(),
+            ) != 1
+            {
+                return Err(unavailable(
+                    "product-owned PROJ database could not be pinned",
+                ));
+            }
             set_network(context, 0);
-            Ok(ProjContextGuard { context, destroy })
+            Ok(guard)
         }
     }
 }
@@ -542,16 +687,105 @@ pub(crate) fn validate_manifest(
     Ok(())
 }
 
-fn validate_manifest_identity(manifest: &NativeGisRuntimeManifest) -> Result<(), NativeGisError> {
-    if manifest.schema_version != 1
-        || manifest.runtime_id.trim().is_empty()
-        || manifest.gdal_version.trim().is_empty()
-        || manifest.proj_version.trim().is_empty()
-        || manifest.proj_network != "disabled"
+pub(crate) fn validate_manifest_for_proj(
+    root: &Path,
+    manifest: &NativeGisRuntimeManifest,
+) -> Result<(), NativeGisError> {
+    validate_manifest_identity_for_proj(manifest)?;
+    let proj_db = root.join(&manifest.proj_data_dir).join("proj.db");
+    if !proj_db.is_file() {
+        return Err(unavailable("product-owned PROJ database is missing"));
+    }
+    if !root.join(&manifest.proj_data_dir).is_dir() {
+        return Err(unavailable("product-owned PROJ data directory is missing"));
+    }
+    let vertical_grids_key = runtime_path_compare_key("vertical-grids");
+    let gdal_data_key = runtime_path_compare_key(&manifest.gdal_data_dir);
+    let proj_data_key = runtime_path_compare_key(&manifest.proj_data_dir);
+    let proj_library_key = runtime_path_compare_key(&manifest.proj_library);
+    let gdal_library_key = runtime_path_compare_key(&manifest.gdal_library);
+    if [
+        &gdal_data_key,
+        &proj_data_key,
+        &proj_library_key,
+        &gdal_library_key,
+    ]
+    .iter()
+    .any(|path| path.is_empty())
+        || path_is_within(&proj_data_key, &vertical_grids_key)
+        || path_is_within(&proj_library_key, &vertical_grids_key)
+        || path_is_within(&proj_data_key, &gdal_data_key)
+        || path_is_within(&proj_library_key, &gdal_data_key)
+        || path_is_within(&proj_data_key, &gdal_library_key)
+        || path_is_within(&proj_library_key, &gdal_library_key)
+        || path_is_within(&gdal_data_key, &proj_data_key)
+        || path_is_within(&gdal_library_key, &proj_data_key)
+        || path_is_within(&gdal_data_key, &proj_library_key)
     {
         return Err(unavailable(
-            "native GIS runtime identity or explicit PROJ network policy is invalid",
+            "native PROJ runtime paths must not overlap skipped runtime roots",
         ));
+    }
+    let mut declared_paths = BTreeSet::<String>::new();
+    let mut base_paths = BTreeSet::<String>::new();
+    for file in &manifest.files {
+        if !declared_paths.insert(file.relative_path.clone()) {
+            return Err(unavailable(
+                "native GIS runtime manifest contains duplicate files",
+            ));
+        }
+        let relative_key = runtime_path_key(&file.relative_path);
+        let relative_compare_key = runtime_path_compare_key(&file.relative_path);
+        if path_is_within(&relative_compare_key, &vertical_grids_key)
+            || relative_compare_key == gdal_library_key
+            || path_is_within(&relative_compare_key, &gdal_data_key)
+        {
+            continue;
+        }
+        base_paths.insert(relative_key);
+        let path = root.join(&file.relative_path);
+        let metadata =
+            fs::metadata(&path).map_err(|_| unavailable("native GIS runtime file is missing"))?;
+        if !metadata.is_file() || metadata.len() != file.bytes {
+            return Err(unavailable(
+                "native GIS runtime file size does not match its manifest",
+            ));
+        }
+        let actual = sha256_file(&path)?;
+        if !actual.eq_ignore_ascii_case(&file.sha256) {
+            return Err(unavailable(
+                "native GIS runtime file hash does not match its manifest",
+            ));
+        }
+    }
+    let mut actual_paths = BTreeSet::new();
+    collect_proj_runtime_files(
+        root,
+        root,
+        &vertical_grids_key,
+        &gdal_data_key,
+        &gdal_library_key,
+        &mut actual_paths,
+    )?;
+    actual_paths.remove(&runtime_path_key("manifest.json"));
+    if actual_paths != base_paths {
+        return Err(unavailable(
+            "native PROJ runtime files do not exactly match the manifest",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_manifest_identity_for_proj(
+    manifest: &NativeGisRuntimeManifest,
+) -> Result<(), NativeGisError> {
+    validate_manifest_identity_common(manifest)
+}
+
+fn validate_manifest_identity(manifest: &NativeGisRuntimeManifest) -> Result<(), NativeGisError> {
+    validate_manifest_identity_common(manifest)?;
+    if manifest.gdal_version.trim().is_empty() {
+        return Err(unavailable("native GIS runtime GDAL version is invalid"));
     }
     let allowed = SUPPORTED_GIS_DRIVERS
         .iter()
@@ -566,6 +800,21 @@ fn validate_manifest_identity(manifest: &NativeGisRuntimeManifest) -> Result<(),
         return Err(error(
             NativeGisErrorCode::GisDriverUnavailable,
             "native GIS runtime driver list must be exactly GTiff and ENVI",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_manifest_identity_common(
+    manifest: &NativeGisRuntimeManifest,
+) -> Result<(), NativeGisError> {
+    if manifest.schema_version != 1
+        || manifest.runtime_id.trim().is_empty()
+        || manifest.proj_version.trim().is_empty()
+        || manifest.proj_network != "disabled"
+    {
+        return Err(unavailable(
+            "native GIS runtime identity or explicit PROJ network policy is invalid",
         ));
     }
     for path in [
@@ -642,6 +891,62 @@ fn collect_runtime_files(
     Ok(())
 }
 
+fn collect_proj_runtime_files(
+    root: &Path,
+    current: &Path,
+    vertical_grids_key: &str,
+    gdal_data_key: &str,
+    gdal_library_key: &str,
+    files: &mut BTreeSet<String>,
+) -> Result<(), NativeGisError> {
+    for entry in fs::read_dir(current)
+        .map_err(|_| unavailable("native GIS runtime directory cannot be read"))?
+    {
+        let entry = entry.map_err(|_| unavailable("native GIS runtime entry cannot be read"))?;
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| unavailable("native GIS runtime entry is outside its root"))?
+            .to_string_lossy();
+        let relative = if cfg!(windows) {
+            relative.replace('\\', "/")
+        } else {
+            relative.into_owned()
+        };
+        let relative_key = runtime_path_key(&relative);
+        let relative_compare_key = runtime_path_compare_key(&relative);
+        if path_is_within(&relative_compare_key, vertical_grids_key)
+            || path_is_within(&relative_compare_key, gdal_data_key)
+            || relative_compare_key == gdal_library_key
+        {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|_| unavailable("native GIS runtime entry type cannot be read"))?;
+        if file_type.is_dir() {
+            collect_proj_runtime_files(
+                root,
+                &path,
+                vertical_grids_key,
+                gdal_data_key,
+                gdal_library_key,
+                files,
+            )?;
+        } else if file_type.is_file() {
+            if !is_safe_relative_path(&relative) {
+                return Err(unavailable("native GIS runtime file path is unsafe"));
+            }
+            files.insert(relative_key);
+        } else {
+            return Err(unavailable(
+                "native GIS runtime contains a non-regular filesystem entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_safe_relative_path(value: &str) -> bool {
     let path = Path::new(value);
     !path.as_os_str().is_empty()
@@ -671,6 +976,35 @@ fn error(code: NativeGisErrorCode, reason: impl Into<String>) -> NativeGisError 
 
 fn is_vertical_grid_path(value: &str) -> bool {
     value == "vertical-grids" || value.starts_with("vertical-grids/")
+}
+
+fn runtime_path_key(value: &str) -> String {
+    let normalized = if cfg!(windows) {
+        value.replace('\\', "/")
+    } else {
+        value.to_owned()
+    };
+    normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn runtime_path_compare_key(value: &str) -> String {
+    let key = runtime_path_key(value);
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+fn path_is_within(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Subprocess scratch directory budget and timeout policy (adapted from
@@ -881,8 +1215,8 @@ impl SubprocessScratchBudget {
 #[cfg(test)]
 mod tests {
     use super::{
-        measure_directory_usage, validate_manifest, NativeGisRuntimeManifest, RuntimeFileManifest,
-        SubprocessScratchBudget,
+        measure_directory_usage, validate_manifest, validate_manifest_for_proj,
+        NativeGisRuntimeManifest, RuntimeFileManifest, SubprocessScratchBudget,
     };
     use crate::NativeGisErrorCode;
     use sha2::{Digest, Sha256};
@@ -977,6 +1311,162 @@ mod tests {
         .expect_err("unlisted runtime files must fail closed");
         assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn proj_runtime_validation_does_not_require_gdal_drivers_or_data() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-proj-only-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("share/proj")).expect("PROJ test directory");
+        let proj_db = b"proj-only-fixture";
+        fs::write(root.join("share/proj/proj.db"), proj_db).expect("PROJ fixture");
+        let mut digest = Sha256::new();
+        digest.update(proj_db);
+        let mut runtime = manifest(vec!["PostgreSQL".to_owned()]);
+        runtime.gdal_data_dir = "share/missing-gdal".to_owned();
+        runtime.files = vec![RuntimeFileManifest {
+            relative_path: "share/proj/proj.db".to_owned(),
+            bytes: proj_db.len() as u64,
+            sha256: format!("{:x}", digest.finalize()),
+        }];
+
+        validate_manifest_for_proj(&root, &runtime)
+            .expect("PROJ-only coordinate conversion must not require GDAL capabilities");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn proj_runtime_validation_ignores_unlisted_gdal_data_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-proj-only-gdal-skip-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("share/proj")).expect("PROJ test directory");
+        fs::create_dir_all(root.join("share/gdal")).expect("GDAL test directory");
+        let proj_db = b"proj-only-fixture";
+        fs::write(root.join("share/proj/proj.db"), proj_db).expect("PROJ fixture");
+        fs::write(root.join("share/gdal/unlisted.txt"), b"ignored").expect("GDAL fixture");
+        let mut digest = Sha256::new();
+        digest.update(proj_db);
+        let mut runtime = manifest(vec!["PostgreSQL".to_owned()]);
+        runtime.files = vec![RuntimeFileManifest {
+            relative_path: "share/proj/proj.db".to_owned(),
+            bytes: proj_db.len() as u64,
+            sha256: format!("{:x}", digest.finalize()),
+        }];
+
+        validate_manifest_for_proj(&root, &runtime)
+            .expect("PROJ-only validation must not traverse GDAL data");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn proj_runtime_validation_rejects_gdal_proj_path_overlap() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-proj-only-overlap-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("share/proj")).expect("PROJ test directory");
+        fs::write(root.join("share/proj/proj.db"), b"fixture").expect("PROJ fixture");
+        let mut runtime = manifest(vec!["GTiff".to_owned(), "ENVI".to_owned()]);
+        runtime.gdal_data_dir = "share".to_owned();
+
+        let error = validate_manifest_for_proj(&root, &runtime)
+            .expect_err("GDAL-only filters must never exclude PROJ payloads");
+        assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn proj_runtime_validation_rejects_all_skipped_root_overlaps() {
+        let cases = [
+            (
+                "vertical-grids/proj.dll",
+                "vertical-grids",
+                "bin/gdal.dll",
+                "share/gdal",
+                "vertical-grids/proj.db",
+            ),
+            (
+                "share/proj.dll",
+                "share/proj",
+                "share",
+                "share/gdal",
+                "share/proj/proj.db",
+            ),
+            (
+                "bin/proj.dll",
+                "share/proj",
+                "bin/gdal.dll",
+                "share/proj/gdal",
+                "share/proj/proj.db",
+            ),
+        ];
+        for (index, (proj_library, proj_data_dir, gdal_library, gdal_data_dir, db_path)) in
+            cases.into_iter().enumerate()
+        {
+            let root = std::env::temp_dir().join(format!(
+                "insar-studio-proj-only-skipped-overlap-test-{}-{}",
+                std::process::id(),
+                index
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let db = root.join(db_path);
+            fs::create_dir_all(db.parent().expect("database parent")).expect("test directory");
+            fs::write(&db, b"fixture").expect("PROJ fixture");
+            let mut runtime = manifest(vec!["GTiff".to_owned(), "ENVI".to_owned()]);
+            runtime.proj_library = proj_library.to_owned();
+            runtime.proj_data_dir = proj_data_dir.to_owned();
+            runtime.gdal_library = gdal_library.to_owned();
+            runtime.gdal_data_dir = gdal_data_dir.to_owned();
+
+            let error = validate_manifest_for_proj(&root, &runtime)
+                .expect_err("skipped roots must never hide PROJ payloads");
+            assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proj_runtime_validation_does_not_collapse_unix_backslash_filenames() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-proj-only-backslash-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("share/proj")).expect("PROJ test directory");
+        fs::write(root.join("share/proj/proj.db"), b"real").expect("real PROJ fixture");
+        let literal_path = r"share\proj\proj.db";
+        let literal = root.join(literal_path);
+        fs::write(&literal, b"literal").expect("literal backslash fixture");
+        let mut digest = Sha256::new();
+        digest.update(b"literal");
+        let mut runtime = manifest(vec!["GTiff".to_owned(), "ENVI".to_owned()]);
+        runtime.files = vec![RuntimeFileManifest {
+            relative_path: literal_path.to_owned(),
+            bytes: 7,
+            sha256: format!("{:x}", digest.finalize()),
+        }];
+
+        let error = validate_manifest_for_proj(&root, &runtime)
+            .expect_err("distinct Unix filenames must not collapse into one closure key");
+        assert_eq!(error.code(), NativeGisErrorCode::GisEngineUnavailable);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_path_keys_preserve_case_for_closure_identity() {
+        assert_ne!(
+            super::runtime_path_key("Share/Proj.dll"),
+            super::runtime_path_key("share/proj.dll")
+        );
     }
 
     #[test]

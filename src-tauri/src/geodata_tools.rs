@@ -1,6 +1,10 @@
+use insar_core::{
+    coordinate_decimal_places, format_coordinate_pair, round_coordinate,
+    AgentCoordinateConvertInput,
+};
 use insar_gis::{
     convert_mapgis_file, inspect_mapgis_file, transform_lbs_coordinates, LazyNativeGisEngine,
-    RasterProcessRequest, VectorProcessRequest,
+    NativeGisErrorCode, RasterProcessRequest, VectorProcessRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +158,36 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
     LazyNativeGisEngine::unavailable()
 }
 
+pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    if discovered.is_discovered() {
+        return discovered;
+    }
+    let mut candidates = Vec::new();
+    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
+        candidates.push(PathBuf::from(env_root));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..7 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("runtime").join("gis"));
+                candidates.push(dir.join("Resources").join("runtime").join("gis"));
+                cur = dir.parent();
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate.join("manifest.json").is_file() {
+            if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
+                return engine;
+            }
+        }
+    }
+    LazyNativeGisEngine::unavailable()
+}
+
 pub fn execute_gis_raster_inspect(
     app_data_dir: &Path,
     req: &GisRasterInspectRequest,
@@ -177,6 +211,91 @@ pub fn execute_gis_raster_inspect(
     engine
         .inspect_raster_source(&req.source)
         .map_err(|err| format!("{}: {err}", err.code().as_str()))
+}
+
+fn coordinate_identity_result(request: &insar_core::ValidatedCoordinateInput) -> Value {
+    let decimal_places =
+        coordinate_decimal_places(request.input.requested_precision_m, 0.0, request.latitude);
+    let formatted_longitude = round_coordinate(request.longitude, decimal_places);
+    let formatted_latitude = round_coordinate(request.latitude, decimal_places);
+    json!({
+        "ok": true,
+        "method": "identity_same_crs",
+        "basis": {
+            "same_crs": true,
+            "ballpark": false,
+            "epoch_used": false
+        },
+        "input": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.source_axis_order.as_str()
+        },
+        "output": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.target_axis_order.as_str(),
+            "formatted": format_coordinate_pair(
+                formatted_longitude,
+                formatted_latitude,
+                request.input.target_axis_order,
+                decimal_places
+            )
+        },
+        "requested_precision_m": request.input.requested_precision_m,
+        "operation_accuracy_m": 0.0,
+        "ballpark": false,
+        "epoch_used": false
+    })
+}
+
+pub fn execute_coordinate_convert(input: &Value) -> Result<Value, String> {
+    let request: AgentCoordinateConvertInput = serde_json::from_value(input.clone())
+        .map_err(|error| format!("COORDINATE_INPUT_INVALID: {error}"))?;
+    let validated = request
+        .validate()
+        .map_err(|error| format!("{}: invalid coordinate input", error.code()))?;
+    if validated.source_crs == validated.target_crs {
+        return Ok(coordinate_identity_result(&validated));
+    }
+    let engine = discover_native_gis_engine_for_coordinate();
+    match engine.convert_coordinate(&validated) {
+        Ok(result) => Ok(result),
+        Err(error) => match error.code() {
+            NativeGisErrorCode::GisEngineUnavailable => Ok(json!({
+                "ok": false,
+                "error": "GIS_RUNTIME_UNAVAILABLE",
+                "runtime": {"status": "unavailable"},
+                "message_zh": "原生 GIS 运行时不可用，无法执行坐标转换。"
+            })),
+            NativeGisErrorCode::CoordinateCrsUnavailable => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_CRS_UNAVAILABLE",
+                "message_zh": "原生 GIS 运行时缺少所需的 CRS 定义。"
+            })),
+            NativeGisErrorCode::CoordinateTransformationRequired => Ok(json!({
+                "ok": false,
+                "error": "TRANSFORMATION_PARAMETERS_REQUIRED",
+                "message_zh": "没有满足请求精度的非 ballpark 坐标转换参数。"
+            })),
+            NativeGisErrorCode::CoordinateAccuracyUnknown => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_ACCURACY_UNKNOWN",
+                "message_zh": "PROJ 未公布所选坐标转换操作的精度。"
+            })),
+            NativeGisErrorCode::CoordinateEpochRequired => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_EPOCH_REQUIRED",
+                "message_zh": "P0 不接受依赖历元的坐标转换操作。"
+            })),
+            NativeGisErrorCode::CoordinateTransformFailed => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_TRANSFORM_FAILED",
+                "message_zh": "坐标转换失败或返回了无效结果。"
+            })),
+            _ => Err(format!("{}: {error}", error.code().as_str())),
+        },
+    }
 }
 
 fn collect_geotiffs_bounded(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
@@ -31423,6 +31542,74 @@ mod aws_open_data_tests {
 mod tests {
     use super::*;
     use insar_gis::build_synthetic_mapgis_binary_wl;
+
+    #[test]
+    fn coordinate_identity_is_explicit_and_offline() {
+        let input = json!({
+            "coordinate": ["116.404321", "31.824321"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4326",
+            "target_axis_order": "lat_lon",
+            "requested_precision_m": 1000.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["method"], "identity_same_crs");
+        assert_eq!(result["basis"]["same_crs"], true);
+        assert_eq!(result["ballpark"], false);
+        assert_eq!(result["output"]["axis_order"], "lat_lon");
+        assert_eq!(result["output"]["longitude"], 116.404321);
+        assert_eq!(result["output"]["latitude"], 31.824321);
+        assert_eq!(result["output"]["formatted"], "31.8, 116.4");
+    }
+
+    #[test]
+    fn coordinate_invalid_input_fails_before_runtime() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 0.0
+        });
+        let error = execute_coordinate_convert(&input).unwrap_err();
+        assert!(error.contains("COORDINATE_PRECISION_INVALID"), "{error}");
+    }
+
+    #[test]
+    fn coordinate_cross_crs_never_silently_returns_identity() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 1.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        if result["ok"] == true {
+            assert_eq!(result["method"], "proj_crs_to_crs");
+            assert_eq!(result["ballpark"], false);
+            assert_eq!(result["epoch_used"], false);
+            assert!(result.get("output").is_some());
+        } else {
+            assert!(matches!(
+                result["error"].as_str(),
+                Some("GIS_RUNTIME_UNAVAILABLE")
+                    | Some("COORDINATE_CRS_UNAVAILABLE")
+                    | Some("TRANSFORMATION_PARAMETERS_REQUIRED")
+                    | Some("COORDINATE_ACCURACY_UNKNOWN")
+                    | Some("COORDINATE_EPOCH_REQUIRED")
+                    | Some("COORDINATE_TRANSFORM_FAILED")
+            ));
+            assert!(result.get("output").is_none());
+        }
+    }
 
     static GEE_TEST_KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

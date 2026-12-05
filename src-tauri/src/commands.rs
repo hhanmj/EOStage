@@ -5794,6 +5794,21 @@ pub async fn application_lbs_coord_transform(
 }
 
 #[tauri::command]
+pub async fn application_coordinate_convert(
+    window: tauri::WebviewWindow,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::execute_coordinate_convert(&request).map_err(|err| {
+            ShellError::application_service_with_context("V3_COORDINATE_CONVERT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_mapgis_inspect(
     window: tauri::WebviewWindow,
     request: crate::geodata_tools::MapGisInspectRequest,
@@ -9965,6 +9980,20 @@ pub fn dispatch_macos_cdp_command(
             let arg_request: crate::geodata_tools::LbsCoordTransformRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_lbs_coord_transform(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_coordinate_convert" => {
+            let arg_request: serde_json::Value = extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_coordinate_convert(
                 window.clone(),
                 arg_request,
             )) {

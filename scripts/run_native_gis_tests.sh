@@ -21,6 +21,13 @@ cargo test --locked -p insar-gis --lib stream_ops::tests:: -- --ignored --test-t
 echo "Running strict insar-gis vector_ops native PROJ/GDAL test..."
 cargo test --locked -p insar-gis --lib vector_ops::tests:: -- --ignored --test-threads=1
 
+echo "Running strict insar-gis coordinate native PROJ ABI smoke test..."
+PROJ_AUX_DB="/__eostage_nonexistent_aux_db__" PROJ_DATA="/__eostage_nonexistent_proj_data__" \
+  cargo test --locked -p insar-gis --lib coordinate::tests::proj_cross_crs_native_abi_resolves_and_fails_closed -- --exact --ignored --test-threads=1
+
+# The accurate-operation success test is intentionally opt-in because it requires
+# a packaged runtime that actually contains a qualifying EPSG:4326/4490 operation.
+
 echo "Running strict insar-gis raster native GDAL tests..."
 cargo test --locked -p insar-gis --lib raster::tests:: -- --ignored --test-threads=1
 
@@ -47,4 +54,4 @@ do
   cargo test --locked -p eostage-desktop --lib "$test_name" -- --exact --ignored --test-threads=1
 done
 
-echo "All 29 strict native GIS regression tests passed."
+echo "All 30 strict native GIS regression tests passed."

@@ -23,3 +23,27 @@ license: Apache-2.0
 | 要解决的问题 | 配方 |
 |---|---|
 | 逐步核对工具能力和上游产物 | [check-capability-prerequisites.md](references/check-capability-prerequisites.md) |
+
+## Administrative boundary candidate selection
+
+1. Use `admin_boundary_search` for place-name or exact administrative-code lookup. Treat its `candidates` as discoveries, not as a bound AOI.
+2. If `selection_required` is `true`, call `ask_user_question` and put each candidate's exact `admin_code` in the option `value`. Show the candidate `display_name`, `level`, `provider`, and `source` so the user can disambiguate.
+3. Only after the user's answer, pass the selected exact `admin_code` to `working_aoi_set`. Never guess a code, strip its provider prefix, or bind the first candidate without a user choice.
+4. If `parent` is `null`, report the parent as unknown. Do not infer administrative hierarchy from display text.
+5. A rejected or unverified code must not trigger another boundary lookup or cache write; call `admin_boundary_search` first and let the user choose when needed.
+
+## Local raster metadata inspection
+
+1. When the user's current message names one local raster file, call `local_raster_inspect` with an empty object. The host resolves the file from the message; never ask for or invent a path.
+2. Report only the returned format, byte size, CRS status/value, width, height, band count, band data types, runtime status, and limitations.
+3. If `crs.status` is `unknown`, say the CRS is unknown. If `crs.identifier_status` is `withheld`, say a CRS is declared but its identifier cannot be safely shown. If `runtime.status` is `unavailable`, say the native GIS runtime is unavailable; do not describe the file as having no CRS or zero bands.
+4. Zero or multiple file paths, remote URLs, VRT, directories, symlinks/reparse points, corrupt files, and unsupported formats must fail without retrying through another tool.
+5. This tool is metadata-only and read-only. It does not create outputs, tasks, caches, or converted files.
+
+## Coordinate and CRS conversion
+
+1. Use `coordinate_convert` only with explicit `format`, `source_crs`, `source_axis_order`, `target_crs`, `target_axis_order`, and `requested_precision_m`. Supported CRS values are `EPSG:4326` and `EPSG:4490`; supported formats are `dd` and `dms`.
+2. Never infer GCJ-02, BD-09, a projected CRS, a UTM zone, an epoch, or a datum shift. Never strip an axis order or silently swap coordinates.
+3. Same-CRS requests may return `identity_same_crs`; do not describe that as a datum transformation.
+4. Cross-CRS conversion must return `method: "proj_crs_to_crs"`, `ballpark: false`, `epoch_used: false`, operation name/accuracy, PROJ version, runtime ID, runtime manifest hash, and operation area of use. Numeric output preserves the raw transform result; only `formatted` is rounded for display. Do not claim more precision than `operation_accuracy_m`.
+5. `COORDINATE_CRS_UNAVAILABLE` means the runtime lacks a required CRS definition. `TRANSFORMATION_PARAMETERS_REQUIRED` means no non-ballpark operation met the requested precision or local parameters/grids are missing. `COORDINATE_ACCURACY_UNKNOWN` means PROJ did not publish operation accuracy. `GIS_RUNTIME_UNAVAILABLE` means the native runtime is unavailable. `COORDINATE_EPOCH_REQUIRED` means P0 cannot safely perform the operation. `COORDINATE_TRANSFORM_FAILED` means execution failed or returned invalid coordinates. Report these states directly; never substitute an identity result.

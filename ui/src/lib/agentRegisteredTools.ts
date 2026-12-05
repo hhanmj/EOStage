@@ -3,7 +3,7 @@
  * Agent 真实注册工具清单
  * 权威来源：contracts/v3/agent-tool-catalog.v1.json 与 crates/insar-agent/src/catalog.rs
  *
- * 遵循事实优先原则：只读展示真实注册的 18 个工具，不使用已废弃的假套壳执行注册表。
+ * 遵循事实优先原则：只读展示真实注册的 20 个工具，不使用已废弃的假套壳执行注册表。
  */
 
 export interface RegisteredAgentTool {
@@ -72,7 +72,7 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
   {
     tool_id: "admin_boundary_search",
     name_zh: "查询行政区边界候选",
-    description_zh: "按省/市/区县关键词查询内置权威离线行政区名录及精确外接矩形候选列表。",
+    description_zh: "按地名或精确编码查询行政区划候选，返回来源、层级、上级区划（未知时明确为空）与精确候选标识；多个候选需用户选择。",
     target_command: "application_admin_boundary_search",
     input_ref: "AdminBoundarySearchRequest",
     output_ref: "AdminBoundarySearchResult",
@@ -82,8 +82,45 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: true,
     requiresRuntime: ["EOStage 核心服务"],
     paramFields: [
-      { name: "query", type: "string", required: true, description_zh: "省/市/区县行政区名称或行政区划代码关键词" },
-      { name: "limit", type: "integer", required: false, description_zh: "最大候选返回条数（1 至 50）" },
+      { name: "query", type: "string", required: false, description_zh: "省/市/区县行政区名称或代码关键词" },
+      { name: "provider_object_id", type: "string", required: false, description_zh: "可选精确提供方对象标识" },
+      { name: "limit", type: "integer", required: false, description_zh: "最大候选返回条数（1 至 20）" },
+    ],
+  },
+  {
+    tool_id: "local_raster_inspect",
+    name_zh: "本地栅格元数据检查",
+    description_zh: "只读检查用户本条消息中指定的单个本地栅格文件，返回格式、大小、CRS、尺寸和波段信息，不向模型暴露路径。",
+    target_command: "application_gis_raster_inspect",
+    input_ref: "AgentEmptyInput",
+    output_ref: "AgentLocalRasterInspectOutput",
+    effect: "read",
+    confirmation: "none",
+    job: "inspect",
+    deterministic: true,
+    requiresRuntime: ["Native GIS Runtime (GDAL)"],
+    paramFields: [],
+  },
+  {
+    tool_id: "coordinate_convert",
+    name_zh: "坐标与 CRS 转换",
+    description_zh: "严格解析十进制度/度分秒，并在 WGS84 与 CGCS2000 间执行显式轴序、精度和转换依据可审计的非 ballpark 转换。",
+    target_command: "application_coordinate_convert",
+    input_ref: "AgentCoordinateConvertInput",
+    output_ref: "AgentCoordinateConvertOutput",
+    effect: "read",
+    confirmation: "none",
+    job: "inspect",
+    deterministic: true,
+    requiresRuntime: ["Native GIS Runtime (PROJ) for cross-CRS"],
+    paramFields: [
+      { name: "coordinate", type: "array", required: true, description_zh: "按源轴序排列的两个坐标分量" },
+      { name: "format", type: "string", required: true, description_zh: "dd 或 dms" },
+      { name: "source_crs", type: "string", required: true, description_zh: "EPSG:4326 或 EPSG:4490" },
+      { name: "source_axis_order", type: "string", required: true, description_zh: "lon_lat 或 lat_lon" },
+      { name: "target_crs", type: "string", required: true, description_zh: "EPSG:4326 或 EPSG:4490" },
+      { name: "target_axis_order", type: "string", required: true, description_zh: "lon_lat 或 lat_lon" },
+      { name: "requested_precision_m", type: "number", required: true, description_zh: "米制精度，0.01 至 1000" },
     ],
   },
   {
@@ -99,7 +136,7 @@ export const REGISTERED_AGENT_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: true,
     requiresRuntime: ["地图工作台状态", "本地 Store"],
     paramFields: [
-      { name: "adcode", type: "string", required: false, description_zh: "6 位行政区划代码（与 bbox 二选一，优先精确边界）" },
+      { name: "admin_code", type: "string", required: false, description_zh: "admin_boundary_search 返回的精确候选标识（与 bbox 二选一）" },
       { name: "bbox", type: "array", required: false, description_zh: "地理外接矩形 [west, south, east, north]" },
       { name: "display_name", type: "string", required: false, description_zh: "工作区显示名称（如安徽省合肥市）" },
     ],

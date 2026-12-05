@@ -762,15 +762,15 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
   await suite.test("4.1 P1: 500+ 工具防爆上下文与按需发现代理 (Fast/Full 模式 + 4 元工具 Broker)", () => {
     const fullTools = getToolsForContext(REGISTERED_AGENT_TOOLS, "full");
     const fastTools = getToolsForContext(REGISTERED_AGENT_TOOLS, "fast");
-    assert.equal(fullTools.length, 18);
-    assert.equal(fastTools.length, 13);
+    assert.equal(fullTools.length, 20);
+    assert.equal(fastTools.length, 15);
     assert.equal(
       fastTools.every((t) => t.effect === "read" && t.confirmation === "none"),
       true
     );
 
     const catalog = summarizeToolCatalog(REGISTERED_AGENT_TOOLS);
-    assert.equal(catalog.totalCount, 18);
+    assert.equal(catalog.totalCount, 20);
     assert.ok(catalog.catalogLines.every((line) => line.summary_line.length <= 160));
 
     const matched = searchRegisteredTools("create_task", { contextMode: "full" });
@@ -780,15 +780,15 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
     assert.equal(getRegisteredToolInfo("working_aoi_set")?.target_command, "application_set_working_aoi");
     assert.equal(getRegisteredToolInfo("non_existent_tool"), null);
 
-    // Fast 模式下未超出 eagerLimit 时，仍相对全量 18 工具 Schema 节省 >20% Token
+    // Fast 模式下未超出 eagerLimit 时，仍相对全量 20 工具 Schema 节省 >20% Token
     const fastBroker = buildBrokeredAgentTools(REGISTERED_AGENT_TOOLS, {
       contextMode: "fast",
-      eagerLimit: 13,
+      eagerLimit: 15,
     });
     assert.equal(fastBroker.brokerActive, false);
     assert.ok(
       fastBroker.savedTokensPct >= 20,
-      `Fast 模式相对于全量 18 工具应反映真实节省比例 (>20%)，实际 ${fastBroker.savedTokensPct}%`
+      `Fast 模式相对于全量 20 工具应反映真实节省比例 (>20%)，实际 ${fastBroker.savedTokensPct}%`
     );
 
     // 500+ 扩展工具压测（simulatedExtensionToolCount 与真实 500 项数组双重验证）
@@ -799,7 +799,7 @@ test("4. EOStage 四大核心能力：P1 工具上下文代理、P2 OAuth PKCE �
       simulatedExtensionToolCount: 500,
     });
     assert.equal(broker500.brokerActive, true);
-    assert.equal(broker500.totalAvailableTools, 518);
+    assert.equal(broker500.totalAvailableTools, 520);
     assert.equal(broker500.metaTools.length, 4);
     assert.ok(broker500.eagerSchemaTools.some((t) => t.tool_id === "search_start"));
     assert.ok(broker500.savedTokensPct > 90, `预期节省 >90%，实际 ${broker500.savedTokensPct}%`);

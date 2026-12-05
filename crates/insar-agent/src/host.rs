@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::Path;
 
 /// C1 method signatures: all identities refer to the existing Store/ResourceRegistry.
 /// The desktop implementation must use its already-owned ApplicationService,
@@ -98,6 +99,12 @@ pub trait UnifiedApplication: Send {
         Ok(false)
     }
     fn application_admin_boundary_search(&self, _input: &Value) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_local_raster_inspect(&self, _path: &Path) -> Result<Value, ErrorClass> {
+        Err(ErrorClass::Unsupported)
+    }
+    fn application_coordinate_convert(&self, _input: &Value) -> Result<Value, ErrorClass> {
         Err(ErrorClass::Unsupported)
     }
     /// Resolves the AOI state and geometry that `application_set_working_aoi`
@@ -224,10 +231,13 @@ pub fn input_problem(tool_id: &str, input: &Value) -> Option<String> {
         | "credential_readiness"
         | "source_list"
         | "account_readiness"
-        | "task_overview" => require(
+        | "task_overview"
+        | "local_raster_inspect" => require(
             input.as_object().is_some_and(serde_json::Map::is_empty),
             "input must be an empty object",
         ),
+        "coordinate_convert" => parse::<insar_core::AgentCoordinateConvertInput>(input)
+            .and_then(|request| request.validate().map(|_| ()).map_err(|error| error.to_string())),
         "workbench_page" => parse::<insar_core::AgentWorkbenchPageInput>(input)
             .and_then(|request| request.validate()),
         "task_page" => {
@@ -404,7 +414,7 @@ pub fn plan_input_schema(tool_id: &str) -> Option<Value> {
             json!([]),
             json!({
                 "admin_code": {"type": "string", "minLength": 1, "maxLength": 160,
-                    "description": "行政区代码或边界标识：优先填写 admin_boundary_search 返回的 admin_code（例如四川省为 510000，或 Nominatim 与 GeoBoundaries 候选标识），主机将解析真实行政区多边形边界并设为当前工作区"},
+                    "description": "行政区代码或边界标识：只能填写 admin_boundary_search 返回的精确 admin_code（例如 datav:510000 或 nominatim:relation:123）；不要猜测编码，也不要在多个候选未经用户选择时绑定第一条"},
                 "country_code": {"type": "string", "minLength": 2, "maxLength": 16,
                     "description": "可选国家或地区代码，例如 CN 或 CHN"},
                 "bbox": {"type": "array", "minItems": 4, "maxItems": 4,
@@ -578,6 +588,31 @@ fn observed_now() -> Result<String, ErrorClass> {
 }
 
 impl<S: UnifiedApplication> ToolPort for HostPort<S> {
+    fn read_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &crate::executor::ReadContext,
+    ) -> Result<ToolResult, ErrorClass> {
+        if target_command == "application_gis_raster_inspect" {
+            if !bounded_input("local_raster_inspect", input) {
+                return Err(ErrorClass::InvalidParameters);
+            }
+            let path = context
+                .message_file
+                .as_deref()
+                .ok_or(ErrorClass::InvalidParameters)?;
+            let summary = self.service.application_local_raster_inspect(path)?;
+            return Ok(ToolResult {
+                summary: crate::run::safe_value(&sanitize(&summary))
+                    .map_err(|_| ErrorClass::Permission)?,
+                observed_at: observed_now()?,
+                source: "native_gis".into(),
+            });
+        }
+        self.read(target_command, input)
+    }
+
     fn read(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass> {
         let tool = catalog::catalog()
             .tools
@@ -606,6 +641,7 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             "admin_boundary_search" => normalize_boundary_search_output(
                 self.service.application_admin_boundary_search(input)?,
             ),
+            "coordinate_convert" => self.service.application_coordinate_convert(input)?,
             "credential_readiness" => self.service.application_credential_categories()?,
             "workbench_page" => self
                 .service

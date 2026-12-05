@@ -37,6 +37,10 @@ use std::{
 struct Fake {
     store: Arc<Mutex<TaskStore>>,
     submits: Arc<AtomicUsize>,
+    boundary_previews: Arc<AtomicUsize>,
+    boundary_searches: Arc<AtomicUsize>,
+    raster_inspections: Arc<Mutex<Vec<PathBuf>>>,
+    coordinate_calls: Arc<AtomicUsize>,
     /// Makes the next Store critical sections fail as if the Store were gone.
     store_down: Arc<std::sync::atomic::AtomicBool>,
     /// Runs once at the first failing Store access (e.g. a concurrent cancel).
@@ -448,6 +452,7 @@ impl UnifiedApplication for Fake {
         })))
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.boundary_searches.fetch_add(1, Ordering::SeqCst);
         let query = input.get("query").and_then(Value::as_str).unwrap_or("");
         if query == "__nested_runtime_probe__" {
             let value = insar_agent_model::block_on(async { 42_u64 });
@@ -455,7 +460,9 @@ impl UnifiedApplication for Fake {
             return Ok(json!({
                 "query": query,
                 "items": [{
-                    "admin_code": "340100",
+                    "admin_code": "datav:340100",
+                "provider": "datav",
+                "provider_object_id": "340100",
                     "display_name": "安徽省合肥市",
                     "level": "city",
                     "country_code": "CN",
@@ -467,9 +474,83 @@ impl UnifiedApplication for Fake {
             let synthetic_secret_path = ["/", "Users", "/secret/private/leak.rs:99"].concat();
             panic!("synthetic panic with secret path {synthetic_secret_path}");
         }
+        if query == "__ambiguous__" {
+            return Ok(json!({
+                "query": query,
+                "selection_required": true,
+                "items": [
+                    {
+                        "admin_code": "nominatim:relation:1",
+                        "boundary_id": "nominatim:relation:1",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:1",
+                        "display_name": "Springfield, Illinois, United States",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-89.65, 39.70, -89.60, 39.78]
+                    },
+                    {
+                        "admin_code": "nominatim:relation:2",
+                        "boundary_id": "nominatim:relation:2",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:2",
+                        "display_name": "Springfield, Missouri, United States",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-93.32, 37.19, -93.28, 37.23]
+                    }
+                ]
+            }));
+        }
+        if query == "__ambiguous_same_label__" {
+            return Ok(json!({
+                "query": query,
+                "selection_required": true,
+                "items": [
+                    {
+                        "admin_code": "nominatim:relation:1",
+                        "boundary_id": "nominatim:relation:1",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:1",
+                        "display_name": "Springfield",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-89.65, 39.70, -89.60, 39.78]
+                    },
+                    {
+                        "admin_code": "nominatim:relation:2",
+                        "boundary_id": "nominatim:relation:2",
+                        "provider": "nominatim",
+                        "provider_object_id": "relation:2",
+                        "display_name": "Springfield",
+                        "level": "state",
+                        "admin_level": "state",
+                        "bbox": [-93.32, 37.19, -93.28, 37.23]
+                    }
+                ]
+            }));
+        }
+        if query == "__ambiguous_exact__" {
+            return Ok(json!({
+                "query": query,
+                "selection_required": false,
+                "items": [{
+                    "admin_code": "nominatim:relation:2",
+                    "boundary_id": "nominatim:relation:2",
+                    "provider": "nominatim",
+                    "provider_object_id": "relation:2",
+                    "display_name": "Springfield, Missouri, United States",
+                    "level": "state",
+                    "admin_level": "state",
+                    "bbox": [-93.32, 37.19, -93.28, 37.23]
+                }]
+            }));
+        }
         let items = if query.contains("四川") || query == "510000" {
             json!([{
-                "admin_code": "510000",
+                "admin_code": "datav:510000",
+                "provider": "datav",
+                "provider_object_id": "510000",
                 "display_name": "四川省",
                 "level": "province",
                 "country_code": "CN",
@@ -477,7 +558,9 @@ impl UnifiedApplication for Fake {
             }])
         } else if query.contains("西藏") || query == "540000" {
             json!([{
-                "admin_code": "540000",
+                "admin_code": "datav:540000",
+                "provider": "datav",
+                "provider_object_id": "540000",
                 "display_name": "西藏自治区",
                 "level": "province",
                 "country_code": "CN",
@@ -485,7 +568,9 @@ impl UnifiedApplication for Fake {
             }])
         } else if query.contains("阜阳") || query == "341200" {
             json!([{
-                "admin_code": "341200",
+                "admin_code": "datav:341200",
+                "provider": "datav",
+                "provider_object_id": "341200",
                 "display_name": "安徽省阜阳市",
                 "level": "city",
                 "country_code": "CN",
@@ -493,7 +578,9 @@ impl UnifiedApplication for Fake {
             }])
         } else if query.contains("合肥") || query == "340100" {
             json!([{
-                "admin_code": "340100",
+                "admin_code": "datav:340100",
+                "provider": "datav",
+                "provider_object_id": "340100",
                 "display_name": "安徽省合肥市",
                 "level": "city",
                 "country_code": "CN",
@@ -504,7 +591,59 @@ impl UnifiedApplication for Fake {
         };
         Ok(json!({"query": query, "items": items}))
     }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        self.raster_inspections
+            .lock()
+            .unwrap()
+            .push(path.to_path_buf());
+        Ok(json!({
+            "ok": true,
+            "format": "GTiff",
+            "size_bytes": 2048,
+            "width": 32,
+            "height": 16,
+            "band_count": 2,
+            "band_dtypes": ["UInt16", "UInt16"],
+            "crs": {"status": "declared", "value": "EPSG:32650"},
+            "runtime": {"status": "available"},
+            "limitations": ["local_read_only", "metadata_only"]
+        }))
+    }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.coordinate_calls.fetch_add(1, Ordering::SeqCst);
+        let same_crs = input.get("source_crs") == input.get("target_crs");
+        Ok(json!({
+            "ok": true,
+            "method": if same_crs { "identity_same_crs" } else { "proj_crs_to_crs" },
+            "basis": if same_crs {
+                json!({"same_crs": true, "ballpark": false, "epoch_used": false})
+            } else {
+                json!({
+                    "operation_name": "test non-ballpark operation",
+                    "operation_accuracy_m": 0.5,
+                    "ballpark": false,
+                    "epoch_used": false,
+                    "proj_version": "9.6.2",
+                    "runtime_id": "test-runtime",
+                    "runtime_manifest_sha256": "0".repeat(64),
+                    "area_of_use": {
+                        "west_lon_degree": -180.0,
+                        "south_lat_degree": -90.0,
+                        "east_lon_degree": 180.0,
+                        "north_lat_degree": 90.0
+                    }
+                })
+            },
+            "input": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat"},
+            "output": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat", "formatted": "116.40000, 31.80000"},
+            "requested_precision_m": 1.0,
+            "operation_accuracy_m": if same_crs { 0.0 } else { 0.5 },
+            "ballpark": false,
+            "epoch_used": false
+        }))
+    }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.boundary_previews.fetch_add(1, Ordering::SeqCst);
         if input.get("clear") == Some(&json!(true)) {
             return Ok(json!({"state": "none"}));
         }
@@ -515,6 +654,14 @@ impl UnifiedApplication for Fake {
                 "540000" => ("西藏自治区", [78.39, 26.85, 99.12, 36.48]),
                 "341200" => ("安徽省阜阳市", [114.87, 32.42, 116.54, 33.63]),
                 "340100" => ("安徽省合肥市", [116.68, 30.95, 117.97, 32.54]),
+                "nominatim:relation:1" => (
+                    "Springfield, Illinois, United States",
+                    [-89.65, 39.70, -89.60, 39.78],
+                ),
+                "nominatim:relation:2" => (
+                    "Springfield, Missouri, United States",
+                    [-93.32, 37.19, -93.28, 37.23],
+                ),
                 _ => return Err(ErrorClass::Business),
             };
             let label = input
@@ -744,6 +891,10 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
     let fake = Fake {
         store: Arc::new(Mutex::new(store)),
         submits: Arc::new(AtomicUsize::new(0)),
+        boundary_previews: Arc::new(AtomicUsize::new(0)),
+        boundary_searches: Arc::new(AtomicUsize::new(0)),
+        raster_inspections: Arc::new(Mutex::new(Vec::new())),
+        coordinate_calls: Arc::new(AtomicUsize::new(0)),
         store_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         on_store_down: Arc::new(Mutex::new(None)),
         before_store: Arc::new(Mutex::new(None)),
@@ -6110,7 +6261,10 @@ fn a_local_path_in_the_message_is_replaced_and_the_run_goes_on() {
     f.wait_for("conclusion");
     let body = first_outbound(&f, &run_id).to_string();
     assert!(!body.contains("C:/Users"), "{body}");
-    assert!(body.contains("看看 [local-reference]"), "{body}");
+    assert!(
+        body.contains("看看 [local-reference:message_file]"),
+        "{body}"
+    );
     assert_eq!(f.run_status(&run_id), "completed");
 }
 
@@ -7859,7 +8013,7 @@ fn single_plan_stages_working_aoi_set_before_search_start_without_stale_aoi() {
     let f = fixture("agent2-staged-aoi", vec![]);
     // Active AOI starts as Tibet (540000); user now asks for Sichuan (510000).
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "540000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:540000"}))
         .unwrap();
     seed_batch(&f, "batch-sc", json!({}), sar_products(), &[]);
     *f.fake.next_search_batch.lock().unwrap() = Some("batch-sc".into());
@@ -7882,7 +8036,7 @@ fn single_plan_stages_working_aoi_set_before_search_start_without_stale_aoi() {
                 "steps": [
                     {
                         "tool_id": "working_aoi_set",
-                        "input": {"admin_code": "510000"}
+                        "input": {"admin_code": "datav:510000"}
                     },
                     {
                         "tool_id": "search_start",
@@ -7963,7 +8117,7 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     {
         let f = fixture("agent2-s1-hh-unprompted", vec![]);
         f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+            .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
             .unwrap();
         f.replay.turns.lock().unwrap().extend([
             tool_turn(
@@ -8002,7 +8156,7 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     {
         let f = fixture("agent2-s1-hh-explicit", vec![]);
         f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+            .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-empty", json!({}), vec![], &[]);
@@ -8076,7 +8230,7 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     {
         let f = fixture("agent2-zero-breaker", vec![]);
         f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+            .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-z", json!({}), vec![], &[]);
@@ -8246,18 +8400,23 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
 fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
     let f = fixture("agent2-truncate", vec![]);
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "540000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:540000"}))
         .unwrap();
 
     f.replay.turns.lock().unwrap().extend([
         raw_turn("当前工作区是西藏自治区。"),
+        tool_turn(
+            "adm-sc",
+            "admin_boundary_search",
+            json!({"query": "四川省", "limit": 5}),
+        ),
         tool_turn(
             "p1",
             "propose_plan",
             json!({
                 "steps": [{
                     "tool_id": "working_aoi_set",
-                    "input": {"admin_code": "510000"}
+                    "input": {"admin_code": "datav:510000"}
                 }]
             }),
         ),
@@ -8466,7 +8625,7 @@ fn premature_action_promise_and_guessed_admin_code_are_caught_and_recover_cleanl
             json!({
                 "steps": [{
                     "tool_id": "working_aoi_set",
-                    "input": {"admin_code": "540000"}
+                    "input": {"admin_code": "datav:540000"}
                 }]
             }),
         ),
@@ -8483,7 +8642,7 @@ fn premature_action_promise_and_guessed_admin_code_are_caught_and_recover_cleanl
             json!({
                 "steps": [{
                     "tool_id": "working_aoi_set",
-                    "input": {"admin_code": "510000"}
+                    "input": {"admin_code": "datav:510000"}
                 }]
             }),
         ),
@@ -8527,7 +8686,7 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
     let f = fixture("workspace-isolation", vec![]);
     // Global Map Workbench starts on Tibet (540000).
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "540000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:540000"}))
         .unwrap();
 
     // Unstarted session C reports uninitialized workspace state.
@@ -8556,7 +8715,7 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
 
     // Global Map Workbench now switches to Sichuan (510000).
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
         .unwrap();
 
     // Session A Turn 2 calls working_aoi_get and searches {"ref": "working_aoi"}:
@@ -8685,7 +8844,7 @@ fn multi_turn_search_then_create_task_and_auto_approve_twenty_gb_cap() {
         raw_turn("检索完成，请确认。"),
     ]);
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
         .unwrap();
     f.host
         .send(&f.session, "检索数据", SendContext::default())
@@ -11761,7 +11920,7 @@ fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delet
             json!({
                 "steps": [{
                     "tool_id": "working_aoi_set",
-                    "input": {"admin_code": "341200"}
+                    "input": {"admin_code": "datav:341200"}
                 }]
             }),
         ),
@@ -11843,7 +12002,7 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
         tool_turn(
             "p-unverified",
             "propose_plan",
-            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "341200"}}]}),
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "datav:341200"}}]}),
         ),
         tool_turn(
             "p-missing",
@@ -11905,7 +12064,7 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
         tool_turn(
             "p-mismatch",
             "propose_plan",
-            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "340100"}}]}),
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "datav:340100"}}]}),
         ),
         tool_turn(
             "adm-fy-2",
@@ -11954,6 +12113,674 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
 }
 
 #[test]
+fn coordinate_convert_reaches_the_fixed_tool_with_explicit_schema() {
+    let f = fixture("coordinate-convert-e2e", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "coord-1",
+            "coordinate_convert",
+            json!({
+                "coordinate": ["116°23′48″E", "31°49′12″N"],
+                "format": "dms",
+                "source_crs": "EPSG:4326",
+                "source_axis_order": "lon_lat",
+                "target_crs": "EPSG:4326",
+                "target_axis_order": "lon_lat",
+                "requested_precision_m": 1.0
+            }),
+        ),
+        raw_turn("坐标已按显式轴序解析。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "把 116°23′48″E, 31°49′12″N 按 WGS84 经纬度解析",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.coordinate_calls.load(Ordering::SeqCst), 1);
+    let outbound = first_outbound(&f, &run).to_string();
+    assert!(outbound.contains("coordinate_convert"), "{outbound}");
+    assert!(outbound.contains("source_axis_order"), "{outbound}");
+}
+
+#[test]
+fn coordinate_convert_rejects_invalid_precision_before_service() {
+    let f = fixture("coordinate-convert-invalid", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "coord-invalid",
+            "coordinate_convert",
+            json!({
+                "coordinate": ["116.4", "31.8"],
+                "format": "dd",
+                "source_crs": "EPSG:4326",
+                "source_axis_order": "lon_lat",
+                "target_crs": "EPSG:4490",
+                "target_axis_order": "lon_lat",
+                "requested_precision_m": 0.0
+            }),
+        ),
+        raw_turn("精度参数无效。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "转换坐标", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.coordinate_calls.load(Ordering::SeqCst), 0);
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload.get("tool_id").and_then(Value::as_str) == Some("coordinate_convert")
+    }));
+}
+
+#[test]
+fn local_raster_inspect_uses_message_file_reference_without_leaking_path() {
+    let f = fixture("local-raster-message-file", vec![]);
+    let path = r"D:\fixtures\scene.tif";
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-1", "local_raster_inspect", json!({})),
+        raw_turn("栅格元数据已读取。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            &format!("请检查文件 {path} 的元数据"),
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(
+        f.fake.raster_inspections.lock().unwrap().as_slice(),
+        &[PathBuf::from(path)]
+    );
+    let outbound = first_outbound(&f, &run).to_string();
+    assert!(
+        outbound.contains("[local-reference:message_file]"),
+        "{outbound}"
+    );
+    assert!(!outbound.contains(path), "{outbound}");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    let trace_text = serde_json::to_string(&trace).unwrap();
+    assert!(!trace_text.contains(path), "{trace_text}");
+    assert!(trace_text.contains("local_raster_inspect"), "{trace_text}");
+}
+
+#[test]
+fn local_raster_inspect_rejects_url_embedded_local_paths() {
+    let f = fixture("local-raster-url-spoof", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-url", "local_raster_inspect", json!({})),
+        raw_turn("URL 中的路径不能作为本地文件。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "检查 https://example.com/D:/fixtures/scene.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
+}
+
+#[test]
+fn local_raster_inspect_does_not_reuse_a_previous_turn_file_reference() {
+    let f = fixture("local-raster-cross-turn", vec![]);
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(raw_turn("已记住文件。"));
+    f.host
+        .send(
+            &f.session,
+            r"请记住 D:\fixtures\scene.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-next-turn", "local_raster_inspect", json!({})),
+        raw_turn("本轮没有文件引用。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "检查刚才的文件", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
+}
+
+#[test]
+fn local_raster_inspect_rejects_model_supplied_paths_before_native_io() {
+    let f = fixture("local-raster-model-path", vec![]);
+    let path = r"D:\fixtures\scene.tif";
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "raster-invalid",
+            "local_raster_inspect",
+            json!({"source": path}),
+        ),
+        raw_turn("路径参数不被接受。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "检查栅格文件", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload.get("tool_id").and_then(Value::as_str) == Some("local_raster_inspect")
+            && event.payload.get("reason").and_then(Value::as_str) == Some("input_invalid")
+    }));
+}
+
+#[test]
+fn local_raster_inspect_fails_closed_for_multiple_message_files() {
+    let f = fixture("local-raster-multiple-files", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("raster-multi", "local_raster_inspect", json!({})),
+        raw_turn("多个文件不能一次检查。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            r"检查 D:\fixtures\a.tif 和 D:\fixtures\b.tif",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.raster_inspections.lock().unwrap().is_empty());
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "tool_denied"));
+}
+
+#[test]
+fn unverified_admin_code_is_refused_before_preview_even_when_name_matches() {
+    let f = fixture("admin-unverified-no-preview", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "p-guessed",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "datav:510000"}
+                }]
+            }),
+        ),
+        raw_turn("不能使用未核验的行政区编码。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "把四川省设为研究区", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "plan_refused"
+            && event
+                .payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail.contains("尚未通过 admin_boundary_search 核验"))
+    }));
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.submits.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+}
+
+#[test]
+fn legacy_unversioned_admin_verification_state_is_invalidated() {
+    let f = fixture("admin-legacy-state", vec![]);
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    fs::write(
+        session_dir.join("verified_admin_codes.json"),
+        json!({"codes": ["510000", "nominatim:relation:1"]}).to_string(),
+    )
+    .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "p-legacy",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "510000"}
+                }]
+            }),
+        ),
+        raw_turn("旧核验状态不能继续使用。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "用编码 510000 设置研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn boundary_search_rejects_unknown_fields_before_a_warm_cache_hit() {
+    let f = fixture("admin-warm-cache-validation", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-valid",
+            "admin_boundary_search",
+            json!({"query": "四川省", "limit": 5}),
+        ),
+        tool_turn(
+            "adm-invalid",
+            "admin_boundary_search",
+            json!({"query": "四川省", "limit": 5, "bbox": null}),
+        ),
+        raw_turn("已完成查询。"),
+    ]);
+    let context = SendContext {
+        aoi: Some(json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 30.0]]]
+        })),
+        ..Default::default()
+    };
+
+    let run = f.host.send(&f.session, "查询四川省", context).unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_searches.load(Ordering::SeqCst), 1);
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload.get("tool_id").and_then(Value::as_str) == Some("admin_boundary_search")
+            && event.payload.get("reason").and_then(Value::as_str) == Some("input_invalid")
+    }));
+}
+
+#[test]
+fn ambiguous_admin_candidate_requires_question_choice_before_bind() {
+    let f = fixture("admin-ambiguous-choice", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-ambiguous",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous__", "limit": 20}),
+        ),
+        tool_turn(
+            "p-first",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:1"}
+                }]
+            }),
+        ),
+        tool_turn(
+            "adm-exact-requery",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-requery",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        tool_turn(
+            "q-choice",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择要使用的 Springfield：",
+                "options": [
+                    {"label_zh": "Springfield, Illinois, United States", "value": "nominatim:relation:1"},
+                    {"label_zh": "Springfield, Missouri, United States", "value": "nominatim:relation:2"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "p-selected",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("已按你的选择绑定 Springfield。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "查询 Springfield 并设置研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let question_id = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(event) = page.events.into_iter().find(|event| {
+            event.kind == "question_card"
+                && event.payload["run_id"] == json!(run)
+                && event.payload["status"] == json!("waiting")
+        }) {
+            break event.payload["question_id"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting question_card not emitted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+
+    f.host
+        .question_answer(
+            &question_id,
+            json!([{
+                "question_id": "q1",
+                "values": ["nominatim:relation:2"],
+                "labels_zh": ["Springfield, Missouri, United States"]
+            }]),
+            false,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert!(f.fake.boundary_previews.load(Ordering::SeqCst) >= 1);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "active");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "plan_refused"
+            && event
+                .payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail.contains("尚未通过 admin_boundary_search 核验"))
+    }));
+}
+
+#[test]
+fn pending_ambiguity_survives_into_the_next_turn() {
+    let f = fixture("admin-pending-next-turn", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-turn1",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous__", "limit": 20}),
+        ),
+        raw_turn("请选择候选。"),
+    ]);
+    f.host
+        .send(&f.session, "查询 Springfield", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-turn2",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-turn2",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("仍须先选择候选。"),
+    ]);
+    let run = f
+        .host
+        .send(&f.session, "使用第二个候选", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn open_geodata_query_cannot_verify_a_pending_candidate() {
+    let f = fixture("admin-pending-extension", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "open_geodata_query".into(),
+        description: "open geodata search".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "admin_code": "nominatim:relation:2",
+        "display_name": "Springfield, Missouri, United States"
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-pending",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous__", "limit": 20}),
+        ),
+        tool_turn(
+            "og-pending",
+            "open_geodata_query",
+            json!({"dataset": "admin_boundary", "keyword": "Springfield"}),
+        ),
+        tool_turn(
+            "p-pending",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("待选候选不能被扩展查询直接核验。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "查询 Springfield 并设置研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn pending_overflow_fails_closed_for_new_exact_candidates() {
+    let f = fixture("admin-pending-overflow", vec![]);
+    let mut pending = serde_json::Map::new();
+    for index in 0..256 {
+        pending.insert(
+            format!("nominatim:relation:{}", 1000 + index),
+            json!(format!("Candidate {index}")),
+        );
+    }
+    let session_dir = f.root.join("agent").join("sessions").join(&f.session);
+    fs::write(
+        session_dir.join("verified_admin_codes.json"),
+        json!({
+            "policy_version": 3,
+            "codes": [],
+            "pending": pending,
+            "pending_overflow": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-overflow",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_exact__", "provider_object_id": "relation:2", "limit": 20}),
+        ),
+        tool_turn(
+            "p-overflow",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:2"}
+                }]
+            }),
+        ),
+        raw_turn("待选状态已满，必须新开会话。"),
+    ]);
+
+    let run = f
+        .host
+        .send(&f.session, "使用第二个候选", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| event.kind == "plan_refused"));
+}
+
+#[test]
+fn duplicate_labels_do_not_verify_an_unselected_candidate() {
+    let f = fixture("admin-duplicate-label-choice", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "adm-same-label",
+            "admin_boundary_search",
+            json!({"query": "__ambiguous_same_label__", "limit": 20}),
+        ),
+        tool_turn(
+            "q-same-label",
+            "ask_user_question",
+            json!({
+                "question_zh": "请选择要使用的 Springfield：",
+                "options": [
+                    {"label_zh": "Springfield", "value": "nominatim:relation:1"},
+                    {"label_zh": "Springfield", "value": "nominatim:relation:2"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "p-unselected",
+            "propose_plan",
+            json!({
+                "steps": [{
+                    "tool_id": "working_aoi_set",
+                    "input": {"admin_code": "nominatim:relation:1"}
+                }]
+            }),
+        ),
+        raw_turn("未选择候选不能绑定。"),
+    ]);
+
+    let run = f
+        .host
+        .send(
+            &f.session,
+            "查询 Springfield 并选择研究区",
+            SendContext::default(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let question_id = loop {
+        let page = f.host.stream_poll(&f.session, 0).unwrap();
+        if let Some(event) = page.events.into_iter().find(|event| {
+            event.kind == "question_card"
+                && event.payload["run_id"] == json!(run)
+                && event.payload["status"] == json!("waiting")
+        }) {
+            break event.payload["question_id"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting question_card not emitted"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    f.host
+        .question_answer(
+            &question_id,
+            json!([{
+                "question_id": "q1",
+                "values": ["nominatim:relation:2"],
+                "labels_zh": ["Springfield"]
+            }]),
+            false,
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(f.fake.boundary_previews.load(Ordering::SeqCst), 0);
+    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "none");
+    let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
+    assert!(trace.iter().any(|event| {
+        event.kind == "plan_refused"
+            && event
+                .payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .is_some_and(|detail| detail.contains("尚未通过 admin_boundary_search 核验"))
+    }));
+}
+
+#[test]
 fn open_geodata_query_extension_tool_records_verified_admin_code_for_session() {
     let f = fixture("open-geodata-verified-admin", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
@@ -11964,7 +12791,7 @@ fn open_geodata_query_extension_tool_records_verified_admin_code_for_session() {
     *f.fake.extension_next_result.lock().unwrap() = Some(json!({
         "ok": true,
         "dataset": "admin_boundary",
-        "admin_code": "DataV:341200",
+        "admin_code": "datav:341200",
         "display_name": "安徽省阜阳市"
     }));
     f.replay.turns.lock().unwrap().extend([
@@ -11976,7 +12803,7 @@ fn open_geodata_query_extension_tool_records_verified_admin_code_for_session() {
         tool_turn(
             "p-ok-from-ext",
             "propose_plan",
-            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "341200"}}]}),
+            json!({"steps": [{"tool_id": "working_aoi_set", "input": {"admin_code": "datav:341200"}}]}),
         ),
         raw_turn("已通过扩展查询核验并设定阜阳研究区。"),
     ]);
@@ -13080,7 +13907,7 @@ fn admin_boundary_search_tool_round_emits_schema_valid_preview_metadata() {
     );
     assert_eq!(
         done_round.payload["preview_admin_code"],
-        json!("510000"),
+        json!("datav:510000"),
         "{}",
         done_round.payload
     );
