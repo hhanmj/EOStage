@@ -316,6 +316,10 @@ import {
   loadTransferEnginePrefsFromDesktop,
 } from "@/lib/transferEnginePrefs";
 import {
+  DEM_CODE_TO_RESOURCE_ID,
+  DEM_RESOURCE_ID_TO_CODE,
+} from "@/lib/demSources";
+import {
   getWorkingAoi,
   setWorkingAoi,
   clearWorkingAoi,
@@ -555,25 +559,7 @@ const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
 
-const DEM_RESOURCE_ID_TO_CODE: Record<string, string> = {
-  "dem.cop30.v1": "COP30",
-  "dem.cop90.v1": "COP90",
-  "dem.nasadem.v1": "NASADEM",
-  "dem.aw3d30.v1": "AW3D30",
-  "dem.aw3d30-ellipsoidal.v1": "AW3D30_E",
-  "dem.nisar-dem.v1": "NISAR_DEM",
-  "dem.fabdem.v1": "FABDEM",
-  "dem.gem15-dtm.v1": "GEM15_DTM",
-  "dem.gem15-dsm.v1": "GEM15_DSM",
-  "dem.srtm-gl1.v1": "SRTM_GL1",
-  "dem.srtm-gl1-ellipsoidal.v1": "SRTM_GL1_E",
-  "dem.srtm-gl3.v1": "SRTM_GL3",
-  "dem.aster-gdem.v3": "ASTER_GDEM_V3",
-};
-
-const DEM_CODE_TO_RESOURCE_ID: Record<string, string> = Object.fromEntries(
-  Object.entries(DEM_RESOURCE_ID_TO_CODE).map(([resId, code]) => [code, resId]),
-);
+// DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
 const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.esa.worldcover.v1": "esa_worldcover",
@@ -1652,8 +1638,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       .filter((scene): scene is SceneRow => scene !== undefined);
   }, [checkedSceneIds, scenes]);
   const [storageRequiredPrompt, setStorageRequiredPrompt] = useState<boolean>(false);
+  type TriggerSearchExecOpts = {
+    forceDownload?: boolean;
+    targetItemId?: string;
+    isSilentFallback?: boolean;
+    overrideOutputDir?: string;
+    bypassCache?: boolean;
+    overrideAutoConvertEllipsoid?: boolean;
+    explicitWaybackPeriods?: WaybackPeriodSelection[];
+    frozenGeodataSnapshot?: FrozenGeodataSnapshot;
+    frozenXyzSnapshot?: FrozenXyzSnapshot;
+    frozenXyzSnapshots?: FrozenXyzSnapshot[];
+    frozenSelectedScenes?: SceneRow[];
+    frozenDemSnapshot?: FrozenDemSnapshot;
+    frozenOrbitSnapshot?: FrozenOrbitSnapshot;
+  };
   const pendingStorageResumeRef = useRef<
-    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan" }
+    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan"; execOpts?: TriggerSearchExecOpts }
   >(null);
 
   // 开放科学栅格与 GEE 数据源：仅在非单景行快视图场景下挂载 geodataRasterOverlay（如 GEE 合成层 / DEM 拼图 / XYZ 瓦片）；
@@ -3259,7 +3260,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               currentSessionId,
               picked.batch_id,
               safeRevision,
-              picked.resource_id
+              picked.resource_id,
+              null,
+              true
             );
           }
           return;
@@ -3533,7 +3536,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenSelectedScenes?: SceneRow[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: TriggerSearchExecOpts) => {
     const frozenSnap = execOpts?.frozenGeodataSnapshot;
     const frozenXyz = execOpts?.frozenXyzSnapshot;
     const frozenDem = execOpts?.frozenDemSnapshot;
@@ -3989,6 +3992,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit",
               sourceBatchRevision: 0,
@@ -4264,6 +4273,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (!explicitOverrideOutputDir) {
             const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
+            if (!prefillOut) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             const multiSnaps =
               execOpts?.frozenXyzSnapshots && execOpts.frozenXyzSnapshots.length > 1
                 ? execOpts.frozenXyzSnapshots
@@ -5703,6 +5718,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
             const prefillDemDir = resolveConfiguredNonTmpDir(toolOpts.demOutputDir) || "";
+            if (!prefillDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-dem-gee",
               sourceBatchRevision: 0,
@@ -5827,7 +5848,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const toolOpts = getWorkbenchToolOptions();
         let targetDemDir = explicitOverrideOutputDir || resolveConfiguredNonTmpDir(toolOpts.demOutputDir);
         if (!explicitOverrideOutputDir && !targetDemDir) {
-          pendingStorageResumeRef.current = { type: "dem_plan" };
+          pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
           setStorageRequiredPrompt(true);
           finishSearchBusy();
           return false;
@@ -6145,6 +6166,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit-mode",
               sourceBatchRevision: 0,
@@ -9286,7 +9313,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (pending.type === "row") {
       void handleRowAction(pending.itemId, "download");
     } else if (pending.type === "dem_plan") {
-      void handleTriggerSearch();
+      void handleTriggerSearch(pending.execOpts);
     } else {
       void handleDownloadChecked();
     }
@@ -10298,17 +10325,46 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return localizedSourceDisplayName(activeResourceId, locale) || agentSourceNames[activeResourceId] || canonicalSourceDisplayName(activeResourceId);
   }, [scientificMode, demSource, activeResourceId, agentSourceNames, locale]);
 
+  const agentProjectedBatchCollection = useMemo(() => {
+    if (!agentIsIsolated) return null;
+    const projected = projectAgentSessionBatchCollection(
+      agentSessionWorkspace?.batches ?? [],
+      agentSessionWorkspace?.activeBatchFilter ?? "all"
+    );
+    return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
+  }, [
+    agentIsIsolated,
+    agentSessionWorkspace?.batches,
+    agentSessionWorkspace?.activeBatchFilter,
+    agentEffectiveAoi,
+  ]);
+
+  const agentTitlebarSceneCount = useMemo(() => {
+    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
+      return agentProjectedBatchCollection.totalCount;
+    }
+    const filtered = agentEffectiveScenes.filter((s) =>
+      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
+    );
+    if (filtered.length !== agentEffectiveScenes.length) {
+      return filtered.length;
+    }
+    return agentEffectiveBatchTotalCount;
+  }, [
+    agentProjectedBatchCollection,
+    agentEffectiveScenes,
+    agentEffectiveAoi,
+    agentEffectiveBatchTotalCount,
+  ]);
+
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
       return activeWorkbenchSourceLabel;
     }
-    const projected = filterBatchCollectionByAoi(
-      projectAgentSessionBatchCollection(
-        agentIsIsolated ? (agentSessionWorkspace?.batches ?? []) : [],
-        agentIsIsolated ? (agentSessionWorkspace?.activeBatchFilter ?? "all") : "all"
-      ),
-      agentEffectiveAoi
-    );
+    const projected = agentProjectedBatchCollection ?? {
+      batches: [],
+      activeFilter: "all" as const,
+    };
     return resolveAgentSessionSourceLabel({
       batches: projected.batches,
       activeFilter: projected.activeFilter,
@@ -10321,10 +10377,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [
     effectivePageRoute,
     activeWorkbenchSourceLabel,
-    agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
-    agentEffectiveAoi,
+    agentProjectedBatchCollection,
     agentEffectiveScenes,
     agentEffectiveSourceId,
     agentSourceNames,
@@ -11172,7 +11225,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? {
                 open: agentPanelOpen,
                 onToggle: () => setAgentPanelOpen((prev) => !prev),
-                sceneCount: agentEffectiveScenes.length,
+                sceneCount: agentTitlebarSceneCount,
               }
             : undefined
         }

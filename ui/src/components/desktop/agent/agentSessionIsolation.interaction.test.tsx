@@ -567,7 +567,26 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
       assert.equal(projected.scenes.length, 11);
       assert.equal(projected.activeBatchId, "batch-s2-11");
 
-      // Step 3: Even if Agent searches in a new AOI (Beijing) without selecting batch explicitly
+      // Step 3: When activeBatchFilter was pinned to the inherited S1 batch (matching
+      // handleAgentSessionCreatedSnapshot), a new Agent search with selectThisBatch: true
+      // must switch away from the pinned S1 batch to the newly searched batch.
+      await setAgentSessionWorkspaceState("sess-50", {
+        activeBatchFilter: "batch-s1-250",
+      });
+      const switchedFromPinned = await upsertAgentSessionBatch("sess-50", {
+        batchId: "batch-s2-11",
+        resourceId: "science.sentinel-2.l2a.v1",
+        revision: 2,
+        scenes: s2Scenes,
+        rowStates: new Map(),
+        totalCount: 11,
+        updatedAtMs: 2500,
+        selectThisBatch: true,
+      });
+      assert.equal(switchedFromPinned.activeBatchFilter, "batch-s2-11");
+      assert.equal(switchedFromPinned.batchTotalCount, 11);
+
+      // Step 4: Even if Agent searches in a new AOI (Beijing), out-of-AOI batches drop to 0
       const beijingS2 = Array.from({ length: 7 }, (_, i) =>
         makeScene(`S2_BEIJING_${String(i + 1).padStart(2, "0")}`, BEIJING_BBOX)
       );
@@ -575,6 +594,16 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
         workingAoi: BEIJING_BBOX,
         aoiLabel: "北京市",
       });
+      const projectedBeforeBeijingSearch = filterBatchCollectionByAoi(
+        projectAgentSessionBatchCollection(
+          switchedFromPinned.batches ?? [],
+          switchedFromPinned.activeBatchFilter
+        ),
+        BEIJING_BBOX
+      );
+      assert.equal(projectedBeforeBeijingSearch.batches.length, 0);
+      assert.equal(projectedBeforeBeijingSearch.totalCount, 0);
+
       const updatedNewAoi = await upsertAgentSessionBatch("sess-50", {
         batchId: "batch-s2-beijing-7",
         resourceId: "science.sentinel-2.l2a.v1",
@@ -593,6 +622,7 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
         updatedNewAoi.workingAoi
       );
       assert.equal(projectedNewAoi.scenes.length, 7);
+      assert.equal(projectedNewAoi.totalCount, 7);
     }
   );
 });

@@ -8,6 +8,9 @@ import {
   downloadableDemDatasets,
   demDatasetRequiresOpenTopographyKey,
   expandedDemRequestBbox,
+  DEM_CODE_TO_RESOURCE_ID,
+  DEM_RESOURCE_ID_TO_CODE,
+  formalDemIdentity,
   formatDemBboxCoordinate,
   resolvedDemProvider,
 } from "./demSources.ts";
@@ -131,4 +134,24 @@ test("a sub-millidegree DEM rectangle is not collapsed by display precision", ()
   const bbox = { west: 100.0001, east: 100.0002, south: 30.0001, north: 30.0002 };
   assert.deepEqual(expandedDemRequestBbox(bbox), { ...bbox, crs: "EPSG:4326" });
   assert.equal(formatDemBboxCoordinate(bbox.west), "100.000");
+});
+
+test("DEM_RESOURCE_ID_TO_CODE and DEM_CODE_TO_RESOURCE_ID stay aligned with dropdown options and formalDemIdentity (#54)", () => {
+  assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.aw3d30-ellipsoidal.v1"], "AW3D30_ELLIPSOIDAL");
+  assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.srtm-gl1-ellipsoidal.v1"], "SRTM_GL1_ELLIPSOIDAL");
+  assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.aster-gdem.v3"], "ASTER_GDEM_V3");
+
+  const dropdownValues = new Set(
+    DEM_DATASET_GROUPS.flatMap((group) => group.options.map((option) => option.value)),
+  );
+  const entries = Object.entries(DEM_RESOURCE_ID_TO_CODE);
+  assert.equal(entries.length, 13);
+  for (const [resourceId, code] of entries) {
+    assert.equal(DEM_CODE_TO_RESOURCE_ID[code], resourceId);
+    assert.equal(dropdownValues.has(code), true, `missing dropdown option for ${code}`);
+    const identity = formalDemIdentity(code);
+    assert.ok(identity, `formalDemIdentity must resolve ${code}`);
+    assert.equal(identity.resource_id, resourceId);
+    assert.equal(identity.dataset, code);
+  }
 });

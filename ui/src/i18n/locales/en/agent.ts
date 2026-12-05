@@ -464,9 +464,17 @@ export const agent: Messages["agent"] = {
   },
   liveContext: {
     aoi: "AOI: {name}",
+    viewAoiOnMap: "View current AOI on the split map",
+    selectedBounds: "Selected area",
+    globalViewSelectAoi: "Global view · Select AOI",
     clearAoi: "Clear AOI",
     batch: "Active batch: {name} ({count} scenes)",
+    currentResults: "Current results",
+    batchInline: "{name} · {count} scenes",
     checked: "{count} selected",
+    tasksDownloading: "Downloading {active}",
+    tasksDownloadingWithDone: "Downloading {active} · Done {done}",
+    tasksCompleted: "Completed tasks {done}",
   },
   conversation: {
     milliseconds: "{count} ms",
