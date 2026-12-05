@@ -11417,7 +11417,17 @@ export interface ExperimentProjectItemView {
   license_id: string;
   is_noncommercial: boolean;
   bbox: [number, number, number, number] | null;
+  source_item_id: string | null;
+  acquisition_datetime: string | null;
+  source_footprint_geojson: Record<string, unknown> | null;
+  coverage_status: "unknown" | "artifact_bbox" | "legacy_aoi_bbox" | string;
   added_at: string;
+}
+
+export interface ExperimentProjectQuery {
+  aoi_geojson?: Record<string, unknown> | null;
+  time_start?: string | null;
+  time_end?: string | null;
 }
 
 export interface ExperimentProjectSnapshot {
@@ -11438,9 +11448,12 @@ export interface ExperimentProjectExportResult {
   manifest_path: string;
   aoi_geojson_path: string;
   footprints_geojson_path: string;
+  stac_items_path: string;
   readme_path: string;
   verified_count: number;
   missing_or_modified_count: number;
+  stac_exported_count: number;
+  stac_skipped_count: number;
   has_noncommercial_restricted_data: boolean;
 }
 
@@ -11449,6 +11462,18 @@ export async function getExperimentProject(): Promise<ExperimentProjectSnapshot 
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof bridge.application.experimentProjectGet === "function") {
       return (await bridge.application.experimentProjectGet()) as ExperimentProjectSnapshot;
+    }
+  }
+  return null;
+}
+
+export async function queryExperimentProject(
+  query: ExperimentProjectQuery,
+): Promise<ExperimentProjectSnapshot | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (bridge?.application && typeof bridge.application.experimentProjectQuery === "function") {
+      return (await bridge.application.experimentProjectQuery(query)) as ExperimentProjectSnapshot;
     }
   }
   return null;
@@ -11481,6 +11506,19 @@ export async function exportExperimentProjectBundle(
     const bridge = getDesktopShellBridge();
     if (bridge?.application && typeof bridge.application.experimentProjectExport === "function") {
       return (await bridge.application.experimentProjectExport(exportDir)) as ExperimentProjectExportResult;
+    }
+  }
+  return null;
+}
+
+export async function exportExperimentProjectSelected(
+  itemIds: string[],
+  exportDir?: string | null,
+): Promise<ExperimentProjectExportResult | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (bridge?.application && typeof bridge.application.experimentProjectExportSelected === "function") {
+      return (await bridge.application.experimentProjectExportSelected(itemIds, exportDir)) as ExperimentProjectExportResult;
     }
   }
   return null;

@@ -2376,6 +2376,8 @@ dependencies = [
  "bzip2",
  "chrono",
  "flate2",
+ "geo",
+ "geojson",
  "hdf5-metno",
  "hdf5-metno-sys",
  "insar-agent",
