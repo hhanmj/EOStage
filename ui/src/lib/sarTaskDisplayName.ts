@@ -48,6 +48,8 @@ const DELIVERY_PROVIDERS: Readonly<Record<string, Omit<TaskDeliveryProviderPrese
   "opentopography.dem": { label: "OTG", officialUrl: "https://portal.opentopography.org/" },
   "bhoonidhi.nrsc": { label: "Bhoonidhi", officialUrl: "https://bhoonidhi.nrsc.gov.in/" },
   "isro.nrsc.bhoonidhi": { label: "Bhoonidhi", officialUrl: "https://bhoonidhi.nrsc.gov.in/" },
+  ISRO_BHOONIDHI: { label: "Bhoonidhi", officialUrl: "https://bhoonidhi.nrsc.gov.in/" },
+  isro_bhoonidhi: { label: "Bhoonidhi", officialUrl: "https://bhoonidhi.nrsc.gov.in/" },
   "gacos.webform": { label: "GACOS", officialUrl: "https://www.gacos.net/" },
   "gacos.manual-result": { label: "GACOS", officialUrl: "https://www.gacos.net/" },
   "gacos.local-result": { label: "GACOS", officialUrl: "https://www.gacos.net/" },

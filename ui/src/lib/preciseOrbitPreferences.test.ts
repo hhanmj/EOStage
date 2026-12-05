@@ -50,6 +50,13 @@ test("isSentinel1OrbitApplicable detects Sentinel-1 sources and products", () =>
   assert.equal(isSentinel1OrbitApplicable("copernicus.dataspace.odata"), false);
   assert.equal(isSentinel1OrbitApplicable("alos2"), false);
   assert.equal(isSentinel1OrbitApplicable("nisar"), false);
+  assert.equal(isSentinel1OrbitApplicable("science.mpc.sentinel-1-rtc.v1", "SLC"), false);
+  assert.equal(isSentinel1OrbitApplicable("MPC Sentinel-1 RTC", "RTC-S1 VV"), false);
+  assert.equal(isSentinel1OrbitApplicable("mpc_s1_rtc"), false);
+  assert.equal(isSentinel1OrbitApplicable("science.opera.rtc-s1.v1", "SLC"), false);
+  assert.equal(isSentinel1OrbitApplicable("opera_rtc_s1"), false);
+  assert.equal(isSentinel1OrbitApplicable("geodesy.gem.active-faults.v1"), false);
+  assert.equal(isSentinel1OrbitApplicable("gem_active_faults"), false);
   assert.equal(isSentinel1OrbitApplicable(null, null), false);
 });
 
@@ -67,6 +74,8 @@ test("categorizeSentinel1Source correctly classifies categories", () => {
 
   assert.equal(categorizeSentinel1Source("science.sentinel-2.l2a.v1"), null);
   assert.equal(categorizeSentinel1Source("landsat"), null);
+  assert.equal(categorizeSentinel1Source("science.mpc.sentinel-1-rtc.v1", "SLC"), null);
+  assert.equal(categorizeSentinel1Source("science.opera.rtc-s1.v1", "SLC"), null);
 });
 
 test("getDefaultPreciseOrbit returns true for SLC and Burst, false for GRD and others", () => {

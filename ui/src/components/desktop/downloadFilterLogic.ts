@@ -64,6 +64,51 @@ export function taskDataTypeKey(
       return "Sentinel-5P";
     }
 
+    if (
+      dsLower === "bhoonidhi_eos04_mrs_l2b" ||
+      dsLower.includes("eos04.mrs-l2b") ||
+      dsLower.includes("eos-04_sar-mrs_l2b")
+    ) {
+      return "EOS-04 L2B";
+    }
+    if (
+      dsLower === "bhoonidhi_resourcesat_liss4" ||
+      dsLower.includes("resourcesat.liss4") ||
+      dsLower.includes("liss4-mx70")
+    ) {
+      return "LISS-4";
+    }
+    if (
+      dsLower === "bhoonidhi_irs1a_liss" ||
+      dsLower.includes("irs1a.liss") ||
+      dsLower.includes("irs-1a_liss")
+    ) {
+      return "IRS-1A";
+    }
+    if (
+      dsLower === "bhoonidhi_eos04_sm" ||
+      dsLower.includes("eos04.sm") ||
+      dsLower.includes("eos-04_sar-mrs_sm")
+    ) {
+      return "EOS-04 土壤湿度";
+    }
+
+    if (
+      dsLower === "opera_rtc_s1" ||
+      dsLower.includes("opera_rtc_s1") ||
+      dsLower.includes("opera.rtc-s1") ||
+      dsLower.includes("opera_l2_rtc-s1")
+    ) {
+      return "OPERA RTC-S1";
+    }
+    if (
+      dsLower === "mpc_s1_rtc" ||
+      dsLower.includes("mpc_s1_rtc") ||
+      dsLower.includes("mpc.sentinel-1-rtc") ||
+      dsLower.includes("sentinel-1-rtc")
+    ) {
+      return "MPC Sentinel-1 RTC";
+    }
     if (dsLower.includes("sentinel-1") || dsLower.includes("sentinel1") || dsLower.includes("s1")) {
       if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
         return "Sentinel-1 GRD";
@@ -147,6 +192,9 @@ export function taskDataTypeKey(
     if (dsLower.includes("noaa_aws_weather") || dsLower.includes("noaa_gfs") || dsLower.includes("noaa_goes")) {
       return "NOAA 气象";
     }
+    if (dsLower.includes("gem_active_faults") || dsLower.includes("gem.active-faults")) {
+      return "builtin:gem_active_faults";
+    }
 
     if (
       dsLower === "bhoonidhi_sband_products" ||
@@ -204,6 +252,7 @@ export function taskDataTypeKey(
 
 export function taskDataTypeLabel(typeKey: string): string {
   if (typeKey === "builtin:dem_convert") return t("downloads.filter.dem");
+  if (typeKey === "builtin:gem_active_faults") return t("downloads.filter.gemActiveFaults");
   if (typeKey === "builtin:other") return t("downloads.filter.other");
   return typeKey;
 }
@@ -279,6 +328,14 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   OPEN_METEO_ERA5: "ERA5 再分析气象网格",
   NOAA_AWS_WEATHER: "NOAA 实时气象观测",
   BHOONIDHI_SBAND_PRODUCTS: "NISAR S-Band 产品",
+  BHOONIDHI_EOS04_MRS_L2B: "EOS-04 MRS L2B (ARD)",
+  BHOONIDHI_RESOURCESAT_LISS4: "ResourceSat-2/2A LISS-4",
+  BHOONIDHI_IRS1A_LISS: "IRS-1A 历史光学 (LISS-1/2)",
+  BHOONIDHI_EOS04_SM: "EOS-04 500 m 土壤湿度",
+  OPERA_RTC_S1: "NASA OPERA RTC-S1 (30 m COG)",
+  MPC_S1_RTC: "Sentinel-1 RTC (MPC 10m COG)",
+  GEM_ACTIVE_FAULTS: "GEM 全球活动断层参考层 (GeoJSON)",
+  "GEODESY.GEM.ACTIVE-FAULTS.V1": "GEM 全球活动断层参考层 (GeoJSON)",
   NISAR_HDF5_SUBSET: "NISAR AOI 在线裁剪",
   NISAR_PRODUCTS: "NISAR 多级别产品",
   GEE_CATALOG: "Google Earth Engine 云端数据",
@@ -308,6 +365,7 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   bhoonidhi: "ISRO Bhoonidhi",
   asf_cmr: "NASA ASF DAAC",
   mpc_science: "Microsoft Planetary Computer",
+  gem_gaf_db: "GEM Foundation",
   nisar_subset: "NISAR 在线裁剪",
   gee_cloud: "Google Earth Engine",
   gee: "Google Earth Engine",

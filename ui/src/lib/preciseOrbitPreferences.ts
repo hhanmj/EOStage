@@ -19,7 +19,8 @@ export function categorizeSentinel1Source(
   const normSource = normalizeText(source);
   const normProduct = normalizeText(productType);
 
-  // If source explicitly denotes a non-Sentinel-1 platform/resource, it is NOT applicable.
+  // If source explicitly denotes a non-Sentinel-1 platform/resource or a geocoded RTC product,
+  // companion SLC/GRD precise orbit (POEORB) does not apply.
   if (
     normSource.includes("sentinel-2") ||
     normSource.includes("sentinel2") ||
@@ -27,7 +28,11 @@ export function categorizeSentinel1Source(
     normSource.includes("copernicus.dataspace.odata") ||
     normSource.includes("alos") ||
     normSource.includes("nisar") ||
-    normSource.includes("hls.")
+    normSource.includes("hls.") ||
+    normSource.includes("rtc") ||
+    normProduct.includes("rtc") ||
+    normSource === "science.aws.sentinel-1-grd.v1" ||
+    normSource === "aws_sentinel1_grd"
   ) {
     return null;
   }

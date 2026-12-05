@@ -459,6 +459,63 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       declassOrderNote: string;
       declassDateWarning: string;
       declassResetDates: string;
+      bhoonidhiOrbitLabel: string;
+      bhoonidhiPolLabel: string;
+      bhoonidhiLookLabel: string;
+      bhoonidhiPlatformLabel: string;
+      bhoonidhiSensorLabel: string;
+      bhoonidhiAll: string;
+      bhoonidhiEos04Note: string;
+      bhoonidhiSmNote: string;
+      bhoonidhiIrs1aNote: string;
+      bhoonidhiIrs1aDateWarning: string;
+      bhoonidhiIrs1aResetDates: string;
+      operaRtcLayerLabel: string;
+      operaRtcLayerAria: string;
+      operaRtcOrbitLabel: string;
+      operaRtcAll: string;
+      operaRtcBurstPlaceholder: string;
+      operaRtcStaticDateHint: string;
+      operaRtcNote: string;
+      operaRtcLayerNames: {
+        VV: string;
+        VH: string;
+        HH: string;
+        HV: string;
+        MASK: string;
+        STATIC_LOCAL_INCIDENCE: string;
+        STATIC_INCIDENCE: string;
+        STATIC_MASK: string;
+        STATIC_NLK: string;
+        STATIC_ANF_SIGMA0: string;
+        STATIC_ANF_BETA0: string;
+      };
+      mpcS1RtcPolLabel: string;
+      mpcS1RtcPolAria: string;
+      mpcS1RtcOrbitLabel: string;
+      mpcS1RtcPlatformLabel: string;
+      mpcS1RtcPlatformAria: string;
+      mpcS1RtcAll: string;
+      mpcS1RtcNote: string;
+      mpcS1RtcPolNames: {
+        VV: string;
+        VH: string;
+        HH: string;
+        HV: string;
+      };
+      gemFaultSlipTypeLabel: string;
+      gemFaultSlipTypeAria: string;
+      gemFaultMinRateLabel: string;
+      gemFaultMinRatePlaceholder: string;
+      gemFaultQueryLabel: string;
+      gemFaultQueryPlaceholder: string;
+      gemFaultAll: string;
+      gemFaultReverse: string;
+      gemFaultNormal: string;
+      gemFaultStrikeSlip: string;
+      gemFaultSubduction: string;
+      gemFaultSpreading: string;
+      gemFaultNote: string;
     };
   }
 > = {
@@ -919,6 +976,63 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       declassOrderNote: "Free 可直接下载；Paid 需前往 EarthExplorer 付费申请扫描。原始扫描件下载后需自行配准。",
       declassDateWarning: "当前检索时间窗未覆盖锁眼卫星服役年份（1960–1984 年），建议一键切回历史窗口后再检索。",
       declassResetDates: "切换为 1960–1984",
+      bhoonidhiOrbitLabel: "轨道方向 (Node)",
+      bhoonidhiPolLabel: "极化方式 (Polarization)",
+      bhoonidhiLookLabel: "侧视方向 (Look Direction)",
+      bhoonidhiPlatformLabel: "卫星平台 (ResourceSat)",
+      bhoonidhiSensorLabel: "传感器载荷 (IRS-1A)",
+      bhoonidhiAll: "全部 (ALL)",
+      bhoonidhiEos04Note: "EOS-04 MRS L2B 为地形归一化后向散射幅度与官方叠掩/阴影掩膜产品（ARD），非 InSAR 复数相位输入。",
+      bhoonidhiSmNote: "500 m 分辨率表层土壤湿度专题，适合区域水文背景分析，不适合单体滑坡含水量局部观测。",
+      bhoonidhiIrs1aNote: "IRS-1A 覆盖 1988–1996 年正射档案（Bhoonidhi 搜索限速每分钟 2 次，建议单次检索控制在 1 年以内）。",
+      bhoonidhiIrs1aDateWarning: "当前日期未与 IRS-1A 历史服务期（1988–1996 年）交叉，建议切回历史窗口后再检索。",
+      bhoonidhiIrs1aResetDates: "切换为 1989 年窗口",
+      operaRtcLayerLabel: "COG 图层选择",
+      operaRtcLayerAria: "OPERA RTC-S1 COG 图层",
+      operaRtcOrbitLabel: "轨道方向",
+      operaRtcAll: "全部",
+      operaRtcBurstPlaceholder: "例如 T137_292342_IW1",
+      operaRtcStaticDateHint: "静态几何与 ANF 参考层属于单期基准产物，检索时将自动忽略起止日期窗口。",
+      operaRtcNote: "交付地理编码后向散射（30 m Gamma0 COG）与静态地形掩膜/入射角层，非 InSAR 相位输入。",
+      operaRtcLayerNames: {
+        VV: "VV 后向散射 Gamma0 (.tif)",
+        VH: "VH 后向散射 Gamma0 (.tif)",
+        HH: "HH 后向散射 Gamma0 (.tif)",
+        HV: "HV 后向散射 Gamma0 (.tif)",
+        MASK: "叠掩 / 阴影 / 水体掩膜 (.tif)",
+        STATIC_LOCAL_INCIDENCE: "静态层：局部入射角 (.tif)",
+        STATIC_INCIDENCE: "静态层：椭球入射角 (.tif)",
+        STATIC_MASK: "静态层：叠掩 / 阴影掩膜 (.tif)",
+        STATIC_NLK: "静态层：有效视数 NLK (.tif)",
+        STATIC_ANF_SIGMA0: "静态层：ANF Gamma0 转 Sigma0 (.tif)",
+        STATIC_ANF_BETA0: "静态层：ANF Gamma0 转 Beta0 (.tif)",
+      },
+      mpcS1RtcPolLabel: "极化图层选择",
+      mpcS1RtcPolAria: "MPC Sentinel-1 RTC 极化图层",
+      mpcS1RtcOrbitLabel: "轨道方向",
+      mpcS1RtcPlatformLabel: "卫星平台",
+      mpcS1RtcPlatformAria: "Sentinel-1 卫星平台",
+      mpcS1RtcAll: "全部",
+      mpcS1RtcNote: "交付地理编码 10 m Gamma0 后向散射 COG（非 InSAR 相位输入）；下载时支持内置 GDAL 按研究区 AOI 在线局部裁剪。",
+      mpcS1RtcPolNames: {
+        VV: "VV 同极化后向散射 (.tif)",
+        VH: "VH 交叉极化后向散射 (.tif)",
+        HH: "HH 同极化（极区/海冰）(.tif)",
+        HV: "HV 交叉极化（极区/海冰）(.tif)",
+      },
+      gemFaultSlipTypeLabel: "断层滑动类型",
+      gemFaultSlipTypeAria: "GEM 活动断层滑动类型",
+      gemFaultMinRateLabel: "最小净滑移速率 (mm/yr · 可选)",
+      gemFaultMinRatePlaceholder: "例如 1.0（留空不限）",
+      gemFaultQueryLabel: "断层名称或编目过滤（可选）",
+      gemFaultQueryPlaceholder: "例如 Longmenshan / HimaTibetMap",
+      gemFaultAll: "全部类型 (ALL)",
+      gemFaultReverse: "逆断层 / 逆冲 (Reverse)",
+      gemFaultNormal: "正断层 (Normal)",
+      gemFaultStrikeSlip: "走滑断层 (Strike-Slip / 左旋右旋)",
+      gemFaultSubduction: "俯冲带逆冲 (Subduction)",
+      gemFaultSpreading: "扩张脊 (Spreading Ridge)",
+      gemFaultNote: "静态活动断层参考矢量（CC BY-SA 4.0 · 无日期过滤）；选中单条或直接点击下载导出含原始 LineString 几何与滑移参数的 GeoJSON。",
     },
   },
   en: {
@@ -1378,6 +1492,63 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       declassOrderNote: "Free downloads directly; Paid requires a scan order on EarthExplorer. Raw scans need GCP georeferencing after download.",
       declassDateWarning: "Current time window falls outside 1960–1984 mission coverage; reset to the historical window before searching.",
       declassResetDates: "Set 1960–1984",
+      bhoonidhiOrbitLabel: "Orbit Direction (Node)",
+      bhoonidhiPolLabel: "Polarization",
+      bhoonidhiLookLabel: "Look Direction",
+      bhoonidhiPlatformLabel: "Platform (ResourceSat)",
+      bhoonidhiSensorLabel: "Sensor (IRS-1A)",
+      bhoonidhiAll: "All",
+      bhoonidhiEos04Note: "EOS-04 MRS L2B provides terrain-normalized backscatter & official layover/shadow masks (ARD); NOT an InSAR SLC phase input.",
+      bhoonidhiSmNote: "500 m surface soil moisture for regional hydrological context; NOT suitable for single-landslide water content.",
+      bhoonidhiIrs1aNote: "IRS-1A spans 1988–1996 (Bhoonidhi caps search at 2 req/min; keep windows within 1 year).",
+      bhoonidhiIrs1aDateWarning: "Current dates fall outside IRS-1A mission coverage (1988–1996); reset before searching.",
+      bhoonidhiIrs1aResetDates: "Set 1989 Window",
+      operaRtcLayerLabel: "COG Layer",
+      operaRtcLayerAria: "OPERA RTC-S1 COG Layer",
+      operaRtcOrbitLabel: "Orbit Direction",
+      operaRtcAll: "All",
+      operaRtcBurstPlaceholder: "e.g. T137_292342_IW1",
+      operaRtcStaticDateHint: "Static geometry/ANF layers are baseline reference products; search omits the date range filter.",
+      operaRtcNote: "Delivers geocoded 30 m Gamma0 backscatter and static mask/incidence COGs; NOT an InSAR phase input.",
+      operaRtcLayerNames: {
+        VV: "VV Gamma0 Backscatter (.tif)",
+        VH: "VH Gamma0 Backscatter (.tif)",
+        HH: "HH Gamma0 Backscatter (.tif)",
+        HV: "HV Gamma0 Backscatter (.tif)",
+        MASK: "Layover / Shadow / Water Mask (.tif)",
+        STATIC_LOCAL_INCIDENCE: "Static: Local Incidence Angle (.tif)",
+        STATIC_INCIDENCE: "Static: Ellipsoid Incidence Angle (.tif)",
+        STATIC_MASK: "Static: Layover / Shadow Mask (.tif)",
+        STATIC_NLK: "Static: Number of Looks (.tif)",
+        STATIC_ANF_SIGMA0: "Static: ANF Gamma0 to Sigma0 (.tif)",
+        STATIC_ANF_BETA0: "Static: ANF Gamma0 to Beta0 (.tif)",
+      },
+      mpcS1RtcPolLabel: "Polarization Layer",
+      mpcS1RtcPolAria: "MPC Sentinel-1 RTC Polarization Layer",
+      mpcS1RtcOrbitLabel: "Orbit Direction",
+      mpcS1RtcPlatformLabel: "Satellite Platform",
+      mpcS1RtcPlatformAria: "Sentinel-1 Satellite Platform",
+      mpcS1RtcAll: "All",
+      mpcS1RtcNote: "Delivers geocoded 10 m Gamma0 backscatter COGs (NOT an InSAR phase input); downloads automatically crop to AOI via built-in GDAL when available.",
+      mpcS1RtcPolNames: {
+        VV: "VV Co-pol Backscatter (.tif)",
+        VH: "VH Cross-pol Backscatter (.tif)",
+        HH: "HH Co-pol (Polar / Sea Ice) (.tif)",
+        HV: "HV Cross-pol (Polar / Sea Ice) (.tif)",
+      },
+      gemFaultSlipTypeLabel: "Fault Slip Type",
+      gemFaultSlipTypeAria: "GEM Active Fault Slip Type",
+      gemFaultMinRateLabel: "Min Net Slip Rate (mm/yr · Optional)",
+      gemFaultMinRatePlaceholder: "e.g. 1.0 (blank = all)",
+      gemFaultQueryLabel: "Fault Name or Catalog Filter (Optional)",
+      gemFaultQueryPlaceholder: "e.g. San Andreas / HimaTibetMap",
+      gemFaultAll: "All Types (ALL)",
+      gemFaultReverse: "Reverse / Thrust",
+      gemFaultNormal: "Normal",
+      gemFaultStrikeSlip: "Strike-Slip (Dextral / Sinistral)",
+      gemFaultSubduction: "Subduction Thrust",
+      gemFaultSpreading: "Spreading Ridge",
+      gemFaultNote: "Static active fault vector layer (CC BY-SA 4.0 · non-temporal); select a row or download directly to export verbatim GeoJSON LineString traces and slip attributes.",
     },
   },
   ja: {
@@ -1837,6 +2008,63 @@ export const WORKBENCH_LOCALE_TEXT: Record<
       declassOrderNote: "Free は直接ダウンロード可、Paid は EarthExplorer で有料スキャン注文が必要です。取得後は GCP 位置合わせが必要です。",
       declassDateWarning: "現在の期間は対象ミッション期間（1960–1984年）と重なりません。履歴期間に切り替えて検索してください。",
       declassResetDates: "1960–1984 に設定",
+      bhoonidhiOrbitLabel: "軌道方向 (Node)",
+      bhoonidhiPolLabel: "偏波 (Polarization)",
+      bhoonidhiLookLabel: "観測方向 (Look Direction)",
+      bhoonidhiPlatformLabel: "衛星プラットフォーム (ResourceSat)",
+      bhoonidhiSensorLabel: "センサー (IRS-1A)",
+      bhoonidhiAll: "すべて",
+      bhoonidhiEos04Note: "EOS-04 MRS L2B は地形正規化後方散乱と公式レイオーバー／シャドウマスク (ARD) であり、InSAR 位相用の SLC ではありません。",
+      bhoonidhiSmNote: "空間分解能 500 m の広域水文背景データであり、単体地すべりの含水量観測には適しません。",
+      bhoonidhiIrs1aNote: "IRS-1A の運用期間は 1988–1996年です（Bhoonidhi の検索上限は毎分 2 回のため 1 年以内を推奨）。",
+      bhoonidhiIrs1aDateWarning: "現在の期間は IRS-1A 運用期間（1988–1996年）と重なりません。履歴期間に切り替えてください。",
+      bhoonidhiIrs1aResetDates: "1989年期間に設定",
+      operaRtcLayerLabel: "COG レイヤー",
+      operaRtcLayerAria: "OPERA RTC-S1 COG レイヤー",
+      operaRtcOrbitLabel: "軌道方向",
+      operaRtcAll: "すべて",
+      operaRtcBurstPlaceholder: "例: T137_292342_IW1",
+      operaRtcStaticDateHint: "静的幾何・ANF レイヤーは基準プロダクトのため、検索時に期間フィルターを省略します。",
+      operaRtcNote: "30 m Gamma0 後方散乱および静的マスク／入射角 COG を提供します（InSAR 位相データではありません）。",
+      operaRtcLayerNames: {
+        VV: "VV 後方散乱 Gamma0 (.tif)",
+        VH: "VH 後方散乱 Gamma0 (.tif)",
+        HH: "HH 後方散乱 Gamma0 (.tif)",
+        HV: "HV 後方散乱 Gamma0 (.tif)",
+        MASK: "レイオーバー／シャドウ／水域マスク (.tif)",
+        STATIC_LOCAL_INCIDENCE: "静的層：局所入射角 (.tif)",
+        STATIC_INCIDENCE: "静的層：楕円体入射角 (.tif)",
+        STATIC_MASK: "静的層：レイオーバー／シャドウマスク (.tif)",
+        STATIC_NLK: "静的層：ルック数 (.tif)",
+        STATIC_ANF_SIGMA0: "静的層：ANF Gamma0→Sigma0 (.tif)",
+        STATIC_ANF_BETA0: "静的層：ANF Gamma0→Beta0 (.tif)",
+      },
+      mpcS1RtcPolLabel: "偏波レイヤー",
+      mpcS1RtcPolAria: "MPC Sentinel-1 RTC 偏波レイヤー",
+      mpcS1RtcOrbitLabel: "軌道方向",
+      mpcS1RtcPlatformLabel: "衛星プラットフォーム",
+      mpcS1RtcPlatformAria: "Sentinel-1 衛星プラットフォーム",
+      mpcS1RtcAll: "すべて",
+      mpcS1RtcNote: "10 m Gamma0 後方散乱 COG を提供します（InSAR 位相データではありません）。内蔵 GDAL による AOI 部分切り抜き取得に対応します。",
+      mpcS1RtcPolNames: {
+        VV: "VV 同一偏波 後方散乱 (.tif)",
+        VH: "VH 交差偏波 後方散乱 (.tif)",
+        HH: "HH 同一偏波（極域・海氷向け）(.tif)",
+        HV: "HV 交差偏波（極域・海氷向け）(.tif)",
+      },
+      gemFaultSlipTypeLabel: "断層すべり型",
+      gemFaultSlipTypeAria: "GEM 活断層すべり型",
+      gemFaultMinRateLabel: "最小純すべり速度 (mm/yr · 任意)",
+      gemFaultMinRatePlaceholder: "例: 1.0（空欄は制限なし）",
+      gemFaultQueryLabel: "断層名・カタログ絞り込み（任意）",
+      gemFaultQueryPlaceholder: "例: HimaTibetMap",
+      gemFaultAll: "全タイプ (ALL)",
+      gemFaultReverse: "逆断層 (Reverse)",
+      gemFaultNormal: "正断層 (Normal)",
+      gemFaultStrikeSlip: "横ずれ断層 (Strike-Slip)",
+      gemFaultSubduction: "沈み込み帯逆断層 (Subduction)",
+      gemFaultSpreading: "拡大軸 (Spreading Ridge)",
+      gemFaultNote: "静的活断層ベクター参照層（CC BY-SA 4.0・日付フィルタなし）。単体選択または一括ダウンロードで元 LineString GeoJSON を書き出します。",
     },
   },
 };

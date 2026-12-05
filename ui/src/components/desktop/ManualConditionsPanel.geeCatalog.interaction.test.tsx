@@ -2,7 +2,7 @@ import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { act } from "@testing-library/react";
+import { act, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import {
   ManualConditionsPanel,
@@ -910,4 +910,166 @@ test("10. AOI group renders exactly once with unique #group-aoi-body and valid f
   assert.strictEqual(igsNoAoiView.container.querySelectorAll('[data-condition-group="aoi"]').length, 0);
   assert.ok(igsNoAoiView.getByTestId("global-no-aoi-note"));
   igsNoAoiView.unmount();
+});
+
+test("11. Extended ISRO Bhoonidhi datasets render topic panels and IRS-1A historical date guard", () => {
+  cleanup();
+
+  const eosSarView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "science.isro.eos04.mrs-l2b.v1" })} />,
+  );
+  assert.ok(eosSarView.queryByTestId("bhoonidhi-eos04-mrs-l2b-panel") !== null);
+  eosSarView.unmount();
+
+  const liss4View = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "science.isro.resourcesat.liss4.v1" })} />,
+  );
+  assert.ok(liss4View.queryByTestId("bhoonidhi-resourcesat-liss4-panel") !== null);
+  liss4View.unmount();
+
+  const irsResetDates: Array<{ kind: "start" | "end"; val: string }> = [];
+  const irsView = render(
+    <ManualConditionsPanel
+      {...createBaseProps({
+        activeResourceId: "science.isro.irs1a.liss.v1",
+        startDate: "2024-01-01",
+        endDate: "2024-06-01",
+        onStartDateChange: (val) => irsResetDates.push({ kind: "start", val }),
+        onEndDateChange: (val) => irsResetDates.push({ kind: "end", val }),
+      })}
+    />,
+  );
+  assert.ok(irsView.queryByTestId("bhoonidhi-irs1a-liss-panel") !== null);
+  assert.ok(irsView.queryByTestId("bhoonidhi-irs1a-date-warning") !== null);
+  fireEvent.click(irsView.getByTestId("bhoonidhi-irs1a-reset-dates"));
+  assert.deepStrictEqual(irsResetDates, [
+    { kind: "start", val: "1989-01-01" },
+    { kind: "end", val: "1989-12-31" },
+  ]);
+  irsView.unmount();
+
+  const smView = render(
+    <ManualConditionsPanel {...createBaseProps({ activeResourceId: "science.isro.eos04.sm.v1" })} />,
+  );
+  assert.ok(smView.queryByTestId("bhoonidhi-eos04-sm-panel") !== null);
+  smView.unmount();
+});
+
+test("12. NASA OPERA RTC-S1 renders COG layer select, inline Orbit buttons (even with availableSources: []), Track/Burst inputs, and static date hint", () => {
+  cleanup();
+
+  const orbitClicks: string[] = [];
+  const prevSubProduct = getWorkbenchToolOptions().openGeodataSubProduct;
+  try {
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: "" });
+    });
+    const dynView = render(
+      <ManualConditionsPanel
+        {...createBaseProps({
+          activeResourceId: "science.opera.rtc-s1.v1",
+          availableSources: [],
+          orbitDirection: "all",
+          onOrbitDirectionChange: (val) => orbitClicks.push(val),
+        })}
+      />,
+    );
+    assert.ok(dynView.queryByTestId("opera-rtc-s1-panel") !== null);
+    const orbitGroup = dynView.getByTestId("opera-rtc-orbit-group");
+    assert.ok(orbitGroup !== null);
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Ascending" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Descending" }));
+    assert.deepStrictEqual(orbitClicks, ["ascending", "descending"]);
+    assert.ok(dynView.queryByTestId("derived-sar-track-input") !== null);
+    assert.ok(dynView.queryByTestId("derived-sar-frame-input") !== null);
+    assert.ok(dynView.queryByTestId("opera-rtc-static-date-hint") === null);
+
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: "STATIC_LOCAL_INCIDENCE" });
+    });
+    assert.ok(dynView.queryByTestId("opera-rtc-static-date-hint") !== null);
+    dynView.unmount();
+  } finally {
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: prevSubProduct });
+    });
+  }
+});
+
+test("ManualConditionsPanel renders MPC Sentinel-1 RTC polarization, orbit, track (without frame), and platform controls", () => {
+  const orbitClicks: string[] = [];
+  const prevSubProduct = getWorkbenchToolOptions().openGeodataSubProduct;
+  const prevPlatform = getWorkbenchToolOptions().mpcS1RtcPlatform;
+  try {
+    act(() => {
+      updateWorkbenchToolOptions({ openGeodataSubProduct: "", mpcS1RtcPlatform: "ALL" });
+    });
+    const view = render(
+      <ManualConditionsPanel
+        {...createBaseProps({
+          activeResourceId: "science.mpc.sentinel-1-rtc.v1",
+          availableSources: [],
+          orbitDirection: "all",
+          onOrbitDirectionChange: (val) => orbitClicks.push(val),
+        })}
+      />,
+    );
+    assert.ok(view.queryByTestId("mpc-s1-rtc-panel") !== null);
+    assert.ok(view.queryByLabelText("MPC Sentinel-1 RTC 极化图层") !== null);
+    assert.ok(view.queryByLabelText("Sentinel-1 卫星平台") !== null);
+    const orbitGroup = view.getByTestId("mpc-s1-rtc-orbit-group");
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Ascending" }));
+    fireEvent.click(within(orbitGroup).getByRole("button", { name: "Descending" }));
+    assert.deepStrictEqual(orbitClicks, ["ascending", "descending"]);
+    assert.ok(view.queryByTestId("derived-sar-track-input") !== null);
+    assert.ok(view.queryByTestId("derived-sar-frame-input") === null);
+    view.unmount();
+  } finally {
+    act(() => {
+      updateWorkbenchToolOptions({
+        openGeodataSubProduct: prevSubProduct,
+        mpcS1RtcPlatform: prevPlatform,
+      });
+    });
+  }
+});
+
+test("ManualConditionsPanel renders GEM Global Active Faults controls and updates options", () => {
+  const prevSlipType = getWorkbenchToolOptions().gemSlipType;
+  const prevMinRate = getWorkbenchToolOptions().gemMinSlipRate;
+  const prevQuery = getWorkbenchToolOptions().gemFaultQuery;
+  try {
+    act(() => {
+      updateWorkbenchToolOptions({
+        gemSlipType: "ALL",
+        gemMinSlipRate: "",
+        gemFaultQuery: "",
+      });
+    });
+    const view = render(
+      <ManualConditionsPanel
+        {...createBaseProps({
+          activeResourceId: "geodesy.gem.active-faults.v1",
+          availableSources: [],
+        })}
+      />,
+    );
+    assert.ok(view.queryByTestId("gem-active-faults-panel") !== null);
+    assert.ok(view.queryByLabelText("GEM 活动断层滑动类型") !== null);
+    const rateInput = view.getByTestId("gem-fault-min-rate-input") as HTMLInputElement;
+    fireEvent.change(rateInput, { target: { value: "2.5" } });
+    assert.strictEqual(getWorkbenchToolOptions().gemMinSlipRate, "2.5");
+    const qInput = view.getByTestId("gem-fault-query-input") as HTMLInputElement;
+    fireEvent.change(qInput, { target: { value: "HimaTibetMap" } });
+    assert.strictEqual(getWorkbenchToolOptions().gemFaultQuery, "HimaTibetMap");
+    view.unmount();
+  } finally {
+    act(() => {
+      updateWorkbenchToolOptions({
+        gemSlipType: prevSlipType,
+        gemMinSlipRate: prevMinRate,
+        gemFaultQuery: prevQuery,
+      });
+    });
+  }
 });

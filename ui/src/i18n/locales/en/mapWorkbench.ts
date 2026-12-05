@@ -458,6 +458,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     authHintDlrEnmap: " · Public catalog search only (original archives protected by DLR EOC CAS; download at https://eoweb.dlr.de)",
     authHintNisarOrbit: " · Click row download to fetch .xml orbit ephemeris (NASA Earthdata account required)",
     authHintCdsePod: " · Click row download to fetch precise orbit files (CDSE account required)",
+    authHintBhoonidhiScience: " · Click row download to fetch ISRO Bhoonidhi archive (Bhoonidhi account required)",
     authHintUsgsDeclass: " · Free downloads directly via USGS M2M; Paid requires a scan order on EarthExplorer",
     usgsDeclassOrderNotice: "Historical frame {id} is Paid (not digitized yet). Submit a scan order on EarthExplorer ({url}).",
     usgsDeclassSkippedOrderCount: "Skipped {skipped} Paid frame(s) requiring a scan order on EarthExplorer.",

@@ -745,6 +745,32 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       filters: ["AOI 内観測局検索", "期間一致率", "LOS 投影"],
     },
   },
+  "geodesy.gem.active-faults.v1": {
+    en: {
+      name: "GEM Global Active Faults Database (GAF-DB)",
+      subtitle: "13,600+ Harmonized Active Fault Traces & Slip Rates · GeoJSON · CC BY-SA 4.0 · Free",
+      band: "Active Tectonic Reference Vectors",
+      era: "Quaternary / Holocene Faults",
+      satellites: "GEM GAF-DB Harmonized",
+      timeRange: "Static tectonic layer (non-temporal)",
+      accountText: "No account required",
+      description:
+        "GEM Foundation harmonized Global Active Faults Database (GAF-DB) delivering standardized GeoJSON LineString fault traces, kinematics (slip_type), slip rates, dip/rake, and source catalogs under CC BY-SA 4.0 for joint interpretation with seismicity, GNSS, and InSAR.",
+      filters: ["AOI Spatial Intersection", "Slip Type (Reverse/Normal/Strike-Slip)", "Min Slip Rate (mm/yr)"],
+    },
+    ja: {
+      name: "GEM 全世界活断層データベース (GAF-DB)",
+      subtitle: "13,600+ 活断層トレース・すべり速度 · GeoJSON · CC BY-SA 4.0 · アカウント不要",
+      band: "活構造参照ベクター",
+      era: "第四紀・完新世活断層",
+      satellites: "GEM GAF-DB Harmonized",
+      timeRange: "静的テクトニクス参照層",
+      accountText: "アカウント不要",
+      description:
+        "GEM 財団が統合公開する全世界活断層データベース (GAF-DB)。標準化 GeoJSON (LineString)、断層型、すべり速度、傾斜角・レイク角を CC BY-SA 4.0 で提供し、地震・GNSS・InSAR 解析の参照に最適です。",
+      filters: ["AOI 空間交差", "断層型 (逆/正/横ずれ等)", "最小すべり速度 (mm/yr)"],
+    },
+  },
   "atmospheric.gacos.ztd.v1": {
     en: {
       name: "GACOS Atmospheric Delay Correction",
@@ -1551,6 +1577,252 @@ export const CATALOG_ITEM_TRANSLATIONS: Record<
       usageNotes: [
         "Free バッジのシーンはそのまま高解像度アーカイブを取得できます。Paid は USGS EarthExplorer でのスキャン注文が必要です。",
         "初期のフィルムスキャン原画像は精密な幾何補正座標を持たない場合が多いため、現代データと厳密に重ねる際は地上基準点 (GCP) による位置合わせを行ってください。",
+      ],
+    },
+  },
+  "science.isro.eos04.mrs-l2b.v1": {
+    en: {
+      name: "EOS-04 MRS L2B Radar Backscatter (ARD)",
+      subtitle: "C-band Terrain-Normalized NRB · Local Incidence & Layover/Shadow Mask · Bhoonidhi",
+      band: "C-Band (5.4 GHz · MRS L2B ARD)",
+      era: "2022–Present",
+      provider: "Bhoonidhi",
+      satellites: "EOS-04 (RISAT-1A)",
+      timeRange: "2022–Present",
+      accountText: "Bhoonidhi (Integrated)",
+      description:
+        "ISRO EOS-04 (RISAT-1A) Medium Resolution ScanSAR L2B Terrain-Normalized Radar Backscatter (EOS-04_SAR-MRS_L2B) ARD with local incidence angle and official layover/shadow mask layers for flood/change previews and validating mountain SAR visibility.",
+      filters: [
+        "Orbit Direction (Node)",
+        "Polarization",
+        "Look Direction",
+      ],
+      usageNotes: [
+        "This L2B ARD product delivers terrain-normalized backscatter amplitude and visibility masks; it is NOT an InSAR SLC phase input (Bhoonidhi public API does not list EOS-04 SLC).",
+        "Packages include terrain-normalized backscatter, local incidence angle, and layover/shadow masks suitable for cross-checking terrain visibility.",
+      ],
+    },
+    ja: {
+      name: "EOS-04 MRS L2B 地形正規化後方散乱 (ARD)",
+      subtitle: "Cバンド NRB · 局所入射角・レイオーバー／シャドウマスク · Bhoonidhi",
+      band: "Cバンド (5.4 GHz · MRS L2B ARD)",
+      era: "2022–現在",
+      provider: "Bhoonidhi",
+      satellites: "EOS-04 (RISAT-1A)",
+      timeRange: "2022年〜現在",
+      accountText: "Bhoonidhi (接続済み)",
+      description:
+        "ISRO EOS-04 (RISAT-1A) 中分解能 ScanSAR L2B 地形正規化後方散乱 (EOS-04_SAR-MRS_L2B) ARD データ。局所入射角および公式レイオーバー／シャドウマスクを含み、洪水・地表変化プレビューや山地 SAR 可視性判定の検証に適しています。",
+      filters: [
+        "軌道方向 (Node)",
+        "偏波 (Polarization)",
+        "観測方向 (Look Direction)",
+      ],
+      usageNotes: [
+        "本 L2B ARD は後方散乱強度とマスク製品であり、InSAR 位相入力用の SLC データではありません（Bhoonidhi 公開 API に EOS-04 SLC は未掲載です）。",
+        "局所入射角と公式レイオーバー／シャドウマスクが含まれており、山地地形歪み領域の検証に活用できます。",
+      ],
+    },
+  },
+  "science.isro.resourcesat.liss4.v1": {
+    en: {
+      name: "ResourceSat-2/2A LISS-4 Multispectral (5.8 m)",
+      subtitle: "~5.8 m Multispectral L2 · Finer than Sentinel-2 10 m · Bhoonidhi",
+      band: "Green / Red / NIR 3-Band (~5.8 m)",
+      era: "2011–Present",
+      provider: "Bhoonidhi",
+      satellites: "ResourceSat-2 · ResourceSat-2A",
+      timeRange: "2011–Present",
+      accountText: "Bhoonidhi (Integrated)",
+      description:
+        "ISRO ResourceSat-2 and ResourceSat-2A LISS-4 multispectral L2 imagery (MX70) at ~5.8 m spatial resolution, finer than Sentinel-2 10 m bands for detailed optical views across India and nearby regions.",
+      filters: [
+        "Satellite Platform (ResourceSat-2A / ResourceSat-2)",
+        "Spatial Extent & Date Range",
+      ],
+    },
+    ja: {
+      name: "ResourceSat-2/2A LISS-4 高精細マルチスペクトル (5.8 m)",
+      subtitle: "約 5.8 m マルチスペクトル L2 · Sentinel-2 (10 m) より高精細 · Bhoonidhi",
+      band: "緑 / 赤 / 近赤外 3バンド (約 5.8 m)",
+      era: "2011–現在",
+      provider: "Bhoonidhi",
+      satellites: "ResourceSat-2 · ResourceSat-2A",
+      timeRange: "2011年〜現在",
+      accountText: "Bhoonidhi (接続済み)",
+      description:
+        "ISRO ResourceSat-2 / 2A 搭載 LISS-4 マルチスペクトル L2 画像 (MX70)。約 5.8 m の空間分解能により Sentinel-2 の 10 m バンドより細かく、インド周辺の光学詳細補完に適しています。",
+      filters: [
+        "衛星プラットフォーム (ResourceSat-2A / ResourceSat-2)",
+        "空間範囲・期間",
+      ],
+    },
+  },
+  "science.isro.irs1a.liss.v1": {
+    en: {
+      name: "IRS-1A Historical Ortho Archive (LISS-1/2)",
+      subtitle: "1988–1996 Historical Orthorectified Archive · Bhoonidhi",
+      band: "VNIR 4-Band (LISS-1 / LISS-2 L2)",
+      era: "1988–1996",
+      provider: "Bhoonidhi",
+      satellites: "IRS-1A (LISS-1 / LISS-2)",
+      timeRange: "1988–1996",
+      accountText: "Bhoonidhi (Integrated)",
+      description:
+        "Historical L2 orthorectified multispectral archive from India's first operational remote sensing mission IRS-1A (LISS-2 ~36.25 m, LISS-1 ~72.5 m), open from 1988 for long-term historical change studies.",
+      filters: [
+        "Sensor (LISS-2 / LISS-1)",
+        "Historical Window (1988–1996)",
+      ],
+      usageNotes: [
+        "IRS-1A operated from 1988 to 1996. Keep search windows within 1 year and avoid rapid repeated searches (Bhoonidhi limits search to 2 requests/minute).",
+      ],
+    },
+    ja: {
+      name: "IRS-1A 履歴オルソ光学アーカイブ (LISS-1/2)",
+      subtitle: "1988–1996 履歴オルソ画像アーカイブ · Bhoonidhi",
+      band: "可視・近赤外 4バンド (LISS-1 / LISS-2 L2)",
+      era: "1988–1996",
+      provider: "Bhoonidhi",
+      satellites: "IRS-1A (LISS-1 / LISS-2)",
+      timeRange: "1988年〜1996年",
+      accountText: "Bhoonidhi (接続済み)",
+      description:
+        "インド初の実用リモートセンシング衛星 IRS-1A の公開 L2 オルソアーカイブ（LISS-2 約 36.25 m / LISS-1 約 72.5 m）。1988年以降の長期地表変化事例に活用できます。",
+      filters: [
+        "センサー (LISS-2 / LISS-1)",
+        "対象履歴期間 (1988–1996)",
+      ],
+      usageNotes: [
+        "IRS-1A の運用期間は 1988–1996年です。Bhoonidhi の検索レート制限（毎分 2 回）を回避するため、1 年以内の検索期間を推奨します。",
+      ],
+    },
+  },
+  "science.isro.eos04.sm.v1": {
+    en: {
+      name: "EOS-04 500 m Regional Soil Moisture",
+      subtitle: "500 m Surface Soil Moisture · Regional Hydrological Context · Bhoonidhi",
+      band: "C-Band Active-Passive Retrieval (500 m)",
+      era: "2022–Present",
+      provider: "Bhoonidhi",
+      satellites: "EOS-04 (RISAT-1A)",
+      timeRange: "2022–Present",
+      accountText: "Bhoonidhi (Integrated)",
+      description:
+        "Operational 500 m surface soil moisture thematic product from ISRO EOS-04 SAR-MRS (EOS-04_SAR-MRS_SM), designed for regional hydrological background analysis.",
+      filters: [
+        "Spatial Extent & Date Range",
+      ],
+      usageNotes: [
+        "At 500 m spatial resolution, this thematic layer provides regional hydrological context and is NOT suitable as a direct water-content measurement for individual landslides.",
+      ],
+    },
+    ja: {
+      name: "EOS-04 500 m 広域土壌水分プロダクト",
+      subtitle: "500 m 表層土壌水分 · 広域水文背景 · Bhoonidhi",
+      band: "Cバンド 能動・受動統合推定 (500 m)",
+      era: "2022–現在",
+      provider: "Bhoonidhi",
+      satellites: "EOS-04 (RISAT-1A)",
+      timeRange: "2022年〜現在",
+      accountText: "Bhoonidhi (接続済み)",
+      description:
+        "ISRO EOS-04 SAR-MRS による 500 m 分解能の定常表層土壌水分主題データ (EOS-04_SAR-MRS_SM)。広域水文背景の把握に適しています。",
+      filters: [
+        "空間範囲・期間",
+      ],
+      usageNotes: [
+        "空間分解能 500 m のため広域水文背景向けであり、単体地すべりの含水量観測には適しません。",
+      ],
+    },
+  },
+  "science.opera.rtc-s1.v1": {
+    en: {
+      name: "NASA OPERA RTC-S1 Backscatter & Static Layers (COG)",
+      subtitle: "C-Band 30 m Gamma0 NRB · Per-Layer COG & Static Geometry Masks · ASF / Earthdata",
+      band: "C-Band (5.405 GHz · Gamma0 Radiometric Terrain Corrected)",
+      era: "2016–Present",
+      provider: "ASF / Earthdata",
+      satellites: "S1A · S1B · S1C (OPERA L2 RTC-S1)",
+      timeRange: "2016–Present",
+      accountText: "Earthdata (Integrated)",
+      description:
+        "NASA JPL OPERA L2 Radiometric Terrain-Corrected (30 m Gamma0) Sentinel-1 Cloud-Optimized GeoTIFFs (VV, VH, HH, HV, layover/shadow mask) paired with static geometry and area-normalization layers (local/ellipsoid incidence angle, number of looks, ANF) for direct per-layer COG delivery.",
+      filters: [
+        "COG Layer (VV / VH / HH / HV / Mask / Static)",
+        "Orbit Direction (Asc / Desc)",
+        "Track / Burst ID",
+      ],
+      usageNotes: [
+        "Delivers geocoded Gamma0 backscatter intensity and static terrain layers as standalone COGs; does NOT contain InSAR complex phase (use CSLC-S1 / DISP-S1 for phase or displacement).",
+        "Static geometry/ANF layers are baseline reference datasets whose CMR lookup intentionally ignores the date range filter.",
+      ],
+    },
+    ja: {
+      name: "NASA OPERA RTC-S1 放射地形補正 SAR (COG)",
+      subtitle: "Cバンド 30 m Gamma0 NRB · レイヤー別 COG・静的幾何マスク · ASF / Earthdata",
+      band: "Cバンド (5.405 GHz · Gamma0 放射地形補正)",
+      era: "2016–現在",
+      provider: "ASF / Earthdata",
+      satellites: "S1A · S1B · S1C (OPERA L2 RTC-S1)",
+      timeRange: "2016年〜現在",
+      accountText: "Earthdata (接続済み)",
+      description:
+        "NASA JPL OPERA が提供する Sentinel-1 30 m 放射地形補正（Gamma0 NRB）クラウド最適化 GeoTIFF (VV・VH・HH・HV・マスク) および静的幾何・面積正規化レイヤー（局所入射角・楕円体入射角・ルック数・ANF）をレイヤー単位で直接取得できます。",
+      filters: [
+        "COG レイヤー (VV / VH / HH / HV / Mask / 静的層)",
+        "軌道方向 (Asc / Desc)",
+        "Track / Burst ID",
+      ],
+      usageNotes: [
+        "本データはジオリファレンス済み Gamma0 後方散乱および静的マスク COG であり、InSAR 複素位相情報は含みません（位相・変位解析には CSLC-S1 / DISP-S1 をご利用ください）。",
+        "静的幾何・ANF レイヤーは基準プロダクトのため、検索時に期間指定を自動的に省略します。",
+      ],
+    },
+  },
+  "science.mpc.sentinel-1-rtc.v1": {
+    en: {
+      name: "Sentinel-1 RTC Backscatter Radar (MPC COG)",
+      subtitle: "C-Band 10 m Gamma0 RTC · VV/VH/HH/HV Cloud-Native COG · Open AOI Crop",
+      band: "C-Band (5.405 GHz · 10 m Gamma0 Radiometric Terrain Corrected)",
+      era: "2014–Present",
+      provider: "Microsoft Planetary Computer",
+      satellites: "Sentinel-1A / 1B / 1C / 1D (IW GRD RTC)",
+      timeRange: "2014-10–Present",
+      accountText: "MPC Account-Free",
+      description:
+        "Microsoft Planetary Computer global 10 m Sentinel-1 Radiometric Terrain-Corrected (Gamma0 RTC) Cloud-Optimized GeoTIFFs (VV, VH, HH, HV) spanning Sentinel-1A/1B/1C/1D. Supports account-free STAC discovery, quicklook previews, and on-the-fly AOI COG cropping via built-in GDAL.",
+      filters: [
+        "Polarization Layer (VV / VH / HH / HV)",
+        "Orbit Direction (Asc / Desc)",
+        "Track Relative Orbit",
+        "Platform (S1A–S1D)",
+      ],
+      usageNotes: [
+        "Delivers geocoded 10 m Gamma0 backscatter intensity COGs without InSAR complex phase (use Sentinel-1 SLC / OPERA CSLC-S1 / DISP-S1 for interferometric phase).",
+        "Supports on-demand AOI COG cropping via built-in GDAL (typically a few MB) as well as full single-polarization scene downloads (~1.5–1.9 GB).",
+      ],
+    },
+    ja: {
+      name: "Sentinel-1 RTC 放射地形補正 SAR (MPC COG)",
+      subtitle: "Cバンド 10 m Gamma0 RTC · VV/VH/HH/HV COG · アカウント不要 AOI 切り抜き",
+      band: "Cバンド (5.405 GHz · 10 m Gamma0 放射地形補正)",
+      era: "2014–現在",
+      provider: "Microsoft Planetary Computer",
+      satellites: "Sentinel-1A / 1B / 1C / 1D (IW GRD RTC)",
+      timeRange: "2014-10〜現在",
+      accountText: "MPC 認証不要",
+      description:
+        "Microsoft Planetary Computer が提供する Sentinel-1 10 m 放射地形補正（Gamma0 RTC）クラウド最適化 GeoTIFF (VV・VH・HH・HV、Sentinel-1A/1B/1C/1D 対応)。アカウント登録なしで検索・プレビューでき、内蔵 GDAL による AOI 部分切り抜き取得に対応します。",
+      filters: [
+        "偏波レイヤー (VV / VH / HH / HV)",
+        "軌道方向 (Asc / Desc)",
+        "相対軌道番号 (Track)",
+        "衛星プラットフォーム (S1A–S1D)",
+      ],
+      usageNotes: [
+        "本データはジオリファレンス済み 10 m Gamma0 後方散乱強度 COG であり、InSAR 複素位相情報は含みません（干渉・変位解析には Sentinel-1 SLC / OPERA CSLC-S1 / DISP-S1 をご利用ください）。",
+        "内蔵 GDAL による AOI 切り抜き配信（通常数 MB）と、単一偏波フルシーン取得（約 1.5–1.9 GB）の双方に対応します。",
       ],
     },
   },

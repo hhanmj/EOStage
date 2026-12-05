@@ -3516,6 +3516,13 @@ fn is_allowlisted_open_geodata_agent_dataset(dataset: &str) -> bool {
             | "esri_wayback_scan_start"
             | "esri_wayback_scan_status"
             | "esri_wayback_scan_cancel"
+            | "bhoonidhi_eos04_mrs_l2b"
+            | "bhoonidhi_resourcesat_liss4"
+            | "bhoonidhi_irs1a_liss"
+            | "bhoonidhi_eos04_sm"
+            | "opera_rtc_s1"
+            | "mpc_s1_rtc"
+            | "gem_active_faults"
     )
 }
 
@@ -3703,6 +3710,13 @@ fn is_supported_open_geodata_dataset(ds_lc: &str) -> bool {
             | "gee_tiles"
             | "gee_tile_fetcher"
             | "bhoonidhi_sband_products"
+            | "bhoonidhi_eos04_mrs_l2b"
+            | "bhoonidhi_resourcesat_liss4"
+            | "bhoonidhi_irs1a_liss"
+            | "bhoonidhi_eos04_sm"
+            | "opera_rtc_s1"
+            | "mpc_s1_rtc"
+            | "gem_active_faults"
             | "nisar_hdf5_subset"
             | "scan_local_slc_dates"
             | "whu_clcd"
@@ -3934,10 +3948,16 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                     | "whu_clcd"
                     | "tum_eot20"
                     | "gebco_2026"
-                    | "noaa_etopo_2022" => {
+                    | "noaa_etopo_2022"
+                    | "bhoonidhi_eos04_mrs_l2b"
+                    | "bhoonidhi_resourcesat_liss4"
+                    | "bhoonidhi_irs1a_liss"
+                    | "bhoonidhi_eos04_sm"
+                    | "opera_rtc_s1"
+                    | "gem_active_faults" => {
                         matches!(tool_name.as_str(), "search" | "preview" | "download")
                     }
-                    "aws_sentinel1_grd" | "sentinel1_grd_aws" => {
+                    "aws_sentinel1_grd" | "sentinel1_grd_aws" | "mpc_s1_rtc" => {
                         matches!(
                             tool_name.as_str(),
                             "search" | "preview" | "download" | "crop" | "full"
@@ -4263,6 +4283,75 @@ fn validate_extension_tool_args_before_approval(tool_id: &str, args: &Value) -> 
                         "code": "ARIA_S1_GUNW_FRAME_UNSUPPORTED",
                         "error": "ARIA_S1_GUNW_FRAME_UNSUPPORTED: ARIA S1 GUNW 仅支持 Track 筛选",
                     }));
+                }
+            } else if ds_lc == "gem_active_faults" {
+                for tok in kw_raw.split('|').map(str::trim).filter(|t| !t.is_empty()) {
+                    let low = tok.to_ascii_lowercase();
+                    if low == "search" || low == "preview" || low == "download" {
+                        continue;
+                    }
+                    if let Some(val) = low.strip_prefix("min_slip_rate:") {
+                        let Ok(num) = val.trim().parse::<f64>() else {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_SLIP_RATE",
+                                "error": format!("GEM min_slip_rate 无效: {tok}"),
+                            }));
+                        };
+                        if !num.is_finite() || !(0.0..=500.0).contains(&num) {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_SLIP_RATE",
+                                "error": format!("GEM min_slip_rate 越界: {tok}"),
+                            }));
+                        }
+                    } else if let Some(val) = low.strip_prefix("slip_type:") {
+                        let v = val.trim();
+                        if v.is_empty() || v.contains("..") {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_SLIP_TYPE",
+                                "error": format!("GEM slip_type 无效: {tok}"),
+                            }));
+                        }
+                    } else if let Some(val) = low.strip_prefix("limit:") {
+                        let Ok(num) = val.trim().parse::<usize>() else {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_LIMIT",
+                                "error": format!("GEM limit 无效: {tok}"),
+                            }));
+                        };
+                        if num == 0 || num > 500 {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_LIMIT",
+                                "error": format!("GEM limit 越界: {tok}"),
+                            }));
+                        }
+                    } else if low.starts_with("q:") || low.starts_with("catalog:") {
+                        let (_, val) = tok.split_once(':').unwrap_or(("", ""));
+                        if val.trim().is_empty() {
+                            return Some(json!({
+                                "ok": false,
+                                "tool_id": tool_id,
+                                "code": "GEM_ACTIVE_FAULTS_INVALID_FILTER",
+                                "error": format!("GEM 筛选条件为空: {tok}"),
+                            }));
+                        }
+                    } else {
+                        return Some(json!({
+                            "ok": false,
+                            "tool_id": tool_id,
+                            "code": "GEM_ACTIVE_FAULTS_INVALID_FILTER",
+                            "error": format!("GEM 不支持的关键词: {tok}"),
+                        }));
+                    }
                 }
             }
             None
@@ -14174,5 +14263,152 @@ mod tests {
         assert!(spoofed_other_tool
             .get("_resolved_host_input_path")
             .is_none());
+
+        for ds in [
+            "bhoonidhi_eos04_mrs_l2b",
+            "bhoonidhi_resourcesat_liss4",
+            "bhoonidhi_irs1a_liss",
+            "bhoonidhi_eos04_sm",
+            "opera_rtc_s1",
+        ] {
+            assert!(
+                !open_geodata_query_has_side_effect(&json!({
+                    "dataset": ds,
+                    "tool_name": "search",
+                    "bbox": [76.0, 28.0, 77.0, 29.0],
+                    "start_date": "1989-01-01",
+                    "end_date": "1989-12-31"
+                })),
+                "{ds} read-only search must not require confirm gate"
+            );
+            assert!(
+                open_geodata_query_has_side_effect(&json!({
+                    "dataset": ds,
+                    "tool_name": "download",
+                    "bbox": [76.0, 28.0, 77.0, 29.0]
+                })),
+                "{ds} download must require approval gate"
+            );
+            assert!(
+                open_geodata_query_has_side_effect(&json!({
+                    "dataset": ds,
+                    "output_path": "/tmp/out"
+                })),
+                "{ds} output_path must require approval gate"
+            );
+            assert!(
+                open_geodata_query_has_side_effect(&json!({
+                    "dataset": ds,
+                    "keyword": "1989-01-01..1989-12-31|download"
+                })),
+                "{ds} keyword download must require approval gate"
+            );
+            let crop_rej = validate_extension_tool_args_before_approval(
+                "open_geodata_query",
+                &json!({
+                    "dataset": ds,
+                    "tool_name": "crop",
+                    "bbox": [76.0, 28.0, 77.0, 29.0]
+                }),
+            );
+            assert!(
+                crop_rej.is_some(),
+                "{ds} crop must be rejected pre-approval"
+            );
+        }
+
+        // mpc_s1_rtc supports read-only search + gated download/crop/full, rejecting unsupported subset
+        assert!(!open_geodata_query_has_side_effect(&json!({
+            "dataset": "mpc_s1_rtc",
+            "tool_name": "search",
+            "bbox": [-122.5, 37.4, -121.9, 37.9],
+            "keyword": "pol:VV|search"
+        })));
+        for side_fx_tool in ["download", "crop", "full"] {
+            assert!(
+                open_geodata_query_has_side_effect(&json!({
+                    "dataset": "mpc_s1_rtc",
+                    "tool_name": side_fx_tool,
+                    "bbox": [-122.5, 37.4, -121.9, 37.9]
+                })),
+                "mpc_s1_rtc {side_fx_tool} must require approval gate"
+            );
+            assert!(
+                validate_extension_tool_args_before_approval(
+                    "open_geodata_query",
+                    &json!({
+                        "dataset": "mpc_s1_rtc",
+                        "tool_name": side_fx_tool,
+                        "bbox": [-122.5, 37.4, -121.9, 37.9]
+                    }),
+                )
+                .is_none(),
+                "mpc_s1_rtc {side_fx_tool} must pass pre-approval allowlist"
+            );
+        }
+        assert!(
+            validate_extension_tool_args_before_approval(
+                "open_geodata_query",
+                &json!({
+                    "dataset": "mpc_s1_rtc",
+                    "tool_name": "subset",
+                    "bbox": [-122.5, 37.4, -121.9, 37.9]
+                }),
+            )
+            .is_some(),
+            "mpc_s1_rtc subset must be rejected pre-approval"
+        );
+
+        // gem_active_faults supports read-only search/preview & gated download, rejecting crop/bad filters pre-approval
+        assert!(!open_geodata_query_has_side_effect(&json!({
+            "dataset": "gem_active_faults",
+            "tool_name": "search",
+            "bbox": [101.0, 29.0, 104.0, 32.0],
+            "keyword": "slip_type:Reverse|search"
+        })));
+        assert!(open_geodata_query_has_side_effect(&json!({
+            "dataset": "gem_active_faults",
+            "tool_name": "download",
+            "bbox": [101.0, 29.0, 104.0, 32.0]
+        })));
+        assert!(open_geodata_query_has_side_effect(&json!({
+            "dataset": "gem_active_faults",
+            "output_path": "/tmp/faults"
+        })));
+        assert!(validate_extension_tool_args_before_approval(
+            "open_geodata_query",
+            &json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "slip_type:Reverse|min_slip_rate:2.5"
+            }),
+        )
+        .is_none());
+        for bad_gem in [
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "crop",
+                "bbox": [101.0, 29.0, 104.0, 32.0]
+            }),
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "min_slip_rate:999"
+            }),
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "search",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "crop|download"
+            }),
+        ] {
+            assert!(
+                validate_extension_tool_args_before_approval("open_geodata_query", &bad_gem)
+                    .is_some(),
+                "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
+            );
+        }
     }
 }

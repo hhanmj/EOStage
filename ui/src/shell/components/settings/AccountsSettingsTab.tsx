@@ -115,12 +115,12 @@ const PROVIDER_CHANNEL_COVERAGE: Record<string, { count: number; summary: string
     summary: "Sentinel-2 (L2A / L1C)、Sentinel-3 多载荷与 Copernicus POD 轨道官方直连",
   },
   earthdata: {
-    count: 12,
-    summary: "Sentinel-1 全系列（含 SLC Burst）、NISAR L（9 级产品）、OPERA DISP、ARIA GUNW、ALOS-1/2、SEASAT、ASTER/NISAR DEM、IGS GIM",
+    count: 13,
+    summary: "Sentinel-1 全系列（含 SLC Burst）、NISAR L（9 级产品）、OPERA DISP / RTC-S1、ARIA GUNW、ALOS-1/2、SEASAT、ASTER/NISAR DEM、IGS GIM",
   },
   bhoonidhi: {
-    count: 1,
-    summary: "NISAR S-Band 全系列 8 级产品 印度航天局官方归档",
+    count: 5,
+    summary: "NISAR S-Band（8 级）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学",
   },
   usgs_m2m: {
     count: 1,
@@ -139,8 +139,8 @@ const PROVIDER_CHANNEL_COVERAGE: Record<string, { count: number; summary: string
     summary: "公共 STAC 与 13 个云端数据集免账号检索 · 官方裁剪下载需配置 Project ID 与凭据",
   },
   mpc: {
-    count: 7,
-    summary: "HLS L30/S30、ESA WorldCover、JRC 地表水体、ALOS 镶嵌、MODIS NDVI、Sentinel-5P（另供 S2/Landsat 免密备用）",
+    count: 8,
+    summary: "HLS L30/S30、Sentinel-1 RTC、ESA WorldCover、JRC 地表水体、ALOS 镶嵌、MODIS NDVI、Sentinel-5P（另供 S2/Landsat 免密备用）",
   },
 };
 
@@ -234,6 +234,13 @@ export const OPEN_DIRECT_EXTRA_SOURCES: Array<{
     count: 1,
     url: "https://overturemaps.org/",
     detail: "Overture STAC 与 AWS S3 GeoParquet 全球建筑/道路/兴趣点按区直连",
+  },
+  {
+    id: "gem_active_faults",
+    name: "GEM 全球活动断层参考层 (GAF-DB)",
+    count: 1,
+    url: "https://github.com/GEMScienceTools/gem-global-active-faults",
+    detail: "GEM Foundation 协调全球 13,600+ 活动断层矢量与滑移速率 (CC BY-SA 4.0) 公开直连",
   },
 ];
 
@@ -1645,7 +1652,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         </div>
       </div>
 
-      {/* Section 2: 免登录开放数据源（统一展示 MPC 与 12 个国际开放科学公共直连渠道，并附官网链接） */}
+      {/* Section 2: 免登录开放数据源（统一展示 MPC 与 13 个国际开放科学公共直连渠道，并附官网链接） */}
       {(anonymousMetas.length > 0 || OPEN_DIRECT_EXTRA_SOURCES.length > 0) && (
         <div className="eo-settings-section">
           <div className="flex items-center justify-between gap-2 flex-wrap">

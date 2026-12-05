@@ -132,6 +132,7 @@ const CANONICAL_SHORT_NAMES: Record<string, string> = {
   "ionospheric.igs.gim.v1": "IGS / CODE 全球电离层延迟格网 (IONEX GIM)",
   "event.usgs.earthquake.v1": "USGS 全球地震事件目录与同震定位",
   "geodesy.ngl.gnss.v1": "NGL 全球 GNSS 基准站位移时间序列",
+  "geodesy.gem.active-faults.v1": "GEM 全球活动断层参考层 (GAF-DB)",
   "auxiliary.xyz-tiles.v1": "全球高清卫星与底图瓦片 (XYZ Tiles)",
   "science.esa.worldcover.v1": "ESA WorldCover 全球 10 米土地利用分类",
   "science.jrc.gsw.v1": "JRC 全球地表水体动态分布 (GSW)",
@@ -165,6 +166,12 @@ const CANONICAL_SHORT_NAMES: Record<string, string> = {
   "science.noaa.aws-weather.v1": "NOAA GFS / GOES 气象卫星 (AWS Open Data)",
   "science.overture.maps.v1": "Overture Maps 全球开源矢量 (AWS Open Data)",
   "science.usgs.declass.v1": "USGS 解密历史卫星档案（锁眼 CORONA / KH-7 / KH-9）",
+  "science.isro.eos04.mrs-l2b.v1": "EOS-04 MRS L2B 雷达归一化后向散射 (ARD)",
+  "science.isro.resourcesat.liss4.v1": "ResourceSat-2/2A LISS-4 高分多光谱 (5.8 m)",
+  "science.isro.irs1a.liss.v1": "IRS-1A 历史光学正射档案 (1988–1996)",
+  "science.isro.eos04.sm.v1": "EOS-04 500 m 区域土壤湿度专题",
+  "science.opera.rtc-s1.v1": "NASA OPERA RTC-S1 雷达地形校正 (COG)",
+  "science.mpc.sentinel-1-rtc.v1": "MPC Sentinel-1 RTC 雷达地形校正 (COG)",
 };
 
 /**

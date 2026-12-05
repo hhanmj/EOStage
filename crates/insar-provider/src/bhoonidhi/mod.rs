@@ -128,6 +128,69 @@ pub fn lookup_bhoonidhi_sband_product(
         .find(|entry| entry.product_type == normalized || entry.collection_id == normalized)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BhoonidhiDatasetDescriptor {
+    pub dataset_id: &'static str,
+    pub resource_id: &'static str,
+    pub collections: &'static [&'static str],
+    pub supports_sar_filters: bool,
+    pub mission_window: Option<(&'static str, &'static str)>,
+}
+
+pub const BHOONIDHI_EOS04_MRS_L2B_COLLECTIONS: &[&str] = &["EOS-04_SAR-MRS_L2B"];
+pub const BHOONIDHI_RESOURCESAT_LISS4_COLLECTIONS: &[&str] = &[
+    "ResourceSat-2A_LISS4-MX70_L2",
+    "ResourceSat-2_LISS4-MX70_L2",
+];
+pub const BHOONIDHI_IRS1A_LISS_COLLECTIONS: &[&str] = &["IRS-1A_LISS-2_L2", "IRS-1A_LISS-1_L2"];
+pub const BHOONIDHI_EOS04_SM_COLLECTIONS: &[&str] = &["EOS-04_SAR-MRS_SM"];
+
+pub const BHOONIDHI_EXTENDED_DATASETS: &[BhoonidhiDatasetDescriptor] = &[
+    BhoonidhiDatasetDescriptor {
+        dataset_id: "bhoonidhi_eos04_mrs_l2b",
+        resource_id: "science.isro.eos04.mrs-l2b.v1",
+        collections: BHOONIDHI_EOS04_MRS_L2B_COLLECTIONS,
+        supports_sar_filters: true,
+        mission_window: None,
+    },
+    BhoonidhiDatasetDescriptor {
+        dataset_id: "bhoonidhi_resourcesat_liss4",
+        resource_id: "science.isro.resourcesat.liss4.v1",
+        collections: BHOONIDHI_RESOURCESAT_LISS4_COLLECTIONS,
+        supports_sar_filters: false,
+        mission_window: None,
+    },
+    BhoonidhiDatasetDescriptor {
+        dataset_id: "bhoonidhi_irs1a_liss",
+        resource_id: "science.isro.irs1a.liss.v1",
+        collections: BHOONIDHI_IRS1A_LISS_COLLECTIONS,
+        supports_sar_filters: false,
+        mission_window: Some(("1988-01-01", "1996-12-31")),
+    },
+    BhoonidhiDatasetDescriptor {
+        dataset_id: "bhoonidhi_eos04_sm",
+        resource_id: "science.isro.eos04.sm.v1",
+        collections: BHOONIDHI_EOS04_SM_COLLECTIONS,
+        supports_sar_filters: false,
+        mission_window: None,
+    },
+];
+
+pub fn lookup_bhoonidhi_extended_dataset(
+    dataset_id: &str,
+) -> Option<&'static BhoonidhiDatasetDescriptor> {
+    let norm = dataset_id.trim().to_ascii_lowercase();
+    BHOONIDHI_EXTENDED_DATASETS
+        .iter()
+        .find(|entry| entry.dataset_id == norm || entry.resource_id == norm)
+}
+
+pub fn is_allowed_bhoonidhi_collection_for_dataset(dataset_id: &str, collection: &str) -> bool {
+    let trimmed = collection.trim();
+    lookup_bhoonidhi_extended_dataset(dataset_id)
+        .is_some_and(|entry| entry.collections.contains(&trimmed))
+}
+
 fn error(code: &str, message: &str, reason: &str) -> insar_core::ContractError {
     insar_core::ContractError::new(
         code,

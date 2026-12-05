@@ -465,7 +465,7 @@ export const NATIVE_GEODATA_EXECUTION_TOOLS: readonly RegisteredAgentTool[] = [
     deterministic: false,
     requiresRuntime: ["EOStage 核心服务", "whitebox-cli (2.4.0)", "duckdb-cli (1.5.6 + spatial)"],
     paramFields: [
-      { name: "dataset", type: "string", required: true, description_zh: "数据集或算子：open_dem_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql" },
+      { name: "dataset", type: "string", required: true, description_zh: "数据集或算子：open_dem_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / mpc_s1_rtc / opera_rtc_s1 / gem_active_faults / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm" },
       { name: "bbox", type: "array", required: false, description_zh: "空间范围 [west, south, east, north]" },
       { name: "tool_name", type: "string", required: false, description_zh: "WhiteboxTools 算子名（如 Slope / BreachDepressions / D8FlowAccumulation）" },
       { name: "sql", type: "string", required: false, description_zh: "DuckDB Spatial SQL 查询语句" },

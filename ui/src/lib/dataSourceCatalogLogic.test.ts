@@ -362,6 +362,7 @@ test("dataSourceCatalogLogic test suite", async (suite) => {
       .sort();
     assert.deepStrictEqual(geodesyIds, [
       "event.usgs.earthquake.v1",
+      "geodesy.gem.active-faults.v1",
       "geodesy.ngl.gnss.v1",
     ]);
 
@@ -374,6 +375,7 @@ test("dataSourceCatalogLogic test suite", async (suite) => {
       "auxiliary.xyz-tiles.v1",
       "science.esa.worldcover.v1",
       "science.gebco.bathymetry-2026.v1",
+      "science.isro.eos04.sm.v1",
       "science.jrc.gsw.v1",
       "science.modis.ndvi.v1",
       "science.nasa.black-marble.v1",
@@ -392,6 +394,17 @@ test("dataSourceCatalogLogic test suite", async (suite) => {
     assert.strictEqual(opticalIds.includes("science.nasa.emit.l2a.v1"), true);
     assert.strictEqual(opticalIds.includes("science.dlr.enmap.l2a.v1"), false);
     assert.strictEqual(opticalIds.includes("science.usgs.declass.v1"), true);
+    assert.strictEqual(opticalIds.includes("science.isro.resourcesat.liss4.v1"), true);
+    assert.strictEqual(opticalIds.includes("science.isro.irs1a.liss.v1"), true);
+
+    const sarIds = filterCatalogItems(items, { category: "primary-sar" }).map(
+      (i) => i.resourceId
+    );
+    assert.strictEqual(sarIds.includes("science.isro.eos04.mrs-l2b.v1"), true);
+    assert.strictEqual(sarIds.includes("science.opera.rtc-s1.v1"), true);
+    assert.strictEqual(sarIds.includes("science.mpc.sentinel-1-rtc.v1"), true);
+    const mpcRtcItem = items.find((i) => i.resourceId === "science.mpc.sentinel-1-rtc.v1");
+    assert.strictEqual(mpcRtcItem?.supportsOnlineCropping, true);
 
     const declassItem = items.find((i) => i.resourceId === "science.usgs.declass.v1");
     assert.ok(declassItem);
