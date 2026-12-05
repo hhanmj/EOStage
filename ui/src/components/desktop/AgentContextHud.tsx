@@ -335,15 +335,27 @@ export function AgentContextHud({
   const resolvedModelBadge =
     modelLabel && modelLabel.trim().length > 0 ? modelLabel.trim() : t("agent.pulse.currentModelFallback");
 
-  const usedPctDisplay =
-    snap.currentContextTokens > 0 && snap.contextPct === 0
-      ? "<0.1%"
-      : `${animatedContextPct.toFixed(1)}%`;
+  const formatPulsePercent = (tokens: number, maxTokens: number, displayPct: number): string => {
+    if (!Number.isFinite(tokens) || tokens <= 0 || !Number.isFinite(maxTokens) || maxTokens <= 0) {
+      return "0.0%";
+    }
+    const rawPct = (tokens / maxTokens) * 100;
+    if (!Number.isFinite(rawPct) || rawPct < 0.1) {
+      return "0.0%";
+    }
+    return `${Math.min(100, displayPct).toFixed(1)}%`;
+  };
+
+  const usedPctDisplay = formatPulsePercent(
+    snap.currentContextTokens,
+    snap.maxContextTokens,
+    animatedContextPct
+  );
 
   const usedTokensDisplay =
     snap.currentContextTokens > 0
-      ? `~${formatCompactTokens(Math.round(animatedContextTokens))}`
-      : "~0";
+      ? formatCompactTokens(Math.round(animatedContextTokens))
+      : "0";
 
   // 四色分类进度条各段占最大上下文窗口的宽度百分比（五色科研语义令牌）
   const catList = [
@@ -709,13 +721,11 @@ export function AgentContextHud({
                       </span>
                       <span className="shrink-0 font-mono text-sp-text-secondary">
                         <strong className="font-semibold text-sp-text">
-                          ~{formatCompactTokens(cat.tokens)}
+                          {formatCompactTokens(cat.tokens)}
                         </strong>
                         <span className="mx-1 text-sp-text-muted">·</span>
                         <span>
-                          {cat.tokens > 0 && cat.pct === 0
-                            ? "<0.1%"
-                            : `${cat.pct.toFixed(1)}%`}
+                          {formatPulsePercent(cat.tokens, snap.maxContextTokens, cat.pct)}
                         </span>
                       </span>
                     </div>

@@ -13,6 +13,20 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::os::windows::ffi::OsStrExt;
 
 pub const SUPPORTED_GIS_DRIVERS: &[&str] = &["GTiff", "ENVI"];
+#[cfg(windows)]
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+/// Suppress console window creation on Windows for background CLI probes and workers.
+/// Never apply this to interactive desktop GUI launchers (`explorer`, `rundll32`, QGIS GUI).
+pub fn apply_no_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW_FLAG);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
 
 type ProjContext = *mut c_void;
 type ProjContextCreate = unsafe extern "C" fn() -> ProjContext;
@@ -762,6 +776,7 @@ impl SubprocessScratchBudget {
         scratch_dir: &Path,
     ) -> Result<SubprocessScratchOutcome, NativeGisError> {
         let _ = measure_directory_usage(scratch_dir)?;
+        apply_no_window(command);
         command
             .env("CPL_TMPDIR", scratch_dir)
             .env("TMPDIR", scratch_dir)
@@ -1053,6 +1068,41 @@ mod tests {
             .execute_command(&mut cmd, &scratch)
             .expect_err("scratch usage exceeding byte quota must fail closed");
         assert_eq!(err.code(), NativeGisErrorCode::GisEngineUnavailable);
+        let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn apply_no_window_allows_silent_command_execution_and_captures_stdout() {
+        let scratch = std::env::temp_dir().join(format!(
+            "insar-studio-gis-no-window-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).expect("scratch dir");
+
+        let budget = SubprocessScratchBudget {
+            max_scratch_bytes: 1024 * 1024,
+            max_scratch_files: 64,
+            timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(10),
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg("printf silent_ok");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg("echo silent_ok");
+            c
+        };
+        let outcome = budget
+            .execute_command(&mut cmd, &scratch)
+            .expect("silent subprocess must succeed and capture stdout");
+        assert_eq!(outcome.status_code, Some(0));
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("silent_ok"));
         let _ = fs::remove_dir_all(scratch);
     }
 }

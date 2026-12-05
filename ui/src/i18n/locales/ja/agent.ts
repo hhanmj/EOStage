@@ -633,7 +633,7 @@ export const agent: Messages["agent"] = {
     usedPctLabel: "使用率 {pct}",
     avgCacheHitLabel: "平均キャッシュ一致率",
     autoCompactThresholdLabel: "{tokens} ({pct}%) 自動圧縮しきい値",
-    remainingToCompact: "発動まで残り約 ~{tokens}",
+    remainingToCompact: "発動まで残り {tokens}",
   },
   modelPicker: {
     authKindOfficial: "公式",

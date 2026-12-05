@@ -4142,6 +4142,24 @@ pub async fn agent_stream_poll(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn agent_read_session_attachment(
+    window: tauri::WebviewWindow,
+    session_id: String,
+    attachment_id: String,
+) -> Result<insar_agent::session::SessionAttachmentData, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AgentHostState>()
+            .host()?
+            .read_session_attachment(&session_id, &attachment_id)
+            .map_err(agent_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 /// Desktop confirm card only: `snapshot` must equal the card the host showed.
 /// `output_dir` is a directory the user chose on a create_task card; the
 /// plan is rewritten to write there before it is approved.
@@ -8869,6 +8887,22 @@ pub fn dispatch_macos_cdp_command(
                 window.clone(),
                 arg_session_id,
                 arg_cursor,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "agent_read_session_attachment" => {
+            let arg_session_id: String = extract_cdp_arg(args, "session_id", "sessionId")?;
+            let arg_attachment_id: String = extract_cdp_arg(args, "attachment_id", "attachmentId")?;
+            match tauri::async_runtime::block_on(agent_read_session_attachment(
+                window.clone(),
+                arg_session_id,
+                arg_attachment_id,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

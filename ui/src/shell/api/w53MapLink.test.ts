@@ -38,25 +38,61 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
     assert.equal(stackKey({ relative_orbit: 69, frame: undefined }), null);
     assert.equal(stackKey({ relative_orbit: Number.NaN, frame: 100 }), null);
     assert.equal(stackKey({ relative_orbit: 69, frame: Number.POSITIVE_INFINITY }), null);
-    assert.equal(stackKey({ relative_orbit: 69, frame: 450 }), "69:450");
+    assert.equal(stackKey({ relative_orbit: 69, frame: 450 }), "SAR:SAR:ORBIT:69:F:450");
     assert.equal(
       stackKey({ orbit_direction: "ASCENDING", relative_orbit: 69, frame: 450 }),
-      "ASC:69:450",
+      "SAR:SAR:ASC:69:F:450",
     );
     assert.equal(
       stackKey({ orbit_direction: "DESCENDING", path: 142, burst_id: "071_151224_IW2" }),
-      "DESC:142:071_151224_IW2",
+      "SAR:SAR:DESC:142:B:071_151224_IW2",
     );
+    // Issue #2: 严禁再使用 LatSlot Lxxx 或空间 BBOX 伪同幅归组
     assert.equal(
       stackKey({
         orbit_direction: "ASC",
         track: 12,
         footprint_bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
       }),
-      "ASC:12:L318",
+      null,
+    );
+    assert.equal(
+      stackKey({
+        footprint_bbox: { west: 117.02, south: 31.58, east: 117.81, north: 32.19 },
+      }),
+      null,
+    );
+    // Frame 与同数值 Burst、以及 NISAR L/S 波段或不同 Look 方向必须严格隔离命名空间
+    assert.notEqual(
+      stackKey({ dataset: "sentinel1_slc", orbit_direction: "ASCENDING", relative_orbit: 84, frame: 100 }),
+      stackKey({ dataset: "sentinel1_burst", orbit_direction: "ASCENDING", relative_orbit: 84, burst_id: "100" }),
+    );
+    assert.notEqual(
+      stackKey({ dataset: "nisar_gslc", orbit_direction: "ASCENDING", relative_orbit: 42, frame: 10, band: "L" }),
+      stackKey({ dataset: "nisar_gslc", orbit_direction: "ASCENDING", relative_orbit: 42, frame: 10, band: "S" }),
+    );
+    assert.notEqual(
+      stackKey({ platform: "ALOS-2", orbit_direction: "ASCENDING", relative_orbit: 12, frame: 550, look_direction: "LEFT" }),
+      stackKey({ platform: "ALOS-2", orbit_direction: "ASCENDING", relative_orbit: 12, frame: 550, look_direction: "RIGHT" }),
+    );
+    assert.equal(
+      stackKey({
+        scene_id: "S1A_IW_SLC__1SDV_20240408T100132",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 69,
+        beam_mode: "IW",
+        native_metadata: { properties: { asf_frame: "450" } },
+      }),
+      stackKey({
+        scene_id: "S1D_IW_SLC__1SDV_20260408T100132",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 69,
+        beam_mode: "IW",
+        frame: 450,
+      }),
     );
 
-    // 光学 Sentinel-2 MGRS 图幅、Landsat WRS-2 Path/Row 与空间范围兜底归组
+    // 光学 Sentinel-2 MGRS 图幅、Landsat WRS-2 Path/Row 原生归组保持不变
     assert.equal(
       stackKey({
         file_name: "S2A_MSIL2A_20260726T030511_N0511_R075_T50RKU_20260726T061200.SAFE.zip",
@@ -82,10 +118,38 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       "121/038",
     );
     assert.equal(
+      describeSceneStack({
+        orbit_direction: "ASCENDING",
+        relative_orbit: 84,
+      }).groupLabel,
+      "Ascending (ASC) · Path 84 · 未确认同幅",
+    );
+    assert.equal(
+      describeSceneStack({
+        orbit_direction: "ASCENDING",
+        relative_orbit: 128,
+        frame: 84,
+      }).groupLabel,
+      "Ascending (ASC) · Path 128 · Frame 84",
+    );
+    // 携带 relative_orbit / path 的光学行（例如 GEE Sentinel-2）不能被 SAR 空单元分支提前短路
+    assert.equal(
       stackKey({
-        footprint_bbox: { west: 117.02, south: 31.58, east: 117.81, north: 32.19 },
+        scene_id: "S2C_MSIL2A_20260726T030511_N0511_R061_T48RVU_20260726T061200",
+        relative_orbit: 61,
+        path: 61,
+        frame: null,
       }),
-      "BBOX:117.0:31.6:117.8:32.2",
+      "MGRS:T48RVU",
+    );
+    assert.equal(
+      describeSceneStack({
+        scene_id: "S2C_MSIL2A_20260726T030511_N0511_R061_T48RVU_20260726T061200",
+        relative_orbit: 61,
+        path: 61,
+        frame: null,
+      }).groupLabel,
+      "MGRS 图幅 T48RVU",
     );
   });
 
@@ -119,7 +183,7 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
 
     const stacks = buildStacks(rows);
     assert.equal(stacks.size, 1, "只有成员数量 >= 2 的键才能存入 stacks");
-    assert.deepEqual(stacks.get("69:450"), ["scene-1", "scene-2"]);
+    assert.deepEqual(stacks.get("SAR:SAR:ORBIT:69:F:450"), ["scene-1", "scene-2"]);
 
     // stackFor
     assert.deepEqual(stackFor(rows, "scene-1"), ["scene-1", "scene-2"]);

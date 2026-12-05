@@ -15,41 +15,20 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
-    version: "2026.11.19",
-    date: "2026-11-19",
-    title: "结果清单统一、NISAR 双版本与任务核验增强",
+    version: "0.1.0-beta.1",
+    date: "2026-12-03",
+    title: "EOStage 首个 Beta 版本发布",
     highlights: [
-      "地图工作台与智能体共享「同幅归组」、整组全选与统一排序；点击地图多景气泡可直接定位展开对应结果。",
-      "NISAR L 波段支持区分官方「Validated」与「Provisional」发布版本（默认全选检索），并全面清理内部工程代号。",
-      "增强多轮会话与下载链路可靠性：旧会话工具结果向后兼容、断点续传大小校验与限流避让、细粒度连接诊断（超时/DNS/TLS/代理/流中断）。",
-      "任务中心计数按伴随折叠真实对齐，新增「成果与核验」视图独立展示已落盘目录与核验状态。",
-      "模型失败精简展示真实上游报错理由，确保后台下载独立运行，并支持一键「重试」（认证类异常可直达模型设置）。",
-      "支持主流平台浏览器 OAuth 授权登录并按需手动触发识别渠道模型，新增四色健康状态点（绿/红/灰/橙）。",
-    ],
-  },
-  {
-    version: "2026.11.18",
-    date: "2026-11-18",
-    title: "多平台账号门户与离线桌面巡检修复",
-    highlights: [
-      "完善各遥感数据源官方注册/认证入口与本地凭据安全存储。",
-      "统一左侧栏收起与展开动效，消除图标与文字闪烁问题。",
-      "增强 NISAR 与光学数据裁剪范围预估与错误提示可读性。",
-    ],
-  },
-  {
-    version: "2026.11.16",
-    date: "2026-11-16",
-    title: "智能体协同工作台与多数据源检索上线",
-    highlights: [
-      "支持同一会话跨 Sentinel-1、Sentinel-2、Landsat、NISAR 等多数据源并存检索与联合定位。",
-      "支持「思考中」折叠时间线与流式输出，支持运行中继续发送排队/引导消息。",
+      "地图工作台支持 Sentinel-1/2、Landsat、NISAR、DEM 等多源遥感影像检索、行政区边界定位与底图预览。",
+      "支持多数据源统一结果清单、同幅归组、筛选排序与断点续传下载管理。",
+      "内置智能体工作台支持多轮对话、思考时间线、研究区边界识别与独立会话空间隔离。",
+      "支持主流模型 API 与免 Key 浏览器授权登录，并支持本地共享组件检测与工作区路径自定义。",
     ],
   },
 ];
 
 export function getLatestReleaseVersion(): string {
-  return RELEASE_CHANGELOG_ENTRIES[0]?.version ?? "2026.11.19";
+  return RELEASE_CHANGELOG_ENTRIES[0]?.version ?? "0.1.0-beta.1";
 }
 
 function getDefaultStorage(): SimpleStorage | null {

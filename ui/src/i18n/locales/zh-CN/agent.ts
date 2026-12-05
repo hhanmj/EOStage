@@ -631,7 +631,7 @@ export const agent = {
     usedPctLabel: "已用 {pct}",
     avgCacheHitLabel: "平均缓存命中率",
     autoCompactThresholdLabel: "{tokens} ({pct}%) 自动压缩水位",
-    remainingToCompact: "距触发还剩 ~{tokens}",
+    remainingToCompact: "距触发还剩 {tokens}",
   },
   modelPicker: {
     authKindOfficial: "官方",

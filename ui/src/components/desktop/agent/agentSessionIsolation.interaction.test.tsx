@@ -15,6 +15,7 @@ import {
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
 import {
   clearAgentSessionWorkspaceCache,
+  extractSessionBatchesFromEvents,
   filterBatchCollectionByAoi,
   getAgentSessionWorkspaceState,
   peekAgentSessionWorkspaceState,
@@ -299,12 +300,13 @@ function IsolationHarness() {
   const [newChatNonce, setNewChatNonce] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionWorkspace, setSessionWorkspace] = useState<AgentSessionWorkspaceState | null>(null);
+  const [syncedLayers, setSyncedLayers] = useState<Array<{ id: string; sessionId: string; sceneCount: number }>>([]);
 
-  const isIsolated = activeSessionId !== null;
-  const effectiveAoi = isIsolated ? (sessionWorkspace?.workingAoi ?? null) : manualAoi;
-  const effectiveLabel = isIsolated ? (sessionWorkspace?.aoiLabel ?? "") : manualAoiLabel;
-  const effectiveScenes = isIsolated ? (sessionWorkspace?.scenes ?? []) : manualScenes;
-  const effectiveBatchId = isIsolated ? (sessionWorkspace?.batchId ?? null) : manualBatchId;
+  // Strictly isolated: neither draft nor existing sessions fall back to Manual Workbench
+  const effectiveAoi = activeSessionId ? (sessionWorkspace?.workingAoi ?? null) : null;
+  const effectiveLabel = activeSessionId ? (sessionWorkspace?.aoiLabel ?? "") : "";
+  const effectiveScenes = activeSessionId ? (sessionWorkspace?.scenes ?? []) : [];
+  const effectiveBatchId = activeSessionId ? (sessionWorkspace?.batchId ?? null) : null;
 
   return (
     <div>
@@ -343,40 +345,91 @@ function IsolationHarness() {
       >
         打开 Session 1
       </button>
-
-      <DesktopAgentWorkbench
-        workbenchAoi={effectiveAoi}
-        aoiLabel={effectiveLabel}
-        scenes={effectiveScenes}
-        batchId={effectiveBatchId}
-        sourceId="science.sentinel-1.standard.v1"
-        sourceNames={{ "science.sentinel-1.standard.v1": "Sentinel-1 SAR" }}
-        openSessionId={openSessionId}
-        newChatNonce={newChatNonce}
-        onActiveSessionChange={(sid) => {
-          setActiveSessionId(sid);
-          setSessionWorkspace(sid ? peekAgentSessionWorkspaceState(sid) : null);
-        }}
-        onSessionCreatedSnapshot={async (newSid) => {
-          const saved = await setAgentSessionWorkspaceState(newSid, {
-            workingAoi: manualAoi,
+      <button
+        type="button"
+        data-testid="harness-seed-sess-1-hefei"
+        onClick={async () => {
+          const saved = await setAgentSessionWorkspaceState("sess-1", {
+            workingAoi: HEFEI_BBOX,
             workingGeometry: null,
-            aoiLabel: manualAoiLabel,
-            batchId: manualBatchId,
+            aoiLabel: "安徽省合肥市",
+            batchId: "batch-hefei-agent",
             resourceId: "science.sentinel-1.standard.v1",
-            scenes: [...manualScenes],
-            batchTotalCount: manualScenes.length,
+            scenes: [HEFEI_SCENE],
+            batchTotalCount: 1,
           });
-          setActiveSessionId(newSid);
-          setOpenSessionId(newSid);
+          setActiveSessionId("sess-1");
+          setOpenSessionId("sess-1");
           setSessionWorkspace(saved);
         }}
-      />
+      >
+        为 Session 1 绑定合肥结果
+      </button>
+      <div data-testid="harness-manual-state">
+        {`${manualAoiLabel}::${manualBatchId}::${manualScenes.length}::${Boolean(manualAoi)}`}
+      </div>
+      <div data-testid="harness-synced-layers">{JSON.stringify(syncedLayers)}</div>
+
+      <div data-testid="harness-agent-region">
+        <DesktopAgentWorkbench
+          workbenchAoi={effectiveAoi}
+          aoiLabel={effectiveLabel}
+          scenes={effectiveScenes}
+          batchId={effectiveBatchId}
+          timeRange={null}
+          sourceId={activeSessionId ? (sessionWorkspace?.resourceId ?? null) : null}
+          sourceNames={{ "science.sentinel-1.standard.v1": "Sentinel-1 SAR" }}
+          openSessionId={openSessionId}
+          newChatNonce={newChatNonce}
+          onActiveSessionChange={(sid) => {
+            setActiveSessionId(sid);
+            setSessionWorkspace(sid ? peekAgentSessionWorkspaceState(sid) : null);
+          }}
+          onSessionCreatedSnapshot={async (newSid) => {
+            const saved = await setAgentSessionWorkspaceState(newSid, {
+              workingAoi: null,
+              workingGeometry: null,
+              aoiLabel: "",
+              batchId: null,
+              resourceId: null,
+              scenes: [],
+              batchTotalCount: 0,
+            });
+            setActiveSessionId(newSid);
+            setOpenSessionId(newSid);
+            setSessionWorkspace(saved);
+          }}
+          onOpenInMapWorkbench={(resId, bId) => {
+            setSyncedLayers((prev) => [
+              ...prev.filter((l) => l.sessionId !== (activeSessionId || "draft")),
+              {
+                id: `${activeSessionId || "draft"}::${bId || resId || "aoi"}`,
+                sessionId: activeSessionId || "draft",
+                sceneCount: effectiveScenes.length,
+              },
+            ]);
+          }}
+          onClearLayers={async () => {
+            if (activeSessionId) {
+              const cleared = await setAgentSessionWorkspaceState(activeSessionId, {
+                workingAoi: null,
+                workingGeometry: null,
+                aoiLabel: "",
+                batchId: null,
+                resourceId: null,
+                scenes: [],
+                batchTotalCount: 0,
+              });
+              setSessionWorkspace(cleared);
+            }
+          }}
+        />
+      </div>
     </div>
   );
 }
 
-test("Requirement #2: 单向工作台继承与按会话严格隔离", async (suite) => {
+test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图、清除图层同步清检索结果", async (suite) => {
   suite.afterEach(() => {
     cleanup();
     clearTestDesktopShellBridge();
@@ -414,66 +467,72 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
   });
 
   await suite.test(
-    "Session 1 发送冻结快照 -> 地图工作台改北京并新搜 -> + 新对话继承北京 -> 切回 Session 1 仍保留合肥",
+    "工作台已有合肥 Sentinel-1 结果 -> 新建草稿/普通问答绝不继承且不传 sourceId/timeRange；单向上图不回流至新会话",
     async () => {
       clearAgentSessionWorkspaceCache();
-      installSessionIsolationBridge();
+      const { sendCalls } = installSessionIsolationBridge();
       const view = render(<IsolationHarness />);
 
-      // 1. 初始未发送草稿实时跟随地图工作台（合肥）
+      // 1. 初始未发送草稿干净，不继承工作台的合肥 AOI 或结果
       await waitFor(() =>
-        assert.ok(view.container.textContent?.includes("已绑定研究区：安徽省合肥市"))
+        assert.equal(view.getByTestId("harness-agent-region").textContent?.includes("安徽省合肥市"), false)
       );
       await waitFor(() =>
         assert.equal(view.getByRole("button", { name: "模型" }).textContent, "deepseek-reasoner")
       );
 
-      // 2. 点击发送创建 Session 1，冻结当时合肥快照
+      // 2. 发送普通问答：不带入工作台 AOI、source_id、time_range，新会话保持干净
       const input = view.getByRole("textbox", { name: "科学需求输入框" });
-      fireEvent.change(input, { target: { value: "帮我下载合肥这景" } });
+      fireEvent.change(input, { target: { value: "这个 Agent 做得怎么样？" } });
       await waitFor(() =>
         assert.equal((view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled, false)
       );
       fireEvent.click(view.getByRole("button", { name: "发送" }));
 
-      await waitFor(() => {
-        const snap = peekAgentSessionWorkspaceState("sess-1");
-        assert.equal(snap?.aoiLabel, "安徽省合肥市");
-        assert.equal(snap?.scenes?.[0]?.scene_id, "S1_HEFEI_20261015");
-      });
+      await waitFor(() => assert.equal(sendCalls.length, 1));
+      assert.equal(sendCalls[0].context?.aoi ?? null, null);
+      assert.equal(sendCalls[0].context?.source_id ?? null, null);
+      assert.equal(sendCalls[0].context?.time_range ?? null, null);
+      const snap = peekAgentSessionWorkspaceState("sess-1");
+      assert.equal(snap?.scenes?.length ?? 0, 0);
+
+      // 3. 给 Session 1 绑定检索结果 -> 地图角标展示来自当前对话 -> 点击单向同步到地图工作台
+      fireEvent.click(view.getByTestId("harness-seed-sess-1-hefei"));
       await waitFor(() => {
         const bar = view.getByTestId("agent-live-context-bar");
         assert.ok(bar.textContent?.includes("研究区：安徽省合肥市"));
         assert.ok(view.getByTestId("agent-context-batch-pill").textContent?.includes("1 景"));
       });
-
-      // 3. 在地图工作台将 AOI 改为北京市并更换结果：Session 1 不受任何影响
-      fireEvent.click(view.getByTestId("harness-change-manual-beijing"));
+      fireEvent.click(view.getByTestId("agent-context-batch-pill"));
+      await waitFor(() => assert.ok(view.getByTestId("agent-map-provenance-badge")));
+      fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
       await waitFor(() => {
-        const bar = view.getByTestId("agent-live-context-bar");
-        assert.ok(bar.textContent?.includes("研究区：安徽省合肥市"));
-        assert.equal(bar.textContent?.includes("北京市"), false);
+        assert.ok(view.getByTestId("harness-synced-layers").textContent?.includes("sess-1::batch-hefei-agent"));
       });
 
-      // 4. 点击 + 新对话：立即继承地图工作台最新的北京市 AOI 与新结果
+      // 4. 在工作台改北京并点击 + 新对话：新会话不继承工作台也不继承 sess-1 已上图的图层
+      fireEvent.click(view.getByTestId("harness-change-manual-beijing"));
       fireEvent.click(view.getByTestId("harness-new-chat"));
       await waitFor(() => {
-        assert.ok(view.container.textContent?.includes("已绑定研究区：北京市"));
+        const agentText = view.getByTestId("harness-agent-region").textContent || "";
+        assert.equal(agentText.includes("北京市"), false);
+        assert.equal(agentText.includes("安徽省合肥市"), false);
       });
-      assert.equal(peekAgentSessionWorkspaceState("sess-1")?.scenes?.[0]?.scene_id, "S1_HEFEI_20261015");
 
-      // 5. 切回 Session 1：依然完整保留 Session 1 冻结的合肥市 AOI 与 S1_HEFEI 结果
+      // 5. 切回 Session 1 并点击删除所有图层：同时清空会话 AOI 与检索结果（#6）
       fireEvent.click(view.getByTestId("harness-open-sess-1"));
       await waitFor(() => {
-        const bar = view.getByTestId("agent-live-context-bar");
-        assert.ok(bar.textContent?.includes("研究区：安徽省合肥市"));
+        assert.ok(view.getByTestId("agent-live-context-bar").textContent?.includes("研究区：安徽省合肥市"));
       });
-      // 展开地图结果 Tab 验证景清单也保持合肥结果
-      fireEvent.click(view.getByTestId("agent-context-batch-pill"));
-      fireEvent.click(view.getByRole("tab", { name: /清单/ }));
+      if (!view.queryByRole("button", { name: /删除所有图层|清除所有图层|clearLayers/i })) {
+        fireEvent.click(view.getByTestId("agent-context-batch-pill"));
+      }
+      fireEvent.click(view.getByRole("button", { name: /删除所有图层|清除所有图层|clearLayers/i }));
       await waitFor(() => {
-        assert.ok(view.container.textContent?.includes("S1_HEFEI_20261015"));
-        assert.equal(view.container.textContent?.includes("S1_BEIJING_20261020"), false);
+        const afterClear = peekAgentSessionWorkspaceState("sess-1");
+        assert.equal(afterClear?.workingAoi ?? null, null);
+        assert.equal(afterClear?.scenes?.length ?? 0, 0);
+        assert.equal(afterClear?.batchId ?? null, null);
       });
     }
   );
@@ -593,6 +652,148 @@ test("Requirement #2: 单向工作台继承与按会话严格隔离", async (sui
         updatedNewAoi.workingAoi
       );
       assert.equal(projectedNewAoi.scenes.length, 7);
+    }
+  );
+
+  await test(
+    "clearing Agent layers sends empty string batch/resource markers (not null), syncs cleared_event_seq, and masks earlier event batches",
+    async () => {
+      clearAgentSessionWorkspaceCache();
+      const recordedInvokes: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+      const prevInternals = (window as any).__TAURI_INTERNALS__;
+      (window as any).__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args: Record<string, unknown>) => {
+          recordedInvokes.push({ cmd, args });
+          return {
+            session_id: "sess-clear-test",
+            initialized: true,
+            working_aoi: { state: "none" },
+            active_batch_id: null,
+            active_resource_id: null,
+            cleared_event_seq: 4,
+          };
+        },
+      };
+      try {
+        const res = await setAgentSessionWorkspaceState("sess-clear-test", {
+          workingAoi: null,
+          workingGeometry: null,
+          aoiLabel: "全球视图",
+          batchId: null,
+          resourceId: null,
+          scenes: [],
+          batches: [],
+          activeBatchFilter: "all",
+        });
+        assert.equal(recordedInvokes.length, 1);
+        assert.equal(recordedInvokes[0].cmd, "agent_session_set_working_aoi");
+        assert.equal(recordedInvokes[0].args.activeBatchId, "");
+        assert.equal(recordedInvokes[0].args.activeResourceId, "");
+        assert.equal(recordedInvokes[0].args.clear, true);
+        assert.equal(res.clearedEventSeq, 4);
+
+        await setAgentSessionWorkspaceState("sess-partial-test", {
+          workingAoi: HEFEI_BBOX,
+        });
+        assert.equal(recordedInvokes[1].args.activeBatchId, null);
+        assert.equal(recordedInvokes[1].args.activeResourceId, null);
+      } finally {
+        if (prevInternals === undefined) {
+          delete (window as any).__TAURI_INTERNALS__;
+        } else {
+          (window as any).__TAURI_INTERNALS__ = prevInternals;
+        }
+      }
+
+      const events = [
+        {
+          seq: 2,
+          ts: "2026-12-03T10:00:00Z",
+          kind: "workspace_sync",
+          payload: {
+            action: "search_updated",
+            batch_id: "batch-old",
+            resource_id: "science.sentinel-1.standard.v1",
+            total_count: 10,
+          },
+        },
+        {
+          seq: 4,
+          ts: "2026-12-03T10:01:00Z",
+          kind: "tool_round",
+          payload: {
+            tool_id: "search_start",
+            batch_id: "batch-old-tool",
+            resource_id: "science.sentinel-1.standard.v1",
+            result_count: 10,
+          },
+        },
+        {
+          seq: 7,
+          ts: "2026-12-03T10:05:00Z",
+          kind: "workspace_sync",
+          payload: {
+            action: "search_updated",
+            batch_id: "batch-after-clear",
+            resource_id: "science.landsat-c2-l2.v1",
+            total_count: 5,
+          },
+        },
+      ] as any;
+      assert.deepEqual(
+        extractSessionBatchesFromEvents(events, 4).map((b) => b.batchId),
+        ["batch-after-clear"]
+      );
+    }
+  );
+
+  await test(
+    "Manual Workbench clearManualAoiSearchState clears all cached sourceViewsRef entries across sources",
+    () => {
+      const desktopWorkbenchSrc = readFileSync(
+        fileURLToPath(new URL("../DesktopWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      const start = desktopWorkbenchSrc.indexOf("const clearManualAoiSearchState = useCallback");
+      const end = desktopWorkbenchSrc.indexOf("setScenes([]);", start);
+      assert.ok(start >= 0 && end > start, "clearManualAoiSearchState block exists");
+      const body = desktopWorkbenchSrc.slice(start, end);
+      assert.ok(
+        body.includes("for (const view of sourceViewsRef.current)") &&
+          body.includes("sourceViewsRef.current = []") &&
+          body.includes("setSourceViews([])"),
+        "must clear all cached source views across sources instead of only curResourceId"
+      );
+    }
+  );
+
+  await test(
+    "DesktopWorkbench isolates agentCheckedSceneIds, prioritizes Agent row/checked download isolation before manual routes, and drops !targetSid search-updated events",
+    () => {
+      const desktopWorkbenchSrc = readFileSync(
+        fileURLToPath(new URL("../DesktopWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      assert.ok(
+        desktopWorkbenchSrc.includes("const [agentCheckedSceneIds, setAgentCheckedSceneIds] = useState") &&
+          desktopWorkbenchSrc.includes("checkedSceneIds={agentIsIsolated ? agentCheckedSceneIds : new Set()}"),
+        "Agent checked state must stay strictly separated from Manual Workbench checkedSceneIds"
+      );
+
+      const rowStart = desktopWorkbenchSrc.indexOf("const handleRowAction = useCallback(");
+      const rowGeeAt = desktopWorkbenchSrc.indexOf('itemId.startsWith("gee-composite::")', rowStart);
+      const rowIsolateAt = desktopWorkbenchSrc.indexOf("const isAgentRoute = effectivePageRouteRef.current === \"agent\"", rowStart);
+      assert.ok(rowStart >= 0 && rowIsolateAt > rowStart && rowIsolateAt < rowGeeAt, "handleRowAction must enforce Agent isolation before gee-/dedicatedDataset routes");
+
+      const dlStart = desktopWorkbenchSrc.indexOf("const handleDownloadChecked = useCallback(");
+      const dlAgentAt = desktopWorkbenchSrc.indexOf('if (effectivePageRouteRef.current === "agent")', dlStart);
+      const dlGeeAt = desktopWorkbenchSrc.indexOf('selectedIds.some((id) => id.startsWith("gee-composite::")', dlStart);
+      assert.ok(dlStart >= 0 && dlAgentAt > dlStart && dlAgentAt < dlGeeAt, "handleDownloadChecked must enforce Agent isolation before manual checked routes");
+
+      const wsSearchStart = desktopWorkbenchSrc.indexOf('"workbench:search-updated"');
+      const wsSearchNext = desktopWorkbenchSrc.indexOf("handleAgentSearchSettledRef.current", wsSearchStart);
+      const wsGuardSnippet = desktopWorkbenchSrc.slice(wsSearchStart, wsSearchNext);
+      assert.ok(wsGuardSnippet.includes("if (!targetSid)") && wsGuardSnippet.includes("return;"), "workbench:search-updated must unconditionally drop !targetSid events");
     }
   );
 });

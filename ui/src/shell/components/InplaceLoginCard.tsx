@@ -159,7 +159,7 @@ export function InplaceLoginCard({
             onClick={handleSimulateOrDoLogin}
             aria-busy={loggingIn}
             disabled={loggingIn || loginSuccess || (!isFixture && !onOpenSettings)}
-            className="flex h-sp-control min-w-[104px] items-center justify-center gap-2 px-4 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-white enabled:hover:opacity-90 shadow-card transition-colors duration-fast ease-sp disabled:opacity-50 cursor-pointer"
+            className="flex h-sp-control min-w-[104px] items-center justify-center gap-2 px-4 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-sp-accent-ink enabled:hover:opacity-90 shadow-card transition-colors duration-fast ease-sp disabled:opacity-50 cursor-pointer"
           >
             {showLoginSpinner ? (
               <Loader2 className="h-4 w-4 shrink-0 animate-spin" />

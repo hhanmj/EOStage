@@ -1306,11 +1306,14 @@ fn resolve_os_system_proxy_for_url(scheme: &str, host: &str, port: u16) -> Optio
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("reg")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()
             .filter(|o| o.status.success())?;
@@ -1589,11 +1592,14 @@ where
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             if let Ok(out) = std::process::Command::new("reg")
                 .args([
                     "query",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
                 ])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output()
             {
                 if out.status.success() {
@@ -18276,6 +18282,7 @@ pub fn execute_open_geodata_query_with_progress(
                 )
             })?;
             let mut cmd = std::process::Command::new(&exe);
+            insar_gis::apply_no_window(&mut cmd);
             if let Some(tool) = req.tool_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if tool.eq_ignore_ascii_case("version") || tool == "--version" {
                     cmd.arg("--version");
@@ -18331,7 +18338,9 @@ pub fn execute_open_geodata_query_with_progress(
             } else {
                 user_sql.to_owned()
             };
-            let out = std::process::Command::new(&exe)
+            let mut duckdb_cmd = std::process::Command::new(&exe);
+            insar_gis::apply_no_window(&mut duckdb_cmd);
+            let out = duckdb_cmd
                 .arg("-unsigned")
                 .arg("-json")
                 .arg("-c")
@@ -31242,7 +31251,9 @@ fn execute_overture_maps_query(
                 "COPY (SELECT id, bbox, geometry FROM read_parquet('{parquet_esc}') WHERE bbox.xmin <= {} AND bbox.xmax >= {} AND bbox.ymin <= {} AND bbox.ymax >= {} LIMIT 50000) TO '{geo_esc}' (FORMAT GDAL, DRIVER 'GeoJSON');",
                 bbox[2], bbox[0], bbox[3], bbox[1]
             ));
-            let out = std::process::Command::new(&exe)
+            let mut duckdb_cmd = std::process::Command::new(&exe);
+            insar_gis::apply_no_window(&mut duckdb_cmd);
+            let out = duckdb_cmd
                 .arg("-unsigned")
                 .arg("-c")
                 .arg(&sql)

@@ -32,12 +32,20 @@ export type StackableRowInput = {
   product_id?: string | null;
   file_name?: string | null;
   product_name?: string | null;
+  dataset?: string | null;
+  platform?: string | null;
+  beam_mode?: string | null;
+  look_direction?: string | null;
+  band?: string | null;
   orbit_direction?: string | null;
   relative_orbit?: number | null;
   path?: number | null;
   track?: number | null;
   frame?: number | null;
+  asf_frame?: string | number | null;
   burst_id?: string | null;
+  full_burst_id?: string | null;
+  frame_coverage?: string | null;
   cloud_cover?: number | null;
   footprint_bbox?: Bbox | null;
   footprint_geojson?: unknown;
@@ -102,101 +110,141 @@ function extractWrsPathRow(
   return null;
 }
 
-function extractSpatialBboxFallback(row: StackableRowInput): Bbox | null {
-  const b = row.footprint_bbox as unknown;
-  if (
-    Array.isArray(b) &&
-    b.length >= 4 &&
-    b.slice(0, 4).every((n) => typeof n === "number" && Number.isFinite(n)) &&
-    b[2] !== b[0] &&
-    b[3] !== b[1]
-  ) {
-    return {
-      west: Number(b[0]),
-      south: Number(b[1]),
-      east: Number(b[2]),
-      north: Number(b[3]),
-      crs: "EPSG:4326",
-    };
+function strField(obj: Record<string, unknown> | null, keys: readonly string[]): string | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (typeof val === "number" && Number.isFinite(val)) return String(val);
   }
-  const obj = row.footprint_bbox;
-  if (
-    obj &&
-    Number.isFinite(obj.west) &&
-    Number.isFinite(obj.south) &&
-    Number.isFinite(obj.east) &&
-    Number.isFinite(obj.north) &&
-    obj.east !== obj.west &&
-    obj.north !== obj.south
-  ) {
-    return obj;
-  }
-  const gj = recordObject(row.footprint_geojson);
-  if (!gj || !Array.isArray(gj.coordinates)) return null;
-  let minLon = Infinity;
-  let minLat = Infinity;
-  let maxLon = -Infinity;
-  let maxLat = -Infinity;
-  const walk = (node: unknown) => {
-    if (!Array.isArray(node)) return;
-    if (node.length >= 2 && typeof node[0] === "number" && typeof node[1] === "number") {
-      if (Number.isFinite(node[0]) && Number.isFinite(node[1])) {
-        minLon = Math.min(minLon, node[0]);
-        maxLon = Math.max(maxLon, node[0]);
-        minLat = Math.min(minLat, node[1]);
-        maxLat = Math.max(maxLat, node[1]);
-      }
-      return;
+  return null;
+}
+
+function normalizeSarMissionFamily(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): string | null {
+  const hints = [
+    row.dataset,
+    row.platform,
+    strField(meta, ["dataset", "resource_id", "platform", "short_name", "collection_short_name"]),
+    strField(props, ["dataset", "platform", "spacecraft", "short_name", "collection_short_name"]),
+    row.scene_id,
+    row.file_name,
+    row.product_id,
+    row.product_name,
+  ]
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .join(" ")
+    .toUpperCase();
+
+  if (!hints) return null;
+  if (hints.includes("NISAR")) {
+    const bandRaw = (
+      row.band ||
+      strField(meta, ["band", "frequency", "instrument"]) ||
+      strField(props, ["band", "frequency"]) ||
+      ""
+    ).toUpperCase();
+    if (bandRaw === "S" || hints.includes("SSAR") || hints.includes("NISAR-S") || hints.includes("NISAR.S.")) {
+      return "NISAR-S";
     }
-    for (const child of node) walk(child);
-  };
-  walk(gj.coordinates);
-  if (!Number.isFinite(minLon) || !Number.isFinite(minLat) || minLon === maxLon || minLat === maxLat) {
-    return null;
+    if (bandRaw === "L" || hints.includes("LSAR") || hints.includes("NISAR-L") || hints.includes("NISAR.L.")) {
+      return "NISAR-L";
+    }
+    return "NISAR";
   }
-  return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };
+  if (hints.includes("SENTINEL-1") || /\bS1[ABCD]\b/.test(hints) || /^S1[ABCD]_/.test(hints)) {
+    return "S1";
+  }
+  if (hints.includes("ALOS-2") || hints.includes("ALOS2") || hints.includes("PALSAR-2")) {
+    return "ALOS2";
+  }
+  if (hints.includes("ALOS") || hints.includes("PALSAR")) {
+    return "ALOS1";
+  }
+  if (hints.includes("RADARSAT-2")) return "RS2";
+  if (hints.includes("TERRASAR") || hints.includes("TSX")) return "TSX";
+  const raw = (row.dataset || row.platform || "").trim().toUpperCase().replace(/[^A-Z0-9-]+/g, "_");
+  return raw || null;
+}
+
+function extractSarSpatialUnit(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): { kind: "F" | "B"; value: string } | null {
+  if (typeof row.frame === "number" && Number.isFinite(row.frame)) {
+    return { kind: "F", value: String(Math.trunc(row.frame)) };
+  }
+  const rawAsfFrame =
+    (row.asf_frame !== undefined && row.asf_frame !== null ? String(row.asf_frame).trim() : "") ||
+    strField(meta, ["asf_frame", "frame_number", "frameNumber", "frame"]) ||
+    strField(props, ["asf_frame", "frame_number", "frameNumber", "frame", "Frame"]);
+  if (rawAsfFrame) {
+    return { kind: "F", value: rawAsfFrame };
+  }
+
+  const rawBurst =
+    (typeof row.full_burst_id === "string" && row.full_burst_id.trim()) ||
+    (typeof row.burst_id === "string" && row.burst_id.trim()) ||
+    strField(meta, ["full_burst_id", "fullBurstID", "burst_id", "burstId"]) ||
+    strField(props, ["full_burst_id", "fullBurstID", "burst_id", "burstId"]);
+  if (rawBurst) {
+    return { kind: "B", value: rawBurst };
+  }
+  return null;
+}
+
+function extractSarGeometrySuffix(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): string {
+  const beam = (row.beam_mode || strField(meta, ["beam_mode", "beamMode"]) || strField(props, ["beam_mode", "beamMode"]) || "")
+    .trim()
+    .toUpperCase();
+  const look = (
+    row.look_direction ||
+    strField(meta, ["look_direction", "lookDirection"]) ||
+    strField(props, ["look_direction", "lookDirection"]) ||
+    ""
+  )
+    .trim()
+    .toUpperCase();
+  const parts: string[] = [];
+  if (beam && beam !== "ALL") parts.push(beam);
+  if (look && look !== "ALL") parts.push(look.startsWith("L") ? "L" : look.startsWith("R") ? "R" : look);
+  return parts.join(":");
 }
 
 /**
- * 计算场景的分堆键（支持 SAR 同轨同帧、光学 MGRS 图幅 / WRS-2 条带号，以及空间覆盖兜底）。
- * 对含轨道号的 SAR 数据保持严格约束：缺少定位键 (Frame/Burst/LatSlot) 时返回 null；
- * 无轨道号的光学及其他多光谱/产品按 MGRS -> WRS-2 -> 0.2° 空间覆盖外包框归组。
+ * 计算严格、可验证的场景同幅归组键（消除 LatSlot 0.1° 纬度分箱与 BBOX 伪同幅）：
+ * - SAR：仅在存在原生 Frame (`asf_frame`/`frame`) 或原生 Burst (`full_burst_id`/`burst_id`) 时归组，
+ *   并通过任务族、轨道方向、相对轨道、空间单元类型 (`F:` / `B:`) 与观测几何隔离命名空间；
+ *   缺失原生图幅标识时严格返回 null。
+ * - 光学：保留 Sentinel-2 MGRS 图幅与 Landsat WRS-2 条带号原生归组。
  */
 export function stackKey(row?: StackableRowInput | null): string | null {
   if (!row) return null;
   const meta = recordObject(row.native_metadata);
+  const props = recordObject(meta?.properties);
   const metaTrack = meta && typeof meta.track === "number" ? meta.track : null;
-  const metaBurstId =
-    meta && typeof meta.burst_id === "string"
-      ? meta.burst_id
-      : meta && typeof meta.burstId === "string"
-        ? meta.burstId
-        : null;
   const orbit = [row.relative_orbit, row.path, row.track, metaTrack].find(
     (v): v is number => typeof v === "number" && Number.isFinite(v),
   );
   if (orbit !== undefined) {
-    let locKey: string | null = null;
-    if (typeof row.frame === "number" && Number.isFinite(row.frame)) {
-      locKey = String(row.frame);
-    } else if (typeof row.burst_id === "string" && row.burst_id.trim()) {
-      locKey = row.burst_id.trim();
-    } else if (typeof metaBurstId === "string" && metaBurstId.trim()) {
-      locKey = metaBurstId.trim();
-    } else if (
-      row.footprint_bbox &&
-      Number.isFinite(row.footprint_bbox.south) &&
-      Number.isFinite(row.footprint_bbox.north)
-    ) {
-      const centerLat = (row.footprint_bbox.south + row.footprint_bbox.north) / 2;
-      locKey = `L${Math.round(centerLat * 10)}`;
+    const unit = extractSarSpatialUnit(row, meta, props);
+    if (unit) {
+      const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
+      const dir = dirRaw.startsWith("A") ? "ASC" : dirRaw.startsWith("D") ? "DESC" : "ORBIT";
+      const mission = normalizeSarMissionFamily(row, meta, props) ?? "SAR";
+      const geom = extractSarGeometrySuffix(row, meta, props);
+      return geom
+        ? `SAR:${mission}:${dir}:${orbit}:${unit.kind}:${unit.value}:${geom}`
+        : `SAR:${mission}:${dir}:${orbit}:${unit.kind}:${unit.value}`;
     }
-
-    if (locKey === null) return null;
-
-    const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
-    const dir = dirRaw.startsWith("A") ? "ASC" : dirRaw.startsWith("D") ? "DESC" : "";
-    return dir ? `${dir}:${orbit}:${locKey}` : `${orbit}:${locKey}`;
   }
 
   const mgrs = extractMgrsTile(row, meta);
@@ -204,12 +252,6 @@ export function stackKey(row?: StackableRowInput | null): string | null {
 
   const wrs = extractWrsPathRow(row, meta);
   if (wrs) return `WRS:${wrs.path}:${wrs.row}`;
-
-  const bbox = extractSpatialBboxFallback(row);
-  if (bbox) {
-    const q = (v: number) => (Math.round(v * 5) / 5).toFixed(1);
-    return `BBOX:${q(bbox.west)}:${q(bbox.south)}:${q(bbox.east)}:${q(bbox.north)}`;
-  }
 
   return null;
 }
@@ -219,44 +261,57 @@ export function describeSceneStack(row: StackableRowInput): {
   shortTag: string;
 } {
   const meta = recordObject(row.native_metadata);
+  const props = recordObject(meta?.properties);
   const metaTrack = meta && typeof meta.track === "number" ? meta.track : null;
-  const metaBurstId =
-    meta && typeof meta.burst_id === "string"
-      ? meta.burst_id
-      : meta && typeof meta.burstId === "string"
-        ? meta.burstId
-        : null;
   const orbit = [row.relative_orbit, row.path, row.track, metaTrack].find(
     (v): v is number => typeof v === "number" && Number.isFinite(v),
   );
 
   if (orbit !== undefined) {
+    const unit = extractSarSpatialUnit(row, meta, props);
     const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
     const dirLabel = dirRaw.startsWith("A")
       ? "Ascending (ASC)"
       : dirRaw.startsWith("D")
         ? "Descending (DESC)"
         : "Orbit";
-    const parts = [dirLabel, `Path/Orbit ${orbit}`];
-    let shortTag = `P${orbit}`;
-    if (typeof row.frame === "number" && Number.isFinite(row.frame)) {
-      parts.push(`Frame ${row.frame}`);
-      shortTag = `P${orbit}/F${row.frame}`;
-    } else if (typeof row.burst_id === "string" && row.burst_id.trim()) {
-      parts.push(`Burst ${row.burst_id.trim()}`);
-      shortTag = `P${orbit}/${row.burst_id.trim()}`;
-    } else if (metaBurstId?.trim()) {
-      parts.push(`Burst ${metaBurstId.trim()}`);
-      shortTag = `P${orbit}/${metaBurstId.trim()}`;
-    } else {
-      const k = stackKey(row);
-      if (k && k.includes(":L")) {
-        parts.push(`Slot ${k.split(":").pop()}`);
+    const parts = [dirLabel, `Path ${orbit}`];
+    if (unit) {
+      const coverage =
+        (typeof row.frame_coverage === "string" && row.frame_coverage.trim()) ||
+        strField(meta, ["frame_coverage", "frameCoverage"]) ||
+        strField(props, ["frame_coverage", "frameCoverage"]);
+      const coverageTag = coverage ? ` (${coverage.toUpperCase()})` : "";
+      if (unit.kind === "F") {
+        parts.push(`Frame ${unit.value}${coverageTag}`);
+        return {
+          groupLabel: parts.join(" · "),
+          shortTag: `P${orbit}/F${unit.value}`,
+        };
       }
+      parts.push(`Burst ${unit.value}${coverageTag}`);
+      return {
+        groupLabel: parts.join(" · "),
+        shortTag: `P${orbit}/${unit.value}`,
+      };
     }
-    return { groupLabel: parts.join(" · "), shortTag };
+
+    const opticalFallback = describeOpticalStack(row, meta);
+    if (opticalFallback) return opticalFallback;
+
+    return {
+      groupLabel: `${parts.join(" · ")} · 未确认同幅`,
+      shortTag: "",
+    };
   }
 
+  return describeOpticalStack(row, meta) ?? { groupLabel: "未确认同幅", shortTag: "" };
+}
+
+function describeOpticalStack(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+): { groupLabel: string; shortTag: string } | null {
   const mgrs = extractMgrsTile(row, meta);
   if (mgrs) {
     return {
@@ -273,17 +328,7 @@ export function describeSceneStack(row: StackableRowInput): {
     };
   }
 
-  const bbox = extractSpatialBboxFallback(row);
-  if (bbox) {
-    const cLon = ((bbox.west + bbox.east) / 2).toFixed(2);
-    const cLat = ((bbox.south + bbox.north) / 2).toFixed(2);
-    return {
-      groupLabel: `同幅覆盖区 (${cLon}°E, ${cLat}°N)`,
-      shortTag: "同幅",
-    };
-  }
-
-  return { groupLabel: "其他影像", shortTag: "" };
+  return null;
 }
 
 /**

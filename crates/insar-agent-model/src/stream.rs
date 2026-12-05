@@ -372,6 +372,18 @@ impl StreamDecoder {
                     self.normalizer.push_reasoning(delta, emit);
                 }
             }
+            "response.reasoning_summary_part.added" => {
+                if self.normalizer.has_reasoned() {
+                    self.normalizer.push_reasoning("\n\n", emit);
+                }
+            }
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                if !self.normalizer.has_reasoned() {
+                    if let Some(text) = value.get("text").and_then(Value::as_str) {
+                        self.normalizer.push_reasoning(text, emit);
+                    }
+                }
+            }
             "response.output_item.added" => {
                 if let Some(index) = value
                     .get("output_index")
@@ -414,6 +426,52 @@ impl StreamDecoder {
                             pending.arguments.push_str(args);
                         }
                     }
+                }
+            }
+            "response.output_text.done" => {
+                if self.normalizer.text_len() == 0 {
+                    if let Some(text) = value.get("text").and_then(Value::as_str) {
+                        self.normalizer.push_content(text, emit);
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                let item = &value["item"];
+                match item["type"].as_str() {
+                    Some("reasoning") if !self.normalizer.has_reasoned() => {
+                        if let Some(summary_arr) = item.get("summary").and_then(Value::as_array) {
+                            let joined: String = summary_arr
+                                .iter()
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            if !joined.is_empty() {
+                                self.normalizer.push_reasoning(&joined, emit);
+                            }
+                        }
+                    }
+                    Some("message") if self.normalizer.text_len() == 0 => {
+                        if let Some(content_arr) = item.get("content").and_then(Value::as_array) {
+                            let joined: String = content_arr
+                                .iter()
+                                .filter(|part| {
+                                    matches!(
+                                        part.get("type").and_then(Value::as_str),
+                                        None | Some("output_text" | "text")
+                                    )
+                                })
+                                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                                .filter(|s| !s.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            if !joined.is_empty() {
+                                self.normalizer.push_content(&joined, emit);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             "response.incomplete" => {

@@ -556,10 +556,20 @@ pub fn account_categories(raw: &Value) -> Value {
 /// bounded arguments again so it is never a generic command passthrough.
 pub struct HostPort<S> {
     service: S,
+    isolate_working_aoi: bool,
 }
 impl<S: UnifiedApplication> HostPort<S> {
     pub fn new(service: S) -> Self {
-        Self { service }
+        Self {
+            service,
+            isolate_working_aoi: false,
+        }
+    }
+    pub fn new_isolated(service: S) -> Self {
+        Self {
+            service,
+            isolate_working_aoi: true,
+        }
     }
     pub fn into_service(self) -> S {
         self.service
@@ -601,15 +611,34 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
             "capabilities_get" => self.service.application_provider_capabilities()?,
             // Bounding box, area and a reference only; the geometry stays local.
             "working_aoi_get" => {
-                crate::aoi::working_summary(&self.service.application_working_aoi()?)
+                if self.isolate_working_aoi {
+                    crate::aoi::working_summary(&Value::Null)
+                } else {
+                    crate::aoi::working_summary(&self.service.application_working_aoi()?)
+                }
             }
             "admin_boundary_search" => normalize_boundary_search_output(
                 self.service.application_admin_boundary_search(input)?,
             ),
             "credential_readiness" => self.service.application_credential_categories()?,
-            "workbench_page" => self
-                .service
-                .application_workbench_page(number("page_index"), number("page_size"))?,
+            "workbench_page" => {
+                let page_index = number("page_index");
+                let page_size = number("page_size");
+                if self.isolate_working_aoi {
+                    json!({
+                        "batch_id": Value::Null,
+                        "revision": 0,
+                        "items": [],
+                        "total_count": 0,
+                        "page_index": page_index,
+                        "page_size": page_size,
+                        "scope": "agent_session_isolated",
+                    })
+                } else {
+                    self.service
+                        .application_workbench_page(page_index, page_size)?
+                }
+            }
             "task_page" => self.service.application_download_task_page(
                 field("task_id"),
                 number("page_index"),
@@ -680,15 +709,31 @@ impl<S: UnifiedApplication> ToolPort for HostPort<S> {
                 )?
             }
             "working_aoi_set" => {
-                let fallback_name = input
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let raw = self.service.application_set_working_aoi(input)?;
-                normalize_working_aoi_output(
-                    crate::aoi::working_summary(&raw),
-                    fallback_name.as_deref(),
-                )
+                if self.isolate_working_aoi {
+                    if input.get("clear") == Some(&Value::Bool(true)) {
+                        json!({"state": "none"})
+                    } else {
+                        let fallback_name = input
+                            .get("display_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let raw = self.service.application_preview_working_aoi_set(input)?;
+                        normalize_working_aoi_output(
+                            crate::aoi::working_summary(&raw),
+                            fallback_name.as_deref(),
+                        )
+                    }
+                } else {
+                    let fallback_name = input
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let raw = self.service.application_set_working_aoi(input)?;
+                    normalize_working_aoi_output(
+                        crate::aoi::working_summary(&raw),
+                        fallback_name.as_deref(),
+                    )
+                }
             }
             "create_task" => {
                 let request: AgentCreateTaskInput = serde_json::from_value(input.clone())

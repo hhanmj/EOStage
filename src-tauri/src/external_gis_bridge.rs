@@ -1235,6 +1235,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
 fn probe_rustgis_mcp_version(executable: &Path, app_data_dir: &Path) -> Option<String> {
     let scratch = create_isolated_scratch_dir(app_data_dir, "probe-mcp").ok()?;
     let mut cmd = Command::new(executable);
+    insar_gis::apply_no_window(&mut cmd);
     apply_sanitized_subprocess_env(&mut cmd, Some(executable));
     cmd.current_dir(&scratch.0);
     cmd.env("CPL_TMPDIR", &scratch.0);

@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { useI18n } from "@/i18n";
+import { getStorage } from "@/lib/webStorage";
 import {
   getCredentialStatus,
   isTauriDesktopHost,
@@ -94,6 +95,90 @@ function mapCredentialStatusToAccountStates(status: CredentialStatus): Record<st
   };
 }
 
+const DATA_CATALOG_LAST_STATE_KEY = "eostage.dataCatalog.lastState.v1";
+
+const VALID_CATALOG_CATEGORIES: ReadonlySet<CatalogCategoryKey> = new Set([
+  "recent",
+  "primary-all",
+  "primary-sar",
+  "primary-optical",
+  "primary-dem",
+  "primary-thematic",
+  "auxiliary-all",
+  "auxiliary-orbit",
+  "auxiliary-atmospheric",
+  "auxiliary-geodesy",
+  "gee-catalog",
+]);
+const VALID_BAND_TAGS: ReadonlySet<CatalogBandTag> = new Set(["all", "C", "L", "S", "X", "optical"]);
+const VALID_ACCOUNT_TAGS: ReadonlySet<CatalogAccountTag> = new Set([
+  "all",
+  "free",
+  "account_required",
+]);
+const VALID_GEE_THEMES: ReadonlySet<GeeCatalogTheme> = new Set(GEE_CATALOG_THEMES.map((t) => t.id));
+
+interface PersistedCatalogModalState {
+  activeCategory: CatalogCategoryKey;
+  highlightedId: string | null;
+  bandFilter: CatalogBandTag;
+  accountFilter: CatalogAccountTag;
+  geeTheme: GeeCatalogTheme;
+  scrollTop: number;
+}
+
+function loadLastCatalogModalState(): PersistedCatalogModalState | null {
+  try {
+    const storage = getStorage();
+    if (!storage) return null;
+    const raw = storage.getItem(DATA_CATALOG_LAST_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedCatalogModalState> | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const activeCategory =
+      typeof parsed.activeCategory === "string" &&
+      VALID_CATALOG_CATEGORIES.has(parsed.activeCategory as CatalogCategoryKey)
+        ? (parsed.activeCategory as CatalogCategoryKey)
+        : null;
+    if (!activeCategory) return null;
+    const highlightedId =
+      typeof parsed.highlightedId === "string" && parsed.highlightedId.trim()
+        ? parsed.highlightedId.trim()
+        : null;
+    const bandFilter =
+      typeof parsed.bandFilter === "string" &&
+      VALID_BAND_TAGS.has(parsed.bandFilter as CatalogBandTag)
+        ? (parsed.bandFilter as CatalogBandTag)
+        : "all";
+    const accountFilter =
+      typeof parsed.accountFilter === "string" &&
+      VALID_ACCOUNT_TAGS.has(parsed.accountFilter as CatalogAccountTag)
+        ? (parsed.accountFilter as CatalogAccountTag)
+        : "all";
+    const geeTheme =
+      typeof parsed.geeTheme === "string" && VALID_GEE_THEMES.has(parsed.geeTheme as GeeCatalogTheme)
+        ? (parsed.geeTheme as GeeCatalogTheme)
+        : "all";
+    const scrollTop =
+      typeof parsed.scrollTop === "number" && Number.isFinite(parsed.scrollTop) && parsed.scrollTop >= 0
+        ? parsed.scrollTop
+        : 0;
+    return { activeCategory, highlightedId, bandFilter, accountFilter, geeTheme, scrollTop };
+  } catch {
+    return null;
+  }
+}
+
+function saveLastCatalogModalState(state: PersistedCatalogModalState): void {
+  try {
+    const storage = getStorage();
+    if (!storage) return;
+    storage.setItem(DATA_CATALOG_LAST_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // 忽略存储限制或隐私模式写入异常
+  }
+}
+
 export interface DataSourceCatalogModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -138,44 +223,111 @@ export function DataSourceCatalogModal({
 
   const [customGeeAssetId, setCustomGeeAssetId] = useState("");
   const [geeTheme, setGeeTheme] = useState<GeeCatalogTheme>("all");
+  const [hydratedForOpen, setHydratedForOpen] = useState(false);
+  const lastScrollTopRef = useRef(0);
+  const scrollSaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      const opts = getWorkbenchToolOptions();
+    if (!isOpen) {
+      setHydratedForOpen(false);
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+        scrollSaveTimerRef.current = null;
+      }
+      return;
+    }
+
+    const opts = getWorkbenchToolOptions();
+    setRecentIds(getRecentSourceIds());
+    const normalizedActiveId =
+      activeResourceId === "science.sentinel-2.l1c.v1"
+        ? "science.sentinel-2.l2a.v1"
+        : activeResourceId;
+    const effectiveInitialHighlight =
+      normalizedActiveId === "science.gee.catalog.v1" &&
+      opts.geeSelectedPresetId &&
+      opts.geeSelectedPresetId.startsWith("science.gee.")
+        ? opts.geeSelectedPresetId
+        : normalizedActiveId;
+
+    const saved = lockedToGee ? null : loadLastCatalogModalState();
+    if (lockedToGee) {
+      setActiveCategory("gee-catalog");
       setGeeTheme("all");
-      setRecentIds(getRecentSourceIds());
-      const normalizedActiveId =
-        activeResourceId === "science.sentinel-2.l1c.v1"
-          ? "science.sentinel-2.l2a.v1"
-          : activeResourceId;
-      const effectiveInitialHighlight =
-        normalizedActiveId === "science.gee.catalog.v1" &&
-        opts.geeSelectedPresetId &&
-        opts.geeSelectedPresetId.startsWith("science.gee.")
-          ? opts.geeSelectedPresetId
-          : normalizedActiveId;
+      setBandFilter("all");
+      setAccountFilter("all");
+      setHighlightedId(effectiveInitialHighlight);
+      lastScrollTopRef.current = 0;
+    } else if (saved) {
+      setActiveCategory(saved.activeCategory);
+      setGeeTheme(saved.geeTheme);
+      setBandFilter(saved.bandFilter);
+      setAccountFilter(saved.accountFilter);
+      setHighlightedId(saved.highlightedId || effectiveInitialHighlight);
+      lastScrollTopRef.current = saved.scrollTop;
+    } else {
       const matchedMeta = CATALOG_METADATA_REGISTRY[effectiveInitialHighlight];
-      if (lockedToGee) {
-        setActiveCategory("gee-catalog");
-      } else if (matchedMeta?.category) {
+      if (matchedMeta?.category) {
         setActiveCategory(matchedMeta.category);
       } else if (effectiveInitialHighlight.startsWith("science.gee.")) {
         setActiveCategory("gee-catalog");
       } else {
         setActiveCategory("primary-sar");
       }
-      setHighlightedId(effectiveInitialHighlight);
-      setSearchQuery("");
+      setGeeTheme("all");
       setBandFilter("all");
       setAccountFilter("all");
-      setCustomGeeAssetId(
-        opts.geeAssetId && opts.geeAssetId !== "ALL" ? opts.geeAssetId : ""
-      );
-      window.setTimeout(() => {
-        searchInputRef.current?.focus();
-      }, 50);
+      setHighlightedId(effectiveInitialHighlight);
+      lastScrollTopRef.current = 0;
     }
+
+    setSearchQuery("");
+    setCustomGeeAssetId(
+      opts.geeAssetId && opts.geeAssetId !== "ALL" ? opts.geeAssetId : ""
+    );
+    setHydratedForOpen(true);
+
+    const restoreTop = saved?.scrollTop ?? 0;
+    if (restoreTop > 0 && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        if (listContainerRef.current) {
+          listContainerRef.current.scrollTop = restoreTop;
+        }
+      });
+    }
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 50);
   }, [isOpen, activeResourceId, lockedToGee]);
+
+  useEffect(() => {
+    if (!isOpen || lockedToGee || !hydratedForOpen) return;
+    saveLastCatalogModalState({
+      activeCategory,
+      highlightedId: highlightedId || null,
+      bandFilter,
+      accountFilter,
+      geeTheme,
+      scrollTop: lastScrollTopRef.current,
+    });
+  }, [
+    isOpen,
+    lockedToGee,
+    hydratedForOpen,
+    activeCategory,
+    highlightedId,
+    bandFilter,
+    accountFilter,
+    geeTheme,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollSaveTimerRef.current !== null) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (externalAccountStatuses) return;
@@ -861,6 +1013,25 @@ export function DataSourceCatalogModal({
           {/* 中栏：数据源列表与分组 */}
           <div
             ref={listContainerRef}
+            data-testid="catalog-list-scroll-container"
+            onScroll={(e) => {
+              if (!isOpen || lockedToGee || !hydratedForOpen) return;
+              lastScrollTopRef.current = e.currentTarget.scrollTop;
+              if (scrollSaveTimerRef.current !== null) {
+                window.clearTimeout(scrollSaveTimerRef.current);
+              }
+              scrollSaveTimerRef.current = window.setTimeout(() => {
+                scrollSaveTimerRef.current = null;
+                saveLastCatalogModalState({
+                  activeCategory,
+                  highlightedId: highlightedId || null,
+                  bandFilter,
+                  accountFilter,
+                  geeTheme,
+                  scrollTop: lastScrollTopRef.current,
+                });
+              }, 120);
+            }}
             className="flex-1 min-w-0 p-2 overflow-y-auto flex flex-col gap-1 bg-sp-surface"
           >
             {activeCategory === "gee-catalog" && (

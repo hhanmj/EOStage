@@ -1938,6 +1938,16 @@ fn is_rfc3339_utc(text: &str) -> bool {
 fn tool_rounds_report_start_time_duration_and_search_result_count() {
     let f = fixture("tool-timing", vec![]);
     seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            None,
+            None,
+            Some("batch-b".into()),
+            None,
+            Some(0),
+        )
+        .unwrap();
     f.replay.turns.lock().unwrap().extend([
         tool_turn("c1", "search_progress", json!({"request_id": "req-1"})),
         tool_turn(
@@ -2050,6 +2060,16 @@ fn confirm_card_orbit_directions_never_come_from_the_frozen_filter() {
 fn claim_refs_name_the_run_record_step_and_its_response_count() {
     let f = fixture("claim-steps", vec![]);
     seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            None,
+            None,
+            Some("batch-b".into()),
+            None,
+            Some(0),
+        )
+        .unwrap();
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
             "c1",
@@ -2131,8 +2151,8 @@ fn tool_rounds_leave_counts_and_summary_null_when_the_result_does_not_state_them
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
             "c1",
-            "workbench_page",
-            json!({"page_index": 0, "page_size": 10}),
+            "batch_page",
+            json!({"batch_id": "batch-outside", "revision": 0, "page": 0, "page_size": 10}),
         ),
         tool_turn(
             "c2",
@@ -5752,6 +5772,16 @@ fn a_read_tool_denial_names_its_reason_and_is_recorded() {
     for (label, tool, input, reason, code) in cases {
         let f = fixture(&format!("denied-{label}"), vec![]);
         seed_batch(&f, "batch-b", json!({}), sar_products(), &[]);
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                None,
+                None,
+                Some("batch-b".into()),
+                None,
+                Some(0),
+            )
+            .unwrap();
         f.replay.turns.lock().unwrap().extend([
             tool_turn("r1", tool, input),
             text_turn(json!({"text": "读取未成功", "claims": []})),
@@ -5954,6 +5984,9 @@ fn the_r7_fenced_conclusion_is_cited_against_the_run_record() {
     let f = fixture("conclusion-r7-fenced", vec![]);
     let batch = "batch-unified-50757268-fbb4-4679-91c6-ece9c8687443";
     seed_batch(&f, batch, json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(&f.session, None, None, Some(batch.into()), None, Some(0))
+        .unwrap();
     f.replay.turns.lock().unwrap().extend([
         tool_turn(
             "b1",
@@ -7775,6 +7808,16 @@ fn natural_chinese_markdown_conclusion_with_thinking_stream_and_auto_provenance(
 
     let f = fixture("agent2-thinking-md", vec![]);
     seed_batch(&f, "batch-md-1", json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            None,
+            None,
+            Some("batch-md-1".into()),
+            None,
+            Some(0),
+        )
+        .unwrap();
     let pushed = Arc::new(Mutex::new(Vec::<AgentHostNotification>::new()));
     let pushed_sink = Arc::clone(&pushed);
     f.host
@@ -7962,8 +8005,15 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     // 1. Unprompted HH over continental land (Sichuan) is refused at propose_plan.
     {
         let f = fixture("agent2-s1-hh-unprompted", vec![]);
-        f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         f.replay.turns.lock().unwrap().extend([
             tool_turn(
@@ -8001,8 +8051,15 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     //    and halts widening time_range retries via SearchCircuitBreaker.
     {
         let f = fixture("agent2-s1-hh-explicit", vec![]);
-        f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-empty", json!({}), vec![], &[]);
@@ -8075,8 +8132,15 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
     //    even when time_range is widened each time.
     {
         let f = fixture("agent2-zero-breaker", vec![]);
-        f.fake
-            .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-z", json!({}), vec![], &[]);
@@ -8245,8 +8309,19 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
 #[test]
 fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
     let f = fixture("agent2-truncate", vec![]);
+    // Global workbench stays untouched on an unrelated AOI; session owns its own Tibet AOI.
     f.fake
         .application_set_working_aoi(&json!({"admin_code": "540000"}))
+        .unwrap();
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "540000"})),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
 
     f.replay.turns.lock().unwrap().extend([
@@ -8270,7 +8345,10 @@ fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
         .unwrap();
     events_of(&f, "conclusion", 1);
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "西藏自治区"
     );
 
@@ -8280,8 +8358,16 @@ fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
         .unwrap();
     events_of(&f, "conclusion", 2);
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "四川省"
+    );
+    // Global workbench AOI remains isolated on Tibet and was never overwritten by the session.
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["display_name"],
+        "西藏自治区"
     );
 
     let page = f.host.stream_poll(&f.session, 0).unwrap();
@@ -8321,9 +8407,12 @@ fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
         vec![run1]
     );
 
-    // Working AOI is restored back to Tibet (pre-Turn-2 snapshot)!
+    // Working AOI is restored back to Tibet (pre-Turn-2 snapshot) in the session!
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "西藏自治区"
     );
 
@@ -8408,11 +8497,20 @@ fn send_context_working_aoi_ref_hydrates_large_working_polygon_without_exceeding
         serde_json::to_vec(&large_geom).unwrap().len() > 256 * 1024,
         "test polygon must exceed 256 KiB inline SendContext limit"
     );
-    *f.fake.working_aoi.lock().unwrap() = json!({
-        "state": "active",
-        "display_name": "成都市",
-        "geometry": large_geom.clone(),
-    });
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({
+                "source_kind": "admin",
+                "display_name": "成都市",
+                "geometry": large_geom.clone(),
+            })),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     f.fake.search_start_terminal.store(true, Ordering::SeqCst);
     *f.fake.next_search_batch.lock().unwrap() = Some("batch-chengdu-large-poly".into());
     f.replay
@@ -8503,8 +8601,19 @@ fn premature_action_promise_and_guessed_admin_code_are_caught_and_recover_cleanl
     assert!(conclusion["text"].as_str().unwrap().contains("四川省"));
     assert_eq!(f.run_status(&run_id), "completed");
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "四川省"
+    );
+    assert_ne!(
+        f.fake
+            .application_working_aoi()
+            .unwrap()
+            .get("display_name")
+            .and_then(Value::as_str),
+        Some("四川省")
     );
 
     // Ensure the discarded Step 0 premature promise text was NOT leaked as an assistant message event!
@@ -8540,19 +8649,31 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
     assert!(!state_c.initialized);
     assert!(state_c.working_aoi.is_null());
 
-    // Session A runs its first turn -> snapshots 540000 into <session_dir>/workspace_state.json.
+    // Session A starts clean (#8 strict isolation): does NOT inherit Tibet from Manual Workbench.
     f.replay
         .turns
         .lock()
         .unwrap()
-        .push_back(raw_turn("已记录工作区。"));
+        .push_back(raw_turn("当前为干净会话起点。"));
     f.host
         .send(&f.session, "你好", SendContext::default())
         .unwrap();
     f.wait_for("conclusion");
     let state_a = f.host.session_workspace_state(&f.session).unwrap();
     assert!(state_a.initialized);
-    assert_eq!(state_a.working_aoi["display_name"], "西藏自治区");
+    assert_eq!(state_a.working_aoi["state"], "none");
+
+    // Session A explicitly binds Tibet (540000) for its own workflow.
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "540000"})),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
     // Global Map Workbench now switches to Sichuan (510000).
     f.fake
@@ -8594,7 +8715,7 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
     assert_eq!(searches[0]["aoi_name"], "西藏自治区");
     drop(searches);
 
-    // Session B starts after global switch -> snapshots Sichuan (510000).
+    // Session B starts after global switch -> ALSO starts clean (never inherits Sichuan 510000).
     let session_b = f
         .host
         .session_create(Some("sichuan".into()))
@@ -8611,7 +8732,7 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
         .unwrap();
     events_via(&f.host, &session_b, "conclusion", 1);
     let state_b = f.host.session_workspace_state(&session_b).unwrap();
-    assert_eq!(state_b.working_aoi["display_name"], "四川省");
+    assert_eq!(state_b.working_aoi["state"], "none");
 
     // session_set_working_aoi updates Session A without mutating global workbench AOI.
     let updated_a = f
@@ -8684,8 +8805,15 @@ fn multi_turn_search_then_create_task_and_auto_approve_twenty_gb_cap() {
         ),
         raw_turn("检索完成，请确认。"),
     ]);
-    f.fake
-        .application_set_working_aoi(&json!({"admin_code": "510000"}))
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "510000"})),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     f.host
         .send(&f.session, "检索数据", SendContext::default())
@@ -10494,6 +10622,7 @@ fn multimodal_image_and_text_attachments_flow_through_send_and_reject_spoofed_im
             data_base64: Some(fake_secret_b64.into()),
             text_content: None,
             size_bytes: Some(22),
+            attachment_id: None,
         }],
         ..SendContext::default()
     };
@@ -10516,6 +10645,7 @@ fn multimodal_image_and_text_attachments_flow_through_send_and_reject_spoofed_im
                 data_base64: Some(format!("data:image/png;base64,{valid_png_b64}")),
                 text_content: None,
                 size_bytes: Some(68),
+                attachment_id: None,
             },
             SendAttachment {
                 kind: "text".into(),
@@ -10524,6 +10654,7 @@ fn multimodal_image_and_text_attachments_flow_through_send_and_reject_spoofed_im
                 data_base64: None,
                 text_content: Some("研究区在银川，注意 sk-proj-FAKE1234567890abc 不得泄露".into()),
                 size_bytes: Some(64),
+                attachment_id: None,
             },
         ],
         ..SendContext::default()
@@ -10549,6 +10680,7 @@ fn multimodal_image_and_text_attachments_flow_through_send_and_reject_spoofed_im
             data_base64: None,
             text_content: Some("a".repeat(65_537)),
             size_bytes: Some(65_537),
+            attachment_id: None,
         }],
         ..SendContext::default()
     };
@@ -10568,6 +10700,7 @@ fn multimodal_image_and_text_attachments_flow_through_send_and_reject_spoofed_im
             data_base64: None,
             text_content: Some("x".repeat(50_000)),
             size_bytes: Some(50_000),
+            attachment_id: None,
         }],
         ..SendContext::default()
     };
@@ -11389,6 +11522,7 @@ fn outbound_messages_is_byte_identical_idempotent_and_colon_newline_in_tool_call
         data_base64: Some(valid_png_b64.into()),
         text_content: None,
         size_bytes: Some(68),
+        attachment_id: None,
     });
     let run1 = f.host.send(&f.session, "看看这张图并查状态", ctx1).unwrap();
     events_of(&f, "conclusion", 1);
@@ -11777,8 +11911,16 @@ fn verified_admin_code_persists_across_turns_and_cleans_up_on_truncate_and_delet
         .unwrap();
     events_of(&f, "conclusion", 2);
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "安徽省阜阳市"
+    );
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["state"],
+        "none",
+        "Agent working_aoi_set must stay isolated from global workbench AOI"
     );
 
     // Truncating from Turn 1 clears persisted verified_admin_codes.json.
@@ -11930,8 +12072,16 @@ fn admin_code_verification_is_session_scoped_and_distinguishes_refusal_reasons()
         .unwrap();
     events_of(&f, "conclusion", 2);
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "安徽省阜阳市"
+    );
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["state"],
+        "none",
+        "Agent working_aoi_set must stay isolated from global workbench AOI"
     );
 
     let trace2 = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run2}"))).unwrap();
@@ -11990,8 +12140,16 @@ fn open_geodata_query_extension_tool_records_verified_admin_code_for_session() {
         "open_geodata_query verified admin code state must persist in session dir"
     );
     assert_eq!(
-        f.fake.application_working_aoi().unwrap()["display_name"],
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["display_name"],
         "安徽省阜阳市"
+    );
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["state"],
+        "none",
+        "Agent working_aoi_set must stay isolated from global workbench AOI"
     );
 }
 
@@ -13122,6 +13280,7 @@ fn session_truncate_restores_large_image_and_text_attachments_and_session_delete
                 data_base64: Some(format!("data:image/png;base64,{large_b64}")),
                 text_content: None,
                 size_bytes: Some(450_000),
+                attachment_id: None,
             },
             SendAttachment {
                 kind: "file".into(),
@@ -13130,6 +13289,7 @@ fn session_truncate_restores_large_image_and_text_attachments_and_session_delete
                 data_base64: None,
                 text_content: Some(full_text.clone()),
                 size_bytes: Some(full_text.len() as u64),
+                attachment_id: None,
             },
         ],
         ..SendContext::default()
@@ -13797,5 +13957,604 @@ fn pre_approval_validation_hook_blocks_side_effects_and_persists_zero_plans_in_a
     assert_eq!(
         plan_count, 0,
         "invalid gis_local_process propose_plan must persist zero rows in agent_plans"
+    );
+}
+
+#[test]
+fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
+    let f = fixture("issue8-host-isolation", vec![]);
+    // Global workbench has Sentinel-1 results and Sichuan AOI.
+    seed_batch(&f, "batch-workbench-s1", json!({}), sar_products(), &[]);
+    f.fake
+        .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        .unwrap();
+
+    // 1. Session A runs normal Q&A and tries to inspect workbench_page, working_aoi_get, and workbench batch_page.
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "w1",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 10}),
+        ),
+        tool_turn("a1", "working_aoi_get", json!({})),
+        tool_turn(
+            "b1",
+            "batch_page",
+            json!({"batch_id": "batch-workbench-s1", "revision": 0, "page": 0, "page_size": 10}),
+        ),
+        raw_turn("普通问答已完成，未继承工作台结果。"),
+    ]);
+    let run_a = f
+        .host
+        .send(
+            &f.session,
+            "这个 Agent 做得怎么样？",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&run_a), "completed");
+    assert!(f.fake.searches.lock().unwrap().is_empty());
+
+    let detail_a = f.host.run_open(&run_a).unwrap();
+    let wb_res = detail_a
+        .events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.payload["tool_id"] == "workbench_page")
+        .expect("workbench_page tool_result");
+    assert_eq!(wb_res.payload["summary"]["total_count"], 0);
+    assert!(wb_res.payload["summary"]["batch_id"].is_null());
+    assert_eq!(wb_res.payload["summary"]["scope"], "agent_session");
+
+    let aoi_res = detail_a
+        .events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.payload["tool_id"] == "working_aoi_get")
+        .expect("working_aoi_get tool_result");
+    assert_eq!(aoi_res.payload["summary"]["state"], "none");
+
+    let denied_wb = tool_denied_events(&f, &run_a);
+    assert_eq!(denied_wb.len(), 1);
+    assert_eq!(denied_wb[0]["reason"], "batch_outside_session");
+
+    // 2. Session A produces its own batch-sess-a; Session B cannot read batch-sess-a either!
+    seed_batch(&f, "batch-sess-a", json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "540000"})),
+            None,
+            Some("batch-sess-a".into()),
+            None,
+            Some(0),
+        )
+        .unwrap();
+    // Global workbench AOI must still be Sichuan (510000).
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["display_name"],
+        "四川省"
+    );
+
+    let session_b = f
+        .host
+        .session_create(Some("session-b".into()))
+        .unwrap()
+        .session_id;
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "w2",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 10}),
+        ),
+        tool_turn(
+            "b2",
+            "batch_page",
+            json!({"batch_id": "batch-sess-a", "revision": 0, "page": 0, "page_size": 10}),
+        ),
+        raw_turn("会话 B 与会话 A 完全隔离。"),
+    ]);
+    let run_b = f
+        .host
+        .send(
+            &session_b,
+            "请检查当前会话已有的检索批次",
+            SendContext::default(),
+        )
+        .unwrap();
+    events_via(&f.host, &session_b, "conclusion", 1);
+    let detail_b = f.host.run_open(&run_b).unwrap();
+    let wb_b = detail_b
+        .events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.payload["tool_id"] == "workbench_page")
+        .expect("workbench_page tool_result in B");
+    assert_eq!(wb_b.payload["summary"]["total_count"], 0);
+    let denied_b = detail_b
+        .events
+        .iter()
+        .filter(|e| e.kind == "tool_denied")
+        .collect::<Vec<_>>();
+    assert_eq!(denied_b.len(), 1);
+    assert_eq!(denied_b[0].payload["reason"], "batch_outside_session");
+
+    // 4. Directly verify HostPort::new_isolated blocks working_aoi_get & workbench_page at the ToolPort layer.
+    let mut isolated_port = insar_agent::host::HostPort::new_isolated(f.fake.clone());
+    let port_aoi = insar_agent::executor::ToolPort::read(
+        &mut isolated_port,
+        "application_working_aoi",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(port_aoi.summary["state"], "none");
+    let port_wb = insar_agent::executor::ToolPort::read(
+        &mut isolated_port,
+        "application_workbench_page",
+        &json!({"page_index": 0, "page_size": 10}),
+    )
+    .unwrap();
+    assert_eq!(port_wb.summary["total_count"], 0);
+    assert_eq!(port_wb.summary["items"], json!([]));
+}
+
+#[test]
+fn session_clearing_layers_persists_empty_batch_and_prevents_resurrection() {
+    let f = fixture("issue6-clear-layers", vec![]);
+    seed_batch(&f, "batch-clear-1", json!({}), sar_products(), &[]);
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "540000"})),
+            None,
+            Some("batch-clear-1".into()),
+            Some("science.sentinel-1.standard.v1".into()),
+            Some(0),
+        )
+        .unwrap();
+
+    let updated = f
+        .host
+        .session_set_working_aoi(
+            &f.session,
+            None,
+            Some(true),
+            Some(String::new()),
+            Some(String::new()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(updated.active_batch_id, None);
+    assert_eq!(updated.active_resource_id, None);
+    assert!(updated.cleared_event_seq.is_some());
+
+    let reloaded = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(reloaded.active_batch_id, None);
+    assert_eq!(reloaded.working_aoi["state"], "none");
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "wb-after-clear",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 10}),
+        ),
+        raw_turn("图层清空后当前会话应无检索结果。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "查看当前检索列表", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 1);
+    let detail = f.host.run_open(&run_id).unwrap();
+    let wb = detail
+        .events
+        .iter()
+        .find(|e| e.kind == "tool_result" && e.payload["tool_id"] == "workbench_page")
+        .expect("workbench_page tool_result after clear");
+    assert_eq!(wb.payload["summary"]["total_count"], 0);
+    assert!(wb.payload["summary"]["batch_id"].is_null());
+}
+
+#[test]
+fn large_image_attachments_persist_on_disk_for_preview_enforce_security_and_cleanup() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let f = fixture("large-image-attachments", vec![]);
+
+    // 构造合法 PNG 头部的大图（> 512KB base64 上限），验证落盘与按需读取。
+    let mut big_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    big_png.resize(620 * 1024, 0x42);
+    let big_b64 = STANDARD.encode(&big_png);
+
+    // 1. 拒绝客户端伪造 attachment_id，且不得在磁盘创建 attachments/ 目录。
+    let forged_ctx = SendContext {
+        attachments: vec![SendAttachment {
+            kind: "image".into(),
+            name: "forged.png".into(),
+            mime_type: "image/png".into(),
+            data_base64: Some(big_b64.clone()),
+            text_content: None,
+            size_bytes: Some(big_png.len() as u64),
+            attachment_id: Some("att-forged-1".into()),
+        }],
+        ..SendContext::default()
+    };
+    assert!(matches!(
+        f.host.send(&f.session, "检查大图", forged_ctx),
+        Err(HostError::Invalid)
+    ));
+    assert!(!f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("attachments")
+        .exists());
+
+    // 2. 正常发送两轮含大图的消息：events.jsonl 剥离 data_base64、保留 attachment_id，模型消息无 attachment_id。
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "已接收第一张大图。", "claims": []})),
+        text_turn(json!({"text": "已接收第二张大图。", "claims": []})),
+    ]);
+    let send_big = |name: &str| SendContext {
+        attachments: vec![SendAttachment {
+            kind: "image".into(),
+            name: name.into(),
+            mime_type: "image/png".into(),
+            data_base64: Some(big_b64.clone()),
+            text_content: None,
+            size_bytes: Some(big_png.len() as u64),
+            attachment_id: None,
+        }],
+        ..SendContext::default()
+    };
+    f.host
+        .send(&f.session, "第一轮大图", send_big("shot1.png"))
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 1);
+    f.host
+        .send(&f.session, "第二轮大图", send_big("shot2.png"))
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let user_msgs: Vec<_> = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "message" && e.payload["role"] == "user")
+        .collect();
+    assert_eq!(user_msgs.len(), 2);
+    let att1 = &user_msgs[0].payload["context"]["attachments"][0];
+    let att2 = &user_msgs[1].payload["context"]["attachments"][0];
+    let id1 = att1["attachment_id"].as_str().expect("att1 id").to_owned();
+    let id2 = att2["attachment_id"].as_str().expect("att2 id").to_owned();
+    assert!(att1.get("data_base64").is_none());
+    assert!(att2.get("data_base64").is_none());
+
+    let loaded1 = f.host.read_session_attachment(&f.session, &id1).unwrap();
+    assert_eq!(loaded1.mime_type, "image/png");
+    assert_eq!(loaded1.data_base64, big_b64);
+
+    // 发给外部模型的 user_multimodal 绝不携带 attachment_id 或本地 attachments 路径。
+    {
+        let seen = f.replay.seen.lock().unwrap();
+        let sent_user = &seen[0][1];
+        assert!(!sent_user.content.contains(&id1));
+        assert!(!sent_user.content.contains("attachments"));
+    }
+
+    // 3. 反向安全校检：越权路径、篡改魔数、超限文件均拒绝；历史无 attachment_id 的 JSON 正常反序列化。
+    assert!(matches!(
+        f.host.read_session_attachment(&f.session, "../secret"),
+        Err(HostError::Invalid)
+    ));
+    assert!(matches!(
+        f.host.read_session_attachment(&f.session, "att-missing"),
+        Err(HostError::NotFound)
+    ));
+    let attachments_dir = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("attachments");
+    let bad_magic_path = attachments_dir.join("att-corrupt.png");
+    fs::write(&bad_magic_path, b"NOT_A_PNG_HEADER").unwrap();
+    assert!(matches!(
+        f.host.read_session_attachment(&f.session, "att-corrupt"),
+        Err(HostError::Invalid)
+    ));
+    let _ = fs::remove_file(&bad_magic_path);
+
+    let legacy_att: SendAttachment = serde_json::from_str(
+        r#"{"kind":"image","name":"old.png","mime_type":"image/png","size_bytes":100}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_att.attachment_id, None);
+
+    // 4. 截断第二轮：仅删 id2 附件文件，保留 id1 仍可读。
+    let seq2 = user_msgs[1].seq;
+    f.host.session_truncate(&f.session, seq2, false).unwrap();
+    assert!(f.host.read_session_attachment(&f.session, &id1).is_ok());
+    assert!(matches!(
+        f.host.read_session_attachment(&f.session, &id2),
+        Err(HostError::NotFound)
+    ));
+
+    // 5. 删除会话：清空 attachments/ 目录并从磁盘移除会话文件夹；已删除会话不可再读附件。
+    f.host.session_delete(&f.session).unwrap();
+    assert!(!attachments_dir.exists());
+    assert!(matches!(
+        f.host.read_session_attachment(&f.session, &id1),
+        Err(HostError::NotFound)
+    ));
+}
+
+#[test]
+fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases() {
+    // 1) ask_user_question rejects mixed single-question and multi-question fields;
+    //    goal_manifest separates candidates_ready / task_created / delivered phases;
+    //    multi-step plan failure after step 0 reports partial_failure=true and completed_step_count=1.
+    let f = fixture("harness-contracts-1", vec![]);
+    {
+        let dest = f.root.join("out").join("ITEM-A.zip");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"finished-insar-data").unwrap();
+        let mut store = f.fake.store.lock().unwrap();
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: "task-done".into(),
+                batch_id: "batch-a".into(),
+                selected_item_ids: vec!["ITEM-A".into()],
+                checked_item_ids: vec!["ITEM-A".into()],
+                page_index: 0,
+                page_size: 24,
+                output_root: f.root.join("out"),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-23T09:05:00Z".into(),
+            })
+            .unwrap();
+        store
+            .save_scheduler_download_result(&insar_core::DownloadItemResult {
+                task_id: "task-done".into(),
+                item_id: "ITEM-A".into(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: dest,
+                bytes_written: 19,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-11-28T00:00:00Z".into(),
+            })
+            .unwrap();
+        let revision = store
+            .load_task_record("task-done")
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "task-done".into(),
+                expected_revision: revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkCompleted,
+                    item_ids: vec!["ITEM-A".into()],
+                },
+                event_id: "complete-task-done".into(),
+                occurred_at: "2026-11-28T00:00:01Z".into(),
+            })
+            .unwrap();
+    }
+    f.host.set_max_steps(12);
+    *f.fake.next_search_batch.lock().unwrap() = None;
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .expect("set auto approve");
+
+    f.replay.turns.lock().unwrap().extend([
+        // Mixed single + multi question fields must fail validation cleanly
+        tool_turn(
+            "q-mixed",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": [{
+                    "id": "q1",
+                    "question_zh": "多题之一",
+                    "options": [{"label_zh": "B", "value": "b"}]
+                }]
+            }),
+        ),
+        // Mixed non-array questions + single-question field must also be rejected
+        tool_turn(
+            "q-mixed-badtype",
+            "ask_user_question",
+            json!({
+                "question_zh": "单题正文",
+                "options": [{"label_zh": "A", "value": "a"}],
+                "questions": "bad"
+            }),
+        ),
+        // Two-step plan: working_aoi_set succeeds, search_start fails -> partial_failure
+        tool_turn("aoi-lookup", "admin_boundary_search", json!({"query": "510000"})),
+        tool_turn(
+            "plan-partial",
+            "propose_plan",
+            json!({
+                "steps": [
+                    {
+                        "tool_id": "working_aoi_set",
+                        "label_zh": "设定四川省工作区",
+                        "input": {"admin_code": "510000"}
+                    },
+                    {
+                        "tool_id": "search_start",
+                        "label_zh": "检索 Sentinel-1",
+                        "input": {
+                            "resource_id": "science.sentinel-1.slc.v1",
+                            "aoi": {"ref": "working_aoi"},
+                            "time_range": {"start": "2026-01-01T00:00:00Z", "end": "2026-06-01T00:00:00Z"}
+                        }
+                    }
+                ]
+            }),
+        ),
+        // goal_manifest distinguishes candidates_ready (batch_id), task_created (not terminal), delivered (terminal)
+        tool_turn(
+            "gm-def",
+            "goal_manifest",
+            json!({
+                "action": "define",
+                "title_zh": "多阶段交付测试",
+                "items": [
+                    {"item_id": "search", "label_zh": "候选检索"},
+                    {"item_id": "dl", "label_zh": "文件下载"}
+                ]
+            }),
+        ),
+        tool_turn(
+            "gm-cand",
+            "goal_manifest",
+            json!({
+                "action": "bind",
+                "item_id": "search",
+                "status": "candidates_ready",
+                "batch_id": "batch-a"
+            }),
+        ),
+        tool_turn(
+            "gm-task",
+            "goal_manifest",
+            json!({
+                "action": "bind",
+                "item_id": "dl",
+                "status": "task_created",
+                "task_id": "task-a"
+            }),
+        ),
+        tool_turn(
+            "gm-deliv-premature",
+            "goal_manifest",
+            json!({
+                "action": "bind",
+                "item_id": "dl",
+                "status": "delivered",
+                "task_id": "task-a"
+            }),
+        ),
+        tool_turn(
+            "gm-deliv",
+            "goal_manifest",
+            json!({
+                "action": "bind",
+                "item_id": "dl",
+                "status": "delivered",
+                "task_id": "task-done"
+            }),
+        ),
+        raw_turn("已完成全部交付阶段验证。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "先设置四川省并按多阶段完成数据准备",
+            SendContext::default(),
+        )
+        .unwrap();
+    let conc = f.wait_for("conclusion").payload;
+    assert_eq!(conc["run_id"], json!(run_id));
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert_eq!(detail.run.status, "completed");
+
+    let seen = f.replay.seen.lock().unwrap();
+    let tool_msgs: Vec<String> = seen
+        .iter()
+        .flatten()
+        .filter(|m| m.role == "tool")
+        .map(|m| m.content.clone())
+        .collect();
+
+    assert!(
+        tool_msgs.iter().any(|m| m.contains("mutually exclusive")),
+        "mixed question_zh + questions must be rejected: {tool_msgs:?}"
+    );
+    assert!(
+        tool_msgs.iter().any(|m| {
+            m.contains("\"partial_failure\":true")
+                && m.contains("\"completed_step_count\":1")
+                && m.contains("\"total_step_count\":2")
+        }),
+        "2-step plan failing at step 2 must report partial_failure=true & completed_step_count=1: {tool_msgs:?}"
+    );
+    assert!(
+        tool_msgs.iter().any(|m| {
+            m.contains("\"task_created_count\":1")
+                && m.contains("\"candidates_ready_count\":1")
+                && m.contains("\"all_ready\":false")
+        }),
+        "task_created must NOT mark all_ready=true before delivery: {tool_msgs:?}"
+    );
+    assert!(
+        tool_msgs
+            .iter()
+            .any(|m| m.contains("goal_task_not_completed")),
+        "queued task_a must NOT be allowed to bind as delivered: {tool_msgs:?}"
+    );
+    assert!(
+        tool_msgs.iter().any(|m| {
+            m.contains("\"delivered_count\":1")
+                && m.contains("\"candidates_ready_count\":1")
+                && m.contains("\"all_ready\":true")
+        }),
+        "delivered + candidates_ready must achieve all_ready=true: {tool_msgs:?}"
+    );
+}
+
+#[test]
+fn intermediate_progress_commentary_with_tool_calls_persists_as_assistant_messages() {
+    let commentary_turn = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"reasoning_content": "**Checking sources**", "content": "先确认一下可用数据源清单，马上接着查。"}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c-prog-1","function":{"name":"source_list","arguments":"{}"}}]}}]}),
+    );
+    let f = fixture(
+        "intermediate-commentary",
+        vec![
+            commentary_turn,
+            raw_turn("数据源已核实，共支持以上常用集合。"),
+        ],
+    );
+    let run_id = f
+        .host
+        .send(&f.session, "查一下尼泊尔可用数据源", SendContext::default())
+        .unwrap();
+    let conc = f.wait_for("conclusion").payload;
+    assert_eq!(conc["run_id"], json!(run_id));
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert_eq!(detail.run.status, "completed");
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let assistant_msgs: Vec<_> = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "message" && e.payload["role"] == "assistant")
+        .collect();
+    assert!(
+        assistant_msgs
+            .iter()
+            .any(|e| e.payload["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("先确认一下可用数据源清单"))),
+        "intermediate commentary beside tool_calls must persist as an assistant message event: {assistant_msgs:?}"
+    );
+    let thinking_done: Vec<_> = page
+        .events
+        .iter()
+        .filter(|e| e.kind == "thinking" && e.payload["status"] == "done")
+        .collect();
+    assert!(
+        thinking_done.iter().any(|e| e.payload["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("**Checking sources**"))),
+        "thinking summary header must also persist: {thinking_done:?}"
     );
 }

@@ -799,11 +799,14 @@ fn resolve_os_system_proxy(scheme: &str, host: &str, port: u16) -> Option<String
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Ok(out) = std::process::Command::new("reg")
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
             if out.status.success() {

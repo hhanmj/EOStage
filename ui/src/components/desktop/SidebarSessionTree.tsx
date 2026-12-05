@@ -578,7 +578,7 @@ export function SidebarSessionTree({
           ? organizer.failedRename.draft
           : title;
       return (
-        <div key={session.session_id} className={cn("flex h-[30px] shrink-0 items-center px-1", indent && "pl-5")}>
+        <div key={session.session_id} className={cn("flex sp-rail-row shrink-0 items-center px-1", indent && "pl-5")}>
           <InlineRenameInput
             initial={initialTitle}
             label={t("shell.sessions.name")}
@@ -619,7 +619,7 @@ export function SidebarSessionTree({
         }}
         style={{ "--row-index": Math.min(rowIndex, 10) } as React.CSSProperties}
         className={cn(
-          "sp-stagger-fade-row group relative flex h-[30px] w-full shrink-0 items-center rounded-[9px] transition-colors",
+          "sp-stagger-fade-row group relative flex sp-rail-row w-full shrink-0 items-center rounded-[9px] transition-colors",
           isActive
             ? "bg-black/[0.072] font-medium text-[#18181b] dark:bg-white/[0.09] dark:text-white"
             : "text-[#3f3f46] hover:bg-black/[0.045] dark:text-[#a1a1aa] dark:hover:bg-white/[0.052]",
@@ -778,7 +778,7 @@ export function SidebarSessionTree({
                       )}
                     >
                       {renamingWorkspace === workspace.workspace_id ? (
-                        <div className="flex h-[30px] shrink-0 items-center px-1">
+                        <div className="flex sp-rail-row shrink-0 items-center px-1">
                           <InlineRenameInput
                             initial={
                               organizer.failedRename?.kind === "workspace" &&
@@ -800,7 +800,7 @@ export function SidebarSessionTree({
                           />
                         </div>
                       ) : (
-                        <div className="group relative flex h-[30px] w-full shrink-0 items-center rounded-[9px] text-[#3f3f46] transition-colors hover:bg-black/[0.045] dark:text-[#a1a1aa] dark:hover:bg-white/[0.052]">
+                        <div className="group relative flex sp-rail-row w-full shrink-0 items-center rounded-[9px] text-[#3f3f46] transition-colors hover:bg-black/[0.045] dark:text-[#a1a1aa] dark:hover:bg-white/[0.052]">
                           <button
                             type="button"
                             aria-expanded={!isCollapsed}

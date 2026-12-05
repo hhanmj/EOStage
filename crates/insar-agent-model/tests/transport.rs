@@ -919,3 +919,60 @@ fn downgrade_excess_host_vision_messages_caps_live_images_and_preserves_user_upl
     assert_eq!(msgs[2].role, "user_multimodal");
     assert_eq!(msgs[3].role, "user_multimodal");
 }
+
+#[test]
+fn codex_and_responses_reasoning_summary_detailed_only_when_thinking_enabled() {
+    let msgs = [Message {
+        role: "user".into(),
+        content: "Summarize".into(),
+    }];
+
+    // 1. Codex + ProviderDefault + explicit effort -> effort + summary: "detailed"
+    let codex_effort = ModelRoute::new(
+        Protocol::Responses,
+        "https://chatgpt.com/backend-api/codex",
+        "gpt-5.3-codex",
+    )
+    .unwrap()
+    .with_reasoning(ReasoningMode::ProviderDefault)
+    .with_reasoning_effort(Some("medium".into()));
+    let (_, body_effort) = codex_effort.request(&msgs, &[]).unwrap();
+    assert_eq!(
+        body_effort["reasoning"],
+        json!({"effort": "medium", "summary": "detailed"})
+    );
+
+    // 2. Codex + ProviderDefault + default (no effort) -> summary: "detailed"
+    let codex_default = ModelRoute::new(
+        Protocol::Responses,
+        "https://chatgpt.com/backend-api/codex",
+        "gpt-5.3-codex",
+    )
+    .unwrap()
+    .with_reasoning(ReasoningMode::ProviderDefault);
+    let (_, body_default) = codex_default.request(&msgs, &[]).unwrap();
+    assert_eq!(body_default["reasoning"], json!({"summary": "detailed"}));
+
+    // Explicit non-reasoning models on Codex do not get summary
+    let codex_non_reasoning = ModelRoute::new(
+        Protocol::Responses,
+        "https://chatgpt.com/backend-api/codex",
+        "gpt-5-chat-latest",
+    )
+    .unwrap()
+    .with_reasoning(ReasoningMode::ProviderDefault);
+    let (_, body_chat) = codex_non_reasoning.request(&msgs, &[]).unwrap();
+    assert!(body_chat.get("reasoning").is_none());
+
+    // 3. ReasoningMode::Off never attaches summary
+    let codex_off = ModelRoute::new(
+        Protocol::Responses,
+        "https://chatgpt.com/backend-api/codex",
+        "gpt-5-codex",
+    )
+    .unwrap()
+    .with_reasoning(ReasoningMode::Off);
+    let (_, body_off) = codex_off.request(&msgs, &[]).unwrap();
+    assert_eq!(body_off["reasoning"], json!({"effort": "minimal"}));
+    assert!(body_off["reasoning"].get("summary").is_none());
+}

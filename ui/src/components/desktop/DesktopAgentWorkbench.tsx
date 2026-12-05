@@ -173,6 +173,7 @@ import {
   isPassiveDismissQuestionOption,
 } from "./agent/AgentQuestionCard";
 import { notifyEOStageAccountChanged } from "@/shell/api/eostageAccount";
+import { invalidateSubscriptionQuotaCache } from "@/shell/components/settings/ModelChannelsSettingsTab";
 import {
   inferResourceIdFromSceneId,
   matchSceneIdFromList,
@@ -188,11 +189,13 @@ import {
   MAX_COMPOSER_ATTACHMENTS,
   formatAttachmentSize,
   fromWireAttachments,
+  mergeUniqueComposerAttachments,
   readFileAsComposerAttachment,
   toWireAttachments,
   type ComposerAttachment,
   type WireAgentAttachment,
 } from "./agent/composerAttachments";
+import { ImageLightboxModal, type LightboxImageItem } from "@/components/ui/ImageLightboxModal";
 import { createdTaskCount } from "@/shell/api/agentWork";
 import {
   resolvePanelOpen,
@@ -281,6 +284,21 @@ export const stopAllFixtureFactory = import.meta.env.DEV ? createFixtureStopAllR
 const AGENT_MODEL_SELECTION_STORAGE_KEY = "eostage.agent.modelSelection";
 const sessionModelSelections: Record<string, AgentModelSelection | null> = {};
 
+const runThinkingStartedAtCache = new Map<string, number>();
+
+function ensureCachedRunStartedAt(runId: string, candidateMs?: number | null): number {
+  const existing = runThinkingStartedAtCache.get(runId);
+  if (typeof candidateMs === "number" && Number.isFinite(candidateMs) && candidateMs > 0) {
+    const best = existing !== undefined ? Math.min(existing, candidateMs) : candidateMs;
+    runThinkingStartedAtCache.set(runId, best);
+    return best;
+  }
+  if (existing !== undefined) return existing;
+  const now = Date.now();
+  runThinkingStartedAtCache.set(runId, now);
+  return now;
+}
+
 function readStoredModelSelection(): AgentModelSelection | null {
   try {
     return typeof window !== "undefined"
@@ -360,6 +378,8 @@ export interface DesktopAgentWorkbenchProps {
   batchId?: string | null;
   sessionBatches?: readonly AgentSessionBatchEntry[];
   activeBatchFilter?: "all" | string;
+  clearedEventSeq?: number | null;
+  layersClearNonce?: number;
   onSelectBatchFilter?: (filter: "all" | string) => void;
   onOpenInMapWorkbench?: (
     resourceId?: string | null,
@@ -602,6 +622,8 @@ export function DesktopAgentWorkbench({
   batchId = null,
   sessionBatches,
   activeBatchFilter,
+  clearedEventSeq = null,
+  layersClearNonce = 0,
   onSelectBatchFilter,
   onOpenInMapWorkbench,
   onSyncWorkingAoi,
@@ -824,6 +846,7 @@ export function DesktopAgentWorkbench({
     return "collapsed";
   });
   const [dockSplitRatio, setDockSplitRatio] = useState<number>(0.45);
+  const [isDraggingDockSeparator, setIsDraggingDockSeparator] = useState(false);
   const splitContainerColumnRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveRawBatches =
@@ -1047,6 +1070,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [liveThinkingExpanded, setLiveThinkingExpanded] = useState<boolean>(true);
 
   // 活动会话：响应 openSessionId 切换与「新对话」nonce（各对话独立保存草稿，新建对话开启空白草稿），真正变化时上报上层
+  const createdSessionPendingSendRef = useRef<string | null>(null);
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId, sessionGuard] = useAgentActiveSession({
     openSessionId,
     newChatNonce,
@@ -1056,11 +1082,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setLiveDelta(null);
     },
     onNewChat: () => {
+      createdSessionPendingSendRef.current = null;
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
+      setComposerAttachments([]);
+      setAttachmentError(null);
       setLiveDelta(null);
       setEvents([]);
       setRuns([]);
@@ -1068,6 +1097,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setAutoCancelOutcomes({});
     },
   });
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const prevOpenSessionIdRef = useRef<string | null>(openSessionId);
+  useEffect(() => {
+    if (openSessionId === prevOpenSessionIdRef.current) return;
+    prevOpenSessionIdRef.current = openSessionId;
+    if (openSessionId && openSessionId !== createdSessionPendingSendRef.current) {
+      setComposerAttachments([]);
+      setAttachmentError(null);
+    }
+  }, [openSessionId]);
   const [_loadingSessions, setLoadingSessions] = useState<boolean>(true);
   const [loadingSessionHistory, setLoadingSessionHistory] = useState<boolean>(false);
   const showSessionHistorySkeleton = useDelayedFlag(loadingSessionHistory);
@@ -1255,6 +1295,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
   ]);
 
   const autoHydratedHistoryBatchesRef = useRef<Set<string>>(new Set());
+  const localClearedEventSeqRef = useRef<Map<string, number>>(new Map());
+  const effectiveClearedEventSeq = Math.max(
+    clearedEventSeq ?? 0,
+    activeSessionId ? (localClearedEventSeqRef.current.get(activeSessionId) ?? 0) : 0
+  );
 
   useEffect(() => {
     setHydratedBatchScenes([]);
@@ -1263,12 +1308,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setLocalBatchFilter("all");
     setDockMode("collapsed");
     autoHydratedHistoryBatchesRef.current.clear();
+    sentImageFallbackByRunRef.current.clear();
+    loadingAttachmentKeysRef.current.clear();
+    loadedAttachmentKeysOrderRef.current = [];
+    setLoadedAttachmentsByKey({});
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!layersClearNonce) return;
+    setHydratedBatchScenes([]);
+    setHydratedBatchTotalCount(null);
+    setLocalHydratedBatches([]);
+    setLocalBatchFilter("all");
+    if (activeSessionId) {
+      const maxSeq = events.reduce(
+        (m, ev) => (typeof ev.seq === "number" && ev.seq > m ? ev.seq : m),
+        0
+      );
+      if (maxSeq > 0) {
+        localClearedEventSeqRef.current.set(activeSessionId, maxSeq);
+      }
+    }
+  }, [layersClearNonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 历史多源会话自动补齐：扫描当前会话事件流中的全部非空检索批次（如 Sentinel-1 + Sentinel-2 + NISAR + Landsat），确保打开旧会话也能恢复全部数据源
   useEffect(() => {
     if (!activeSessionId || isFixtureMode || events.length === 0) return;
-    const discovered = extractSessionBatchesFromEvents(events);
+    const minSeq = Math.max(
+      clearedEventSeq ?? 0,
+      localClearedEventSeqRef.current.get(activeSessionId) ?? 0
+    );
+    const discovered = extractSessionBatchesFromEvents(events, minSeq);
     if (discovered.length === 0) return;
     const knownIds = new Set(effectiveBatchCollection.batches.map((b) => b.batchId));
     for (const item of discovered) {
@@ -1313,6 +1383,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   }, [
     activeSessionId,
+    clearedEventSeq,
     effectiveBatchCollection.batches,
     events,
     isFixtureMode,
@@ -1412,6 +1483,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (!resolvedBatchId) {
         for (let i = events.length - 1; i >= 0; i--) {
           const ev = events[i];
+          if (effectiveClearedEventSeq > 0 && typeof ev.seq === "number" && ev.seq <= effectiveClearedEventSeq) {
+            break;
+          }
           const p = (ev.payload || {}) as Record<string, any>;
           if (typeof p.batch_id === "string" && p.batch_id.trim()) {
             resolvedBatchId = p.batch_id.trim();
@@ -1503,6 +1577,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       effectiveActiveBatchId,
       effectiveActiveResourceId,
       effectiveBatchCollection.batches,
+      effectiveClearedEventSeq,
       effectiveScenes,
       events,
       handleSelectDatasetFilter,
@@ -1645,12 +1720,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setRevertTarget(null);
   }, [activeSessionId]);
 
-  // 每次官方/Agent 对话轮次结束时，即时及延迟 1.5s 触发侧边栏 Credits 余额刷新
+  // 每次官方/Agent 对话轮次结束时，即时及延迟 1.5s 触发侧边栏 Credits 余额刷新，并使订阅渠道额度缓存失效
   const prevActiveRunIdRef = useRef<string | null>(null);
   useEffect(() => {
     const prev = prevActiveRunIdRef.current;
     prevActiveRunIdRef.current = activeRunId;
     if (prev && !activeRunId) {
+      runThinkingStartedAtCache.delete(prev);
+      invalidateSubscriptionQuotaCache();
       notifyEOStageAccountChanged();
       const timer = window.setTimeout(() => {
         notifyEOStageAccountChanged();
@@ -2019,8 +2096,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
     },
     [activeSessionId]
   );
-  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
-  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [loadedAttachmentsByKey, setLoadedAttachmentsByKey] = useState<
+    Record<string, string | "failed">
+  >({});
+  const loadedAttachmentsByKeyRef = useRef(loadedAttachmentsByKey);
+  loadedAttachmentsByKeyRef.current = loadedAttachmentsByKey;
+  const loadedAttachmentKeysOrderRef = useRef<string[]>([]);
+  const loadingAttachmentKeysRef = useRef<Set<string>>(new Set());
+  const sentImageFallbackByRunRef = useRef<Map<string, string>>(new Map());
+  const [messageLightbox, setMessageLightbox] = useState<{
+    images: LightboxImageItem[];
+    initialIndex: number;
+  } | null>(null);
   const composerAttachmentsRef = useRef<ComposerAttachment[]>([]);
   composerAttachmentsRef.current = composerAttachments;
 
@@ -2052,9 +2139,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
     if (added.length > 0) {
-      setComposerAttachments((prev) =>
-        [...prev, ...added].slice(0, MAX_COMPOSER_ATTACHMENTS)
-      );
+      setComposerAttachments((prev) => mergeUniqueComposerAttachments(prev, added));
     }
     if (firstError) {
       setAttachmentError(firstError);
@@ -2539,6 +2624,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setRuns(runList);
 
       if (runningRun) {
+        const parsed = runningRun.started_at ? Date.parse(runningRun.started_at) : NaN;
+        ensureCachedRunStartedAt(runningRun.run_id, Number.isFinite(parsed) ? parsed : null);
         setActiveRunId(runningRun.run_id);
       } else {
         setActiveRunId(null);
@@ -2552,6 +2639,72 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
   }, [bridge?.agent, forcedSubscene, isFixtureMode, sessionGuard, t]);
+
+  useEffect(() => {
+    const readAttachment = bridge?.agent?.readSessionAttachment;
+    if (isFixtureMode || !activeSessionId || !readAttachment) return;
+    const pending: Array<{ sessionId: string; attachmentId: string; cacheKey: string }> = [];
+    for (const ev of events) {
+      if (ev.kind !== "message" || ev.payload?.role !== "user") continue;
+      const ctx = ev.payload?.context;
+      if (!ctx || typeof ctx !== "object") continue;
+      const atts = (ctx as Record<string, unknown>).attachments;
+      if (!Array.isArray(atts)) continue;
+      for (const rawAtt of atts) {
+        if (!rawAtt || typeof rawAtt !== "object") continue;
+        const att = rawAtt as WireAgentAttachment;
+        if (att.kind !== "image" || att.data_base64 || !att.attachment_id) continue;
+        const cacheKey = `${activeSessionId}:${att.attachment_id}`;
+        if (
+          Object.prototype.hasOwnProperty.call(loadedAttachmentsByKeyRef.current, cacheKey) ||
+          loadingAttachmentKeysRef.current.has(cacheKey)
+        ) {
+          continue;
+        }
+        loadingAttachmentKeysRef.current.add(cacheKey);
+        pending.push({
+          sessionId: activeSessionId,
+          attachmentId: att.attachment_id,
+          cacheKey,
+        });
+      }
+    }
+    if (pending.length === 0) return;
+
+    const token = sessionGuard.capture();
+    for (const item of pending) {
+      void readAttachment(item.sessionId, item.attachmentId)
+        .then((res) => {
+          loadingAttachmentKeysRef.current.delete(item.cacheKey);
+          if (!sessionGuard.stillCurrent(token) || token.sessionId !== item.sessionId) return;
+          const b64 = (res?.data_base64 || "").trim();
+          const value: string | "failed" = b64
+            ? b64.startsWith("data:")
+              ? b64
+              : `data:${res.mime_type || "image/png"};base64,${b64}`
+            : "failed";
+          setLoadedAttachmentsByKey((prev) => {
+            const next = { ...prev, [item.cacheKey]: value };
+            const order = loadedAttachmentKeysOrderRef.current.filter((k) => k !== item.cacheKey);
+            order.push(item.cacheKey);
+            while (order.length > 64) {
+              const oldest = order.shift();
+              if (oldest) delete next[oldest];
+            }
+            loadedAttachmentKeysOrderRef.current = order;
+            return next;
+          });
+        })
+        .catch(() => {
+          loadingAttachmentKeysRef.current.delete(item.cacheKey);
+          if (!sessionGuard.stillCurrent(token) || token.sessionId !== item.sessionId) return;
+          setLoadedAttachmentsByKey((prev) => ({
+            ...prev,
+            [item.cacheKey]: "failed",
+          }));
+        });
+    }
+  }, [activeSessionId, bridge?.agent?.readSessionAttachment, events, isFixtureMode, sessionGuard]);
 
   useEffect(() => {
     if (activeSessionId) {
@@ -2646,6 +2799,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
             }
             setActiveRunId(null);
             setLiveDelta(null);
+            runThinkingStartedAtCache.delete(activeRunId);
+            invalidateSubscriptionQuotaCache(resolvedChId);
             const updatedRuns = await bridge.agent!.runsList(activeSessionId);
             if (
               pollEpoch === streamEpochRef.current &&
@@ -2665,6 +2820,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
           setRuns(latestRuns);
           const currentRun = latestRuns.find((r) => r.run_id === activeRunId);
           if (currentRun && currentRun.status !== "running") {
+            runThinkingStartedAtCache.delete(activeRunId);
+            invalidateSubscriptionQuotaCache();
             setActiveRunId(null);
             setLiveDelta(null);
           }
@@ -2733,18 +2890,26 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 assistantText: "",
               };
           if (payload.kind === "thinking_start") {
+            const started = ensureCachedRunStartedAt(
+              payload.run_id,
+              payload.started_at_ms ?? base.startedAtMs
+            );
             return {
               ...base,
               thinkingStatus: "thinking",
-              startedAtMs: payload.started_at_ms ?? base.startedAtMs ?? Date.now(),
+              startedAtMs: started,
             };
           }
           if (payload.kind === "thinking") {
+            const started = ensureCachedRunStartedAt(
+              payload.run_id,
+              payload.started_at_ms ?? base.startedAtMs
+            );
             return {
               ...base,
               thinkingStatus: "thinking",
               thinkingText: base.thinkingText + (payload.delta || ""),
-              startedAtMs: payload.started_at_ms ?? base.startedAtMs ?? Date.now(),
+              startedAtMs: started,
             };
           }
           if (payload.kind === "thinking_end") {
@@ -3005,6 +3170,30 @@ function saveStoredSessionDraft(key: string, value: string): void {
     return map;
   }, [runs]);
 
+  const activeRunStartedAtMs = useMemo(() => {
+    if (!activeRunId) return null;
+    const activeRunRow = runs.find((r) => r.run_id === activeRunId);
+    const parsedRunStart = activeRunRow?.started_at ? Date.parse(activeRunRow.started_at) : NaN;
+    let earliestItemStart: number | null = null;
+    for (const item of classifiedItems) {
+      if (
+        item.kind === "thinking" &&
+        item.run_id === activeRunId &&
+        typeof item.started_at_ms === "number" &&
+        item.started_at_ms > 0
+      ) {
+        earliestItemStart =
+          earliestItemStart === null ? item.started_at_ms : Math.min(earliestItemStart, item.started_at_ms);
+      }
+    }
+    const deltaStart = liveDelta?.runId === activeRunId ? liveDelta.startedAtMs : null;
+    const candidate =
+      (Number.isFinite(parsedRunStart) && parsedRunStart > 0 ? parsedRunStart : null) ??
+      earliestItemStart ??
+      deltaStart;
+    return ensureCachedRunStartedAt(activeRunId, candidate);
+  }, [activeRunId, classifiedItems, liveDelta?.runId, liveDelta?.startedAtMs, runs]);
+
   // 轮次级统一总工作过程时间线：
   // - 外层总计（工作中 / 已工作 X.X 秒）：记录整轮从开始到完成的实际端到端耗时，不再被单个思考耗时覆盖导致倒退；
   // - 内层思考块（思考 · 持续了 X.X 秒）：每个思考块独立可展开/收起，思考中展开、完成后按工作步骤显示设置自动收起或保留展开。
@@ -3160,6 +3349,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
       if (runMinStartMs !== null) {
         startedAtMs = startedAtMs === null ? runMinStartMs : Math.min(startedAtMs, runMinStartMs);
+      }
+      if (startedAtMs === null && activeRunId && turnRunIds.has(activeRunId)) {
+        startedAtMs = activeRunStartedAtMs;
       }
 
       let durationMs = 0;
@@ -3426,12 +3618,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
     setActionError(null);
     let targetSessionId = options?.targetSessionOverride ?? activeSessionId;
+    const sendToken = sessionGuard.capture();
+    let createdHere = false;
+    const isSendStillCurrent = () => {
+      if (!sessionGuard.noNewChatSince(sendToken)) return false;
+      if (createdHere) {
+        return !activeSessionIdRef.current || activeSessionIdRef.current === targetSessionId;
+      }
+      return sessionGuard.stillCurrent(sendToken);
+    };
 
     try {
       // 若当前没有活动会话，先创建一个并立即固化当前工作台 AOI/结果快照到该新会话
       if (!targetSessionId) {
         const created = await agent.sessionsCreate(sessionTitleFromRequest(sessionTitleSeed));
+        if (!sessionGuard.stillCurrent(sendToken)) return;
         targetSessionId = created.session_id;
+        createdHere = true;
+        createdSessionPendingSendRef.current = created.session_id;
         lastProcessedWorkspaceSeqRef.current = 0;
         const draftSelection = resolveModelSelection(
           channels,
@@ -3443,6 +3647,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         modelSelectionRef.current = draftSelection;
         if (onSessionCreatedSnapshot) {
           await onSessionCreatedSnapshot(created.session_id);
+          if (!isSendStillCurrent()) return;
         }
         sessionDraftsRef.current["__new__"] = "";
         saveStoredSessionDraft("__new__", "");
@@ -3453,6 +3658,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
         setActiveSessionId(created.session_id);
         await refreshSessions(created.session_id);
+        if (!isSendStillCurrent()) return;
       }
 
       // 只要 pendingSessionMode 非 null 且有目标会话，发送前都先应用；成功才清空；失败不发送并保留输入
@@ -3462,6 +3668,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           targetSessionId,
           pendingSessionMode
         );
+        if (!isSendStillCurrent()) return;
         if (!applied.ok) {
           setActionError(t("agent.permission.applyFailed"));
           return;
@@ -3520,8 +3727,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
               geometry: resolvedGeometry,
             }
           : null,
-        timeRange ?? null,
-        sourceId ?? null,
+        null,
+        null,
         resolveModelSelection(channels, activeModelSelection)
       );
       const sendContext =
@@ -3533,6 +3740,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       let runId: string | null = null;
       const maxAttempts = options?.retryOnBusy ? 25 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (!isSendStillCurrent()) return;
         try {
           runId = await bridge.agent.send(targetSessionId, trimmed, sendContext);
           break;
@@ -3547,7 +3755,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
           await new Promise((r) => setTimeout(r, 150));
         }
       }
-      if (!runId) return;
+      if (!runId || !isSendStillCurrent()) return;
+
+      if (options?.attachments && options.attachments.length > 0) {
+        options.attachments.forEach((att, attIdx) => {
+          if (att.kind !== "image") return;
+          const rawUrl = att.previewUrl || att.dataBase64;
+          if (!rawUrl) return;
+          const normalized = rawUrl.startsWith("data:")
+            ? rawUrl
+            : `data:${att.mimeType || "image/png"};base64,${rawUrl}`;
+          sentImageFallbackByRunRef.current.set(`${runId}:${attIdx}`, normalized);
+        });
+      }
 
       if (options?.clearComposerOnSuccess) {
         setInputText("");
@@ -3557,10 +3777,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setAttachmentError(null);
       }
       setLiveDelta(null);
+      ensureCachedRunStartedAt(runId, Date.now());
       setActiveRunId(runId);
 
       // 立即触发一次拉取
-      const page = await bridge.agent.streamPoll(targetSessionId, cursorRef.current);
+      const page = await agent.streamPoll(targetSessionId, cursorRef.current);
+      if (!isSendStillCurrent()) return;
       if (page.events.length > 0) {
         cursorRef.current = page.cursor;
         setEvents((prev) => {
@@ -3570,14 +3792,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
         });
       }
 
-      const updatedRuns = await bridge.agent.runsList(targetSessionId);
+      const updatedRuns = await agent.runsList(targetSessionId);
+      if (!isSendStillCurrent()) return;
       setRuns(updatedRuns);
       const justSentRun = updatedRuns.find((r) => r.run_id === runId);
       if (justSentRun && justSentRun.status !== "running") {
         setActiveRunId(null);
       }
     } catch (err: any) {
+      if (!isSendStillCurrent()) return;
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
+    } finally {
+      if (createdHere && createdSessionPendingSendRef.current === targetSessionId) {
+        createdSessionPendingSendRef.current = null;
+      }
     }
   };
 
@@ -3732,11 +3960,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
       return;
     }
     if (!activeSessionId || !bridge?.agent) return;
+    const turnToken = sessionGuard.capture();
     try {
       setActionError(null);
       const res = bridge.agent.sessionTruncate
         ? await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, true)
         : null;
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       if (res) {
         cursorRef.current = res.cursor;
         lastProcessedWorkspaceSeqRef.current = Math.min(
@@ -3755,22 +3985,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setHydratedBatchTotalCount(null);
       setLocalBatchFilter("all");
       await onAgentSessionTruncated?.({
-        sessionId: activeSessionId,
+        sessionId: turnToken.sessionId!,
         keptBatchIds,
         restoreWorkspace: true,
         aoiRestored: Boolean(res?.aoi_restored),
         workspaceRestored: Boolean(res?.workspace_restored),
         cancelledTaskIds: res?.cancelled_task_ids ?? [],
       });
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       const wireAttachmentsToResend =
         res?.reverted_attachments && res.reverted_attachments.length > 0
           ? res.reverted_attachments
           : originalAttachments;
       await handleSendText(trimmed, {
-        targetSessionOverride: activeSessionId,
+        targetSessionOverride: turnToken.sessionId,
         attachments: fromWireAttachments(wireAttachmentsToResend),
       });
     } catch (err: any) {
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
     }
   };
@@ -3822,11 +4054,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     if (!activeSessionId || !bridge?.agent) return;
+    const turnToken = sessionGuard.capture();
     try {
       setActionError(null);
       const res = bridge.agent.sessionTruncate
         ? await bridge.agent.sessionTruncate(activeSessionId, beforeSeq, restoreWorkspace)
         : null;
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       if (res) {
         cursorRef.current = res.cursor;
       }
@@ -3847,19 +4081,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
         void onSyncWorkingAoi?.();
       }
       await onAgentSessionTruncated?.({
-        sessionId: activeSessionId,
+        sessionId: turnToken.sessionId!,
         keptBatchIds,
         restoreWorkspace,
         aoiRestored: Boolean(res?.aoi_restored),
         workspaceRestored: Boolean(res?.workspace_restored),
         cancelledTaskIds: res?.cancelled_task_ids ?? [],
       });
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       const [updatedRuns, updatedWork] = await Promise.all([
-        bridge.agent.runsList(activeSessionId),
+        bridge.agent.runsList(turnToken.sessionId!),
         bridge.agent.sessionWork
-          ? bridge.agent.sessionWork(activeSessionId)
+          ? bridge.agent.sessionWork(turnToken.sessionId!)
           : Promise.resolve(null),
       ]);
+      if (!sessionGuard.stillCurrent(turnToken)) return;
       setRuns(updatedRuns);
       if (updatedWork) {
         setSessionWork(updatedWork);
@@ -4381,6 +4617,36 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   topControls={
                     <>
                       {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                        <span
+                          data-testid="agent-map-provenance-badge"
+                          className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text inline-flex items-center gap-1.5 shadow-overlay select-none"
+                        >
+                          <span className="h-2 w-2 rounded-full bg-[#8b5cf6] shrink-0" />
+                          <span>
+                            {effectiveScenes.length > 0
+                              ? `来自当前对话 · ${effectiveBatchTotalCount ?? effectiveScenes.length} 景`
+                              : "当前对话研究区"}
+                          </span>
+                        </span>
+                      )}
+                      {onOpenInMapWorkbench && (effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
+                        <button
+                          type="button"
+                          data-testid="btn-sync-agent-to-workbench"
+                          onClick={() =>
+                            void onOpenInMapWorkbench(
+                              effectiveActiveResourceId,
+                              effectiveActiveBatchId
+                            )
+                          }
+                          title="将当前对话结果同步到地图工作台"
+                          className="pointer-events-auto h-7 px-2.5 rounded-full border border-sp-line bg-sp-surface/95 text-xs font-medium text-sp-text-secondary hover:text-sp-text inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>同步到地图工作台</span>
+                        </button>
+                      )}
+                      {(effectiveScenes.length > 0 || Boolean(workbenchAoi)) && (
                         <button
                           type="button"
                           data-testid="btn-agent-fit-bounds"
@@ -4405,7 +4671,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           className={cn(
                             "h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer",
                             mapPreviewEnabled
-                              ? "bg-sp-accent-fill text-white"
+                              ? "bg-sp-accent-fill text-sp-accent-ink"
                               : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text"
                           )}
                         >
@@ -4464,6 +4730,73 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
               </div>
 
+              {/* 地图框与底部结果坞横向可拖拽分割条（悬停浮现同款双横线胶囊提示） */}
+              {dockMode === "split" && (
+                <div
+                  data-testid="agent-dock-resize-handle"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label={t("agent.workbench.resizeDockAria")}
+                  title={t("agent.workbench.resizeDockAria")}
+                  tabIndex={0}
+                  onDoubleClick={() => {
+                    setDockMode("collapsed");
+                    setDockSplitRatio(0.45);
+                  }}
+                  onPointerDown={(e) => {
+                    const container = splitContainerColumnRef.current;
+                    if (!container) return;
+                    e.preventDefault();
+                    const rect = container.getBoundingClientRect();
+                    if (rect.height <= 0) return;
+                    setIsDraggingDockSeparator(true);
+                    let latestRatio = dockSplitRatio;
+                    const onMove = (ev: PointerEvent) => {
+                      const nextRatio = Math.max(
+                        0,
+                        Math.min(0.75, (rect.bottom - ev.clientY) / rect.height)
+                      );
+                      latestRatio = nextRatio;
+                      setDockSplitRatio(nextRatio);
+                    };
+                    const onUp = () => {
+                      window.removeEventListener("pointermove", onMove);
+                      window.removeEventListener("pointerup", onUp);
+                      window.removeEventListener("pointercancel", onUp);
+                      setIsDraggingDockSeparator(false);
+                      if (latestRatio < 0.16) {
+                        setDockMode("collapsed");
+                        setDockSplitRatio(0.45);
+                      }
+                    };
+                    window.addEventListener("pointermove", onMove);
+                    window.addEventListener("pointerup", onUp);
+                    window.addEventListener("pointercancel", onUp);
+                  }}
+                  className="group relative z-[750] flex h-2 w-full shrink-0 cursor-row-resize items-center justify-center outline-none select-none focus-visible:ring-1 focus-visible:ring-sp-accent"
+                >
+                  <div
+                    className={cn(
+                      "h-px w-full transition-colors duration-fast ease-sp",
+                      isDraggingDockSeparator
+                        ? "bg-sp-line"
+                        : "bg-sp-line/70 group-hover:bg-sp-line group-focus-visible:bg-sp-line"
+                    )}
+                  />
+                  <span
+                    aria-hidden="true"
+                    data-testid="cds-split-pill-horizontal"
+                    className={cn(
+                      "cds-split-pill-horizontal",
+                      isDraggingDockSeparator && "is-dragging"
+                    )}
+                  >
+                    <span />
+                    <span />
+                  </span>
+                </div>
+              )}
+
               {/* 三态统一底部数据坞：split (可调分屏) / full (全屏覆盖地图框，保留地图状态) */}
               {(dockMode === "split" || dockMode === "full") && (
                 <div
@@ -4474,42 +4807,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       : undefined
                   }
                   className={cn(
-                    "flex flex-col border-t border-sp-line bg-sp-card",
+                    "flex flex-col bg-sp-card",
                     dockMode === "full"
                       ? "flex-1 min-h-0 pt-12 border-t-0"
-                      : "min-h-[210px] max-h-[75%] shrink-0"
+                      : "min-h-0 max-h-[75%] shrink-0 overflow-hidden"
                   )}
                 >
-                  {dockMode === "split" && (
-                    <div
-                      data-testid="agent-dock-resize-handle"
-                      role="separator"
-                      aria-orientation="horizontal"
-                      aria-label={t("agent.workbench.resizeDockAria")}
-                      onPointerDown={(e) => {
-                        const container = splitContainerColumnRef.current;
-                        if (!container) return;
-                        e.preventDefault();
-                        const rect = container.getBoundingClientRect();
-                        if (rect.height <= 0) return;
-                        const onMove = (ev: PointerEvent) => {
-                          const nextRatio = (rect.bottom - ev.clientY) / rect.height;
-                          setDockSplitRatio(Math.max(0.25, Math.min(0.75, nextRatio)));
-                        };
-                        const onUp = () => {
-                          window.removeEventListener("pointermove", onMove);
-                          window.removeEventListener("pointerup", onUp);
-                        };
-                        window.addEventListener("pointermove", onMove);
-                        window.addEventListener("pointerup", onUp);
-                      }}
-                      className="h-1.5 w-full shrink-0 cursor-row-resize flex items-center justify-center bg-sp-surface-muted/60 hover:bg-sp-hover transition-colors"
-                    >
-                      <span className="h-0.5 w-8 rounded-full bg-sp-line" />
-                    </div>
-                  )}
                   {effectiveScenes.length === 0 ? (
-                    <div className="flex flex-1 items-center justify-center p-4">
+                    <div className="flex flex-1 min-h-0 items-center justify-center p-4 overflow-hidden">
                       {dockMode === "split" ? (
                         <EmptyState
                           kind="first-use"
@@ -5059,7 +5364,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               dismissOnboardingCallout(dontNotifyAgain);
                               onOpenSettings?.("auth");
                             }}
-                            className="rounded-[6px] bg-sp-accent-fill px-3 py-1 text-[12px] font-medium text-white transition-colors hover:opacity-90 cursor-pointer"
+                            className="rounded-[6px] bg-sp-accent-fill px-3 py-1 text-[12px] font-medium text-sp-accent-ink transition-colors hover:opacity-90 cursor-pointer"
                           >
                             {t("agent.workbench.addAccountsBtn")}
                           </button>
@@ -5250,36 +5555,97 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     data-testid="user-message-attachments"
                                     className="mb-1.5 flex flex-wrap items-center gap-1.5"
                                   >
-                                    {msgAttachments.map((att, attIdx) => {
-                                      const imgSrc =
-                                        att.kind === "image" && typeof att.data_base64 === "string" && att.data_base64
-                                          ? att.data_base64.startsWith("data:")
+                                    {(() => {
+                                      const resolveAttImage = (att: WireAgentAttachment, idxInMsg: number): string | null => {
+                                        if (att.kind !== "image") return null;
+                                        if (typeof att.data_base64 === "string" && att.data_base64) {
+                                          return att.data_base64.startsWith("data:")
                                             ? att.data_base64
-                                            : `data:${att.mime_type || "image/png"};base64,${att.data_base64}`
-                                          : null;
-                                      return imgSrc ? (
-                                        <img
-                                          key={`${att.name}-${attIdx}`}
-                                          src={imgSrc}
-                                          alt={att.name}
-                                          title={att.name}
-                                          className="h-14 w-14 rounded-[7px] border border-sp-line object-cover"
-                                        />
-                                      ) : (
-                                        <span
-                                          key={`${att.name}-${attIdx}`}
-                                          className="inline-flex items-center gap-1 rounded-[6px] border border-sp-line bg-sp-surface/80 px-2 py-0.5 text-xs text-sp-text-secondary"
-                                        >
-                                          <FileText className="h-3 w-3 shrink-0" />
-                                          <span className="max-w-[160px] truncate">{att.name}</span>
-                                          {typeof att.size_bytes === "number" && att.size_bytes > 0 && (
-                                            <span className="text-xs text-sp-text-muted">
-                                              {formatAttachmentSize(att.size_bytes)}
-                                            </span>
-                                          )}
-                                        </span>
-                                      );
-                                    })}
+                                            : `data:${att.mime_type || "image/png"};base64,${att.data_base64}`;
+                                        }
+                                        if (activeSessionId && att.attachment_id) {
+                                          const cached = loadedAttachmentsByKey[`${activeSessionId}:${att.attachment_id}`];
+                                          if (cached && cached !== "failed") return cached;
+                                        }
+                                        if (item.run_id) {
+                                          const fallback = sentImageFallbackByRunRef.current.get(`${item.run_id}:${idxInMsg}`);
+                                          if (fallback) return fallback;
+                                        }
+                                        return null;
+                                      };
+                                      const bubbleImages: LightboxImageItem[] = [];
+                                      const attIdxToLightboxIdx = new Map<number, number>();
+                                      msgAttachments.forEach((attItem, idxInMsg) => {
+                                        const src = resolveAttImage(attItem, idxInMsg);
+                                        if (src) {
+                                          attIdxToLightboxIdx.set(idxInMsg, bubbleImages.length);
+                                          bubbleImages.push({ src, alt: attItem.name, name: attItem.name });
+                                        }
+                                      });
+
+                                      return msgAttachments.map((att, attIdx) => {
+                                        const imgSrc = resolveAttImage(att, attIdx);
+                                        const cacheStatus =
+                                          activeSessionId && att.attachment_id
+                                            ? loadedAttachmentsByKey[`${activeSessionId}:${att.attachment_id}`]
+                                            : undefined;
+                                        const isImageLoading =
+                                          !imgSrc &&
+                                          att.kind === "image" &&
+                                          Boolean(att.attachment_id) &&
+                                          cacheStatus !== "failed" &&
+                                          Boolean(bridge?.agent?.readSessionAttachment);
+                                        const bubbleImgIdx = attIdxToLightboxIdx.get(attIdx) ?? 0;
+                                        if (imgSrc) {
+                                          return (
+                                            <button
+                                              key={`${att.name}-${attIdx}`}
+                                              type="button"
+                                              data-testid={`user-msg-image-preview-${attIdx}`}
+                                              aria-label={`预览 ${att.name}`}
+                                              onClick={() =>
+                                                setMessageLightbox({
+                                                  images: bubbleImages,
+                                                  initialIndex: bubbleImgIdx,
+                                                })
+                                              }
+                                              className="block rounded-[7px] overflow-hidden border border-sp-line cursor-zoom-in bg-transparent p-0"
+                                            >
+                                              <img
+                                                src={imgSrc}
+                                                alt={att.name}
+                                                title={att.name}
+                                                className="h-14 w-14 object-cover"
+                                              />
+                                            </button>
+                                          );
+                                        }
+                                        if (isImageLoading) {
+                                          return (
+                                            <span
+                                              key={`${att.name}-${attIdx}`}
+                                              data-testid={`user-msg-image-loading-${attIdx}`}
+                                              aria-label={`正在加载 ${att.name}`}
+                                              className="inline-block h-14 w-14 rounded-[7px] border border-sp-line bg-sp-hover animate-pulse"
+                                            />
+                                          );
+                                        }
+                                        return (
+                                          <span
+                                            key={`${att.name}-${attIdx}`}
+                                            className="inline-flex items-center gap-1 rounded-[6px] border border-sp-line bg-sp-surface/80 px-2 py-0.5 text-xs text-sp-text-secondary"
+                                          >
+                                            <FileText className="h-3 w-3 shrink-0" />
+                                            <span className="max-w-[160px] truncate">{att.name}</span>
+                                            {typeof att.size_bytes === "number" && att.size_bytes > 0 && (
+                                              <span className="text-xs text-sp-text-muted">
+                                                {formatAttachmentSize(att.size_bytes)}
+                                              </span>
+                                            )}
+                                          </span>
+                                        );
+                                      });
+                                    })()}
                                   </div>
                                 )}
                                 {item.text && <ChatTokenizedText text={item.text} />}
@@ -5609,7 +5975,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               <AgentThinkingCard
                                 status={item.status}
                                 thinkingText={item.text}
-                                startedAtMs={item.started_at_ms}
+                                startedAtMs={
+                                  item.started_at_ms ??
+                                  (item.run_id && item.run_id === activeRunId
+                                    ? activeRunStartedAtMs
+                                    : undefined)
+                                }
                                 durationMs={item.thinking_ms}
                                 embeddedInTurn={Boolean(foldMeta)}
                                 stepDetailMode={stepDetailMode}
@@ -5853,7 +6224,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               <AgentThinkingCard
                                 status={liveDelta.thinkingStatus}
                                 thinkingText={liveDelta.thinkingText}
-                                startedAtMs={liveDelta.startedAtMs}
+                                startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
                                 durationMs={liveDelta.durationMs}
                                 onExpandedChange={(exp) => {
                                   setLiveThinkingExpanded(exp);
@@ -5885,7 +6256,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       <div data-testid="agent-live-pending-thinking" className="w-full">
                         <AgentThinkingCard
                           status="thinking"
-                          startedAtMs={liveDelta?.startedAtMs ?? null}
+                          startedAtMs={liveDelta?.startedAtMs ?? activeRunStartedAtMs}
                           durationMs={null}
                         />
                       </div>
@@ -6191,6 +6562,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
             target.attachments
           );
         }}
+      />
+
+      {/* 对话已发送图片大图预览灯箱 */}
+      <ImageLightboxModal
+        open={messageLightbox !== null}
+        images={messageLightbox?.images ?? []}
+        initialIndex={messageLightbox?.initialIndex ?? 0}
+        onClose={() => setMessageLightbox(null)}
       />
     </div>
   );

@@ -119,6 +119,7 @@ import { constrainMapTooltipPosition } from "@/lib/mapTooltipPosition";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { geometryAreaKm2 } from "@/lib/geometryArea";
 import { GOLDEN_MAP_SCENE_LIMIT } from "@/lib/workbenchMapProjection";
+import { SEARCH_RESULT_CEILING } from "@/shell/api/batchDeliveryLogic";
 import { isUiSmokeMode, markUiSmoke } from "@/lib/uiSmoke";
 import { cn } from "@/lib/utils";
 import { t as translateNow, useI18n } from "@/i18n";
@@ -441,7 +442,7 @@ const UI_SMOKE_AOI_BBOX: Bbox = {
   north: 40.0,
   crs: "EPSG:4326",
 };
-const MAP_SCENE_DISPLAY_LIMIT = Math.max(250, GOLDEN_MAP_SCENE_LIMIT);
+const MAP_SCENE_DISPLAY_LIMIT = Math.max(SEARCH_RESULT_CEILING, GOLDEN_MAP_SCENE_LIMIT);
 
 export type PreviewRenderAuthority = {
   region_id: string;
@@ -449,6 +450,21 @@ export type PreviewRenderAuthority = {
   render_geometry: Json | null;
   render_bbox: Bbox | null;
 };
+
+export interface SyncedAgentMapLayer {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  batchId: string | null;
+  resourceId: string | null;
+  sourceLabel: string;
+  aoiBbox: Bbox | null;
+  aoiGeometry: Json | null;
+  aoiLabel: string;
+  scenes: SceneRow[];
+  visible: boolean;
+  syncedAtMs: number;
+}
 
 const TRANSPARENT_1X1_PNG_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -2681,6 +2697,8 @@ export interface WorkbenchMapProps {
   disableSceneHoverCard?: boolean;
   /** Optional callback invoked when a vector AOI file/bundle is dropped directly onto the map canvas. */
   onVectorAoiImported?: (geometry: Record<string, unknown>, bbox: Bbox, label: string) => void;
+  /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
+  extraFootprintLayers?: readonly SyncedAgentMapLayer[];
 }
 
 function WorkbenchMapComponent({
@@ -2753,6 +2771,7 @@ function WorkbenchMapComponent({
   onClearSwipe,
   disableSceneHoverCard = false,
   onVectorAoiImported,
+  extraFootprintLayers = [],
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
   const smokeMode = isUiSmokeMode();
@@ -3167,7 +3186,7 @@ function WorkbenchMapComponent({
       className={cn(
         "pointer-events-auto h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer shrink-0",
         geodataOverlayVisible
-          ? "bg-sp-accent-fill text-white"
+          ? "bg-sp-accent-fill text-sp-accent-ink"
           : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text",
       )}
     >
@@ -4792,6 +4811,73 @@ function WorkbenchMapComponent({
             />
           );
         })}
+        {extraFootprintLayers
+          .filter((layer) => layer.visible)
+          .map((layer) => (
+            <Fragment key={`synced-layer:${layer.id}`}>
+              {(layer.aoiGeometry || layer.aoiBbox) && (
+                <AoiOverlay
+                  geometry={layer.aoiGeometry ?? null}
+                  bbox={layer.aoiBbox ?? undefined}
+                  variant="normal"
+                  renderPolygon={({ key, positions, pathOptions }) => (
+                    <Polygon
+                      key={`synced-aoi-${layer.id}:${key}`}
+                      positions={positions!}
+                      pathOptions={{
+                        ...pathOptions,
+                        color: "#7c3aed",
+                        weight: 2,
+                        dashArray: "6 4",
+                        fillColor: "#8b5cf6",
+                        fillOpacity: 0.04,
+                      }}
+                      interactive={false}
+                    />
+                  )}
+                  renderRectangle={({ key, bounds, pathOptions }) => (
+                    <Rectangle
+                      key={`synced-aoi-${layer.id}:${key}`}
+                      bounds={bounds!}
+                      pathOptions={{
+                        ...pathOptions,
+                        color: "#7c3aed",
+                        weight: 2,
+                        dashArray: "6 4",
+                        fillColor: "#8b5cf6",
+                        fillOpacity: 0.04,
+                      }}
+                      interactive={false}
+                    />
+                  )}
+                />
+              )}
+              {layer.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT).map((sc) => (
+                <SceneFootprintLayer
+                  key={`synced-scene-${layer.id}:${sceneProductKey(sc)}`}
+                  scene={sc}
+                  selected={false}
+                  drawActive={drawActive}
+                  renderPart={({ key, positions, className }) => (
+                    <Polygon
+                      key={`synced-${layer.id}:${key}`}
+                      positions={positions}
+                      pathOptions={{
+                        color: "#8b5cf6",
+                        weight: 1.8,
+                        opacity: 0.85,
+                        dashArray: "4 3",
+                        fillColor: "#8b5cf6",
+                        fillOpacity: 0.06,
+                        className: cn(className, "synced-agent-footprint"),
+                      }}
+                      interactive={false}
+                    />
+                  )}
+                />
+              ))}
+            </Fragment>
+          ))}
         <DrawLayer
           mode={drawMode}
           active={!drawDisabled && drawActive}
@@ -5378,7 +5464,7 @@ function WorkbenchMapComponent({
                     className={cn(
                       "flex h-4 w-4 shrink-0 items-center justify-center rounded-full border",
                       active
-                        ? "border-sp-accent bg-sp-accent-fill text-white"
+                        ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink"
                         : "border-sp-line",
                     )}
                   >
@@ -5444,7 +5530,7 @@ function WorkbenchMapComponent({
                 >
                   <span className={cn(
                     "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                    preferred ? "border-sp-accent bg-sp-accent-fill text-white" : "border-sp-line",
+                    preferred ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink" : "border-sp-line",
                   )}>
                     {preferred && <Check className="h-3 w-3" />}
                   </span>

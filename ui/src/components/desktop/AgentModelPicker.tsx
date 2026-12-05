@@ -634,12 +634,8 @@ export function AgentModelPicker({
             }
       }
       className={cn(
-        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none",
-        popoverLayout.fixed
-          ? popoverLayout.side === "up"
-            ? "items-end"
-            : "items-start"
-          : "absolute bottom-[calc(100%+8px)] z-50 items-end",
+        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
+        !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50",
         compact ? "gap-1.5" : "gap-2"
       )}
     >
