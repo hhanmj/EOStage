@@ -34,6 +34,7 @@ import { t } from "../../i18n/index.ts";
 import { normalizeCardApproval } from "./approvalLogic.ts";
 import { localMarkersToZh } from "./modelTextMarkers.ts";
 import { splitInlineThink } from "./agentThinkSplitLogic.ts";
+import { channelHasUsableModel } from "./channelModels.ts";
 
 export type StreamMessageItem = {
   kind: "message";
@@ -987,8 +988,8 @@ export type ChannelReadinessResult = {
 
 /**
  * D-extra-1: 模型渠道就绪判定
- * - 存在 is_default 且 key_ready 的渠道 → 就绪
- * - 没有 default 但存在任一 key_ready 渠道 → 就绪（后端 select_for_run 会选第一个有 Key 的）
+ * - key_ready 自定义渠道，或登录后官方渠道 → 就绪
+ * - 未登录官方渠道至少有一个服务端标记的免费模型 → 就绪
  * - 否则禁用 + 一行提示 + 「前往设置 → 模型渠道」
  */
 export function channelReadinessFromViews(views: AgentChannelView[]): ChannelReadinessResult {
@@ -1000,25 +1001,17 @@ export function channelReadinessFromViews(views: AgentChannelView[]): ChannelRea
     };
   }
 
+  const canUseChannel = (channel: AgentChannelView): boolean => channelHasUsableModel(channel);
   const defaultChannel = views.find((v) => v.is_default);
-  if (defaultChannel) {
-    if (defaultChannel.key_ready) {
-      return {
-        ready: true,
-        disabled: false,
-        reason_zh: "",
-      };
-    } else {
-      return {
-        ready: false,
-        disabled: true,
-        reason_zh: t("agent.channels.defaultMissingKey"),
-      };
-    }
+  if (defaultChannel && canUseChannel(defaultChannel)) {
+    return {
+      ready: true,
+      disabled: false,
+      reason_zh: "",
+    };
   }
 
-  const hasAnyKeyReady = views.some((v) => v.key_ready);
-  if (hasAnyKeyReady) {
+  if (views.some(canUseChannel)) {
     return {
       ready: true,
       disabled: false,
@@ -1029,6 +1022,8 @@ export function channelReadinessFromViews(views: AgentChannelView[]): ChannelRea
   return {
     ready: false,
     disabled: true,
-    reason_zh: t("agent.channels.unconfigured"),
+    reason_zh: defaultChannel
+      ? t("agent.channels.defaultMissingKey")
+      : t("agent.channels.unconfigured"),
   };
 }

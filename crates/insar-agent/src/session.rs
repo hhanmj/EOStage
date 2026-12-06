@@ -160,6 +160,14 @@ pub enum HostError {
     StoreUnavailable,
     #[error("no model channel is ready")]
     ModelUnavailable,
+    #[error("sign-in is required for a paid official model")]
+    LoginRequiredForPaidModel,
+    #[error("guest free-model access is rate limited")]
+    GuestRateLimited,
+    #[error("guest free-model access is disabled")]
+    GuestFreeDisabled,
+    #[error("guest free-model access is not configured")]
+    GuestFreeUnconfigured,
     #[error("plan expired or Store revision changed")]
     Expired,
     #[error("the plan names a tool outside the catalog")]
@@ -183,6 +191,10 @@ impl HostError {
             Self::Busy => "AGENT_RUN_ACTIVE",
             Self::StoreUnavailable | Self::Store(_) => "AGENT_STORE_UNAVAILABLE",
             Self::ModelUnavailable => "AGENT_MODEL_UNAVAILABLE",
+            Self::LoginRequiredForPaidModel => "login_required_for_paid_model",
+            Self::GuestRateLimited => "guest_rate_limited",
+            Self::GuestFreeDisabled => "guest_free_disabled",
+            Self::GuestFreeUnconfigured => "guest_free_unconfigured",
             Self::Expired | Self::Plan(PlanError::Expired) => "AGENT_PLAN_EXPIRED",
             Self::Forbidden => "AGENT_TOOL_FORBIDDEN",
             Self::Plan(_) => "AGENT_PLAN_INVALID",
@@ -11069,6 +11081,24 @@ where
                             "cancelled".to_owned()
                         } else if let Some(code) = refused.or(failure) {
                             code.to_owned()
+                        } else if let Some(provider_code) = error.provider_code.as_deref() {
+                            let normalized = provider_code.trim().to_ascii_lowercase();
+                            if matches!(
+                                normalized.as_str(),
+                                "login_required_for_paid_model"
+                                    | "guest_rate_limited"
+                                    | "guest_free_disabled"
+                                    | "guest_free_unconfigured"
+                            ) {
+                                normalized
+                            } else {
+                                match error.kind {
+                                    ErrorKind::StepLimit => "step_limit".to_owned(),
+                                    ErrorKind::RepeatedCall => "repeated_tool_call".to_owned(),
+                                    ErrorKind::ToolNotOffered => "tool_not_offered".to_owned(),
+                                    kind => format!("model_{kind:?}").to_lowercase(),
+                                }
+                            }
                         } else {
                             match error.kind {
                                 ErrorKind::StepLimit => "step_limit".to_owned(),

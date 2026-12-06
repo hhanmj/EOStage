@@ -720,6 +720,7 @@ export function ModelChannelsSettingsTab({
   const [officialLoginOpen, setOfficialLoginOpen] = useState<boolean>(false);
   const [officialBillingOpen, setOfficialBillingOpen] = useState<boolean>(false);
   const [syncingOfficialModels, setSyncingOfficialModels] = useState<boolean>(false);
+  const showOfficialSyncSpinner = useDelayedFlag(syncingOfficialModels);
 
   const helperPollTimerRef = useRef<number | null>(null);
   const pkcePollInFlightRef = useRef<boolean>(false);
@@ -1466,6 +1467,10 @@ export function ModelChannelsSettingsTab({
       resetAutoSaveState();
       invalidateProbe();
       const d = channelDraftFromView(channel);
+      if (isOfficialChannelId(channel.id) && !channel.key_ready) {
+        const firstFreeModel = d.models.find((model) => model.is_free === true);
+        if (firstFreeModel) d.model = firstFreeModel.id;
+      }
       const authKind = resolveChannelAuthKind(channel, channelAuthMetaMapRef.current);
       setShowApiKey(false);
       setSelectedOfficialLoggedOut(false);
@@ -2331,6 +2336,13 @@ export function ModelChannelsSettingsTab({
     [channels]
   );
   const isOfficialSelected = !isNewDraft && isOfficialChannelId(draft.id) && !selectedOfficialLoggedOut;
+  const visibleModels = useMemo(
+    () =>
+      isOfficialSelected && !draft.key_ready
+        ? draft.models.filter((model) => model.is_free === true)
+        : draft.models,
+    [draft.key_ready, draft.models, isOfficialSelected]
+  );
   const hasSelectedChannel = (isNewDraft || Boolean(activeChannelId)) && !selectedOfficialLoggedOut;
 
   const handleSelectOfficialChannel = () => {
@@ -2910,6 +2922,21 @@ export function ModelChannelsSettingsTab({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      data-testid="official-panel-sync-btn"
+                      disabled={syncingOfficialModels}
+                      onClick={() => void handleSyncOfficialModels()}
+                      className={quietButtonClass}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "mr-1 inline h-3 w-3",
+                          showOfficialSyncSpinner && "animate-spin"
+                        )}
+                      />
+                      {t("settings.channels.syncOfficialModels")}
+                    </button>
+                    <button
+                      type="button"
                       data-testid="official-panel-login-btn"
                       onClick={() => setOfficialLoginOpen(true)}
                       className="eo-settings-btn-primary"
@@ -3187,17 +3214,35 @@ export function ModelChannelsSettingsTab({
                       data-testid="official-account-summary-bar"
                       className="flex flex-wrap items-center justify-between gap-2 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-3"
                     >
-                      <div className="text-[13px] font-semibold text-sp-text">
-                        {officialAccount?.email || t("settings.channels.signedInDefaultTitle")}
-                      </div>
-                      <button
-                        type="button"
-                        data-testid="official-open-billing-btn"
-                        onClick={() => setOfficialBillingOpen(true)}
-                        className="eo-settings-btn-secondary shrink-0"
-                      >
-                        <span>{t("settings.channels.viewBalanceUsage")}</span>
-                      </button>
+                      {officialAccount?.logged_in ? (
+                        <>
+                          <div className="text-[13px] font-semibold text-sp-text">
+                            {officialAccount.email || t("settings.channels.signedInDefaultTitle")}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="official-open-billing-btn"
+                            onClick={() => setOfficialBillingOpen(true)}
+                            className="eo-settings-btn-secondary shrink-0"
+                          >
+                            <span>{t("settings.channels.viewBalanceUsage")}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p className="min-w-0 flex-1 text-xs leading-relaxed text-sp-text-secondary">
+                            {t("settings.channels.officialSignInDesc")}
+                          </p>
+                          <button
+                            type="button"
+                            data-testid="official-panel-login-btn"
+                            onClick={() => setOfficialLoginOpen(true)}
+                            className="eo-settings-btn-primary shrink-0"
+                          >
+                            <span>{t("settings.channels.signInOfficial")}</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -3534,7 +3579,7 @@ export function ModelChannelsSettingsTab({
                   {/* 模型列表（统一复用 ChannelModelsEditor） */}
                   <ChannelModelsEditor
                     channelId={!isNewDraft ? draft.id : undefined}
-                    models={draft.models}
+                    models={visibleModels}
                     protocol={draft.protocol}
                     disabled={saving}
                     fetching={isOfficialSelected ? syncingOfficialModels : loadingModels}

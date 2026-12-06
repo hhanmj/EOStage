@@ -549,6 +549,20 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.ok(!/[a-z]+_[a-z_]+/.test(errView.container.textContent || ""));
       fireEvent.click(errView.getByTestId("btn-error-retry"));
       assert.deepStrictEqual(retriedErrRuns, ["run-err-1"]);
+
+      cleanup();
+      let signInRequests = 0;
+      const guestErrView = render(
+        <AgentErrorCard
+          item={{ ...errItem, code: "guest_rate_limited" }}
+          onSignIn={() => {
+            signInRequests += 1;
+          }}
+        />
+      );
+      assert.ok(guestErrView.getByTestId("btn-error-sign-in").textContent?.includes("登录"));
+      fireEvent.click(guestErrView.getByTestId("btn-error-sign-in"));
+      assert.equal(signInRequests, 1);
     }
   );
 

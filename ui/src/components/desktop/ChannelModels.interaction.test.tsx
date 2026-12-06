@@ -697,6 +697,8 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   const officialGear = await waitFor(() =>
     officialView.getByRole("button", { name: "设置模型 neohorse-1.5-flash-preview" })
   );
+  assert.ok(officialView.getByText("glm-5.3-flash"));
+  assert.ok(officialView.getByRole("button", { name: "设置模型 glm-5.3-flash" }));
   const freeBadge = officialView.getByTestId("model-free-badge-0");
   assert.equal(freeBadge.textContent, "Free");
   assert.ok(freeBadge.className.includes("eo-settings-badge-free"));
@@ -705,6 +707,59 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   fireEvent.click(officialGear);
   assert.equal(officialView.queryByTestId("model-modal-toggle-free"), null);
   fireEvent.click(officialView.getByRole("button", { name: "完成" }));
+});
+
+test("logged-out official settings hide paid models and keep free models beside the sign-in CTA", async () => {
+  const officialLoggedOut: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1/proxy/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "free-model", name: "Free Model", is_free: true },
+      { id: "paid-model", name: "Paid Model", is_free: false },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  installBridge({ channelsGet: async () => [officialLoggedOut] });
+  __setEOStageAccountTestAdapter({
+    status: async () => ({
+      logged_in: false,
+      session_expired: false,
+      email: null,
+      display_name: null,
+      status: "logged_out",
+      trial_granted: false,
+      total_credits: 0,
+      remaining_credits: 0,
+      trial_credits: 0,
+      account_credits: 0,
+      used_credits: 0,
+      initial_trial_credits: 0,
+      total_recharged_credits: 0,
+      trial_expires_at: null,
+      active_sessions: 0,
+      proxy_base_url: null,
+    }),
+    loginStart: async () => ({
+      session_id: "guest-login-session",
+      authorize_url: "https://example.invalid/login",
+      expires_in_secs: 300,
+    }),
+    loginPoll: async () => ({ status: "pending", account: null, message: null }),
+  });
+
+  const view = render(<ModelChannelsSettingsTab />);
+  const login = await waitFor(() => view.getByTestId("official-panel-login-btn"));
+  assert.ok(view.getByTestId("model-free-badge-0"));
+  assert.ok(view.getByRole("button", { name: "设置模型 free-model" }));
+  assert.equal(view.queryByText("paid-model"), null);
+  assert.equal(view.queryByRole("button", { name: "设置模型 paid-model" }), null);
+  assert.equal(view.queryByTestId("official-open-billing-btn"), null);
+  fireEvent.click(login);
+  assert.ok(await waitFor(() => view.getByTestId("eostage-login-modal")));
 });
 
 test("channel list & detail badges distinguish API vs 订阅 and subscription channels render quota card without reading raw secret", async () => {

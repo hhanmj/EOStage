@@ -134,6 +134,22 @@ export interface ChannelModelGroup {
   models: AgentChannelModel[];
 }
 
+export function isOfficialGuestFreeModel(
+  channel: Pick<AgentChannelView, "id" | "key_ready">,
+  model: Pick<AgentChannelModel, "is_free">,
+): boolean {
+  return isOfficialChannelId(channel.id) && !channel.key_ready && model.is_free === true;
+}
+
+export function channelHasUsableModel(
+  channel: Pick<AgentChannelView, "id" | "key_ready" | "models">,
+): boolean {
+  return (
+    channel.key_ready ||
+    channel.models?.some((model) => isOfficialGuestFreeModel(channel, model)) === true
+  );
+}
+
 export function groupChannelModels(channels: readonly AgentChannelView[]): ChannelModelGroup[] {
   const rank = (channel: AgentChannelView): number => {
     if (isOfficialChannelId(channel.id)) return 0;
@@ -142,8 +158,15 @@ export function groupChannelModels(channels: readonly AgentChannelView[]): Chann
   };
   const sorted = [...channels].sort((a, b) => rank(a) - rank(b));
   return sorted
-    .filter((channel) => channel.key_ready)
-    .map((channel) => ({ channel, models: channelModels(channel) }));
+    // The official catalog is public, but logged-out guests can only use
+    // server-marked free models. Custom channels still require a saved key.
+    .filter((channel) => channel.key_ready || isOfficialChannelId(channel.id))
+    .map((channel) => ({
+      channel,
+      models: isOfficialChannelId(channel.id) && !channel.key_ready
+        ? channelModels(channel).filter((model) => model.is_free === true)
+        : channelModels(channel),
+    }));
 }
 
 export function filterEnabledChannelGroups(
@@ -166,9 +189,12 @@ export function resolveModelSelection(
   selection: AgentModelSelection | null | undefined,
 ): AgentModelSelection | null {
   if (!selection) return null;
-  const channel = channels.find((item) => item.id === selection.channel_id && item.key_ready);
-  const model = channel && channelModels(channel).find((item) => item.id === selection.model_id);
-  if (!model) return null;
+  const channel = channels.find((item) => item.id === selection.channel_id);
+  if (!channel) return null;
+  const officialGuest = isOfficialChannelId(channel.id) && !channel.key_ready;
+  if (!channel.key_ready && !officialGuest) return null;
+  const model = channelModels(channel).find((item) => item.id === selection.model_id);
+  if (!model || (officialGuest && model.is_free !== true)) return null;
   const level = selection.reasoning_level;
   if (level && !model.reasoning_levels?.some((item) => item.level === level)) return null;
   return {
@@ -214,9 +240,16 @@ export function resolveActiveModelMeta(
   const resolved = resolveModelSelection(channels, selection);
   const targetGroup = resolved
     ? groups.find((g) => g.channel.id === resolved.channel_id)
-    : groups.find((g) => g.channel.is_default) ?? groups[0];
+    : groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??
+      groups.find((g) => channelHasUsableModel(g.channel)) ??
+      groups.find((g) => g.channel.is_default) ??
+      groups[0];
   if (!targetGroup) return {};
-  const targetModelId = resolved ? resolved.model_id : targetGroup.channel.model;
+  const targetModelId = resolved
+    ? resolved.model_id
+    : isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready
+      ? targetGroup.models.find((model) => model.is_free === true)?.id ?? targetGroup.channel.model
+      : targetGroup.channel.model;
   const modelObj =
     targetGroup.models.find((m) => m.id === targetModelId) ?? targetGroup.models[0];
   const modelLabel = (modelObj?.id || targetModelId || "").trim() || undefined;

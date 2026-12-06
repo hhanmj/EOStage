@@ -429,7 +429,7 @@ export const settings = {
         description: "通过浏览器完成 GitHub Copilot 设备码授权并由后端自动换取专属令牌。",
       },
     },
-    officialSignInDesc: "邮箱登录后即可使用官方托管模型（新账号赠 3,000 体验额度）；自定义密钥与本地下载免登录可用。",
+    officialSignInDesc: "下方标记为 Free 的官方模型无需登录即可使用；邮箱登录后可使用付费官方模型、Credits 与余额（新账号赠 3,000 体验额度）。自定义密钥与本地下载始终免登录可用。",
     signInOfficial: "登录 EOStage 账号",
     signedInDefaultTitle: "已登录 EOStage 官方账号",
     viewBalanceUsage: "查看余额与用量",

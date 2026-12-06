@@ -286,6 +286,10 @@ fn provider_code_zh(code: &str) -> String {
         "rate_limit_exceeded" | "rate_limit_error" | "too_many_requests" => {
             "请求频率或并发超过渠道限制".to_owned()
         }
+        "guest_rate_limited" => "免费模型触发限流（每分钟 15 次、每天 600 次）".to_owned(),
+        "login_required_for_paid_model" => "该官方模型需要登录 EOStage 账号".to_owned(),
+        "guest_free_disabled" => "管理员暂时关闭了免费模型访问".to_owned(),
+        "guest_free_unconfigured" => "免费模型访问尚未完成服务端配置".to_owned(),
         "context_length_exceeded" | "max_tokens_exceeded" | "prompt_too_long" => {
             "输入内容超出该模型上下文长度上限".to_owned()
         }

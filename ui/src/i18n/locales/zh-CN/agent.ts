@@ -645,6 +645,7 @@ export const agent = {
   },
   modelPicker: {
     authKindOfficial: "官方",
+    loginRequiredBadge: "需登录",
     syncOfficialOk: "已同步最新官方模型",
     syncOfficialFailed: "同步官方模型失败",
     modelMenuAria: "模型",
