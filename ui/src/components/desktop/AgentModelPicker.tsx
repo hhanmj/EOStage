@@ -463,6 +463,18 @@ export function AgentModelPicker({
     }
   }, [onChange, selection, sessionKey]);
 
+  const previewChannel = useCallback(
+    (channelId: string) => {
+      syncSeqRef.current += 1;
+      setSyncingOfficial(false);
+      clearSyncStatusTimer();
+      setOfficialSyncStatus(null);
+      setActiveChannelId(channelId);
+      setModelSearch("");
+    },
+    [clearSyncStatusTimer]
+  );
+
   const handleSelectReasoningLevel = useCallback(
     (channelId: string, model: AgentChannelModel, level: string) => {
       const next = buildModelSelection(enabledChannels, channelId, model.id, level);
@@ -684,14 +696,11 @@ export function AgentModelPicker({
                     type="button"
                     data-testid={`model-picker-channel-${group.channel.id}`}
                     aria-current={isViewing ? "true" : undefined}
-                    onClick={() => {
-                      syncSeqRef.current += 1;
-                      setSyncingOfficial(false);
-                      clearSyncStatusTimer();
-                      setOfficialSyncStatus(null);
-                      setActiveChannelId(group.channel.id);
-                      setModelSearch("");
+                    onClick={() => previewChannel(group.channel.id)}
+                    onMouseEnter={() => {
+                      if (!isViewing) previewChannel(group.channel.id);
                     }}
+                    onFocus={() => previewChannel(group.channel.id)}
                     className={cn(
                       "flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
                       isViewing && "bg-sp-selected font-medium"
@@ -881,17 +890,19 @@ export function AgentModelPicker({
                           modelActive && "bg-sp-selected font-medium"
                         )}
                       >
-                        <span className="min-w-0 flex-1 truncate" title={model.id}>
-                          {modelDisplayName}
-                        </span>
-                        {isOfficialChannelId(activeGroup.channel.id) && model.is_free === true && (
-                          <span
-                            data-testid={`model-picker-free-badge-${model.id}`}
-                            className="eo-settings-badge eo-settings-badge-free shrink-0"
-                          >
-                            Free
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="min-w-0 truncate" title={model.id}>
+                            {modelDisplayName}
                           </span>
-                        )}
+                          {isOfficialChannelId(activeGroup.channel.id) && model.is_free === true && (
+                            <span
+                              data-testid={`model-picker-free-badge-${model.id}`}
+                              className="eo-settings-badge eo-settings-badge-free shrink-0"
+                            >
+                              Free
+                            </span>
+                          )}
+                        </span>
                         {modelActive && (
                           <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
                         )}
