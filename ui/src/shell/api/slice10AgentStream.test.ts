@@ -366,6 +366,33 @@ test("W4 Slice 10 Subtask 2: Agent Stream Logic Suite", async (t) => {
     assert.ok(r4.reason_zh.includes("模型渠道"));
   });
 
+  await t.test("D-extra-1b: logged-out official free models make the composer ready", () => {
+    const officialFree: AgentChannelView = {
+      id: "eostage-official",
+      protocol: "chat_completions",
+      base_url: "https://api.eostage.org/eostage/v1/proxy/v1",
+      model: "paid-model",
+      models: [
+        { id: "paid-model", is_free: false },
+        { id: "free-model", is_free: true },
+      ],
+      key_ready: false,
+      is_default: true,
+    };
+    assert.equal(channelReadinessFromViews([officialFree]).ready, true);
+    assert.equal(
+      channelReadinessFromViews([{ ...officialFree, models: [{ id: "paid-model", is_free: false }] }])
+        .ready,
+      false
+    );
+    assert.equal(
+      channelReadinessFromViews([
+        { ...officialFree, id: "custom", models: [{ id: "free-model", is_free: true }] },
+      ]).ready,
+      false
+    );
+  });
+
   // -------------------------------------------------------------
   // D-extra-2: buildSendContext 键集恰为 aoi/time_range/source
   // -------------------------------------------------------------

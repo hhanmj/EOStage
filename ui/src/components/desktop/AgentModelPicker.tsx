@@ -25,8 +25,10 @@ import type {
 import {
   buildModelSelection,
   channelDisplayName,
+  channelHasUsableModel,
   filterEnabledChannelGroups,
   isOfficialChannelId,
+  isOfficialGuestFreeModel,
   modelSelectionLabel,
   parseStoredModelSelection,
   resolveActiveModelMeta,
@@ -48,6 +50,14 @@ import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
 const STORAGE_KEY = "eostage.agent.modelSelection";
 const GLOBAL_SESSION = "__global__";
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
+const EOSTAGE_LOGIN_EVENT = "eostage:open-eostage-login";
+
+function requestEOStageLogin(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new window.CustomEvent(EOSTAGE_LOGIN_EVENT));
+  }
+}
+
 const sessionSelections: Record<string, AgentModelSelection | null> = {};
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
@@ -361,11 +371,23 @@ export function AgentModelPicker({
 
   const selection = resolveModelSelection(enabledChannels, requested);
   const effectiveDefaultGroup = useMemo(
-    () => groups.find((g) => g.channel.is_default) ?? groups[0] ?? null,
+    () =>
+      groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??
+      groups.find((g) => channelHasUsableModel(g.channel)) ??
+      groups.find((g) => g.channel.is_default) ??
+      groups[0] ??
+      null,
     [groups]
   );
   const effectiveDefaultModelId = useMemo(() => {
     if (!effectiveDefaultGroup) return null;
+    if (
+      isOfficialChannelId(effectiveDefaultGroup.channel.id) &&
+      !effectiveDefaultGroup.channel.key_ready
+    ) {
+      const freeModel = effectiveDefaultGroup.models.find((model) => model.is_free === true);
+      if (freeModel) return freeModel.id;
+    }
     const chModel = effectiveDefaultGroup.channel.model?.trim();
     if (chModel && effectiveDefaultGroup.models.some((m) => m.id === chModel)) {
       return chModel;
@@ -408,6 +430,10 @@ export function AgentModelPicker({
     if (selection && selection.channel_id === activeGroup.channel.id) {
       const matched = activeGroup.models.find((m) => m.id === selection.model_id);
       if (matched) return matched;
+    }
+    if (isOfficialChannelId(activeGroup.channel.id) && !activeGroup.channel.key_ready) {
+      const freeModel = activeGroup.models.find((model) => model.is_free === true);
+      if (freeModel) return freeModel;
     }
     return (
       activeGroup.models.find((m) => m.id === activeGroup.channel.model) ??
@@ -840,6 +866,18 @@ export function AgentModelPicker({
                       model.id,
                       preservedLevel
                     );
+                    const requiresLogin =
+                      isOfficialChannelId(activeGroup.channel.id) &&
+                      !activeGroup.channel.key_ready &&
+                      !isOfficialGuestFreeModel(activeGroup.channel, model);
+                    const activateModel = () => {
+                      if (requiresLogin) {
+                        setOpen(false);
+                        requestEOStageLogin();
+                        return;
+                      }
+                      choose(modelSelection, true);
+                    };
                     const modelDisplayName = model.id;
                     return (
                       <div
@@ -848,11 +886,11 @@ export function AgentModelPicker({
                         aria-checked={modelActive}
                         data-testid={`model-picker-model-${model.id}`}
                         tabIndex={0}
-                        onClick={() => choose(modelSelection, true)}
+                        onClick={activateModel}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ") {
                             event.preventDefault();
-                            choose(modelSelection, true);
+                            activateModel();
                           }
                         }}
                         className={cn(
@@ -869,6 +907,15 @@ export function AgentModelPicker({
                             className="eo-settings-badge eo-settings-badge-free shrink-0"
                           >
                             Free
+                          </span>
+                        )}
+                        {requiresLogin && (
+                          <span
+                            data-testid={`model-picker-login-badge-${model.id}`}
+                            title={t("agent.modelPicker.loginRequiredBadge")}
+                            className="eo-settings-badge shrink-0"
+                          >
+                            {t("agent.modelPicker.loginRequiredBadge")}
                           </span>
                         )}
                         {modelActive && (

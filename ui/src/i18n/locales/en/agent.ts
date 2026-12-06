@@ -654,6 +654,7 @@ export const agent: Messages["agent"] = {
   },
   modelPicker: {
     authKindOfficial: "Official",
+    loginRequiredBadge: "Sign in required",
     syncOfficialOk: "Latest official models synced",
     syncOfficialFailed: "Failed to sync official models",
     modelMenuAria: "Models",

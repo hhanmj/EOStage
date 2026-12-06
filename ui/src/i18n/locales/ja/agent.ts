@@ -647,6 +647,7 @@ export const agent: Messages["agent"] = {
   },
   modelPicker: {
     authKindOfficial: "公式",
+    loginRequiredBadge: "ログインが必要",
     syncOfficialOk: "最新の公式モデルを同期しました",
     syncOfficialFailed: "公式モデルの同期に失敗しました",
     modelMenuAria: "モデル",

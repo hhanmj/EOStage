@@ -651,17 +651,16 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
   }
 });
 
-test("9. DesktopWorkbench startup auto-sync & sidebar refresh strictly gate on logged_in and refresh=true (PRIV-REG-001)", () => {
+test("9. DesktopWorkbench startup and sidebar refresh sync the public official catalog once", () => {
   const wbPath = fileURLToPath(new URL("./DesktopWorkbench.tsx", import.meta.url));
   const src = readFileSync(wbPath, "utf8");
   assert.ok(src.includes("officialModelsAutoSyncedRef"), "Missing single-flight startup sync ref");
-  assert.ok(src.includes("if (!st.logged_in)"), "Missing logged-out gate before auto-sync");
   assert.ok(
-    src.includes("else if (refresh && !officialModelsAutoSyncedRef.current)"),
-    "Startup auto-sync must gate on refresh === true so cached cold read does not sync twice"
+    src.includes("if (!officialModelsAutoSyncedRef.current)"),
+    "Public official model sync must run once for both logged-out and logged-in startup"
   );
   assert.ok(
     src.includes("eostageAccountSyncModels") && src.includes("refreshingAccountRef"),
-    "Sidebar account refresh must deduplicate and also sync official models when logged in"
+    "Sidebar account refresh must deduplicate and use the same public official model sync"
   );
 });

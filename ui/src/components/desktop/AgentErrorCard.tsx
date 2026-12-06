@@ -6,7 +6,7 @@
  */
 
 import React, { useState } from "react";
-import { ChevronRight, Loader2, RotateCcw, Settings } from "lucide-react";
+import { ChevronRight, Loader2, LogIn, RotateCcw, Settings } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { StreamErrorItem } from "@/shell/api/agentStreamLogic";
@@ -27,6 +27,8 @@ export interface AgentErrorCardProps {
   onRetry?: (runId: string) => void | Promise<void>;
   /** 可选：跳转模型设置排查通道或连接 */
   onOpenModelSettings?: () => void;
+  /** 可选：付费官方模型或免费限额错误的一键登录入口 */
+  onSignIn?: () => void;
   /** 当前会话仍在后台独立运行的下载任务数 */
   activeDownloadCount?: number;
   /** 可选：跳转查看任务与成果面板 */
@@ -57,6 +59,7 @@ export function AgentErrorCard({
   reasoningOffRefused = false,
   onRetry,
   onOpenModelSettings,
+  onSignIn,
   activeDownloadCount = 0,
   onOpenTaskPanel,
   onResumeTurn: _onResumeTurn,
@@ -70,6 +73,8 @@ export function AgentErrorCard({
   const isCancelled =
     item.code === "cancelled" || item.status === "cancelled" || item.status === "interrupted";
   const isForbidden = item.code === "plan_refused_forbidden";
+  const needsSignIn =
+    item.code === "login_required_for_paid_model" || item.code === "guest_rate_limited";
 
   // 优先展示后端透传的脱敏真实上游诊断（例如 HTTP 状态码 / 提供商报错摘要），避免退化为笼统的「未知错误」
   const explicitMessageZh = sanitizeVisibleCause(item.message_zh);
@@ -193,6 +198,17 @@ export function AgentErrorCard({
             >
               <RotateCcw className="h-3 w-3 shrink-0" />
               <span>{t("agent.actions.retryTurn")}</span>
+            </button>
+          )}
+          {onSignIn && needsSignIn && (
+            <button
+              type="button"
+              data-testid="btn-error-sign-in"
+              onClick={onSignIn}
+              className="cds-btn-squish inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] bg-sp-accent-fill px-2.5 text-xs font-medium text-sp-accent-ink hover:opacity-90 cursor-pointer transition-opacity duration-fast ease-sp select-none"
+            >
+              <LogIn className="h-3 w-3 shrink-0" />
+              <span>{t("settings.channels.signInOfficial")}</span>
             </button>
           )}
           {onOpenModelSettings && isAuthOrConfigError && (

@@ -3125,17 +3125,35 @@ export function ModelChannelsSettingsTab({
                       data-testid="official-account-summary-bar"
                       className="flex flex-wrap items-center justify-between gap-2 rounded-sp-md border border-sp-line bg-sp-surface px-4 py-3"
                     >
-                      <div className="text-[13px] font-semibold text-sp-text">
-                        {officialAccount?.email || t("settings.channels.signedInDefaultTitle")}
-                      </div>
-                      <button
-                        type="button"
-                        data-testid="official-open-billing-btn"
-                        onClick={() => setOfficialBillingOpen(true)}
-                        className="eo-settings-btn-secondary shrink-0"
-                      >
-                        <span>{t("settings.channels.viewBalanceUsage")}</span>
-                      </button>
+                      {officialAccount?.logged_in ? (
+                        <>
+                          <div className="text-[13px] font-semibold text-sp-text">
+                            {officialAccount.email || t("settings.channels.signedInDefaultTitle")}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="official-open-billing-btn"
+                            onClick={() => setOfficialBillingOpen(true)}
+                            className="eo-settings-btn-secondary shrink-0"
+                          >
+                            <span>{t("settings.channels.viewBalanceUsage")}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <p className="min-w-0 flex-1 text-xs leading-relaxed text-sp-text-secondary">
+                            {t("settings.channels.officialSignInDesc")}
+                          </p>
+                          <button
+                            type="button"
+                            data-testid="official-panel-login-btn"
+                            onClick={() => setOfficialLoginOpen(true)}
+                            className="eo-settings-btn-primary shrink-0"
+                          >
+                            <span>{t("settings.channels.signInOfficial")}</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   ) : (
                     <>

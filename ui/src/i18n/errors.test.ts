@@ -31,13 +31,31 @@ const zh = MESSAGES["zh-CN"].errors;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 
-test("zh-CN error tables are byte-identical to the previous literal tables", () => {
-  assert.deepEqual(zh.explanations, fixture.explanations);
-  assert.deepEqual(ERROR_CODE_MAP, fixture.explanations);
+test("zh-CN error tables preserve the previous literal tables and add guest-access guidance", () => {
+  const {
+    login_required_for_paid_model,
+    guest_rate_limited,
+    guest_free_disabled,
+    guest_free_unconfigured,
+    ...legacyExplanations
+  } = zh.explanations;
+  assert.deepEqual(legacyExplanations, fixture.explanations);
+  const {
+    login_required_for_paid_model: _loginRequired,
+    guest_rate_limited: _guestRateLimited,
+    guest_free_disabled: _guestFreeDisabled,
+    guest_free_unconfigured: _guestFreeUnconfigured,
+    ...legacyErrorCodeMap
+  } = ERROR_CODE_MAP;
+  assert.deepEqual(legacyErrorCodeMap, fixture.explanations);
+  assert.equal(login_required_for_paid_model, "该官方模型需要登录 EOStage 账号后使用");
+  assert.equal(guest_rate_limited, "免费模型请求过于频繁（每分钟 15 次、每天 600 次），请稍后重试或登录账号");
+  assert.equal(guest_free_disabled, "管理员暂时关闭了免费模型访问");
+  assert.equal(guest_free_unconfigured, "免费模型访问尚未完成服务端配置");
   const { ASF_QUERY_INVALID, ...bridge } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
   assert.equal(ASF_QUERY_INVALID, "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。");
-  assert.equal(Object.keys(zh.explanations).length, 30);
+  assert.equal(Object.keys(zh.explanations).length, 34);
   assert.equal(Object.keys(zh.bridge).length, 258);
 });
 

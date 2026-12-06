@@ -1225,27 +1225,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     accountSectionMountedRef.current = true;
     let active = true;
     const syncAccount = async (refresh = false) => {
+      let sessionExpired = false;
       try {
         const st = await eostageAccountStatus(refresh);
         if (!active) return;
         setEostageAccount(st);
-        if (!st.logged_in) {
-          officialModelsAutoSyncedRef.current = false;
-        } else if (refresh && !officialModelsAutoSyncedRef.current) {
-          officialModelsAutoSyncedRef.current = true;
-          void eostageAccountSyncModels()
-            .then(() => {
-              if (active) notifyChannelsChanged();
-            })
-            .catch(() => {
-              /* non-blocking startup model sync */
-            });
-        }
-        if (st.session_expired) {
-          notifyChannelsChanged();
-        }
+        sessionExpired = st.session_expired;
       } catch {
-        // non-blocking
+        // Account status is optional; the public model catalog must still sync.
+      }
+      if (!officialModelsAutoSyncedRef.current) {
+        officialModelsAutoSyncedRef.current = true;
+        void eostageAccountSyncModels()
+          .then(() => {
+            if (active) notifyChannelsChanged();
+          })
+          .catch(() => {
+            /* non-blocking startup model sync */
+          });
+      }
+      if (sessionExpired) {
+        notifyChannelsChanged();
       }
     };
     void syncAccount(false);
@@ -11280,9 +11280,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               .then((st) => {
                 if (!accountSectionMountedRef.current) return;
                 setEostageAccount(st);
-                if (!st.logged_in) {
-                  officialModelsAutoSyncedRef.current = false;
-                } else {
+                if (!officialModelsAutoSyncedRef.current) {
                   officialModelsAutoSyncedRef.current = true;
                   void eostageAccountSyncModels()
                     .then(() => {

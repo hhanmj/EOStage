@@ -95,6 +95,31 @@ test("picker groups only ready channels and resolves exact models and levels", (
   );
 });
 
+test("logged-out official free models are selectable while paid models require login", () => {
+  const official: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1/proxy/v1",
+    model: "paid-model",
+    models: [
+      { id: "paid-model", input_types: ["text"], reasoning_levels: [], is_free: false },
+      { id: "free-model", input_types: ["text"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  assert.deepEqual(groupChannelModels([official]).map((group) => group.channel.id), [
+    "eostage-official",
+  ]);
+  assert.deepEqual(buildModelSelection([official], "eostage-official", "free-model"), {
+    channel_id: "eostage-official",
+    model_id: "free-model",
+  });
+  assert.equal(buildModelSelection([official], "eostage-official", "paid-model"), null);
+  assert.equal(resolveActiveModelMeta([official], null).model?.id, "free-model");
+  assert.equal(resolveActiveModelMeta([official], null).isFree, true);
+});
+
 test("normalization trims ids, keeps default selectable, and forces off to null", () => {
   const normalized = normalizeChannelModels(" gpt-default ", [
     { ...channel.models![0], id: " gpt-default ", reasoning_levels: [{ level: "off", value: "off" }, { level: "high", value: " high " }] },
