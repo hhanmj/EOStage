@@ -4,6 +4,7 @@ import React from "react";
 import { cleanup, fireEvent, render, setupUser } from "../../test-utils/render-harness";
 import { act, waitFor } from "@testing-library/react";
 import type { AgentChannelView, AgentModelSelection } from "@/lib/generated/v3-contracts";
+import { __setEOStageAccountTestAdapter } from "@/shell/api/eostageAccount";
 import { AgentModelPicker } from "./AgentModelPicker";
 
 const longFreeModelId = "official-model-with-a-very-long-name-that-must-truncate-before-the-free-badge";
@@ -13,7 +14,12 @@ const officialChannel: AgentChannelView = {
   base_url: "https://api.eostage.org/eostage/v1",
   model: longFreeModelId,
   models: [
-    { id: longFreeModelId, input_types: ["text"], reasoning_levels: [], is_free: true },
+    {
+      id: longFreeModelId,
+      input_types: ["text"],
+      reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }],
+      is_free: true,
+    },
     { id: "short-free-model", input_types: ["text"], reasoning_levels: [], is_free: true },
   ],
   key_ready: true,
@@ -24,13 +30,24 @@ const customChannel: AgentChannelView = {
   protocol: "chat_completions",
   base_url: "https://provider.example.invalid/v1",
   model: "custom-model",
-  models: [{ id: "custom-model", input_types: ["text"], reasoning_levels: [] }],
+  models: [{
+    id: "custom-model",
+    input_types: ["text"],
+    reasoning_levels: [{ level: "low", value: "low" }, { level: "high", value: "high" }],
+  }],
   key_ready: true,
   is_default: false,
+};
+const thirdChannel: AgentChannelView = {
+  ...customChannel,
+  id: "custom-provider-two",
+  model: "third-model",
+  models: [{ id: "third-model", input_types: ["text"], reasoning_levels: [] }],
 };
 
 test.afterEach(() => {
   cleanup();
+  __setEOStageAccountTestAdapter(null);
   window.localStorage.clear();
 });
 
@@ -152,4 +169,110 @@ test("provider click, focus, arrow keys, and Enter preserve preview and explicit
     model_id: "custom-model",
   }]));
   assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+});
+
+test("closed-popover Ctrl+T ignores a dismissed provider hover preview", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel, customChannel]}
+      sessionId="dismissed-hover-shortcut"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const customButton = await waitFor(() => view.getByTestId("model-picker-channel-custom-provider"));
+  fireEvent.mouseEnter(customButton);
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+
+  fireEvent.keyDown(document, { key: "Escape" });
+  assert.equal(view.queryByTestId("agent-model-picker-popover"), null);
+  fireEvent.keyDown(document, { key: "t", ctrlKey: true });
+
+  await waitFor(() => assert.deepEqual(selections, [{
+    channel_id: "eostage-official",
+    model_id: longFreeModelId,
+    reasoning_level: "low",
+  }]));
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, `${longFreeModelId} · low`);
+});
+
+test("provider roving focus supports arrows, Home, End, and Tab directly into the models pane", async () => {
+  const user = setupUser();
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel, customChannel, thirdChannel]}
+      sessionId="provider-roving-focus"
+      ready={true}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+  const customButton = view.getByTestId("model-picker-channel-custom-provider");
+  const thirdButton = view.getByTestId("model-picker-channel-custom-provider-two");
+
+  assert.equal(officialButton.tabIndex, 0);
+  assert.equal(customButton.tabIndex, -1);
+  assert.equal(thirdButton.tabIndex, -1);
+  act(() => officialButton.focus());
+
+  fireEvent.keyDown(officialButton, { key: "ArrowDown" });
+  assert.equal(document.activeElement, customButton);
+  assert.equal(customButton.tabIndex, 0);
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+
+  fireEvent.keyDown(customButton, { key: "ArrowDown" });
+  assert.equal(document.activeElement, thirdButton);
+  assert.ok(view.getByTestId("model-picker-model-third-model"));
+
+  fireEvent.keyDown(thirdButton, { key: "ArrowUp" });
+  assert.equal(document.activeElement, customButton);
+  assert.ok(view.getByTestId("model-picker-model-custom-model"));
+
+  fireEvent.keyDown(customButton, { key: "Home" });
+  assert.equal(document.activeElement, officialButton);
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+
+  fireEvent.keyDown(officialButton, { key: "End" });
+  assert.equal(document.activeElement, thirdButton);
+  assert.ok(view.getByTestId("model-picker-model-third-model"));
+
+  fireEvent.keyDown(thirdButton, { key: "Home" });
+  await user.tab();
+  assert.equal(document.activeElement, view.getByTestId("model-picker-active-channel-header"));
+  assert.ok(view.getByTestId(`model-picker-model-${longFreeModelId}`));
+  assert.equal(view.queryByTestId("model-picker-model-custom-model"), null);
+});
+
+test("clicking or refocusing the viewed provider preserves search and official sync status", async () => {
+  __setEOStageAccountTestAdapter({ syncModels: async () => [] });
+  const user = setupUser();
+  const view = render(
+    <AgentModelPicker
+      channels={[officialChannel]}
+      sessionId="viewed-provider-no-op"
+      ready={true}
+    />,
+  );
+
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await user.click(view.getByTestId("model-picker-sync-official-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("model-picker-sync-status")));
+  fireEvent.click(view.getByTestId("model-picker-active-channel-header"));
+  const officialButton = await waitFor(() => view.getByTestId("model-picker-channel-eostage-official"));
+  const search = view.getByTestId("model-picker-search-input");
+  fireEvent.change(search, { target: { value: "free" } });
+
+  await user.click(officialButton);
+  assert.equal((view.getByTestId("model-picker-search-input") as HTMLInputElement).value, "free");
+  assert.ok(view.getByTestId("model-picker-sync-status"));
+
+  act(() => officialButton.focus());
+  assert.equal((view.getByTestId("model-picker-search-input") as HTMLInputElement).value, "free");
+  assert.ok(view.getByTestId("model-picker-sync-status"));
 });
