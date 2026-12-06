@@ -36,7 +36,6 @@ import {
   ArrowUpRight,
   Check,
   ChevronDown,
-  Compass,
   Eye,
   EyeOff,
   FolderOpen,
@@ -50,7 +49,6 @@ import {
   Mountain,
   Pentagon,
   Plus,
-  Rotate3D,
   Square,
   SquareDashed,
   Trash2,
@@ -1788,9 +1786,6 @@ function MapToolbar({
   drawDisabled = false,
   globeMode = false,
   globeToggleEnabled = false,
-  globePitch = 0,
-  globeBearing = 0,
-  globeZoomControls,
   onToggleGlobe,
   layersOpen,
   onDrawModeChange,
@@ -1808,9 +1803,6 @@ function MapToolbar({
   drawDisabled?: boolean;
   globeMode?: boolean;
   globeToggleEnabled?: boolean;
-  globePitch?: number;
-  globeBearing?: number;
-  globeZoomControls?: GlobeZoomControls | null;
   onToggleGlobe?: () => void;
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
@@ -1959,36 +1951,6 @@ function MapToolbar({
           >
             <Trash2 className="h-4 w-4" />
           </MapToolButton>
-          {globeToggleEnabled && globeMode && (
-            <>
-              <MapToolButton
-                declutter
-                dataTestId="map-tool-btn-toggle-pitch"
-                ariaPressed={globePitch > 5}
-                title={t("panels.map.toggle3dView")}
-                active={globePitch > 5}
-                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
-                onHover={(el) => updateTooltipForButton(el, t("panels.map.toggle3dView"), 5)}
-                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.toggle3dView"), 5)}
-                onBlurButton={hideFluidTooltip}
-                onClick={() => globeZoomControls?.togglePitch()}
-              >
-                <Rotate3D className="h-4 w-4" />
-              </MapToolButton>
-              <MapToolButton
-                declutter
-                dataTestId="map-tool-btn-reset-north"
-                title={t("panels.map.resetNorthPitch")}
-                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 6 ? tooltipId : undefined}
-                onHover={(el) => updateTooltipForButton(el, t("panels.map.resetNorthPitch"), 6)}
-                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.resetNorthPitch"), 6)}
-                onBlurButton={hideFluidTooltip}
-                onClick={() => globeZoomControls?.resetNorth()}
-              >
-                <Compass className="h-4 w-4" style={{ transform: `rotate(${-globeBearing}deg)` }} />
-              </MapToolButton>
-            </>
-          )}
           {globeToggleEnabled && (
             <MapToolButton
               declutter
@@ -1996,9 +1958,9 @@ function MapToolbar({
               ariaPressed={globeMode}
               title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
               active={globeMode}
-              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 7 ? tooltipId : undefined}
-              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 7)}
-              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 7)}
+              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
+              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
               onBlurButton={hideFluidTooltip}
               onClick={onToggleGlobe}
             >
@@ -2008,11 +1970,11 @@ function MapToolbar({
           <MapToolButton
             declutter
             dataTestId="map-tool-btn-layers"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 8 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 6 ? tooltipId : undefined}
             title={t("panels.map.switchBasemap")}
             active={layersOpen}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 8)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 8)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
             onBlurButton={hideFluidTooltip}
             onClick={onToggleLayers}
           >
@@ -2071,16 +2033,6 @@ function MapToolbar({
               <Trash2 className="h-4 w-4" />
             </MapToolButton>
           </div>
-          {globeToggleEnabled && globeMode && (
-            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-              <MapToolButton dataTestId="map-tool-btn-toggle-pitch" ariaPressed={globePitch > 5} title={t("panels.map.toggle3dView")} active={globePitch > 5} onClick={() => globeZoomControls?.togglePitch()}>
-                <Rotate3D className="h-4 w-4" />
-              </MapToolButton>
-              <MapToolButton dataTestId="map-tool-btn-reset-north" title={t("panels.map.resetNorthPitch")} onClick={() => globeZoomControls?.resetNorth()}>
-                <Compass className="h-4 w-4" style={{ transform: `rotate(${-globeBearing}deg)` }} />
-              </MapToolButton>
-            </div>
-          )}
           {globeToggleEnabled && (
             <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
               <MapToolButton
@@ -5204,9 +5156,6 @@ function WorkbenchMapComponent({
           drawDisabled={drawDisabled}
           globeMode={globeMode}
           globeToggleEnabled={globeToggleEnabled}
-          globePitch={globeStatus?.pitch ?? 0}
-          globeBearing={globeStatus?.bearing ?? 0}
-          globeZoomControls={globeZoomControls}
           onToggleGlobe={() => {
             if (drawActive) onDrawActiveChange(false);
             if (!globeMode) setGlobeStatus(null);
@@ -5459,6 +5408,56 @@ function WorkbenchMapComponent({
         </div>
       ) : null}
 
+      {globeMode && (
+        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-12 z-[530] flex flex-col items-center gap-2">
+          <button
+            type="button"
+            data-testid="camera-dock-compass"
+            title={t("panels.map.resetNorthPitch")}
+            aria-label={t("panels.map.resetNorthPitch")}
+            onClick={() => globeZoomControls?.resetNorth()}
+            className="flex h-9 w-9 items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+          >
+            <svg viewBox="0 0 24 24" className="h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+              <path d="M12 3 15 12 12 10 9 12Z" fill="#dc2626" />
+              <path d="M12 21 9 12 12 14 15 12Z" fill="currentColor" opacity="0.35" />
+              <circle cx="12" cy="12" r="1.25" fill="currentColor" />
+            </svg>
+          </button>
+          <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button
+              type="button"
+              data-testid="camera-dock-tilt"
+              title={t("panels.map.toggle3dView")}
+              aria-label={t("panels.map.toggle3dView")}
+              aria-pressed={(globeStatus?.pitch ?? 0) > 5}
+              onClick={() => globeZoomControls?.togglePitch()}
+              className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-full text-[11px] font-semibold transition-colors cursor-pointer",
+                (globeStatus?.pitch ?? 0) > 5 ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+              )}
+            >
+              {(globeStatus?.pitch ?? 0) > 5 ? "3D" : "2D"}
+            </button>
+            <div className="mx-1 h-px w-5 bg-sp-line" role="separator" />
+            <button
+              type="button"
+              data-testid="camera-dock-terrain"
+              title={t("panels.map.terrain3d")}
+              aria-label={t("panels.map.terrain3d")}
+              aria-pressed={terrainEnabled}
+              onClick={() => setTerrainEnabled((value) => !value)}
+              className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                terrainEnabled ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+              )}
+            >
+              <Mountain className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {declutter && (
         <div
           ref={attributionRef}
@@ -5538,7 +5537,7 @@ function WorkbenchMapComponent({
           ref={layerPanelRef}
           data-testid="map-layers-popover"
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
               ? isShortHeight
                 ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-4.25rem)] origin-top-right"
@@ -5549,7 +5548,7 @@ function WorkbenchMapComponent({
           )}
           style={
             wrappedDockTopPx !== null
-              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 12}px)` }
+              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `min(calc(100% - ${wrappedDockTopPx + 12}px), calc(100% - 64px))` }
               : { zIndex: 790 }
           }
           onPointerDown={(event) => event.stopPropagation()}

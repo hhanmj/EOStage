@@ -175,6 +175,10 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   const toggle = view.getByTestId("btn-toggle-map-mode");
   assert.ok(toolbar.contains(toggle));
   assert.equal(toggle.nextElementSibling, view.getByTestId("map-tool-btn-layers"));
+  const toolbarIds = () => [...toolbar.querySelectorAll("button")].map((button) => button.getAttribute("data-testid"));
+  const toolbarIds2d = toolbarIds();
+  assert.equal(toolbarIds2d.length, 7);
+  assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(toggle.tagName, "BUTTON");
   assert.ok(toggle.className.includes("w-8"));
   assert.ok(toggle.className.includes("h-8"));
@@ -186,6 +190,10 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(view.getByTestId("map-toolbar-fluid-tooltip").getAttribute("data-tooltip-label"), "三维地球");
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  assert.deepEqual(toolbarIds(), toolbarIds2d);
+  assert.equal(view.queryByTestId("map-tool-btn-toggle-pitch"), null);
+  assert.equal(view.queryByTestId("map-tool-btn-reset-north"), null);
+  assert.ok(view.getByTestId("globe-camera-dock"));
   await waitFor(() => assert.equal(imageInstances.length, 1));
   assert.ok(view.getByTestId("map-context-coords").textContent?.includes("· Z"));
 
@@ -215,6 +223,7 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "false");
   await waitFor(() => assert.ok(view.container.querySelector(".leaflet-container")));
   assert.equal(view.queryByTestId("workbench-globe-map"), null);
+  assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(globe.state.removed, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
 });
@@ -533,6 +542,14 @@ test("3D terrain source activates by default and toggles off from the layer swit
   fireEvent.click(terrainSwitch);
   await waitFor(() => assert.equal(globe.state.terrain, null));
   assert.equal(view.getByTestId("toggle-3d-terrain").getAttribute("aria-checked"), "false");
+  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "false");
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(view.getByTestId("camera-dock-terrain"));
+  await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.4 }));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  assert.equal(view.getByTestId("toggle-3d-terrain").getAttribute("aria-checked"), "true");
+  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "true");
+  assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-"));
 });
 
 test("3D tilt and compass controls animate pitch and reset bearing", async () => {
@@ -540,8 +557,12 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
-  const tilt = view.getByTestId("map-tool-btn-toggle-pitch");
-  const compass = view.getByTestId("map-tool-btn-reset-north");
+  const tilt = view.getByTestId("camera-dock-tilt");
+  const compass = view.getByTestId("camera-dock-compass");
+  assert.ok(view.getByTestId("globe-camera-dock").className.includes("right-3"));
+  assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-12"));
+  assert.equal(view.getByTestId("map-toolbar").contains(tilt), false);
+  assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
   assert.equal(view.getByTestId("btn-toggle-map-mode").nextElementSibling, view.getByTestId("map-tool-btn-layers"));
   fireEvent.click(tilt);
   assert.deepEqual(globe.state.eases.at(-1), { pitch: 55, duration: 450 });
