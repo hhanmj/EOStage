@@ -929,7 +929,9 @@ fn parse_npy_numeric(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<f64>), St
                 return Err("NPY_TRUNCATED".to_owned());
             }
             data[..count * 2]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f64::from(u16::from_le_bytes([c[0], c[1]])))
                 .collect()
         }
@@ -938,7 +940,9 @@ fn parse_npy_numeric(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<f64>), St
                 return Err("NPY_TRUNCATED".to_owned());
             }
             data[..count * 2]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f64::from(i16::from_le_bytes([c[0], c[1]])))
                 .collect()
         }
@@ -947,7 +951,9 @@ fn parse_npy_numeric(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<f64>), St
                 return Err("NPY_TRUNCATED".to_owned());
             }
             data[..count * 4]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f64::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
                 .collect()
         }
@@ -956,7 +962,9 @@ fn parse_npy_numeric(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<f64>), St
                 return Err("NPY_TRUNCATED".to_owned());
             }
             data[..count * 4]
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
                 .collect()
         }
