@@ -42,6 +42,12 @@ test("globe style layers place hillshade and labels between basemap and vectors"
   assert.ok(ids.indexOf("globe-basemap") < ids.indexOf("globe-hillshade"));
   assert.ok(ids.indexOf("globe-hillshade") < ids.indexOf("globe-place-labels"));
   assert.equal(style.layers.find((layer) => layer.id === "globe-place-labels")?.layout?.visibility, "visible");
+  const labels = style.sources?.["place-labels"];
+  assert.equal(labels?.type, "raster");
+  if (labels?.type === "raster") {
+    assert.equal(labels.tiles?.length, 8);
+    assert.ok(labels.tiles?.every((url) => url.includes("cia_w") && url.includes("tk=")));
+  }
   const hybrid = buildGlobeMapStyle({ basemapKey: "googleHybrid" });
   assert.equal(hybrid.layers.find((layer) => layer.id === "globe-place-labels")?.layout?.visibility, "none");
 });

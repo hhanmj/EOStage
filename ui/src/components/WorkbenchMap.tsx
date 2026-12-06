@@ -137,7 +137,6 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
-import { PLACE_NAME_LABELS_ATTRIBUTION, PLACE_NAME_LABELS_URL, placeNameLabelsEnabled } from "@/lib/mapPlaceLabels";
 
 export type { MapSwipeLayerSpec };
 
@@ -2264,16 +2263,113 @@ function DrawLayer({
   );
 }
 
+type MapContextMenuState = { x: number; y: number; lat: number; lng: number };
+
+function MapContextMenuOverlay({
+  menu,
+  onClose,
+  onCenter,
+}: {
+  menu: MapContextMenuState;
+  onClose: () => void;
+  onCenter: (lat: number, lng: number) => void;
+}) {
+  const { t } = useI18n();
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent | TouchEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
+  return (
+    <div
+      ref={menuRef}
+      data-testid="map-context-menu"
+      style={{ left: menu.x, top: menu.y, zIndex: 760 }}
+      className="pointer-events-auto absolute w-[238px] rounded-sp-md border border-sp-line bg-sp-card/95 p-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl select-none"
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-sp-line/70 whitespace-nowrap">
+        <span className="text-[11px] text-sp-text-secondary shrink-0">{t("panels.map.contextLonLat")}</span>
+        <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
+          {fmt(menu.lng)}, {fmt(menu.lat)}
+        </span>
+      </div>
+      <div className="mt-1 flex flex-col gap-0.5">
+        <button
+          type="button"
+          data-testid="map-context-copy-coords"
+          onClick={(event) => {
+            event.stopPropagation();
+            const text = `${fmt(menu.lng)}, ${fmt(menu.lat)}`;
+            try {
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(text);
+              } else {
+                const textarea = document.createElement("textarea");
+                textarea.value = text;
+                textarea.style.position = "fixed";
+                textarea.style.opacity = "0";
+                document.body.appendChild(textarea);
+                textarea.select();
+                document.execCommand("copy");
+                document.body.removeChild(textarea);
+              }
+            } catch {
+              // Clipboard access can be denied by the WebView.
+            }
+            emitTopToast({ text: t("panels.map.contextCopied", { text }), tone: "success" });
+            onClose();
+          }}
+          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+        >
+          {t("panels.map.contextCopyCoords")}
+        </button>
+        <button
+          type="button"
+          data-testid="map-context-center-here"
+          onClick={(event) => {
+            event.stopPropagation();
+            onCenter(menu.lat, menu.lng);
+            onClose();
+          }}
+          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+        >
+          {t("panels.map.contextCenterHere")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function MapStatusOverlay({
   chrome = "default",
   declutter = false,
   mapStatus = "external_tiles_ready",
   containerWidth = 1000,
+  onContextMenuChange,
 }: {
   chrome?: "default" | "panel";
   declutter?: boolean;
   mapStatus?: MapRuntimeStatus;
   containerWidth?: number;
+  onContextMenuChange: (menu: MapContextMenuState | null) => void;
 }) {
   const { t } = useI18n();
   if (chrome === "panel" && !declutter) return null;
@@ -2284,38 +2380,6 @@ function MapStatusOverlay({
     const center = map.getCenter();
     return { lat: center.lat, lng: center.lng, zoom: map.getZoom(), label: t("panels.map.coordinateCenter") };
   });
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    lat: number;
-    lng: number;
-  } | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useLayoutEffect(() => {
-    const el = contextMenuRef.current;
-    if (!el) return;
-    DomEvent.disableClickPropagation(el);
-    DomEvent.disableScrollPropagation(el);
-  }, [contextMenu]);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const onPointerDown = (e: MouseEvent | TouchEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [contextMenu]);
   const pointerFrameRef = useRef<number | null>(null);
   const pendingPointerStatusRef = useRef<{ lat: number; lng: number; zoom: number; label: string } | null>(null);
 
@@ -2383,10 +2447,10 @@ function MapStatusOverlay({
       updateFromCenter();
     },
     movestart() {
-      setContextMenu(null);
+      onContextMenuChange(null);
     },
     zoomstart() {
-      setContextMenu(null);
+      onContextMenuChange(null);
     },
     contextmenu(e) {
       e.originalEvent?.preventDefault?.();
@@ -2396,7 +2460,7 @@ function MapStatusOverlay({
       const menuH = 112;
       const x = Math.max(8, Math.min(e.containerPoint.x, Math.max(8, size.x - menuW - 8)));
       const y = Math.max(8, Math.min(e.containerPoint.y, Math.max(8, size.y - menuH - 8)));
-      setContextMenu({ x, y, lat: e.latlng.lat, lng });
+      onContextMenuChange({ x, y, lat: e.latlng.lat, lng });
     },
     moveend() {
       updateFromCenter(status.label === t("panels.map.coordinatePointer") ? t("panels.map.coordinateCenter") : status.label);
@@ -2424,83 +2488,6 @@ function MapStatusOverlay({
       ? "bg-sp-danger-text"
       : "bg-sp-accent animate-pulse";
 
-  const contextMenuOverlay = contextMenu ? (
-    <div
-      ref={contextMenuRef}
-      data-testid="map-context-menu"
-      style={{ left: contextMenu.x, top: contextMenu.y, zIndex: 760 }}
-      className="pointer-events-auto absolute w-[238px] rounded-sp-md border border-sp-line bg-sp-card/95 p-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl select-none"
-      onPointerDown={(ev) => ev.stopPropagation()}
-      onMouseDown={(ev) => ev.stopPropagation()}
-      onClick={(ev) => ev.stopPropagation()}
-      onDoubleClick={(ev) => ev.stopPropagation()}
-      onContextMenu={(ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-      }}
-    >
-      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-sp-line/70 whitespace-nowrap">
-        <span className="text-[11px] text-sp-text-secondary shrink-0">{t("panels.map.contextLonLat")}</span>
-        <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
-          {fmt(contextMenu.lng)}, {fmt(contextMenu.lat)}
-        </span>
-      </div>
-      <div className="mt-1 flex flex-col gap-0.5">
-        <button
-          type="button"
-          data-testid="map-context-copy-coords"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            const text = `${fmt(contextMenu.lng)}, ${fmt(contextMenu.lat)}`;
-            try {
-              if (navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(text);
-              } else {
-                const ta = document.createElement("textarea");
-                ta.value = text;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand("copy");
-                document.body.removeChild(ta);
-              }
-            } catch {
-              // ignore clipboard error
-            }
-            emitTopToast({ text: t("panels.map.contextCopied", { text }), tone: "success" });
-            setContextMenu(null);
-          }}
-          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
-        >
-          {t("panels.map.contextCopyCoords")}
-        </button>
-        <button
-          type="button"
-          data-testid="map-context-center-here"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            const targetLat = contextMenu.lat;
-            const targetLng = contextMenu.lng;
-            setContextMenu(null);
-            const prefersReducedMotion =
-              typeof window !== "undefined"
-              && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-            map.setView([targetLat, targetLng], map.getZoom(), { animate: !prefersReducedMotion });
-            setStatus({
-              label: t("panels.map.coordinateCenter"),
-              lat: targetLat,
-              lng: targetLng,
-              zoom: map.getZoom(),
-            });
-          }}
-          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
-        >
-          {t("panels.map.contextCenterHere")}
-        </button>
-      </div>
-    </div>
-  ) : null;
 
   if (declutter) {
     return (
@@ -2522,7 +2509,6 @@ function MapStatusOverlay({
             {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
           </span>
         </div>
-        {contextMenuOverlay}
       </>
     );
   }
@@ -2541,7 +2527,6 @@ function MapStatusOverlay({
           {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
         </span>
       </div>
-      {contextMenuOverlay}
     </>
   );
 }
@@ -3038,7 +3023,7 @@ function WorkbenchMapComponent({
   );
   const effectiveAnnotations = effectiveAnnotationOverlays(
     annotationPreference,
-    layer.containsLabels,
+    effectiveLayerKey === "googleHybrid",
   );
   const aoiEnvelope = useMemo(
     () => aoiDisplayAuthority?.envelope ?? (aoiGeometry ? deriveWrappedAoiEnvelope(aoiGeometry) : null),
@@ -3193,6 +3178,7 @@ function WorkbenchMapComponent({
   const [globeMode, setGlobeMode] = useState(false);
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
   const [terrainEnabled, setTerrainEnabled] = useState(true);
   const [mapClearEpoch, setMapClearEpoch] = useState(0);
   const clearMapLayers = useCallback(() => {
@@ -3912,11 +3898,12 @@ function WorkbenchMapComponent({
       const cleaned = clean(globeMode ? globeAttributionLayer.attribution : effectiveBaseAttribution);
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
-    if (placeNameLabelsEnabled(effectiveLayerKey)
-      && !credits.some((credit) => credit.toLowerCase().includes("esri"))) {
-      credits.push(PLACE_NAME_LABELS_ATTRIBUTION);
-    }
     if (globeMode) {
+      if (effectiveAnnotations.image) {
+        const imageLabels = MAP_ANNOTATION_PROVIDERS.find((annotation) => annotation.key === "tiandituImageLabels");
+        const cleaned = imageLabels ? clean(imageLabels.attribution) : "";
+        if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+      }
       if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
       return credits;
     }
@@ -4241,7 +4228,9 @@ function WorkbenchMapComponent({
           onSceneSelect={handleSceneSelect}
           onZoomControlsChange={setGlobeZoomControls}
           onStatusChange={setGlobeStatus}
+          onContextMenuChange={setMapContextMenu}
           terrainEnabled={terrainEnabled}
+          placeLabelsEnabled={effectiveAnnotations.image}
           drawMode={drawMode}
           drawActive={drawDisabled ? false : drawActive}
           clearEpoch={mapClearEpoch}
@@ -4296,20 +4285,6 @@ function WorkbenchMapComponent({
             },
           }}
         />
-        {placeNameLabelsEnabled(effectiveLayerKey) && (
-          <TileLayer
-            key={`place-labels:${effectiveLayerKey}`}
-            zIndex={MAP_TILE_Z_INDEX.base + 5}
-            url={PLACE_NAME_LABELS_URL}
-            attribution={PLACE_NAME_LABELS_ATTRIBUTION}
-            maxZoom={21}
-            maxNativeZoom={16}
-            updateWhenIdle={false}
-            updateWhenZooming={true}
-            keepBuffer={2}
-            detectRetina={false}
-          />
-        )}
         <ParentZoomTilePrewarmer
           urlTemplate={effectiveBaseTileUrl}
           subdomains={effectiveBaseSubdomains}
@@ -4990,11 +4965,21 @@ function WorkbenchMapComponent({
           swipePosition={swipePosition}
         />
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
-        <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} />
+        <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
       </MapContainer>
       )}
 
       {globeMode && globeStatus && <GlobeStatusOverlay status={globeStatus} />}
+      {mapContextMenu && (
+        <MapContextMenuOverlay
+          menu={mapContextMenu}
+          onClose={() => setMapContextMenu(null)}
+          onCenter={(lat, lng) => {
+            if (globeMode) globeZoomControls?.centerAt(lng, lat);
+            else mapApi?.setView([lat, lng], mapApi.getZoom(), { animate: true });
+          }}
+        />
+      )}
 
       {globeToggleEnabled && globeMode && globeBasemapFallback && (
         <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
@@ -5178,6 +5163,7 @@ function WorkbenchMapComponent({
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
             if (drawActive) onDrawActiveChange(false);
+            setMapContextMenu(null);
             if (!globeMode) setGlobeStatus(null);
             setGlobeMode((current) => !current);
           }}
@@ -5436,12 +5422,12 @@ function WorkbenchMapComponent({
             title={t("panels.map.resetNorthPitch")}
             aria-label={t("panels.map.resetNorthPitch")}
             onClick={() => globeZoomControls?.resetNorth()}
-            className="flex h-9 w-9 items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+            className="flex h-9 w-9 select-none items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus-visible:bg-sp-surface cursor-pointer"
           >
-            <svg viewBox="0 0 24 24" className="h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" />
-              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" />
-              <circle cx="12" cy="12" r="1.25" fill="#0f172a" />
+            <svg viewBox="0 0 24 24" className="pointer-events-none h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+              <circle cx="12" cy="12" r="1.25" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
             </svg>
           </button>
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">

@@ -1,6 +1,6 @@
 import type { SkySpecification, StyleSpecification } from "maplibre-gl";
 import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
-import { PLACE_NAME_LABELS_ATTRIBUTION, PLACE_NAME_LABELS_URL, placeNameLabelsEnabled } from "../mapPlaceLabels.ts";
+import { PLACE_NAME_LABELS_ATTRIBUTION, placeNameLabelTiles, placeNameLabelsEnabled } from "../mapPlaceLabels.ts";
 
 export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
 export const TERRAIN_SOURCE_ID = "globe-terrain";
@@ -29,6 +29,7 @@ export function resolveGlobeBasemap(key: string): MapProviderKey {
 export function buildGlobeMapStyle(opts: {
   basemapKey: string;
   tiandituToken?: string | null;
+  placeLabelsEnabled?: boolean;
 }): StyleSpecification {
   const key = resolveGlobeBasemap(opts.basemapKey);
   const provider = mapProvider(key);
@@ -50,9 +51,9 @@ export function buildGlobeMapStyle(opts: {
       },
       "place-labels": {
         type: "raster",
-        tiles: [PLACE_NAME_LABELS_URL],
+        tiles: placeNameLabelTiles(opts.tiandituToken),
         tileSize: 256,
-        maxzoom: 16,
+        maxzoom: 18,
         attribution: PLACE_NAME_LABELS_ATTRIBUTION,
       },
       [TERRAIN_SOURCE_ID]: {
@@ -87,7 +88,7 @@ export function buildGlobeMapStyle(opts: {
         id: "globe-place-labels",
         type: "raster",
         source: "place-labels",
-        layout: { visibility: placeNameLabelsEnabled(key) ? "visible" : "none" },
+        layout: { visibility: placeNameLabelsEnabled(key) && opts.placeLabelsEnabled !== false ? "visible" : "none" },
         paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
       },
     ],

@@ -119,6 +119,7 @@ export type GlobeZoomControls = {
   zoomOut: () => void;
   togglePitch: () => void;
   resetNorth: () => void;
+  centerAt: (lng: number, lat: number) => void;
 };
 export type GlobeMapStatus = {
   center: [number, number];
@@ -136,7 +137,9 @@ export function WorkbenchGlobeMap({
   onSceneSelect,
   onZoomControlsChange,
   onStatusChange,
+  onContextMenuChange,
   terrainEnabled,
+  placeLabelsEnabled,
   drawMode,
   drawActive,
   clearEpoch,
@@ -153,7 +156,9 @@ export function WorkbenchGlobeMap({
   onSceneSelect?: (sceneId: string) => void;
   onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
   onStatusChange?: (status: GlobeMapStatus) => void;
+  onContextMenuChange?: (menu: { x: number; y: number; lat: number; lng: number } | null) => void;
   terrainEnabled: boolean;
+  placeLabelsEnabled: boolean;
   drawMode: "rect" | "polygon" | "point";
   drawActive: boolean;
   clearEpoch: number;
@@ -173,6 +178,7 @@ export function WorkbenchGlobeMap({
   const selectRef = useRef(onSceneSelect);
   const zoomControlsCallbackRef = useRef(onZoomControlsChange);
   const statusCallbackRef = useRef(onStatusChange);
+  const contextMenuCallbackRef = useRef(onContextMenuChange);
   const drawConfigRef = useRef({ drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange });
   const drawStateRef = useRef<GlobeDrawState>(emptyDrawState());
   const resetDrawRef = useRef<() => void>(() => {});
@@ -180,6 +186,7 @@ export function WorkbenchGlobeMap({
   selectRef.current = onSceneSelect;
   zoomControlsCallbackRef.current = onZoomControlsChange;
   statusCallbackRef.current = onStatusChange;
+  contextMenuCallbackRef.current = onContextMenuChange;
   drawConfigRef.current = { drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange };
   const [styleVersion, setStyleVersion] = useState(0);
   const [error, setError] = useState(false);
@@ -194,7 +201,7 @@ export function WorkbenchGlobeMap({
       try {
         const map = new runtime.Map({
           container: containerRef.current,
-          style: buildGlobeMapStyle({ basemapKey, tiandituToken }),
+          style: buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelsEnabled }),
           center: [(fitBbox.west + fitBbox.east) / 2, (fitBbox.south + fitBbox.north) / 2],
           zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
           minZoom: 0,
@@ -223,10 +230,19 @@ export function WorkbenchGlobeMap({
           zoomOut: () => map.zoomOut(),
           togglePitch: () => map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 380 }),
           resetNorth: () => map.easeTo({ bearing: 0, pitch: 0, duration: 380 }),
+          centerAt: (lng, lat) => map.easeTo({ center: [lng, lat], duration: 380 }),
         });
         reportStatus();
-        map.on("move", () => { if (!disposed) reportStatus(); });
-        map.on("zoom", () => { if (!disposed) reportStatus(); });
+        map.on("move", () => {
+          if (disposed) return;
+          contextMenuCallbackRef.current?.(null);
+          reportStatus();
+        });
+        map.on("zoom", () => {
+          if (disposed) return;
+          contextMenuCallbackRef.current?.(null);
+          reportStatus();
+        });
         map.on("rotate", () => { if (!disposed) reportStatus(); });
         map.on("pitch", () => { if (!disposed) reportStatus(); });
         map.on("load", () => { if (!disposed) reportStatus(); });
@@ -411,6 +427,16 @@ export function WorkbenchGlobeMap({
           const sceneId = features[0]?.properties?.sceneId;
           if (typeof sceneId === "string") selectRef.current?.(sceneId);
         });
+        map.on("contextmenu", (event) => {
+          event.preventDefault();
+          const coordinate = eventCoordinate(event);
+          if (!coordinate || !containerRef.current) return;
+          const width = containerRef.current.clientWidth;
+          const height = containerRef.current.clientHeight;
+          const x = Math.max(8, Math.min(event.point.x, Math.max(8, width - 242 - 8)));
+          const y = Math.max(8, Math.min(event.point.y, Math.max(8, height - 112 - 8)));
+          contextMenuCallbackRef.current?.({ x, y, lat: coordinate[1], lng: coordinate[0] });
+        });
         map.on("dblclick", (event) => {
           const config = drawConfigRef.current;
           if (!config.drawActive || config.drawMode !== "polygon") return;
@@ -442,8 +468,8 @@ export function WorkbenchGlobeMap({
     if (!mapApi || appliedStyleRef.current === signature) return;
     appliedStyleRef.current = signature;
     styleReadyRef.current = false;
-    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken }));
-  }, [basemapKey, tiandituToken, mapApi]);
+    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelsEnabled }));
+  }, [basemapKey, tiandituToken, placeLabelsEnabled, mapApi]);
 
   useEffect(() => {
     if (!mapApi || !validBbox(fitBbox)) return;

@@ -2,7 +2,7 @@ import "../test-utils/setup-dom";
 import React, { useState } from "react";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { act, waitFor } from "@testing-library/react";
+import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { WorkbenchMap, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { GlobeRuntime } from "./WorkbenchGlobeMap";
@@ -197,7 +197,7 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   assert.ok(view.container.querySelector(".leaflet-container"));
-  assert.ok(view.container.querySelector('img[src*="World_Boundaries_and_Places"]'));
+  assert.ok(view.container.querySelector('img[src*="cia_w"]'));
   const toolbar = view.getByTestId("map-toolbar");
   const toggle = view.getByTestId("btn-toggle-map-mode");
   assert.ok(toolbar.contains(toggle));
@@ -561,6 +561,7 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.equal(basemapLayer.paint["raster-resampling"], "linear");
   const labelsLayer = globe.state.styles[0].layers.find((layer: any) => layer.id === "globe-place-labels");
   assert.equal(labelsLayer.layout.visibility, "visible");
+  assert.ok(globe.state.styles[0].sources["place-labels"].tiles.every((url: string) => url.includes("cia_w") && url.includes("tk=initial%20key")));
   assert.deepEqual(terrain.tiles, ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"]);
   assert.equal(globe.state.options[0].dragRotate, false);
   assert.deepEqual(globe.state.options[0].dragPan, { linearity: 0.35, maxSpeed: 900, deceleration: 3600 });
@@ -614,7 +615,10 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   });
   assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
   assert.deepEqual([...compass.querySelectorAll("path")].map((path) => path.getAttribute("fill")), ["#ef4444", "#94a3b8"]);
+  assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["rgb(239, 68, 68)", "rgb(148, 163, 184)"]);
   assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "#0f172a");
+  assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "rgb(15, 23, 42)");
+  assert.ok(compass.className.includes("active:bg-sp-surface"));
   fireEvent.click(compass);
   assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 380 });
 });
@@ -668,9 +672,48 @@ test("middle-mouse and modified-left drag orbit directly with jumpTo and no rele
 test("place-name labels render in 2D and 3D but are suppressed for Google Hybrid", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="googleHybrid" />);
-  assert.equal(view.container.querySelector('img[src*="World_Boundaries_and_Places"]'), null);
+  assert.equal(view.container.querySelector('img[src*="cia_w"]'), null);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   const labels = globe.state.styles[0].layers.find((layer: any) => layer.id === "globe-place-labels");
   assert.equal(labels.layout.visibility, "none");
+});
+
+
+test("3D right-click opens the shared coordinate menu and ignores outer space", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+  let prevented = false;
+  act(() => globe.handlers.get("contextmenu")?.({
+    point: { x: 116.7589, y: 31.5062 },
+    preventDefault() { prevented = true; },
+  }));
+  assert.equal(prevented, true);
+  assert.equal(within(view.getByTestId("map-context-menu")).getByTestId("map-context-coords").textContent, "116.7589, 31.5062");
+  let copied = "";
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text; } } });
+  fireEvent.click(view.getByTestId("map-context-copy-coords"));
+  assert.equal(copied, "116.7589, 31.5062");
+  assert.equal(view.queryByTestId("map-context-menu"), null);
+
+  act(() => globe.handlers.get("contextmenu")?.({
+    point: { x: 116.7589, y: 31.5062 },
+    preventDefault() {},
+  }));
+  fireEvent.click(view.getByTestId("map-context-center-here"));
+  assert.deepEqual(globe.state.eases.at(-1), { center: [116.7589, 31.5062], duration: 380 });
+
+  globe.state.map._camera = { projectedCamera: {
+    projection: "globe", globeness: 1,
+    verticalPerspective: {
+      projection: "vertical-perspective", cameraPosition: [0, 0, 2],
+      inverseModelViewProjectionMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+      width: 100, height: 100,
+    },
+  } };
+  act(() => globe.handlers.get("contextmenu")?.({ point: { x: 200, y: 50 }, preventDefault() {} }));
+  assert.equal(view.queryByTestId("map-context-menu"), null);
 });
