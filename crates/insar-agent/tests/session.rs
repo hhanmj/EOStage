@@ -8162,6 +8162,16 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
         f.fake
             .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
             .unwrap();
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "datav:510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         f.replay.turns.lock().unwrap().extend([
             tool_turn(
                 "p1",
@@ -8200,6 +8210,16 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
         let f = fixture("agent2-s1-hh-explicit", vec![]);
         f.fake
             .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
+            .unwrap();
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "datav:510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-empty", json!({}), vec![], &[]);
@@ -8274,6 +8294,16 @@ fn sentinel1_continental_land_hh_guardrail_and_search_circuit_breaker() {
         let f = fixture("agent2-zero-breaker", vec![]);
         f.fake
             .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
+            .unwrap();
+        f.host
+            .session_set_working_aoi(
+                &f.session,
+                Some(json!({"admin_code": "datav:510000"})),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         f.fake.search_items_kept.store(0, Ordering::SeqCst);
         seed_batch(&f, "batch-z", json!({}), vec![], &[]);
@@ -8945,6 +8975,16 @@ fn multi_turn_search_then_create_task_and_auto_approve_twenty_gb_cap() {
     ]);
     f.fake
         .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
+        .unwrap();
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"admin_code": "datav:510000"})),
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     f.host
         .send(&f.session, "检索数据", SendContext::default())
@@ -12655,7 +12695,18 @@ fn ambiguous_admin_candidate_requires_question_choice_before_bind() {
     f.wait_for("conclusion");
 
     assert!(f.fake.boundary_previews.load(Ordering::SeqCst) >= 1);
-    assert_eq!(f.fake.application_working_aoi().unwrap()["state"], "active");
+    assert_eq!(
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["state"],
+        "active"
+    );
+    assert_eq!(
+        f.fake.application_working_aoi().unwrap()["state"],
+        "none",
+        "Agent AOI selection must not mutate the Manual Workbench AOI"
+    );
     let trace = insar_agent::run::read_trace(&f.root.join(format!("agent/runs/{run}"))).unwrap();
     assert!(trace.iter().any(|event| {
         event.kind == "plan_refused"
@@ -14765,7 +14816,7 @@ fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
     // Global workbench has Sentinel-1 results and Sichuan AOI.
     seed_batch(&f, "batch-workbench-s1", json!({}), sar_products(), &[]);
     f.fake
-        .application_set_working_aoi(&json!({"admin_code": "510000"}))
+        .application_set_working_aoi(&json!({"admin_code": "datav:510000"}))
         .unwrap();
 
     // 1. Session A runs normal Q&A and tries to inspect workbench_page, working_aoi_get, and workbench batch_page.
@@ -15181,7 +15232,7 @@ fn harness_contracts_cover_question_exclusivity_partial_failure_and_goal_phases(
                     {
                         "tool_id": "working_aoi_set",
                         "label_zh": "设定四川省工作区",
-                        "input": {"admin_code": "510000"}
+                        "input": {"admin_code": "datav:510000"}
                     },
                     {
                         "tool_id": "search_start",

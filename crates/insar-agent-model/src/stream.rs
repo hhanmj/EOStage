@@ -372,16 +372,14 @@ impl StreamDecoder {
                     self.normalizer.push_reasoning(delta, emit);
                 }
             }
-            "response.reasoning_summary_part.added" => {
-                if self.normalizer.has_reasoned() {
-                    self.normalizer.push_reasoning("\n\n", emit);
-                }
+            "response.reasoning_summary_part.added" if self.normalizer.has_reasoned() => {
+                self.normalizer.push_reasoning("\n\n", emit);
             }
-            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                if !self.normalizer.has_reasoned() {
-                    if let Some(text) = value.get("text").and_then(Value::as_str) {
-                        self.normalizer.push_reasoning(text, emit);
-                    }
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done"
+                if !self.normalizer.has_reasoned() =>
+            {
+                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    self.normalizer.push_reasoning(text, emit);
                 }
             }
             "response.output_item.added" => {
@@ -428,11 +426,9 @@ impl StreamDecoder {
                     }
                 }
             }
-            "response.output_text.done" => {
-                if self.normalizer.text_len() == 0 {
-                    if let Some(text) = value.get("text").and_then(Value::as_str) {
-                        self.normalizer.push_content(text, emit);
-                    }
+            "response.output_text.done" if self.normalizer.text_len() == 0 => {
+                if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    self.normalizer.push_content(text, emit);
                 }
             }
             "response.output_item.done" => {

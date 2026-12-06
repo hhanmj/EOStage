@@ -314,9 +314,7 @@ async fn responses_downgrades_rejected_reasoning_summary_detailed_to_auto_and_om
     let done_sse = reply(
         "200 OK",
         "text/event-stream",
-        &format!(
-            "event: response.output_text.delta\ndata: {{\"delta\":\"ok\"}}\n\nevent: response.completed\ndata: {{\"response\":{{}}}}\n\n"
-        ),
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n",
     );
     let (base, stop, server) = serve(vec![
         reply(

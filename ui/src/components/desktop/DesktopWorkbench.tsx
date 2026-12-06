@@ -3285,7 +3285,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             true
           );
         }
-        }
       } catch (err) {
         console.warn("Sync agent searched view error:", err);
       }
