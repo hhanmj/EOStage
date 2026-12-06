@@ -31,7 +31,7 @@ const fakeImageLoader = async (url: string) => {
 test.beforeEach(() => { imageInstances.length = 0; });
 test.afterEach(() => cleanup());
 
-function fakeRuntime() {
+function fakeRuntime(styleLoaded = true) {
   const handlers = new Map<string, (...args: any[]) => void>();
   const sources = new Map<string, any>();
   const layers = new Map<string, any>();
@@ -69,7 +69,7 @@ function fakeRuntime() {
     moveLayer() {}
     removeLayer(id: string) { layers.delete(id); }
     removeSource(id: string) { sources.delete(id); }
-    isStyleLoaded() { return true; }
+    isStyleLoaded() { return styleLoaded; }
     fitBounds(bounds: unknown, options: unknown) { state.fits.push({ bounds, options }); }
     getStyle() { return { layers: [...layers.values()] }; }
     queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
@@ -131,10 +131,13 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   fireEvent.click(view.getByTestId("btn-map-mode-3d"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   await waitFor(() => assert.equal(imageInstances.length, 1));
+  assert.equal(view.queryByTestId("map-coordinate-overlay"), null);
 
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
   assert.equal((globe.sources.get("globe-selected") as any).data.features.length, 1);
+  assert.equal(globe.layers.get("globe-aoi-fill").paint["fill-color"], "#eab308");
+  assert.equal(globe.layers.get("globe-aoi-fill-outline").paint["line-color"], "#facc15");
   const imageSource = await waitFor(() => {
     const source = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
     assert.ok(source);
@@ -157,6 +160,22 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
 });
 
+test("style.load syncs AOI, scenes, and images while basemap tiles remain in flight", async () => {
+  const globe = fakeRuntime(false);
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  assert.equal(globe.state.map.isStyleLoaded(), false);
+  assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
+  assert.equal((globe.sources.get("globe-scenes") as any).data.features.length, 1);
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  view.rerender(<Harness globe={globe} layerKey="tiandituVector" token="rotated key" />);
+  await waitFor(() => assert.equal(globe.state.styles.length, 2));
+  await waitFor(() => assert.equal((globe.sources.get("globe-aoi") as any)?.data.features.length, 1));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  assert.equal(globe.state.map.isStyleLoaded(), false);
+});
+
 test("globe hover never reports outer space and off-globe clicks cannot select scenes", async () => {
   const globe = fakeRuntime();
   let selections = 0;
@@ -174,6 +193,8 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
   act(() => globe.handlers.get("mousemove")?.({ point: { x: 200, y: 50 } }));
   assert.equal(view.getByTestId("map-coordinate-overlay").getAttribute("data-on-globe"), "false");
   assert.equal(view.getByTestId("map-context-coords").textContent, "球外 · 坐标不可用");
+  act(() => globe.handlers.get("mouseout")?.());
+  assert.equal(view.queryByTestId("map-coordinate-overlay"), null);
   act(() => globe.handlers.get("click")?.({ point: { x: 200, y: 50 } }));
   assert.equal(selections, 0);
   act(() => globe.handlers.get("click")?.({ point: { x: 50, y: 50 } }));
@@ -242,13 +263,15 @@ test("invalid AOI bounds do not move the globe camera", async () => {
   assert.equal(globe.state.fits.length, fits);
 });
 
-test("3D mode disables panel zoom controls and hides Leaflet status and attribution", async () => {
+test("3D mode hides Leaflet zoom controls, status, and attribution", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
   fireEvent.click(view.getByTestId("btn-map-mode-3d"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
-  assert.equal((view.getByRole("button", { name: "放大" }) as HTMLButtonElement).disabled, true);
-  assert.equal((view.getByRole("button", { name: "缩小" }) as HTMLButtonElement).disabled, true);
+  assert.equal(view.queryByRole("button", { name: "放大" }), null);
+  assert.equal(view.queryByRole("button", { name: "缩小" }), null);
+  assert.equal(view.queryByTestId("map-tool-btn-zoom-in"), null);
+  assert.equal(view.queryByTestId("map-tool-btn-zoom-out"), null);
   assert.equal(view.queryByRole("button", { name: "地图来源" }), null);
   assert.equal(view.container.querySelector("[data-map-status]"), null);
   assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-44"));

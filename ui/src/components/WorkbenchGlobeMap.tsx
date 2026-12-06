@@ -65,13 +65,14 @@ export function WorkbenchGlobeMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const appliedStyleRef = useRef("");
+  const styleReadyRef = useRef(false);
   const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
   const layersRef = useRef(layers);
   const selectRef = useRef(onSceneSelect);
   layersRef.current = layers;
   selectRef.current = onSceneSelect;
   const [styleVersion, setStyleVersion] = useState(0);
-  const [pointer, setPointer] = useState<[number, number] | null>(null);
+  const [pointer, setPointer] = useState<[number, number] | null | undefined>(undefined);
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -96,14 +97,18 @@ export function WorkbenchGlobeMap({
         setMapApi(map);
         map.addControl(new runtime.NavigationControl({ visualizePitch: true }), "bottom-right");
         map.addControl(new runtime.AttributionControl({ compact: true }), "bottom-left");
-        map.on("style.load", () => { if (!disposed) setStyleVersion((value) => value + 1); });
+        map.on("style.load", () => {
+          if (disposed) return;
+          styleReadyRef.current = true;
+          setStyleVersion((value) => value + 1);
+        });
         map.on("mousemove", (event) => {
           const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
           const coordinate = pointerCoordinates(map, camera?.projectedCamera, event.point);
           setPointer(coordinate);
           map.getCanvas().style.cursor = coordinate === null ? "default" : "";
         });
-        map.on("mouseout", () => setPointer(null));
+        map.on("mouseout", () => setPointer(undefined));
         map.on("click", (event) => {
           const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
           if (pointerCoordinates(map, camera?.projectedCamera, event.point) === null) return;
@@ -123,6 +128,7 @@ export function WorkbenchGlobeMap({
       observer?.disconnect();
       mapRef.current?.remove();
       mapRef.current = null;
+      styleReadyRef.current = false;
     };
     // The map is created once; style changes are handled below without losing overlays.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -132,6 +138,7 @@ export function WorkbenchGlobeMap({
     const signature = `${basemapKey}\u0000${tiandituToken}`;
     if (!mapApi || appliedStyleRef.current === signature) return;
     appliedStyleRef.current = signature;
+    styleReadyRef.current = false;
     mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken }));
   }, [basemapKey, tiandituToken, mapApi]);
 
@@ -146,12 +153,12 @@ export function WorkbenchGlobeMap({
 
   useEffect(() => {
     const map = mapApi;
-    if (!map || !styleVersion || !map.isStyleLoaded()) return;
+    if (!map || !styleVersion || !styleReadyRef.current) return;
     const data = layersRef.current;
-    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#38bdf8", "#0ea5e9", 3, 0.12);
+    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12);
     syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
     syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
-    void syncImages(map, data.images, loadImage);
+    void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layers, styleVersion, mapApi, loadImage]);
@@ -163,10 +170,10 @@ export function WorkbenchGlobeMap({
         <div role="alert" className="absolute inset-x-4 top-4 rounded-sp-md border border-sp-line bg-sp-surface p-3 text-sm text-sp-text">
           {t("panels.map.globeUnavailable")}
         </div>
-      ) : (
+      ) : pointer !== undefined ? (
         <div
           data-testid="map-coordinate-overlay"
-          data-on-globe={pointer ? "true" : "false"}
+          data-on-globe={pointer === null ? "false" : "true"}
           className="pointer-events-none absolute bottom-10 left-3 z-[500] flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary shadow-overlay select-none"
         >
           <span>{t("panels.map.coordinatePointer")}</span>
@@ -174,7 +181,7 @@ export function WorkbenchGlobeMap({
             {pointer ? `${pointer[0].toFixed(4)}, ${pointer[1].toFixed(4)}` : t("panels.map.offGlobeCoordinates")}
           </span>
         </div>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -226,8 +233,9 @@ async function syncImages(
   map: MapLibreMap,
   images: readonly GlobeRasterOverlay[],
   loadImage: (url: string) => Promise<HTMLImageElement>,
+  isStyleReady: () => boolean,
 ) {
-  if (!map.isStyleLoaded()) return;
+  if (!isStyleReady()) return;
   const layerIdFor = (image: GlobeRasterOverlay) => {
     const signature = JSON.stringify([image.url, image.tileUrlTemplate, image.bbox, image.maxZoom]);
     let hash = 2166136261;
@@ -264,7 +272,7 @@ async function syncImages(
       } catch {
         continue;
       }
-      if (!activeImageLayers.get(map)?.has(layerId) || !map.isStyleLoaded() || map.getLayer(layerId)) continue;
+      if (!activeImageLayers.get(map)?.has(layerId) || !isStyleReady() || map.getLayer(layerId)) continue;
       const existing = map.getSource(sourceId);
       if (existing?.type === "image") {
         (existing as ImageSource).updateImage({ image: loaded });

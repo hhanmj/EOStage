@@ -1877,32 +1877,34 @@ function MapToolbar({
     >
       {declutter ? (
         <>
-          <MapToolButton
-            declutter
-            disabled={globeMode}
-            dataTestId="map-tool-btn-zoom-in"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 0 ? tooltipId : undefined}
-            title={t("panels.map.zoomIn")}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
-            onBlurButton={hideFluidTooltip}
-            onClick={() => map?.zoomIn()}
-          >
-            <Plus className="h-4 w-4" />
-          </MapToolButton>
-          <MapToolButton
-            declutter
-            disabled={globeMode}
-            dataTestId="map-tool-btn-zoom-out"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 1 ? tooltipId : undefined}
-            title={t("panels.map.zoomOut")}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
-            onBlurButton={hideFluidTooltip}
-            onClick={() => map?.zoomOut()}
-          >
-            <Minus className="h-4 w-4" />
-          </MapToolButton>
+          {!globeMode && (
+            <>
+              <MapToolButton
+                declutter
+                dataTestId="map-tool-btn-zoom-in"
+                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 0 ? tooltipId : undefined}
+                title={t("panels.map.zoomIn")}
+                onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
+                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
+                onBlurButton={hideFluidTooltip}
+                onClick={() => map?.zoomIn()}
+              >
+                <Plus className="h-4 w-4" />
+              </MapToolButton>
+              <MapToolButton
+                declutter
+                dataTestId="map-tool-btn-zoom-out"
+                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 1 ? tooltipId : undefined}
+                title={t("panels.map.zoomOut")}
+                onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
+                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
+                onBlurButton={hideFluidTooltip}
+                onClick={() => map?.zoomOut()}
+              >
+                <Minus className="h-4 w-4" />
+              </MapToolButton>
+            </>
+          )}
           <MapToolButton
             declutter
             disabled={drawDisabled}
@@ -1973,22 +1975,22 @@ function MapToolbar({
         </>
       ) : (
         <>
-          <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-            <MapToolButton
-              title={t("panels.map.zoomIn")}
-              disabled={globeMode}
-              onClick={() => map?.zoomIn()}
-            >
-              <Plus className="h-4 w-4" />
-            </MapToolButton>
-            <MapToolButton
-              title={t("panels.map.zoomOut")}
-              disabled={globeMode}
-              onClick={() => map?.zoomOut()}
-            >
-              <Minus className="h-4 w-4" />
-            </MapToolButton>
-          </div>
+          {!globeMode && (
+            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
+              <MapToolButton
+                title={t("panels.map.zoomIn")}
+                onClick={() => map?.zoomIn()}
+              >
+                <Plus className="h-4 w-4" />
+              </MapToolButton>
+              <MapToolButton
+                title={t("panels.map.zoomOut")}
+                onClick={() => map?.zoomOut()}
+              >
+                <Minus className="h-4 w-4" />
+              </MapToolButton>
+            </div>
+          )}
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton
               disabled={drawDisabled}
