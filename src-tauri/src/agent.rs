@@ -6280,12 +6280,17 @@ mod tests {
             .has_key(crate::eostage_account::OFFICIAL_CHANNEL_ID)
             .unwrap());
         assert!(!cache.exists());
+        // Clearing an expired session preserves the catalog and selects a free default.
+        let expected = ChannelConfig {
+            model: "free-model".into(),
+            ..before
+        };
         assert_eq!(
             ChannelStore::new(root.join("agent"))
                 .saved(crate::eostage_account::OFFICIAL_CHANNEL_ID)
                 .unwrap()
                 .unwrap(),
-            before
+            expected
         );
         assert_eq!(
             ChannelStore::new(root.join("agent"))
