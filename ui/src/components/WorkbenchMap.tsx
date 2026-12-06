@@ -4091,16 +4091,16 @@ function WorkbenchMapComponent({
         ? "top-24"
         : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
-    ? "max-h-[calc(100%-1.5rem)]"
+    ? "max-h-[calc(100%-4rem)]"
     : verticalTopRightControls
       ? isShortHeight
-        ? "max-h-[calc(100%-1rem)]"
+        ? "max-h-[calc(100%-4rem)]"
         : shiftedTopOverlay
-          ? "max-h-[calc(100%-13rem)]"
-          : "max-h-[calc(100%-10.25rem)]"
+          ? "max-h-[calc(100%-15.75rem)]"
+          : "max-h-[calc(100%-13rem)]"
       : shiftedTopOverlay
-        ? "max-h-[calc(100%-6.75rem)]"
-        : "max-h-[calc(100%-4.25rem)]";
+        ? "max-h-[calc(100%-9.5rem)]"
+        : "max-h-[calc(100%-7rem)]";
   const declutterStackWidthClass =
     hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
       ? isNarrowMap
@@ -5540,15 +5540,15 @@ function WorkbenchMapComponent({
             "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
               ? isShortHeight
-                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-4.25rem)] origin-top-right"
-                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
+                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
+                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-11.75rem)] origin-top-right"
               : declutter
                 ? cn("left-14 origin-top-left", declutterLayersWidthClass, declutterPopoverTopClass, declutterPopoverMaxHClass)
-                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)] origin-top-left",
+                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7.75rem)] origin-top-left",
           )}
           style={
             wrappedDockTopPx !== null
-              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `min(calc(100% - ${wrappedDockTopPx + 12}px), calc(100% - 64px))` }
+              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 56}px)` }
               : { zIndex: 790 }
           }
           onPointerDown={(event) => event.stopPropagation()}
