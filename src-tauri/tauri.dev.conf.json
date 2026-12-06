@@ -57,6 +57,7 @@
           "https://gibs.earthdata.nasa.gov",
           "https://earth.eostage.org"
         ],
+        "worker-src": ["'self'", "blob:"],
         "font-src": ["'self'", "data:"],
         "connect-src": [
           "'self'",

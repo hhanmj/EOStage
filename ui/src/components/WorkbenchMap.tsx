@@ -1783,6 +1783,7 @@ function MapToolbar({
   drawMode,
   drawActive,
   drawDisabled = false,
+  globeMode = false,
   layersOpen,
   onDrawModeChange,
   onDrawActiveChange,
@@ -1795,6 +1796,7 @@ function MapToolbar({
   drawMode: WorkbenchDrawMode;
   drawActive: boolean;
   drawDisabled?: boolean;
+  globeMode?: boolean;
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
@@ -1877,6 +1879,7 @@ function MapToolbar({
         <>
           <MapToolButton
             declutter
+            disabled={globeMode}
             dataTestId="map-tool-btn-zoom-in"
             ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 0 ? tooltipId : undefined}
             title={t("panels.map.zoomIn")}
@@ -1889,6 +1892,7 @@ function MapToolbar({
           </MapToolButton>
           <MapToolButton
             declutter
+            disabled={globeMode}
             dataTestId="map-tool-btn-zoom-out"
             ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 1 ? tooltipId : undefined}
             title={t("panels.map.zoomOut")}
@@ -1972,12 +1976,14 @@ function MapToolbar({
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton
               title={t("panels.map.zoomIn")}
+              disabled={globeMode}
               onClick={() => map?.zoomIn()}
             >
               <Plus className="h-4 w-4" />
             </MapToolButton>
             <MapToolButton
               title={t("panels.map.zoomOut")}
+              disabled={globeMode}
               onClick={() => map?.zoomOut()}
             >
               <Minus className="h-4 w-4" />
@@ -2688,6 +2694,7 @@ export interface WorkbenchMapProps {
   onVectorAoiImported?: (geometry: Record<string, unknown>, bbox: Bbox, label: string) => void;
   /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
+  globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
   /** Enable the pure basemap view switch only on the main manual map workbench. */
   globeToggleEnabled?: boolean;
 }
@@ -2763,6 +2770,7 @@ function WorkbenchMapComponent({
   disableSceneHoverCard = false,
   onVectorAoiImported,
   globeRuntimeLoader,
+  globeImageLoader,
   globeToggleEnabled = false,
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
@@ -3123,7 +3131,7 @@ function WorkbenchMapComponent({
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
   const [globeMode, setGlobeMode] = useState(false);
-  const globeBasemapKey = layerKey;
+  const globeBasemapKey = effectiveLayerKey;
   const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
@@ -4084,7 +4092,7 @@ function WorkbenchMapComponent({
     }
     return buildGlobeLayers({
       aoiGeometry,
-      aoiBbox: aoiBbox ?? bbox,
+      aoiBbox,
       scenes,
       selectedSceneId,
       hoveredSceneId,
@@ -4100,7 +4108,7 @@ function WorkbenchMapComponent({
       data-base-layer={effectiveLayerKey}
       data-map-mode={globeMode ? "3d" : "2d"}
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
-      className={cn("relative h-full w-full overflow-hidden bg-[#d9e6e2]", !globeMode && "[&_[data-testid=map-toolbar]]:top-12")}
+      className={cn("relative h-full w-full overflow-hidden bg-[#d9e6e2]", globeToggleEnabled && "[&_[data-testid=map-toolbar]]:top-12")}
       onDragEnter={(e) => {
         if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -4151,6 +4159,7 @@ function WorkbenchMapComponent({
           layers={globeLayers}
           onSceneSelect={handleSceneSelect}
           loadRuntime={globeRuntimeLoader}
+          loadImage={globeImageLoader}
         />
       ) : (
       <MapContainer
@@ -4930,7 +4939,7 @@ function WorkbenchMapComponent({
         areaKm2={aoiAreaKm2}
       />
 
-      <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />
+      {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
 
       {((chrome === "panel" && footprintCount > 0 && !declutter) || Boolean(activeStackScenes)) && (
         <div
@@ -5072,7 +5081,8 @@ function WorkbenchMapComponent({
           map={mapApi}
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
-          drawDisabled={drawDisabled}
+          drawDisabled={drawDisabled || globeMode}
+          globeMode={globeMode}
           layersOpen={layersOpen}
           onDrawModeChange={onDrawModeChange}
           onDrawActiveChange={onDrawActiveChange}
@@ -5098,6 +5108,7 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomIn")}
             aria-label={t("panels.map.zoomIn")}
+            disabled={globeMode || !mapApi}
             onClick={() => mapApi?.zoomIn()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
@@ -5107,6 +5118,7 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomOut")}
             aria-label={t("panels.map.zoomOut")}
+            disabled={globeMode || !mapApi}
             onClick={() => mapApi?.zoomOut()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
@@ -5316,7 +5328,7 @@ function WorkbenchMapComponent({
         </div>
       ) : null}
 
-      {declutter && (
+      {declutter && !globeMode && (
         <div
           ref={attributionRef}
           onMouseEnter={() => setAttributionHovered(true)}

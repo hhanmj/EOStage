@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { AttributionControl, GeoJSONSource, Map as MapLibreMap, MapOptions, NavigationControl } from "maplibre-gl";
+import type { AttributionControl, GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions, NavigationControl } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
 import { buildGlobeMapStyle, globePointerLonLat } from "@/lib/spatial/globeProtocol";
@@ -24,6 +24,15 @@ export async function loadGlobeRuntime(): Promise<GlobeRuntime> {
   return maplibre as GlobeRuntime;
 }
 
+export async function loadGlobeImage(url: string, image: HTMLImageElement = new Image()): Promise<HTMLImageElement> {
+  if (/^https?:\/\//i.test(url)) image.crossOrigin = "anonymous";
+  return new Promise((resolve, reject) => {
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Globe overlay image failed to load"));
+    image.src = url;
+  });
+}
+
 function validBbox(bbox: Bbox): boolean {
   return [bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)
     && bbox.west < bbox.east && bbox.south < bbox.north;
@@ -42,6 +51,7 @@ export function WorkbenchGlobeMap({
   layers,
   onSceneSelect,
   loadRuntime = loadGlobeRuntime,
+  loadImage = loadGlobeImage,
 }: {
   basemapKey: string;
   tiandituToken: string;
@@ -49,6 +59,7 @@ export function WorkbenchGlobeMap({
   layers: GlobeLayers;
   onSceneSelect?: (sceneId: string) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
+  loadImage?: (url: string) => Promise<HTMLImageElement>;
 }) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -77,6 +88,7 @@ export function WorkbenchGlobeMap({
           minZoom: 0,
           maxZoom: 18,
           attributionControl: false,
+          refreshExpiredTiles: false,
           canvasContextAttributes: { antialias: true },
         });
         mapRef.current = map;
@@ -95,6 +107,7 @@ export function WorkbenchGlobeMap({
         map.on("click", (event) => {
           const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
           if (pointerCoordinates(map, camera?.projectedCamera, event.point) === null) return;
+          if (!map.getLayer("globe-scene-fill")) return;
           const features = map.queryRenderedFeatures(event.point, { layers: ["globe-scene-fill"] });
           const sceneId = features[0]?.properties?.sceneId;
           if (typeof sceneId === "string") selectRef.current?.(sceneId);
@@ -123,16 +136,25 @@ export function WorkbenchGlobeMap({
   }, [basemapKey, tiandituToken, mapApi]);
 
   useEffect(() => {
+    if (!mapApi) return;
+    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    mapApi.fitBounds(
+      [[fitBbox.south, fitBbox.west], [fitBbox.north, fitBbox.east]],
+      { padding: 40, duration: reducedMotion ? 0 : 300 },
+    );
+  }, [mapApi, fitBbox.west, fitBbox.south, fitBbox.east, fitBbox.north]);
+
+  useEffect(() => {
     const map = mapApi;
-    if (!map || !styleVersion) return;
+    if (!map || !styleVersion || !map.isStyleLoaded()) return;
     const data = layersRef.current;
     syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#38bdf8", "#0ea5e9", 3, 0.12);
     syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
     syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
-    syncImages(map, data.images);
+    void syncImages(map, data.images, loadImage);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layers, styleVersion, mapApi]);
+  }, [layers, styleVersion, mapApi, loadImage]);
 
   return (
     <div className="absolute inset-0 z-0 bg-[#0b1324]" data-testid="workbench-globe-map" data-map-mode="3d">
@@ -198,7 +220,14 @@ function syncCollection(
   }
 }
 
-function syncImages(map: MapLibreMap, images: readonly GlobeRasterOverlay[]) {
+const activeImageLayers = new WeakMap<MapLibreMap, Set<string>>();
+
+async function syncImages(
+  map: MapLibreMap,
+  images: readonly GlobeRasterOverlay[],
+  loadImage: (url: string) => Promise<HTMLImageElement>,
+) {
+  if (!map.isStyleLoaded()) return;
   const layerIdFor = (image: GlobeRasterOverlay) => {
     const signature = JSON.stringify([image.url, image.tileUrlTemplate, image.bbox, image.maxZoom]);
     let hash = 2166136261;
@@ -208,8 +237,12 @@ function syncImages(map: MapLibreMap, images: readonly GlobeRasterOverlay[]) {
     return `globe-image-${image.id}-${(hash >>> 0).toString(36)}`;
   };
   const desired = new Set(images.map(layerIdFor));
+  activeImageLayers.set(map, desired);
   for (const layer of map.getStyle().layers) {
-    if (layer.id.startsWith("globe-image-") && !desired.has(layer.id)) map.removeLayer(layer.id);
+    if (layer.id.startsWith("globe-image-") && !desired.has(layer.id)) {
+      map.removeLayer(layer.id);
+      if (map.getSource(layer.id)) map.removeSource(layer.id);
+    }
   }
   for (const image of images) {
     const layerId = layerIdFor(image);
@@ -217,13 +250,29 @@ function syncImages(map: MapLibreMap, images: readonly GlobeRasterOverlay[]) {
     if (map.getLayer(layerId)) continue;
     const geometry = { type: "Polygon" as const, coordinates: imageCoordinates(image.bbox) };
     if (image.tileUrlTemplate) {
-      map.addSource(sourceId, {
-        type: "raster", tiles: [image.tileUrlTemplate], tileSize: 256,
-        bounds: [image.bbox.west, image.bbox.south, image.bbox.east, image.bbox.north],
-        minzoom: 0, maxzoom: image.maxZoom ?? 18, attribution: image.attribution,
-      });
+      if (!map.getSource(sourceId)) {
+        map.addSource(sourceId, {
+          type: "raster", tiles: [image.tileUrlTemplate], tileSize: 256,
+          bounds: [image.bbox.west, image.bbox.south, image.bbox.east, image.bbox.north],
+          minzoom: 0, maxzoom: image.maxZoom ?? 18, attribution: image.attribution,
+        });
+      }
     } else if (image.url) {
-      map.addSource(sourceId, { type: "image", url: image.url, coordinates: geometry.coordinates[0]!.slice(0, 4) as never });
+      let loaded: HTMLImageElement;
+      try {
+        loaded = await loadImage(image.url);
+      } catch {
+        continue;
+      }
+      if (!activeImageLayers.get(map)?.has(layerId) || !map.isStyleLoaded() || map.getLayer(layerId)) continue;
+      const existing = map.getSource(sourceId);
+      if (existing?.type === "image") {
+        (existing as ImageSource).updateImage({ image: loaded });
+      } else if (!existing) {
+        map.addSource(sourceId, {
+          type: "image", image: loaded, coordinates: geometry.coordinates[0]!.slice(0, 4) as never,
+        } as never);
+      }
     }
     if (map.getSource(sourceId)) {
       map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1 } });

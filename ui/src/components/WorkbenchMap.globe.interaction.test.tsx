@@ -6,6 +6,7 @@ import { act, waitFor } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { WorkbenchMap, type GeodataRasterOverlaySpec } from "./WorkbenchMap";
 import type { GlobeRuntime } from "./WorkbenchGlobeMap";
+import { loadGlobeImage } from "./WorkbenchGlobeMap";
 import type { SceneRow } from "../lib/bridge";
 import { sceneProductKey } from "../lib/sarProduct";
 
@@ -20,16 +21,29 @@ const scenes: SceneRow[] = [{
 }];
 
 const sceneKey = sceneProductKey(scenes[0]!);
+const imageInstances: Array<{ src: string; crossOrigin: string }> = [];
+const fakeImageLoader = async (url: string) => {
+  const image = { src: url, crossOrigin: "" };
+  imageInstances.push(image);
+  return image as HTMLImageElement;
+};
+
+test.beforeEach(() => { imageInstances.length = 0; });
+test.afterEach(() => cleanup());
 
 function fakeRuntime() {
   const handlers = new Map<string, (...args: any[]) => void>();
   const sources = new Map<string, any>();
   const layers = new Map<string, any>();
-  const state = { removed: 0, styles: [] as any[], canvas: { style: { cursor: "" } }, map: null as any };
+  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, canvas: { style: { cursor: "" } }, map: null as any };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
       state.map = this;
+      state.maps += 1;
+      state.options.push(options);
+      sources.clear();
+      layers.clear();
       state.styles.push(options.style);
       queueMicrotask(() => handlers.get("style.load")?.());
     }
@@ -43,18 +57,22 @@ function fakeRuntime() {
     }
     getSource(id: string) { return sources.get(id); }
     addSource(id: string, source: unknown) {
+      if (sources.has(id)) throw new Error(`duplicate source: ${id}`);
       const entry = source as any;
-      sources.set(id, entry.type === "geojson" ? { ...entry, setData(this: any, data: unknown) { this.data = data; } } : { ...entry, remove() { sources.delete(id); } });
+      sources.set(id, entry.type === "geojson" ? { ...entry, setData(this: any, data: unknown) { this.data = data; } } : { ...entry, updateImage(this: any, update: any) { this.image = update.image; }, remove() { sources.delete(id); } });
     }
     getLayer(id: string) { return layers.get(id); }
     addLayer(layer: unknown) { layers.set((layer as any).id, layer); }
     moveLayer() {}
     removeLayer(id: string) { layers.delete(id); }
+    removeSource(id: string) { sources.delete(id); }
+    isStyleLoaded() { return true; }
+    fitBounds(bounds: unknown, options: unknown) { state.fits.push({ bounds, options }); }
     getStyle() { return { layers: [...layers.values()] }; }
     queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
     getCanvas() { return state.canvas; }
     resize() {}
-    unproject(point: { x: number; y: number }) { return { lng: point.x, lat: point.y }; }
+    unproject(point: [number, number]) { return { lng: point[0], lat: point[1] }; }
     remove() { state.removed += 1; }
   }
   const runtime = {
@@ -69,25 +87,39 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector"; onSelection?: (id: string) => void }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = false, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
-      bbox={bbox} aoiBbox={bbox} aoiGeometry={aoi as any} aoiName="Test AOI"
+      bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoi as any} aoiName="Test AOI"
       scenes={scenes} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
-      geodataRasterOverlay={overlay} pinnedPreviews={[]}
+      geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={[]}
+      chrome={chrome} declutter={declutter}
       layerKey={layerKey} tiandituToken={token} onLayerChange={() => {}}
       drawMode="rect" drawActive={false} onDrawModeChange={() => {}}
       onDrawActiveChange={() => {}} onClearLayers={() => {}} onRectDraw={() => {}}
       onPolygonDraw={() => {}} onPointDraw={() => {}}
       globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={imageLoader}
       globeToggleEnabled
     />
   </div>;
 }
 
-test.afterEach(() => cleanup());
+test("globe image loading uses anonymous CORS only for HTTP images", async () => {
+  for (const url of ["https://example.test/preview.png", "data:image/png;base64,AA=="]) {
+    const image = {
+      crossOrigin: "",
+      _src: "",
+      onload: null as (() => void) | null,
+      set src(value: string) { this._src = value; queueMicrotask(() => this.onload?.()); },
+      get src() { return this._src; },
+    };
+    assert.equal(await loadGlobeImage(url, image as unknown as HTMLImageElement), image);
+    assert.equal(image.crossOrigin, url.startsWith("https:") ? "anonymous" : "");
+  }
+});
 
 test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geodata; 2D restores Leaflet", async () => {
   const globe = fakeRuntime();
@@ -95,14 +127,20 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.ok(view.container.querySelector(".leaflet-container"));
   fireEvent.click(view.getByTestId("btn-map-mode-3d"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  await waitFor(() => assert.equal(imageInstances.length, 1));
 
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
   assert.equal((globe.sources.get("globe-selected") as any).data.features.length, 1);
-  const imageSource = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
-  assert.ok(imageSource);
+  const imageSource = await waitFor(() => {
+    const source = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-geodata-one-"))?.[1];
+    assert.ok(source);
+    return source;
+  });
+  assert.ok(imageSource.image);
+  assert.equal(globe.state.options[0].refreshExpiredTiles, false);
   assert.deepEqual(imageSource.coordinates, [
-    [110, 30], [111, 30], [111, 31], [110, 31],
+    [110, 31], [111, 31], [111, 30], [110, 30],
   ]);
   assert.equal(view.container.querySelector(".leaflet-container"), null);
 
@@ -155,4 +193,62 @@ test("main globe rebuild forwards rotated credentials and surfaces the GCJ-02 fa
   const fallback = globe.state.styles.at(-1);
   assert.ok(fallback.sources.basemap.tiles.every((url: string) => url.includes("arcgisonline.com")));
   await waitFor(() => assert.equal(globe.state.styles.length, 3));
+});
+
+
+test("strict globe runtime survives toggle-off/toggle-on without duplicate sources", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  fireEvent.click(view.getByTestId("btn-map-mode-2d"));
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.equal(globe.state.maps, 2));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  assert.equal(globe.state.removed, 1);
+});
+
+test("removing a geodata overlay removes both its globe layer and source", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  view.rerender(<Harness globe={globe} overlayEnabled={false} />);
+  await waitFor(() => assert.equal([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false));
+  assert.equal([...globe.layers.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false);
+});
+
+test("changing AOI in 3D refits the globe camera", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0));
+  const nextBbox = { west: 120, south: 35, east: 122, north: 37 };
+  view.rerender(<Harness globe={globe} currentBbox={nextBbox} />);
+  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[35, 120], [37, 122]]));
+});
+
+test("3D mode disables panel zoom controls and hides Leaflet status and attribution", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  assert.equal((view.getByRole("button", { name: "放大" }) as HTMLButtonElement).disabled, true);
+  assert.equal((view.getByRole("button", { name: "缩小" }) as HTMLButtonElement).disabled, true);
+  assert.equal(view.queryByRole("button", { name: "地图来源" }), null);
+  assert.equal(view.container.querySelector("[data-map-status]"), null);
+  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-12"));
+});
+
+
+test("a pending image load cannot restore an overlay that was removed", async () => {
+  const globe = fakeRuntime();
+  let resolveImage!: (image: HTMLImageElement) => void;
+  const imageLoader = () => new Promise<HTMLImageElement>((resolve) => { resolveImage = resolve; });
+  const view = render(<Harness globe={globe} imageLoader={imageLoader} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.equal(typeof resolveImage, "function"));
+  view.rerender(<Harness globe={globe} overlayEnabled={false} imageLoader={imageLoader} />);
+  await act(async () => { resolveImage({} as HTMLImageElement); });
+  assert.equal([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false);
 });

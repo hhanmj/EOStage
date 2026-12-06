@@ -288,6 +288,10 @@ fn assert_reviewed_image_policy(
     expected_image_sources.extend(enabled_map_external_origins());
     assert_eq!(sources.get("img-src"), Some(&expected_image_sources));
     assert_eq!(
+        sources.get("worker-src"),
+        Some(&expected_strings(&["'self'", "blob:"]))
+    );
+    assert_eq!(
         sources.get("connect-src"),
         Some(&expected_strings(expected_connect_sources))
     );

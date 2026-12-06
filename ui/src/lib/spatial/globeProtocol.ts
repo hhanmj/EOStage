@@ -114,7 +114,7 @@ export function globePointerLonLat(
   const hx = origin[0] + distance * dx;
   const hy = origin[1] + distance * dy;
   const hz = origin[2] + distance * dz;
-  const horizontal = Math.hypot(hx, hy);
+  const horizontal = Math.hypot(hx, hz);
   const lon = Math.atan2(hx, hz) * 180 / Math.PI;
   const lat = Math.atan2(hy, horizontal) * 180 / Math.PI;
   return Number.isFinite(lon) && Number.isFinite(lat) ? [lon, lat] : null;

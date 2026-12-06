@@ -35,8 +35,22 @@ export function bboxPolygon(bbox: Bbox): Geometry {
 }
 
 function geometryOf(raw: Json | null | undefined, bbox: Bbox | null | undefined): Geometry | null {
-  if (raw && typeof raw === "object" && "type" in raw && "coordinates" in raw) {
-    return raw as unknown as Geometry;
+  if (raw && typeof raw === "object" && "type" in raw) {
+    const type = raw.type;
+    if (type === "Feature" && "geometry" in raw) {
+      return geometryOf(raw.geometry as Json | null, bbox);
+    }
+    if (type === "FeatureCollection" && "features" in raw && Array.isArray(raw.features)) {
+      const geometries = raw.features
+        .map((feature) => geometryOf(feature as Json | null, undefined))
+        .filter((geometry): geometry is Geometry => geometry !== null);
+      if (geometries.length === 1) return geometries[0]!;
+      if (geometries.length > 1) return { type: "GeometryCollection", geometries };
+      return validBbox(bbox) ? bboxPolygon(bbox) : null;
+    }
+    if (type !== "Feature" && type !== "FeatureCollection" && "coordinates" in raw) {
+      return raw as unknown as Geometry;
+    }
   }
   return validBbox(bbox) ? bboxPolygon(bbox) : null;
 }
@@ -88,7 +102,7 @@ export function buildGlobeLayers(input: {
 
 export function imageCoordinates(bbox: Bbox): Position[][] {
   return [[
-    [bbox.west, bbox.south], [bbox.east, bbox.south], [bbox.east, bbox.north],
-    [bbox.west, bbox.north], [bbox.west, bbox.south],
+    [bbox.west, bbox.north], [bbox.east, bbox.north], [bbox.east, bbox.south],
+    [bbox.west, bbox.south],
   ]];
 }

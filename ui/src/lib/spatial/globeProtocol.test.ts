@@ -65,6 +65,32 @@ test("globe ray hit-testing returns WGS84 lon/lat on the visible surface", () =>
   assert.deepEqual(globePointerLonLat(camera.verticalPerspective, [50, 50]), coordinate);
 });
 
+test("globe ray hit-testing recovers off-equator and polar WGS84 latitudes", () => {
+  const locations: Array<{ name: string; lng: number; lat: number }> = [
+    { name: "Beijing", lng: 116.4, lat: 39.9 },
+    { name: "London", lng: -0.12, lat: 51.5 },
+    { name: "Sydney", lng: 151.2, lat: -33.87 },
+    { name: "North Pole", lng: 0, lat: 90 },
+  ];
+  for (const location of locations) {
+    const lng = location.lng * Math.PI / 180;
+    const lat = location.lat * Math.PI / 180;
+    const vector = [Math.sin(lng) * Math.cos(lat), Math.sin(lat), Math.cos(lng) * Math.cos(lat)];
+    const matrix = [...identity];
+    matrix[10] = 0;
+    matrix[12] = vector[0]!;
+    matrix[13] = vector[1]!;
+    matrix[14] = vector[2]!;
+    const coordinate = globePointerLonLat({
+      ...camera,
+      verticalPerspective: { ...camera.verticalPerspective, cameraPosition: vector.map((value) => value * 2), inverseModelViewProjectionMatrix: matrix },
+    }, { x: 50, y: 50 });
+    assert.ok(coordinate, location.name);
+    assert.ok(Math.abs(coordinate[0] - location.lng) < 1e-6, `${location.name} longitude`);
+    assert.ok(Math.abs(coordinate[1] - location.lat) < 1e-6, `${location.name} latitude`);
+  }
+});
+
 test("globe ray hit-testing rejects outer-space rays instead of reporting horizon coordinates", () => {
   assert.equal(globePointerLonLat(camera, { x: 200, y: 50 }), null);
   assert.equal(globePointerLonLat(camera, { x: 50, y: -50 }), null);
