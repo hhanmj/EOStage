@@ -798,6 +798,51 @@ test("Requirement #8 & #6: 彻底隔离工作台与对话、按需单向上图�
   );
 
   await test(
+    "Agent search settlement keeps Manual Workbench source views and clear markers untouched",
+    () => {
+      const desktopWorkbenchSrc = readFileSync(
+        fileURLToPath(new URL("../DesktopWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      assert.ok(
+        desktopWorkbenchSrc.includes("const agentKnownSourceViewsRef = useRef<SourceView[]>([])"),
+        "Agent search diffing must own a separate source-view snapshot"
+      );
+      const searchStart = desktopWorkbenchSrc.indexOf("const handleAgentSearchSettled = useCallback");
+      const searchEnd = desktopWorkbenchSrc.indexOf("const handleAgentSessionBatchSettled = useCallback", searchStart);
+      const batchStart = searchEnd;
+      const batchEnd = desktopWorkbenchSrc.indexOf("const syncWorkingAoiFromStore = useCallback", batchStart);
+      assert.ok(searchStart >= 0 && searchEnd > searchStart && batchEnd > batchStart);
+      const searchBody = desktopWorkbenchSrc.slice(searchStart, searchEnd);
+      const batchBody = desktopWorkbenchSrc.slice(batchStart, batchEnd);
+      for (const body of [searchBody, batchBody]) {
+        assert.ok(body.includes("agentKnownSourceViewsRef.current"), "Agent handlers update only their own snapshot");
+        assert.equal(body.includes("setSourceViews("), false, "Agent settlement must not publish Manual Workbench views");
+        assert.equal(body.includes("sourceViewsRef.current ="), false, "Agent settlement must not mutate Manual Workbench refs");
+        assert.equal(body.includes("clearedSourceBatchesRef.current.delete"), false, "Agent settlement must not clear Manual Workbench markers");
+      }
+    }
+  );
+
+  await test(
+    "Agent turn truncate prunes checked scenes and their cached scene rows",
+    () => {
+      const desktopWorkbenchSrc = readFileSync(
+        fileURLToPath(new URL("../DesktopWorkbench.tsx", import.meta.url)),
+        "utf8"
+      );
+      const start = desktopWorkbenchSrc.indexOf("const handleAgentSessionTruncated = useCallback");
+      const end = desktopWorkbenchSrc.indexOf("const handleAgentSessionCreatedSnapshot = useCallback", start);
+      assert.ok(start >= 0 && end > start, "handleAgentSessionTruncated block exists");
+      const body = desktopWorkbenchSrc.slice(start, end);
+      assert.ok(body.includes("retainedSceneIds"), "truncate computes the retained scene set");
+      assert.ok(body.includes("setAgentCheckedSceneIds((previous)"), "truncate prunes checked ids");
+      assert.ok(body.includes("agentCheckedScenesRef.current = new Map"), "truncate prunes cached checked rows");
+      assert.ok(body.includes("reconciled?.scenes"), "truncate reconciles against restored workspace scenes");
+    }
+  );
+
+  await test(
     "DesktopWorkbench isolates agentCheckedSceneIds, prioritizes Agent row/checked download isolation before manual routes, and drops !targetSid search-updated events",
     () => {
       const desktopWorkbenchSrc = readFileSync(

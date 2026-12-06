@@ -431,6 +431,8 @@ pub struct SessionWorkspaceState {
     pub active_batch_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared_event_seq: Option<u64>,
+    #[serde(default)]
+    pub workspace_generation: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunSummary {
@@ -518,6 +520,7 @@ struct RunState<S> {
     goal_manifest: Option<goal_manifest::GoalManifest>,
     casual_fast_path: bool,
     session_epoch: u64,
+    workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
@@ -1001,6 +1004,8 @@ pub struct AgentHost<S, M> {
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
+    /// Serializes layer clears with search-state/event publication.
+    workspace_publication: Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -5896,6 +5901,7 @@ struct TurnDispatcher<'h, S, M> {
     run_id: String,
     session_id: String,
     run_epoch: u64,
+    workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     route: String,
@@ -7151,9 +7157,11 @@ where
                 "tool_call",
                 &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
             );
-            let session_batch = self
-                .host
-                .latest_session_batch(&self.session_id, Some(&self.run_id));
+            let session_batch = self.host.latest_session_batch(
+                &self.session_id,
+                Some(&self.run_id),
+                self.workspace_generation,
+            );
             let resolved = match session_batch {
                 Some((batch_id, rev)) => {
                     let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
@@ -7297,8 +7305,7 @@ where
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
-                        self.run_epoch,
-                        &self.truncated,
+                        (self.run_epoch, &self.truncated, self.workspace_generation),
                         &summary,
                         &mut writer,
                     );
@@ -7560,6 +7567,7 @@ where
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
             trace_faults: Mutex::new(Vec::new()),
+            workspace_publication: Mutex::new(()),
         });
         Ok(host)
     }
@@ -8720,6 +8728,7 @@ where
                 active_resource_id: None,
                 active_batch_revision: None,
                 cleared_event_seq: None,
+                workspace_generation: 0,
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8753,7 +8762,46 @@ where
                 active_resource_id: None,
                 active_batch_revision: None,
                 cleared_event_seq: None,
+                workspace_generation: 0,
             });
+        state.session_id = session_id.to_owned();
+        mutate(&mut state);
+        self.write_workspace_state_unlocked(session_id, &state)?;
+        Ok(Some(state))
+    }
+
+    fn update_workspace_state_for_run_generation(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        expected_generation: u64,
+        mutate: impl FnOnce(&mut SessionWorkspaceState),
+    ) -> Result<Option<SessionWorkspaceState>, HostError> {
+        if truncated.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return Ok(None);
+        }
+        let mut state = self
+            .read_workspace_state_unlocked(session_id)?
+            .unwrap_or_else(|| SessionWorkspaceState {
+                session_id: session_id.to_owned(),
+                initialized: false,
+                working_aoi: Value::Null,
+                active_batch_id: None,
+                active_resource_id: None,
+                active_batch_revision: None,
+                cleared_event_seq: None,
+                workspace_generation: 0,
+            });
+        if state.workspace_generation != expected_generation {
+            return Ok(None);
+        }
         state.session_id = session_id.to_owned();
         mutate(&mut state);
         self.write_workspace_state_unlocked(session_id, &state)?;
@@ -8772,7 +8820,7 @@ where
                 }
             }
         }
-        // Strict workspace isolation (#8): a new or uninitialized session
+        // Strict workspace isolation: a new or uninitialized session
         // starts clean and NEVER snapshots the Manual Workbench global AOI.
         let _files = lock(&self.files);
         let mut state = self
@@ -8785,6 +8833,7 @@ where
                 active_resource_id: None,
                 active_batch_revision: None,
                 cleared_event_seq: None,
+                workspace_generation: 0,
             });
         if !state.initialized {
             state.session_id = session_id.to_owned();
@@ -8870,15 +8919,27 @@ where
         owned
     }
 
+    fn session_workspace_generation(&self, session_id: &str) -> u64 {
+        let _files = lock(&self.files);
+        self.read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()
+            .map_or(0, |state| state.workspace_generation)
+    }
+
     fn latest_session_batch(
         &self,
         session_id: &str,
         active_run_id: Option<&str>,
+        expected_generation: u64,
     ) -> Option<(String, u64)> {
         let mut cleared_seq: Option<u64> = None;
         {
             let _files = lock(&self.files);
             if let Ok(Some(ws)) = self.read_workspace_state_unlocked(session_id) {
+                if ws.workspace_generation != expected_generation {
+                    return None;
+                }
                 if let Some(bid) = ws
                     .active_batch_id
                     .as_deref()
@@ -8965,6 +9026,7 @@ where
             active_resource_id: None,
             active_batch_revision: None,
             cleared_event_seq: None,
+            workspace_generation: 0,
         };
         if let Ok(page) = self.stream_poll(session_id, 0) {
             for event in page.events.iter().rev() {
@@ -9077,6 +9139,7 @@ where
         let clearing_batch = active_batch_id
             .as_deref()
             .is_some_and(|s| s.trim().is_empty());
+        let _publication = clearing_batch.then(|| lock(&self.workspace_publication));
         let cleared_seq = if clearing_batch {
             Some(self.latest_event_seq(session_id))
         } else {
@@ -9095,6 +9158,7 @@ where
                         ws.active_batch_revision = None;
                     }
                     ws.cleared_event_seq = cleared_seq;
+                    ws.workspace_generation = ws.workspace_generation.saturating_add(1);
                 } else {
                     ws.active_batch_id = Some(trimmed.to_owned());
                 }
@@ -10503,6 +10567,7 @@ where
             }
         };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
+        let workspace_generation = self.session_workspace_generation(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
             session_id,
@@ -10531,6 +10596,7 @@ where
             goal_manifest: None,
             casual_fast_path,
             session_epoch: run_epoch,
+            workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
             worker_done,
@@ -10572,6 +10638,7 @@ where
             goal_manifest,
             casual_fast_path,
             session_epoch,
+            workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
             worker_done,
@@ -10591,6 +10658,7 @@ where
             run_id: run_id.clone(),
             session_id: session_id.clone(),
             run_epoch: session_epoch,
+            workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
             route: route.clone(),
@@ -10918,6 +10986,7 @@ where
             goal_manifest,
             casual_fast_path,
             session_epoch,
+            workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
             worker_done: Arc::clone(&worker_done),
@@ -11912,8 +11981,7 @@ where
         &self,
         session_id: &str,
         run_id: &str,
-        run_epoch: u64,
-        truncated: &AtomicBool,
+        (run_epoch, truncated, expected_generation): (u64, &AtomicBool, u64),
         summary: &Value,
         writer: &mut RunWriter,
     ) {
@@ -11941,11 +12009,6 @@ where
             if self.is_run_stale(session_id, run_epoch, truncated) {
                 return;
             }
-            let _ = self.trace(
-                writer,
-                "search_batch",
-                &json!({"request_id": request, "batch_id": batch}),
-            );
             let header = self
                 .service
                 .with_store(|store| store.load_batch_header(&batch))
@@ -11964,28 +12027,44 @@ where
                 .and_then(|h| h.search_stats.as_ref().and_then(|s| s.matched_count))
                 .or_else(|| summary.get("matched_count").and_then(Value::as_u64))
                 .or(loaded_count);
-            let _ = self.update_workspace_state_for_run(session_id, run_epoch, truncated, |ws| {
-                ws.session_id = session_id.to_owned();
-                ws.active_batch_id = Some(batch.clone());
-                if resource_id.is_some() {
-                    ws.active_resource_id = resource_id.clone();
-                }
-                ws.active_batch_revision = Some(0);
-            });
-            let _ = self.append_event_for_run(
-                session_id,
-                run_epoch,
-                truncated,
-                "workspace_sync",
-                json!({
-                    "run_id": run_id,
-                    "action": "search_updated",
-                    "batch_id": batch,
-                    "resource_id": resource_id,
-                    "loaded_count": loaded_count,
-                    "total_count": total_count,
-                }),
-            );
+            {
+                let _publication = lock(&self.workspace_publication);
+                let Ok(Some(_)) = self.update_workspace_state_for_run_generation(
+                    session_id,
+                    run_epoch,
+                    truncated,
+                    expected_generation,
+                    |ws| {
+                        ws.session_id = session_id.to_owned();
+                        ws.active_batch_id = Some(batch.clone());
+                        if resource_id.is_some() {
+                            ws.active_resource_id = resource_id.clone();
+                        }
+                        ws.active_batch_revision = Some(0);
+                    },
+                ) else {
+                    return;
+                };
+                let _ = self.trace(
+                    writer,
+                    "search_batch",
+                    &json!({"request_id": request, "batch_id": batch}),
+                );
+                let _ = self.append_event_for_run(
+                    session_id,
+                    run_epoch,
+                    truncated,
+                    "workspace_sync",
+                    json!({
+                        "run_id": run_id,
+                        "action": "search_updated",
+                        "batch_id": batch,
+                        "resource_id": resource_id,
+                        "loaded_count": loaded_count,
+                        "total_count": total_count,
+                    }),
+                );
+            }
             self.notify_for_run(
                 session_id,
                 run_epoch,
@@ -12647,9 +12726,10 @@ where
             let s_id = parked.state.session_id.clone();
             let r_id = parked.state.run_id.clone();
             let s_epoch = parked.state.session_epoch;
+            let workspace_generation = parked.state.workspace_generation;
             let s_trunc = Arc::clone(&parked.state.truncated);
             self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
-                host.execute_plan(parked, row, cancel);
+                host.execute_plan(parked, row, cancel, workspace_generation);
             });
         } else {
             let _ = self.append_event_for_run(
@@ -12694,6 +12774,7 @@ where
         mut parked: Parked<S>,
         row: AgentPlanRow,
         cancel: CancellationToken,
+        workspace_generation: u64,
     ) {
         let ParkedKind::Plan { ref plan_id } = parked.kind else {
             return;
@@ -12873,6 +12954,36 @@ where
                     self.announce_activity(&[session_id.as_str()]);
                 }
             }
+            let outcome = match outcome {
+                Ok(summary)
+                    if tool_id == "working_aoi_set"
+                        && !self.is_run_stale(&session_id, session_epoch, &truncated) =>
+                {
+                    let persisted_aoi = if input.get("clear") == Some(&json!(true)) {
+                        json!({"state": "none"})
+                    } else {
+                        self.service
+                            .application_preview_working_aoi_set(&input)
+                            .unwrap_or_else(|_| summary.clone())
+                    };
+                    match self.update_workspace_state_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        |ws| {
+                            ws.session_id = session_id.clone();
+                            ws.initialized = true;
+                            ws.working_aoi = persisted_aoi;
+                        },
+                    ) {
+                        Ok(_) => Ok(summary),
+                        Err(error) => Err(ExecutionError::Io(std::io::Error::other(format!(
+                            "workspace persistence failed: {error}"
+                        )))),
+                    }
+                }
+                other => other,
+            };
             match outcome {
                 Ok(mut summary) => {
                     let created = if tool_id == "create_task"
@@ -12890,23 +13001,6 @@ where
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {
-                        let persisted_aoi = if input.get("clear") == Some(&json!(true)) {
-                            json!({"state": "none"})
-                        } else {
-                            self.service
-                                .application_preview_working_aoi_set(&input)
-                                .unwrap_or_else(|_| summary.clone())
-                        };
-                        let _ = self.update_workspace_state_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            |ws| {
-                                ws.session_id = session_id.clone();
-                                ws.initialized = true;
-                                ws.working_aoi = persisted_aoi;
-                            },
-                        );
                         let state_str = summary
                             .get("state")
                             .and_then(Value::as_str)
@@ -12952,8 +13046,7 @@ where
                         self.record_search_batch(
                             &session_id,
                             &run_id,
-                            session_epoch,
-                            &truncated,
+                            (session_epoch, &truncated, workspace_generation),
                             &summary,
                             &mut parked.state.writer,
                         );

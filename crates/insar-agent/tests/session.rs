@@ -8817,7 +8817,7 @@ fn session_workspace_state_isolates_working_aoi_across_workbench_changes() {
     assert!(!state_c.initialized);
     assert!(state_c.working_aoi.is_null());
 
-    // Session A starts clean (#8 strict isolation): does NOT inherit Tibet from Manual Workbench.
+    // Session A starts clean: does NOT inherit Tibet from Manual Workbench.
     f.replay
         .turns
         .lock()
@@ -15004,13 +15004,245 @@ fn session_clearing_layers_persists_empty_batch_and_prevents_resurrection() {
 }
 
 #[test]
+fn working_aoi_set_persistence_failure_never_reports_success() {
+    let f = fixture("working-aoi-write-failure", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    let tmp_path = f
+        .root
+        .join("agent/sessions")
+        .join(&f.session)
+        .join("workspace_state.json.tmp");
+    *f.replay.on_complete.lock().unwrap() = Some(Box::new(move || {
+        fs::create_dir_all(&tmp_path).unwrap();
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "aoi-write-failure",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "working_aoi_set",
+                "input": {
+                    "bbox": [117.0, 31.5, 117.6, 32.1],
+                    "display_name": "测试区"
+                }
+            }]}),
+        ),
+        raw_turn("工作区写入失败，未报告成功。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "设置研究区", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 1);
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(detail.events.iter().any(|event| {
+        event.kind == "tool_denied"
+            && event.payload["tool_id"] == "working_aoi_set"
+            && event.payload["reason"] == "record_failed"
+    }));
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let progress = page
+        .events
+        .iter()
+        .filter(|event| {
+            event.kind == "progress_card" && event.payload["tool_id"] == "working_aoi_set"
+        })
+        .map(|event| event.payload["status"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(progress, vec!["running", "failed"], "{detail:?}");
+    assert!(!page.events.iter().any(|event| {
+        event.kind == "workspace_sync" && event.payload["action"] == "aoi_changed"
+    }));
+    assert_eq!(
+        f.host
+            .session_workspace_state(&f.session)
+            .unwrap()
+            .working_aoi["state"],
+        "none"
+    );
+}
+
+#[test]
+fn in_flight_clear_blocks_late_search_publication() {
+    let f = fixture("in-flight-clear-publication", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"bbox": [117.0, 31.5, 117.6, 32.1], "display_name": "测试区"})),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    seed_batch(&f, "batch-in-flight-clear", json!({}), sar_products(), &[]);
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-in-flight-clear".into());
+    f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+    let host = Arc::downgrade(&f.host);
+    let session = f.session.clone();
+    *f.replay.on_complete.lock().unwrap() = Some(Box::new(move || {
+        host.upgrade()
+            .unwrap()
+            .session_set_working_aoi(
+                &session,
+                None,
+                Some(true),
+                Some(String::new()),
+                Some(String::new()),
+                None,
+            )
+            .unwrap();
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "clear-race-search",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "input": {
+                    "resource_id": "science.sentinel-1.slc.v1",
+                    "aoi": {"ref": "working_aoi"}
+                }
+            }]}),
+        ),
+        raw_turn("检索完成前图层已清空。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "检索数据", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 1);
+    let detail = f.host.run_open(&run_id).unwrap();
+    assert!(!detail.events.iter().any(|event| {
+        event.kind == "workspace_sync" && event.payload["action"] == "search_updated"
+    }));
+    let state = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(state.active_batch_id, None);
+    assert_eq!(state.workspace_generation, 1);
+}
+
+#[test]
+fn in_flight_clear_blocks_active_run_workbench_resolution() {
+    use insar_agent::session::AgentHostNotification;
+
+    let f = fixture("in-flight-clear-workbench", vec![]);
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    f.host
+        .session_set_working_aoi(
+            &f.session,
+            Some(json!({"bbox": [117.0, 31.5, 117.6, 32.1], "display_name": "测试区"})),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    seed_batch(
+        &f,
+        "batch-in-flight-workbench",
+        json!({}),
+        sar_products(),
+        &[],
+    );
+    *f.fake.next_search_batch.lock().unwrap() = Some("batch-in-flight-workbench".into());
+    f.fake.search_start_terminal.store(true, Ordering::SeqCst);
+    let cleared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cleared_sink = Arc::clone(&cleared);
+    let host = Arc::downgrade(&f.host);
+    let session = f.session.clone();
+    f.host.set_notifier(Arc::new(move |note| {
+        if matches!(note, AgentHostNotification::SearchUpdated { .. })
+            && !cleared_sink.swap(true, Ordering::SeqCst)
+        {
+            host.upgrade()
+                .unwrap()
+                .session_set_working_aoi(
+                    &session,
+                    None,
+                    Some(true),
+                    Some(String::new()),
+                    Some(String::new()),
+                    None,
+                )
+                .unwrap();
+        }
+    }));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "clear-race-workbench-search",
+            "propose_plan",
+            json!({"steps": [{
+                "tool_id": "search_start",
+                "input": {
+                    "resource_id": "science.sentinel-1.slc.v1",
+                    "aoi": {"ref": "working_aoi"}
+                }
+            }]}),
+        ),
+        tool_turn(
+            "clear-race-workbench-read",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 10}),
+        ),
+        raw_turn("图层清空后当前会话应无检索结果。"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "检索数据", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &f.session, "conclusion", 1);
+    assert!(cleared.load(Ordering::SeqCst));
+    let detail = f.host.run_open(&run_id).unwrap();
+    let page = detail
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .expect("workbench_page after in-flight clear");
+    assert_eq!(page.payload["summary"]["total_count"], 0);
+    assert!(page.payload["summary"]["batch_id"].is_null());
+    let state = f.host.session_workspace_state(&f.session).unwrap();
+    assert_eq!(state.active_batch_id, None);
+    assert_eq!(state.workspace_generation, 1);
+}
+
+#[test]
 fn large_image_attachments_persist_on_disk_for_preview_enforce_security_and_cleanup() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let f = fixture("large-image-attachments", vec![]);
 
-    // 构造合法 PNG 头部的大图（> 512KB base64 上限），验证落盘与按需读取。
-    let mut big_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    big_png.resize(620 * 1024, 0x42);
+    // 构造可解码的 1x1 PNG，并追加合法 tEXt 辅助块超过 512KB 落盘阈值。
+    let mut big_png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .unwrap();
+    assert!(big_png.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82"));
+    big_png.truncate(big_png.len() - 12);
+    let mut text_data = b"Comment\x00".to_vec();
+    text_data.resize(620 * 1024, b'A');
+    let mut chunk = Vec::with_capacity(text_data.len() + 12);
+    chunk.extend_from_slice(&(text_data.len() as u32).to_be_bytes());
+    chunk.extend_from_slice(b"tEXt");
+    chunk.extend_from_slice(&text_data);
+    let mut crc = !0u32;
+    for byte in &chunk[4..] {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    chunk.extend_from_slice(&(!crc).to_be_bytes());
+    big_png.extend_from_slice(&chunk);
+    big_png.extend_from_slice(b"\x00\x00\x00\x00IEND\xaeB`\x82");
     let big_b64 = STANDARD.encode(&big_png);
 
     // 1. 拒绝客户端伪造 attachment_id，且不得在磁盘创建 attachments/ 目录。

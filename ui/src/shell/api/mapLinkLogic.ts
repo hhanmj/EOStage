@@ -155,7 +155,11 @@ function normalizeSarMissionFamily(
     }
     return "NISAR";
   }
-  if (hints.includes("SENTINEL-1") || /\bS1[ABCD]\b/.test(hints) || /^S1[ABCD]_/.test(hints)) {
+  if (
+    hints.includes("SENTINEL-1") ||
+    hints.includes("SENTINEL1") ||
+    /(?:^|[\s/:-])S1[ABCD]_/.test(hints)
+  ) {
     return "S1";
   }
   if (hints.includes("ALOS-2") || hints.includes("ALOS2") || hints.includes("PALSAR-2")) {

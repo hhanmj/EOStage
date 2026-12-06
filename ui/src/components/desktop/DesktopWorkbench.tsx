@@ -1314,6 +1314,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [availableSources, setAvailableSources] = useState<SourceDescriptor[]>([]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
+  const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
   const clearedSourceBatchesRef = useRef<Map<string, string>>(new Map());
   const filterVisibleSourceViews = useCallback((views: SourceView[]): SourceView[] => {
     const cleared = clearedSourceBatchesRef.current;
@@ -3210,6 +3211,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           restoreWorkspace: true,
         });
         if (activeAgentSessionIdRef.current === sid) {
+          const retainedSceneIds = new Set(
+            (reconciled?.scenes ?? []).map((scene) => scene.scene_id)
+          );
+          setAgentCheckedSceneIds((previous) =>
+            new Set([...previous].filter((sceneId) => retainedSceneIds.has(sceneId)))
+          );
+          agentCheckedScenesRef.current = new Map(
+            [...agentCheckedScenesRef.current].filter(([sceneId]) =>
+              retainedSceneIds.has(sceneId)
+            )
+          );
           setAgentSessionWorkspace(reconciled);
         }
         if (
@@ -3263,10 +3275,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const currentSessionId = activeAgentSessionIdRef.current;
       if (!currentSessionId) return;
       try {
-        const prevViews = sourceViewsRef.current;
-        const nextViews = filterVisibleSourceViews(await getSourceViews());
-        sourceViewsRef.current = nextViews;
-        setSourceViews(nextViews);
+        const prevViews = agentKnownSourceViewsRef.current;
+        const nextViews = await getSourceViews();
+        agentKnownSourceViewsRef.current = nextViews;
         const picked =
           pickAgentSearchedView(prevViews, nextViews, resourceId) ??
           (resourceId
@@ -3302,13 +3313,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       selectThisBatch?: boolean;
     }) => {
       const currentSessionId = info.sessionId ?? activeAgentSessionIdRef.current;
-      if (info.resourceId && info.batchId) {
-        clearedSourceBatchesRef.current.delete(info.resourceId);
-      }
       try {
-        const nextViews = filterVisibleSourceViews(await getSourceViews());
-        sourceViewsRef.current = nextViews;
-        setSourceViews(nextViews);
+        const nextViews = await getSourceViews();
+        agentKnownSourceViewsRef.current = nextViews;
         const targetView = info.batchId
           ? nextViews.find((v) => v.batch_id === info.batchId) ?? null
           : info.resourceId

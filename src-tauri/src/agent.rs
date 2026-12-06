@@ -51,7 +51,7 @@ pub struct DesktopGeeAgentService {
 }
 
 impl DesktopGeeAgentService {
-    /// Strict session isolation (#8): extension tools must NEVER fall back to
+    /// Strict session isolation: extension tools must NEVER fall back to
     /// reading the global Manual Workbench AOI (`application_working_aoi`).
     /// The session's active AOI bbox is injected upfront by `TurnDispatcher`.
     fn resolve_working_bbox(&self) -> Option<[f64; 4]> {

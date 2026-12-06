@@ -92,6 +92,24 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       }),
     );
 
+    assert.equal(
+      stackKey({
+        dataset: "sentinel1_slc",
+        scene_id: "S1A_IW_SLC__1SDV_20240408T100132",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 69,
+        frame: 450,
+      }),
+      stackKey({
+        dataset: "sentinel1_slc",
+        scene_id: "S1D_IW_SLC__1SDV_20260408T100132",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 69,
+        frame: 450,
+      }),
+      "underscore dataset hints must not split Sentinel-1 same-frame stacks"
+    );
+
     // 光学 Sentinel-2 MGRS 图幅、Landsat WRS-2 Path/Row 原生归组保持不变
     assert.equal(
       stackKey({
