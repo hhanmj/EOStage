@@ -654,6 +654,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const hash = typeof window !== "undefined" ? window.location.hash : "";
     return resolveInitialRoute(hash, readLastRoute(shellStorage));
   });
+  const [insarVisited, setInsarVisited] = useState(route === "insar");
+
+  useEffect(() => {
+    if (route === "insar") setInsarVisited(true);
+  }, [route]);
 
   const initialHashSyncedRef = useRef(false);
   useEffect(() => {
@@ -11939,9 +11944,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             </div>
           )}
 
-          {workbenchMountReady && effectivePageRoute === "insar" && (
-            <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
+          {workbenchMountReady && insarVisited && (
+            <div
+              className={cn(
+                "flex-1 min-w-0 h-full overflow-hidden",
+                effectivePageRoute === "insar" && route !== "settings" ? "flex" : "hidden",
+              )}
+            >
               <InSarWorkbench
+                active={effectivePageRoute === "insar" && route !== "settings"}
                 searchScenes={scenes.filter((scene) => checkedSceneIds.has(scene.scene_id))}
                 onOpenGacosRequest={() => {
                   navigate("workbench");

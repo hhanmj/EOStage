@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -34,6 +34,7 @@ import {
   type Hyp3MintpyWorkspaceResult,
   type Hyp3NewJobRequest,
   type Hyp3StatusCode,
+  type Hyp3SubmitResponse,
   type Hyp3TrackedJob,
   type Hyp3ValidateResponse,
 } from "@/shell/api/hyp3";
@@ -56,6 +57,7 @@ export interface InSarWorkbenchProps {
   searchScenes?: readonly SceneRow[];
   onOpenGacosRequest?: () => void;
   pickDirectory?: () => Promise<string | null>;
+  active?: boolean;
 }
 
 const STEP_KEYS: MessageKey[] = [
@@ -152,11 +154,41 @@ function StatusBadge({ status, label }: { status: string; label: string }) {
   return <Badge variant={variant}>{label}</Badge>;
 }
 
+function SubmissionStatusBanner({ submission }: { submission: Hyp3SubmitResponse | null }) {
+  const { t } = useI18n();
+  if (!submission) return null;
+  const messages: string[] = [];
+  if (submission.partial_error) {
+    messages.push(t("insar.monitor.partialSubmission", { error: submission.partial_error }));
+  }
+  if (submission.local_persistence_status === "failed" || submission.local_persistence_error) {
+    messages.push(
+      t("insar.monitor.persistenceFailure", {
+        error: submission.local_persistence_error ?? submission.local_persistence_status,
+      }),
+    );
+  }
+  if (submission.reconciliation_required || submission.reconciliation_chunks.length > 0) {
+    messages.push(t("insar.monitor.reconciliationRequired", { count: submission.reconciliation_chunks.length }));
+  }
+  if (messages.length === 0) return null;
+  return (
+    <div role="alert" className="space-y-1.5 rounded-sp-md border border-sp-status-warning/30 bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text">
+      <p className="font-medium">{t("insar.monitor.submissionWarning")}</p>
+      <ul className="list-disc space-y-1 pl-4">
+        {messages.map((message, index) => <li key={`${index}-${message}`}>{message}</li>)}
+      </ul>
+      <p>{t("insar.monitor.refreshBeforeResubmit")}</p>
+    </div>
+  );
+}
+
 export function InSarWorkbench({
   api = hyp3Client,
   searchScenes = [],
   onOpenGacosRequest,
   pickDirectory = pickHyp3Directory,
+  active = true,
 }: InSarWorkbenchProps) {
   const { t } = useI18n();
   const [step, setStep] = useState(1);
@@ -170,6 +202,7 @@ export function InSarWorkbench({
   const [pairs, setPairs] = useState<Array<[string, string]>>([]);
   const [validation, setValidation] = useState<Hyp3ValidateResponse | null>(null);
   const [submittedJobIds, setSubmittedJobIds] = useState<string[]>([]);
+  const [submission, setSubmission] = useState<Hyp3SubmitResponse | null>(null);
   const [jobs, setJobs] = useState<Hyp3TrackedJob[]>([]);
   const [activeDownloads, setActiveDownloads] = useState<Hyp3DownloadProgress[]>([]);
   const [outputDir, setOutputDir] = useState("");
@@ -183,8 +216,11 @@ export function InSarWorkbench({
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [copiedCommand, setCopiedCommand] = useState<string | null>(null);
+  const validationGenRef = useRef(0);
+  const prepareGenRef = useRef(0);
 
   const searchGranules = useMemo(() => extractSentinel1Granules(searchScenes), [searchScenes]);
+  const burstMode = granules.length > 0 && granules.every((granule) => granule.includes("-BURST"));
 
   useEffect(() => {
     let cancelled = false;
@@ -226,9 +262,27 @@ export function InSarWorkbench({
   }, [batchName, pairs, settings]);
   const jobsSignature = JSON.stringify(currentJobs);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    validationGenRef.current += 1;
     setValidation(null);
-  }, [jobsSignature]);
+    setSubmission(null);
+    setSubmittedJobIds([]);
+    setBusy((previous) => ({ ...previous, validate: false }));
+  }, [deployment, jobsSignature]);
+
+  useLayoutEffect(() => {
+    prepareGenRef.current += 1;
+    setMintpyResult(null);
+    setBusy((previous) => ({ ...previous, prepare: false }));
+  }, [
+    batchName,
+    coherence,
+    deployment,
+    referenceLalo,
+    tropoMethod,
+    unwrapMethod,
+    workspaceDir,
+  ]);
 
   useEffect(() => {
     if (!workspaceDir && outputDir.trim() && batchName.trim()) {
@@ -276,16 +330,19 @@ export function InSarWorkbench({
   }, [api, batchName, deployment, refreshSnapshot, setBusyFlag, setError]);
 
   useEffect(() => {
-    if (step === 3) void refreshMonitor();
-  }, [step, refreshMonitor]);
+    if (step === 3 && active) void refreshMonitor();
+  }, [active, refreshMonitor, step]);
 
+  const hasActiveDownloads = activeDownloads.some(
+    (progress) => progress.status === "downloading" || progress.status === "queued",
+  );
   useEffect(() => {
-    if (step !== 3 || activeDownloads.length === 0) return;
+    if (step !== 3 || !active || !hasActiveDownloads) return;
     const timer = window.setInterval(() => {
       void refreshSnapshot().catch(() => {});
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [activeDownloads.length, refreshSnapshot, step]);
+  }, [active, hasActiveDownloads, refreshSnapshot, step]);
 
   const addGranules = (rawGranules: string[]) => {
     const normalized = rawGranules.map(normalizeGranule).filter(Boolean);
@@ -315,37 +372,55 @@ export function InSarWorkbench({
     setSettings({ ...INSAR_PRESETS[nextPreset] });
   };
 
+  const changeDeployment = (nextDeployment: "basic" | "plus") => {
+    validationGenRef.current += 1;
+    prepareGenRef.current += 1;
+    setValidation(null);
+    setSubmission(null);
+    setSubmittedJobIds([]);
+    setMintpyResult(null);
+    setDeployment(nextDeployment);
+  };
+
   const validateBatch = async () => {
     if (currentJobs.length === 0) return;
+    const generation = ++validationGenRef.current;
+    const requestDeployment = deployment;
+    const requestJobs = currentJobs;
     setBusyFlag("validate", true);
     setError("validate", null);
     try {
-      const response = await api.validateJobs(deployment, currentJobs);
+      const response = await api.validateJobs(requestDeployment, requestJobs);
+      if (generation !== validationGenRef.current) return;
       setValidation(response);
     } catch (error) {
+      if (generation !== validationGenRef.current) return;
       setValidation(null);
       setError("validate", errorMessage(error));
     } finally {
-      setBusyFlag("validate", false);
+      if (generation === validationGenRef.current) setBusyFlag("validate", false);
     }
   };
 
   const submitBatch = async () => {
     if (!validation || currentJobs.length === 0) return;
+    const generation = validationGenRef.current;
+    const requestDeployment = deployment;
+    const requestJobs = currentJobs;
     setBusyFlag("submit", true);
     setError("submit", null);
     try {
-      const response = await api.submitJobs(deployment, currentJobs);
+      const response = await api.submitJobs(requestDeployment, requestJobs);
+      if (generation !== validationGenRef.current) return;
+      setSubmission(response);
       setSubmittedJobIds(response.confirmed_job_ids);
-      if (response.partial_error) {
-        setError("submit", `${t("insar.pairs.partialSubmit")} ${response.partial_error}`);
-      }
       setStep(3);
       void refreshMonitor();
     } catch (error) {
+      if (generation !== validationGenRef.current) return;
       setError("submit", errorMessage(error));
     } finally {
-      setBusyFlag("submit", false);
+      if (generation === validationGenRef.current) setBusyFlag("submit", false);
     }
   };
 
@@ -354,18 +429,29 @@ export function InSarWorkbench({
     setBusyFlag(key, true);
     setError(key, null);
     try {
-      await api.downloadFile(
+      const response = await api.downloadFile(
         tracked.deployment,
         tracked.job.job_id,
         file.filename,
         outputDir.trim() || null,
       );
+      if (response.task_record_error) setError(key, response.task_record_error);
       await refreshSnapshot();
     } catch (error) {
       setError(key, errorMessage(error));
     } finally {
       setBusyFlag(key, false);
     }
+  };
+
+  const retryDownload = async (progress: Hyp3DownloadProgress) => {
+    const tracked = jobsForBatch.find((job) => job.job.job_id === progress.job_id);
+    const file = tracked?.job.files.find((item) => item.filename === progress.filename);
+    if (!tracked || !file) {
+      setError(`${progress.job_id}:${progress.filename}`, t("insar.monitor.retryUnavailable"));
+      return;
+    }
+    await downloadOne(tracked, file);
   };
 
   const downloadAll = async () => {
@@ -376,12 +462,15 @@ export function InSarWorkbench({
     for (const tracked of successful) {
       for (const file of tracked.job.files) {
         try {
-          await api.downloadFile(
+          const response = await api.downloadFile(
             tracked.deployment,
             tracked.job.job_id,
             file.filename,
             outputDir.trim() || null,
           );
+          if (response.task_record_error) {
+            setError(`${tracked.job.job_id}:${file.filename}`, response.task_record_error);
+          }
         } catch (error) {
           firstError ??= errorMessage(error);
         }
@@ -473,25 +562,29 @@ export function InSarWorkbench({
       setError("prepare", t("insar.mintpy.invalidCoherence"));
       return;
     }
+    const generation = ++prepareGenRef.current;
+    const request = {
+      deployment,
+      batch_name: batchName.trim(),
+      workspace_dir: workspaceDir.trim(),
+      use_gacos: tropoMethod === "gacos",
+      tropo_method: tropoMethod,
+      unwrap_error_method: unwrapMethod,
+      coherence_threshold: coherence,
+      reference_lalo: referenceLalo.trim() || null,
+    };
     setBusyFlag("prepare", true);
     setError("prepare", null);
     try {
-      const result = await api.prepareMintpyWorkspace({
-        deployment,
-        batch_name: batchName.trim(),
-        workspace_dir: workspaceDir.trim(),
-        use_gacos: tropoMethod === "gacos",
-        tropo_method: tropoMethod,
-        unwrap_error_method: unwrapMethod,
-        coherence_threshold: coherence,
-        reference_lalo: referenceLalo.trim() || null,
-      });
+      const result = await api.prepareMintpyWorkspace(request);
+      if (generation !== prepareGenRef.current) return;
       setMintpyResult(result);
     } catch (error) {
+      if (generation !== prepareGenRef.current) return;
       setMintpyResult(null);
       setError("prepare", errorMessage(error));
     } finally {
-      setBusyFlag("prepare", false);
+      if (generation === prepareGenRef.current) setBusyFlag("prepare", false);
     }
   };
 
@@ -612,7 +705,7 @@ export function InSarWorkbench({
           <FieldLabel htmlFor="insar-deployment">{t("insar.pairs.deployment")}</FieldLabel>
           <SpSelect
             value={deployment}
-            onChange={(value) => setDeployment(value as "basic" | "plus")}
+            onChange={(value) => changeDeployment(value as "basic" | "plus")}
             options={[
               { value: "basic", label: t("insar.pairs.basic") },
               { value: "plus", label: t("insar.pairs.plus") },
@@ -664,45 +757,47 @@ export function InSarWorkbench({
         </label>
       </div>
 
-      <div>
-        <Button type="button" size="sm" variant="ghost" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((previous) => !previous)}>
-          {t("insar.pairs.advanced")}
-        </Button>
-        {advancedOpen && (
-          <div className="mt-2 grid gap-3 rounded-sp-sm border border-sp-line p-3 md:grid-cols-2">
-            <div>
-              <FieldLabel htmlFor="insar-phase-filter">{t("insar.pairs.phaseFilter")}</FieldLabel>
-              <Input
-                id="insar-phase-filter"
-                type="number"
-                min={0}
-                max={1}
-                step={0.05}
-                value={settings.phaseFilter}
-                onChange={(event) => setSettings((previous) => ({ ...previous, phaseFilter: Number(event.target.value) }))}
-              />
-            </div>
-            {([
-              ["includeDem", "insar.pairs.includeDem"],
-              ["includeIncMap", "insar.pairs.includeIncMap"],
-              ["includeLookVectors", "insar.pairs.includeLookVectors"],
-              ["includeLosDisplacement", "insar.pairs.includeLosDisplacement"],
-              ["includeDisplacementMaps", "insar.pairs.includeDisplacementMaps"],
-              ["includeWrappedPhase", "insar.pairs.includeWrappedPhase"],
-            ] as const).map(([key, labelKey]) => (
-              <label key={key} className="flex items-center gap-2 text-xs text-sp-text">
-                <input
-                  type="checkbox"
-                  checked={settings[key]}
-                  onChange={(event) => setSettings((previous) => ({ ...previous, [key]: event.target.checked }))}
-                  className="h-3.5 w-3.5 accent-[var(--sp-accent)]"
+      {!burstMode && (
+        <div>
+          <Button type="button" size="sm" variant="ghost" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((previous) => !previous)}>
+            {t("insar.pairs.advanced")}
+          </Button>
+          {advancedOpen && (
+            <div className="mt-2 grid gap-3 rounded-sp-sm border border-sp-line p-3 md:grid-cols-2">
+              <div>
+                <FieldLabel htmlFor="insar-phase-filter">{t("insar.pairs.phaseFilter")}</FieldLabel>
+                <Input
+                  id="insar-phase-filter"
+                  type="number"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.phaseFilter}
+                  onChange={(event) => setSettings((previous) => ({ ...previous, phaseFilter: Number(event.target.value) }))}
                 />
-                {t(labelKey)}
-              </label>
-            ))}
-          </div>
-        )}
-      </div>
+              </div>
+              {([
+                ["includeDem", "insar.pairs.includeDem"],
+                ["includeIncMap", "insar.pairs.includeIncMap"],
+                ["includeLookVectors", "insar.pairs.includeLookVectors"],
+                ["includeLosDisplacement", "insar.pairs.includeLosDisplacement"],
+                ["includeDisplacementMaps", "insar.pairs.includeDisplacementMaps"],
+                ["includeWrappedPhase", "insar.pairs.includeWrappedPhase"],
+              ] as const).map(([key, labelKey]) => (
+                <label key={key} className="flex items-center gap-2 text-xs text-sp-text">
+                  <input
+                    type="checkbox"
+                    checked={settings[key]}
+                    onChange={(event) => setSettings((previous) => ({ ...previous, [key]: event.target.checked }))}
+                    className="h-3.5 w-3.5 accent-[var(--sp-accent)]"
+                  />
+                  {t(labelKey)}
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
         <div>
@@ -786,6 +881,8 @@ export function InSarWorkbench({
         </Button>
       </div>
 
+      <SubmissionStatusBanner submission={submission} />
+
       <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto_auto] md:items-end">
         <div>
           <FieldLabel htmlFor="insar-output-dir">{t("insar.monitor.outputDir")}</FieldLabel>
@@ -808,12 +905,46 @@ export function InSarWorkbench({
           {activeDownloads.map((progress) => {
             const percent = progress.total_bytes ? Math.round((progress.bytes_downloaded / progress.total_bytes) * 100) : 0;
             const key = `${progress.job_id}:${progress.filename}`;
+            const isActive = progress.status === "downloading" || progress.status === "queued";
+            const isFailed = progress.status === "failed";
+            const isCancelled = progress.status === "cancelled";
+            const isCompleted = progress.status === "completed" || progress.status === "completed_with_task_error";
+            const statusLabel =
+              progress.status === "queued"
+                ? t("insar.monitor.queued")
+                : isActive
+                  ? t("insar.monitor.downloading", { percent })
+                  : isFailed
+                    ? t("insar.monitor.downloadFailed")
+                    : isCancelled
+                      ? t("insar.monitor.cancelled")
+                      : isCompleted
+                        ? t("insar.monitor.completed")
+                        : progress.status;
             return (
-              <div key={key} className="flex items-center justify-between gap-3 rounded-sp-sm border border-sp-line px-3 py-2 text-xs">
-                <span className="min-w-0 truncate">{progress.filename} · {t("insar.monitor.downloading", { percent })}</span>
-                <Button type="button" size="sm" variant="ghost" onClick={() => void cancelDownload(progress)} disabled={Boolean(busy[key])}>
-                  {t("insar.monitor.cancel")}
-                </Button>
+              <div key={key} className="space-y-1 rounded-sp-sm border border-sp-line px-3 py-2 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="min-w-0 truncate">{progress.filename} · {statusLabel}</span>
+                  {isActive && (
+                    <Button type="button" size="sm" variant="ghost" onClick={() => void cancelDownload(progress)} disabled={Boolean(busy[key])}>
+                      {t("insar.monitor.cancel")}
+                    </Button>
+                  )}
+                  {(isFailed || isCancelled) && (
+                    <Button type="button" size="sm" variant="outline" onClick={() => void retryDownload(progress)} disabled={Boolean(busy[key])}>
+                      {t("insar.monitor.retry")}
+                    </Button>
+                  )}
+                </div>
+                {progress.error && <p role="alert" className="text-sp-status-danger">{progress.error}</p>}
+                {progress.task_record_error && (
+                  <p role="alert" className="text-sp-warning-text">
+                    {t("insar.monitor.taskRecordError", { error: progress.task_record_error })}
+                  </p>
+                )}
+                {errors[key] && errors[key] !== progress.task_record_error && (
+                  <p role="alert" className="text-sp-status-danger">{errors[key]}</p>
+                )}
               </div>
             );
           })}

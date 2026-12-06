@@ -105,8 +105,8 @@ export function buildHyp3Jobs(options: {
   settings: InSarJobSettings;
 }): Hyp3NewJobRequest[] {
   const { batchName, pairs, settings } = options;
+  const name = batchName.trim();
   return pairs.map(([reference, secondary]) => {
-    const name = `${batchSlug(batchName)}-${granuleDate(reference)}-${granuleDate(secondary)}`;
     if (reference.includes("-BURST") || secondary.includes("-BURST")) {
       if (!reference.includes("-BURST") || !secondary.includes("-BURST")) {
         throw new Error("Cannot mix Sentinel-1 Burst and SLC granules in one interferometric pair.");

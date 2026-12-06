@@ -41,12 +41,12 @@ test("reference pairs and presets produce exact HyP3 serde payloads", () => {
   ]);
 
   const slcJobs = buildHyp3Jobs({
-    batchName: "Landslide 2024",
+    batchName: "  Landslide 2024  ",
     pairs: [[slcReference, slcSecondary]],
     settings: INSAR_PRESETS.standard,
   });
   assert.equal(slcJobs[0].job_type, "INSAR_GAMMA");
-  assert.equal(slcJobs[0].name, "landslide-2024-20240101-20240113");
+  assert.equal(slcJobs[0].name, "Landslide 2024");
   assert.deepEqual(slcJobs[0].job_parameters, {
     granules: [slcReference, slcSecondary],
     looks: "20x4",

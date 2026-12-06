@@ -1,13 +1,15 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import { readFileSync } from "node:fs";
+import React, { useState } from "react";
 import { act, fireEvent, waitFor } from "@testing-library/react";
 import { cleanup, render } from "../../test-utils/render-harness";
 import { setCurrentLocale } from "../../i18n";
 import type { SceneRow } from "../../shell/api/types";
 import type {
   Hyp3Api,
+  Hyp3DownloadProgress,
   Hyp3MintpyWorkspaceResult,
   Hyp3PrepareMintpyWorkspaceRequest,
   Hyp3SubmitResponse,
@@ -17,6 +19,8 @@ import { InSarWorkbench } from "./InSarWorkbench";
 
 const reference = "S1A_IW_SLC__1SDV_20240101T101121_20240101T101151_001234_001234_ABCD";
 const secondary = "S1A_IW_SLC__1SDV_20240113T101121_20240113T101151_001234_001234_ABCD";
+const burstReference = "S1_001234_IW1_20240101T101121_VV_1234-5678-BURST";
+const burstSecondary = "S1_001234_IW1_20240113T101121_VV_1234-5678-BURST";
 
 function scene(sceneId: string): SceneRow {
   return {
@@ -94,6 +98,16 @@ function addScenes(view: ReturnType<typeof render>) {
   fireEvent.click(view.getByRole("button", { name: /下一步：干涉配对/ }));
 }
 
+function deferred<T>() {
+  let resolvePromise!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolve, rejectPromise) => {
+    resolvePromise = resolve;
+    reject = rejectPromise;
+  });
+  return { promise, resolve: (value?: T) => resolvePromise(value as T), reject };
+}
+
 test.beforeEach(() => setCurrentLocale("zh-CN"));
 test.afterEach(() => cleanup());
 
@@ -137,7 +151,8 @@ test("quick and standard presets update parameters and submit the validated real
   fireEvent.click(view.getByRole("button", { name: "提交 1 个任务" }));
   await waitFor(() => assert.ok(view.getByRole("heading", { name: "云端监控与下载" })));
   assert.equal(submitRequests.length, 1);
-  const submitted = submitRequests[0] as Array<{ job_type: string; job_parameters: { looks: string; apply_water_mask: boolean } }>;
+  const submitted = submitRequests[0] as Array<{ name: string; job_type: string; job_parameters: { looks: string; apply_water_mask: boolean } }>;
+  assert.equal(submitted[0].name, "batch-2024");
   assert.equal(submitted[0].job_type, "INSAR_GAMMA");
   assert.equal(submitted[0].job_parameters.looks, "20x4");
   assert.equal(submitted[0].job_parameters.apply_water_mask, true);
@@ -167,7 +182,7 @@ test("monitor renders real job status and wires single and batch downloads", asy
   api.syncJobs = async () => ({ jobs: [tracked], truncated: false, synced_at: "2024-01-01T00:00:00Z" });
   api.downloadFile = async (deployment, jobId, filename, outputDirOverride) => {
     downloads.push([deployment, jobId, filename, outputDirOverride]);
-    return { progress: { deployment, job_id: jobId, filename, status: "downloading", bytes_downloaded: 0, total_bytes: 1, speed_bps: 0, local_path: null, error: null, file_saved: false, task_recorded: false }, already_downloaded: false, file_saved: false, task_recorded: false };
+    return { progress: { deployment, job_id: jobId, filename, status: "downloading", bytes_downloaded: 0, total_bytes: 1, speed_bps: 0, local_path: null, error: null, file_saved: false, task_recorded: false }, already_downloaded: false, file_saved: false, task_recorded: false, task_record_error: "task store failed" };
   };
   const view = render(<InSarWorkbench api={api} />);
   fireEvent.click(view.getByTestId("insar-step-2"));
@@ -177,6 +192,7 @@ test("monitor renders real job status and wires single and batch downloads", asy
   fireEvent.change(view.getByLabelText("下载目录"), { target: { value: "/downloads" } });
   fireEvent.click(view.getByRole("button", { name: "下载", exact: true }));
   await waitFor(() => assert.equal(downloads.length, 1));
+  assert.ok(view.getByText(/task store failed/));
   fireEvent.click(view.getByRole("button", { name: "下载全部成功产物" }));
   await waitFor(() => assert.equal(downloads.length, 2));
   assert.deepEqual(downloads[0], ["basic", "job-1", "product.zip", "/downloads"]);
@@ -207,6 +223,180 @@ test("directory picker and GACOS request entry are wired to real callbacks", asy
   fireEvent.click(view.getByRole("option", { name: "GACOS" }));
   fireEvent.click(view.getByRole("button", { name: "打开 GACOS 申请入口" }));
   assert.equal(gacosOpens, 1);
+});
+
+test("terminal download snapshots render failed, cancelled, completed, and task-record errors without active controls", async () => {
+  const { api } = createApi();
+  const tracked: Hyp3TrackedJob = {
+    deployment: "basic",
+    last_synced_at: "2024-01-01T00:00:00Z",
+    local_project_name: "batch-2024",
+    local_downloads: {},
+    job: {
+      job_id: "job-1",
+      job_type: "INSAR_GAMMA",
+      name: "batch-2024",
+      status_code: "SUCCEEDED",
+      job_parameters: {},
+      files: [
+        { filename: "failed.zip", url: "https://example.invalid/failed.zip" },
+        { filename: "cancelled.zip", url: "https://example.invalid/cancelled.zip" },
+        { filename: "completed.zip", url: "https://example.invalid/completed.zip" },
+      ],
+      browse_images: [],
+      thumbnail_images: [],
+      logs: [],
+    },
+  };
+  const terminal: Hyp3DownloadProgress[] = [
+    { deployment: "basic", job_id: "job-1", filename: "failed.zip", status: "failed", bytes_downloaded: 10, total_bytes: 100, speed_bps: 0, local_path: null, error: "network failed", file_saved: false, task_recorded: false },
+    { deployment: "basic", job_id: "job-1", filename: "cancelled.zip", status: "cancelled", bytes_downloaded: 10, total_bytes: 100, speed_bps: 0, local_path: null, error: null, file_saved: false, task_recorded: false },
+    { deployment: "basic", job_id: "job-1", filename: "completed.zip", status: "completed_with_task_error", bytes_downloaded: 100, total_bytes: 100, speed_bps: 0, local_path: "/downloads/completed.zip", error: null, file_saved: true, task_recorded: false, task_record_error: "task store failed" },
+  ];
+  const retries: string[] = [];
+  api.getState = async () => ({ earthdata_readiness: "ready", prefs: { deployment: "basic", default_output_dir: null, anonymize_remote_job_name: true, auto_download_succeeded: false }, jobs: [tracked], active_downloads: terminal });
+  api.syncJobs = async () => ({ jobs: [tracked], truncated: false, synced_at: "2024-01-01T00:00:00Z" });
+  api.downloadFile = async (_deployment, jobId, filename) => {
+    retries.push(`${jobId}:${filename}`);
+    return { progress: terminal[0], already_downloaded: false, file_saved: false, task_recorded: false };
+  };
+  const view = render(<InSarWorkbench api={api} />);
+  fireEvent.click(view.getByTestId("insar-step-2"));
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-2024" } });
+  fireEvent.click(view.getByTestId("insar-step-3"));
+  await waitFor(() => assert.ok(view.getByText("network failed")));
+  assert.ok(view.getByText(/已取消/));
+  assert.ok(view.getByText(/已完成/));
+  assert.ok(view.getByText(/task store failed/));
+  assert.equal(view.queryByRole("button", { name: "取消下载" }), null);
+  const retryButtons = view.getAllByRole("button", { name: "重试" });
+  assert.equal(retryButtons.length, 2);
+  fireEvent.click(retryButtons[0]);
+  await waitFor(() => assert.deepEqual(retries, ["job-1:failed.zip"]));
+});
+
+test("partial submission, persistence failure, and reconciliation warnings stay visible on step 3", async () => {
+  const { api } = createApi();
+  api.submitJobs = async (_deployment, jobs) => ({
+    submitted_jobs: [],
+    confirmed_job_ids: jobs.map((_, index) => `job-${index}`),
+    total_credits_estimated: jobs.length,
+    partial_error: "chunk failed",
+    failed_from_index: 0,
+    local_persistence_status: "failed",
+    local_persistence_error: "local store failed",
+    reconciliation_required: true,
+    reconciliation_chunks: [{ chunk_index: 0, from_index: 0, job_count: 1, remote_names: ["remote"], reason: "unknown" }],
+  });
+  const view = render(<InSarWorkbench api={api} searchScenes={[scene(reference), scene(secondary)]} />);
+  addScenes(view);
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-2024" } });
+  fireEvent.click(view.getByRole("button", { name: "生成参考干涉对" }));
+  fireEvent.click(view.getByRole("button", { name: "校验批次" }));
+  await waitFor(() => assert.ok(view.getByText(/校验通过/)));
+  fireEvent.click(view.getByRole("button", { name: "提交 1 个任务" }));
+  await waitFor(() => assert.ok(view.getByRole("heading", { name: "云端监控与下载" })));
+  assert.ok(view.getByText("提交状态需要核对"));
+  assert.ok(view.getByText(/chunk failed/));
+  assert.ok(view.getByText(/local store failed/));
+  assert.ok(view.getByText(/云端提交结果需要对账/));
+  assert.ok(view.getByText(/请先刷新云端任务/));
+});
+
+test("deployment changes discard out-of-order validation responses and invalidate prior validation", async () => {
+  const { api } = createApi();
+  const first = deferred<Awaited<ReturnType<Hyp3Api["validateJobs"]>>>();
+  const second = deferred<Awaited<ReturnType<Hyp3Api["validateJobs"]>>>();
+  let calls = 0;
+  api.validateJobs = async (_deployment, jobs) => {
+    calls += 1;
+    const pending = calls === 1 ? first : second;
+    await pending.promise;
+    return { validation: { normalized_jobs: jobs, per_job_costs: jobs.map(() => 1), total_credits: jobs.length }, server_validated_count: jobs.length };
+  };
+  const view = render(<InSarWorkbench api={api} searchScenes={[scene(reference), scene(secondary)]} />);
+  addScenes(view);
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-2024" } });
+  fireEvent.click(view.getByRole("button", { name: "生成参考干涉对" }));
+  fireEvent.click(view.getByRole("button", { name: "校验批次" }));
+  fireEvent.click(view.getByTestId("insar-deployment"));
+  fireEvent.click(view.getByRole("option", { name: "Plus" }));
+  await act(async () => first.resolve());
+  assert.equal(view.queryByText(/校验通过/), null);
+  fireEvent.click(view.getByRole("button", { name: "校验批次" }));
+  await act(async () => second.resolve());
+  await waitFor(() => assert.ok(view.getByText(/校验通过/)));
+});
+
+test("tropo changes discard out-of-order prepare responses and invalidate prepared workspaces", async () => {
+  const { api, result } = createApi();
+  const first = deferred<Hyp3MintpyWorkspaceResult>();
+  const second = deferred<Hyp3MintpyWorkspaceResult>();
+  let calls = 0;
+  api.prepareMintpyWorkspace = async () => {
+    calls += 1;
+    return calls === 1 ? first.promise : second.promise;
+  };
+  const view = render(<InSarWorkbench api={api} />);
+  fireEvent.click(view.getByTestId("insar-step-2"));
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-2024" } });
+  fireEvent.click(view.getByTestId("insar-step-4"));
+  fireEvent.change(view.getByLabelText("MintPy 工作区目录"), { target: { value: "/workspace/mintpy_batch" } });
+  fireEvent.click(view.getByRole("button", { name: "生成 MintPy 工作区" }));
+  fireEvent.click(view.getByTestId("insar-tropo-method"));
+  fireEvent.click(view.getByRole("option", { name: "OPERA" }));
+  await act(async () => first.resolve(result));
+  assert.equal(view.queryByRole("button", { name: /前往第 5 步查看结果/ }), null);
+  fireEvent.click(view.getByRole("button", { name: "生成 MintPy 工作区" }));
+  await act(async () => second.resolve(result));
+  await waitFor(() => assert.ok(view.getByRole("button", { name: /前往第 5 步查看结果/ })));
+});
+
+test("desktop shell keeps the visited InSAR workbench mounted while inactive", () => {
+  const source = readFileSync(new URL("./DesktopWorkbench.tsx", import.meta.url), "utf8");
+  assert.match(source, /insarVisited/);
+  assert.match(source, /active=\{effectivePageRoute === "insar"/);
+  assert.match(source, /effectivePageRoute === "insar" && route !== "settings" \? "flex" : "hidden"/);
+});
+
+test("GACOS shortcut navigation preserves the mounted InSAR draft and prepared workspace", async () => {
+  const { api } = createApi();
+  function RouteHarness() {
+    const [visible, setVisible] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setVisible(false)}>leave-insar</button>
+        <button type="button" onClick={() => setVisible(true)}>return-insar</button>
+        <div hidden={!visible}>
+          <InSarWorkbench api={api} searchScenes={[scene(reference), scene(secondary)]} onOpenGacosRequest={() => setVisible(false)} />
+        </div>
+      </>
+    );
+  }
+  const view = render(<RouteHarness />);
+  addScenes(view);
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-2024" } });
+  fireEvent.click(view.getByRole("button", { name: "生成参考干涉对" }));
+  fireEvent.click(view.getByTestId("insar-step-4"));
+  fireEvent.click(view.getByTestId("insar-tropo-method"));
+  fireEvent.click(view.getByRole("option", { name: "GACOS" }));
+  fireEvent.change(view.getByLabelText("MintPy 工作区目录"), { target: { value: "/workspace/mintpy_batch" } });
+  fireEvent.click(view.getByRole("button", { name: "生成 MintPy 工作区" }));
+  await waitFor(() => assert.ok(view.getByRole("button", { name: /前往第 5 步查看结果/ })));
+  fireEvent.click(view.getByRole("button", { name: "打开 GACOS 申请入口" }));
+  fireEvent.click(view.getByRole("button", { name: "return-insar" }));
+  assert.ok(view.getByRole("button", { name: /前往第 5 步查看结果/ }));
+  fireEvent.click(view.getByTestId("insar-step-2"));
+  assert.equal((view.getByLabelText("批次名称") as HTMLInputElement).value, "batch-2024");
+  assert.ok(view.getByText("20240101 → 20240113"));
+});
+
+test("Burst mode hides GAMMA-only advanced controls", () => {
+  const { api } = createApi();
+  const view = render(<InSarWorkbench api={api} searchScenes={[scene(burstReference), scene(burstSecondary)]} />);
+  addScenes(view);
+  assert.equal(view.queryByRole("button", { name: "高级参数" }), null);
+  assert.equal(view.queryByLabelText("相位滤波强度"), null);
 });
 
 test("InSAR workbench labels localize into English and Japanese", () => {
@@ -265,4 +455,5 @@ test("all five tropo modes send exact snake_case payloads, render warnings, and 
   assert.ok(view.getByText(result.workspace_dir));
   assert.ok(view.getByText("smallbaselineApp.cfg"));
   assert.ok(view.getByText("run_mintpy.ps1"));
+  assert.ok(view.getByText(/在外部运行生成的脚本后/));
 });

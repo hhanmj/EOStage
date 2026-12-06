@@ -102,7 +102,7 @@ export interface Hyp3DownloadProgress {
   deployment: Hyp3Deployment;
   job_id: string;
   filename: string;
-  status: "downloading" | "completed" | "completed_with_task_error" | "cancelled" | "failed";
+  status: string;
   bytes_downloaded: number;
   total_bytes: number | null;
   speed_bps: number;
