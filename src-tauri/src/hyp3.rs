@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
-use insar_application_service::RecordExternalDownloadTaskRequest;
+use insar_application_service::{
+    ApplicationServiceError, RecordExternalDownloadTaskRequest, RecordedExternalDownloadTask,
+};
 use insar_core::storage_guard::DiskLowPolicy;
 use insar_core::ProxyPolicy;
 use insar_download::disk_guard::{default_free_space_probe, disk_low_reason};
@@ -28,8 +30,8 @@ use insar_provider::hyp3::{
     fetch_cmr_orbit_state_vectors, sanitize_hyp3_segment, validate_and_estimate_jobs,
     validate_hyp3_download_url, Hyp3BaselineStackResult, Hyp3BatchValidation, Hyp3Client,
     Hyp3CostTable, Hyp3Deployment, Hyp3Error, Hyp3JobRecord, Hyp3JobType, Hyp3ListJobsQuery,
-    Hyp3NewJobRequest, Hyp3ProductManifest, Hyp3StatusCode, Hyp3UserProfile,
-    OrbitStateVectorSample, MAX_CMR_BASELINE_GRANULES,
+    Hyp3NewJobRequest, Hyp3ProductManifest, Hyp3StatusCode, Hyp3SubmitReconciliation,
+    Hyp3UserProfile, OrbitStateVectorSample, MAX_CMR_BASELINE_GRANULES,
 };
 use insar_provider::network_proxy::blocking_builder_with_proxy;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT};
@@ -53,9 +55,52 @@ const MAX_CONCURRENT_S3_DOWNLOADS: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct DownloadKey {
+    destination_path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DownloadIdentity {
     deployment: Hyp3Deployment,
     job_id: String,
     filename: String,
+    size: Option<u64>,
+    object_url: String,
+    s3_bucket: Option<String>,
+    s3_key: Option<String>,
+}
+
+impl DownloadIdentity {
+    fn from_job_file(
+        deployment: Hyp3Deployment,
+        job_id: &str,
+        file: &insar_provider::hyp3::Hyp3JobFile,
+    ) -> Self {
+        let mut object_url = reqwest::Url::parse(&file.url).ok();
+        if let Some(url) = object_url.as_mut() {
+            let version = url
+                .query_pairs()
+                .find(|(key, _)| {
+                    key.eq_ignore_ascii_case("versionId") || key.eq_ignore_ascii_case("version_id")
+                })
+                .map(|(_, value)| value.into_owned());
+            url.set_query(None);
+            url.set_fragment(None);
+            if let Some(version) = version {
+                url.query_pairs_mut().append_pair("versionId", &version);
+            }
+        }
+        Self {
+            deployment,
+            job_id: job_id.to_owned(),
+            filename: file.filename.clone(),
+            size: file.size,
+            object_url: object_url
+                .map(|url| url.to_string())
+                .unwrap_or_else(|| file.url.clone()),
+            s3_bucket: file.s3.as_ref().map(|value| value.bucket.clone()),
+            s3_key: file.s3.as_ref().map(|value| value.key.clone()),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -125,12 +170,22 @@ pub struct Hyp3DownloadProgress {
     pub deployment: Hyp3Deployment,
     pub job_id: String,
     pub filename: String,
-    pub status: String, // "downloading" | "completed" | "cancelled" | "failed"
+    pub status: String, // "downloading" | "completed" | "completed_with_task_error" | "cancelled" | "failed"
     pub bytes_downloaded: u64,
     pub total_bytes: Option<u64>,
     pub speed_bps: u64,
     pub local_path: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub destination_path: Option<String>,
+    #[serde(default)]
+    pub file_saved: bool,
+    #[serde(default)]
+    pub task_recorded: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_record_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,12 +210,25 @@ pub struct Hyp3ValidateResponse {
     pub server_validated_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hyp3LocalPersistenceStatus {
+    NotNeeded,
+    Persisted,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hyp3SubmitResponse {
     pub submitted_jobs: Vec<Hyp3TrackedJob>,
+    pub confirmed_job_ids: Vec<String>,
     pub total_credits_estimated: f64,
     pub partial_error: Option<String>,
     pub failed_from_index: Option<usize>,
+    pub local_persistence_status: Hyp3LocalPersistenceStatus,
+    pub local_persistence_error: Option<String>,
+    pub reconciliation_required: bool,
+    pub reconciliation_chunks: Vec<Hyp3SubmitReconciliation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -174,6 +242,14 @@ pub struct Hyp3SyncResponse {
 pub struct Hyp3DownloadStartResponse {
     pub progress: Hyp3DownloadProgress,
     pub already_downloaded: bool,
+    #[serde(default)]
+    pub file_saved: bool,
+    #[serde(default)]
+    pub task_recorded: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_record_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +321,7 @@ pub struct Hyp3MintpyWorkspaceResult {
 
 struct ActiveDownloadEntry {
     cancel_flag: Arc<AtomicBool>,
+    identity: DownloadIdentity,
     progress: Hyp3DownloadProgress,
 }
 
@@ -280,7 +357,13 @@ impl OrbitSvCache {
     }
 }
 
-pub type ExternalTaskRecorder = Arc<dyn Fn(RecordExternalDownloadTaskRequest) + Send + Sync>;
+pub type ExternalTaskRecorder = Arc<
+    dyn Fn(
+            RecordExternalDownloadTaskRequest,
+        ) -> Result<RecordedExternalDownloadTask, ApplicationServiceError>
+        + Send
+        + Sync,
+>;
 
 #[derive(Clone)]
 pub struct Hyp3RuntimeState {
@@ -383,21 +466,44 @@ impl Hyp3RuntimeState {
 
     pub fn validate_jobs(
         &self,
+        data_dir: &Path,
         deployment: Hyp3Deployment,
         jobs: &[Hyp3NewJobRequest],
         proxy_policy: ProxyPolicy,
     ) -> Result<Hyp3ValidateResponse, ShellError> {
+        let outbound_jobs = self.validation_outbound_jobs(data_dir, deployment, jobs)?;
         let client = Hyp3Client::new(deployment, proxy_policy).map_err(hyp3_err_to_shell)?;
         let costs = client
             .get_costs()
             .unwrap_or_else(|_| Hyp3CostTable::default_fallback());
-        let validation = validate_and_estimate_jobs(jobs, &costs).map_err(hyp3_err_to_shell)?;
+        let validation =
+            validate_and_estimate_jobs(&outbound_jobs, &costs).map_err(hyp3_err_to_shell)?;
         let validated = self.with_bearer_retry(proxy_policy, |token| {
             client.validate_jobs(token, &validation.normalized_jobs)
         })?;
         Ok(Hyp3ValidateResponse {
             server_validated_count: validated.len(),
             validation,
+        })
+    }
+
+    fn validation_outbound_jobs(
+        &self,
+        data_dir: &Path,
+        deployment: Hyp3Deployment,
+        jobs: &[Hyp3NewJobRequest],
+    ) -> Result<Vec<Hyp3NewJobRequest>, ShellError> {
+        let anonymize = {
+            let _io = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            load_prefs_unlocked(data_dir)?.anonymize_remote_job_name
+        };
+        Ok(if anonymize {
+            anonymize_job_batch(deployment, jobs).0
+        } else {
+            jobs.to_vec()
         })
     }
 
@@ -466,24 +572,42 @@ impl Hyp3RuntimeState {
             }
         }
 
-        if outcome.submitted_jobs.is_empty() {
+        if outcome.submitted_jobs.is_empty() && outcome.reconciliation_chunks.is_empty() {
             if let Some(err) = outcome.partial_error {
                 return Err(hyp3_err_to_shell(err));
             }
         }
 
         let now = now_rfc3339();
+        let local_name_by_remote: HashMap<String, Option<String>> = outbound_jobs
+            .iter()
+            .zip(local_name_by_idx.iter())
+            .filter_map(|(job, local_name)| {
+                hyp3_job_request_name(job)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (name.to_owned(), local_name.clone()))
+            })
+            .collect();
         let mut id_aliases: Vec<(String, String)> = alias_pairs;
         let tracked_new: Vec<Hyp3TrackedJob> = outcome
             .submitted_jobs
             .into_iter()
             .enumerate()
             .map(|(idx, job)| {
-                let local_project_name = local_name_by_idx
-                    .get(idx)
+                let local_project_name = job
+                    .name
+                    .as_ref()
+                    .and_then(|remote_name| local_name_by_remote.get(remote_name))
                     .cloned()
                     .flatten()
-                    .or_else(|| job.name.clone());
+                    .or_else(|| {
+                        local_name_by_idx
+                            .get(idx)
+                            .cloned()
+                            .flatten()
+                            .or_else(|| job.name.clone())
+                    });
                 if let Some(ref orig_name) = local_project_name {
                     id_aliases.push((job.job_id.clone(), orig_name.clone()));
                 }
@@ -497,31 +621,50 @@ impl Hyp3RuntimeState {
             })
             .collect();
 
+        let reconciliation_chunks = outcome.reconciliation_chunks;
+        let reconciliation_required = !reconciliation_chunks.is_empty();
+        let confirmed_job_ids = outcome.confirmed_job_ids;
+        let mut local_persistence_status = Hyp3LocalPersistenceStatus::NotNeeded;
+        let mut local_persistence_error = None;
         if !tracked_new.is_empty() {
-            let _io = self
-                .io_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut store = load_store_unlocked(data_dir)?;
-            for (key, local_name) in id_aliases {
-                store.job_name_aliases.insert(key, local_name);
+            let persistence_result = (|| -> Result<(), ShellError> {
+                let _io = self
+                    .io_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut store = load_store_unlocked(data_dir)?;
+                for (key, local_name) in id_aliases {
+                    store.job_name_aliases.insert(key, local_name);
+                }
+                trim_alias_map(&mut store.job_name_aliases, 1_000);
+                merge_tracked_jobs(
+                    &mut store.jobs,
+                    deployment,
+                    &tracked_new,
+                    false,
+                    &store.job_name_aliases,
+                );
+                write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)
+            })();
+            match persistence_result {
+                Ok(()) => local_persistence_status = Hyp3LocalPersistenceStatus::Persisted,
+                Err(err) => {
+                    local_persistence_status = Hyp3LocalPersistenceStatus::Failed;
+                    local_persistence_error = Some(err.context.unwrap_or(err.message_key));
+                }
             }
-            trim_alias_map(&mut store.job_name_aliases, 1_000);
-            merge_tracked_jobs(
-                &mut store.jobs,
-                deployment,
-                &tracked_new,
-                false,
-                &store.job_name_aliases,
-            );
-            write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)?;
         }
 
         Ok(Hyp3SubmitResponse {
             submitted_jobs: tracked_new,
+            confirmed_job_ids,
             total_credits_estimated: validation.total_credits,
             partial_error: outcome.partial_error.map(|e| e.to_string()),
             failed_from_index: outcome.failed_from_index,
+            local_persistence_status,
+            local_persistence_error,
+            reconciliation_required,
+            reconciliation_chunks,
         })
     }
 
@@ -533,7 +676,13 @@ impl Hyp3RuntimeState {
         proxy_policy: ProxyPolicy,
         recorder: Option<ExternalTaskRecorder>,
     ) -> Result<Hyp3SyncResponse, ShellError> {
-        let (resolved_name_filter, auto_download_enabled, has_output_dir) = {
+        let (
+            resolved_name_filter,
+            requested_name_filter,
+            auto_download_enabled,
+            has_output_dir,
+            aliases,
+        ) = {
             let _io = self
                 .io_lock
                 .lock()
@@ -549,17 +698,25 @@ impl Hyp3RuntimeState {
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty());
-            (mapped, prefs.auto_download_succeeded, out_ready)
+            (
+                mapped,
+                name_filter.clone(),
+                prefs.auto_download_succeeded,
+                out_ready,
+                store.job_name_aliases,
+            )
         };
 
         let client = Hyp3Client::new(deployment, proxy_policy).map_err(hyp3_err_to_shell)?;
         let query = Hyp3ListJobsQuery {
-            name: resolved_name_filter,
+            name: resolved_name_filter.clone(),
             ..Hyp3ListJobsQuery::default()
         };
         let listed =
             self.with_bearer_retry(proxy_policy, |token| client.list_jobs(token, &query))?;
         let now = now_rfc3339();
+        let listed_ids: HashSet<String> =
+            listed.jobs.iter().map(|job| job.job_id.clone()).collect();
         let incoming: Vec<Hyp3TrackedJob> = listed
             .jobs
             .into_iter()
@@ -592,18 +749,34 @@ impl Hyp3RuntimeState {
             store.jobs
         };
 
+        let response_jobs = match (
+            requested_name_filter.as_deref(),
+            resolved_name_filter.as_deref(),
+        ) {
+            (Some(requested), Some(remote)) => jobs_snapshot
+                .iter()
+                .filter(|tracked| {
+                    tracked.deployment == deployment
+                        && listed_ids.contains(&tracked.job.job_id)
+                        && tracked_job_matches_name_filter(tracked, requested, remote, &aliases)
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => jobs_snapshot.clone(),
+        };
+
         if auto_download_enabled && has_output_dir {
             self.trigger_auto_downloads(
                 data_dir,
                 deployment,
-                &jobs_snapshot,
+                &response_jobs,
                 proxy_policy,
                 recorder,
             );
         }
 
         Ok(Hyp3SyncResponse {
-            jobs: jobs_snapshot,
+            jobs: response_jobs,
             truncated: listed.truncated,
             synced_at: now,
         })
@@ -736,7 +909,12 @@ impl Hyp3RuntimeState {
                     shell_err("HYP3_OUTPUT_DIR_REQUIRED", "请先选择 HyP3 下载保存目录")
                 })?
         };
+        let identity = DownloadIdentity::from_job_file(deployment, job_id, &job_file);
         let output_root = validate_output_dir(&chosen_output_dir, cfg!(test))?;
+        fs::create_dir_all(&output_root)
+            .map_err(|e| shell_err("HYP3_IO_ERROR", &format!("无法创建 HyP3 输出目录: {e}")))?;
+        let canonical_root = fs::canonicalize(&output_root)
+            .map_err(|e| shell_err("HYP3_IO_ERROR", &format!("无法解析 HyP3 输出目录: {e}")))?;
 
         let folder_seed = tracked
             .local_project_name
@@ -759,142 +937,16 @@ impl Hyp3RuntimeState {
         let safe_job_folder = sanitize_hyp3_segment(&folder_seed)
             .or_else(|_| sanitize_hyp3_segment(&tracked.job.job_id))
             .map_err(hyp3_err_to_shell)?;
-        let job_dir = output_root.join(&safe_job_folder);
-        let dest_path = job_dir.join(&safe_filename);
-
-        let key = DownloadKey {
-            deployment,
-            job_id: job_id.to_owned(),
-            filename: safe_filename.clone(),
-        };
-
-        // 1. Active-writer dedup
+        let job_dir = canonical_root.join(&safe_job_folder);
+        if fs::symlink_metadata(&job_dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
         {
-            let guard = self
-                .downloads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = guard.get(&key) {
-                if existing.progress.status == "downloading" {
-                    return Ok(Hyp3DownloadStartResponse {
-                        progress: existing.progress.clone(),
-                        already_downloaded: false,
-                    });
-                }
-            }
-        }
-
-        // 2. Local duplicate skip before any network call (re-downloads if corrupt ZIP on disk).
-        // Bind an existing job directory to the selected output root before trusting it.
-        let dest_path = fs::canonicalize(&output_root)
-            .map(|root| root.join(&safe_job_folder).join(&safe_filename))
-            .unwrap_or(dest_path);
-        if let (Ok(canonical_root), Ok(canonical_job_dir)) =
-            (fs::canonicalize(&output_root), fs::canonicalize(&job_dir))
-        {
-            if !canonical_job_dir.starts_with(&canonical_root) {
-                return Err(shell_err(
-                    "HYP3_UNSAFE_OUTPUT_PATH",
-                    "HyP3 任务目录不在所选下载目录内",
-                ));
-            }
-        }
-        match fs::symlink_metadata(&dest_path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(shell_err(
-                    "HYP3_UNSAFE_OUTPUT_PATH",
-                    "HyP3 下载目标不能是符号链接",
-                ));
-            }
-            Ok(meta) if meta.is_file() => {
-                let len = meta.len();
-                let size_ok = match job_file.size {
-                    Some(expected) => len == expected && expected > 0,
-                    None => len > 0,
-                };
-                if size_ok {
-                    if let Ok(product_manifest) =
-                        inspect_hyp3_zip_manifest(&dest_path, &tracked.job.job_type)
-                    {
-                        let saved_str = dest_path.to_string_lossy().into_owned();
-                        self.record_completed_download(
-                            data_dir,
-                            deployment,
-                            job_id,
-                            &safe_filename,
-                            &saved_str,
-                            len,
-                            None,
-                            product_manifest,
-                        )?;
-                        let progress = Hyp3DownloadProgress {
-                            deployment,
-                            job_id: job_id.to_owned(),
-                            filename: safe_filename,
-                            status: "completed".to_owned(),
-                            bytes_downloaded: len,
-                            total_bytes: Some(len),
-                            speed_bps: 0,
-                            local_path: Some(saved_str),
-                            error: None,
-                        };
-                        return Ok(Hyp3DownloadStartResponse {
-                            progress,
-                            already_downloaded: true,
-                        });
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(shell_err(
-                    "HYP3_IO_ERROR",
-                    &format!("无法检查 HyP3 下载目标: {err}"),
-                ));
-            }
-        }
-
-        // 3. Concurrency cap guard (do not spawn unbounded background S3 threads)
-        {
-            let guard = self
-                .downloads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let active_count = guard
-                .values()
-                .filter(|e| e.progress.status == "downloading")
-                .count();
-            if active_count >= MAX_CONCURRENT_S3_DOWNLOADS {
-                return Err(shell_err(
-                    "HYP3_TOO_MANY_DOWNLOADS",
-                    "当前已有 3 个 HyP3 文件正在下载，请等待部分完成后继续",
-                ));
-            }
-        }
-
-        // 4. Disk low guard
-        let probe = default_free_space_probe();
-        if let Some(reason) = disk_low_reason(
-            probe.as_ref(),
-            &DiskLowPolicy::default(),
-            &output_root,
-            job_file.size,
-        ) {
             return Err(shell_err(
-                "HYP3_DISK_LOW",
-                &format!(
-                    "目标磁盘剩余空间不足（可用 {} MB），已拒绝启动下载",
-                    reason.free_bytes / (1024 * 1024)
-                ),
+                "HYP3_UNSAFE_OUTPUT_PATH",
+                "HyP3 任务目录不能是符号链接",
             ));
         }
-
-        fs::create_dir_all(&output_root)
-            .map_err(|e| shell_err("HYP3_IO_ERROR", &format!("无法创建 HyP3 输出目录: {e}")))?;
-        let canonical_root = fs::canonicalize(&output_root)
-            .map_err(|e| shell_err("HYP3_IO_ERROR", &format!("无法解析 HyP3 输出目录: {e}")))?;
-        let job_dir = canonical_root.join(&safe_job_folder);
         fs::create_dir_all(&job_dir)
             .map_err(|e| shell_err("HYP3_IO_ERROR", &format!("无法创建 HyP3 输出目录: {e}")))?;
         let canonical_job_dir = fs::canonicalize(&job_dir)
@@ -909,6 +961,15 @@ impl Hyp3RuntimeState {
         if fs::symlink_metadata(&dest_path)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false)
+            || fs::symlink_metadata(download_identity_path(&dest_path))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+            || fs::symlink_metadata(part_path(&dest_path))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
+            || fs::symlink_metadata(part_identity_path(&dest_path))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false)
         {
             return Err(shell_err(
                 "HYP3_UNSAFE_OUTPUT_PATH",
@@ -916,6 +977,9 @@ impl Hyp3RuntimeState {
             ));
         }
 
+        let key = DownloadKey {
+            destination_path: dest_path.clone(),
+        };
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let initial_progress = Hyp3DownloadProgress {
             deployment,
@@ -927,19 +991,206 @@ impl Hyp3RuntimeState {
             speed_bps: 0,
             local_path: None,
             error: None,
+            destination_path: Some(dest_path.to_string_lossy().into_owned()),
+            file_saved: false,
+            task_recorded: false,
+            task_id: None,
+            task_record_error: None,
         };
+
+        // Reserve the canonical destination and enforce the concurrency cap in one
+        // atomic critical section, before any `.part` file can be opened.
         {
             let mut guard = self
                 .downloads
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&key) {
+                if existing.progress.status == "downloading" {
+                    if existing.identity != identity {
+                        return Err(shell_err(
+                            "HYP3_DOWNLOAD_DESTINATION_BUSY",
+                            "同一目标路径已有不同 HyP3 产物正在下载，已拒绝并发写入",
+                        ));
+                    }
+                    return Ok(Hyp3DownloadStartResponse {
+                        progress: existing.progress.clone(),
+                        already_downloaded: false,
+                        file_saved: existing.progress.file_saved,
+                        task_recorded: existing.progress.task_recorded,
+                        task_id: existing.progress.task_id.clone(),
+                        task_record_error: existing.progress.task_record_error.clone(),
+                    });
+                }
+            }
+            let active_count = guard
+                .values()
+                .filter(|entry| entry.progress.status == "downloading")
+                .count();
+            if active_count >= MAX_CONCURRENT_S3_DOWNLOADS {
+                return Err(shell_err(
+                    "HYP3_TOO_MANY_DOWNLOADS",
+                    "当前已有 3 个 HyP3 文件正在下载，请等待部分完成后继续",
+                ));
+            }
             guard.insert(
                 key.clone(),
                 ActiveDownloadEntry {
                     cancel_flag: cancel_flag.clone(),
+                    identity: identity.clone(),
                     progress: initial_progress.clone(),
                 },
             );
+        }
+
+        // Local reuse is allowed only when the sidecar binds these exact bytes to
+        // this deployment/job/object identity and the complete ZIP passes CRC/EOF checks.
+        let reuse_result: Result<Option<Hyp3DownloadStartResponse>, ShellError> = (|| {
+            match fs::symlink_metadata(&dest_path) {
+                Ok(meta) if meta.is_file() => {
+                    let len = meta.len();
+                    let size_ok = match job_file.size {
+                        Some(expected) => len == expected && expected > 0,
+                        None => len > 0,
+                    };
+                    let identity_ok =
+                        load_download_identity(&dest_path).as_ref() == Some(&identity);
+                    if size_ok && identity_ok && validate_hyp3_zip_archive(&dest_path).is_ok() {
+                        let product_manifest =
+                            inspect_hyp3_zip_manifest(&dest_path, &tracked.job.job_type)
+                                .map_err(|msg| shell_err("HYP3_ZIP_CORRUPT", &msg))?;
+                        let prior_task_id = {
+                            let _io = self
+                                .io_lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let store = load_store_unlocked(data_dir)?;
+                            store
+                                .jobs
+                                .iter()
+                                .find(|item| {
+                                    item.deployment == deployment && item.job.job_id == job_id
+                                })
+                                .and_then(|item| item.local_downloads.get(&safe_filename))
+                                .and_then(|record| record.task_id.clone())
+                        };
+                        let saved_str = dest_path.to_string_lossy().into_owned();
+                        let started_at = Instant::now();
+                        let mut recorder_error = None;
+                        let recorded = if let Some(rec) = recorder.as_ref() {
+                            match rec(external_download_request(
+                                deployment,
+                                job_id,
+                                &safe_filename,
+                                &canonical_job_dir,
+                                &dest_path,
+                                len,
+                                tracked.job.request_time.clone(),
+                                started_at,
+                            )) {
+                                Ok(recorded) => Some(recorded.task_id),
+                                Err(err) => {
+                                    recorder_error = Some(application_service_error_message(&err));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let task_id = recorded.or(prior_task_id);
+                        let task_recorded = task_id.is_some();
+                        let local_result = self.record_completed_download(
+                            data_dir,
+                            deployment,
+                            job_id,
+                            &safe_filename,
+                            &saved_str,
+                            len,
+                            task_id.clone(),
+                            product_manifest,
+                        );
+                        let task_record_error = recorder_error.or_else(|| {
+                            local_result
+                                .err()
+                                .map(|err| err.context.unwrap_or(err.message_key))
+                        });
+                        let status = if task_record_error.is_some() {
+                            "completed_with_task_error"
+                        } else {
+                            "completed"
+                        };
+                        return Ok(Some(Hyp3DownloadStartResponse {
+                            progress: Hyp3DownloadProgress {
+                                deployment,
+                                job_id: job_id.to_owned(),
+                                filename: safe_filename.clone(),
+                                status: status.to_owned(),
+                                bytes_downloaded: len,
+                                total_bytes: Some(len),
+                                speed_bps: 0,
+                                local_path: Some(saved_str),
+                                error: task_record_error.clone(),
+                                destination_path: Some(dest_path.to_string_lossy().into_owned()),
+                                file_saved: true,
+                                task_recorded,
+                                task_id: task_id.clone(),
+                                task_record_error: task_record_error.clone(),
+                            },
+                            already_downloaded: true,
+                            file_saved: true,
+                            task_recorded,
+                            task_id,
+                            task_record_error,
+                        }));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(shell_err(
+                        "HYP3_IO_ERROR",
+                        &format!("无法检查 HyP3 下载目标: {err}"),
+                    ));
+                }
+            }
+            Ok(None)
+        })();
+        match reuse_result {
+            Ok(Some(response)) => {
+                self.downloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                return Ok(response);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.downloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&key);
+                return Err(err);
+            }
+        }
+
+        let probe = default_free_space_probe();
+        if let Some(reason) = disk_low_reason(
+            probe.as_ref(),
+            &DiskLowPolicy::default(),
+            &canonical_root,
+            job_file.size,
+        ) {
+            self.downloads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            return Err(shell_err(
+                "HYP3_DISK_LOW",
+                &format!(
+                    "目标磁盘剩余空间不足（可用 {} MB），已拒绝启动下载",
+                    reason.free_bytes / (1024 * 1024)
+                ),
+            ));
         }
 
         let downloads_ref = self.downloads.clone();
@@ -967,6 +1218,7 @@ impl Hyp3RuntimeState {
                     &safe_filename,
                     &canonical_job_dir,
                     &dest_path,
+                    &identity,
                     validated_url,
                     bucket_hint.as_deref(),
                     expected_size,
@@ -990,6 +1242,10 @@ impl Hyp3RuntimeState {
         Ok(Hyp3DownloadStartResponse {
             progress: initial_progress,
             already_downloaded: false,
+            file_saved: false,
+            task_recorded: false,
+            task_id: None,
+            task_record_error: None,
         })
     }
 
@@ -1001,20 +1257,21 @@ impl Hyp3RuntimeState {
     ) -> Result<bool, ShellError> {
         let normalized_name =
             sanitize_hyp3_segment(filename).unwrap_or_else(|_| filename.to_owned());
-        let key = DownloadKey {
-            deployment,
-            job_id: job_id.to_owned(),
-            filename: normalized_name,
-        };
         let guard = self
             .downloads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = guard.get(&key) {
-            entry.cancel_flag.store(true, Ordering::SeqCst);
-            return Ok(true);
+        let mut cancelled = false;
+        for entry in guard.values() {
+            if entry.progress.deployment == deployment
+                && entry.progress.job_id == job_id
+                && entry.progress.filename == normalized_name
+            {
+                entry.cancel_flag.store(true, Ordering::SeqCst);
+                cancelled = true;
+            }
         }
-        Ok(false)
+        Ok(cancelled)
     }
 
     pub fn open_output_dir(
@@ -1331,6 +1588,33 @@ impl Hyp3RuntimeState {
         };
 
         let workspace_path = validate_output_dir(&target_ws_raw, cfg!(test))?;
+        preflight_workspace_location(&workspace_path)?;
+        // Validate every archive entry and every managed destination before extracting
+        // the first byte. This also rejects pre-existing symlinked pair directories.
+        let mut planned_archives = Vec::with_capacity(matching_zips.len());
+        let mut total_entries = 0usize;
+        let mut total_unpacked_bytes = 0u64;
+        let mut seen_stems = HashSet::new();
+        for (stem, zip_path) in matching_zips {
+            if !seen_stems.insert(stem.clone()) {
+                return Err(shell_err(
+                    "HYP3_MINTPY_DUPLICATE_PRODUCT",
+                    "同一批次包含重名产物，无法安全映射到独立干涉对目录",
+                ));
+            }
+            let file = File::open(&zip_path)
+                .map_err(|e| shell_err("HYP3_ZIP_OPEN", &format!("打开压缩包失败: {e}")))?;
+            let mut archive = zip::ZipArchive::new(file)
+                .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("压缩包格式无效: {e}")))?;
+            planned_archives.push(plan_workspace_archive(
+                &mut archive,
+                stem,
+                zip_path,
+                &mut total_entries,
+                &mut total_unpacked_bytes,
+            )?);
+        }
+
         let interferograms_dir = workspace_path.join("interferograms");
         fs::create_dir_all(&interferograms_dir).map_err(|e| {
             shell_err(
@@ -1350,6 +1634,18 @@ impl Hyp3RuntimeState {
                 &format!("规范化干涉对目录失败: {e}"),
             )
         })?;
+        if canon_interferograms != canon_ws.join("interferograms") {
+            return Err(shell_err(
+                "HYP3_UNSAFE_PATH",
+                "干涉对目录不在规范化工作区内",
+            ));
+        }
+        for plan in &planned_archives {
+            ensure_no_symlink_components(
+                &canon_interferograms,
+                &canon_interferograms.join(&plan.stem),
+            )?;
+        }
 
         // Disk free space guard (256 MiB margin minimum)
         let probe = default_free_space_probe();
@@ -1365,139 +1661,86 @@ impl Hyp3RuntimeState {
             ));
         }
 
-        let mut total_unpacked_bytes = 0u64;
-        let mut total_entries = 0usize;
+        let aligned_dir = canon_ws.join("aligned");
+        fs::create_dir_all(&aligned_dir).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_CREATE_FAILED",
+                &format!("创建 aligned 目录失败: {e}"),
+            )
+        })?;
+        let canon_aligned = fs::canonicalize(&aligned_dir).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_CREATE_FAILED",
+                &format!("规范化 aligned 目录失败: {e}"),
+            )
+        })?;
+        if canon_aligned != canon_ws.join("aligned") {
+            return Err(shell_err(
+                "HYP3_UNSAFE_PATH",
+                "aligned 目录不在规范化工作区内",
+            ));
+        }
+
         let mut unpacked_pair_count = 0usize;
         let mut parsed_pairs: Vec<ParsedHyp3TxtMetadata> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
+        let mut all_pairs_have_conncomp = true;
 
-        for (stem, zip_path) in &matching_zips {
-            let pair_dir = canon_interferograms.join(stem);
-            fs::create_dir_all(&pair_dir).map_err(|e| {
-                shell_err(
-                    "HYP3_WORKSPACE_UNPACK_FAILED",
-                    &format!("创建干涉对子目录失败: {e}"),
-                )
-            })?;
-            let canon_pair_dir = fs::canonicalize(&pair_dir).map_err(|e| {
-                shell_err(
-                    "HYP3_WORKSPACE_UNPACK_FAILED",
-                    &format!("规范化子目录失败: {e}"),
-                )
-            })?;
-            if !canon_pair_dir.starts_with(&canon_interferograms) {
-                return Err(shell_err("HYP3_UNSAFE_PATH", "干涉对子目录超出工作区边界"));
+        for plan in &planned_archives {
+            let pair_dir = canon_interferograms.join(&plan.stem);
+            ensure_no_symlink_components(&canon_interferograms, &pair_dir)?;
+            let complete = pair_directory_complete(&pair_dir, &canon_interferograms, plan)?;
+            if !complete {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or_default();
+                let stage_dir = canon_interferograms.join(format!(
+                    ".{}.stage-{}-{nanos}",
+                    plan.stem,
+                    std::process::id()
+                ));
+                if fs::symlink_metadata(&stage_dir).is_ok() {
+                    return Err(shell_err("HYP3_UNSAFE_PATH", "MintPy 干涉对暂存目录已存在"));
+                }
+                fs::create_dir_all(&stage_dir).map_err(|e| {
+                    shell_err(
+                        "HYP3_WORKSPACE_UNPACK_FAILED",
+                        &format!("创建干涉对暂存目录失败: {e}"),
+                    )
+                })?;
+                let stage_result = (|| -> Result<(), ShellError> {
+                    extract_planned_archive(plan, &stage_dir)?;
+                    if !pair_directory_complete(&stage_dir, &canon_interferograms, plan)? {
+                        return Err(shell_err(
+                            "HYP3_WORKSPACE_UNPACK_FAILED",
+                            "解包后的干涉对未通过完整性校验",
+                        ));
+                    }
+                    install_staged_pair(&stage_dir, &pair_dir)
+                })();
+                if stage_result.is_err() {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                }
+                stage_result?;
             }
 
-            let file = File::open(zip_path)
+            stage_mintpy_metadata_sidecars(&pair_dir, &canon_aligned.join(&plan.stem), &canon_ws)?;
+            let file = File::open(&plan.zip_path)
                 .map_err(|e| shell_err("HYP3_ZIP_OPEN", &format!("打开压缩包失败: {e}")))?;
             let mut archive = zip::ZipArchive::new(file)
                 .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("压缩包格式无效: {e}")))?;
-
-            if archive.len() > MAX_ZIP_ENTRIES_PER_ARCHIVE {
-                return Err(shell_err(
-                    "HYP3_ZIP_TOO_MANY_ENTRIES",
-                    "单个压缩包内文件数量超出安全上限",
-                ));
-            }
-
-            let already_has_tifs = dir_contains_tif_files(&canon_pair_dir);
-            if !already_has_tifs {
-                for idx in 0..archive.len() {
-                    total_entries += 1;
-                    if total_entries > MAX_TOTAL_WORKSPACE_ENTRIES {
-                        return Err(shell_err(
-                            "HYP3_ZIP_TOO_MANY_ENTRIES",
-                            "工作区总解包文件数超出安全上限",
-                        ));
-                    }
-                    let mut entry = archive.by_index(idx).map_err(|e| {
-                        shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目失败: {e}"))
-                    })?;
-                    if entry.encrypted() {
-                        return Err(shell_err(
-                            "HYP3_ZIP_ENCRYPTED",
-                            "拒绝解包受密码保护的 ZIP 文件",
-                        ));
-                    }
-                    let entry_name = entry.name().map_err(|e| {
-                        shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目名失败: {e}"))
-                    })?;
-                    if entry.is_dir() {
-                        safe_enclosed_zip_relpath(entry_name.as_ref())?;
-                        continue;
-                    }
-                    if is_zip_entry_symlink(&entry) {
-                        return Err(shell_err(
-                            "HYP3_SYMLINK_BLOCKED",
-                            "检测到压缩包包含符号链接条目，已拒绝解包",
-                        ));
-                    }
-                    let rel = safe_enclosed_zip_relpath(entry_name.as_ref())?;
-                    // Strip top-level single folder matching HyP3 archive layout when flattening one level cleanly
-                    let stripped = strip_single_root_component(&rel);
-                    let out_path = canon_pair_dir.join(&stripped);
-                    if let Ok(meta) = fs::symlink_metadata(&out_path) {
-                        if meta.file_type().is_symlink() {
-                            return Err(shell_err(
-                                "HYP3_SYMLINK_BLOCKED",
-                                "解包目标路径存在符号链接，已阻止写入",
-                            ));
-                        }
-                    }
-                    let parent = out_path
-                        .parent()
-                        .ok_or_else(|| shell_err("HYP3_UNSAFE_PATH", "解包目标缺少合法父目录"))?;
-                    fs::create_dir_all(parent).map_err(|e| {
-                        shell_err(
-                            "HYP3_WORKSPACE_UNPACK_FAILED",
-                            &format!("创建解包父目录失败: {e}"),
-                        )
-                    })?;
-                    let canon_parent = fs::canonicalize(parent).map_err(|e| {
-                        shell_err(
-                            "HYP3_WORKSPACE_UNPACK_FAILED",
-                            &format!("校验解包父目录失败: {e}"),
-                        )
-                    })?;
-                    if !canon_parent.starts_with(&canon_pair_dir) {
-                        return Err(shell_err(
-                            "HYP3_ZIP_SLIP_BLOCKED",
-                            "检测到非法相对路径穿越条目，已阻止写入",
-                        ));
-                    }
-                    let remaining_budget =
-                        MAX_TOTAL_UNPACKED_BYTES.saturating_sub(total_unpacked_bytes);
-                    let per_file_cap = remaining_budget.min(MAX_SINGLE_UNPACKED_FILE_BYTES);
-                    let mut out_file = File::create(&out_path).map_err(|e| {
-                        shell_err(
-                            "HYP3_WORKSPACE_UNPACK_FAILED",
-                            &format!("写入解包文件失败: {e}"),
-                        )
-                    })?;
-                    let mut limited = (&mut entry).take(per_file_cap.saturating_add(1));
-                    let copied = std::io::copy(&mut limited, &mut out_file).map_err(|e| {
-                        shell_err(
-                            "HYP3_WORKSPACE_UNPACK_FAILED",
-                            &format!("解包数据写入失败: {e}"),
-                        )
-                    })?;
-                    if copied > per_file_cap {
-                        let _ = fs::remove_file(&out_path);
-                        return Err(shell_err(
-                            "HYP3_ZIP_BOMB_BLOCKED",
-                            "解包体积超出安全预算限制，已终止解包",
-                        ));
-                    }
-                    total_unpacked_bytes += copied;
-                }
-            }
-
-            if let Some(meta) = extract_hyp3_metadata_from_dir_or_zip(&canon_pair_dir, &mut archive)
-            {
+            if let Some(meta) = extract_hyp3_metadata_from_dir_or_zip(&pair_dir, &mut archive) {
                 parsed_pairs.push(meta);
             }
+            all_pairs_have_conncomp &= plan.has_conncomp;
             unpacked_pair_count += 1;
+        }
+        if !all_pairs_have_conncomp {
+            warnings.push(
+                "部分产物缺少 connected-components 栅格，MintPy unwrapError.method 将使用 no。"
+                    .to_owned(),
+            );
         }
 
         let bperp_text = build_gamma_bperp_from_hyp3_metadata(&parsed_pairs);
@@ -1523,6 +1766,7 @@ impl Hyp3RuntimeState {
             req.use_gacos,
             coh_thresh,
             safe_ref_lalo.as_deref(),
+            all_pairs_have_conncomp,
         );
         let prep_text = build_mintpy_prep_script_text();
         let plot_text = build_workspace_plot_script_text(&batch_slug);
@@ -1536,12 +1780,12 @@ impl Hyp3RuntimeState {
         let run_script_sh_path = canon_ws.join("run_mintpy.sh");
         let run_script_ps1_path = canon_ws.join("run_mintpy.ps1");
 
-        write_text_file_checked(&cfg_path, &cfg_text)?;
-        write_text_file_checked(&prep_script_path, &prep_text)?;
-        write_text_file_checked(&bperp_file_path, &bperp_text)?;
-        write_text_file_checked(&plot_script_path, &plot_text)?;
-        write_text_file_checked(&run_script_sh_path, run_sh_text)?;
-        write_text_file_checked(&run_script_ps1_path, run_ps1_text)?;
+        write_text_file_checked(&cfg_path, &canon_ws, &cfg_text)?;
+        write_text_file_checked(&prep_script_path, &canon_ws, &prep_text)?;
+        write_text_file_checked(&bperp_file_path, &canon_ws, &bperp_text)?;
+        write_text_file_checked(&plot_script_path, &canon_ws, &plot_text)?;
+        write_text_file_checked(&run_script_sh_path, &canon_ws, run_sh_text)?;
+        write_text_file_checked(&run_script_ps1_path, &canon_ws, run_ps1_text)?;
 
         // Persist workspace directory in allowlist so `hyp3_open_output_dir` can safely open it
         let canon_ws_str = canon_ws.to_string_lossy().into_owned();
@@ -1571,7 +1815,7 @@ impl Hyp3RuntimeState {
         Ok(Hyp3MintpyWorkspaceResult {
             workspace_dir: canon_ws_str,
             unpacked_pair_count,
-            total_pair_count: matching_zips.len(),
+            total_pair_count: planned_archives.len(),
             valid_bperp_count,
             cfg_path: cfg_path.to_string_lossy().into_owned(),
             prep_script_path: prep_script_path.to_string_lossy().into_owned(),
@@ -1597,15 +1841,29 @@ impl Hyp3RuntimeState {
             if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
                 continue;
             }
-            unique_ids.push(trimmed.to_owned());
             if unique_ids.len() >= MAX_CMR_BASELINE_GRANULES {
-                break;
+                return Err(shell_err(
+                    "HYP3_BASELINE_TOO_MANY_GRANULES",
+                    &format!(
+                        "单次基线解析最多支持 {MAX_CMR_BASELINE_GRANULES} 个不同观测，请缩小选择范围"
+                    ),
+                ));
             }
+            unique_ids.push(trimmed.to_owned());
         }
 
+        let explicit_reference = reference_granule_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
         if unique_ids.is_empty() {
+            if explicit_reference.is_some() {
+                return Err(shell_err(
+                    "HYP3_BASELINE_REFERENCE_NOT_FOUND",
+                    "显式参考观测不在本次观测列表中",
+                ));
+            }
             return Ok(Hyp3BaselineStackResult {
-                reference_granule_id: reference_granule_id.unwrap_or_default().trim().to_owned(),
+                reference_granule_id: String::new(),
                 baselines: BTreeMap::new(),
                 unresolved_ids: Vec::new(),
                 source: "cmr_zero_doppler_hermite".to_owned(),
@@ -1671,21 +1929,25 @@ impl Hyp3RuntimeState {
             }
         }
 
-        let ref_id = reference_granule_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && samples.contains_key(*id))
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                samples
-                    .values()
-                    .min_by(|a, b| {
-                        a.acquisition_datetime
-                            .cmp(&b.acquisition_datetime)
-                            .then_with(|| a.granule_id.cmp(&b.granule_id))
-                    })
-                    .map(|s| s.granule_id.clone())
-                    .unwrap_or_else(|| unique_ids[0].clone())
-            });
+        let ref_id = if let Some(explicit) = explicit_reference {
+            if !samples.contains_key(explicit) {
+                return Err(shell_err(
+                    "HYP3_BASELINE_REFERENCE_NOT_FOUND",
+                    &format!("CMR 未返回显式参考观测 {explicit} 的轨道状态向量，已停止而非自动替换参考观测"),
+                ));
+            }
+            explicit.to_owned()
+        } else {
+            samples
+                .values()
+                .min_by(|a, b| {
+                    a.acquisition_datetime
+                        .cmp(&b.acquisition_datetime)
+                        .then_with(|| a.granule_id.cmp(&b.granule_id))
+                })
+                .map(|s| s.granule_id.clone())
+                .unwrap_or_else(|| unique_ids[0].clone())
+        };
 
         let mut result = compute_perpendicular_baselines_zero_doppler(&ref_id, &samples);
         for id in cmr_unresolved {
@@ -1821,6 +2083,160 @@ fn inspect_hyp3_zip_manifest(
     Ok(Some(classify_hyp3_archive_entries(job_type, &entry_names)))
 }
 
+fn validate_hyp3_zip_archive(path: &Path) -> Result<(), String> {
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Ok(());
+    }
+    validate_zip_archive_contents(path)
+}
+
+fn validate_zip_archive_contents(path: &Path) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| format!("无法打开待校验的 ZIP 归档: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("ZIP 归档损坏或格式无效: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES_PER_ARCHIVE {
+        return Err("ZIP 归档条目数量超出校验安全上限".to_owned());
+    }
+    let mut total_unpacked = 0u64;
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取 ZIP 条目失败: {e}"))?;
+        if entry.encrypted() {
+            return Err("不支持校验加密的 ZIP 归档".to_owned());
+        }
+        if is_zip_entry_symlink(&entry) {
+            return Err("ZIP 归档包含符号链接条目".to_owned());
+        }
+        let name = entry
+            .name()
+            .map_err(|e| format!("读取 ZIP 条目名失败: {e}"))?;
+        safe_enclosed_zip_relpath(name.as_ref()).map_err(|err| {
+            err.context
+                .unwrap_or_else(|| "ZIP 归档包含非法路径".to_owned())
+        })?;
+        if entry.is_dir() {
+            continue;
+        }
+        let remaining = MAX_TOTAL_UNPACKED_BYTES.saturating_sub(total_unpacked);
+        let cap = remaining.min(MAX_SINGLE_UNPACKED_FILE_BYTES);
+        let mut limited = (&mut entry).take(cap.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut std::io::sink())
+            .map_err(|e| format!("读取 ZIP 条目内容失败: {e}"))?;
+        if copied > cap {
+            return Err("ZIP 解压体积超出校验安全上限".to_owned());
+        }
+        total_unpacked = total_unpacked
+            .checked_add(copied)
+            .ok_or_else(|| "ZIP 解压体积计数溢出".to_owned())?;
+    }
+    Ok(())
+}
+
+fn validate_and_finalize_hyp3_part(
+    destination: &Path,
+    expected_size: Option<u64>,
+    identity: &DownloadIdentity,
+) -> Result<u64, String> {
+    let staged = part_path(destination);
+    let is_zip = destination
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip {
+        if let Err(err) = validate_zip_archive_contents(&staged) {
+            // A complete-length but CRC-damaged `.part` must not poison every
+            // future retry; the prior destination, if any, remains untouched.
+            let _ = fs::remove_file(&staged);
+            return Err(err);
+        }
+    }
+    let finalized =
+        finalize_part(destination, expected_size).map_err(|e| format!("安全落盘失败: {e}"))?;
+    // Bind only the promoted destination to the identity. If this best-effort
+    // sidecar write fails, future starts simply decline local reuse.
+    let _ = write_download_identity(destination, identity);
+    Ok(finalized)
+}
+
+fn download_identity_path(destination: &Path) -> PathBuf {
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hyp3-product");
+    destination.with_file_name(format!(".{file_name}.hyp3-identity.json"))
+}
+
+fn part_identity_path(destination: &Path) -> PathBuf {
+    let file_name = download_identity_path(destination)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("hyp3-product")
+        .to_owned();
+    destination.with_file_name(format!(".{file_name}.part"))
+}
+
+fn load_download_identity(destination: &Path) -> Option<DownloadIdentity> {
+    let raw = fs::read(download_identity_path(destination)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn load_part_identity(destination: &Path) -> Option<DownloadIdentity> {
+    let raw = fs::read(part_identity_path(destination)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_download_identity(destination: &Path, identity: &DownloadIdentity) -> Result<(), String> {
+    write_atomic_json(&download_identity_path(destination), identity)
+        .map_err(|err| err.context.unwrap_or(err.message_key))?;
+    Ok(())
+}
+
+fn write_part_identity(destination: &Path, identity: &DownloadIdentity) -> Result<(), String> {
+    write_atomic_json(&part_identity_path(destination), identity)
+        .map_err(|err| err.context.unwrap_or(err.message_key))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn external_download_request(
+    deployment: Hyp3Deployment,
+    job_id: &str,
+    filename: &str,
+    job_dir: &Path,
+    dest_path: &Path,
+    bytes_written: u64,
+    request_time: Option<String>,
+    started_at: Instant,
+) -> RecordExternalDownloadTaskRequest {
+    let elapsed_millis = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    RecordExternalDownloadTaskRequest {
+        dataset: "hyp3".to_owned(),
+        provider_label: "ASF HyP3".to_owned(),
+        item_id: format!(
+            "{}_{}_{}",
+            deployment.as_str(),
+            job_id,
+            sha256_hex8(filename)
+        ),
+        display_name: filename.to_owned(),
+        acquisition_datetime: request_time,
+        bbox: None,
+        output_root: job_dir.to_path_buf(),
+        saved_file_path: dest_path.to_path_buf(),
+        bytes_written,
+        elapsed_millis: elapsed_millis.max(1),
+    }
+}
+
+fn application_service_error_message(error: &ApplicationServiceError) -> String {
+    format!("SQLite 任务账本写入失败: {error}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_completed_download_unlocked(
     data_dir: &Path,
@@ -1833,25 +2249,42 @@ fn record_completed_download_unlocked(
     product_manifest: Option<Hyp3ProductManifest>,
 ) -> Result<(), ShellError> {
     let mut store = load_store_unlocked(data_dir)?;
-    if let Some(tracked) = store
+    let tracked = store
         .jobs
         .iter_mut()
         .find(|t| t.deployment == deployment && t.job.job_id == job_id)
-    {
-        tracked.local_downloads.insert(
-            filename.to_owned(),
-            Hyp3LocalDownloadRecord {
-                saved_path: saved_path.to_owned(),
-                bytes_written,
-                downloaded_at: now_rfc3339(),
-                task_id,
-                exists_on_disk: true,
-                product_manifest,
-            },
-        );
-        write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)?;
-    }
+        .ok_or_else(|| shell_err("HYP3_JOB_NOT_FOUND", "下载完成时本地任务记录已丢失"))?;
+    tracked.local_downloads.insert(
+        filename.to_owned(),
+        Hyp3LocalDownloadRecord {
+            saved_path: saved_path.to_owned(),
+            bytes_written,
+            downloaded_at: now_rfc3339(),
+            task_id,
+            exists_on_disk: true,
+            product_manifest,
+        },
+    );
+    write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)?;
     Ok(())
+}
+
+fn update_download_task_id_unlocked(
+    data_dir: &Path,
+    deployment: Hyp3Deployment,
+    job_id: &str,
+    filename: &str,
+    task_id: &str,
+) -> Result<(), ShellError> {
+    let mut store = load_store_unlocked(data_dir)?;
+    let record = store
+        .jobs
+        .iter_mut()
+        .find(|t| t.deployment == deployment && t.job.job_id == job_id)
+        .and_then(|tracked| tracked.local_downloads.get_mut(filename))
+        .ok_or_else(|| shell_err("HYP3_JOB_NOT_FOUND", "下载完成时本地任务记录已丢失"))?;
+    record.task_id = Some(task_id.to_owned());
+    write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1867,6 +2300,7 @@ fn run_s3_download_worker(
     filename: &str,
     job_dir: &Path,
     dest_path: &Path,
+    identity: &DownloadIdentity,
     initial_url: reqwest::Url,
     bucket_hint: Option<&str>,
     expected_size: Option<u64>,
@@ -1880,6 +2314,7 @@ fn run_s3_download_worker(
         &key,
         &cancel_flag,
         dest_path,
+        identity,
         initial_url,
         bucket_hint,
         expected_size,
@@ -1888,20 +2323,24 @@ fn run_s3_download_worker(
 
     match result {
         Ok(bytes_written) => {
+            let saved_str = dest_path.to_string_lossy().into_owned();
             let manifest = match inspect_hyp3_zip_manifest(dest_path, job_type) {
                 Ok(m) => m,
                 Err(msg) => {
-                    let _ = fs::remove_file(dest_path);
                     update_download_progress(&downloads_ref, &key, |p| {
                         p.status = "failed".to_owned();
                         p.speed_bps = 0;
-                        p.error = Some(msg.clone());
+                        p.file_saved = true;
+                        p.local_path = Some(saved_str);
+                        p.error = Some(msg);
                     });
                     return;
                 }
             };
-            let saved_str = dest_path.to_string_lossy().into_owned();
-            let record_res = {
+            let mut task_id = None;
+            let mut task_recorded = false;
+            let mut task_record_error = None;
+            let local_record_result = {
                 let _io = io_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1916,48 +2355,67 @@ fn run_s3_download_worker(
                     manifest,
                 )
             };
-            if let Err(err) = record_res {
-                update_download_progress(&downloads_ref, &key, |p| {
-                    p.status = "failed".to_owned();
-                    p.speed_bps = 0;
-                    p.error = err.context.clone();
-                });
-                return;
-            }
-            if let Some(rec) = recorder {
-                let elapsed_millis = started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let item_id = format!(
-                    "{}_{}_{}",
-                    deployment.as_str(),
+            if let Err(err) = local_record_result {
+                task_record_error = Some(err.context.unwrap_or(err.message_key));
+            } else if let Some(rec) = recorder {
+                let request = external_download_request(
+                    deployment,
                     job_id,
-                    sha256_hex8(filename)
-                );
-                rec(RecordExternalDownloadTaskRequest {
-                    dataset: "hyp3".to_owned(),
-                    provider_label: "ASF HyP3".to_owned(),
-                    item_id,
-                    display_name: filename.to_owned(),
-                    acquisition_datetime: request_time,
-                    bbox: None,
-                    output_root: job_dir.to_path_buf(),
-                    saved_file_path: dest_path.to_path_buf(),
+                    filename,
+                    job_dir,
+                    dest_path,
                     bytes_written,
-                    elapsed_millis: elapsed_millis.max(1),
-                });
+                    request_time,
+                    started_at,
+                );
+                match rec(request) {
+                    Ok(recorded) => {
+                        task_id = Some(recorded.task_id);
+                        task_recorded = true;
+                        let task_update_result = {
+                            let _io = io_lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            update_download_task_id_unlocked(
+                                data_dir,
+                                deployment,
+                                job_id,
+                                filename,
+                                task_id.as_deref().unwrap_or_default(),
+                            )
+                        };
+                        if let Err(err) = task_update_result {
+                            task_record_error = Some(err.context.unwrap_or(err.message_key));
+                        }
+                    }
+                    Err(err) => {
+                        task_record_error = Some(application_service_error_message(&err));
+                    }
+                }
             }
+            let status = if task_record_error.is_some() {
+                "completed_with_task_error"
+            } else {
+                "completed"
+            };
             update_download_progress(&downloads_ref, &key, |p| {
-                p.status = "completed".to_owned();
+                p.status = status.to_owned();
                 p.bytes_downloaded = bytes_written;
                 p.total_bytes = Some(bytes_written);
                 p.speed_bps = 0;
-                p.local_path = Some(saved_str.clone());
-                p.error = None;
+                p.local_path = Some(saved_str);
+                p.file_saved = true;
+                p.task_recorded = task_recorded;
+                p.task_id = task_id;
+                p.task_record_error = task_record_error.clone();
+                p.error = task_record_error;
             });
         }
         Err(S3DownloadWorkerErr::Cancelled) => {
             update_download_progress(&downloads_ref, &key, |p| {
                 p.status = "cancelled".to_owned();
                 p.speed_bps = 0;
+                p.file_saved = false;
                 p.error = None;
             });
         }
@@ -1965,6 +2423,7 @@ fn run_s3_download_worker(
             update_download_progress(&downloads_ref, &key, |p| {
                 p.status = "failed".to_owned();
                 p.speed_bps = 0;
+                p.file_saved = false;
                 p.error = Some(msg.clone());
             });
         }
@@ -1982,6 +2441,7 @@ fn execute_s3_download(
     key: &DownloadKey,
     cancel_flag: &Arc<AtomicBool>,
     dest_path: &Path,
+    identity: &DownloadIdentity,
     initial_url: reqwest::Url,
     bucket_hint: Option<&str>,
     expected_size: Option<u64>,
@@ -2004,22 +2464,28 @@ fn execute_s3_download(
     .map_err(|e| S3DownloadWorkerErr::Failed(format!("构建下载客户端失败: {e}")))?;
 
     let part_file_path = part_path(dest_path);
-    let mut existing_part_len = fs::metadata(&part_file_path)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let identity_matches = load_part_identity(dest_path).as_ref() == Some(identity);
+    let mut existing_part_len = if identity_matches {
+        fs::metadata(&part_file_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    write_part_identity(dest_path, identity).map_err(S3DownloadWorkerErr::Failed)?;
 
     if let Some(exp) = expected_size {
         if existing_part_len > exp {
             existing_part_len = 0;
         } else if existing_part_len == exp && exp > 0 {
-            return finalize_part(dest_path, expected_size)
-                .map_err(|e| S3DownloadWorkerErr::Failed(format!("完成文件落盘校验失败: {e}")));
+            return validate_and_finalize_hyp3_part(dest_path, expected_size, identity)
+                .map_err(S3DownloadWorkerErr::Failed);
         }
     }
 
-    let mut force_restart = false;
+    let mut force_restart = !identity_matches;
     for _attempt in 0..2 {
         let resume_from = if force_restart { 0 } else { existing_part_len };
         let resp = send_s3_get_following_allowlisted_redirects(
@@ -2039,8 +2505,8 @@ fn execute_s3_download(
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             if let Some(exp) = expected_size {
                 if resume_from == exp && exp > 0 {
-                    return finalize_part(dest_path, expected_size)
-                        .map_err(|e| S3DownloadWorkerErr::Failed(format!("校验落盘失败: {e}")));
+                    return validate_and_finalize_hyp3_part(dest_path, expected_size, identity)
+                        .map_err(S3DownloadWorkerErr::Failed);
                 }
             }
             if !force_restart && resume_from > 0 {
@@ -2171,8 +2637,8 @@ fn execute_s3_download(
             }
         }
 
-        let finalized_len = finalize_part(dest_path, final_expected)
-            .map_err(|e| S3DownloadWorkerErr::Failed(format!("安全落盘失败: {e}")))?;
+        let finalized_len = validate_and_finalize_hyp3_part(dest_path, final_expected, identity)
+            .map_err(S3DownloadWorkerErr::Failed)?;
         return Ok(finalized_len);
     }
 
@@ -2595,17 +3061,33 @@ fn resolve_remote_name_filter(
     if trimmed.is_empty() {
         return None;
     }
+    // Job UUID -> local-name entries are display aliases, never remote filters.
     aliases
         .iter()
-        .find(|(key, local)| !key.starts_with("eo-") && local.as_str() == trimmed)
+        .find(|(key, local)| key.starts_with("eo-") && local.as_str() == trimmed)
         .map(|(key, _)| key.clone())
-        .or_else(|| {
-            aliases
-                .iter()
-                .find(|(key, local)| key.starts_with("eo-") && local.as_str() == trimmed)
-                .map(|(key, _)| key.clone())
-        })
         .or_else(|| Some(trimmed.to_owned()))
+}
+
+fn tracked_job_matches_name_filter(
+    tracked: &Hyp3TrackedJob,
+    requested: &str,
+    remote_name: &str,
+    aliases: &BTreeMap<String, String>,
+) -> bool {
+    let requested = requested.trim();
+    tracked
+        .local_project_name
+        .as_deref()
+        .is_some_and(|name| name.trim() == requested)
+        || tracked
+            .job
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim() == requested || name.trim() == remote_name)
+        || aliases
+            .get(&tracked.job.job_id)
+            .is_some_and(|name| name.trim() == requested)
 }
 
 fn trim_alias_map(map: &mut BTreeMap<String, String>, max_entries: usize) {
@@ -2811,6 +3293,427 @@ pub(crate) fn strip_single_root_component(rel: &Path) -> PathBuf {
     comps.into_iter().collect()
 }
 
+struct PlannedWorkspaceEntry {
+    index: usize,
+    relative_path: PathBuf,
+    size: u64,
+    crc32: u32,
+}
+
+struct PlannedWorkspaceArchive {
+    stem: String,
+    zip_path: PathBuf,
+    entries: Vec<PlannedWorkspaceEntry>,
+    has_conncomp: bool,
+}
+
+fn ensure_no_symlink_components(root: &Path, path: &Path) -> Result<(), ShellError> {
+    if !path.starts_with(root) {
+        return Err(shell_err("HYP3_UNSAFE_PATH", "目标路径超出受管目录边界"));
+    }
+    let mut current = root.to_path_buf();
+    for component in path
+        .strip_prefix(root)
+        .unwrap_or(Path::new(""))
+        .components()
+    {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(shell_err(
+                    "HYP3_SYMLINK_BLOCKED",
+                    "受管目录路径包含符号链接，已阻止写入",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(shell_err(
+                    "HYP3_UNSAFE_PATH",
+                    &format!("无法检查受管目录路径: {err}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_workspace_location(workspace: &Path) -> Result<(), ShellError> {
+    match fs::symlink_metadata(workspace) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(shell_err(
+                "HYP3_SYMLINK_BLOCKED",
+                "MintPy 工作区根目录不能是符号链接",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(shell_err(
+                "HYP3_WORKSPACE_CREATE_FAILED",
+                "MintPy 工作区路径已存在且不是目录",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(shell_err(
+                "HYP3_WORKSPACE_CREATE_FAILED",
+                &format!("无法检查 MintPy 工作区路径: {err}"),
+            ));
+        }
+    }
+    ensure_no_symlink_components(workspace, &workspace.join("interferograms"))?;
+    ensure_no_symlink_components(workspace, &workspace.join("aligned"))?;
+    for name in [
+        "smallbaselineApp.cfg",
+        "prepare_hyp3_for_mintpy.py",
+        "bperp_file.txt",
+        "plot_baseline_network.py",
+        "run_mintpy.sh",
+        "run_mintpy.ps1",
+    ] {
+        ensure_no_symlink_components(workspace, &workspace.join(name))?;
+    }
+    Ok(())
+}
+
+fn plan_workspace_archive(
+    archive: &mut zip::ZipArchive<File>,
+    stem: String,
+    zip_path: PathBuf,
+    total_entries: &mut usize,
+    total_unpacked_bytes: &mut u64,
+) -> Result<PlannedWorkspaceArchive, ShellError> {
+    if archive.len() > MAX_ZIP_ENTRIES_PER_ARCHIVE {
+        return Err(shell_err(
+            "HYP3_ZIP_TOO_MANY_ENTRIES",
+            "单个压缩包内文件数量超出安全上限",
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut has_conncomp = false;
+    let mut has_metadata = false;
+    let mut has_unwrapped = false;
+    let mut has_coherence = false;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目失败: {e}")))?;
+        if entry.encrypted() {
+            return Err(shell_err(
+                "HYP3_ZIP_ENCRYPTED",
+                "拒绝解包受密码保护的 ZIP 文件",
+            ));
+        }
+        let entry_name = entry
+            .name()
+            .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目名失败: {e}")))?;
+        let rel = safe_enclosed_zip_relpath(entry_name.as_ref())?;
+        if is_zip_entry_symlink(&entry) {
+            return Err(shell_err(
+                "HYP3_SYMLINK_BLOCKED",
+                "检测到压缩包包含符号链接条目，已拒绝解包",
+            ));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        *total_entries = total_entries
+            .checked_add(1)
+            .ok_or_else(|| shell_err("HYP3_ZIP_TOO_MANY_ENTRIES", "工作区文件计数溢出"))?;
+        if *total_entries > MAX_TOTAL_WORKSPACE_ENTRIES {
+            return Err(shell_err(
+                "HYP3_ZIP_TOO_MANY_ENTRIES",
+                "工作区总解包文件数超出安全上限",
+            ));
+        }
+        let stripped = strip_single_root_component(&rel);
+        if stripped.as_os_str().is_empty() || !seen_paths.insert(stripped.clone()) {
+            return Err(shell_err(
+                "HYP3_ZIP_SLIP_BLOCKED",
+                "压缩包包含重复或非法的解包目标路径",
+            ));
+        }
+        let remaining = MAX_TOTAL_UNPACKED_BYTES.saturating_sub(*total_unpacked_bytes);
+        if entry.size() > remaining.min(MAX_SINGLE_UNPACKED_FILE_BYTES) {
+            return Err(shell_err(
+                "HYP3_ZIP_BOMB_BLOCKED",
+                "解压体积超出安全预算限制，已终止解包",
+            ));
+        }
+        *total_unpacked_bytes = total_unpacked_bytes
+            .checked_add(entry.size())
+            .ok_or_else(|| shell_err("HYP3_ZIP_BOMB_BLOCKED", "解压体积计数溢出"))?;
+        let lower = stripped.to_string_lossy().to_ascii_lowercase();
+        has_conncomp |= lower.ends_with("_conncomp.tif");
+        has_unwrapped |= lower.ends_with("_unw_phase.tif");
+        has_coherence |= lower.ends_with("_corr.tif");
+        has_metadata |= lower.ends_with(".txt") && !lower.ends_with("readme.md.txt");
+        entries.push(PlannedWorkspaceEntry {
+            index: idx,
+            relative_path: stripped,
+            size: entry.size(),
+            crc32: entry.crc32(),
+        });
+    }
+    if !has_unwrapped || !has_coherence || !has_metadata {
+        return Err(shell_err(
+            "HYP3_MINTPY_PRODUCT_INCOMPLETE",
+            "HyP3 产物缺少 MintPy 所需的解缠相位、相干性或 colocated 元数据 txt 文件",
+        ));
+    }
+    Ok(PlannedWorkspaceArchive {
+        stem,
+        zip_path,
+        entries,
+        has_conncomp,
+    })
+}
+
+fn pair_directory_complete(
+    pair_dir: &Path,
+    interferograms_dir: &Path,
+    plan: &PlannedWorkspaceArchive,
+) -> Result<bool, ShellError> {
+    match fs::symlink_metadata(pair_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(shell_err(
+                "HYP3_SYMLINK_BLOCKED",
+                "干涉对目录不能是符号链接",
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                "干涉对目标已存在且不是目录",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("无法检查干涉对目录: {err}"),
+            ));
+        }
+    }
+    if !dir_contains_tif_files(pair_dir) {
+        return Ok(false);
+    }
+    for entry in &plan.entries {
+        let path = pair_dir.join(&entry.relative_path);
+        ensure_no_symlink_components(interferograms_dir, &path)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.len() != entry.size {
+            return Ok(false);
+        }
+        let file = File::open(&path).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("读取已有解包文件失败: {e}"),
+            )
+        })?;
+        let mut hasher = crc32fast::Hasher::new();
+        let mut limited = file.take(entry.size.saturating_add(1));
+        let mut buffer = vec![0u8; DOWNLOAD_CHUNK_BYTES];
+        loop {
+            let read = limited.read(&mut buffer).map_err(|e| {
+                shell_err(
+                    "HYP3_WORKSPACE_UNPACK_FAILED",
+                    &format!("校验已有解包文件失败: {e}"),
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if hasher.finalize() != entry.crc32 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn extract_planned_archive(
+    plan: &PlannedWorkspaceArchive,
+    stage_dir: &Path,
+) -> Result<(), ShellError> {
+    let file = File::open(&plan.zip_path)
+        .map_err(|e| shell_err("HYP3_ZIP_OPEN", &format!("打开压缩包失败: {e}")))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("压缩包格式无效: {e}")))?;
+    for planned in &plan.entries {
+        let mut entry = archive
+            .by_index(planned.index)
+            .map_err(|e| shell_err("HYP3_ZIP_CORRUPT", &format!("读取 ZIP 条目失败: {e}")))?;
+        let out_path = stage_dir.join(&planned.relative_path);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                shell_err(
+                    "HYP3_WORKSPACE_UNPACK_FAILED",
+                    &format!("创建解包父目录失败: {e}"),
+                )
+            })?;
+        }
+        let mut out_file = File::create(&out_path).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("写入解包文件失败: {e}"),
+            )
+        })?;
+        let mut limited = (&mut entry).take(planned.size.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out_file).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("解包数据写入失败: {e}"),
+            )
+        })?;
+        if copied != planned.size {
+            return Err(shell_err(
+                "HYP3_ZIP_BOMB_BLOCKED",
+                "解压数据与 ZIP 条目声明大小不一致",
+            ));
+        }
+        out_file.sync_all().map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("刷盘解包文件失败: {e}"),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn install_staged_pair(stage_dir: &Path, pair_dir: &Path) -> Result<(), ShellError> {
+    let backup_dir = pair_dir.with_file_name(format!(
+        ".{}.backup-{}-{}",
+        pair_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("pair"),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+    ));
+    let had_previous = pair_dir.exists();
+    if had_previous {
+        fs::rename(pair_dir, &backup_dir).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("暂存旧干涉对失败: {e}"),
+            )
+        })?;
+    }
+    if let Err(err) = fs::rename(stage_dir, pair_dir) {
+        if had_previous {
+            let _ = fs::rename(&backup_dir, pair_dir);
+        }
+        return Err(shell_err(
+            "HYP3_WORKSPACE_UNPACK_FAILED",
+            &format!("安装完整干涉对失败: {err}"),
+        ));
+    }
+    if had_previous {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
+    Ok(())
+}
+
+fn collect_mintpy_metadata_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), ShellError> {
+    for entry in fs::read_dir(dir).map_err(|e| {
+        shell_err(
+            "HYP3_WORKSPACE_UNPACK_FAILED",
+            &format!("读取干涉对元数据目录失败: {e}"),
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("读取干涉对元数据条目失败: {e}"),
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            shell_err(
+                "HYP3_SYMLINK_BLOCKED",
+                &format!("无法检查元数据 sidecar: {e}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(shell_err("HYP3_SYMLINK_BLOCKED", "元数据目录包含符号链接"));
+        }
+        if meta.is_dir() {
+            collect_mintpy_metadata_files(&path, files)?;
+        } else if meta.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn stage_mintpy_metadata_sidecars(
+    pair_dir: &Path,
+    aligned_pair_dir: &Path,
+    workspace_root: &Path,
+) -> Result<(), ShellError> {
+    ensure_no_symlink_components(workspace_root, aligned_pair_dir)?;
+    fs::create_dir_all(aligned_pair_dir).map_err(|e| {
+        shell_err(
+            "HYP3_WORKSPACE_UNPACK_FAILED",
+            &format!("创建 aligned 元数据目录失败: {e}"),
+        )
+    })?;
+    let mut files = Vec::new();
+    collect_mintpy_metadata_files(pair_dir, &mut files)?;
+    let mut copied = 0usize;
+    let mut copied_names = HashSet::new();
+    for path in files {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".txt") || lower.ends_with("readme.md.txt") {
+            continue;
+        }
+        if !copied_names.insert(name.to_owned()) {
+            return Err(shell_err(
+                "HYP3_MINTPY_DUPLICATE_METADATA",
+                "干涉对包含重名元数据 txt sidecar，无法安全 colocate",
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|e| {
+            shell_err(
+                "HYP3_WORKSPACE_UNPACK_FAILED",
+                &format!("读取元数据 sidecar 失败: {e}"),
+            )
+        })?;
+        if bytes.len() as u64 > MAX_INSPECT_TXT_BYTES {
+            return Err(shell_err(
+                "HYP3_ZIP_ENTRY_TOO_LARGE",
+                "元数据 sidecar 超出读取安全上限",
+            ));
+        }
+        write_text_file_checked(
+            &aligned_pair_dir.join(name),
+            workspace_root,
+            &String::from_utf8_lossy(&bytes),
+        )?;
+        copied += 1;
+    }
+    if copied == 0 {
+        return Err(shell_err(
+            "HYP3_MINTPY_PRODUCT_INCOMPLETE",
+            "干涉对缺少可 colocate 的元数据 txt sidecar",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn dir_contains_tif_files(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
@@ -2981,8 +3884,19 @@ fn build_mintpy_cfg_text(
     use_gacos: bool,
     coh_thresh: f64,
     ref_lalo: Option<&str>,
+    has_conncomp: bool,
 ) -> String {
     let tropo_method = if use_gacos { "gacos" } else { "pyaps" };
+    let unwrap_method = if has_conncomp {
+        "bridging+phase_closure"
+    } else {
+        "no"
+    };
+    let conncomp_line = if has_conncomp {
+        "mintpy.load.connCompFile      = ./aligned/*/*_conncomp_clip.tif"
+    } else {
+        "# mintpy.load.connCompFile omitted: no connected-components layers were supplied"
+    };
     let ref_line = match ref_lalo {
         Some(lalo) => format!("mintpy.reference.lalo             = {lalo}"),
         None => "mintpy.reference.lalo             = auto".to_owned(),
@@ -2993,17 +3907,17 @@ mintpy.load.processor         = hyp3
 ##-------- Geotiff inputs (generated by prepare_hyp3_for_mintpy.py)
 mintpy.load.unwFile           = ./aligned/*/*_unw_phase_clip.tif
 mintpy.load.corFile           = ./aligned/*/*_corr_clip.tif
-mintpy.load.connCompFile      = ./aligned/*/*_conncomp_clip.tif
 mintpy.load.demFile           = ./aligned/*/*_dem_clip.tif
 mintpy.load.incAngleFile      = ./aligned/*/*_lv_theta_clip.tif
 mintpy.load.azAngleFile       = ./aligned/*/*_lv_phi_clip.tif
 mintpy.load.waterMaskFile     = ./aligned/*/*_water_mask_clip.tif
+{conncomp_line}
 ##-------- Network & Phase Unwrapping Quality
 mintpy.network.coherenceBased = yes
 mintpy.network.minCoherence   = {coh_thresh:.2}
 mintpy.network.keepMinSpanTree = yes
 mintpy.networkInversion.weightFunc = var
-mintpy.unwrapError.method     = bridging+phase_closure
+mintpy.unwrapError.method     = {unwrap_method}
 ##-------- Reference & Tropospheric Delay
 {ref_line}
 mintpy.troposphericDelay.method = {tropo_method}
@@ -3026,6 +3940,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 from pathlib import Path
 import numpy as np
 from osgeo import gdal
@@ -3096,6 +4011,15 @@ def main() -> None:
     for d in pair_dirs:
         out_dir = args.aligned_dir / d.name
         out_dir.mkdir(parents=True, exist_ok=True)
+        # MintPy's HyP3 loader reads the colocated metadata sidecar for each
+        # aligned interferogram, not only from the original unpacked directory.
+        for txt in sorted(d.rglob("*.txt")):
+            if txt.name.lower().endswith("readme.md.txt"):
+                continue
+            out_txt = out_dir / txt.name
+            tmp_txt = out_txt.with_name(out_txt.name + ".tmp")
+            shutil.copyfile(txt, tmp_txt)
+            tmp_txt.replace(out_txt)
         for tif in sorted(d.rglob("*.tif")):
             if not any(tif.name.endswith(sfx) for sfx in LAYER_SUFFIXES):
                 continue
@@ -3137,7 +4061,7 @@ pub(crate) fn build_workspace_plot_script_text(batch_slug: &str) -> String {
 """
 Top-journal InSAR Spatiotemporal Baseline Network Script (EOStage Workspace: {batch_slug})
 - Defaults to ./bperp_file.txt inside this materialized workspace
-- Supports GAMMA 9-column bperp_file and SARscape/ENVI Time-Position Plot txt
+- Supports whitespace-delimited 9-column baseline and time-position text
 - Exports 300 dpi PNG + editable vector PDF (FontType 42)
 """
 
@@ -3169,7 +4093,7 @@ LINE = "#d4dce0"
 DROPPED = "#b8c2c8"
 CMAP_COHERENCE = LinearSegmentedColormap.from_list("pfs_coherence", ["#d89b72", "#e8d29c", "#8bc4b5", "#24847e", "#10475c"])
 
-PFS_STYLE = {{
+PLOT_STYLE = {{
     "font.family": "sans-serif",
     "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
     "mathtext.fontset": "dejavusans",
@@ -3313,7 +4237,7 @@ def main() -> None:
     net = load_baseline_network(args.input, name=args.label1, coh_file=args.coh_file)
     use_coh = args.color_by == "coherence" and net.edge_coh is not None
     norm_coh = Normalize(vmin=0.2, vmax=0.95) if use_coh else None
-    with plt.rc_context(PFS_STYLE):
+    with plt.rc_context(PLOT_STYLE):
         fig = plt.figure(figsize=(145 * MM, 94 * MM), facecolor="white")
         right_edge = 0.845 if use_coh else 0.955
         ax = fig.add_axes([0.115, 0.20, right_edge - 0.115, 0.56])
@@ -3336,13 +4260,37 @@ if __name__ == "__main__":
     )
 }
 
-pub(crate) fn write_text_file_checked(path: &Path, content: &str) -> Result<(), ShellError> {
-    fs::write(path, content.as_bytes()).map_err(|e| {
+pub(crate) fn write_text_file_checked(
+    path: &Path,
+    workspace_root: &Path,
+    content: &str,
+) -> Result<(), ShellError> {
+    ensure_no_symlink_components(workspace_root, path)?;
+    let mut file = open_part_for_transfer(path, FilePreparation::Restart).map_err(|e| {
         shell_err(
             "HYP3_WORKSPACE_WRITE_FAILED",
-            &format!("写入工作区脚本或配置失败: {e}"),
+            &format!("打开工作区暂存文件失败: {e}"),
         )
-    })
+    })?;
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(part_path(path));
+        return Err(shell_err(
+            "HYP3_WORKSPACE_WRITE_FAILED",
+            &format!("写入工作区暂存文件失败: {e}"),
+        ));
+    }
+    drop(file);
+    finalize_part(path, Some(content.len() as u64)).map_err(|e| {
+        shell_err(
+            "HYP3_WORKSPACE_WRITE_FAILED",
+            &format!("原子替换工作区文件失败: {e}"),
+        )
+    })?;
+    Ok(())
 }
 
 pub(crate) fn now_rfc3339() -> String {
@@ -3412,6 +4360,39 @@ mod tests {
             writer.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    fn spawn_download_server(
+        payload: Vec<u8>,
+        connections: usize,
+        delay: Duration,
+    ) -> (String, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..connections {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(headers.as_bytes()).unwrap();
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+            }
+            connections
+        });
+        (format!("http://{addr}/product.zip"), handle)
     }
 
     struct TempDirGuard(PathBuf);
@@ -3640,12 +4621,31 @@ mod tests {
         fs::create_dir_all(&job_dir).unwrap();
         let dest = job_dir.join("product.zip");
         fs::write(part_path(&dest), &payload[..split_at]).unwrap();
+        let identity = DownloadIdentity::from_job_file(
+            Hyp3Deployment::Basic,
+            "job-resume",
+            &Hyp3JobFile {
+                filename: "product.zip".to_owned(),
+                size: Some(payload_len),
+                url: url.clone(),
+                s3: None,
+            },
+        );
+        write_part_identity(&dest, &identity).unwrap();
 
         let recorded_tasks = Arc::new(Mutex::new(Vec::<RecordExternalDownloadTaskRequest>::new()));
         let rec_clone = recorded_tasks.clone();
         let recorder: ExternalTaskRecorder = Arc::new(move |req| {
+            let output_root = req.output_root.clone();
             rec_clone.lock().unwrap().push(req);
+            Ok(RecordedExternalDownloadTask {
+                task_id: "task-hyp3-test".to_owned(),
+                revision: 1,
+                output_root,
+                already_recorded: false,
+            })
         });
+        let recorder_for_reuse = recorder.clone();
 
         let start = state
             .start_file_download(
@@ -3691,6 +4691,7 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].dataset, "hyp3");
         assert_eq!(recs[0].bytes_written, payload_len);
+        drop(recs);
 
         let snap_done = state.get_state(&dir.0).unwrap();
         let manifest = snap_done.jobs[0].local_downloads["product.zip"]
@@ -3710,11 +4711,15 @@ mod tests {
                 "product.zip",
                 None,
                 ProxyPolicy::Direct,
-                None,
+                Some(recorder_for_reuse),
             )
             .unwrap();
         assert!(second.already_downloaded);
+        assert!(second.file_saved);
+        assert!(second.task_recorded);
+        assert_eq!(second.task_id.as_deref(), Some("task-hyp3-test"));
         assert_eq!(second.progress.bytes_downloaded, payload_len);
+        assert_eq!(recorded_tasks.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -3737,11 +4742,13 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = Vec::new();
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                     break;
                 }
+                headers.push(line.trim().to_owned());
             }
             let hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -3750,6 +4757,7 @@ mod tests {
             stream.write_all(hdr.as_bytes()).unwrap();
             stream.write_all(&server_body).unwrap();
             stream.flush().unwrap();
+            headers
         });
 
         let state = Hyp3RuntimeState::new();
@@ -3791,7 +4799,10 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(fs::read(&dest).unwrap(), body);
-        server.join().unwrap();
+        let headers = server.join().unwrap();
+        assert!(headers
+            .iter()
+            .all(|header| !header.to_ascii_lowercase().starts_with("range:")));
 
         let snap_done = state.get_state(&dir.0).unwrap();
         let manifest = snap_done.jobs[0].local_downloads["product.zip"]
@@ -3913,11 +4924,12 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         };
         server.join().unwrap();
-        assert!(failed.error.unwrap_or_default().contains("ZIP"));
-        assert!(!out_dir
-            .join("test-job_job-corr")
-            .join("product.zip")
-            .exists());
+        assert!(failed.error.clone().unwrap_or_default().contains("ZIP"));
+        let unexpected_dest = out_dir.join("test-job_job-corr").join("product.zip");
+        assert!(
+            !unexpected_dest.exists(),
+            "corrupt download was promoted: progress={failed:?}, dest={unexpected_dest:?}"
+        );
         assert!(state.get_state(&dir.0).unwrap().jobs[0]
             .local_downloads
             .is_empty());
@@ -3976,6 +4988,428 @@ mod tests {
         );
         assert_eq!(tracked_list.len(), 1);
         assert_eq!(tracked_list[0].job.job_id, "local-keep");
+    }
+
+    #[test]
+    fn crc_damaged_zip_preserves_previous_valid_destination() {
+        let dir = TempDirGuard::new("crc-preserve");
+        let out_dir = dir.0.join("downloads");
+        let valid = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW_DATA"),
+            ("pair/pair_corr.tif", b"COR_DATA"),
+        ]);
+        let mut damaged = valid.clone();
+        let payload_offset = damaged
+            .windows(b"UNW_DATA".len())
+            .position(|window| window == b"UNW_DATA")
+            .unwrap();
+        damaged[payload_offset] ^= 0x01;
+        let (url, server) = spawn_download_server(damaged.clone(), 1, Duration::ZERO);
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-crc",
+            &url,
+            Some(damaged.len() as u64),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let job_dir = out_dir.join("test-job_job-crc");
+        fs::create_dir_all(&job_dir).unwrap();
+        let dest = job_dir.join("product.zip");
+        fs::write(&dest, &valid).unwrap();
+
+        state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-crc",
+                "product.zip",
+                Some(out_dir.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if snap
+                .active_downloads
+                .iter()
+                .any(|progress| progress.job_id == "job-crc" && progress.status == "failed")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "CRC validation timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), valid);
+        assert!(
+            !part_path(&dest).exists(),
+            "corrupt staged bytes must not poison retries"
+        );
+        assert!(
+            !download_identity_path(&dest).exists(),
+            "failed replacement must not bind the prior destination to the new identity"
+        );
+        assert!(state.get_state(&dir.0).unwrap().jobs[0]
+            .local_downloads
+            .is_empty());
+    }
+
+    #[test]
+    fn sqlite_recorder_failure_is_explicit_after_file_is_saved() {
+        let dir = TempDirGuard::new("ledger-failure");
+        let out_dir = dir.0.join("downloads");
+        let payload = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let (url, server) = spawn_download_server(payload.clone(), 1, Duration::ZERO);
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-ledger",
+            &url,
+            Some(payload.len() as u64),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let recorder: ExternalTaskRecorder =
+            Arc::new(|_| Err(ApplicationServiceError::StoreNotReady));
+        state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-ledger",
+                "product.zip",
+                Some(out_dir.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                Some(recorder),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let progress = loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if let Some(progress) = snap
+                .active_downloads
+                .iter()
+                .find(|progress| progress.job_id == "job-ledger")
+                .filter(|progress| progress.status != "downloading")
+            {
+                break progress.clone();
+            }
+            assert!(Instant::now() < deadline, "ledger failure timed out");
+            thread::sleep(Duration::from_millis(20));
+        };
+        server.join().unwrap();
+        assert_eq!(progress.status, "completed_with_task_error");
+        assert!(progress.file_saved);
+        assert!(!progress.task_recorded);
+        assert!(progress.task_id.is_none());
+        assert!(progress
+            .task_record_error
+            .as_deref()
+            .is_some_and(|error| error.contains("SQLite")));
+        assert!(out_dir
+            .join("test-job_job-ledg")
+            .join("product.zip")
+            .is_file());
+
+        // Local reuse must still backfill the JSON record when SQLite backfill
+        // fails, while reporting the ledger failure explicitly.
+        let mut store = load_store_unlocked(&dir.0).unwrap();
+        store.jobs[0].local_downloads.clear();
+        write_atomic_json(&dir.0.join(HYP3_JOBS_FILENAME), &store).unwrap();
+        let failing_recorder: ExternalTaskRecorder =
+            Arc::new(|_| Err(ApplicationServiceError::StoreNotReady));
+        let reused = state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-ledger",
+                "product.zip",
+                Some(out_dir.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                Some(failing_recorder),
+            )
+            .unwrap();
+        assert!(reused.already_downloaded);
+        assert!(reused.file_saved);
+        assert!(!reused.task_recorded);
+        assert!(reused.task_record_error.is_some());
+        assert!(state.get_state(&dir.0).unwrap().jobs[0]
+            .local_downloads
+            .contains_key("product.zip"));
+    }
+
+    #[test]
+    fn pruned_in_flight_job_reports_file_saved_without_silent_success() {
+        let dir = TempDirGuard::new("pruned-job");
+        let out_dir = dir.0.join("downloads");
+        let payload = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let payload_len = payload.len() as u64;
+        let (url, server) = spawn_download_server(payload, 1, Duration::from_millis(200));
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-pruned",
+            &url,
+            Some(payload_len),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-pruned",
+                "product.zip",
+                Some(out_dir.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        let mut store = load_store_unlocked(&dir.0).unwrap();
+        store.jobs.clear();
+        write_atomic_json(&dir.0.join(HYP3_JOBS_FILENAME), &store).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let progress = loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if let Some(progress) = snap
+                .active_downloads
+                .iter()
+                .find(|progress| progress.job_id == "job-pruned")
+                .filter(|progress| progress.status != "downloading")
+            {
+                break progress.clone();
+            }
+            assert!(Instant::now() < deadline, "pruned-job download timed out");
+            thread::sleep(Duration::from_millis(20));
+        };
+        server.join().unwrap();
+        assert_eq!(progress.status, "completed_with_task_error");
+        assert!(progress.file_saved);
+        assert!(!progress.task_recorded);
+        assert!(progress
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("记录已丢失")));
+    }
+
+    #[test]
+    fn parallel_download_leases_are_scoped_to_canonical_destination() {
+        let dir = TempDirGuard::new("parallel-lease");
+        let out_one = dir.0.join("one");
+        let out_two = dir.0.join("two");
+        let payload = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let (url, server) = spawn_download_server(payload.clone(), 2, Duration::from_millis(250));
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-parallel",
+            &url,
+            Some(payload.len() as u64),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let first = state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-parallel",
+                "product.zip",
+                Some(out_one.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        let duplicate = state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-parallel",
+                "product.zip",
+                Some(out_one.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            first.progress.destination_path,
+            duplicate.progress.destination_path
+        );
+        assert_eq!(duplicate.progress.status, "downloading");
+        let other_dir = state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-parallel",
+                "product.zip",
+                Some(out_two.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        assert_ne!(
+            first.progress.destination_path,
+            other_dir.progress.destination_path
+        );
+        let snapshot = state.get_state(&dir.0).unwrap();
+        assert_eq!(snapshot.active_downloads.len(), 2);
+        assert_eq!(
+            snapshot
+                .active_downloads
+                .iter()
+                .filter_map(|progress| progress.destination_path.as_deref())
+                .collect::<HashSet<_>>()
+                .len(),
+            2
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if snap
+                .active_downloads
+                .iter()
+                .filter(|progress| progress.job_id == "job-parallel")
+                .all(|progress| progress.status == "completed")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "parallel downloads timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+        server.join().unwrap();
+        let final_snapshot = state.get_state(&dir.0).unwrap();
+        assert!(
+            out_one
+                .join("test-job_job-para")
+                .join("product.zip")
+                .is_file(),
+            "first destination missing: {:?}",
+            final_snapshot.active_downloads
+        );
+        assert!(
+            out_two
+                .join("test-job_job-para")
+                .join("product.zip")
+                .is_file(),
+            "second destination missing: {:?}",
+            final_snapshot.active_downloads
+        );
+    }
+
+    #[test]
+    fn validate_only_uses_default_anonymization_and_unknown_options_have_no_side_effects() {
+        let dir = TempDirGuard::new("validate-privacy");
+        let state = Hyp3RuntimeState::new();
+        let private_name = "private-project-name";
+        let jobs = vec![Hyp3NewJobRequest::InsarIsceBurst {
+            name: Some(private_name.to_owned()),
+            job_parameters: insar_provider::hyp3::InsarIsceBurstJobParameters {
+                granules: [
+                    "S1_136231_IW2_20200604T022312_VV_7C85-BURST".to_owned(),
+                    "S1_136231_IW2_20200616T022313_VV_5D11-BURST".to_owned(),
+                ],
+                looks: "20x4".to_owned(),
+                apply_water_mask: false,
+            },
+        }];
+        let outbound = state
+            .validation_outbound_jobs(&dir.0, Hyp3Deployment::Basic, &jobs)
+            .unwrap();
+        let remote_name = hyp3_job_request_name(&outbound[0]).unwrap();
+        assert!(remote_name.starts_with("eo-"));
+        assert!(!remote_name.contains(private_name));
+        assert!(!fs::read_dir(&dir.0).unwrap().any(|entry| entry.is_ok()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let rejected = serde_json::from_value::<Vec<Hyp3NewJobRequest>>(serde_json::json!([{
+            "job_type": "INSAR_ISCE_BURST",
+            "job_parameters": {
+                "granules": [
+                    "S1_136231_IW2_20200604T022312_VV_7C85-BURST",
+                    "S1_136231_IW2_20200616T022313_VV_5D11-BURST"
+                ],
+                "crop": [1, 2, 3, 4]
+            }
+        }]));
+        assert!(rejected.is_err());
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == ErrorKind::WouldBlock
+        ));
+        assert!(!fs::read_dir(&dir.0).unwrap().any(|entry| entry.is_ok()));
+    }
+
+    #[test]
+    fn batch_name_filter_uses_remote_alias_and_matches_local_rows() {
+        let dir = TempDirGuard::new("batch-filter");
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-uuid",
+            "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/job-uuid/product.zip",
+            Some(100),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let mut store = load_store_unlocked(&dir.0).unwrap();
+        store.jobs[0].job.name = Some("eo-alias".to_owned());
+        store.jobs[0].local_project_name = Some("private-batch".to_owned());
+        store
+            .job_name_aliases
+            .insert("job-uuid".to_owned(), "private-batch".to_owned());
+        store
+            .job_name_aliases
+            .insert("eo-alias".to_owned(), "private-batch".to_owned());
+        write_atomic_json(&dir.0.join(HYP3_JOBS_FILENAME), &store).unwrap();
+        assert_eq!(
+            resolve_remote_name_filter("private-batch", &store.job_name_aliases).as_deref(),
+            Some("eo-alias")
+        );
+        assert!(tracked_job_matches_name_filter(
+            &store.jobs[0],
+            "private-batch",
+            "eo-alias",
+            &store.job_name_aliases,
+        ));
+        let mut other = store.jobs[0].clone();
+        other.job.job_id = "other-job".to_owned();
+        other.job.name = Some("eo-other".to_owned());
+        other.local_project_name = Some("other-batch".to_owned());
+        assert!(!tracked_job_matches_name_filter(
+            &other,
+            "private-batch",
+            "eo-alias",
+            &store.job_name_aliases,
+        ));
+    }
+
+    #[test]
+    fn mintpy_cfg_selects_unwrap_mode_from_conncomp_and_plot_text_is_generic() {
+        let with_conncomp = build_mintpy_cfg_text("batch", false, 0.4, None, true);
+        assert!(with_conncomp.contains("mintpy.unwrapError.method     = bridging+phase_closure"));
+        assert!(with_conncomp
+            .lines()
+            .any(|line| { line.trim_start().starts_with("mintpy.load.connCompFile") }));
+        let without_conncomp = build_mintpy_cfg_text("batch", false, 0.4, None, false);
+        assert!(without_conncomp.contains("mintpy.unwrapError.method     = no"));
+        assert!(!without_conncomp
+            .lines()
+            .any(|line| { line.trim_start().starts_with("mintpy.load.connCompFile") }));
+        let plot = build_workspace_plot_script_text("batch");
+        assert!(plot.contains("whitespace-delimited 9-column baseline"));
+        assert!(plot.contains("PLOT_STYLE"));
     }
 
     #[test]
@@ -4130,6 +5564,14 @@ mod tests {
         assert!(empty.baselines.is_empty());
         assert!(empty.unresolved_ids.is_empty());
 
+        let too_many = (0..=MAX_CMR_BASELINE_GRANULES)
+            .map(|idx| format!("G_{idx}"))
+            .collect::<Vec<_>>();
+        let cap_err = state
+            .resolve_baselines(&too_many, None, ProxyPolicy::Direct)
+            .unwrap_err();
+        assert_eq!(cap_err.code, "HYP3_BASELINE_TOO_MANY_GRANULES");
+
         let sample_a = OrbitStateVectorSample {
             granule_id: "G_A".to_owned(),
             acquisition_datetime: Some("2026-10-31T10:11:21Z".to_owned()),
@@ -4171,6 +5613,15 @@ mod tests {
         assert_eq!(res.reference_granule_id, "G_A");
         assert_eq!(res.baselines["G_A"].bperp_m, 0.0);
         assert!((res.baselines["G_B"].bperp_m - (-61.24)).abs() <= 1.5);
+
+        let ref_err = state
+            .resolve_baselines(
+                &["G_A".to_owned(), "G_B".to_owned()],
+                Some("G_MISSING"),
+                ProxyPolicy::Direct,
+            )
+            .unwrap_err();
+        assert_eq!(ref_err.code, "HYP3_BASELINE_REFERENCE_NOT_FOUND");
     }
 
     #[test]
@@ -4305,8 +5756,49 @@ Baseline: -61.24\n";
         let cfg_raw = fs::read_to_string(&result.cfg_path).unwrap();
         assert!(cfg_raw.contains("mintpy.troposphericDelay.method = gacos"));
         assert!(cfg_raw.contains("31.860000, 117.280000"));
+        assert!(cfg_raw.contains("mintpy.unwrapError.method     = no"));
+        assert!(!cfg_raw
+            .lines()
+            .any(|line| { line.trim_start().starts_with("mintpy.load.connCompFile") }));
+        let aligned_txt = ws_dir.join("aligned/product/pair.txt");
+        assert!(
+            aligned_txt.is_file(),
+            "metadata sidecar must be colocated with aligned TIFFs"
+        );
+        assert_eq!(
+            fs::read_to_string(&aligned_txt).unwrap(),
+            String::from_utf8_lossy(txt_body)
+        );
+        let prep_raw = fs::read_to_string(&result.prep_script_path).unwrap();
+        assert!(prep_raw.contains("shutil.copyfile(txt, tmp_txt)"));
+        assert!(prep_raw.contains("tmp_txt.replace(out_txt)"));
         let bperp_raw = fs::read_to_string(&result.bperp_file_path).unwrap();
         assert!(bperp_raw.contains("20261031 20261112"));
+
+        // A retry must repair an incomplete pair rather than skipping it merely
+        // because the first TIFF survived a prior interrupted extraction.
+        let pair_dir = ws_dir.join("interferograms/product");
+        fs::remove_file(pair_dir.join("pair_corr.tif")).unwrap();
+        fs::write(pair_dir.join("pair_unw_phase.tif"), b"PARTIAL").unwrap();
+        let retry = state
+            .prepare_mintpy_workspace(
+                &dir.0,
+                &Hyp3PrepareMintpyWorkspaceRequest {
+                    deployment: Hyp3Deployment::Basic,
+                    batch_name: "test-job".to_owned(),
+                    workspace_dir: Some(ws_dir.to_string_lossy().into_owned()),
+                    use_gacos: true,
+                    coherence_threshold: Some(0.42),
+                    reference_lalo: Some("31.86, 117.28".to_owned()),
+                },
+            )
+            .unwrap();
+        assert_eq!(retry.unpacked_pair_count, 1);
+        assert_eq!(
+            fs::read(pair_dir.join("pair_unw_phase.tif")).unwrap(),
+            b"UNW"
+        );
+        assert_eq!(fs::read(pair_dir.join("pair_corr.tif")).unwrap(), b"COR");
 
         // Arbitrary un-recorded workspace_dir is rejected by open_output_dir allowlist
         let unrecorded = dir.0.join("not_recorded");
@@ -4342,6 +5834,10 @@ Baseline: -61.24\n";
             .unwrap_err();
         assert_eq!(slip_err.code, "HYP3_ZIP_SLIP_BLOCKED");
         assert!(!dir.0.join("evil.txt").exists());
+        assert!(
+            !ws_slip.exists(),
+            "archive preflight must precede workspace writes"
+        );
 
         // Absolute ZIP entry path rejection check
         let abs_zip = build_synthetic_hyp3_zip(&[("/abs/evil.txt", b"pwned")]);
@@ -4360,6 +5856,30 @@ Baseline: -61.24\n";
             )
             .unwrap_err();
         assert_eq!(abs_err.code, "HYP3_ZIP_SLIP_BLOCKED");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.0.join("outside-workspace");
+            fs::create_dir_all(&outside).unwrap();
+            let symlink_ws = dir.0.join("symlink-workspace");
+            fs::create_dir_all(&symlink_ws).unwrap();
+            std::os::unix::fs::symlink(&outside, symlink_ws.join("interferograms")).unwrap();
+            let symlink_err = state
+                .prepare_mintpy_workspace(
+                    &dir.0,
+                    &Hyp3PrepareMintpyWorkspaceRequest {
+                        deployment: Hyp3Deployment::Basic,
+                        batch_name: "test-job".to_owned(),
+                        workspace_dir: Some(symlink_ws.to_string_lossy().into_owned()),
+                        use_gacos: false,
+                        coherence_threshold: None,
+                        reference_lalo: None,
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(symlink_err.code, "HYP3_SYMLINK_BLOCKED");
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
 
         let inspect_abs_err = state
             .inspect_local_product(&dir.0, Hyp3Deployment::Basic, "job-ws-1", "product.zip")

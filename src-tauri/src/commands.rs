@@ -17,23 +17,23 @@ use insar_application_service::{
     ApplicationCatalogSearchAndFreezeRequest, ApplicationClearRegionAoiRequest,
     ApplicationNetworkSettings, ApplicationSarBackgroundCountRequest,
     ApplicationSarBackgroundCountResult, ApplicationSarSearchAndFreezeRequest,
-    ApplicationSetWorkingAoiRequest, ApplicationWorkbenchPageRequest, ApplicationWorkingAoi,
-    ArchiveDownloadTaskAck, BhoonidhiAssetSizeRequest, BhoonidhiAssetSizeResponse,
-    BhoonidhiDesktopSessionStatus, BurstAppendAssetTaskRequest, BurstCreateAssetTaskRequest,
-    BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest, CdseNetworkDiagnosticResult,
-    CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse, CdseSessionStatus,
-    CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest, DemTaskRequest,
-    DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest, GacosCreateImportTaskRequest,
-    GacosCreateResultTaskRequest, GacosResultImportRequest, GacosSupplyResultLinkRequest,
-    GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest, GeoBoundaryLevelsResult,
-    GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest, GeoBoundaryUnitsResult,
-    LandsatAssetDetailsRequest, LandsatAssetDetailsResponse, LandsatBrowseRequest,
-    LandsatBrowseResponse, LandsatCreateAssetTaskRequest, LandsatCreateBundleTaskRequest,
-    NisarAppendSubsetBatchTaskV2Request, NisarAppendSubsetContextV2,
-    NisarAppendSubsetContextV2Request, NisarConfirmSubsetBatchTaskV2Request,
-    NisarConfirmSubsetTaskV2Request, NisarCreateRemoteSubsetTaskRequest,
-    NisarCreateSubsetSuccessorTaskV2Request, NisarPreflightSubsetAppendV2,
-    NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
+    ApplicationServiceError, ApplicationSetWorkingAoiRequest, ApplicationWorkbenchPageRequest,
+    ApplicationWorkingAoi, ArchiveDownloadTaskAck, BhoonidhiAssetSizeRequest,
+    BhoonidhiAssetSizeResponse, BhoonidhiDesktopSessionStatus, BurstAppendAssetTaskRequest,
+    BurstCreateAssetTaskRequest, BurstCreateHistoricalAssetTaskRequest, CdseLoginRequest,
+    CdseNetworkDiagnosticResult, CdseNetworkMode, CdseQuicklookRequest, CdseQuicklookResponse,
+    CdseSessionStatus, CoreServiceSnapshot, DemConversionRequest, DemTaskPlan, DemTaskPlanRequest,
+    DemTaskRequest, DemTaskSettings, EffectiveCapabilityStatus, GacosConfirmRequest,
+    GacosCreateImportTaskRequest, GacosCreateResultTaskRequest, GacosResultImportRequest,
+    GacosSupplyResultLinkRequest, GeoBoundaryCountriesResult, GeoBoundaryLevelsRequest,
+    GeoBoundaryLevelsResult, GeoBoundaryResolveRequest, GeoBoundaryUnitsRequest,
+    GeoBoundaryUnitsResult, LandsatAssetDetailsRequest, LandsatAssetDetailsResponse,
+    LandsatBrowseRequest, LandsatBrowseResponse, LandsatCreateAssetTaskRequest,
+    LandsatCreateBundleTaskRequest, NisarAppendSubsetBatchTaskV2Request,
+    NisarAppendSubsetContextV2, NisarAppendSubsetContextV2Request,
+    NisarConfirmSubsetBatchTaskV2Request, NisarConfirmSubsetTaskV2Request,
+    NisarCreateRemoteSubsetTaskRequest, NisarCreateSubsetSuccessorTaskV2Request,
+    NisarPreflightSubsetAppendV2, NisarPreflightSubsetAppendV2Request, NisarPreflightSubsetBatchV2,
     NisarPreflightSubsetBatchV2Request, NisarPrepareSubsetBatchV2Request,
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
@@ -6061,11 +6061,15 @@ pub async fn hyp3_validate_jobs(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let proxy_policy = app
-            .state::<ApplicationServiceState>()
-            .ordinary_proxy_policy();
-        app.state::<crate::hyp3::Hyp3RuntimeState>()
-            .validate_jobs(deployment, &jobs, proxy_policy)
+        let svc = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let proxy_policy = svc.ordinary_proxy_policy();
+        app.state::<crate::hyp3::Hyp3RuntimeState>().validate_jobs(
+            &data_dir,
+            deployment,
+            &jobs,
+            proxy_policy,
+        )
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -6108,9 +6112,12 @@ pub async fn hyp3_sync_jobs(
         let proxy_policy = svc.ordinary_proxy_policy();
         let rec_app = app.clone();
         let recorder: crate::hyp3::ExternalTaskRecorder = std::sync::Arc::new(move |req| {
-            if let Some(app_svc) = rec_app.try_state::<ApplicationServiceState>() {
-                let _ = app_svc.record_external_download_task(&req);
-            }
+            let app_svc = rec_app.try_state::<ApplicationServiceState>().ok_or(
+                ApplicationServiceError::CapabilityUnavailable {
+                    capability: "hyp3_external_download_recorder",
+                },
+            )?;
+            app_svc.record_external_download_task(&req)
         });
         app.state::<crate::hyp3::Hyp3RuntimeState>().sync_jobs(
             &data_dir,
@@ -6140,9 +6147,12 @@ pub async fn hyp3_download_file(
         let proxy_policy = svc.ordinary_proxy_policy();
         let rec_app = app.clone();
         let recorder: crate::hyp3::ExternalTaskRecorder = std::sync::Arc::new(move |req| {
-            if let Some(app_svc) = rec_app.try_state::<ApplicationServiceState>() {
-                let _ = app_svc.record_external_download_task(&req);
-            }
+            let app_svc = rec_app.try_state::<ApplicationServiceState>().ok_or(
+                ApplicationServiceError::CapabilityUnavailable {
+                    capability: "hyp3_external_download_recorder",
+                },
+            )?;
+            app_svc.record_external_download_task(&req)
         });
         app.state::<crate::hyp3::Hyp3RuntimeState>()
             .start_file_download(

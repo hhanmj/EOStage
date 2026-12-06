@@ -80,6 +80,11 @@ pub enum Hyp3Error {
     UnsafeUrl(String),
     #[error("响应解析失败: {0}")]
     Decode(String),
+    #[error("HyP3 提交响应不完整: {detail}")]
+    IncompleteSubmission {
+        accepted_jobs: Vec<Hyp3JobRecord>,
+        detail: String,
+    },
 }
 
 impl Hyp3Error {
@@ -92,11 +97,25 @@ impl Hyp3Error {
             Self::Transport(_) => "HYP3_TRANSPORT",
             Self::UnsafeUrl(_) => "HYP3_UNSAFE_URL",
             Self::Decode(_) => "HYP3_DECODE",
+            Self::IncompleteSubmission { .. } => "HYP3_SUBMIT_INCOMPLETE",
         }
     }
 
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Unauthorized)
+    }
+
+    /// A dropped or malformed response can follow a successful paid submission.
+    /// Callers must reconcile these chunks instead of blindly submitting them again.
+    pub fn submission_may_have_been_accepted(&self) -> bool {
+        match self {
+            Self::Transport(_) | Self::Decode(_) | Self::IncompleteSubmission { .. } => true,
+            Self::ApiError { status, .. } => *status == 408 || *status == 429 || *status >= 500,
+            Self::Unauthorized
+            | Self::InvalidInput(_)
+            | Self::InsufficientCredits(_)
+            | Self::UnsafeUrl(_) => false,
+        }
     }
 }
 
@@ -385,6 +404,7 @@ impl Hyp3CostTable {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RtcGammaJobParameters {
     pub granules: [String; 1],
     #[serde(default = "default_rtc_resolution")]
@@ -410,6 +430,7 @@ pub struct RtcGammaJobParameters {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InsarGammaJobParameters {
     pub granules: [String; 2],
     #[serde(default = "default_insar_gamma_looks")]
@@ -433,6 +454,7 @@ pub struct InsarGammaJobParameters {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InsarIsceBurstJobParameters {
     pub granules: [String; 2],
     #[serde(default = "default_insar_gamma_looks")]
@@ -442,6 +464,7 @@ pub struct InsarIsceBurstJobParameters {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InsarIsceMultiBurstJobParameters {
     pub reference: Vec<String>,
     pub secondary: Vec<String>,
@@ -471,7 +494,7 @@ const fn default_phase_filter() -> f64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "job_type")]
+#[serde(tag = "job_type", deny_unknown_fields)]
 pub enum Hyp3NewJobRequest {
     #[serde(rename = "RTC_GAMMA")]
     RtcGamma {
@@ -569,11 +592,22 @@ pub struct Hyp3ListJobsResult {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Hyp3SubmitReconciliation {
+    pub chunk_index: usize,
+    pub from_index: usize,
+    pub job_count: usize,
+    pub remote_names: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Debug)]
 pub struct Hyp3SubmitChunkOutcome {
     pub submitted_jobs: Vec<Hyp3JobRecord>,
+    pub confirmed_job_ids: Vec<String>,
     pub partial_error: Option<Hyp3Error>,
     pub failed_from_index: Option<usize>,
+    pub reconciliation_chunks: Vec<Hyp3SubmitReconciliation>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1376,28 +1410,75 @@ impl Hyp3Client {
             Err(e) => {
                 return Hyp3SubmitChunkOutcome {
                     submitted_jobs: Vec::new(),
+                    confirmed_job_ids: Vec::new(),
                     partial_error: Some(e),
                     failed_from_index: Some(0),
+                    reconciliation_chunks: Vec::new(),
                 };
             }
         };
         let mut submitted_jobs = Vec::with_capacity(jobs.len());
         for (chunk_idx, chunk) in jobs.chunks(HYP3_MAX_JOBS_PER_SUBMIT).enumerate() {
+            let from_index = chunk_idx * HYP3_MAX_JOBS_PER_SUBMIT;
+            let remote_names = chunk
+                .iter()
+                .filter_map(|job| match job {
+                    Hyp3NewJobRequest::RtcGamma { name, .. }
+                    | Hyp3NewJobRequest::InsarGamma { name, .. }
+                    | Hyp3NewJobRequest::InsarIsceBurst { name, .. }
+                    | Hyp3NewJobRequest::InsarIsceMultiBurst { name, .. } => name.clone(),
+                })
+                .collect();
             match self.post_jobs_chunk(token, chunk, false) {
                 Ok(chunk_jobs) => submitted_jobs.extend(chunk_jobs),
                 Err(err) => {
+                    let mut reconciliation_chunks = Vec::new();
+                    if let Hyp3Error::IncompleteSubmission {
+                        accepted_jobs,
+                        detail,
+                    } = &err
+                    {
+                        submitted_jobs.extend(accepted_jobs.iter().cloned());
+                        reconciliation_chunks.push(Hyp3SubmitReconciliation {
+                            chunk_index: chunk_idx,
+                            from_index,
+                            job_count: chunk.len(),
+                            remote_names,
+                            reason: detail.clone(),
+                        });
+                    } else if err.submission_may_have_been_accepted() {
+                        reconciliation_chunks.push(Hyp3SubmitReconciliation {
+                            chunk_index: chunk_idx,
+                            from_index,
+                            job_count: chunk.len(),
+                            remote_names,
+                            reason: err.to_string(),
+                        });
+                    }
+                    let confirmed_job_ids = submitted_jobs
+                        .iter()
+                        .map(|job| job.job_id.clone())
+                        .collect();
                     return Hyp3SubmitChunkOutcome {
                         submitted_jobs,
+                        confirmed_job_ids,
                         partial_error: Some(err),
-                        failed_from_index: Some(chunk_idx * HYP3_MAX_JOBS_PER_SUBMIT),
+                        failed_from_index: Some(from_index),
+                        reconciliation_chunks,
                     };
                 }
             }
         }
+        let confirmed_job_ids = submitted_jobs
+            .iter()
+            .map(|job| job.job_id.clone())
+            .collect();
         Hyp3SubmitChunkOutcome {
             submitted_jobs,
+            confirmed_job_ids,
             partial_error: None,
             failed_from_index: None,
+            reconciliation_chunks: Vec::new(),
         }
     }
 
@@ -1428,6 +1509,16 @@ impl Hyp3Client {
         }
         let parsed: PostJobsResp =
             serde_json::from_value(body).map_err(|e| Hyp3Error::Decode(e.to_string()))?;
+        if parsed.jobs.len() != chunk.len() {
+            let received = parsed.jobs.len();
+            return Err(Hyp3Error::IncompleteSubmission {
+                accepted_jobs: parsed.jobs,
+                detail: format!(
+                    "expected {} job records, received {received}; reconcile by remote job name before retrying",
+                    chunk.len()
+                ),
+            });
+        }
         Ok(parsed.jobs)
     }
 
@@ -2244,6 +2335,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct ScriptedResponse {
         status: &'static str,
@@ -2525,7 +2617,16 @@ mod tests {
             "job_parameters": {"granules": ["a", "b"]},
             "files": []
         });
-        let chunk0_body = serde_json::json!({ "jobs": [job_json] }).to_string();
+        let chunk0_body = serde_json::json!({
+            "jobs": (0..HYP3_MAX_JOBS_PER_SUBMIT)
+                .map(|idx| {
+                    let mut job = job_json.clone();
+                    job["job_id"] = serde_json::json!(format!("job-{idx}"));
+                    job
+                })
+                .collect::<Vec<_>>()
+        })
+        .to_string();
         let (base, handle) = spawn_hyp3_stub(vec![
             ScriptedResponse {
                 status: "200 OK",
@@ -2577,7 +2678,14 @@ mod tests {
             });
         }
         let submit_outcome = client.submit_jobs("secret-bearer", &jobs);
-        assert_eq!(submit_outcome.submitted_jobs.len(), 1);
+        assert_eq!(
+            submit_outcome.submitted_jobs.len(),
+            HYP3_MAX_JOBS_PER_SUBMIT
+        );
+        assert_eq!(
+            submit_outcome.confirmed_job_ids.len(),
+            HYP3_MAX_JOBS_PER_SUBMIT
+        );
         assert_eq!(submit_outcome.failed_from_index, Some(200));
         assert!(matches!(
             submit_outcome.partial_error,
@@ -2846,6 +2954,131 @@ mod tests {
         assert!(res_guarded
             .unresolved_ids
             .contains(&"DIFFERENT_TRACK".to_owned()));
+    }
+
+    #[test]
+    fn unknown_job_parameters_are_rejected_before_http_or_disk_side_effects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let rejected = serde_json::from_value::<Hyp3NewJobRequest>(serde_json::json!({
+            "job_type": "INSAR_ISCE_BURST",
+            "name": "private-project",
+            "job_parameters": {
+                "granules": [
+                    "S1_136231_IW2_20200604T022312_VV_7C85-BURST",
+                    "S1_136231_IW2_20200616T022313_VV_5D11-BURST"
+                ],
+                "crop": [1, 2, 3, 4]
+            }
+        }));
+        assert!(
+            rejected.is_err(),
+            "unsupported crop must not be silently dropped"
+        );
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let untouched = std::env::temp_dir().join(format!(
+            "eostage-hyp3-unknown-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(
+            !untouched.exists(),
+            "rejection must not create output state"
+        );
+    }
+
+    #[test]
+    fn dropped_submit_response_requires_reconciliation_and_preserves_remote_names() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for chunk_idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("content-length:") {
+                        content_length = line
+                            .split_once(':')
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                if chunk_idx == 0 {
+                    let jobs = (0..HYP3_MAX_JOBS_PER_SUBMIT)
+                        .map(|idx| {
+                            serde_json::json!({
+                                "job_id": format!("accepted-{idx}"),
+                                "job_type": "INSAR_ISCE_BURST",
+                                "name": "eo-opaque-chunk",
+                                "status_code": "PENDING",
+                                "job_parameters": {},
+                                "files": []
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let response = serde_json::json!({"jobs": jobs}).to_string();
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    );
+                    stream.write_all(headers.as_bytes()).unwrap();
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                } else {
+                    // The paid request may have succeeded, but its response was dropped.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{\"jobs\":[",
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let client =
+            Hyp3Client::with_base_url_for_test(&format!("http://{addr}"), ProxyPolicy::Direct)
+                .unwrap();
+        let jobs = (0..=HYP3_MAX_JOBS_PER_SUBMIT)
+            .map(|idx| Hyp3NewJobRequest::InsarIsceBurst {
+                name: Some("eo-opaque-chunk".to_owned()),
+                job_parameters: InsarIsceBurstJobParameters {
+                    granules: [
+                        format!("S1_{:06}_IW2_20200604T022312_VV_7C85-BURST", 100000 + idx),
+                        format!("S1_{:06}_IW2_20200616T022313_VV_5D11-BURST", 100000 + idx),
+                    ],
+                    looks: "20x4".to_owned(),
+                    apply_water_mask: false,
+                },
+            })
+            .collect::<Vec<_>>();
+        let outcome = client.submit_jobs("secret-bearer", &jobs);
+        assert_eq!(outcome.submitted_jobs.len(), HYP3_MAX_JOBS_PER_SUBMIT);
+        assert_eq!(outcome.confirmed_job_ids.len(), HYP3_MAX_JOBS_PER_SUBMIT);
+        assert_eq!(outcome.failed_from_index, Some(HYP3_MAX_JOBS_PER_SUBMIT));
+        assert_eq!(outcome.reconciliation_chunks.len(), 1);
+        assert_eq!(outcome.reconciliation_chunks[0].chunk_index, 1);
+        assert_eq!(outcome.reconciliation_chunks[0].job_count, 1);
+        assert_eq!(
+            outcome.reconciliation_chunks[0].remote_names,
+            vec!["eo-opaque-chunk".to_owned()]
+        );
+        server.join().unwrap();
     }
 
     #[test]

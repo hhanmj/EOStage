@@ -1115,6 +1115,7 @@ dependencies = [
  "base64 0.22.1",
  "cfb",
  "chrono",
+ "crc32fast",
  "flate2",
  "insar-agent",
  "insar-agent-model",
