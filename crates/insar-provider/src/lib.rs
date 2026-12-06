@@ -8,6 +8,7 @@ pub mod gacos_artifact;
 pub mod gacos_delivery;
 pub mod gdacs;
 pub mod geoboundaries;
+pub mod hyp3;
 pub mod network_proxy;
 pub mod open_eo_catalog;
 pub mod orbit_download;

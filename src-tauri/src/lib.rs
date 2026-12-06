@@ -14,6 +14,7 @@ pub mod external_gis_bridge;
 mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
+mod hyp3;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -2082,9 +2083,11 @@ fn run_desktop_with_application_service(
     ui_smoke_state: ui_smoke::UiSmokeState,
 ) -> tauri::Result<()> {
     let agent_state = agent::AgentHostState::new(state.agent_application());
+    let hyp3_state = hyp3::Hyp3RuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
+        .manage(hyp3_state)
         .manage(commands::SavedWindowBounds::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
@@ -2293,6 +2296,12 @@ fn run_desktop_with_application_service(
                         .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
                     {
                         let _ = worker.shutdown();
+                    }
+                    if let Some(hyp3_state) = window
+                        .app_handle()
+                        .try_state::<hyp3::Hyp3RuntimeState>()
+                    {
+                        hyp3_state.cancel_all_downloads();
                     }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
@@ -2626,6 +2635,18 @@ fn run_desktop_with_application_service(
             commands::eostage_usage_list,
             commands::desktop_onboarding_state_get,
             commands::desktop_onboarding_state_set,
+            commands::hyp3_get_state,
+            commands::hyp3_save_prefs,
+            commands::hyp3_refresh_account_and_costs,
+            commands::hyp3_validate_jobs,
+            commands::hyp3_submit_jobs,
+            commands::hyp3_sync_jobs,
+            commands::hyp3_download_file,
+            commands::hyp3_cancel_download,
+            commands::hyp3_open_output_dir,
+            commands::hyp3_resolve_baselines,
+            commands::hyp3_inspect_local_product,
+            commands::hyp3_prepare_mintpy_workspace,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
             commands::shell_diagnostics_get_state,

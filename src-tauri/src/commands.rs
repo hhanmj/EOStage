@@ -1972,8 +1972,19 @@ pub async fn credential_update_field(
     value: String,
 ) -> Result<DesktopCredentialEditAcknowledgement, ShellError> {
     validate_application_window(&window)?;
+    let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
         insar_download::update_desktop_credential_field(field, value).map_err(credential_error)?;
+        if matches!(
+            field,
+            insar_download::DesktopCredentialField::EarthdataUsername
+                | insar_download::DesktopCredentialField::EarthdataPassword
+                | insar_download::DesktopCredentialField::EarthdataToken
+        ) {
+            if let Some(hyp3) = app.try_state::<crate::hyp3::Hyp3RuntimeState>() {
+                hyp3.invalidate_token_cache();
+            }
+        }
         Ok(DesktopCredentialEditAcknowledgement { ok: true })
     })
     .await
@@ -2134,6 +2145,12 @@ pub fn credential_save_earthdata_token(
     validate_application_window(&window)?;
     store_desktop_earthdata_token(&token).map_err(credential_error)?;
     state.earthdata_credentials_changed();
+    if let Some(hyp3) = window
+        .app_handle()
+        .try_state::<crate::hyp3::Hyp3RuntimeState>()
+    {
+        hyp3.invalidate_token_cache();
+    }
     Ok(credential_mutation(false))
 }
 
@@ -2147,6 +2164,12 @@ pub fn credential_save_earthdata_login(
     validate_application_window(&window)?;
     store_desktop_earthdata_login(&username, &password).map_err(credential_error)?;
     state.earthdata_credentials_changed();
+    if let Some(hyp3) = window
+        .app_handle()
+        .try_state::<crate::hyp3::Hyp3RuntimeState>()
+    {
+        hyp3.invalidate_token_cache();
+    }
     Ok(credential_mutation(false))
 }
 
@@ -2158,6 +2181,12 @@ pub fn credential_clear_earthdata(
     validate_application_window(&window)?;
     let removed = clear_desktop_earthdata().map_err(credential_error)?;
     state.earthdata_credentials_changed();
+    if let Some(hyp3) = window
+        .app_handle()
+        .try_state::<crate::hyp3::Hyp3RuntimeState>()
+    {
+        hyp3.invalidate_token_cache();
+    }
     Ok(credential_mutation(removed))
 }
 
@@ -5967,6 +5996,253 @@ pub async fn application_experiment_project_remove_item(
         app.state::<ApplicationServiceState>()
             .experiment_project_remove_item(&item_id)
             .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_get_state(
+    window: tauri::WebviewWindow,
+) -> Result<crate::hyp3::Hyp3StateSnapshot, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .get_state(&data_dir)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_save_prefs(
+    window: tauri::WebviewWindow,
+    prefs: crate::hyp3::Hyp3Prefs,
+) -> Result<crate::hyp3::Hyp3Prefs, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .save_prefs(&data_dir, prefs)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_refresh_account_and_costs(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+) -> Result<crate::hyp3::Hyp3AccountAndCosts, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let proxy_policy = app
+            .state::<ApplicationServiceState>()
+            .ordinary_proxy_policy();
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .refresh_account_and_costs(deployment, proxy_policy)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_validate_jobs(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    jobs: Vec<insar_provider::hyp3::Hyp3NewJobRequest>,
+) -> Result<crate::hyp3::Hyp3ValidateResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let proxy_policy = app
+            .state::<ApplicationServiceState>()
+            .ordinary_proxy_policy();
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .validate_jobs(deployment, &jobs, proxy_policy)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_submit_jobs(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    jobs: Vec<insar_provider::hyp3::Hyp3NewJobRequest>,
+) -> Result<crate::hyp3::Hyp3SubmitResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let svc = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let proxy_policy = svc.ordinary_proxy_policy();
+        app.state::<crate::hyp3::Hyp3RuntimeState>().submit_jobs(
+            &data_dir,
+            deployment,
+            &jobs,
+            proxy_policy,
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_sync_jobs(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    name_filter: Option<String>,
+) -> Result<crate::hyp3::Hyp3SyncResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let svc = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let proxy_policy = svc.ordinary_proxy_policy();
+        let rec_app = app.clone();
+        let recorder: crate::hyp3::ExternalTaskRecorder = std::sync::Arc::new(move |req| {
+            if let Some(app_svc) = rec_app.try_state::<ApplicationServiceState>() {
+                let _ = app_svc.record_external_download_task(&req);
+            }
+        });
+        app.state::<crate::hyp3::Hyp3RuntimeState>().sync_jobs(
+            &data_dir,
+            deployment,
+            name_filter,
+            proxy_policy,
+            Some(recorder),
+        )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_download_file(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    job_id: String,
+    filename: String,
+    output_dir_override: Option<String>,
+) -> Result<crate::hyp3::Hyp3DownloadStartResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let svc = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&svc);
+        let proxy_policy = svc.ordinary_proxy_policy();
+        let rec_app = app.clone();
+        let recorder: crate::hyp3::ExternalTaskRecorder = std::sync::Arc::new(move |req| {
+            if let Some(app_svc) = rec_app.try_state::<ApplicationServiceState>() {
+                let _ = app_svc.record_external_download_task(&req);
+            }
+        });
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .start_file_download(
+                &data_dir,
+                deployment,
+                &job_id,
+                &filename,
+                output_dir_override,
+                proxy_policy,
+                Some(recorder),
+            )
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_cancel_download(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    job_id: String,
+    filename: String,
+) -> Result<bool, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .cancel_file_download(deployment, &job_id, &filename)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_open_output_dir(
+    window: tauri::WebviewWindow,
+    request: crate::hyp3::Hyp3OpenDirRequest,
+) -> Result<crate::hyp3::Hyp3OpenDirResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .open_output_dir(&data_dir, &request)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_resolve_baselines(
+    window: tauri::WebviewWindow,
+    granule_ids: Vec<String>,
+    reference_granule_id: Option<String>,
+) -> Result<insar_provider::hyp3::Hyp3BaselineStackResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let proxy_policy = app
+            .state::<ApplicationServiceState>()
+            .ordinary_proxy_policy();
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .resolve_baselines(&granule_ids, reference_granule_id.as_deref(), proxy_policy)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_inspect_local_product(
+    window: tauri::WebviewWindow,
+    deployment: insar_provider::hyp3::Hyp3Deployment,
+    job_id: String,
+    filename: String,
+) -> Result<crate::hyp3::Hyp3LocalProductDetails, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .inspect_local_product(&data_dir, deployment, &job_id, &filename)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn hyp3_prepare_mintpy_workspace(
+    window: tauri::WebviewWindow,
+    request: crate::hyp3::Hyp3PrepareMintpyWorkspaceRequest,
+) -> Result<crate::hyp3::Hyp3MintpyWorkspaceResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let data_dir =
+            crate::application::resolve_app_data_dir(&app.state::<ApplicationServiceState>());
+        app.state::<crate::hyp3::Hyp3RuntimeState>()
+            .prepare_mintpy_workspace(&data_dir, &request)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -10139,6 +10415,193 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_experiment_project_export(
                 window.clone(),
                 arg_export_dir,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_get_state" => match tauri::async_runtime::block_on(hyp3_get_state(window.clone())) {
+            Ok(val) => serde_json::to_value(val)
+                .map_err(|e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()})),
+            Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+            )),
+        },
+        "hyp3_save_prefs" => {
+            let arg_prefs: crate::hyp3::Hyp3Prefs = extract_cdp_arg(args, "prefs", "prefs")?;
+            match tauri::async_runtime::block_on(hyp3_save_prefs(window.clone(), arg_prefs)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_refresh_account_and_costs" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            match tauri::async_runtime::block_on(hyp3_refresh_account_and_costs(
+                window.clone(),
+                arg_dep,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_validate_jobs" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_jobs: Vec<insar_provider::hyp3::Hyp3NewJobRequest> =
+                extract_cdp_arg(args, "jobs", "jobs")?;
+            match tauri::async_runtime::block_on(hyp3_validate_jobs(
+                window.clone(),
+                arg_dep,
+                arg_jobs,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_submit_jobs" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_jobs: Vec<insar_provider::hyp3::Hyp3NewJobRequest> =
+                extract_cdp_arg(args, "jobs", "jobs")?;
+            match tauri::async_runtime::block_on(hyp3_submit_jobs(
+                window.clone(),
+                arg_dep,
+                arg_jobs,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_sync_jobs" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_name: Option<String> = extract_cdp_arg(args, "name_filter", "nameFilter")?;
+            match tauri::async_runtime::block_on(hyp3_sync_jobs(window.clone(), arg_dep, arg_name))
+            {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_download_file" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_job_id: String = extract_cdp_arg(args, "job_id", "jobId")?;
+            let arg_filename: String = extract_cdp_arg(args, "filename", "filename")?;
+            let arg_dir: Option<String> =
+                extract_cdp_arg(args, "output_dir_override", "outputDirOverride")?;
+            match tauri::async_runtime::block_on(hyp3_download_file(
+                window.clone(),
+                arg_dep,
+                arg_job_id,
+                arg_filename,
+                arg_dir,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_cancel_download" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_job_id: String = extract_cdp_arg(args, "job_id", "jobId")?;
+            let arg_filename: String = extract_cdp_arg(args, "filename", "filename")?;
+            match tauri::async_runtime::block_on(hyp3_cancel_download(
+                window.clone(),
+                arg_dep,
+                arg_job_id,
+                arg_filename,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_open_output_dir" => {
+            let arg_req: crate::hyp3::Hyp3OpenDirRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(hyp3_open_output_dir(window.clone(), arg_req)) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_resolve_baselines" => {
+            let arg_ids: Vec<String> = extract_cdp_arg(args, "granule_ids", "granuleIds")?;
+            let arg_ref: Option<String> =
+                extract_cdp_arg(args, "reference_granule_id", "referenceGranuleId")?;
+            match tauri::async_runtime::block_on(hyp3_resolve_baselines(
+                window.clone(),
+                arg_ids,
+                arg_ref,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_inspect_local_product" => {
+            let arg_dep: insar_provider::hyp3::Hyp3Deployment =
+                extract_cdp_arg(args, "deployment", "deployment")?;
+            let arg_job_id: String = extract_cdp_arg(args, "job_id", "jobId")?;
+            let arg_filename: String = extract_cdp_arg(args, "filename", "filename")?;
+            match tauri::async_runtime::block_on(hyp3_inspect_local_product(
+                window.clone(),
+                arg_dep,
+                arg_job_id,
+                arg_filename,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "hyp3_prepare_mintpy_workspace" => {
+            let arg_req: crate::hyp3::Hyp3PrepareMintpyWorkspaceRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(hyp3_prepare_mintpy_workspace(
+                window.clone(),
+                arg_req,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
