@@ -13,6 +13,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_REL = "scripts/check_public_hygiene.py"
+FORBIDDEN_TRACKED_PATHS = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".agents",
+    ".agent",
+    ".superpowers",
+    "memories",
+    "docs/agent-handoff.md",
+    "docs/development-standard.md",
+)
 
 MIN_PEM_PRIVATE_KEY_BODY_CHARS = 60
 
@@ -354,6 +364,14 @@ def main() -> int:
 
     errors: list[str] = []
     files = tracked_files()
+    for rel in files:
+        if any(
+            rel == forbidden or rel.startswith(forbidden + "/")
+            for forbidden in FORBIDDEN_TRACKED_PATHS
+        ):
+            errors.append(
+                f"{rel}: local agent governance files must never be tracked in the public repository"
+            )
     text_scanned = 0
     binary_skipped = 0
     oversized_skipped: list[str] = []
