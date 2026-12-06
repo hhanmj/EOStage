@@ -4168,7 +4168,7 @@ fn build_mintpy_launcher_scripts(tropo_method: Hyp3MintpyTropoMethod) -> (String
         "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 prepare_hyp3_for_mintpy.py --tropo-method {tropo_method}{target_srs_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython3 plot_baseline_network.py --input ./bperp_file.txt --color-by coherence --coh-file ./coherenceSpatialAvg.txt -o ./out_baseline_network\n"
     );
     let run_ps1_text = format!(
-        "$ErrorActionPreference = 'Stop'\nSet-Location -Path $PSScriptRoot\npython prepare_hyp3_for_mintpy.py --tropo-method {tropo_method}{target_srs_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\n"
+        "$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath $PSScriptRoot\npython prepare_hyp3_for_mintpy.py --tropo-method {tropo_method}{target_srs_arg}\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nsmallbaselineApp.py smallbaselineApp.cfg\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
     );
     (run_sh_text, run_ps1_text)
 }
@@ -4187,6 +4187,8 @@ from __future__ import annotations
 
 import argparse
 from importlib import metadata
+import json
+import math
 import re
 import shutil
 from pathlib import Path
@@ -4207,12 +4209,26 @@ LAYER_SUFFIXES = (
 )
 
 
-def parse_version(value: str) -> tuple[int, int, int] | None:
-    match = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", value)
+def parse_version(value: str) -> tuple[int, int, int, int] | None:
+    match = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", value)
     if not match:
         return None
-    major, minor, patch = match.groups()
-    return int(major), int(minor or 0), int(patch or 0)
+    major, minor, patch, suffix = match.groups()
+    suffix = suffix.lower()
+    recognized_suffix = re.match(
+        r"^[._-]?(?:a|b|c|rc|alpha|beta|pre|preview|dev|post)\d*", suffix
+    )
+    if suffix and not recognized_suffix and not suffix.startswith("+"):
+        return None
+    is_prerelease = bool(
+        re.match(r"^[._-]?(?:a|b|c|rc|alpha|beta|pre|preview|dev)\d*", suffix)
+    )
+    return int(major), int(minor or 0), int(patch or 0), 0 if is_prerelease else 1
+
+
+def version_satisfies(installed: tuple[int, int, int, int], minimum: tuple[int, int, int]) -> bool:
+    release = installed[:3]
+    return release > minimum or (release == minimum and installed[3] >= 1)
 
 
 def require_distribution_version(distribution: str, minimum: tuple[int, int, int]) -> None:
@@ -4227,7 +4243,7 @@ def require_distribution_version(distribution: str, minimum: tuple[int, int, int
         raise SystemExit(
             f"Cannot parse the installed {distribution} version. Reinstall {distribution} >= {'.'.join(map(str, minimum))}."
         )
-    if parsed < minimum:
+    if not version_satisfies(parsed, minimum):
         raise SystemExit(
             f"{distribution} {installed} is too old. Install {distribution} >= {'.'.join(map(str, minimum))}."
         )
@@ -4244,6 +4260,17 @@ def validate_cdsapirc() -> None:
     if "api/v2" in text.lower() or re.search(r"(?im)^\s*UID\s*:", text):
         raise SystemExit(
             "~/.cdsapirc uses a legacy CDS configuration. Replace the api/v2 URL and colon-prefixed UID key with the current CDS API format; no credential values are shown."
+        )
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        entries[name.strip().lower()] = value.strip().strip("\"'")
+    if not entries.get("url") or not entries.get("key"):
+        raise SystemExit(
+            "~/.cdsapirc must contain non-empty url and key entries. Update the file with the current CDS API format; no credential values are shown."
         )
 
 
@@ -4323,6 +4350,12 @@ def preflight_check(tropo_method: str, input_dir: Path) -> None:
         preflight_gacos(input_dir)
 
 
+def set_traditional_gis_axis_order(srs):
+    if hasattr(srs, "SetAxisMappingStrategy"):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
+
+
 def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
     records = []
     projection_refs = []
@@ -4334,6 +4367,7 @@ def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
         source_srs = osr.SpatialReference()
         if source_srs.ImportFromWkt(projection) != 0:
             raise RuntimeError(f"Missing or invalid SRS for {tif}")
+        set_traditional_gis_axis_order(source_srs)
         if not any(source_srs.IsSame(existing) for existing in projection_refs):
             projection_refs.append(source_srs)
         gt = ds.GetGeoTransform()
@@ -4345,10 +4379,12 @@ def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
         destination_srs = osr.SpatialReference()
         if destination_srs.SetFromUserInput(target_srs) != 0:
             raise RuntimeError(f"Invalid target SRS: {target_srs}")
+        set_traditional_gis_axis_order(destination_srs)
     elif len(projection_refs) > 1:
         print("Mixed SRS/UTM zones detected; using WGS84 (EPSG:4326) for the common grid.")
         destination_srs = osr.SpatialReference()
         destination_srs.ImportFromEPSG(4326)
+        set_traditional_gis_axis_order(destination_srs)
     else:
         destination_srs = None
 
@@ -4391,6 +4427,64 @@ def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
     return bounds, srs_wkt, x_res, y_res
 
 
+def aligned_tif_matches(
+    path: Path, target_srs: str, bounds: tuple[float, float, float, float], x_res: float, y_res: float
+) -> bool:
+    try:
+        ds = gdal.Open(str(path), gdal.GA_ReadOnly)
+    except (OSError, RuntimeError):
+        return False
+    if ds is None:
+        return False
+    output_srs = osr.SpatialReference()
+    expected_srs = osr.SpatialReference()
+    if output_srs.ImportFromWkt(ds.GetProjection()) != 0 or expected_srs.ImportFromWkt(target_srs) != 0:
+        return False
+    set_traditional_gis_axis_order(output_srs)
+    set_traditional_gis_axis_order(expected_srs)
+    if not output_srs.IsSame(expected_srs):
+        return False
+    gt = ds.GetGeoTransform()
+    width, height = ds.RasterXSize, ds.RasterYSize
+    corners = [
+        (gt[0] + col * gt[1] + row * gt[2], gt[3] + col * gt[4] + row * gt[5])
+        for col, row in ((0, 0), (width, 0), (0, height), (width, height))
+    ]
+    extent = (
+        min(point[0] for point in corners),
+        min(point[1] for point in corners),
+        max(point[0] for point in corners),
+        max(point[1] for point in corners),
+    )
+    tolerances = (
+        max(abs(x_res) * 0.51, 1e-8),
+        max(abs(y_res) * 0.51, 1e-8),
+        max(abs(x_res) * 0.51, 1e-8),
+        max(abs(y_res) * 0.51, 1e-8),
+    )
+    if not all(
+        math.isclose(actual, expected, rel_tol=1e-9, abs_tol=tolerance)
+        for actual, expected, tolerance in zip(extent, bounds, tolerances)
+    ):
+        return False
+    return math.isclose(abs(gt[1]), x_res, rel_tol=1e-9, abs_tol=1e-12) and math.isclose(
+        abs(gt[5]), y_res, rel_tol=1e-9, abs_tol=1e-12
+    )
+
+
+def load_alignment_signature(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def write_alignment_signature(path: Path, signature: dict) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(signature, sort_keys=True), encoding="utf-8")
+    temporary.replace(path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-dir", type=Path, default=Path("./interferograms"))
@@ -4415,8 +4509,17 @@ def main() -> None:
     if not corrs:
         raise SystemExit("No *_corr.tif found under ./interferograms.")
 
-    (xmin, ymin, xmax, ymax), srs_wkt, xres, yres = compute_common_bounds(corrs, args.target_srs)
+    common_bounds, srs_wkt, xres, yres = compute_common_bounds(corrs, args.target_srs)
+    xmin, ymin, xmax, ymax = common_bounds
     print(f"Common grid bounds: {xmin:.2f}, {ymin:.2f}, {xmax:.2f}, {ymax:.2f} (res={xres})")
+    signature_path = args.aligned_dir / ".alignment_signature.json"
+    alignment_signature = {
+        "target_srs": srs_wkt,
+        "common_bounds": list(common_bounds),
+        "x_res": xres,
+        "y_res": yres,
+    }
+    signature_matches = load_alignment_signature(signature_path) == alignment_signature
 
     coh_rows: list[str] = ["# date1    date2     mean_coherence"]
     for d in pair_dirs:
@@ -4435,7 +4538,12 @@ def main() -> None:
             if not any(tif.name.endswith(sfx) for sfx in LAYER_SUFFIXES):
                 continue
             out_tif = out_dir / tif.name.replace(".tif", "_clip.tif")
-            if not out_tif.exists():
+            can_reuse = signature_matches and aligned_tif_matches(
+                out_tif, srs_wkt, common_bounds, xres, yres
+            )
+            if not can_reuse:
+                if out_tif.exists():
+                    out_tif.unlink()
                 resample = "near" if ("conncomp" in tif.name or "water_mask" in tif.name) else "bilinear"
                 gdal.Warp(
                     str(out_tif),
@@ -4456,6 +4564,7 @@ def main() -> None:
                     if dates and valid.size > 0:
                         coh_rows.append(f"{dates[0]}  {dates[1]}  {float(np.mean(valid)):.4f}")
 
+    write_alignment_signature(signature_path, alignment_signature)
     args.coh_out.write_text("\n".join(coh_rows) + "\n", encoding="utf-8")
     print(f"Aligned products ready under {args.aligned_dir}; coherence table saved to {args.coh_out}")
 
@@ -6250,6 +6359,13 @@ mod tests {
         let (run_sh, run_ps1) = build_mintpy_launcher_scripts(legacy.resolved_tropo_method());
         assert!(run_sh.contains("--tropo-method gacos --target-srs EPSG:4326"));
         assert!(run_ps1.contains("--tropo-method gacos --target-srs EPSG:4326"));
+        assert!(run_ps1.contains("Set-Location -LiteralPath $PSScriptRoot"));
+        assert_eq!(
+            run_ps1
+                .matches("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }")
+                .count(),
+            3
+        );
 
         let explicit: Hyp3PrepareMintpyWorkspaceRequest = serde_json::from_str(
             r#"{"deployment":"basic","batch_name":"batch","use_gacos":true,"tropo_method":"opera"}"#,
@@ -6293,6 +6409,140 @@ mod tests {
         );
         assert_eq!(resolved, Hyp3MintpyUnwrapErrorMethod::BridgingPhaseClosure);
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn mintpy_generated_prep_script_has_axis_and_alignment_invalidation() {
+        let prep = build_mintpy_prep_script_text();
+        assert!(prep.contains("srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)"));
+        assert!(prep.contains("set_traditional_gis_axis_order(source_srs)"));
+        assert!(prep.contains("set_traditional_gis_axis_order(destination_srs)"));
+        assert!(prep.contains(".alignment_signature.json"));
+        assert!(prep.contains("can_reuse = signature_matches and aligned_tif_matches"));
+        assert!(prep.contains("output_srs.IsSame(expected_srs)"));
+    }
+
+    #[test]
+    fn mintpy_generated_prep_script_runtime_guards() {
+        let dir = TempDirGuard::new("mintpy-prep-runtime-guards");
+        let script_path = dir.0.join("prepare_hyp3_for_mintpy.py");
+        let runner_path = dir.0.join("runtime_guards.py");
+        fs::write(&script_path, build_mintpy_prep_script_text()).unwrap();
+        fs::write(
+            &runner_path,
+            r#"import importlib.util
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+numpy = types.ModuleType("numpy")
+sys.modules["numpy"] = numpy
+osgeo = types.ModuleType("osgeo")
+gdal = types.ModuleType("osgeo.gdal")
+gdal.GA_ReadOnly = 0
+gdal.UseExceptions = lambda: None
+osr = types.ModuleType("osgeo.osr")
+osr.OAMS_TRADITIONAL_GIS_ORDER = 2
+osgeo.gdal = gdal
+osgeo.osr = osr
+sys.modules["osgeo"] = osgeo
+sys.modules["osgeo.gdal"] = gdal
+sys.modules["osgeo.osr"] = osr
+
+spec = importlib.util.spec_from_file_location("mintpy_prep", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+assert module.parse_version("1.6.4rc1") < module.parse_version("1.6.4")
+assert module.parse_version("1.6.4a1") < module.parse_version("1.6.4")
+assert module.parse_version("1.6.4b1") < module.parse_version("1.6.4")
+assert module.parse_version("1.6.4.dev0") < module.parse_version("1.6.4")
+assert module.parse_version("1.6.4.post1") >= module.parse_version("1.6.4")
+assert module.parse_version("1.6.5rc1") >= module.parse_version("1.6.4")
+assert not module.version_satisfies(module.parse_version("1.6.4rc1"), (1, 6, 4))
+assert module.version_satisfies(module.parse_version("1.6.4.post1"), (1, 6, 4))
+assert module.version_satisfies(module.parse_version("1.6.5rc1"), (1, 6, 4))
+
+class FakeSrs:
+    def __init__(self):
+        self.wkt = ""
+        self.axis_strategy = None
+
+    def ImportFromWkt(self, wkt):
+        self.wkt = wkt
+        return 0
+
+    def IsSame(self, other):
+        return self.wkt == other.wkt
+
+    def SetAxisMappingStrategy(self, strategy):
+        self.axis_strategy = strategy
+
+module.osr.SpatialReference = FakeSrs
+axis_srs = FakeSrs()
+module.set_traditional_gis_axis_order(axis_srs)
+assert axis_srs.axis_strategy == module.osr.OAMS_TRADITIONAL_GIS_ORDER
+module.set_traditional_gis_axis_order(object())
+
+class FakeDataset:
+    def __init__(self, projection="EPSG:4326"):
+        self.projection = projection
+        self.RasterXSize = 10
+        self.RasterYSize = 10
+
+    def GetProjection(self):
+        return self.projection
+
+    def GetGeoTransform(self):
+        return (0.0, 1.0, 0.0, 10.0, 0.0, -1.0)
+
+fake_dataset = FakeDataset()
+module.gdal.Open = lambda path, mode: fake_dataset
+assert module.aligned_tif_matches(Path("aligned.tif"), "EPSG:4326", (0, 0, 10, 10), 1, 1)
+assert not module.aligned_tif_matches(Path("aligned.tif"), "EPSG:3857", (0, 0, 10, 10), 1, 1)
+assert not module.aligned_tif_matches(Path("aligned.tif"), "EPSG:4326", (0, 0, 11, 10), 1, 1)
+
+with tempfile.TemporaryDirectory() as home:
+    os.environ["HOME"] = home
+    config = Path(home) / ".cdsapirc"
+    sentinel = "".join(("never", "print", "this", "secret"))
+    config.write_text(f"url: https://example.invalid/api\nkey: {sentinel}\n", encoding="utf-8")
+    module.validate_cdsapirc()
+
+    def reject(text):
+        config.write_text(text, encoding="utf-8")
+        try:
+            module.validate_cdsapirc()
+        except SystemExit as error:
+            assert sentinel not in str(error)
+        else:
+            raise AssertionError("invalid .cdsapirc was accepted")
+
+    reject(f"url: https://example.invalid/api\nkey: {sentinel}\nuid: legacy-user\n")
+    reject("url: https://example.invalid/api\nkey: \"\"\n")
+    reject(f"key: {sentinel}\n")
+    reject("url: https://example.invalid/api\n")
+
+with tempfile.TemporaryDirectory() as temp_dir:
+    signature_path = Path(temp_dir) / ".alignment_signature.json"
+    signature = {"target_srs": "EPSG:4326", "common_bounds": [0, 0, 10, 10]}
+    module.write_alignment_signature(signature_path, signature)
+    assert module.load_alignment_signature(signature_path) == signature
+"#,
+        )
+        .unwrap();
+        let output = Command::new("python3")
+            .arg(&runner_path)
+            .arg(&script_path)
+            .output()
+            .expect("python3 must be available to validate generated MintPy runtime guards");
+        assert!(
+            output.status.success(),
+            "generated Python runtime guards failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
