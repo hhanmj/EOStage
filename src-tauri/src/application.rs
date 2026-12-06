@@ -1088,7 +1088,7 @@ fn read_tiff_f64_values(
         inline_slice,
     )?;
     let mut out = Vec::with_capacity(count as usize);
-    for chunk in raw.chunks_exact(8) {
+    for chunk in raw.as_chunks::<8>().0 {
         let value = endian.read_f64(chunk);
         if !value.is_finite() {
             return Err(
@@ -8023,8 +8023,8 @@ fn hex_to_oid20(hex: &str) -> Result<[u8; 20], String> {
         return Err(format!("GIT_WIRE_INVALID_OID_HEX: {trimmed}"));
     }
     let mut out = [0u8; 20];
-    for i in 0..20 {
-        out[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
             .map_err(|_| format!("GIT_WIRE_INVALID_OID_HEX: {trimmed}"))?;
     }
     Ok(out)

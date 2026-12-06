@@ -7,6 +7,7 @@ import {
   buildSceneRowMetaDisplay,
   buildSceneSummaryRows,
   catalogProductInfoText,
+  classifySceneCategory,
   formatSceneRowDisplayTitle,
 } from "./catalogProductInfo.ts";
 import type { SceneRow } from "./bridge.ts";
@@ -457,6 +458,13 @@ test("buildSceneFullCopyText keeps Source and Platform strictly English even whe
     { dataset: "event.usgs.earthquake.v1", expectedSource: "USGS Earthquake" },
     { dataset: "science.comet.licsar.v1", expectedSource: "COMET-LiCSAR" },
     { dataset: "science.usgs.declass.v1", expectedSource: "USGS Declass KeyHole" },
+    { dataset: "science.isro.eos04.mrs-l2b.v1", expectedSource: "EOS-04 MRS L2B ARD" },
+    { dataset: "science.isro.resourcesat.liss4.v1", expectedSource: "ResourceSat LISS-4" },
+    { dataset: "science.isro.irs1a.liss.v1", expectedSource: "IRS-1A LISS" },
+    { dataset: "science.isro.eos04.sm.v1", expectedSource: "EOS-04 Soil Moisture" },
+    { dataset: "science.opera.rtc-s1.v1", expectedSource: "NASA OPERA RTC-S1" },
+    { dataset: "science.mpc.sentinel-1-rtc.v1", expectedSource: "MPC Sentinel-1 RTC" },
+    { dataset: "geodesy.gem.active-faults.v1", expectedSource: "GEM Active Faults" },
   ];
 
   try {
@@ -560,4 +568,41 @@ test("USGS Earthquake depth marker localizes per locale and stays strictly Engli
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("GEM Active Faults classifies as geodesy and exposes slip type/rate metadata cleanly", () => {
+  const faultScene = {
+    product_key: "GEM_GAF_101",
+    product_id: "GEM_GAF_101",
+    title: "Longmenshan Thrust (Reverse · HimaTibetMap)",
+    provider: "GEM Foundation (GAF-DB)",
+    dataset: "geodesy.gem.active-faults.v1",
+    file_name: "Longmenshan Thrust (Reverse · HimaTibetMap)",
+    scene_id: "GEM_GAF_101",
+    platform: "GEM Active Faults",
+    product_type: "Reverse",
+    beam_mode: "",
+    polarization: "",
+    acquisition_datetime: "",
+    absolute_orbit: null,
+    relative_orbit: null,
+    path: null,
+    frame: null,
+    orbit_direction: "",
+    has_url: true,
+    native_metadata: {
+      slip_type: "Reverse",
+      slip_rate_mm_yr: 3.2,
+      average_dip: "(42,,)",
+      catalog_name: "HimaTibetMap",
+    },
+  } as unknown as SceneRow;
+  assert.strictEqual(classifySceneCategory(faultScene), "geodesy");
+  const meta = buildSceneRowMetaDisplay(faultScene);
+  assert.strictEqual(meta.scaleOrSpanText, "3.20 mm/yr");
+  assert.strictEqual(meta.placeOrStation, "HimaTibetMap");
+  const copied = buildSceneFullCopyText(faultScene);
+  assert.match(copied, /^Slip Type: Reverse$/m);
+  assert.match(copied, /^Slip Rate: 3\.20 mm\/yr$/m);
+  assert.match(copied, /^Catalog: HimaTibetMap$/m);
 });

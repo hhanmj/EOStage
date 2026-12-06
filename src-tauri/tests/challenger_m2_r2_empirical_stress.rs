@@ -160,15 +160,24 @@ fn test_empirical_modis_truncation_when_content_len_exceeds_15mb() {
                 );
                 let _ = stream.write_all(resp.as_bytes());
             } else if req_str.contains("/data/modis_large.hdf") {
-                // Mock 20 MB data download
+                // Mock 20 MB structurally valid HDF4 payload
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/x-hdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload_size
                 );
                 let _ = stream.write_all(header.as_bytes());
-                // Write 20 MB of dummy bytes in chunks
+                let mut hdf4_hdr = Vec::with_capacity(22);
+                hdf4_hdr.extend_from_slice(b"\x0e\x03\x13\x01");
+                hdf4_hdr.extend_from_slice(&1u16.to_be_bytes()); // ndds = 1
+                hdf4_hdr.extend_from_slice(&0u32.to_be_bytes()); // next_ddh = 0
+                hdf4_hdr.extend_from_slice(&20u16.to_be_bytes()); // DD tag
+                hdf4_hdr.extend_from_slice(&1u16.to_be_bytes()); // DD ref
+                hdf4_hdr.extend_from_slice(&22u32.to_be_bytes()); // data offset = 22
+                hdf4_hdr.extend_from_slice(&((payload_size - 22) as u32).to_be_bytes()); // data length
+                let _ = stream.write_all(&hdf4_hdr);
+                // Write remaining dummy bytes in chunks
                 let chunk = [0x55u8; 64 * 1024];
-                let mut remaining = payload_size;
+                let mut remaining = payload_size - hdf4_hdr.len();
                 while remaining > 0 {
                     let to_write = remaining.min(chunk.len());
                     if stream.write_all(&chunk[..to_write]).is_err() {
@@ -181,6 +190,12 @@ fn test_empirical_modis_truncation_when_content_len_exceeds_15mb() {
     });
 
     // Mock network settings to use our mock server directly
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("network-settings.json"),
+        format!(r#"{{"mpc_test_base_url":"http://{addr}"}}"#),
+    )
+    .unwrap();
     let out_dir = dir.join("modis_out");
     fs::create_dir_all(&out_dir).unwrap();
 

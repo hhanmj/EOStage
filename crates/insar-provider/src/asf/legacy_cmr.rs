@@ -330,7 +330,9 @@ fn legacy_polygon_geometry(entry: &Map<String, Value>) -> Option<Map<String, Val
             .filter_map(|text| text.parse::<f64>().ok())
             .collect::<Vec<_>>();
         let mut ring = numbers
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter_map(|pair| {
                 let (latitude, longitude) = (pair[0], pair[1]);
                 ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude))

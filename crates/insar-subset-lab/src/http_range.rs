@@ -301,9 +301,9 @@ pub fn fetch_local_range_plan(
         .ok_or_else(|| fail_initial(RangeFailureKind::InvalidSource))?;
     fs::create_dir_all(parent).map_err(|_| fail_initial(RangeFailureKind::LocalIo))?;
 
-    let plan_sha256 = plan_sha256(plan).map_err(&fail_initial)?;
+    let plan_sha256 = plan_sha256(plan).map_err(fail_initial)?;
     let mut checkpoint = if workspace.checkpoint_path.exists() {
-        load_checkpoint(workspace).map_err(&fail_initial)?
+        load_checkpoint(workspace).map_err(fail_initial)?
     } else {
         if workspace.part_path.exists()
             || workspace.range_directory.exists()
@@ -324,7 +324,7 @@ pub fn fetch_local_range_plan(
             completed_ranges: Vec::new(),
             incomplete_range_bytes: BTreeMap::new(),
         };
-        persist_checkpoint(workspace, &checkpoint).map_err(&fail_initial)?;
+        persist_checkpoint(workspace, &checkpoint).map_err(fail_initial)?;
         checkpoint
     };
 

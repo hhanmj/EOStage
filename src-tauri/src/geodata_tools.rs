@@ -1,6 +1,10 @@
+use insar_core::{
+    coordinate_decimal_places, format_coordinate_pair, round_coordinate,
+    AgentCoordinateConvertInput,
+};
 use insar_gis::{
     convert_mapgis_file, inspect_mapgis_file, transform_lbs_coordinates, LazyNativeGisEngine,
-    RasterProcessRequest, VectorProcessRequest,
+    NativeGisErrorCode, RasterProcessRequest, VectorProcessRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +158,36 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
     LazyNativeGisEngine::unavailable()
 }
 
+pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    if discovered.is_discovered() {
+        return discovered;
+    }
+    let mut candidates = Vec::new();
+    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
+        candidates.push(PathBuf::from(env_root));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..7 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("runtime").join("gis"));
+                candidates.push(dir.join("Resources").join("runtime").join("gis"));
+                cur = dir.parent();
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate.join("manifest.json").is_file() {
+            if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
+                return engine;
+            }
+        }
+    }
+    LazyNativeGisEngine::unavailable()
+}
+
 pub fn execute_gis_raster_inspect(
     app_data_dir: &Path,
     req: &GisRasterInspectRequest,
@@ -177,6 +211,91 @@ pub fn execute_gis_raster_inspect(
     engine
         .inspect_raster_source(&req.source)
         .map_err(|err| format!("{}: {err}", err.code().as_str()))
+}
+
+fn coordinate_identity_result(request: &insar_core::ValidatedCoordinateInput) -> Value {
+    let decimal_places =
+        coordinate_decimal_places(request.input.requested_precision_m, 0.0, request.latitude);
+    let formatted_longitude = round_coordinate(request.longitude, decimal_places);
+    let formatted_latitude = round_coordinate(request.latitude, decimal_places);
+    json!({
+        "ok": true,
+        "method": "identity_same_crs",
+        "basis": {
+            "same_crs": true,
+            "ballpark": false,
+            "epoch_used": false
+        },
+        "input": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.source_axis_order.as_str()
+        },
+        "output": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.target_axis_order.as_str(),
+            "formatted": format_coordinate_pair(
+                formatted_longitude,
+                formatted_latitude,
+                request.input.target_axis_order,
+                decimal_places
+            )
+        },
+        "requested_precision_m": request.input.requested_precision_m,
+        "operation_accuracy_m": 0.0,
+        "ballpark": false,
+        "epoch_used": false
+    })
+}
+
+pub fn execute_coordinate_convert(input: &Value) -> Result<Value, String> {
+    let request: AgentCoordinateConvertInput = serde_json::from_value(input.clone())
+        .map_err(|error| format!("COORDINATE_INPUT_INVALID: {error}"))?;
+    let validated = request
+        .validate()
+        .map_err(|error| format!("{}: invalid coordinate input", error.code()))?;
+    if validated.source_crs == validated.target_crs {
+        return Ok(coordinate_identity_result(&validated));
+    }
+    let engine = discover_native_gis_engine_for_coordinate();
+    match engine.convert_coordinate(&validated) {
+        Ok(result) => Ok(result),
+        Err(error) => match error.code() {
+            NativeGisErrorCode::GisEngineUnavailable => Ok(json!({
+                "ok": false,
+                "error": "GIS_RUNTIME_UNAVAILABLE",
+                "runtime": {"status": "unavailable"},
+                "message_zh": "原生 GIS 运行时不可用，无法执行坐标转换。"
+            })),
+            NativeGisErrorCode::CoordinateCrsUnavailable => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_CRS_UNAVAILABLE",
+                "message_zh": "原生 GIS 运行时缺少所需的 CRS 定义。"
+            })),
+            NativeGisErrorCode::CoordinateTransformationRequired => Ok(json!({
+                "ok": false,
+                "error": "TRANSFORMATION_PARAMETERS_REQUIRED",
+                "message_zh": "没有满足请求精度的非 ballpark 坐标转换参数。"
+            })),
+            NativeGisErrorCode::CoordinateAccuracyUnknown => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_ACCURACY_UNKNOWN",
+                "message_zh": "PROJ 未公布所选坐标转换操作的精度。"
+            })),
+            NativeGisErrorCode::CoordinateEpochRequired => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_EPOCH_REQUIRED",
+                "message_zh": "P0 不接受依赖历元的坐标转换操作。"
+            })),
+            NativeGisErrorCode::CoordinateTransformFailed => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_TRANSFORM_FAILED",
+                "message_zh": "坐标转换失败或返回了无效结果。"
+            })),
+            _ => Err(format!("{}: {error}", error.code().as_str())),
+        },
+    }
 }
 
 fn collect_geotiffs_bounded(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
@@ -300,7 +419,7 @@ pub(crate) fn validate_optional_absolute_output_path(
     Ok(())
 }
 
-fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
+pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
     app_data_dir: &Path,
     remote_url: &str,
     bearer_token: Option<&str>,
@@ -309,16 +428,58 @@ fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
 where
     F: FnOnce(&str) -> Result<T, String>,
 {
+    run_with_ssrf_guarded_vsicurl_bridge_allowlisted(
+        app_data_dir,
+        remote_url,
+        bearer_token,
+        Some(is_trusted_builtin_geodata_host),
+        operation,
+    )
+}
+
+pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge_allowlisted<F, T>(
+    app_data_dir: &Path,
+    remote_url: &str,
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&str) -> Result<T, String>,
+{
     let urls = [remote_url.trim().to_owned()];
-    run_with_ssrf_guarded_vsicurl_bridge_multi(app_data_dir, &urls, bearer_token, |bridged| {
-        operation(&bridged[0])
-    })
+    run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist(
+        app_data_dir,
+        &urls,
+        bearer_token,
+        host_allowlist_fn,
+        |bridged| operation(&bridged[0]),
+    )
 }
 
 pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge_multi<F, T>(
     app_data_dir: &Path,
     remote_urls: &[String],
     bearer_token: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&[String]) -> Result<T, String>,
+{
+    run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist(
+        app_data_dir,
+        remote_urls,
+        bearer_token,
+        Some(is_trusted_builtin_geodata_host),
+        operation,
+    )
+}
+
+fn run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist<F, T>(
+    app_data_dir: &Path,
+    remote_urls: &[String],
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
     operation: F,
 ) -> Result<T, String>
 where
@@ -336,12 +497,16 @@ where
     // Validate every remote URL, host, scheme, and resolved public IP upfront before spawning bridge
     let clean_urls: Vec<String> = remote_urls.iter().map(|u| u.trim().to_owned()).collect();
     for raw in &clean_urls {
-        let parsed =
-            reqwest::Url::parse(raw).map_err(|e| format!("VSICURL_BRIDGE_INVALID_URL: {e}"))?;
+        let parsed = reqwest::Url::parse(raw).map_err(|e| {
+            format!(
+                "VSICURL_BRIDGE_INVALID_URL ({}): {e}",
+                sanitize_url_without_query(raw)
+            )
+        })?;
         let chk_hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed,
-            Some(is_trusted_builtin_geodata_host),
+            host_allowlist_fn,
             false,
             15,
             None,
@@ -444,7 +609,7 @@ where
                         target_url,
                         bearer_owned.as_deref(),
                         range_hdr.as_deref(),
-                        Some(is_trusted_builtin_geodata_host),
+                        host_allowlist_fn,
                         false,
                         60,
                         "VSICURL_BRIDGE",
@@ -460,7 +625,12 @@ where
                             }
                             let status = resp.status().as_u16();
                             let reason = resp.status().canonical_reason().unwrap_or("OK");
-                            let cl_opt = resp.content_length();
+                            let cl_opt = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .or_else(|| resp.content_length());
                             let cr_opt = resp
                                 .headers()
                                 .get(reqwest::header::CONTENT_RANGE)
@@ -1132,9 +1302,7 @@ fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len()
-            && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase())
-        {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -1833,6 +2001,7 @@ impl XyzRegistryFileLock {
                 .map_err(|e| format!("XYZ_REC_LOCK: CREATE_PARENT_FAILED: {e}"))?;
             let file = fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&lock_path)
@@ -2841,6 +3010,15 @@ pub(crate) mod wayback;
 #[path = "usgs_declass.rs"]
 pub(crate) mod usgs_declass;
 
+#[path = "bhoonidhi_catalog.rs"]
+pub(crate) mod bhoonidhi_catalog;
+#[path = "gem_active_faults_catalog.rs"]
+pub(crate) mod gem_active_faults_catalog;
+#[path = "mpc_s1_rtc_catalog.rs"]
+pub(crate) mod mpc_s1_rtc_catalog;
+#[path = "opera_rtc_catalog.rs"]
+pub(crate) mod opera_rtc_catalog;
+
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
         return 20;
@@ -3830,15 +4008,14 @@ impl TiandituTokenPool {
     }
 }
 
+pub(crate) type ValidatedCustomTileHeaders = (
+    Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+    Vec<String>,
+);
+
 pub(crate) fn validate_custom_tile_headers(
     raw: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<
-    (
-        Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-        Vec<String>,
-    ),
-    String,
-> {
+) -> Result<ValidatedCustomTileHeaders, String> {
     let Some(map) = raw else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -3927,7 +4104,26 @@ pub(crate) fn redact_tile_url_secrets(raw_url: &str) -> String {
             let lower_key = key.trim().to_ascii_lowercase();
             if matches!(
                 lower_key.as_str(),
-                "tk" | "token" | "key" | "apikey" | "access_token"
+                "tk" | "token"
+                    | "key"
+                    | "apikey"
+                    | "access_token"
+                    | "sig"
+                    | "st"
+                    | "se"
+                    | "sp"
+                    | "sv"
+                    | "sr"
+                    | "skoid"
+                    | "sktid"
+                    | "skt"
+                    | "ske"
+                    | "sks"
+                    | "skv"
+                    | "si"
+                    | "sip"
+                    | "spr"
+                    | "sdd"
             ) && !val.is_empty()
             {
                 redacted_pairs.push(format!("{key}=[REDACTED]"));
@@ -4061,7 +4257,7 @@ fn validate_png_tile_structure(bytes: &[u8]) -> bool {
             if !saw_ihdr || saw_plte || saw_idat || matches!(color_type, 0 | 4) {
                 return false;
             }
-            if chunk_len < 3 || chunk_len > 768 || chunk_len % 3 != 0 {
+            if !(3..=768).contains(&chunk_len) || !chunk_len.is_multiple_of(3) {
                 return false;
             }
             if color_type == 3 && (chunk_len / 3) > (1usize << bit_depth) {
@@ -4414,9 +4610,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
             self.bit_buf = 0;
             self.bit_cnt = 0;
             while self.pos < self.data.len() && self.data[self.pos] == 0xFF {
-                let Some(&m) = self.data.get(self.pos + 1) else {
-                    return None;
-                };
+                let &m = self.data.get(self.pos + 1)?;
                 if m == 0xFF {
                     self.pos += 1;
                     continue;
@@ -4510,7 +4704,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
         ) {
             return false;
         }
-        let is_sof = matches!(marker, 0xC0 | 0xC1 | 0xC2);
+        let is_sof = matches!(marker, 0xC0..=0xC2);
         if marker == 0xDB {
             let mut off = i + 4;
             if off >= next_i {
@@ -4665,10 +4859,10 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                 if !quant_defined[usize::from(sof_comps[comp_idx].tq)] {
                     return false;
                 }
-                if sof_marker != 0xC2 || (ss == 0 && ah == 0) {
-                    if dc_tables[usize::from(td)].is_none() {
-                        return false;
-                    }
+                if (sof_marker != 0xC2 || (ss == 0 && ah == 0))
+                    && dc_tables[usize::from(td)].is_none()
+                {
+                    return false;
                 }
                 if (sof_marker != 0xC2 || ss > 0) && ac_tables[usize::from(ta)].is_none() {
                     return false;
@@ -4678,8 +4872,14 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                     if ss > 0 && prog_coef_bits[comp_idx][0] < 0 {
                         return false;
                     }
-                    for coef_idx in usize::from(ss)..=usize::from(se) {
-                        let expected_bit = prog_coef_bits[comp_idx][coef_idx];
+                    for (coef_idx, slot) in prog_coef_bits[comp_idx]
+                        .iter_mut()
+                        .enumerate()
+                        .take(usize::from(se) + 1)
+                        .skip(usize::from(ss))
+                    {
+                        let _ = coef_idx;
+                        let expected_bit = *slot;
                         if ah == 0 {
                             if expected_bit != -1 {
                                 return false;
@@ -4687,7 +4887,7 @@ pub(crate) fn validate_jpeg_tile_structure(bytes: &[u8]) -> bool {
                         } else if expected_bit != (ah as i8) || al + 1 != ah {
                             return false;
                         }
-                        prog_coef_bits[comp_idx][coef_idx] = al as i8;
+                        *slot = al as i8;
                     }
                 }
                 scan_comps.push((comp_idx, td, ta));
@@ -5104,7 +5304,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return false;
         }
         if nonzero_syms == 1 {
-            return code_lengths.iter().any(|&l| l == 1) || kraft_sum == (1 << 15);
+            return code_lengths.contains(&1) || kraft_sum == (1 << 15);
         }
         kraft_sum == (1 << 15)
     }
@@ -5166,10 +5366,10 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return Some(sym as usize);
         }
         let mut acc = 0u16;
-        for bit_len in 1..=15usize {
+        for (bit_len, bucket) in table.buckets.iter().enumerate().skip(1) {
             let bit = br.read_bits(1)? as u16;
             acc |= bit << (bit_len - 1);
-            for &(rev, sym) in &table.buckets[bit_len] {
+            for &(rev, sym) in bucket {
                 if rev == acc {
                     return Some(sym as usize);
                 }
@@ -5209,8 +5409,8 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             return None;
         }
         let mut cl_code_lengths = [0u8; 19];
-        for idx in 0..num_code_len_codes {
-            cl_code_lengths[CODE_LEN_ORDER[idx]] = br.read_bits(3)? as u8;
+        for &order_idx in CODE_LEN_ORDER.iter().take(num_code_len_codes) {
+            cl_code_lengths[order_idx] = br.read_bits(3)? as u8;
         }
         let cl_table = build_huff_table(&cl_code_lengths)?;
         let use_length = br.read_bits(1)?;
@@ -5500,7 +5700,7 @@ fn validate_webp_tile_structure(bytes: &[u8]) -> bool {
             if !(1..=11).contains(&cache_bits) {
                 return None;
             }
-            (cache_bits as u32, 1usize << cache_bits)
+            (cache_bits, 1usize << cache_bits)
         } else {
             (0u32, 0usize)
         };
@@ -6265,7 +6465,7 @@ pub(crate) fn inspect_xyz_tile_header(bytes: &[u8]) -> XyzTileHeaderInfo {
                 detected_ext: Some("webp"),
             };
         }
-        if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && &bytes[23..26] == [0x9D, 0x01, 0x2A] {
+        if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && bytes[23..26] == [0x9D, 0x01, 0x2A] {
             let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF).max(1);
             let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF).max(1);
             return XyzTileHeaderInfo {
@@ -6491,7 +6691,7 @@ fn fetch_xyz_tile_bytes(
 
 fn hash_update_len_prefixed(h: &mut sha2::Sha256, bytes: &[u8]) {
     use sha2::Digest;
-    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update((bytes.len() as u64).to_le_bytes());
     h.update(bytes);
 }
 
@@ -6514,7 +6714,7 @@ fn xyz_canonical_source_tag(
             })
             .unwrap_or_default();
         hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        h.update(&(hdr_pairs.len() as u64).to_le_bytes());
+        h.update((hdr_pairs.len() as u64).to_le_bytes());
         for (k, v) in hdr_pairs {
             hash_update_len_prefixed(&mut h, k.as_bytes());
             hash_update_len_prefixed(&mut h, &v);
@@ -6549,26 +6749,26 @@ fn xyz_variant_tag(
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     hash_update_len_prefixed(&mut h, canonical_source_tag.as_bytes());
-    h.update(&(zooms.len() as u64).to_le_bytes());
+    h.update((zooms.len() as u64).to_le_bytes());
     for &z in zooms {
-        h.update(&z.to_le_bytes());
+        h.update(z.to_le_bytes());
     }
     hash_update_len_prefixed(&mut h, export_format.as_bytes());
     for coord in norm_bbox {
-        h.update(&coord.to_bits().to_le_bytes());
+        h.update(coord.to_bits().to_le_bytes());
     }
-    h.update(&[
+    h.update([
         u8::from(clip_to_aoi),
         u8::from(stitch_mosaic),
         u8::from(build_pyramids),
         u8::from(is_gcj02),
     ]);
-    h.update(&(aoi_rings.len() as u64).to_le_bytes());
+    h.update((aoi_rings.len() as u64).to_le_bytes());
     for ring in aoi_rings {
-        h.update(&(ring.len() as u64).to_le_bytes());
+        h.update((ring.len() as u64).to_le_bytes());
         for pt in ring {
-            h.update(&pt[0].to_bits().to_le_bytes());
-            h.update(&pt[1].to_bits().to_le_bytes());
+            h.update(pt[0].to_bits().to_le_bytes());
+            h.update(pt[1].to_bits().to_le_bytes());
         }
     }
     hash_update_len_prefixed(&mut h, output_crs.as_bytes());
@@ -9174,7 +9374,7 @@ fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
@@ -9377,7 +9577,7 @@ pub(crate) fn fstatat_dev_ino_nofollow_pub(
     name: &std::ffi::OsStr,
 ) -> std::io::Result<Option<(u64, u64)>> {
     match unix_dir_io::fstatat_nofollow(dir_fd, name)? {
-        Some(st) if unix_dir_io::is_reg_stat(&st) => Ok(Some((st.st_dev as u64, st.st_ino as u64))),
+        Some(st) if unix_dir_io::is_reg_stat(&st) => Ok(Some((st.st_dev as u64, st.st_ino))),
         _ => Ok(None),
     }
 }
@@ -9388,17 +9588,16 @@ pub(crate) fn file_dev_ino(file: &fs::File) -> Option<(u64, u64)> {
         use std::os::unix::io::AsRawFd;
         unix_dir_io::fstat_fd(file.as_raw_fd())
             .ok()
-            .map(|st| (st.st_dev as u64, st.st_ino as u64))
+            .map(|st| (st.st_dev as u64, st.st_ino))
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
         };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok != 0 && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             let file_index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
             Some((info.dwVolumeSerialNumber as u64, file_index))
@@ -9462,7 +9661,7 @@ fn atomic_replace_verified_file_inner(
                 Ok(Some(st)) => {
                     let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
-                    let actual_ino = st.st_ino as u64;
+                    let actual_ino = st.st_ino;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
                         let _ = unix_dir_io::unlinkat_anchored(src_dir_fd.as_raw_fd(), src_name);
                         return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
@@ -9685,7 +9884,7 @@ fn atomic_replace_verified_file_inner(
                 Ok(Some(st)) => {
                     let is_reg = unix_dir_io::is_reg_stat(&st);
                     let actual_dev = st.st_dev as u64;
-                    let actual_ino = st.st_ino as u64;
+                    let actual_ino = st.st_ino;
                     if !is_reg || actual_dev != exp_dev || actual_ino != exp_ino {
                         let outcome = restore_or_unlink_on_mismatch();
                         return Err(format_inode_mismatch_err(outcome));
@@ -9731,7 +9930,6 @@ fn atomic_replace_verified_file_inner(
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
             FileRenameInfo, GetFileInformationByHandle, SetFileInformationByHandle,
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -9768,8 +9966,7 @@ fn atomic_replace_verified_file_inner(
             .open(tmp)
             .map_err(|e| format!("{context_tag}: OPEN_TMP_FAILED: {e}"))?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(tmp_file.as_raw_handle() as HANDLE, &mut info) } == 0
-        {
+        if unsafe { GetFileInformationByHandle(tmp_file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!("{context_tag}: TMP_INODE_MISMATCH"));
         }
         if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0
@@ -9799,7 +9996,7 @@ fn atomic_replace_verified_file_inner(
         }
         let ok = unsafe {
             SetFileInformationByHandle(
-                tmp_file.as_raw_handle() as HANDLE,
+                tmp_file.as_raw_handle(),
                 FileRenameInfo,
                 buf.as_ptr() as *const core::ffi::c_void,
                 buf_bytes as u32,
@@ -9898,7 +10095,7 @@ pub(crate) fn write_bytes_exclusive_anchored_no_overwrite(
                 Ok(Some(st))
                     if unix_dir_io::is_reg_stat(&st)
                         && st.st_dev as u64 == exp_dev
-                        && st.st_ino as u64 == exp_ino => {}
+                        && st.st_ino == exp_ino => {}
                 _ => {
                     drop(file);
                     return Err(format!("{context_tag}: DEST_INODE_MISMATCH_AFTER_PROMOTE"));
@@ -10304,12 +10501,13 @@ fn move_file_noreplace_non_unix(src: &Path, dst: &Path, context_tag: &str) -> Re
             .collect();
         let rc = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
         if rc != 0 {
-            return Ok(());
+            Ok(())
+        } else {
+            Err(format!(
+                "{context_tag}: MOVE_NOREPLACE_FAILED: {}",
+                std::io::Error::last_os_error()
+            ))
         }
-        return Err(format!(
-            "{context_tag}: MOVE_NOREPLACE_FAILED: {}",
-            std::io::Error::last_os_error()
-        ));
     }
     #[cfg(not(windows))]
     {
@@ -10703,9 +10901,7 @@ fn publish_xyz_staged_batch_atomically(
             for mut ce in committed.into_iter().rev() {
                 let idx = ce.idx;
                 let stat_matches = match unix_dir_io::fstatat_nofollow(dst_fd, &unique_names[idx]) {
-                    Ok(Some(cur_st)) => {
-                        (cur_st.st_dev as u64, cur_st.st_ino as u64) == (ce.dev, ce.ino)
-                    }
+                    Ok(Some(cur_st)) => (cur_st.st_dev as u64, cur_st.st_ino) == (ce.dev, ce.ino),
                     _ => false,
                 };
                 let still_owns_committed = stat_matches
@@ -10732,9 +10928,7 @@ fn publish_xyz_staged_batch_atomically(
                     {
                         let probe_stat_matches =
                             match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
+                                Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                                 _ => false,
                             };
                         let probe_matches = probe_stat_matches
@@ -10784,9 +10978,7 @@ fn publish_xyz_staged_batch_atomically(
                     {
                         let probe_stat_matches =
                             match unix_dir_io::fstatat_nofollow(src_fd, &probe_name) {
-                                Ok(Some(st)) => {
-                                    (st.st_dev as u64, st.st_ino as u64) == (ce.dev, ce.ino)
-                                }
+                                Ok(Some(st)) => (st.st_dev as u64, st.st_ino) == (ce.dev, ce.ino),
                                 _ => false,
                             };
                         let probe_matches = probe_stat_matches
@@ -11075,12 +11267,7 @@ fn publish_xyz_staged_batch_atomically(
                         .map_err(|e| format!("XYZ_COMMIT_BACKUP: STAT_BACKUP_FAILED: {e}"))
                         .and_then(|st_opt| {
                             st_opt
-                                .map(|st| {
-                                    (
-                                        st.st_size.max(0) as u64,
-                                        (st.st_dev as u64, st.st_ino as u64),
-                                    )
-                                })
+                                .map(|st| (st.st_size.max(0) as u64, (st.st_dev as u64, st.st_ino)))
                                 .ok_or_else(|| "XYZ_COMMIT_BACKUP: BACKUP_MISSING".to_owned())
                         })
                 }
@@ -11328,6 +11515,16 @@ fn normalize_mbtiles_tile_fmt(ext: &str) -> Option<&'static str> {
     }
 }
 
+type XyzTileVrtEntry = (
+    u32,
+    u32,
+    PathBuf,
+    XyzTilePixelLayout,
+    u32,
+    u32,
+    Option<[u32; 4]>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn build_xyz_mosaic_vrt_xml(
     total_w: u32,
@@ -11337,15 +11534,7 @@ fn build_xyz_mosaic_vrt_xml(
     vrt_has_alpha: bool,
     actual_x_min: u32,
     actual_y_min: u32,
-    tile_vrt_entries: &[(
-        u32,
-        u32,
-        PathBuf,
-        XyzTilePixelLayout,
-        u32,
-        u32,
-        Option<[u32; 4]>,
-    )],
+    tile_vrt_entries: &[XyzTileVrtEntry],
     zip_tile_zoom: Option<u32>,
 ) -> String {
     let mut vrt_xml = format!(
@@ -11503,6 +11692,7 @@ pub(crate) fn stream_http_to_verified_open_file(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| format!("{context_tag}: 无效暂存输出路径"))?;
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let staging_name = staging_path
         .file_name()
         .ok_or_else(|| format!("{context_tag}: 无效暂存文件名"))?;
@@ -11572,10 +11762,9 @@ where
     let expected_dev_ino = file_dev_ino(&open_file);
     #[cfg(not(unix))]
     drop(open_file);
-    atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).map_err(
-        |e| {
+    atomic_replace_verified_file(&staging_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
             let _ = fs::remove_file(&staging_path);
-            e
         },
     )?;
     #[cfg(unix)]
@@ -11615,10 +11804,11 @@ where
     let expected_dev_ino = file_dev_ino(&open_file);
     #[cfg(not(unix))]
     drop(open_file);
-    atomic_replace_verified_file(tmp_path, dest, expected_dev_ino, context_tag).map_err(|e| {
-        let _ = fs::remove_file(tmp_path);
-        e
-    })?;
+    atomic_replace_verified_file(tmp_path, dest, expected_dev_ino, context_tag).inspect_err(
+        |_e| {
+            let _ = fs::remove_file(tmp_path);
+        },
+    )?;
     #[cfg(unix)]
     drop(open_file);
     Ok(file_len)
@@ -11680,7 +11870,6 @@ fn stream_http_to_file_verified(
 
     #[cfg(not(unix))]
     let (tmp_path_cleanup, mut file) = {
-        use std::io::Write;
         preflight_safe_output_file(out_file, context_tag)?;
         fs::create_dir_all(parent).map_err(|e| format!("{context_tag}: 创建目标目录失败 ({e})"))?;
         let mut tmp_path = None;
@@ -12788,7 +12977,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最小震级 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 最小震级 {v} 超出 0..10"));
                 }
                 min_mag = Some(v);
@@ -12800,7 +12989,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最大震级 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 最大震级 {v} 超出 0..10"));
                 }
                 max_mag = Some(v);
@@ -12813,7 +13002,7 @@ fn parse_usgs_earthquake_filters(
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| format!("USGS_EQ_INVALID_FILTER: 非法最大深度 '{val_s}'"))?;
-                if !v.is_finite() || v < 0.0 || v > 1000.0 {
+                if !v.is_finite() || !(0.0..=1000.0).contains(&v) {
                     return Err(format!(
                         "USGS_EQ_INVALID_FILTER: 最大深度 {v} 超出 0..1000 km"
                     ));
@@ -12824,7 +13013,7 @@ fn parse_usgs_earthquake_filters(
                 .trim_start_matches('m')
                 .parse::<f64>()
             {
-                if !v.is_finite() || v < 0.0 || v > 10.0 {
+                if !v.is_finite() || !(0.0..=10.0).contains(&v) {
                     return Err(format!("USGS_EQ_INVALID_FILTER: 震级 {v} 超出 0..10"));
                 }
                 if min_mag.is_none() {
@@ -13685,7 +13874,7 @@ fn validate_hdf4_ddh_structure_from_file(mut f: &mut fs::File) -> Result<u64, St
         }
         let mut dds = vec![0_u8; dd_table_bytes as usize];
         science_read_exact_at(&mut f, table_start, &mut dds)?;
-        for chunk in dds.chunks_exact(12) {
+        for chunk in dds.as_chunks::<12>().0 {
             let tag = u16::from_be_bytes([chunk[0], chunk[1]]);
             if tag == 0 || tag == 1 {
                 continue;
@@ -13839,8 +14028,7 @@ fn validate_hdf5_superblock_from_file(mut f: &mut fs::File) -> Result<u64, Strin
                 || num_msgs == 0
                 || num_msgs > 4096
                 || obj_ref_count == 0
-                || obj_hdr_bytes < 8
-                || obj_hdr_bytes > 16 * 1024 * 1024
+                || !(8..=16 * 1024 * 1024).contains(&obj_hdr_bytes)
                 || root_obj_hdr
                     .checked_add(16 + obj_hdr_bytes)
                     .is_none_or(|end| end > file_len)
@@ -14127,7 +14315,7 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
         }
     };
 
-    let numrecs = read_cnt(&mut f, &mut pos)?;
+    let numrecs = read_cnt(f, &mut pos)?;
     let numrecs_unbounded = if is_cdf5 {
         u64::MAX
     } else {
@@ -14135,8 +14323,8 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
     };
 
     // 1. dim_list
-    let dim_tag = read_u32(&mut f, &mut pos)?;
-    let dim_count = read_cnt(&mut f, &mut pos)?;
+    let dim_tag = read_u32(f, &mut pos)?;
+    let dim_count = read_cnt(f, &mut pos)?;
     let mut dim_lengths: Vec<u64> = Vec::new();
     match dim_tag {
         0 => {
@@ -14152,8 +14340,8 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
             }
             dim_lengths.reserve(dim_count as usize);
             for _ in 0..dim_count {
-                skip_padded_name(&mut f, &mut pos)?;
-                let dim_len = read_cnt(&mut f, &mut pos)?;
+                skip_padded_name(f, &mut pos)?;
+                let dim_len = read_cnt(f, &mut pos)?;
                 dim_lengths.push(dim_len);
             }
         }
@@ -14161,11 +14349,11 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
     }
 
     // 2. gatt_list
-    skip_att_list(&mut f, &mut pos)?;
+    skip_att_list(f, &mut pos)?;
 
     // 3. var_list
-    let var_tag = read_u32(&mut f, &mut pos)?;
-    let var_count = read_cnt(&mut f, &mut pos)?;
+    let var_tag = read_u32(f, &mut pos)?;
+    let var_count = read_cnt(f, &mut pos)?;
     let mut record_vars: Vec<(u64, u64)> = Vec::new();
     let mut record_slab_sum: u64 = 0;
     match var_tag {
@@ -14181,14 +14369,14 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
                 return Err("INVALID_NETCDF_STRUCTURE: NC_VARIABLE count exceeded".to_owned());
             }
             for _ in 0..var_count {
-                skip_padded_name(&mut f, &mut pos)?;
-                let ndims = read_cnt(&mut f, &mut pos)?;
+                skip_padded_name(f, &mut pos)?;
+                let ndims = read_cnt(f, &mut pos)?;
                 if ndims > 1024 {
                     return Err("INVALID_NETCDF_STRUCTURE: variable ndims too large".to_owned());
                 }
                 let mut is_record_var = false;
                 for dim_idx in 0..ndims {
-                    let dim_id = read_cnt(&mut f, &mut pos)?;
+                    let dim_id = read_cnt(f, &mut pos)?;
                     if dim_id >= dim_count {
                         return Err(
                             "INVALID_NETCDF_STRUCTURE: variable dimid exceeds dim_list".to_owned()
@@ -14198,16 +14386,16 @@ fn validate_netcdf_or_hdf5_structure_from_file(mut f: &mut fs::File) -> Result<u
                         is_record_var = true;
                     }
                 }
-                skip_att_list(&mut f, &mut pos)?;
-                let var_type = read_u32(&mut f, &mut pos)?;
+                skip_att_list(f, &mut pos)?;
+                let var_type = read_u32(f, &mut pos)?;
                 if !matches!(var_type, 1..=11) {
                     return Err("INVALID_NETCDF_STRUCTURE: invalid variable nc_type".to_owned());
                 }
-                let vsize = read_cnt(&mut f, &mut pos)?;
+                let vsize = read_cnt(f, &mut pos)?;
                 let begin = if is_64bit_off {
-                    read_u64_be(&mut f, &mut pos)?
+                    read_u64_be(f, &mut pos)?
                 } else {
-                    u64::from(read_u32(&mut f, &mut pos)?)
+                    u64::from(read_u32(f, &mut pos)?)
                 };
                 if is_record_var {
                     if numrecs > 0 && numrecs != numrecs_unbounded {
@@ -15294,8 +15482,7 @@ pub(crate) fn validate_science_artifact_open_file(
         "xml" | "eof" => validate_xml_artifact_structure_from_file(f),
         "png" => {
             const MAX_PNG_FULL_CHECK_BYTES: u64 = 64 * 1024 * 1024;
-            if file_len < 45
-                || file_len > MAX_PNG_FULL_CHECK_BYTES
+            if !(45..=MAX_PNG_FULL_CHECK_BYTES).contains(&file_len)
                 || !head.starts_with(b"\x89PNG\r\n\x1a\n")
             {
                 return Err("INVALID_PNG_ARTIFACT: invalid PNG size or signature".to_owned());
@@ -15314,8 +15501,7 @@ pub(crate) fn validate_science_artifact_open_file(
             Ok(file_len)
         }
         "jpg" | "jpeg" => {
-            if file_len < 16
-                || file_len > 64 * 1024 * 1024
+            if !(16..=64 * 1024 * 1024).contains(&file_len)
                 || head.len() < 3
                 || head[0] != 0xFF
                 || head[1] != 0xD8
@@ -15354,7 +15540,7 @@ pub(crate) fn validate_science_artifact_open_file(
         }
         "tenv3" | "txyz2" | "txt" => {
             const MAX_TEXT_SCI_BYTES: u64 = 256 * 1024 * 1024;
-            if file_len < 32 || file_len > MAX_TEXT_SCI_BYTES {
+            if !(32..=MAX_TEXT_SCI_BYTES).contains(&file_len) {
                 return Err("INVALID_TEXT_SCIENCE_ARTIFACT: size out of bounds".to_owned());
             }
             let mut raw = Vec::with_capacity(file_len as usize);
@@ -15624,7 +15810,7 @@ fn fetch_preview_png_data_url(client: &reqwest::blocking::Client, url: &str) -> 
         }
     }
     if let Some(len) = resp.content_length() {
-        if len < 16 || len > 2_500_000 {
+        if !(16..=2_500_000).contains(&len) {
             return None;
         }
     }
@@ -16319,7 +16505,7 @@ where
     let clean_host = host.trim_matches(['[', ']']);
     let literal_ip = clean_host.parse::<std::net::IpAddr>().ok();
     if !is_loopback_test {
-        let safe_url = redact_tile_url_secrets(url_str);
+        let safe_url = sanitize_url_without_query(url_str);
         if parsed_url.scheme() != "https" {
             return Err(format!("SSRF_REJECTED_NON_HTTPS_URL: {safe_url}"));
         }
@@ -16417,6 +16603,7 @@ where
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_request(
     app_data_dir: &Path,
     method: reqwest::Method,
@@ -16442,6 +16629,7 @@ fn execute_ssrf_guarded_request(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_request_with_headers(
     app_data_dir: &Path,
     method: reqwest::Method,
@@ -16490,8 +16678,8 @@ fn execute_ssrf_guarded_request_with_headers(
             rb = rb.header(reqwest::header::RANGE, range_val);
         }
         let resp = rb.send().map_err(|e| {
-            let safe_url = redact_tile_url_secrets(&current_url);
-            let safe_err = redact_tile_url_secrets(&e.to_string());
+            let safe_url = sanitize_url_without_query(&current_url);
+            let safe_err = redact_tile_url_secrets(&e.without_url().to_string());
             format!("{context_tag}_REQUEST_FAILED ({safe_url}): {safe_err}")
         })?;
         if resp.status().is_redirection() {
@@ -16514,6 +16702,7 @@ fn execute_ssrf_guarded_request_with_headers(
     Err(format!("{context_tag}_TOO_MANY_REDIRECTS"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_ssrf_guarded_get(
     app_data_dir: &Path,
     raw_url: &str,
@@ -16537,6 +16726,7 @@ pub(crate) fn execute_ssrf_guarded_get(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_get_with_headers(
     app_data_dir: &Path,
     raw_url: &str,
@@ -16587,6 +16777,7 @@ fn execute_ssrf_guarded_post_form(
         .map_err(|e| format!("{context_tag}_REQUEST_FAILED ({raw_url}): {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_ssrf_guarded_post_json(
     app_data_dir: &Path,
     raw_url: &str,
@@ -16630,22 +16821,68 @@ fn is_trusted_edl_or_science_host(host: &str) -> bool {
             || h.ends_with(".ornl.gov"))
 }
 
+fn sanitize_url_without_query(raw_url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw_url) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+    raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_owned()
+}
+
+fn is_trusted_edl_redirect_host(host: &str) -> bool {
+    if is_trusted_edl_or_science_host(host) {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    // NASA/ASF Earthdatacloud & Datapool redirect authenticated downloads to
+    // CloudFront CDN edges (matching EARTHDATA_REDIRECT_ALLOWLIST_DOMAINS in
+    // crates/insar-download/src/redirect_policy.rs). Only allowed on hop > 0
+    // after starting from a trusted NASA/ASF origin, with Authorization stripped.
+    h.ends_with(".cloudfront.net") && h.len() > ".cloudfront.net".len() && !h.starts_with('.')
+}
+
 fn execute_edl_manual_get(
     app_data_dir: &Path,
     data_url: &str,
     auth: &EarthdataAuthMaterials,
     auth_err_msg: &str,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_edl_manual_get_with_loopback(app_data_dir, data_url, auth, auth_err_msg, false)
+}
+
+fn execute_edl_manual_get_with_loopback(
+    app_data_dir: &Path,
+    data_url: &str,
+    auth: &EarthdataAuthMaterials,
+    auth_err_msg: &str,
+    allow_debug_loopback: bool,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = data_url.to_owned();
     let cookie_jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-    for _hop in 0..10 {
-        let parsed_url = reqwest::Url::parse(&current_url)
-            .map_err(|e| format!("INVALID_DATA_URL ({current_url}): {e}"))?;
+    for hop_idx in 0..10 {
+        let parsed_url = reqwest::Url::parse(&current_url).map_err(|e| {
+            format!(
+                "INVALID_DATA_URL ({}): {e}",
+                sanitize_url_without_query(&current_url)
+            )
+        })?;
+        let host_guard: fn(&str) -> bool = if hop_idx == 0 {
+            is_trusted_edl_or_science_host
+        } else {
+            is_trusted_edl_redirect_host
+        };
         let hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed_url,
-            Some(is_trusted_edl_or_science_host),
-            false,
+            Some(host_guard),
+            allow_debug_loopback,
             1800,
             Some(cookie_jar.clone()),
         )?;
@@ -16653,7 +16890,8 @@ fn execute_edl_manual_get(
 
         let is_presigned_s3 = current_url.contains("X-Amz-Signature=")
             || current_url.contains("x-amz-signature=")
-            || host.ends_with(".amazonaws.com");
+            || host.ends_with(".amazonaws.com")
+            || host.ends_with(".cloudfront.net");
         let is_edl_host = host == "urs.earthdata.nasa.gov";
         let is_nasa_or_asf = host.ends_with(".nasa.gov") || host.ends_with(".alaska.edu");
 
@@ -16674,9 +16912,13 @@ fn execute_edl_manual_get(
             }
         }
 
-        let resp = rb
-            .send()
-            .map_err(|e| format!("EARTHDATA_DOWNLOAD_REQUEST_FAILED ({current_url}): {e}"))?;
+        let resp = rb.send().map_err(|e| {
+            format!(
+                "EARTHDATA_DOWNLOAD_REQUEST_FAILED ({}): {}",
+                sanitize_url_without_query(&current_url),
+                redact_tile_url_secrets(&e.without_url().to_string())
+            )
+        })?;
         let st = resp.status();
         if st.is_redirection() {
             let Some(loc) = resp
@@ -16686,10 +16928,12 @@ fn execute_edl_manual_get(
             else {
                 return Err(auth_err_msg.to_owned());
             };
-            current_url = parsed_url
-                .join(loc)
-                .map(|u| u.to_string())
-                .map_err(|e| format!("INVALID_REDIRECT_URL ({loc}): {e}"))?;
+            current_url = parsed_url.join(loc).map(|u| u.to_string()).map_err(|e| {
+                format!(
+                    "INVALID_REDIRECT_URL ({}): {e}",
+                    sanitize_url_without_query(loc)
+                )
+            })?;
             continue;
         }
         if st.as_u16() == 401 || st.as_u16() == 403 {
@@ -17367,6 +17611,21 @@ pub(crate) fn preflight_validate_open_geodata_request(
         }
         "esri_wayback_scan_cancel" => {
             validate_supported_tool_name(req, &["cancel"], &dataset)?;
+        }
+        "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => {
+            bhoonidhi_catalog::validate_bhoonidhi_catalog_request_stateless(req)?;
+        }
+        "opera_rtc_s1" => {
+            opera_rtc_catalog::validate_opera_rtc_request_stateless(req)?;
+        }
+        "mpc_s1_rtc" => {
+            mpc_s1_rtc_catalog::validate_mpc_s1_rtc_request_stateless(req)?;
+        }
+        "gem_active_faults" => {
+            gem_active_faults_catalog::validate_gem_active_faults_request_stateless(req)?;
         }
         _ => {}
     }
@@ -19050,7 +19309,7 @@ pub fn execute_open_geodata_query_with_progress(
                     })
                     .unwrap_or_default();
                 hdr_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                h.update(&(hdr_pairs.len() as u64).to_le_bytes());
+                h.update((hdr_pairs.len() as u64).to_le_bytes());
                 for (k, v) in hdr_pairs {
                     hash_update_len_prefixed(&mut h, k.as_bytes());
                     hash_update_len_prefixed(&mut h, &v);
@@ -20810,15 +21069,7 @@ pub fn execute_open_geodata_query_with_progress(
             let mut all_tile_files: Vec<(u32, u32, u32, PathBuf, PathBuf, String)> =
                 Vec::with_capacity(tiles_sorted.len());
             let mut tile_files_for_stitch: Vec<(u32, u32, PathBuf)> = Vec::new();
-            let mut tile_vrt_entries: Vec<(
-                u32,
-                u32,
-                PathBuf,
-                XyzTilePixelLayout,
-                u32,
-                u32,
-                Option<[u32; 4]>,
-            )> = Vec::new();
+            let mut tile_vrt_entries: Vec<XyzTileVrtEntry> = Vec::new();
             let mut total_bytes: u64 = 0;
 
             for item in tiles_sorted {
@@ -25383,9 +25634,8 @@ pub fn execute_open_geodata_query_with_progress(
                     #[cfg(not(unix))]
                     drop(open_file);
                     atomic_replace_verified_file(&tmp_path, &final_path, expected_dev_ino, "CDSE_POD")
-                        .map_err(|e| {
+                        .inspect_err(|_e| {
                             let _ = fs::remove_file(&tmp_path);
-                            e
                         })?;
                     #[cfg(unix)]
                     drop(open_file);
@@ -26604,7 +26854,9 @@ pub fn execute_open_geodata_query_with_progress(
 
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
             let tmp_tiff = make_unique_tmp_path(&out_dir, &scoped_item_id, "tif");
-            let post_compute_pixels = |payload: &Value, err_tag: &str| -> Result<Result<(fs::File, u64), (u16, String)>, String> {
+            type GeeComputePixelsAttempt = Result<(fs::File, u64), (u16, String)>;
+            let post_compute_pixels =
+                |payload: &Value, err_tag: &str| -> Result<GeeComputePixelsAttempt, String> {
                 let r = execute_ssrf_guarded_gee_post_json(
                     app_data_dir,
                     &compute_url,
@@ -27595,8 +27847,19 @@ pub fn execute_open_geodata_query_with_progress(
         "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => {
             usgs_declass::execute_usgs_declass_query(app_data_dir, req)
         }
+        "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => {
+            bhoonidhi_catalog::execute_bhoonidhi_catalog_query(app_data_dir, req)
+        }
+        "opera_rtc_s1" => opera_rtc_catalog::execute_opera_rtc_query(app_data_dir, req),
+        "mpc_s1_rtc" => mpc_s1_rtc_catalog::execute_mpc_s1_rtc_query(app_data_dir, req),
+        "gem_active_faults" => {
+            gem_active_faults_catalog::execute_gem_active_faults_query(app_data_dir, req)
+        }
         other => Err(format!(
-            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / usgs_declass)"
+            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
         )),
     }
 }
@@ -28549,16 +28812,21 @@ pub fn maybe_record_geodata_download_task_on_service(
                     "comet_licsar" => "COMET_LICSAR",
                     "open_meteo_era5" => "OPEN_METEO_ERA5",
                     "mpc_stac_science" | "esa_worldcover" | "jrc_gsw" | "alos_palsar_mosaic"
-                    | "modis_ndvi" | "sentinel_5p" => "MPC_SCIENCE",
-                    "asf_cmr_science" | "opera_disp_s1" | "aria_s1_gunw" | "nisar_asf_cmr"
-                    | "nisar_products" => "ASF_CMR",
+                    | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
+                    "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
+                    | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",
-                    "bhoonidhi_sband_products" => "ISRO_BHOONIDHI",
+                    "bhoonidhi_sband_products"
+                    | "bhoonidhi_eos04_mrs_l2b"
+                    | "bhoonidhi_resourcesat_liss4"
+                    | "bhoonidhi_irs1a_liss"
+                    | "bhoonidhi_eos04_sm" => "ISRO_BHOONIDHI",
                     "nisar_hdf5_subset" => "NISAR_SUBSET",
                     "usgs_earthquake" => "USGS_FDSN",
                     "ngl_gnss" => "UNR_NGL",
+                    "gem_active_faults" => "GEM_GAF_DB",
                     "ionospheric_ionex" | "igs_gim" => "IGS_IONEX",
                     "gee_catalog" | "gee_chunked_download" | "gee_download" => "GEE_CLOUD",
                     "xyz_satellite_tiles" => "XYZ_TILES",
@@ -28660,6 +28928,48 @@ pub fn maybe_record_geodata_download_task_on_service(
         } else {
             result["task_recorded"] = serde_json::json!(false);
             result["task_record_error"] = serde_json::json!("SAVED_FILE_STAT_FAILED");
+        }
+    } else {
+        reconcile_search_items_with_task_store(service, request, result);
+    }
+}
+
+fn reconcile_search_items_with_task_store(
+    service: &insar_application_service::ApplicationService,
+    request: &OpenGeodataQueryRequest,
+    result: &mut serde_json::Value,
+) {
+    let dataset_str = result
+        .get("dataset")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(request.dataset.as_str())
+        .to_owned();
+    let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if item.get("already_downloaded").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(local_path) = item
+            .get("local_file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let task_id_opt = service
+            .find_completed_external_download_task_id(&dataset_str, Path::new(local_path))
+            .ok()
+            .flatten();
+        if let Some(tid) = task_id_opt {
+            item["task_id"] = serde_json::json!(tid);
+            item["task_recorded"] = serde_json::json!(true);
+        } else {
+            item["task_id"] = Value::Null;
+            item["task_recorded"] = serde_json::json!(false);
         }
     }
 }
@@ -29005,7 +29315,7 @@ pub(crate) fn validate_parquet_structure_file(file: &mut fs::File) -> Result<u64
                 *pos += 1;
                 Ok(())
             }
-            4 | 5 | 6 => {
+            4..=6 => {
                 let _ = read_varint(buf, pos)?;
                 Ok(())
             }
@@ -30492,6 +30802,7 @@ fn execute_noaa_aws_weather_query(
             downloaded_var_count = matched.len();
             let merged = merge_gfs_byte_ranges(&matched);
             let parent_dir = dest.parent().unwrap_or(app_data_dir);
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut tmp_path = make_unique_tmp_path(parent_dir, &item_id, "grib2");
             let max_bytes: u64 = 512 * 1024 * 1024;
             let range_started = std::time::Instant::now();
@@ -30754,9 +31065,8 @@ fn execute_noaa_aws_weather_query(
                 expected_dev_ino,
                 &format!("NOAA_GFS ({item_id})"),
             )
-            .map_err(|e| {
+            .inspect_err(|_e| {
                 let _ = fs::remove_file(&tmp_path);
-                e
             })?;
             drop(open_grib_keepalive);
             downloaded_bytes = total_written;
@@ -31448,6 +31758,74 @@ mod aws_open_data_tests {
 mod tests {
     use super::*;
     use insar_gis::build_synthetic_mapgis_binary_wl;
+
+    #[test]
+    fn coordinate_identity_is_explicit_and_offline() {
+        let input = json!({
+            "coordinate": ["116.404321", "31.824321"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4326",
+            "target_axis_order": "lat_lon",
+            "requested_precision_m": 1000.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["method"], "identity_same_crs");
+        assert_eq!(result["basis"]["same_crs"], true);
+        assert_eq!(result["ballpark"], false);
+        assert_eq!(result["output"]["axis_order"], "lat_lon");
+        assert_eq!(result["output"]["longitude"], 116.404321);
+        assert_eq!(result["output"]["latitude"], 31.824321);
+        assert_eq!(result["output"]["formatted"], "31.8, 116.4");
+    }
+
+    #[test]
+    fn coordinate_invalid_input_fails_before_runtime() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 0.0
+        });
+        let error = execute_coordinate_convert(&input).unwrap_err();
+        assert!(error.contains("COORDINATE_PRECISION_INVALID"), "{error}");
+    }
+
+    #[test]
+    fn coordinate_cross_crs_never_silently_returns_identity() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 1.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        if result["ok"] == true {
+            assert_eq!(result["method"], "proj_crs_to_crs");
+            assert_eq!(result["ballpark"], false);
+            assert_eq!(result["epoch_used"], false);
+            assert!(result.get("output").is_some());
+        } else {
+            assert!(matches!(
+                result["error"].as_str(),
+                Some("GIS_RUNTIME_UNAVAILABLE")
+                    | Some("COORDINATE_CRS_UNAVAILABLE")
+                    | Some("TRANSFORMATION_PARAMETERS_REQUIRED")
+                    | Some("COORDINATE_ACCURACY_UNKNOWN")
+                    | Some("COORDINATE_EPOCH_REQUIRED")
+                    | Some("COORDINATE_TRANSFORM_FAILED")
+            ));
+            assert!(result.get("output").is_none());
+        }
+    }
 
     static GEE_TEST_KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -36976,10 +37354,7 @@ files = [\n\
         let ter_url = build_xyz_tile_url("tianditu_terrain", "", 10, 845, 416, "my_secret");
         assert!(ter_url.contains("tianditu.gov.cn/ter_w/wmts"));
         assert!(ter_url.contains("LAYER=ter"));
-        assert_eq!(
-            redact_tile_url_secrets(&ter_url).contains("my_secret"),
-            false
-        );
+        assert!(!redact_tile_url_secrets(&ter_url).contains("my_secret"));
 
         let cta_url = build_xyz_tile_url("tianditu_terrain_label", "", 10, 845, 416, "my_secret");
         assert!(cta_url.contains("tianditu.gov.cn/cta_w/wmts"));
@@ -39957,7 +40332,7 @@ files = [\n\
                                 .next()
                                 .and_then(|s| s.parse::<u32>().ok())
                                 .unwrap_or(0);
-                            if x_val % 2 == 0 {
+                            if x_val.is_multiple_of(2) {
                                 &pal_srv
                             } else {
                                 &rgba_srv
@@ -40626,7 +41001,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 30;
             px[1] = 150;
             px[2] = 220;
@@ -40760,7 +41135,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_px = vec![0u8; 256 * 256 * 3];
-        for px in rgb_px.chunks_exact_mut(3) {
+        for px in rgb_px.as_chunks_mut::<3>().0 {
             px[0] = 60;
             px[1] = 170;
             px[2] = 90;
@@ -40822,7 +41197,7 @@ files = [\n\
                             .next()
                             .and_then(|s| s.parse::<u32>().ok())
                             .unwrap_or(0);
-                        let (ctype, body): (&str, &[u8]) = if x_val % 2 == 0 {
+                        let (ctype, body): (&str, &[u8]) = if x_val.is_multiple_of(2) {
                             ("image/png", &png_tile)
                         } else {
                             ("image/jpeg", &jpg_tile)
@@ -40988,7 +41363,7 @@ files = [\n\
         let pre_existing_dir = out_dir.join("untouched_dir");
         fs::create_dir_all(&pre_existing_dir).unwrap();
         let mut no_sg: Option<XyzExportStagingGuard> = None;
-        cleanup_xyz_uncommitted_export(&mut no_sg, &[pre_existing_dir.clone()]);
+        cleanup_xyz_uncommitted_export(&mut no_sg, std::slice::from_ref(&pre_existing_dir));
         assert!(pre_existing_dir.is_dir());
 
         // 4. Phase-2 rollback must NOT unlink a file concurrently replaced by an external writer,
@@ -41165,7 +41540,7 @@ files = [\n\
         fs::create_dir_all(&dir).unwrap();
 
         let mut rgb_512 = vec![0u8; 512 * 512 * 3];
-        for px in rgb_512.chunks_exact_mut(3) {
+        for px in rgb_512.as_chunks_mut::<3>().0 {
             px[0] = 40;
             px[1] = 120;
             px[2] = 200;
@@ -41229,7 +41604,7 @@ files = [\n\
                                 / 2.0
                                 * n_tiles;
                             let mut rgba = vec![0u8; 256 * 256 * 4];
-                            for p in rgba.chunks_exact_mut(4) {
+                            for p in rgba.as_chunks_mut::<4>().0 {
                                 p[0] = 15;
                                 p[1] = 25;
                                 p[2] = 35;
@@ -41528,6 +41903,7 @@ files = [\n\
                 state.retained_bytes = 0;
             }
             let _ = reconcile_xyz_recovery_quota(Some(&ipc_reg), None).unwrap();
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let after_dead_prune: XyzRecoveryRegistryFile =
                 serde_json::from_str(&fs::read_to_string(&ipc_reg).unwrap()).unwrap();
             #[cfg(unix)]
@@ -42097,9 +42473,9 @@ files = [\n\
         let gcj_box = box_wgs84_to_gcj02(wgs_box);
         assert!((gcj_box[0] - wgs_box[0]).abs() > 0.003);
         let inv_box = box_gcj02_to_wgs84(gcj_box);
-        for i in 0..4 {
+        for (i, (&inv, &wgs)) in inv_box.iter().zip(&wgs_box).enumerate() {
             assert!(
-                (inv_box[i] - wgs_box[i]).abs() < 1e-4,
+                (inv - wgs).abs() < 1e-4,
                 "box roundtrip mismatch at idx {i}: {:?} vs {:?}",
                 inv_box,
                 wgs_box
@@ -42268,6 +42644,39 @@ files = [\n\
             Duration::from_millis(50),
         );
         assert_eq!(res["task_already_recorded"], true);
+
+        // Search reconciliation attaches real task_id for persisted files and sets task_recorded=false for unrecorded files
+        let mut search_reconcile = json!({
+            "ok": true,
+            "dataset": "xyz_satellite_tiles",
+            "items": [
+                {
+                    "id": "recorded_row",
+                    "already_downloaded": true,
+                    "local_file_path": pmt_path.to_string_lossy().to_string(),
+                },
+                {
+                    "id": "orphan_row",
+                    "already_downloaded": true,
+                    "local_file_path": dir.join("unrecorded_orphan.tif").to_string_lossy().to_string(),
+                }
+            ]
+        });
+        let search_probe_req = OpenGeodataQueryRequest {
+            dataset: "xyz_satellite_tiles".to_owned(),
+            tool_name: Some("search".to_owned()),
+            ..Default::default()
+        };
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &search_probe_req,
+            &mut search_reconcile,
+            Duration::from_millis(5),
+        );
+        assert_eq!(search_reconcile["items"][0]["task_recorded"], true);
+        assert_eq!(search_reconcile["items"][0]["task_id"], res["task_id"]);
+        assert_eq!(search_reconcile["items"][1]["task_recorded"], false);
+        assert_eq!(search_reconcile["items"][1]["task_id"], Value::Null);
 
         let disjoint_err = execute_open_geodata_query(
             &dir,
@@ -42452,13 +42861,12 @@ files = [\n\
         fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
             use flate2::{write::ZlibEncoder, Compression, Crc};
             use std::io::Write;
-            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            let mut row = Vec::with_capacity(1 + 256 * 4);
+            row.push(0);
             for _ in 0..256 {
-                raw_rows.push(0);
-                for _ in 0..256 {
-                    raw_rows.extend_from_slice(&[r, g, b, a]);
-                }
+                row.extend_from_slice(&[r, g, b, a]);
             }
+            let raw_rows = row.repeat(256);
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&raw_rows).unwrap();
             let idat = enc.finish().unwrap();
@@ -43014,13 +43422,12 @@ files = [\n\
 
         fn make_solid_png(r: u8, g: u8, b: u8) -> Vec<u8> {
             use flate2::{write::ZlibEncoder, Compression, Crc};
-            let mut raw_rows = Vec::with_capacity(256 * (1 + 256 * 4));
+            let mut row = Vec::with_capacity(1 + 256 * 4);
+            row.push(0);
             for _ in 0..256 {
-                raw_rows.push(0);
-                for _ in 0..256 {
-                    raw_rows.extend_from_slice(&[r, g, b, 255]);
-                }
+                row.extend_from_slice(&[r, g, b, 255]);
             }
+            let raw_rows = row.repeat(256);
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
             enc.write_all(&raw_rows).unwrap();
             let idat = enc.finish().unwrap();
@@ -44221,7 +44628,7 @@ files = [\n\
 
         let make_tile = |has_marker: bool| -> Vec<u8> {
             let mut rgba = vec![30u8; 256 * 256 * 4];
-            for p in rgba.chunks_exact_mut(4) {
+            for p in rgba.as_chunks_mut::<4>().0 {
                 p[0] = 20;
                 p[1] = 40;
                 p[2] = 60;
@@ -45229,7 +45636,7 @@ files = [\n\
             }
             // 1x1 pixel: green sym 0 (3 bits = 000), red/blue/alpha single=0 (0 bits)
             push_bits(&mut bits, 0, 3);
-            while bits.len() % 8 != 0 {
+            while !bits.len().is_multiple_of(8) {
                 bits.push(0);
             }
             let mut stream = vec![0x2Fu8, 0x00, 0x00, 0x00, 0x00]; // VP8L magic + 1x1, no alpha, ver 0
@@ -45419,5 +45826,135 @@ files = [\n\
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit_gem_active_faults_task_recording_and_reconciliation() {
+        let dir = make_unique_tmp_path(&std::env::temp_dir(), "gem_sqlite_rec", "dir");
+        fs::create_dir_all(&dir).unwrap();
+        let svc = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                dir.join("store.sqlite"),
+            ),
+        );
+        svc.startup().expect("business_store startup");
+
+        let fault_path = dir.join("gem_active_fault_GEM_GAF_1.geojson");
+        fs::write(
+            &fault_path,
+            json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "id": "GEM_GAF_1",
+                    "geometry": { "type": "LineString", "coordinates": [[102.0, 30.5], [102.5, 31.0]] },
+                    "properties": { "catalog_id": "GAF_1", "slip_type": "Reverse" }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let bundle_path = dir.join("gem_active_faults_aoi_deadbeef.geojson");
+        fs::write(
+            &bundle_path,
+            json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "id": "GEM_GAF_1",
+                    "geometry": { "type": "LineString", "coordinates": [[102.0, 30.5], [102.5, 31.0]] },
+                    "properties": { "catalog_id": "GAF_1", "slip_type": "Reverse" }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dl_bundle_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("download".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            ..Default::default()
+        };
+        let mut bundle_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "target_item_id": "GEM_ACTIVE_FAULTS_AOI_deadbeef",
+            "downloaded_file": bundle_path.to_string_lossy().to_string(),
+            "downloaded_path": bundle_path.to_string_lossy().to_string(),
+            "items": [{ "id": "GEM_GAF_1", "already_downloaded": false }]
+        });
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &dl_bundle_req,
+            &mut bundle_res,
+            Duration::from_millis(50),
+        );
+        assert_eq!(bundle_res["task_recorded"], true);
+        let bundle_tid = bundle_res["task_id"].as_str().unwrap().to_owned();
+        assert!(!bundle_tid.is_empty());
+
+        let dl_single_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("download".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            osm_tag: Some("GEM_GAF_1".to_owned()),
+            ..Default::default()
+        };
+        let mut single_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "target_item_id": "GEM_GAF_1",
+            "downloaded_file": fault_path.to_string_lossy().to_string(),
+            "downloaded_path": fault_path.to_string_lossy().to_string(),
+            "items": [{ "id": "GEM_GAF_1", "already_downloaded": true, "local_file_path": fault_path.to_string_lossy().to_string() }]
+        });
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &dl_single_req,
+            &mut single_res,
+            Duration::from_millis(50),
+        );
+        assert_eq!(single_res["task_recorded"], true);
+        let single_tid = single_res["task_id"].as_str().unwrap().to_owned();
+        assert_ne!(single_tid, bundle_tid);
+
+        // Verify search reconciliation binds real task_id for persisted file and flags orphan file unrecorded
+        let mut search_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "items": [
+                {
+                    "id": "GEM_GAF_1",
+                    "already_downloaded": true,
+                    "local_file_path": fault_path.to_string_lossy().to_string()
+                },
+                {
+                    "id": "GEM_GAF_ORPHAN",
+                    "already_downloaded": true,
+                    "local_file_path": dir.join("orphan.geojson").to_string_lossy().to_string()
+                }
+            ]
+        });
+        let search_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("search".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            ..Default::default()
+        };
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &search_req,
+            &mut search_res,
+            Duration::from_millis(5),
+        );
+        assert_eq!(search_res["items"][0]["task_recorded"], true);
+        assert_eq!(search_res["items"][0]["task_id"], single_tid);
+        assert_eq!(search_res["items"][1]["task_recorded"], false);
+        assert_eq!(search_res["items"][1]["task_id"], Value::Null);
+
+        let _ = svc.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

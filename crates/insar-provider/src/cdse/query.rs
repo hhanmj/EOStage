@@ -795,7 +795,9 @@ fn hex_decode(value: &str) -> Option<String> {
     }
     let bytes = value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| Some((hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?))
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(bytes).ok()

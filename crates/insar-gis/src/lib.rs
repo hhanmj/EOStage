@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
+mod coordinate;
 pub mod geo_vector;
 pub mod lbs;
 pub mod mapgis;
@@ -71,6 +72,14 @@ pub enum NativeGisErrorCode {
     DemInvalidRaster,
     DemCrsMissing,
     DemReprojectionFailed,
+    CoordinateInputInvalid,
+    CoordinatePrecisionInvalid,
+    CoordinateCrsUnsupported,
+    CoordinateCrsUnavailable,
+    CoordinateTransformationRequired,
+    CoordinateAccuracyUnknown,
+    CoordinateEpochRequired,
+    CoordinateTransformFailed,
     VerticalGridMissing,
     VerticalGridIdentityMismatch,
     VerticalGridNotProductionAdmitted,
@@ -87,6 +96,14 @@ impl NativeGisErrorCode {
             Self::DemInvalidRaster => "DEM_INVALID_RASTER",
             Self::DemCrsMissing => "DEM_CRS_MISSING",
             Self::DemReprojectionFailed => "DEM_REPROJECTION_FAILED",
+            Self::CoordinateInputInvalid => "COORDINATE_INPUT_INVALID",
+            Self::CoordinatePrecisionInvalid => "COORDINATE_PRECISION_INVALID",
+            Self::CoordinateCrsUnsupported => "COORDINATE_CRS_UNSUPPORTED",
+            Self::CoordinateCrsUnavailable => "COORDINATE_CRS_UNAVAILABLE",
+            Self::CoordinateTransformationRequired => "TRANSFORMATION_PARAMETERS_REQUIRED",
+            Self::CoordinateAccuracyUnknown => "COORDINATE_ACCURACY_UNKNOWN",
+            Self::CoordinateEpochRequired => "COORDINATE_EPOCH_REQUIRED",
+            Self::CoordinateTransformFailed => "COORDINATE_TRANSFORM_FAILED",
             Self::VerticalGridMissing => "VERTICAL_GRID_MISSING",
             Self::VerticalGridIdentityMismatch => "VERTICAL_GRID_IDENTITY_MISMATCH",
             Self::VerticalGridNotProductionAdmitted => "VERTICAL_GRID_NOT_PRODUCTION_ADMITTED",
@@ -179,6 +196,17 @@ impl NativeGisEngine {
             runtime_root: Some(root),
             runtime: Some(std::sync::Arc::new(native_runtime)),
             vertical_grids,
+        })
+    }
+
+    pub(crate) fn from_product_identity_for_coordinate(
+        identity: &NativeGisRuntimeIdentity,
+    ) -> Result<Self, NativeGisError> {
+        let native_runtime = runtime::NativeGisRuntime::load_identity_for_proj(identity)?;
+        Ok(Self {
+            runtime_root: Some(identity.root().to_path_buf()),
+            runtime: Some(std::sync::Arc::new(native_runtime)),
+            vertical_grids: VerticalGridRegistry::default(),
         })
     }
 
@@ -340,6 +368,16 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::inspect_raster_source(runtime, source)
+    }
+
+    pub fn convert_coordinate(
+        &self,
+        request: &insar_core::ValidatedCoordinateInput,
+    ) -> Result<Value, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        coordinate::transform_coordinate(runtime, request)
     }
 
     pub fn probe_raster_pixel(
@@ -830,6 +868,7 @@ pub struct LazyNativeGisEngine {
     identity: Option<NativeGisRuntimeIdentity>,
     vertical_grid_root: Option<std::path::PathBuf>,
     initialized: Arc<OnceLock<Result<NativeGisEngine, NativeGisError>>>,
+    proj_initialized: Arc<OnceLock<Result<NativeGisEngine, NativeGisError>>>,
 }
 
 impl LazyNativeGisEngine {
@@ -838,6 +877,7 @@ impl LazyNativeGisEngine {
             identity: None,
             vertical_grid_root: None,
             initialized: Arc::new(OnceLock::new()),
+            proj_initialized: Arc::new(OnceLock::new()),
         }
     }
 
@@ -855,7 +895,26 @@ impl LazyNativeGisEngine {
             identity: Some(NativeGisRuntimeIdentity::from_product_root(runtime_root)?),
             vertical_grid_root: Some(vertical_grid_root.as_ref().to_path_buf()),
             initialized: Arc::new(OnceLock::new()),
+            proj_initialized: Arc::new(OnceLock::new()),
         })
+    }
+
+    pub fn from_product_root_for_coordinate(
+        root: impl AsRef<Path>,
+    ) -> Result<Self, NativeGisError> {
+        Ok(Self {
+            identity: Some(NativeGisRuntimeIdentity::from_product_root_for_proj(root)?),
+            vertical_grid_root: None,
+            initialized: Arc::new(OnceLock::new()),
+            proj_initialized: Arc::new(OnceLock::new()),
+        })
+    }
+
+    pub fn discover_product_for_coordinate() -> Self {
+        let Some((runtime_root, _)) = discovered_product_roots() else {
+            return Self::unavailable();
+        };
+        Self::from_product_root_for_coordinate(runtime_root).unwrap_or_else(|_| Self::unavailable())
     }
 
     pub fn discover_product() -> Self {
@@ -887,6 +946,16 @@ impl LazyNativeGisEngine {
                 NativeGisError::unavailable("product-owned vertical-grid root is unavailable")
             })?;
             NativeGisEngine::from_product_identity_and_grid_root(identity, vertical_grid_root)
+        });
+        initialized.as_ref().map_err(Clone::clone)
+    }
+
+    fn proj_engine(&self) -> Result<&NativeGisEngine, NativeGisError> {
+        let initialized = self.proj_initialized.get_or_init(|| {
+            let identity = self.identity.as_ref().ok_or_else(|| {
+                NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+            })?;
+            NativeGisEngine::from_product_identity_for_coordinate(identity)
         });
         initialized.as_ref().map_err(Clone::clone)
     }
@@ -958,6 +1027,13 @@ impl LazyNativeGisEngine {
 
     pub fn inspect_raster_source(&self, source: &str) -> Result<Value, NativeGisError> {
         self.engine()?.inspect_raster_source(source)
+    }
+
+    pub fn convert_coordinate(
+        &self,
+        request: &insar_core::ValidatedCoordinateInput,
+    ) -> Result<Value, NativeGisError> {
+        self.proj_engine()?.convert_coordinate(request)
     }
 
     pub fn probe_raster_pixel(
@@ -1381,33 +1457,30 @@ pub fn default_user_runtime_root() -> std::path::PathBuf {
             std::env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
-        })
-        .or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .map(|home| home.join("Library").join("Application Support"))
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                std::env::var_os("XDG_DATA_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .filter(|v| !v.is_empty())
-                            .map(std::path::PathBuf::from)
-                            .map(|home| home.join(".local").join("share"))
-                    })
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
-        .unwrap_or_else(std::env::temp_dir);
+        });
+    #[cfg(unix)]
+    let base = base.or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join("Library").join("Application Support"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .map(|home| home.join(".local").join("share"))
+                })
+        }
+    });
+    let base = base.unwrap_or_else(std::env::temp_dir);
     base.join("EOStage")
 }
 

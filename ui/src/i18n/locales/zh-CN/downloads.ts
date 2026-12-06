@@ -67,6 +67,7 @@ export const downloads = {
     aria: "数据类型筛选",
     all: "全部",
     dem: "DEM 转换",
+    gemActiveFaults: "GEM 活动断层",
     other: "其他",
     statusAria: "任务状态筛选",
     statusAll: "全部",

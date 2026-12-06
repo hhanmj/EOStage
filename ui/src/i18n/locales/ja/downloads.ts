@@ -69,6 +69,7 @@ export const downloads: Messages["downloads"] = {
     aria: "データ種別で絞り込み",
     all: "すべて",
     dem: "DEM 変換",
+    gemActiveFaults: "GEM 活断層",
     other: "その他",
     statusAria: "タスク状態で絞り込み",
     statusAll: "すべて",

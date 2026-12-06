@@ -72,6 +72,7 @@ export const downloads: Messages["downloads"] = {
     aria: "Filter by data type",
     all: "All",
     dem: "DEM conversion",
+    gemActiveFaults: "GEM Active Faults",
     other: "Other",
     statusAria: "Filter by task status",
     statusAll: "All",

@@ -291,7 +291,7 @@ fn long_transfer_uses_idle_read_timeout_instead_of_total_file_deadline() {
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
             .unwrap();
-        for byte in [b'a', b'b', b'c'] {
+        for byte in *b"abc" {
             stream.write_all(&[byte]).unwrap();
             stream.flush().unwrap();
             thread::sleep(Duration::from_millis(70));

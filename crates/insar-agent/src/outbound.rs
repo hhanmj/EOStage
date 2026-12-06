@@ -2040,7 +2040,7 @@ mod tests {
         let sent = messages(&[tool]);
         assert!(!sent[0].content.contains(jwt), "{}", sent[0].content);
         assert!(
-            !nested_value(&json!(format!("Basic dXNlcjpwYXNzd29yZA== x")))
+            !nested_value(&json!("Basic dXNlcjpwYXNzd29yZA== x".to_string()))
                 .to_string()
                 .contains("dXNlcjpw")
         );

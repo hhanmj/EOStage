@@ -634,9 +634,7 @@ fn wildcard_match_ascii(pattern: &str, text: &str) -> bool {
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
     while ti < t.len() {
-        if pi < p.len()
-            && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase())
-        {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -1012,6 +1010,7 @@ fn build_pinned_client_for_hop(
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_with_validated_redirects(
     application: &AgentApplication,
     initial_url: &str,
@@ -1633,6 +1632,7 @@ fn remove_regular_file_if_present(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() && meta.file_type().is_file() {
             #[cfg(windows)]
+            #[allow(clippy::permissions_set_readonly_false)]
             {
                 let mut perms = meta.permissions();
                 if perms.readonly() {
@@ -1801,8 +1801,7 @@ fn is_valid_zip_pe_overlay(f: &mut File, overlay_start: u64, full_overlay_len: u
             || total_entries == 0xFFFF
             || cd_size == 0xFFFF_FFFF
             || cd_offset == 0xFFFF_FFFF
-            || cd_size < 46
-            || cd_size > 16 * 1024 * 1024
+            || !(46..=16 * 1024 * 1024).contains(&cd_size)
             || cd_offset
                 .checked_add(cd_size)
                 .is_none_or(|cd_end| cd_end > eocd_rel_off)
@@ -1970,7 +1969,7 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     if !matches!(machine, 0x8664 | 0xAA64 | 0x014C) || !(1..=96).contains(&num_sections) {
         return Err("INSTALLER_INVALID_EXE: PE 架构或节表计数异常".to_owned());
     }
-    if size_of_opt < 96 || size_of_opt > 4096 {
+    if !(96..=4096).contains(&size_of_opt) {
         return Err("INSTALLER_INVALID_EXE: PE OptionalHeader 长度异常".to_owned());
     }
     let opt_end = e_lfanew
@@ -2055,7 +2054,7 @@ fn validate_pe_structure(f: &mut File, file_len: u64) -> Result<(), String> {
     let mut has_nonempty_section = false;
     let mut max_raw_end = size_of_headers;
 
-    for sec in sec_buf.chunks_exact(40) {
+    for sec in sec_buf.as_chunks::<40>().0 {
         let virt_size = u32::from_le_bytes([sec[8], sec[9], sec[10], sec[11]]) as u64;
         let virt_addr = u32::from_le_bytes([sec[12], sec[13], sec[14], sec[15]]) as u64;
         let size_of_raw = u32::from_le_bytes([sec[16], sec[17], sec[18], sec[19]]) as u64;
@@ -2578,8 +2577,7 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
     if version != 4
         || header_size != 512
         || data_fork_len == 0
-        || xml_len < 32
-        || xml_len > 4 * 1024 * 1024
+        || !(32..=4 * 1024 * 1024).contains(&xml_len)
         || data_fork_offset
             .checked_add(data_fork_len)
             .is_none_or(|end| end > payload_limit)
@@ -2657,7 +2655,7 @@ fn validate_dmg_udif_structure(f: &mut File, file_len: u64) -> Result<(), String
             let mut next_sector = 0u64;
             let mut payload_chunks = 0usize;
             let mut terminator_seen = false;
-            for chunk_rec in mish_bytes[204..expected_mish_len].chunks_exact(40) {
+            for chunk_rec in mish_bytes[204..expected_mish_len].as_chunks::<40>().0 {
                 if terminator_seen {
                     return Err("INSTALLER_INVALID_DMG: mish 终止块后存在额外块记录".to_owned());
                 }
@@ -2788,13 +2786,10 @@ fn validate_pkg_xar_structure(f: &mut File, file_len: u64) -> Result<(), String>
     let heap_start = hdr_size
         .checked_add(toc_compressed)
         .ok_or_else(|| "INSTALLER_INVALID_PKG: XAR 头/TOC 偏移溢出".to_owned())?;
-    if hdr_size < 28
-        || hdr_size > 1024
+    if !(28..=1024).contains(&hdr_size)
         || version != 1
-        || toc_compressed < 8
-        || toc_compressed > 4 * 1024 * 1024
-        || toc_uncompressed < 16
-        || toc_uncompressed > 16 * 1024 * 1024
+        || !(8..=4 * 1024 * 1024).contains(&toc_compressed)
+        || !(16..=16 * 1024 * 1024).contains(&toc_uncompressed)
         || heap_start > file_len
     {
         return Err("INSTALLER_INVALID_PKG: XAR 头参数或 TOC 长度越界".to_owned());
@@ -3701,6 +3696,7 @@ fn download_and_apply_app_update_inner(
     #[cfg(windows)]
     let mut win_ro_restore = WindowsReadonlyRestoreGuard(None);
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     if let Ok(existing_meta) = fs::symlink_metadata(&final_path) {
         if !existing_meta.file_type().is_symlink() && existing_meta.permissions().readonly() {
             let mut perms = existing_meta.permissions();
@@ -5115,12 +5111,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             443,
             Instant::now() + Duration::from_secs(5),
             "UPDATE_CHECK_TIMEOUT",
-            |_, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "no local dns",
-                ))
-            },
+            |_, _| Err(std::io::Error::other("no local dns")),
         )
         .expect("proxy route succeeds when local DNS cannot resolve external hostnames");
     }

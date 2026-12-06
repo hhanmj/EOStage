@@ -1680,8 +1680,10 @@ impl NisarSubsetMetadataSnapshotV1 {
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
         Ok(bytes
-            .chunks_exact(8)
-            .map(|chunk| f64::from_ne_bytes(chunk.try_into().expect("exact f64 chunk")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| f64::from_ne_bytes(*chunk))
             .collect())
     }
 }
@@ -7206,7 +7208,9 @@ fn decode_science_chunk(
             return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
         }
         return Ok(bytes
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|value| CFloat32 {
                 r: f32::from_le_bytes(value[..4].try_into().expect("four-byte real")),
                 i: f32::from_le_bytes(value[4..].try_into().expect("four-byte imaginary")),
@@ -7220,7 +7224,9 @@ fn decode_science_chunk(
                 return Err(NisarSubsetWriteError::BlockEvidenceInvalid);
             }
             Ok(bytes
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|value| CFloat32 {
                     r: f32::from_le_bytes(value[..4].try_into().expect("four-byte real")),
                     i: f32::from_le_bytes(value[4..].try_into().expect("four-byte imaginary")),
@@ -11920,13 +11926,7 @@ fn read_source_metadata(
         if shape.len() != 2 || shape[1] != 2 || values.len() != shape[0].saturating_mul(2) {
             return Err(NisarSubsetWriteError::MetadataInvalid);
         }
-        valid_samples.insert(
-            frequency.clone(),
-            values
-                .chunks_exact(2)
-                .map(|pair| [pair[0], pair[1]])
-                .collect(),
-        );
+        valid_samples.insert(frequency.clone(), values.as_chunks::<2>().0.to_vec());
     }
     let epsg_dataset = open_metadata_dataset(&file, &format!("{geolocation_path}/epsg"))?;
     charge_numeric_dataset::<i32>(&file, &epsg_dataset, &[0], &mut budget, cancelled)?;
@@ -12923,31 +12923,21 @@ fn validate_hard_link_path(file: &File, path: &str) -> Result<(), NisarSubsetWri
 }
 
 fn triples(values: &[f64]) -> Result<Vec<[f64; 3]>, NisarSubsetWriteError> {
-    values
-        .chunks_exact(3)
-        .map(|chunk| Ok([chunk[0], chunk[1], chunk[2]]))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|result| {
-            if result.len() * 3 == values.len() {
-                Ok(result)
-            } else {
-                Err(NisarSubsetWriteError::MetadataInvalid)
-            }
-        })
+    let (chunks, rem) = values.as_chunks::<3>();
+    if rem.is_empty() {
+        Ok(chunks.to_vec())
+    } else {
+        Err(NisarSubsetWriteError::MetadataInvalid)
+    }
 }
 
 fn quads(values: &[f64]) -> Result<Vec<[f64; 4]>, NisarSubsetWriteError> {
-    values
-        .chunks_exact(4)
-        .map(|chunk| Ok([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect::<Result<Vec<_>, _>>()
-        .and_then(|result| {
-            if result.len() * 4 == values.len() {
-                Ok(result)
-            } else {
-                Err(NisarSubsetWriteError::MetadataInvalid)
-            }
-        })
+    let (chunks, rem) = values.as_chunks::<4>();
+    if rem.is_empty() {
+        Ok(chunks.to_vec())
+    } else {
+        Err(NisarSubsetWriteError::MetadataInvalid)
+    }
 }
 
 fn validate_metadata_evidence(

@@ -1556,33 +1556,30 @@ pub fn default_store_path() -> PathBuf {
             std::env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
-        })
-        .or_else(|| {
-            #[cfg(target_os = "macos")]
-            {
-                std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .map(|home| home.join("Library").join("Application Support"))
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                std::env::var_os("XDG_DATA_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .filter(|v| !v.is_empty())
-                            .map(PathBuf::from)
-                            .map(|home| home.join(".local").join("share"))
-                    })
-            }
-            #[cfg(not(unix))]
-            {
-                None
-            }
-        })
-        .unwrap_or_else(std::env::temp_dir);
+        });
+    #[cfg(unix)]
+    let base = base.or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .map(|home| home.join("Library").join("Application Support"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .map(|home| home.join(".local").join("share"))
+                })
+        }
+    });
+    let base = base.unwrap_or_else(std::env::temp_dir);
     base.join("EOStage").join("v3").join("tasks.sqlite3")
 }
 
@@ -10370,6 +10367,7 @@ impl ApplicationService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn save_reused_sar_cache_batch<F>(
         &self,
         request: &ApplicationSarSearchAndFreezeRequest,

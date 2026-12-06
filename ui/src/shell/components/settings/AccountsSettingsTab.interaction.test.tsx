@@ -31,7 +31,7 @@ test.afterEach(() => {
   clearTestDesktopShellBridge();
 });
 
-test("account-backed sources (including OpenTopography, GACOS, GEE) precede anonymous MPC and show dynamic 58-channel coverage", () => {
+test("account-backed sources (including OpenTopography, GACOS, GEE) precede anonymous MPC and show dynamic 59-channel coverage", () => {
   const view = render(<AccountsSettingsTab />);
   const ids = Array.from(view.container.querySelectorAll("[id^='account-card-']")).map((element) => element.id);
   assert.deepEqual(ids, [
@@ -60,7 +60,7 @@ test("account-backed sources (including OpenTopography, GACOS, GEE) precede anon
   assert.ok(view.queryByTestId("accounts-51-channel-summary") === null);
   const bhoonidhiCard = view.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
   assert.ok(within(bhoonidhiCard).queryByText("覆盖 1 个数据源") === null);
-  assert.ok(within(bhoonidhiCard).getByText("NISAR S-Band 全系列 8 级产品 印度航天局官方归档"));
+  assert.ok(within(bhoonidhiCard).getByText("NISAR S-Band（8 级）、EOS-04 MRS L2B / 土壤湿度、ResourceSat LISS-4 与 IRS-1A 历史光学"));
   assert.ok(view.getByTestId("open-direct-channels-summary").textContent?.includes("COMET-LiCSAR"));
 
   assert.equal(view.queryByText("默认数据落盘存储根路径"), null);
@@ -674,7 +674,7 @@ test("unified open-direct channels grid merges MPC and 12 public endpoints with 
   const summaryGrid = view.getByTestId("open-direct-channels-summary");
   assert.ok(summaryGrid.className.includes("eo-settings-card-row-static"), "Open direct channels container must disable container-wide hover highlight");
   const cards = summaryGrid.querySelectorAll("[data-testid^='open-channel-card-']");
-  assert.equal(cards.length, 13, "Expected MPC + 12 open direct endpoints in unified 13-card grid");
+  assert.equal(cards.length, 14, "Expected MPC + 13 open direct endpoints in unified 14-card grid");
   assert.ok(summaryGrid.querySelector("#account-card-mpc"), "MPC must remain inside the unified grid");
 
   fireEvent.click(view.getByTestId("account-portal-link-mpc"));

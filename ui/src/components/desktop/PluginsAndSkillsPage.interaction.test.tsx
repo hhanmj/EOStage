@@ -1100,6 +1100,7 @@ test("Plugins & Skills Page - 完整交互与真实性测试套件", async (t) =
           install_root: "/tmp/runtime",
           manifest_found: true,
           app_version: "2.2.0",
+          host_platform: "macos-aarch64",
           components: [
             {
               id: "native-gis-runtime",

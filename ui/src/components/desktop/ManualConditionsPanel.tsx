@@ -216,6 +216,13 @@ export interface WorkbenchToolOptionsSnapshot {
   derivedSarTrack?: string;
   derivedSarFrame?: string;
   usgsDeclassDownloadableOnly?: boolean;
+  bhoonidhiEos04Orbit?: "ALL" | "ASCENDING" | "DESCENDING";
+  bhoonidhiEos04Polarization?: "ALL" | "DH" | "DV" | "HH" | "VV";
+  bhoonidhiEos04LookDirection?: "ALL" | "LEFT" | "RIGHT";
+  mpcS1RtcPlatform?: "ALL" | "S1A" | "S1B" | "S1C" | "S1D";
+  gemSlipType?: "ALL" | "Reverse" | "Normal" | "Strike-Slip" | "Subduction" | "Spreading";
+  gemMinSlipRate?: string;
+  gemFaultQuery?: string;
   nisarProductLevel?: string;
   nisarReleaseTiers?: ("validated" | "provisional")[];
   geeAssetId: string;
@@ -462,6 +469,13 @@ let workbenchToolOptionsState: WorkbenchToolOptionsSnapshot = {
   derivedSarTrack: "",
   derivedSarFrame: "",
   usgsDeclassDownloadableOnly: false,
+  bhoonidhiEos04Orbit: "ALL",
+  bhoonidhiEos04Polarization: "ALL",
+  bhoonidhiEos04LookDirection: "ALL",
+  mpcS1RtcPlatform: "ALL",
+  gemSlipType: "ALL",
+  gemMinSlipRate: "",
+  gemFaultQuery: "",
   nisarProductLevel: "RSLC",
   nisarReleaseTiers: ["validated", "provisional"],
   geeAssetId: "ALL",
@@ -1334,7 +1348,7 @@ export function ManualConditionsPanel({
         if (missing.length > 0 && onRequireRuntimeComponents) {
           onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
         } else {
-          recordPreviewFailure(String(res.error || "本地 DEM 转换预览失败"));
+          recordPreviewFailure(String(res.error || t("mapWorkbench.helpers.conversionFailed")));
         }
       }
     } catch (err) {
@@ -1344,7 +1358,7 @@ export function ManualConditionsPanel({
       if (missing.length > 0 && onRequireRuntimeComponents) {
         onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
       } else {
-        recordPreviewFailure(explainActionError(err, "本地 DEM 转换预览失败"));
+        recordPreviewFailure(explainActionError(err, t("mapWorkbench.helpers.conversionFailed")));
       }
     } finally {
       setToolPreviewBusy(false);
@@ -3833,6 +3847,7 @@ export function ManualConditionsPanel({
                     "science.comet.licsar.v1",
                     "event.usgs.earthquake.v1",
                     "geodesy.ngl.gnss.v1",
+                    "geodesy.gem.active-faults.v1",
                     "atmospheric.era5.reanalysis.v1",
                     "ionospheric.igs.gim.v1",
                     "orbit.nisar.oe.v1",
@@ -3845,6 +3860,12 @@ export function ManualConditionsPanel({
                     "science.noaa.aws-weather.v1",
                     "science.overture.maps.v1",
                     "science.usgs.declass.v1",
+                    "science.isro.eos04.mrs-l2b.v1",
+                    "science.isro.resourcesat.liss4.v1",
+                    "science.isro.irs1a.liss.v1",
+                    "science.isro.eos04.sm.v1",
+                    "science.opera.rtc-s1.v1",
+                    "science.mpc.sentinel-1-rtc.v1",
                   ].includes(activeResourceId) && (
                     <div className="flex flex-col gap-2.5 pt-1">
                   {/* 专题科学/辅助数据源子产品与保存目录筛选器 */}
@@ -3999,7 +4020,11 @@ export function ManualConditionsPanel({
                                 data-testid="derived-sar-frame-input"
                                 aria-label={T.frameLabel}
                                 value={toolOptions.derivedSarFrame || ""}
-                                placeholder={T.framePlaceholder}
+                                placeholder={
+                                  activeResourceId === "science.opera.rtc-s1.v1"
+                                    ? T.operaRtcBurstPlaceholder
+                                    : T.framePlaceholder
+                                }
                                 onChange={(e) =>
                                   updateWorkbenchToolOptions({ derivedSarFrame: e.target.value })
                                 }
@@ -4309,6 +4334,336 @@ export function ManualConditionsPanel({
                           )}
                           <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
                             {T.declassOrderNote}
+                          </div>
+                        </div>
+                      )}
+                      {activeResourceId === "science.isro.eos04.mrs-l2b.v1" && (
+                        <div className="flex flex-col gap-2" data-testid="bhoonidhi-eos04-mrs-l2b-panel">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.bhoonidhiOrbitLabel}</span>
+                            <SpSelect
+                              value={toolOptions.bhoonidhiEos04Orbit || "ALL"}
+                              onChange={(val) =>
+                                updateWorkbenchToolOptions({
+                                  bhoonidhiEos04Orbit: val as "ALL" | "ASCENDING" | "DESCENDING",
+                                })
+                              }
+                              options={[
+                                { value: "ALL", label: T.bhoonidhiAll },
+                                { value: "ASCENDING", label: "Ascending" },
+                                { value: "DESCENDING", label: "Descending" },
+                              ]}
+                              aria-label={T.bhoonidhiOrbitLabel}
+                            />
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.bhoonidhiPolLabel}</span>
+                              <SpSelect
+                                value={toolOptions.bhoonidhiEos04Polarization || "ALL"}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    bhoonidhiEos04Polarization: val as "ALL" | "DH" | "DV" | "HH" | "VV",
+                                  })
+                                }
+                                options={[
+                                  { value: "ALL", label: T.bhoonidhiAll },
+                                  { value: "DH", label: "DH (HH+HV)" },
+                                  { value: "DV", label: "DV (VV+VH)" },
+                                  { value: "HH", label: "HH" },
+                                  { value: "VV", label: "VV" },
+                                ]}
+                                aria-label={T.bhoonidhiPolLabel}
+                              />
+                            </div>
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.bhoonidhiLookLabel}</span>
+                              <SpSelect
+                                value={toolOptions.bhoonidhiEos04LookDirection || "ALL"}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    bhoonidhiEos04LookDirection: val as "ALL" | "LEFT" | "RIGHT",
+                                  })
+                                }
+                                options={[
+                                  { value: "ALL", label: T.bhoonidhiAll },
+                                  { value: "LEFT", label: "Left" },
+                                  { value: "RIGHT", label: "Right" },
+                                ]}
+                                aria-label={T.bhoonidhiLookLabel}
+                              />
+                            </div>
+                          </div>
+                          <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                            {T.bhoonidhiEos04Note}
+                          </div>
+                        </div>
+                      )}
+                      {activeResourceId === "science.isro.resourcesat.liss4.v1" && (
+                        <div className="flex flex-col gap-1" data-testid="bhoonidhi-resourcesat-liss4-panel">
+                          <span className="text-xs text-sp-text-secondary">{T.bhoonidhiPlatformLabel}</span>
+                          <SpSelect
+                            value={pickSubVal(
+                              ["ALL", "ResourceSat-2A_LISS4-MX70_L2", "ResourceSat-2_LISS4-MX70_L2"],
+                              "ALL",
+                            )}
+                            onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                            options={[
+                              { value: "ALL", label: T.bhoonidhiAll },
+                              { value: "ResourceSat-2A_LISS4-MX70_L2", label: "ResourceSat-2A LISS-4 (~5.8 m)" },
+                              { value: "ResourceSat-2_LISS4-MX70_L2", label: "ResourceSat-2 LISS-4 (~5.8 m)" },
+                            ]}
+                            aria-label={T.bhoonidhiPlatformLabel}
+                          />
+                        </div>
+                      )}
+                      {activeResourceId === "science.isro.irs1a.liss.v1" && (
+                        <div className="flex flex-col gap-2" data-testid="bhoonidhi-irs1a-liss-panel">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.bhoonidhiSensorLabel}</span>
+                            <SpSelect
+                              value={pickSubVal(
+                                ["ALL", "IRS-1A_LISS-2_L2", "IRS-1A_LISS-1_L2"],
+                                "ALL",
+                              )}
+                              onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                              options={[
+                                { value: "ALL", label: T.bhoonidhiAll },
+                                { value: "IRS-1A_LISS-2_L2", label: "IRS-1A LISS-2 (~36.25 m)" },
+                                { value: "IRS-1A_LISS-1_L2", label: "IRS-1A LISS-1 (~72.5 m)" },
+                              ]}
+                              aria-label={T.bhoonidhiSensorLabel}
+                            />
+                          </div>
+                          {((startDate && (startDate < "1988-01-01" || startDate > "1996-12-31")) ||
+                            (endDate && (endDate < "1988-01-01" || endDate > "1996-12-31")) ||
+                            (startDate && endDate && startDate > endDate)) && (
+                            <div
+                              data-testid="bhoonidhi-irs1a-date-warning"
+                              className="flex flex-col gap-1.5 rounded-sp-sm border border-sp-warning-text/30 bg-sp-warning-bg px-2.5 py-2 text-xs text-sp-warning-text leading-snug"
+                            >
+                              <span>{T.bhoonidhiIrs1aDateWarning}</span>
+                              <button
+                                type="button"
+                                data-testid="bhoonidhi-irs1a-reset-dates"
+                                onClick={() => {
+                                  onStartDateChange("1989-01-01");
+                                  onEndDateChange("1989-12-31");
+                                }}
+                                className="self-start h-6 px-2 rounded-sp-sm border border-sp-warning-text/40 bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer"
+                              >
+                                {T.bhoonidhiIrs1aResetDates}
+                              </button>
+                            </div>
+                          )}
+                          <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                            {T.bhoonidhiIrs1aNote}
+                          </div>
+                        </div>
+                      )}
+                      {activeResourceId === "science.isro.eos04.sm.v1" && (
+                        <div
+                          data-testid="bhoonidhi-eos04-sm-panel"
+                          className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]"
+                        >
+                          {T.bhoonidhiSmNote}
+                        </div>
+                      )}
+                      {activeResourceId === "science.opera.rtc-s1.v1" && (() => {
+                        const selectedRtcLayer = pickSubVal(
+                          [
+                            "VV",
+                            "VH",
+                            "HH",
+                            "HV",
+                            "MASK",
+                            "STATIC_LOCAL_INCIDENCE",
+                            "STATIC_INCIDENCE",
+                            "STATIC_MASK",
+                            "STATIC_NLK",
+                            "STATIC_ANF_SIGMA0",
+                            "STATIC_ANF_BETA0",
+                          ],
+                          "VV",
+                        );
+                        const isStaticRtcLayer = selectedRtcLayer.startsWith("STATIC_");
+                        return (
+                          <div className="flex flex-col gap-2" data-testid="opera-rtc-s1-panel">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.operaRtcLayerLabel}</span>
+                              <SpSelect
+                                value={selectedRtcLayer}
+                                onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                                options={[
+                                  { value: "VV", label: T.operaRtcLayerNames.VV },
+                                  { value: "VH", label: T.operaRtcLayerNames.VH },
+                                  { value: "HH", label: T.operaRtcLayerNames.HH },
+                                  { value: "HV", label: T.operaRtcLayerNames.HV },
+                                  { value: "MASK", label: T.operaRtcLayerNames.MASK },
+                                  { value: "STATIC_LOCAL_INCIDENCE", label: T.operaRtcLayerNames.STATIC_LOCAL_INCIDENCE },
+                                  { value: "STATIC_INCIDENCE", label: T.operaRtcLayerNames.STATIC_INCIDENCE },
+                                  { value: "STATIC_MASK", label: T.operaRtcLayerNames.STATIC_MASK },
+                                  { value: "STATIC_NLK", label: T.operaRtcLayerNames.STATIC_NLK },
+                                  { value: "STATIC_ANF_SIGMA0", label: T.operaRtcLayerNames.STATIC_ANF_SIGMA0 },
+                                  { value: "STATIC_ANF_BETA0", label: T.operaRtcLayerNames.STATIC_ANF_BETA0 },
+                                ]}
+                                aria-label={T.operaRtcLayerAria}
+                              />
+                            </div>
+                            <div className="flex flex-col gap-1" data-testid="opera-rtc-orbit-group">
+                              <span className="text-xs text-sp-text-secondary">{T.operaRtcOrbitLabel}</span>
+                              <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
+                                {[
+                                  { label: T.operaRtcAll, val: "all" },
+                                  { label: "Ascending", val: "ascending" },
+                                  { label: "Descending", val: "descending" },
+                                ].map((item) => (
+                                  <button
+                                    key={item.val}
+                                    type="button"
+                                    onClick={() => onOrbitDirectionChange(item.val)}
+                                    className={cn(
+                                      "flex-1 px-1 min-[1600px]:px-2 py-1 text-xs text-center rounded-sp-sm whitespace-nowrap transition-colors cursor-pointer",
+                                      (orbitDirection || "all") === item.val
+                                        ? "bg-sp-surface text-sp-text font-semibold shadow-card"
+                                        : "text-sp-text-secondary hover:text-sp-text"
+                                    )}
+                                  >
+                                    {item.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            {isStaticRtcLayer && (
+                              <div
+                                data-testid="opera-rtc-static-date-hint"
+                                className="rounded-sp-sm border border-sp-line bg-sp-card px-2.5 py-1.5 text-xs text-sp-text-secondary leading-snug"
+                              >
+                                {T.operaRtcStaticDateHint}
+                              </div>
+                            )}
+                            <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                              {T.operaRtcNote}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      {activeResourceId === "science.mpc.sentinel-1-rtc.v1" && (() => {
+                        const selectedPol = pickSubVal(["VV", "VH", "HH", "HV"], "VV");
+                        return (
+                          <div className="flex flex-col gap-2" data-testid="mpc-s1-rtc-panel">
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.mpcS1RtcPolLabel}</span>
+                              <SpSelect
+                                value={selectedPol}
+                                onChange={(val) => updateWorkbenchToolOptions({ openGeodataSubProduct: val })}
+                                options={[
+                                  { value: "VV", label: T.mpcS1RtcPolNames.VV },
+                                  { value: "VH", label: T.mpcS1RtcPolNames.VH },
+                                  { value: "HH", label: T.mpcS1RtcPolNames.HH },
+                                  { value: "HV", label: T.mpcS1RtcPolNames.HV },
+                                ]}
+                                aria-label={T.mpcS1RtcPolAria}
+                              />
+                            </div>
+                            <div className="flex flex-col gap-1" data-testid="mpc-s1-rtc-orbit-group">
+                              <span className="text-xs text-sp-text-secondary">{T.mpcS1RtcOrbitLabel}</span>
+                              <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
+                                {[
+                                  { label: T.mpcS1RtcAll, val: "all" },
+                                  { label: "Ascending", val: "ascending" },
+                                  { label: "Descending", val: "descending" },
+                                ].map((item) => (
+                                  <button
+                                    key={item.val}
+                                    type="button"
+                                    onClick={() => onOrbitDirectionChange(item.val)}
+                                    className={cn(
+                                      "flex-1 px-1 min-[1600px]:px-2 py-1 text-xs text-center rounded-sp-sm whitespace-nowrap transition-colors cursor-pointer",
+                                      (orbitDirection || "all") === item.val
+                                        ? "bg-sp-surface text-sp-text font-semibold shadow-card"
+                                        : "text-sp-text-secondary hover:text-sp-text"
+                                    )}
+                                  >
+                                    {item.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="flex flex-col gap-1">
+                              <span className="text-xs text-sp-text-secondary">{T.mpcS1RtcPlatformLabel}</span>
+                              <SpSelect
+                                value={toolOptions.mpcS1RtcPlatform || "ALL"}
+                                onChange={(val) =>
+                                  updateWorkbenchToolOptions({
+                                    mpcS1RtcPlatform: val as "ALL" | "S1A" | "S1B" | "S1C" | "S1D",
+                                  })
+                                }
+                                options={[
+                                  { value: "ALL", label: T.mpcS1RtcAll },
+                                  { value: "S1A", label: "Sentinel-1A" },
+                                  { value: "S1B", label: "Sentinel-1B" },
+                                  { value: "S1C", label: "Sentinel-1C" },
+                                  { value: "S1D", label: "Sentinel-1D" },
+                                ]}
+                                aria-label={T.mpcS1RtcPlatformAria}
+                              />
+                            </div>
+                            <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                              {T.mpcS1RtcNote}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      {activeResourceId === "geodesy.gem.active-faults.v1" && (
+                        <div className="flex flex-col gap-2" data-testid="gem-active-faults-panel">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.gemFaultSlipTypeLabel}</span>
+                            <SpSelect
+                              value={toolOptions.gemSlipType || "ALL"}
+                              onChange={(val) =>
+                                updateWorkbenchToolOptions({
+                                  gemSlipType: val as "ALL" | "Reverse" | "Normal" | "Strike-Slip" | "Subduction" | "Spreading",
+                                })
+                              }
+                              options={[
+                                { value: "ALL", label: T.gemFaultAll },
+                                { value: "Reverse", label: T.gemFaultReverse },
+                                { value: "Normal", label: T.gemFaultNormal },
+                                { value: "Strike-Slip", label: T.gemFaultStrikeSlip },
+                                { value: "Subduction", label: T.gemFaultSubduction },
+                                { value: "Spreading", label: T.gemFaultSpreading },
+                              ]}
+                              aria-label={T.gemFaultSlipTypeAria}
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.gemFaultMinRateLabel}</span>
+                            <input
+                              data-testid="gem-fault-min-rate-input"
+                              type="text"
+                              inputMode="decimal"
+                              value={toolOptions.gemMinSlipRate ?? ""}
+                              onChange={(e) => updateWorkbenchToolOptions({ gemMinSlipRate: e.target.value })}
+                              placeholder={T.gemFaultMinRatePlaceholder}
+                              aria-label={T.gemFaultMinRateLabel}
+                              className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text tabular-nums outline-none focus:ring-1 focus:ring-sp-accent"
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1">
+                            <span className="text-xs text-sp-text-secondary">{T.gemFaultQueryLabel}</span>
+                            <input
+                              data-testid="gem-fault-query-input"
+                              type="text"
+                              value={toolOptions.gemFaultQuery ?? ""}
+                              onChange={(e) => updateWorkbenchToolOptions({ gemFaultQuery: e.target.value })}
+                              placeholder={T.gemFaultQueryPlaceholder}
+                              aria-label={T.gemFaultQueryLabel}
+                              className="h-7 w-full rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-xs text-sp-text outline-none focus:ring-1 focus:ring-sp-accent"
+                            />
+                          </div>
+                          <div className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed text-justify [text-align-last:left]">
+                            {T.gemFaultNote}
                           </div>
                         </div>
                       )}

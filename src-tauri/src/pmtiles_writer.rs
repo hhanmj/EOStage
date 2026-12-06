@@ -222,7 +222,7 @@ impl PmTilesTargetLockGuard {
                 for _attempt in 0..8 {
                     crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
                     let mut opts = fs::OpenOptions::new();
-                    opts.create(true).read(true).write(true);
+                    opts.create(true).truncate(false).read(true).write(true);
                     opts.custom_flags(libc::O_NOFOLLOW);
                     let f = opts
                         .open(&lock_path)
@@ -267,7 +267,7 @@ impl PmTilesTargetLockGuard {
             {
                 crate::geodata_tools::preflight_safe_output_file(&lock_path, "PMTILES_LOCK")?;
                 let mut opts = fs::OpenOptions::new();
-                opts.create(true).read(true).write(true);
+                opts.create(true).truncate(false).read(true).write(true);
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::OpenOptionsExt;
@@ -1353,10 +1353,10 @@ fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     let bytes = hex.as_bytes();
-    for i in 0..32 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let hi = (bytes[2 * i] as char).to_digit(16)? as u8;
         let lo = (bytes[2 * i + 1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
+        *slot = (hi << 4) | lo;
     }
     Some(out)
 }

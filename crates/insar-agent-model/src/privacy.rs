@@ -32,7 +32,7 @@ fn decode_b64_prefix(clean: &str, max_bytes: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(max_bytes);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

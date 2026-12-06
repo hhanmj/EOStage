@@ -84,6 +84,8 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "science.dlr.enmap.l2a.v1",
   "science.nasa.ecostress.l2t.v1",
   "science.nasa.black-marble.v1",
+  "science.isro.resourcesat.liss4.v1",
+  "science.isro.irs1a.liss.v1",
   // Legacy / short aliases
   "optical.sentinel-3.standard",
   "optical.sentinel-3.standard.v1",
@@ -92,6 +94,8 @@ const OPTICAL_SWATH_IDS = new Set<string>([
   "dlr_enmap",
   "nasa_ecostress",
   "nasa_black_marble",
+  "bhoonidhi_resourcesat_liss4",
+  "bhoonidhi_irs1a_liss",
 ]);
 
 const STATIC_THEMATIC_IDS = new Set<string>([
@@ -102,6 +106,7 @@ const STATIC_THEMATIC_IDS = new Set<string>([
   "science.tum.eot20.v1",
   "science.overture.maps.v1",
   "auxiliary.xyz-tiles.v1",
+  "science.isro.eos04.sm.v1",
   // Legacy / short aliases
   "esa_worldcover",
   "jrc_gsw",
@@ -110,6 +115,7 @@ const STATIC_THEMATIC_IDS = new Set<string>([
   "tum_eot20",
   "overture_maps",
   "xyz-tiles",
+  "bhoonidhi_eos04_sm",
 ]);
 
 const SAR_ORBITAL_IDS = new Set<string>([
@@ -124,7 +130,13 @@ const SAR_ORBITAL_IDS = new Set<string>([
   "science.seasat.sar.v1",
   "science.aria.s1-gunw.v1",
   "science.aws.sentinel-1-grd.v1",
+  "science.isro.eos04.mrs-l2b.v1",
+  "science.opera.rtc-s1.v1",
+  "science.mpc.sentinel-1-rtc.v1",
   // Legacy / projected aliases
+  "bhoonidhi_eos04_mrs_l2b",
+  "opera_rtc_s1",
+  "mpc_s1_rtc",
   "science.nisar.l.rslc.validated.v1",
   "science.nisar.s.rslc.provisional.v1",
   "science.nisar.l.v1",
@@ -170,7 +182,12 @@ export function tryResolveKnownResultListDomain(
   if (lower === "event.usgs.earthquake.v1" || lower === "usgs_earthquake" || lower === "earthquake") {
     return "earthquake";
   }
-  if (lower === "geodesy.ngl.gnss.v1" || lower.startsWith("geodesy.") || lower === "ngl_gnss") {
+  if (
+    lower === "geodesy.ngl.gnss.v1" ||
+    lower.startsWith("geodesy.") ||
+    lower === "ngl_gnss" ||
+    lower === "gem_active_faults"
+  ) {
     return "geodesy";
   }
   if (

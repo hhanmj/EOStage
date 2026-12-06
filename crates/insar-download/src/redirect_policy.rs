@@ -155,10 +155,7 @@ fn redirect_base_checks(initial: &Url, candidate: &Url) -> bool {
     if initial.scheme() == "https" && candidate.scheme() != "https" {
         return false;
     }
-    if !candidate.username().is_empty() || candidate.password().is_some() {
-        return false;
-    }
-    true
+    candidate.username().is_empty() && candidate.password().is_none()
 }
 
 fn candidate_uses_standard_port(candidate: &Url) -> bool {

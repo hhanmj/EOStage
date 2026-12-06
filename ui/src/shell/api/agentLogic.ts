@@ -14,7 +14,7 @@ import type {
 } from "./agentTypes.ts";
 
 /**
- * A1 §3 + Agent 2.0 工具目录定义（18 个权威目录工具，名称随语言动态响应）
+ * A1 §3 + Agent 2.0 工具目录定义（20 个权威目录工具，名称随语言动态响应）
  */
 export const AGENT_TOOL_CATALOG: Record<string, AgentToolCatalogItem> = {
   service_readiness: {
@@ -55,6 +55,26 @@ export const AGENT_TOOL_CATALOG: Record<string, AgentToolCatalogItem> = {
     tier: 0,
     get description_zh() {
       return t("agent.tools.adminBoundarySearch");
+    },
+  },
+  local_raster_inspect: {
+    tool_id: "local_raster_inspect",
+    get name_zh() {
+      return t("agent.tools.localRasterInspect");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.localRasterInspect");
+    },
+  },
+  coordinate_convert: {
+    tool_id: "coordinate_convert",
+    get name_zh() {
+      return t("agent.tools.coordinateConvert");
+    },
+    tier: 0,
+    get description_zh() {
+      return t("agent.tools.coordinateConvert");
     },
   },
   working_aoi_set: {

@@ -457,6 +457,7 @@ export const mapWorkbench = {
     authHintDlrEnmap: " · 仅支持公开目录检索（原始影像受 DLR EOC CAS 保护，请前往 https://eoweb.dlr.de 下载）",
     authHintNisarOrbit: " · 点击行内下载可拉取 .xml 轨道历书（需 NASA Earthdata 账号）",
     authHintCdsePod: " · 点击行内下载可拉取精密定轨文件（需 CDSE 账号）",
+    authHintBhoonidhiScience: " · 点击行内下载可拉取 ISRO Bhoonidhi 官方归档（需 Bhoonidhi 账号）",
     authHintUsgsDeclass: " · Free 可免费直下（需 USGS 账号）；Paid 需在 EarthExplorer 付费下单扫描",
     usgsDeclassOrderNotice: "该景锁眼历史胶片（{id}）属于 Paid 未扫描胶片，请前往 USGS EarthExplorer（{url}）付费下单数字化。",
     usgsDeclassSkippedOrderCount: "已跳过 {skipped} 景 Paid 未扫描胶片（需前往 EarthExplorer 付费下单）。",

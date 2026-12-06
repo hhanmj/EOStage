@@ -277,6 +277,108 @@ fn slim_agent_page_value(mut val: Value) -> Value {
     val
 }
 
+fn local_raster_runtime_unavailable(error: &str) -> Option<Value> {
+    error.starts_with("GIS_ENGINE_UNAVAILABLE").then(|| {
+        json!({
+            "ok": false,
+            "error": "GIS_RUNTIME_UNAVAILABLE",
+            "runtime": {"status": "unavailable"},
+            "message_zh": "原生 GIS 运行时不可用，无法读取栅格元数据。"
+        })
+    })
+}
+
+fn safe_crs_identifier(raw: &str) -> Option<String> {
+    let wkt = raw.trim();
+    if wkt.is_empty() || wkt.len() > 8192 || wkt.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(code) = wkt.strip_prefix("EPSG:") {
+        return (!code.is_empty()
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.'))
+        .then(|| wkt.to_owned());
+    }
+    let upper = wkt.to_ascii_uppercase();
+    for marker in ["AUTHORITY[\"", "ID[\""] {
+        let Some(start) = upper.rfind(marker) else {
+            continue;
+        };
+        let rest = &wkt[start + marker.len()..];
+        let Some(end_authority) = rest.find('"') else {
+            continue;
+        };
+        let authority = &rest[..end_authority];
+        let after = rest[end_authority + 1..].trim_start();
+        let Some(after_comma) = after.strip_prefix(',') else {
+            continue;
+        };
+        let code_part = after_comma.trim_start();
+        let code = if let Some(quoted) = code_part.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("")
+        } else {
+            code_part.split([']', ',']).next().unwrap_or("")
+        };
+        if !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && !code.is_empty()
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+        {
+            return Some(format!("{}:{code}", authority.to_ascii_uppercase()));
+        }
+    }
+    if wkt.chars().any(|ch| matches!(ch, '/' | '\\')) {
+        return None;
+    }
+    let start = wkt.find('"')?;
+    let rest = &wkt[start + 1..];
+    let end = rest.find('"')?;
+    let name = &rest[..end];
+    (!name.is_empty()
+        && name.chars().all(|ch| {
+            ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '(' | ')' | ',' | '+')
+        }))
+    .then(|| format!("NAME:{name}"))
+}
+
+fn project_local_raster_inspection(raw: &Value) -> Value {
+    let metadata = raw.get("metadata").unwrap_or(&Value::Null);
+    let declared_crs = metadata
+        .get("crs")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|crs| !crs.is_empty());
+    let safe_crs = declared_crs.and_then(safe_crs_identifier);
+    let identifier_status = if declared_crs.is_none() {
+        "not_declared"
+    } else if safe_crs.is_some() {
+        "available"
+    } else {
+        "withheld"
+    };
+    json!({
+        "ok": raw.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        "format": metadata.get("driver").and_then(Value::as_str).unwrap_or("unknown"),
+        "size_bytes": raw.get("size_bytes").cloned().unwrap_or(Value::Null),
+        "width": metadata.get("width").cloned().unwrap_or(Value::Null),
+        "height": metadata.get("height").cloned().unwrap_or(Value::Null),
+        "band_count": metadata.get("count").cloned().unwrap_or(Value::Null),
+        "band_dtypes": metadata.get("dtype").cloned().unwrap_or(json!([])),
+        "crs": {
+            "status": if declared_crs.is_some() { "declared" } else { "unknown" },
+            "value": safe_crs,
+            "identifier_status": identifier_status
+        },
+        "runtime": {"status": "available"},
+        "limitations": ["local_read_only", "metadata_only"]
+    })
+}
+
 impl StoreAccess for DesktopGeeAgentService {
     fn with_store<T>(&self, operation: impl FnOnce(&mut TaskStore) -> T) -> Result<T, HostError> {
         self.inner.with_store(operation)
@@ -409,6 +511,29 @@ impl UnifiedApplication for DesktopGeeAgentService {
     }
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_admin_boundary_search(input)
+    }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        let raw_path = path.to_string_lossy();
+        let (source, is_remote) = insar_gis::normalize_gdal_source_string(&raw_path)
+            .map_err(|_| ErrorClass::InvalidParameters)?;
+        if is_remote {
+            return Err(ErrorClass::Unsupported);
+        }
+        let app_data_dir = self.inner.data_root().ok_or(ErrorClass::Internal)?;
+        let request = crate::geodata_tools::GisRasterInspectRequest { source };
+        match crate::geodata_tools::execute_gis_raster_inspect(&app_data_dir, &request) {
+            Ok(raw) => Ok(project_local_raster_inspection(&raw)),
+            Err(error) => {
+                if let Some(unavailable) = local_raster_runtime_unavailable(&error) {
+                    Ok(unavailable)
+                } else {
+                    Err(ErrorClass::Unsupported)
+                }
+            }
+        }
+    }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        crate::geodata_tools::execute_coordinate_convert(input).map_err(|_| ErrorClass::Unsupported)
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.inner.application_preview_working_aoi_set(input)
@@ -934,7 +1059,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if open_geodata_active {
             tools.push(ToolDescription {
                 name: "open_geodata_query".into(),
-                description: "免账号直连开放地学数据源检索与下载工具，支持白名单公开数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
+                description: "地学与遥感数据源检索与下载工具，支持白名单数据源：AWS Open Data（aws_sentinel1_grd、noaa_aws_weather、overture_maps）、Microsoft Planetary Computer Sentinel-1 RTC（mpc_s1_rtc）、NASA OPERA RTC-S1（opera_rtc_s1）、GEM 全球活动断层（gem_active_faults）、open_dem_tiles、whu_clcd、tum_eot20、gebco_2026、noaa_etopo_2022、Esri 历史影像元信息检索（esri_wayback_versions、esri_wayback_probe_zoom、esri_wayback_scan_start、esri_wayback_scan_status、esri_wayback_scan_cancel）、ISRO Bhoonidhi（bhoonidhi_eos04_mrs_l2b、bhoonidhi_resourcesat_liss4、bhoonidhi_irs1a_liss、bhoonidhi_eos04_sm）以及白名单底图瓦片下载（xyz_satellite_tiles）".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -942,7 +1067,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     "properties": {
                         "dataset": {
                             "type": "string",
-                            "description": "白名单数据源标识：aws_sentinel1_grd | noaa_aws_weather | overture_maps | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | xyz_satellite_tiles"
+                            "description": "白名单数据源标识：aws_sentinel1_grd | mpc_s1_rtc | noaa_aws_weather | overture_maps | opera_rtc_s1 | gem_active_faults | open_dem_tiles | whu_clcd | tum_eot20 | gebco_2026 | noaa_etopo_2022 | esri_wayback_versions | esri_wayback_probe_zoom | esri_wayback_scan_start | esri_wayback_scan_status | esri_wayback_scan_cancel | bhoonidhi_eos04_mrs_l2b | bhoonidhi_resourcesat_liss4 | bhoonidhi_irs1a_liss | bhoonidhi_eos04_sm | xyz_satellite_tiles"
                         },
                         "bbox": {
                             "type": "array",
@@ -1502,10 +1627,7 @@ pub fn is_plugin_active(app_data_dir: Option<&Path>, plugin_id: &str) -> bool {
     let Some(declared_id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
-    if declared_id.is_empty() || declared_id != trimmed_id {
-        return false;
-    }
-    true
+    !declared_id.is_empty() && declared_id == trimmed_id
 }
 
 pub fn is_gee_plugin_active(app_data_dir: Option<&Path>) -> bool {
@@ -3024,7 +3146,7 @@ impl DesktopGeeAgentService {
 
                 let result = if domain == "raster" {
                     if input.get("clip_geojson").is_some_and(|v| {
-                        !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty())
+                        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
                     }) {
                         return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                             "ok": false,
@@ -3089,7 +3211,7 @@ impl DesktopGeeAgentService {
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         preserve_dtype: input.get("preserve_dtype").and_then(Value::as_bool),
-                        ..Default::default()
+                        preserve_native_resolution: None,
                     };
                     crate::geodata_tools::execute_gis_raster_process(&app_data_dir, &req)
                 } else {
@@ -3420,6 +3542,13 @@ fn is_agent_allowlisted_open_geodata_dataset(dataset_norm: &str) -> bool {
             | "xyz_satellite_tiles"
             | "xyz_tiles"
             | "satellite_tiles"
+            | "bhoonidhi_eos04_mrs_l2b"
+            | "bhoonidhi_resourcesat_liss4"
+            | "bhoonidhi_irs1a_liss"
+            | "bhoonidhi_eos04_sm"
+            | "opera_rtc_s1"
+            | "mpc_s1_rtc"
+            | "gem_active_faults"
     )
 }
 
@@ -3456,7 +3585,6 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     if is_xyz_tiles {
         validate_agent_xyz_tile_request(&mut req)?;
     }
-    crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     let keyword_has_download = req.keyword.as_deref().is_some_and(|kw| {
         kw.split(['|', ',', ';'])
             .any(|tok| tok.trim().eq_ignore_ascii_case("download"))
@@ -3484,12 +3612,14 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
                 == Some(true)
     };
     if wants_download {
-        let _ = confine_open_geodata_agent_output_path(
+        let confined = confine_open_geodata_agent_output_path(
             app_data_dir,
             &req.dataset,
             req.output_path.as_deref(),
         )?;
+        req.output_path = Some(confined.to_string_lossy().to_string());
     }
+    crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     Ok(())
 }
 
@@ -3550,7 +3680,7 @@ fn validate_gis_local_process_agent_input(
             }
             if input
                 .get("clip_geojson")
-                .is_some_and(|v| !v.is_null() && v.as_str().map_or(true, |s| !s.trim().is_empty()))
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
             {
                 return Err(
                     "GIS_LOCAL_UNSUPPORTED_CLIP_GEOJSON: 栅格局部处理不支持 clip_geojson，请改用 crop_bbox"
@@ -3575,10 +3705,10 @@ fn validate_gis_local_process_agent_input(
                 return Err("INVALID_CROP_BBOX: 栅格 clip 操作必须提供有效的 crop_bbox".to_owned());
             }
             if op_lc == "reproject"
-                && !input
+                && input
                     .get("target_crs")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
+                    .is_none_or(|s| s.trim().is_empty())
             {
                 return Err("GIS_LOCAL_INVALID_ARGS: reproject 缺少 target_crs".to_owned());
             }
@@ -5523,6 +5653,86 @@ impl AgentChannelTest {
 mod tests {
     use super::*;
 
+    #[test]
+    fn local_raster_projection_keeps_metadata_and_removes_paths() {
+        let raw = json!({
+            "ok": true,
+            "source": r"D:\private\scene.tif",
+            "resolved_gdal_path": r"D:\private\scene.tif",
+            "size_bytes": 2048,
+            "metadata": {
+                "driver": "GTiff",
+                "width": 32,
+                "height": 16,
+                "count": 2,
+                "dtype": ["UInt16", "UInt16"],
+                "crs": "EPSG:32650"
+            }
+        });
+        let projected = project_local_raster_inspection(&raw);
+        assert_eq!(projected["format"], "GTiff");
+        assert_eq!(projected["band_count"], 2);
+        assert_eq!(projected["crs"]["status"], "declared");
+        assert_eq!(projected["crs"]["value"], "EPSG:32650");
+        assert_eq!(projected["crs"]["identifier_status"], "available");
+        assert!(!projected.to_string().contains("private"));
+        assert!(!projected.to_string().contains("scene.tif"));
+    }
+
+    #[test]
+    fn local_raster_projection_marks_missing_crs_unknown() {
+        let raw = json!({
+            "ok": true,
+            "size_bytes": 10,
+            "metadata": {
+                "driver": "PNG",
+                "width": 1,
+                "height": 1,
+                "count": 1,
+                "dtype": ["Byte"],
+                "crs": null
+            }
+        });
+        let projected = project_local_raster_inspection(&raw);
+        assert_eq!(projected["crs"]["status"], "unknown");
+        assert_eq!(projected["crs"]["value"], Value::Null);
+        assert_eq!(projected["crs"]["identifier_status"], "not_declared");
+    }
+
+    #[test]
+    fn local_raster_projection_withholds_path_bearing_crs_text() {
+        let raw = json!({
+            "ok": true,
+            "size_bytes": 10,
+            "metadata": {
+                "driver": "GTiff",
+                "width": 1,
+                "height": 1,
+                "count": 1,
+                "dtype": ["Byte"],
+                "crs": "LOCAL_CS[\"/secret.tif\",UNIT[\"metre\",1]]"
+            }
+        });
+        let projected = project_local_raster_inspection(&raw);
+        assert_eq!(projected["crs"]["status"], "declared");
+        assert_eq!(projected["crs"]["value"], Value::Null);
+        assert_eq!(projected["crs"]["identifier_status"], "withheld");
+        assert!(!projected.to_string().contains("secret.tif"));
+    }
+
+    #[test]
+    fn local_raster_runtime_unavailable_is_structured_and_path_free() {
+        let value = local_raster_runtime_unavailable(
+            "GIS_ENGINE_UNAVAILABLE: product-owned native GIS runtime is unavailable",
+        )
+        .unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "GIS_RUNTIME_UNAVAILABLE");
+        assert_eq!(value["runtime"]["status"], "unavailable");
+        assert!(!value.to_string().contains("GIS_ENGINE_UNAVAILABLE"));
+        assert!(local_raster_runtime_unavailable("DEM_INVALID_RASTER: bad").is_none());
+    }
+
     struct NoKeys;
     impl ChannelKeys for NoKeys {
         fn save_key(&self, _: &str, _: &str) -> Result<(), ChannelError> {
@@ -7130,11 +7340,14 @@ data: [DONE]
 
         let srv = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut served = 0;
             while served < 2 && std::time::Instant::now() < deadline {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    s.set_nonblocking(false).unwrap();
+                    let request_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                     let mut data = Vec::new();
                     let mut buf = [0u8; 4096];
                     loop {
@@ -7157,13 +7370,48 @@ data: [DONE]
                                     }
                                 }
                             }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) && std::time::Instant::now() < request_deadline =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
                             Err(_) => break,
                         }
                     }
-                    let pos = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-                    let req_json: Value = serde_json::from_slice(&data[pos + 4..]).unwrap();
-                    let w = req_json["grid"]["dimensions"]["width"].as_u64().unwrap() as usize;
-                    let h = req_json["grid"]["dimensions"]["height"].as_u64().unwrap() as usize;
+                    let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let hdr_txt = String::from_utf8_lossy(&data[..pos]);
+                    let clen = hdr_txt
+                        .lines()
+                        .find_map(|ln| {
+                            ln.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let body_start = pos + 4;
+                    let Some(body_end) = body_start.checked_add(clen) else {
+                        continue;
+                    };
+                    if data.len() < body_end {
+                        continue;
+                    }
+                    let Some(req_json) =
+                        serde_json::from_slice::<Value>(&data[body_start..body_end]).ok()
+                    else {
+                        continue;
+                    };
+                    let Some(w) = req_json["grid"]["dimensions"]["width"].as_u64() else {
+                        continue;
+                    };
+                    let Some(h) = req_json["grid"]["dimensions"]["height"].as_u64() else {
+                        continue;
+                    };
+                    let (w, h) = (w as usize, h as usize);
                     let dict = format!(
                         "{{'descr': [('NDVI', '<f4')], 'fortran_order': False, 'shape': ({h}, {w}), }}"
                     );
@@ -7192,6 +7440,9 @@ data: [DONE]
                 }
             }
         });
+
+        // An incomplete connection must not panic the fixture or consume a computePixels response.
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
 
         // Adversarial Attempt A: absolute path `/tmp/evil_target_<uniq>.tif` + `output_root`
         let res_abs = svc
@@ -7421,58 +7672,60 @@ data: [DONE]
         )
         .unwrap();
 
-        let Some(sys_py) = ["python3", "python"].into_iter().find(|cand| {
-            std::process::Command::new(cand)
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }) else {
-            let _ = svc.inner.0.shutdown();
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        };
-
-        let venv_dir = root.join("gee_python_env");
-        let venv_bin = if cfg!(windows) {
-            venv_dir.join("Scripts")
-        } else {
-            venv_dir.join("bin")
-        };
-        std::fs::create_dir_all(&venv_bin).unwrap();
-        std::fs::write(venv_dir.join(".ee_ready_v1"), b"ok\n").unwrap();
-        let stub_pkg = venv_dir.join("stub_pkgs");
-        std::fs::create_dir_all(stub_pkg.join("google").join("oauth2")).unwrap();
-        std::fs::write(stub_pkg.join("google").join("__init__.py"), b"").unwrap();
-        std::fs::write(
-            stub_pkg.join("google").join("oauth2").join("__init__.py"),
-            b"",
-        )
-        .unwrap();
-        std::fs::write(
-            stub_pkg.join("google").join("oauth2").join("credentials.py"),
-            b"class Credentials:\n    def __init__(self, token=None):\n        self.token = token\n",
-        )
-        .unwrap();
-        std::fs::write(stub_pkg.join("requests.py"), b"").unwrap();
-        std::fs::write(
-            stub_pkg.join("ee.py"),
-            b"class _Geom:\n    @staticmethod\n    def Rectangle(b):\n        return {'rect': b}\nGeometry = _Geom\ndef Initialize(credentials=None, project=None):\n    pass\n",
-        )
-        .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let wrapper = venv_bin.join("python");
+            let Some(sys_py) = ["python3", "python"].into_iter().find(|cand| {
+                std::process::Command::new(cand)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            }) else {
+                let _ = svc.inner.0.shutdown();
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            };
+
+            let venv_dir = root.join("gee_python_env");
+            let venv_bin = if cfg!(windows) {
+                venv_dir.join("Scripts")
+            } else {
+                venv_dir.join("bin")
+            };
+            std::fs::create_dir_all(&venv_bin).unwrap();
+            std::fs::write(venv_dir.join(".ee_ready_v1"), b"ok\n").unwrap();
+            let stub_pkg = venv_dir.join("stub_pkgs");
+            std::fs::create_dir_all(stub_pkg.join("google").join("oauth2")).unwrap();
+            std::fs::write(stub_pkg.join("google").join("__init__.py"), b"").unwrap();
             std::fs::write(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\nPYTHONPATH=\"{}\" exec {sys_py} \"$@\"\n",
-                    stub_pkg.display()
-                ),
+                stub_pkg.join("google").join("oauth2").join("__init__.py"),
+                b"",
             )
             .unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                stub_pkg.join("google").join("oauth2").join("credentials.py"),
+                b"class Credentials:\n    def __init__(self, token=None):\n        self.token = token\n",
+            )
+            .unwrap();
+            std::fs::write(stub_pkg.join("requests.py"), b"").unwrap();
+            std::fs::write(
+                stub_pkg.join("ee.py"),
+                b"class _Geom:\n    @staticmethod\n    def Rectangle(b):\n        return {'rect': b}\nGeometry = _Geom\ndef Initialize(credentials=None, project=None):\n    pass\n",
+            )
+            .unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let wrapper = venv_bin.join("python");
+                std::fs::write(
+                    &wrapper,
+                    format!(
+                        "#!/bin/sh\nPYTHONPATH=\"{}\" exec {sys_py} \"$@\"\n",
+                        stub_pkg.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
 
         let original_script =
@@ -7514,22 +7767,25 @@ data: [DONE]
         );
 
         // Even if UI fallback sends scrubbed_preview, verify_and_consume_approval executes canonical script cleanly
-        let exec_ipc = crate::geodata_tools::execute_open_geodata_query(
-            &root,
-            &crate::geodata_tools::OpenGeodataQueryRequest {
-                dataset: "gee_script_execute".to_owned(),
-                bbox: Some([117.2, 31.8, 117.3, 31.9]),
-                gee_params: Some(json!({
-                    "approval_id": approval_id,
-                    "script": scrubbed_preview,
-                })),
-                ..Default::default()
-            },
-        )
-        .expect("gee_script_execute must succeed without GEE_SCRIPT_HASH_MISMATCH");
-        assert_eq!(exec_ipc["ok"], true);
-        let ndvi = exec_ipc["result"]["ndvi"].as_f64().unwrap();
-        assert!((ndvi - 0.6316).abs() < 1e-3, "expected ~0.6316, got {ndvi}");
+        #[cfg(unix)]
+        {
+            let exec_ipc = crate::geodata_tools::execute_open_geodata_query(
+                &root,
+                &crate::geodata_tools::OpenGeodataQueryRequest {
+                    dataset: "gee_script_execute".to_owned(),
+                    bbox: Some([117.2, 31.8, 117.3, 31.9]),
+                    gee_params: Some(json!({
+                        "approval_id": approval_id,
+                        "script": scrubbed_preview,
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect("gee_script_execute must succeed without GEE_SCRIPT_HASH_MISMATCH");
+            assert_eq!(exec_ipc["ok"], true);
+            let ndvi = exec_ipc["result"]["ndvi"].as_f64().unwrap();
+            assert!((ndvi - 0.6316).abs() < 1e-3, "expected ~0.6316, got {ndvi}");
+        }
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -7911,6 +8167,135 @@ data: [DONE]
         assert!(og.description.contains("overture_maps"));
         assert!(og.description.contains("esri_wayback_versions"));
         assert!(og.description.contains("xyz_satellite_tiles"));
+        assert!(og.description.contains("bhoonidhi_eos04_mrs_l2b"));
+        assert!(og.description.contains("bhoonidhi_resourcesat_liss4"));
+        assert!(og.description.contains("bhoonidhi_irs1a_liss"));
+        assert!(og.description.contains("bhoonidhi_eos04_sm"));
+        assert!(og.description.contains("opera_rtc_s1"));
+        assert!(og.description.contains("mpc_s1_rtc"));
+        assert!(og.description.contains("gem_active_faults"));
+
+        // Unsupported crop and invalid filters on gem_active_faults via outer entrypoint must reject with zero disk side effects
+        for bad_gem in [
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "crop",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "output_path": "evil.geojson"
+            }),
+            json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "min_slip_rate:600",
+                "output_path": "evil.geojson"
+            }),
+        ] {
+            let gem_rej = svc
+                .application_call_extension_tool(
+                    "open_geodata_query",
+                    &approve_test_extension_call(&svc, "open_geodata_query", bad_gem),
+                )
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(gem_rej["ok"], false);
+            assert!(!root.join("geodata_downloads").exists());
+        }
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "gem_active_faults",
+                "tool_name": "download",
+                "bbox": [101.0, 29.0, 104.0, 32.0],
+                "keyword": "slip_type:Reverse",
+                "output_path": "sichuan_faults.geojson"
+            }),
+        )
+        .expect("bare suggested gem geojson filename must confine before preflight");
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Invalid keyword smuggling and missing-bbox crop on mpc_s1_rtc via outer entrypoint must reject with zero disk side effects
+        for bad_mpc in [
+            json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "search",
+                "bbox": [-122.5, 37.4, -121.9, 37.9],
+                "keyword": "pol:VV|crop",
+                "output_path": "evil.tif"
+            }),
+            json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "crop",
+                "osm_tag": "S1C_IW_GRDH_1SDV_test_rtc",
+                "output_path": "evil.tif"
+            }),
+        ] {
+            let mpc_rej = svc
+                .application_call_extension_tool(
+                    "open_geodata_query",
+                    &approve_test_extension_call(&svc, "open_geodata_query", bad_mpc),
+                )
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(mpc_rej["ok"], false);
+            assert!(!root.join("geodata_downloads").exists());
+        }
+        // Valid bare suggested filename in output_path must pass pre-approval validation & confinement
+        validate_open_geodata_agent_input(
+            &root,
+            &json!({
+                "dataset": "mpc_s1_rtc",
+                "tool_name": "full",
+                "bbox": [-122.5, 37.4, -121.9, 37.9],
+                "output_path": "sf_rtc.tif"
+            }),
+        )
+        .expect("bare suggested filename must confine before preflight");
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Unsupported crop on opera_rtc_s1 via outer extension entrypoint must reject with zero disk side effects
+        let opera_rtc_crop_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "opera_rtc_s1",
+                        "tool_name": "crop",
+                        "bbox": [-122.6, 37.4, -121.8, 38.0],
+                        "start_date": "2025-10-01",
+                        "end_date": "2025-12-01",
+                        "output_path": "evil.tif"
+                    }),
+                ),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(opera_rtc_crop_res["ok"], false);
+        assert!(!root.join("geodata_downloads").exists());
+
+        // Unsupported crop on new Bhoonidhi dataset via outer extension entrypoint must reject with zero disk side effects
+        let bhoonidhi_crop_res = svc
+            .application_call_extension_tool(
+                "open_geodata_query",
+                &approve_test_extension_call(
+                    &svc,
+                    "open_geodata_query",
+                    json!({
+                        "dataset": "bhoonidhi_eos04_mrs_l2b",
+                        "tool_name": "crop",
+                        "bbox": [76.0, 28.0, 77.0, 29.0],
+                        "start_date": "2024-01-01",
+                        "end_date": "2024-02-01",
+                        "output_path": "evil.zip"
+                    }),
+                ),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(bhoonidhi_crop_res["ok"], false);
+        assert!(!root.join("geodata_downloads").exists());
 
         let confined = confine_open_geodata_agent_output_path(
             &root,

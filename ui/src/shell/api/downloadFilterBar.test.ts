@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setCurrentLocale } from "../../i18n/index.ts";
 import {
   isInternalDatasetId,
   normalizeTaskDisplayName,
@@ -150,4 +151,50 @@ test("ALOS PALSAR 25m Mosaic distinguishes from ALOS-2 and normalizes internal I
   assert.equal(isInternalDatasetId("nasa_ecostress"), true);
   assert.equal(isInternalDatasetId("alos_palsar_mosaic"), true);
   assert.equal(shouldHideRedundantDatasetToken("nasa_ecostress"), true);
+});
+
+test("Extended Bhoonidhi datasets classify cleanly and never collapse into NISAR S", () => {
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_eos04_mrs_l2b" }), "EOS-04 L2B");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_resourcesat_liss4" }), "LISS-4");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_irs1a_liss" }), "IRS-1A");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_eos04_sm" }), "EOS-04 土壤湿度");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "bhoonidhi_sband_products" }), "NISAR S");
+  assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_eos04_mrs_l2b" }), "EOS-04 MRS L2B (ARD)");
+  assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_resourcesat_liss4" }), "ResourceSat-2/2A LISS-4");
+  assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_irs1a_liss" }), "IRS-1A 历史光学 (LISS-1/2)");
+  assert.equal(normalizeTaskDisplayName({ name: "bhoonidhi_eos04_sm" }), "EOS-04 500 m 土壤湿度");
+});
+
+test("NASA OPERA RTC-S1 classifies as OPERA RTC-S1 instead of colliding into Sentinel-1", () => {
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "opera_rtc_s1" }), "OPERA RTC-S1");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "science.opera.rtc-s1.v1" }), "OPERA RTC-S1");
+  assert.equal(normalizeTaskDisplayName({ name: "opera_rtc_s1" }), "NASA OPERA RTC-S1 (30 m COG)");
+});
+
+test("MPC Sentinel-1 RTC classifies as MPC Sentinel-1 RTC instead of colliding into Sentinel-1", () => {
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "mpc_s1_rtc" }), "MPC Sentinel-1 RTC");
+  assert.equal(taskDataTypeKey({ category: "scene_download", dataset: "science.mpc.sentinel-1-rtc.v1" }), "MPC Sentinel-1 RTC");
+  assert.equal(normalizeTaskDisplayName({ name: "mpc_s1_rtc" }), "Sentinel-1 RTC (MPC 10m COG)");
+});
+
+test("GEM Active Faults taskDataTypeLabel localizes cleanly across zh-CN, en, and ja", () => {
+  try {
+    setCurrentLocale("zh-CN");
+    assert.equal(
+      taskDataTypeLabel(taskDataTypeKey({ category: "scene_download", dataset: "gem_active_faults" })),
+      "GEM 活动断层",
+    );
+    setCurrentLocale("en");
+    assert.equal(
+      taskDataTypeLabel(taskDataTypeKey({ category: "scene_download", dataset: "gem_active_faults" })),
+      "GEM Active Faults",
+    );
+    setCurrentLocale("ja");
+    assert.equal(
+      taskDataTypeLabel(taskDataTypeKey({ category: "scene_download", dataset: "gem_active_faults" })),
+      "GEM 活断層",
+    );
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
 });

@@ -90,6 +90,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   "dem.srtm-gl3.v1": STATIC_AOI_SPEC,
   "dem.user-local.v1": STATIC_AOI_SPEC,
   "geodesy.ngl.gnss.v1": STATIC_AOI_SPEC,
+  "geodesy.gem.active-faults.v1": STATIC_AOI_SPEC,
   "science.esa.worldcover.v1": STATIC_AOI_SPEC,
   "science.gebco.bathymetry-2026.v1": STATIC_AOI_SPEC,
   "science.jrc.gsw.v1": STATIC_AOI_SPEC,
@@ -114,8 +115,15 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
     yearBounds: [1985, 2025],
   },
 
-  // 衍生干涉产品（Track / Frame 高级筛选；ARIA S1-GUNW 仅支持 Track）
+  // 衍生干涉与 RTC 产品（Track / Frame 高级筛选；ARIA S1-GUNW 与 MPC Sentinel-1 RTC 仅支持 Track）
   "science.aria.s1-gunw.v1": {
+    aoiMode: "required",
+    timeMode: "range",
+    supportsTrack: true,
+    supportsFrame: false,
+    supportsTrackFrame: false,
+  },
+  "science.mpc.sentinel-1-rtc.v1": {
     aoiMode: "required",
     timeMode: "range",
     supportsTrack: true,
@@ -124,6 +132,7 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   },
   "science.comet.licsar.v1": TRACK_FRAME_RANGE_SPEC,
   "science.opera.disp-s1.v1": TRACK_FRAME_RANGE_SPEC,
+  "science.opera.rtc-s1.v1": TRACK_FRAME_RANGE_SPEC,
 
   // GEE 云端目录与专线
   "science.gee.catalog.v1": TEMPORAL_RANGE_AOI_SPEC,
@@ -157,6 +166,10 @@ export const DATA_SOURCE_FILTER_REGISTRY: Readonly<Record<string, DataSourceFilt
   "science.alos.palsar.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.aws.sentinel-1-grd.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.dlr.enmap.l2a.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.isro.eos04.mrs-l2b.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.isro.eos04.sm.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.isro.irs1a.liss.v1": TEMPORAL_RANGE_AOI_SPEC,
+  "science.isro.resourcesat.liss4.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.envisat.asar.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.envisat.reserved.v1": TEMPORAL_RANGE_AOI_SPEC,
   "science.ers-1-2.sar.v1": TEMPORAL_RANGE_AOI_SPEC,

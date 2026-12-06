@@ -17,7 +17,7 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
     version: "0.1.0-beta.1",
     date: "2026-12-03",
-    title: "EOStage 首个 Beta 版本发布",
+    title: "EOStage Beta 功能概览",
     highlights: [
       "地图工作台支持 Sentinel-1/2、Landsat、NISAR、DEM 等多源遥感影像检索、行政区边界定位与底图预览。",
       "支持多数据源统一结果清单、同幅归组、筛选排序与断点续传下载管理。",

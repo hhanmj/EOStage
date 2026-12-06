@@ -956,8 +956,10 @@ fn cacheable_identity(provider: &str, provider_object_id: &str) -> bool {
                 && provider_object_id.bytes().all(|byte| byte.is_ascii_digit())
         }
         "tianditu" => {
-            matches!(provider_object_id.len(), 6 | 9)
-                && provider_object_id.bytes().all(|byte| byte.is_ascii_digit())
+            // The current Store schema only admits datav/nominatim cache rows.
+            // Do not turn a successful Tianditu response into a constraint error;
+            // exact Agent binds re-resolve the provider-scoped identity instead.
+            false
         }
         "nominatim" => provider_object_id
             .split_once(':')
@@ -1137,7 +1139,7 @@ fn normalize_candidate(
     Ok(AdminBoundaryResult {
         id: boundary_id.clone(),
         label: display_name.to_owned(),
-        name: name.to_owned(),
+        name: candidate.name,
         level: admin_level.clone().unwrap_or_default(),
         parent: None,
         boundary_id,
@@ -1197,8 +1199,8 @@ pub(crate) fn normalize_feature(
     let level = admin_level.clone().unwrap_or_default();
     Ok(AdminBoundaryResult {
         id: boundary_id.clone(),
-        label: display_name.to_owned(),
-        name: name.to_owned(),
+        label: feature.display_name.clone(),
+        name: feature.name,
         level,
         parent: None,
         boundary_id,
@@ -1856,7 +1858,14 @@ mod rate_limit_tests {
 mod option_order_tests {
     use insar_provider::boundary::ChinaAdminOption;
 
-    use super::normalize_admin_options;
+    use super::{cacheable_identity, normalize_admin_options};
+
+    #[test]
+    fn tianditu_identity_is_not_written_to_the_legacy_cache_constraint() {
+        assert!(!cacheable_identity("tianditu", "710100"));
+        assert!(!cacheable_identity("tianditu", "156710100"));
+        assert!(cacheable_identity("datav", "510000"));
+    }
 
     #[test]
     fn application_boundary_keeps_datav_options_in_exact_adcode_order() {

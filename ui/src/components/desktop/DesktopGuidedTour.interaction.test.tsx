@@ -128,9 +128,9 @@ test("DesktopGuidedTour steps through all 7 EOStage features, orchestrates panel
   assert.ok(view.queryByTestId("guided-tour-spotlight-ring") !== null);
   assert.ok(view.queryByTestId("guided-tour-secondary-spotlight-ring") !== null);
   const step4CardText = view.getByTestId("guided-tour-card").textContent || "";
-  assert.match(step4CardText, /53 个卫星源 \+ 14 个 GEE 专题/);
-  assert.match(step4CardText, /共收录 67 项/);
-  assert.match(step4CardText, /25 个免账号直连/);
+  assert.match(step4CardText, /60 个卫星源 \+ 14 个 GEE 专题/);
+  assert.match(step4CardText, /共收录 74 项/);
+  assert.match(step4CardText, /27 个免账号直连/);
   assert.equal(step4CardText.includes("59 个"), false);
 
   // ArrowLeft returns cleanly to Step 3

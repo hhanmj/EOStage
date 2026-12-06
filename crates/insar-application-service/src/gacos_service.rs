@@ -642,7 +642,7 @@ impl ApplicationService {
                 group
                     .get("item_id")
                     .and_then(Value::as_str)
-                    .and_then(&latest_state)
+                    .and_then(latest_state)
                     == Some(GacosSubmissionState::Submitted)
             })
             .count();
@@ -650,7 +650,7 @@ impl ApplicationService {
             group
                 .get("item_id")
                 .and_then(Value::as_str)
-                .and_then(&latest_state)
+                .and_then(latest_state)
                 .is_some_and(|state| {
                     matches!(
                         state,
@@ -665,7 +665,7 @@ impl ApplicationService {
                 group
                     .get("item_id")
                     .and_then(Value::as_str)
-                    .and_then(&latest_state)
+                    .and_then(latest_state)
                     == Some(GacosSubmissionState::Rejected)
             })
             .count();
@@ -676,7 +676,7 @@ impl ApplicationService {
                     group
                         .get("item_id")
                         .and_then(Value::as_str)
-                        .and_then(&latest_state),
+                        .and_then(latest_state),
                     None | Some(GacosSubmissionState::Reserved)
                         | Some(GacosSubmissionState::Submitting)
                 )

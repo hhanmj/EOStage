@@ -1,11 +1,14 @@
 use insar_agent::{
-    executor::{ErrorClass, ToolPort},
+    executor::{ErrorClass, ReadContext, ToolPort},
     host::{HostPort, UnifiedApplication},
 };
 use serde_json::{json, Value};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 struct FakeService(Arc<AtomicUsize>);
@@ -108,7 +111,78 @@ impl UnifiedApplication for FakeService {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(json!({
             "query": input.get("query").and_then(Value::as_str).unwrap_or(""),
-            "items": [{"admin_code": "510000", "display_name": "四川省", "bbox": [97.35, 26.05, 108.55, 34.32]}]
+            "items": [{
+                "admin_code": "datav:510000",
+                "boundary_id": "datav:510000",
+                "provider": "datav",
+                "provider_object_id": "510000",
+                "display_name": "四川省",
+                "level": "province",
+                "admin_level": "province",
+                "parent": null,
+                "parent_status": "not_provided",
+                "source": "DataV areas_v3",
+                "attribution": "DataV.GeoAtlas",
+                "cache_status": "miss",
+                "bbox": [97.35, 26.05, 108.55, 34.32]
+            }]
+        }))
+    }
+    fn application_local_raster_inspect(&self, path: &Path) -> Result<Value, ErrorClass> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let format = if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| value.eq_ignore_ascii_case("tif"))
+        {
+            "GTiff"
+        } else {
+            "PNG"
+        };
+        Ok(json!({
+            "ok": true,
+            "format": format,
+            "size_bytes": 1234,
+            "width": 10,
+            "height": 20,
+            "band_count": 1,
+            "band_dtypes": ["Byte"],
+            "crs": {"status": "unknown", "value": null},
+            "runtime": {"status": "available"},
+            "limitations": ["local_read_only", "metadata_only"]
+        }))
+    }
+    fn application_coordinate_convert(&self, input: &Value) -> Result<Value, ErrorClass> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let same_crs = input.get("source_crs") == input.get("target_crs");
+        Ok(json!({
+            "ok": true,
+            "method": if same_crs { "identity_same_crs" } else { "proj_crs_to_crs" },
+            "basis": if same_crs {
+                json!({"same_crs": true, "ballpark": false, "epoch_used": false})
+            } else {
+                json!({
+                    "operation_name": "test non-ballpark operation",
+                    "operation_accuracy_m": 0.5,
+                    "ballpark": false,
+                    "epoch_used": false,
+                    "proj_version": "9.6.2",
+                    "runtime_id": "test-runtime",
+                    "runtime_manifest_sha256": "0".repeat(64),
+                    "area_of_use": {
+                        "west_lon_degree": -180.0,
+                        "south_lat_degree": -90.0,
+                        "east_lon_degree": 180.0,
+                        "north_lat_degree": 90.0
+                    }
+                })
+            },
+            "input": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat"},
+            "output": {"longitude": 116.4, "latitude": 31.8, "axis_order": "lon_lat", "formatted": "116.40000, 31.80000"},
+            "requested_precision_m": 1.0,
+            "operation_accuracy_m": if same_crs { 0.0 } else { 0.5 },
+            "ballpark": false,
+            "epoch_used": false
         }))
     }
     fn application_preview_working_aoi_set(&self, input: &Value) -> Result<Value, ErrorClass> {
@@ -475,12 +549,18 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
             &json!({"query": "四川省", "limit": 5}),
         )
         .unwrap();
-    assert_eq!(candidates.summary["items"][0]["admin_code"], "510000");
+    assert_eq!(candidates.summary["items"][0]["admin_code"], "datav:510000");
+    assert_eq!(candidates.summary["items"][0]["provider"], "datav");
+    assert_eq!(candidates.summary["items"][0]["source"], "DataV areas_v3");
+    assert_eq!(
+        candidates.summary["items"][0]["parent_status"],
+        "not_provided"
+    );
 
     let bound = port
         .submit(
             "application_set_working_aoi",
-            &json!({"admin_code": "510000"}),
+            &json!({"admin_code": "datav:510000"}),
         )
         .unwrap()
         .summary;
@@ -495,6 +575,79 @@ fn admin_boundary_search_and_working_aoi_set_respect_tier_and_geometry_redaction
         .as_str()
         .is_some_and(|w| w.contains("km²")));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn local_raster_inspect_uses_typed_host_path_and_never_accepts_model_paths() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
+    let context = ReadContext {
+        message_file: Some(PathBuf::from("fixture.tif")),
+    };
+    let result = port
+        .read_with_context("application_gis_raster_inspect", &json!({}), &context)
+        .unwrap();
+    assert_eq!(result.summary["format"], "GTiff");
+    assert_eq!(result.summary["crs"]["status"], "unknown");
+    assert!(!result.summary.to_string().contains("fixture.tif"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert!(port
+        .read_with_context(
+            "application_gis_raster_inspect",
+            &json!({}),
+            &ReadContext::default()
+        )
+        .is_err());
+    assert!(port
+        .read_with_context(
+            "application_gis_raster_inspect",
+            &json!({"source": "fixture.tif"}),
+            &context
+        )
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn coordinate_convert_uses_bounded_input_and_explicit_crs_contract() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut port = HostPort::new(FakeService(Arc::clone(&calls)));
+    let input = json!({
+        "coordinate": ["116.4", "31.8"],
+        "format": "dd",
+        "source_crs": "EPSG:4326",
+        "source_axis_order": "lon_lat",
+        "target_crs": "EPSG:4326",
+        "target_axis_order": "lon_lat",
+        "requested_precision_m": 1.0
+    });
+    let result = port.read("application_coordinate_convert", &input).unwrap();
+    assert_eq!(result.summary["method"], "identity_same_crs");
+    assert_eq!(result.summary["ballpark"], false);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut invalid = input.clone();
+    invalid["requested_precision_m"] = json!(0.0);
+    assert!(port
+        .read("application_coordinate_convert", &invalid)
+        .is_err());
+    let mut unknown = input;
+    unknown["pipeline"] = json!("+proj=noop");
+    assert!(port
+        .read("application_coordinate_convert", &unknown)
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn working_aoi_schema_requires_an_exact_search_candidate() {
+    let schema = insar_agent::host::plan_input_schema("working_aoi_set").unwrap();
+    let description = schema["properties"]["admin_code"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("精确 admin_code"), "{description}");
+    assert!(description.contains("不要猜测编码"), "{description}");
 }
 
 #[test]

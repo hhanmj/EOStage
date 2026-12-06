@@ -8,7 +8,11 @@ use crate::{
 use insar_store::TaskStore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +88,26 @@ pub struct ToolResult {
     pub observed_at: String,
     pub source: String,
 }
+
+/// Host-only read context. It is never serialized into tool input or traces.
+#[derive(Default)]
+pub struct ReadContext {
+    pub message_file: Option<PathBuf>,
+}
+
 /// Desktop host composes this adapter from its one ApplicationService instance;
 /// no independent Store opener, CLI runner or generic command passthrough.
 pub trait ToolPort {
     fn read(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass>;
+    fn read_with_context(
+        &mut self,
+        target_command: &str,
+        input: &Value,
+        context: &ReadContext,
+    ) -> Result<ToolResult, ErrorClass> {
+        let _ = context;
+        self.read(target_command, input)
+    }
     fn submit(&mut self, target_command: &str, input: &Value) -> Result<ToolResult, ErrorClass>;
     fn task_state(&mut self, task_id: &str, event_id: &str) -> Result<Option<Value>, ErrorClass>;
 }
@@ -124,6 +144,16 @@ impl<P: ToolPort> Executor<P> {
         input: &Value,
         trace: &mut RunWriter,
     ) -> Result<Value, ExecutionError> {
+        self.call_read_with_context(tool_id, input, trace, &ReadContext::default())
+    }
+
+    pub fn call_read_with_context(
+        &mut self,
+        tool_id: &str,
+        input: &Value,
+        trace: &mut RunWriter,
+        context: &ReadContext,
+    ) -> Result<Value, ExecutionError> {
         let tool = catalog::resolve(tool_id).map_err(|_| ExecutionError::ToolDenied)?;
         // Disclosing an external request requires a separate session approval;
         // this API is restricted to tier 0 until that approval is available.
@@ -139,7 +169,7 @@ impl<P: ToolPort> Executor<P> {
         }
         let response = self
             .port
-            .read(&tool.target_command, input)
+            .read_with_context(&tool.target_command, input, context)
             .map_err(ExecutionError::Service)?;
         let summary = if tool_id == "credential_readiness" {
             catalog::credential_categories(&response.summary)

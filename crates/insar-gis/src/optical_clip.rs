@@ -943,7 +943,7 @@ pub(crate) fn rasterize_projected_polygon_strip(
         }
         crossings.sort_unstable_by(|a, b| a.total_cmp(b));
         let row_slice = &mut inside_aoi[local_r * out_w..(local_r + 1) * out_w];
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             let x_even = pair[0];
             let x_odd = pair[1];
             if x_odd <= x_even {
@@ -3325,8 +3325,7 @@ pub(crate) fn execute_optical_derived_with_disk_override(
             if single_native_fast {
                 let ps = &prepared_scenes[0];
                 let mut valid_in_band0 = 0usize;
-                for b_pos in 0..band_count {
-                    let ob = &ps.bands[b_pos];
+                for (b_pos, ob) in ps.bands.iter().enumerate().take(band_count) {
                     let col_off = ((out_gt[0] - ob.header.geotransform[0])
                         / ob.header.geotransform[1])
                         .round() as i32;
@@ -3422,8 +3421,7 @@ pub(crate) fn execute_optical_derived_with_disk_override(
                     }
                 }
                 let mut valid_in_band0 = 0usize;
-                for b_pos in 0..band_count {
-                    let ob = &ps.bands[b_pos];
+                for (b_pos, ob) in ps.bands.iter().enumerate().take(band_count) {
                     let col_off = ((out_gt[0] - ob.header.geotransform[0])
                         / ob.header.geotransform[1])
                         .round() as i32;
@@ -4224,7 +4222,9 @@ pub(crate) fn read_test_geotiff_u16_with_runtime(
             header.height,
         )?;
         let vals = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_ne_bytes([c[0], c[1]]))
             .collect::<Vec<_>>();
         (band_count, vals)

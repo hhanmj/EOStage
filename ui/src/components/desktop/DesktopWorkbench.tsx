@@ -53,6 +53,15 @@ import {
 } from "@/lib/searchFilterSchema";
 import { getDataSourceFilterSpec } from "@/lib/dataSourceFilterContract";
 import {
+  bboxToGeoJsonPolygon,
+  mapOpenGeodataResponseToScenes,
+} from "@/lib/openGeodataSceneMapper";
+import {
+  defaultRecentDateRange,
+  resolveDateWindowOnResourceSwitch,
+  type DateRange,
+} from "@/lib/resourceSwitchDateWindow";
+import {
   toolResultLine,
   orbitDownloadResultLine,
   demStartResultLine,
@@ -309,6 +318,10 @@ import {
   loadTransferEnginePrefsFromDesktop,
 } from "@/lib/transferEnginePrefs";
 import {
+  DEM_CODE_TO_RESOURCE_ID,
+  DEM_RESOURCE_ID_TO_CODE,
+} from "@/lib/demSources";
+import {
   getWorkingAoi,
   setWorkingAoi,
   clearWorkingAoi,
@@ -548,25 +561,7 @@ const SIDEBAR_EXPANDED_KEY = "eostage.shell.sidebarExpanded";
 const SIDEBAR_WIDTH_KEY = "eostage.shell.sidebarWidth";
 const SHELL_FONT_SIZE_KEY = "eostage.shell.fontSize";
 
-const DEM_RESOURCE_ID_TO_CODE: Record<string, string> = {
-  "dem.cop30.v1": "COP30",
-  "dem.cop90.v1": "COP90",
-  "dem.nasadem.v1": "NASADEM",
-  "dem.aw3d30.v1": "AW3D30",
-  "dem.aw3d30-ellipsoidal.v1": "AW3D30_E",
-  "dem.nisar-dem.v1": "NISAR_DEM",
-  "dem.fabdem.v1": "FABDEM",
-  "dem.gem15-dtm.v1": "GEM15_DTM",
-  "dem.gem15-dsm.v1": "GEM15_DSM",
-  "dem.srtm-gl1.v1": "SRTM_GL1",
-  "dem.srtm-gl1-ellipsoidal.v1": "SRTM_GL1_E",
-  "dem.srtm-gl3.v1": "SRTM_GL3",
-  "dem.aster-gdem.v3": "ASTER_GDEM_V3",
-};
-
-const DEM_CODE_TO_RESOURCE_ID: Record<string, string> = Object.fromEntries(
-  Object.entries(DEM_RESOURCE_ID_TO_CODE).map(([resId, code]) => [code, resId]),
-);
+// DEM_RESOURCE_ID_TO_CODE / DEM_CODE_TO_RESOURCE_ID imported from @/lib/demSources
 
 const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.esa.worldcover.v1": "esa_worldcover",
@@ -575,10 +570,13 @@ const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.modis.ndvi.v1": "modis_ndvi",
   "atmospheric.sentinel-5p.l2.v1": "sentinel_5p",
   "science.opera.disp-s1.v1": "opera_disp_s1",
+  "science.opera.rtc-s1.v1": "opera_rtc_s1",
+  "science.mpc.sentinel-1-rtc.v1": "mpc_s1_rtc",
   "science.aria.s1-gunw.v1": "aria_s1_gunw",
   "science.comet.licsar.v1": "comet_licsar",
   "event.usgs.earthquake.v1": "usgs_earthquake",
   "geodesy.ngl.gnss.v1": "ngl_gnss",
+  "geodesy.gem.active-faults.v1": "gem_active_faults",
   "orbit.nisar.oe.v1": "nisar_orbit_oe",
   "orbit.copernicus.pod.v1": "copernicus_pod_orbit",
   "atmospheric.era5.reanalysis.v1": "open_meteo_era5",
@@ -596,6 +594,10 @@ const OPEN_GEODATA_RESOURCE_TO_DATASET: Record<string, string> = {
   "science.noaa.aws-weather.v1": "noaa_aws_weather",
   "science.overture.maps.v1": "overture_maps",
   "science.usgs.declass.v1": "usgs_declass",
+  "science.isro.eos04.mrs-l2b.v1": "bhoonidhi_eos04_mrs_l2b",
+  "science.isro.resourcesat.liss4.v1": "bhoonidhi_resourcesat_liss4",
+  "science.isro.irs1a.liss.v1": "bhoonidhi_irs1a_liss",
+  "science.isro.eos04.sm.v1": "bhoonidhi_eos04_sm",
 };
 
 type DesktopResizeEdge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
@@ -630,205 +632,6 @@ function DesktopWindowResizeHandles() {
       ))}
     </>
   );
-}
-
-function bboxToGeoJsonPolygon(b: Bbox): Json {
-  return {
-    type: "Polygon",
-    coordinates: [[
-      [b.west, b.south],
-      [b.east, b.south],
-      [b.east, b.north],
-      [b.west, b.north],
-      [b.west, b.south],
-    ]],
-  };
-}
-
-function mapOpenGeodataResponseToScenes(
-  resourceId: string,
-  res: any,
-  fallbackBbox: Bbox,
-  fallbackDate: string,
-): SceneRow[] {
-  const displayTitle = localizedSourceDisplayName(resourceId, getCurrentLocale());
-  const rawItems: any[] = Array.isArray(res?.items) ? res.items : [];
-  if (rawItems.length > 0) {
-    return rawItems.map((item: any, idx: number) => {
-      const idStr = String(
-        item.id || item.code || item.frame_id || item.title || `${resourceId}_${idx + 1}`,
-      );
-      let itemBbox: Bbox = fallbackBbox;
-      if (Array.isArray(item.bbox) && item.bbox.length >= 4) {
-        const w = Number(item.bbox[0]);
-        const s = Number(item.bbox[1]);
-        const e = Number(item.bbox[2]);
-        const n = Number(item.bbox[3]);
-        if (Number.isFinite(w) && Number.isFinite(s) && Number.isFinite(e) && Number.isFinite(n)) {
-          itemBbox = { west: w, south: s, east: e, north: n };
-        }
-      } else if (typeof item.lon === "number" && typeof item.lat === "number") {
-        const d = 0.15;
-        itemBbox = {
-          west: item.lon - d,
-          south: item.lat - d,
-          east: item.lon + d,
-          north: item.lat + d,
-        };
-      }
-      const geom: Json =
-        item.geometry && typeof item.geometry === "object"
-          ? (item.geometry as Json)
-          : bboxToGeoJsonPolygon(itemBbox);
-      const dtStr = String(item.datetime || item.end_date || fallbackDate || "");
-      const rawThumb = String(
-        item.preview_data_url ||
-          (idx === 0 && typeof res?.preview_data_url === "string" ? res.preview_data_url : "") ||
-          item.thumbnail_url ||
-          item.preview_url ||
-          item.browse_url ||
-          "",
-      ).trim();
-      const assets: SceneRow["assets"] = rawThumb
-        ? [
-            {
-              role: "thumbnail",
-              url: rawThumb,
-              file_name: `${idStr}.png`,
-              media_type: rawThumb.startsWith("data:image/jpeg") ? "image/jpeg" : "image/png",
-              size_bytes: null,
-            },
-          ]
-        : [];
-      return {
-        product_key: idStr,
-        product_id: idStr,
-        provider: String(res?.provider || res?.collection || displayTitle),
-        dataset: resourceId,
-        file_name: String(item.title || idStr),
-        scene_id: idStr,
-        platform: String(item.platform || displayTitle),
-        product_type: String(item.product_type || item.science_level || item.asset_key || (typeof item.magnitude === "number" ? `Mw ${item.magnitude.toFixed(1)}` : "")),
-        beam_mode: String(item.beam_mode || item.science_level || ""),
-        polarization: String(item.polarization || ""),
-        acquisition_datetime: dtStr,
-        absolute_orbit: null,
-        relative_orbit:
-          typeof item.relative_orbit === "number"
-            ? item.relative_orbit
-            : typeof item.track === "number"
-              ? item.track
-              : null,
-        path: typeof item.path === "number" ? item.path : null,
-        frame: typeof item.frame === "number" ? item.frame : null,
-        file_size_remote: (() => {
-          const candidates = [
-            item.file_size_bytes,
-            item.size_bytes,
-            item.file_size_remote,
-            item.file_size,
-          ];
-          for (const candidate of candidates) {
-            if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0) {
-              return candidate;
-            }
-          }
-          return null;
-        })(),
-        orbit_direction: (() => {
-          const explicit = String(item.flight_direction || item.orbit_direction || "").trim().toUpperCase();
-          if (explicit === "ASCENDING" || explicit === "ASC") return "ASCENDING";
-          if (explicit === "DESCENDING" || explicit === "DESC") return "DESCENDING";
-          const upperId = idStr.toUpperCase();
-          if (upperId.startsWith("NISAR_")) {
-            const parts = upperId.split("_");
-            if (parts[6] === "D") return "DESCENDING";
-            if (parts[6] === "A") return "ASCENDING";
-          }
-          if (upperId.startsWith("S1-GUNW-D-")) return "DESCENDING";
-          if (upperId.startsWith("S1-GUNW-A-")) return "ASCENDING";
-          if (upperId.startsWith("LICSAR_")) {
-            const frame = upperId.slice("LICSAR_".length);
-            if (/^\d{1,3}D_/.test(frame)) return "DESCENDING";
-            if (/^\d{1,3}A_/.test(frame)) return "ASCENDING";
-          }
-          return "";
-        })(),
-        footprint_bbox: itemBbox,
-        footprint_geojson: geom,
-        has_url: item?.downloadable !== false,
-        download_url: String(
-          item.download_url || item.signed_href || item.href || item.tenv3_url || item.network_png_url || item.preview_url || res?.downloaded_file || res?.downloaded_path || res?.output_path || "",
-        ),
-        assets,
-        native_metadata: {
-          ...(item && typeof item === "object" ? item : {}),
-          already_downloaded: Boolean(item?.already_downloaded),
-          local_file_path: typeof item?.local_file_path === "string" ? item?.local_file_path : null,
-          preview_url: rawThumb || null,
-        },
-      };
-    });
-  }
-  if (
-    resourceId === "science.aria.s1-gunw.v1" ||
-    resourceId === "science.opera.disp-s1.v1" ||
-    resourceId === "science.comet.licsar.v1" ||
-    resourceId === "event.usgs.earthquake.v1" ||
-    resourceId === "science.nasa.black-marble.v1" ||
-    resourceId === "science.nasa.emit.l2a.v1" ||
-    resourceId === "science.nasa.ecostress.l2t.v1" ||
-    resourceId === "science.dlr.enmap.l2a.v1" ||
-    resourceId.startsWith("science.gee.") ||
-    Array.isArray(res?.items)
-  ) {
-    return [];
-  }
-  const safeBaseId = resourceId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const singleId = String(
-    res?.file_name || res?.collection || (fallbackDate ? `${safeBaseId}_${fallbackDate}` : safeBaseId),
-  );
-  const singleThumb = typeof res?.preview_data_url === "string" ? res.preview_data_url.trim() : "";
-  return [
-    {
-      product_key: singleId,
-      product_id: singleId,
-      provider: String(res?.provider || displayTitle),
-      dataset: resourceId,
-      file_name: singleId,
-      scene_id: singleId,
-      platform: displayTitle,
-      product_type: String(res?.analysis_center || res?.export_format || ""),
-      beam_mode: "",
-      polarization: "",
-      acquisition_datetime: String(res?.date || fallbackDate || ""),
-      absolute_orbit: null,
-      relative_orbit: null,
-      path: null,
-      frame: null,
-      orbit_direction: "",
-      footprint_bbox: fallbackBbox,
-      footprint_geojson: bboxToGeoJsonPolygon(fallbackBbox),
-      has_url: true,
-      download_url: String(
-        res?.downloaded_file || res?.downloaded_path || res?.output_path || res?.pmtiles_path || res?.mbtiles_path || res?.exported_mosaic_path || res?.mosaic_geotiff_path || res?.mosaic_vrt_path || "",
-      ),
-      assets: singleThumb
-        ? [
-            {
-              role: "thumbnail",
-              url: singleThumb,
-              file_name: `${singleId}.png`,
-              media_type: "image/png",
-              size_bytes: null,
-            },
-          ]
-        : [],
-      native_metadata: {
-        preview_url: singleThumb || null,
-      },
-    },
-  ];
 }
 
 function hasTaskReceipt(value: unknown): boolean {
@@ -1551,12 +1354,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // 4. 科学检索参数
   const [sensor, setSensor] = useState<string>("science.sentinel-1.standard.v1");
   const [productType, setProductType] = useState<string>("SLC");
-  const [startDate, setStartDate] = useState<string>(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 3);
-    return d.toISOString().split("T")[0];
-  });
-  const [endDate, setEndDate] = useState<string>(() => new Date().toISOString().split("T")[0]);
+  const [startDate, setStartDate] = useState<string>(() => defaultRecentDateRange().start);
+  const [endDate, setEndDate] = useState<string>(() => defaultRecentDateRange().end);
+  const startDateRef = useRef<string>(startDate);
+  const endDateRef = useRef<string>(endDate);
+  startDateRef.current = startDate;
+  endDateRef.current = endDate;
+  const preHistoricalDateRangeRef = useRef<DateRange | null>(null);
   const agentTimeRange = useMemo(() => ({ start: startDate, end: endDate }), [startDate, endDate]);
   const agentSourceNames = useMemo(
     () =>
@@ -1765,6 +1569,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     geeAssetId?: string;
     rowGeeAssets?: Record<string, string>;
     datasetAliases?: Record<string, string>;
+    rawItemIds?: Record<string, string>;
     startDate: string;
     endDate: string;
     aoiLabel: string;
@@ -1837,8 +1642,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       .filter((scene): scene is SceneRow => scene !== undefined);
   }, [checkedSceneIds, scenes]);
   const [storageRequiredPrompt, setStorageRequiredPrompt] = useState<boolean>(false);
+  type TriggerSearchExecOpts = {
+    forceDownload?: boolean;
+    targetItemId?: string;
+    isSilentFallback?: boolean;
+    overrideOutputDir?: string;
+    bypassCache?: boolean;
+    overrideAutoConvertEllipsoid?: boolean;
+    explicitWaybackPeriods?: WaybackPeriodSelection[];
+    frozenGeodataSnapshot?: FrozenGeodataSnapshot;
+    frozenXyzSnapshot?: FrozenXyzSnapshot;
+    frozenXyzSnapshots?: FrozenXyzSnapshot[];
+    frozenSelectedScenes?: SceneRow[];
+    frozenDemSnapshot?: FrozenDemSnapshot;
+    frozenOrbitSnapshot?: FrozenOrbitSnapshot;
+  };
   const pendingStorageResumeRef = useRef<
-    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan" }
+    null | { type: "row"; itemId: string } | { type: "checked" } | { type: "dem_plan"; execOpts?: TriggerSearchExecOpts }
   >(null);
 
   // 开放科学栅格与 GEE 数据源：仅在非单景行快视图场景下挂载 geodataRasterOverlay（如 GEE 合成层 / DEM 拼图 / XYZ 瓦片）；
@@ -3198,14 +3018,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             usgsMinMagnitude: "4.5",
             usgsMaxMagnitude: "",
             usgsMaxDepthKm: "",
+            bhoonidhiEos04Orbit: "ALL",
+            bhoonidhiEos04Polarization: "ALL",
+            bhoonidhiEos04LookDirection: "ALL",
+            mpcS1RtcPlatform: "ALL",
+            gemSlipType: "ALL",
+            gemMinSlipRate: "",
+            gemFaultQuery: "",
           });
         }
-        if (newResourceId === "science.whu.clcd.v1") {
-          setStartDate((prev) => (prev > "2025-12-31" || prev < "1985-01-01" ? "2020-01-01" : prev));
-          setEndDate((prev) => (prev > "2025-12-31" || prev < "1985-01-01" ? "2025-12-31" : prev));
-        } else if (newResourceId === "science.usgs.declass.v1") {
-          setStartDate((prev) => (prev > "1984-12-31" || prev < "1960-01-01" ? "1960-01-01" : prev));
-          setEndDate((prev) => (prev > "1984-12-31" || prev < "1960-01-01" ? "1984-12-31" : prev));
+        const dateResolution = resolveDateWindowOnResourceSwitch({
+          prevResourceId: activeResourceId,
+          nextResourceId: newResourceId,
+          current: { start: startDateRef.current, end: endDateRef.current },
+          savedPreHistorical: preHistoricalDateRangeRef.current,
+          fallbackModern: defaultRecentDateRange(),
+        });
+        preHistoricalDateRangeRef.current = dateResolution.nextSavedPreHistorical;
+        if (dateResolution.changed) {
+          startDateRef.current = dateResolution.next.start;
+          endDateRef.current = dateResolution.next.end;
+          setStartDate(dateResolution.next.start);
+          setEndDate(dateResolution.next.end);
         }
         applyResourceSwitchFilters(activeResourceId, newResourceId);
         if (companionNotice) {
@@ -3439,14 +3273,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? nextViews.find((v) => v.resource_id === resourceId && Boolean(v.batch_id?.trim())) ?? null
             : null);
 
+        // Inside an existing Agent session: update ONLY that session's isolated results!
         if (picked?.batch_id) {
           const safeRevision = typeof picked.revision === "number" ? picked.revision : 0;
           await hydrateAgentSessionBatch(
             currentSessionId,
             picked.batch_id,
             safeRevision,
-            picked.resource_id
+            picked.resource_id,
+            null,
+            true
           );
+        }
         }
       } catch (err) {
         console.warn("Sync agent searched view error:", err);
@@ -3681,7 +3519,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // 规则 2：发起新检索时旧批次保持可浏览，成功切换视图，失败完整保留旧批次并显示错误
-  const handleTriggerSearch = useCallback(async (execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; overrideAutoConvertEllipsoid?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[]; frozenGeodataSnapshot?: FrozenGeodataSnapshot; frozenXyzSnapshot?: FrozenXyzSnapshot; frozenXyzSnapshots?: FrozenXyzSnapshot[]; frozenSelectedScenes?: SceneRow[]; frozenDemSnapshot?: FrozenDemSnapshot; frozenOrbitSnapshot?: FrozenOrbitSnapshot }) => {
+  const handleTriggerSearch = useCallback(async (execOpts?: TriggerSearchExecOpts) => {
     const frozenSnap = execOpts?.frozenGeodataSnapshot;
     const frozenXyz = execOpts?.frozenXyzSnapshot;
     const frozenDem = execOpts?.frozenDemSnapshot;
@@ -3696,13 +3534,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       frozenDem?.resourceId ||
       frozenOrbit?.resourceId ||
       activeResourceId;
-    const effectiveScientificMode = frozenXyz
-      ? "sar"
-      : frozenDem
-        ? "dem"
-        : frozenOrbit
-          ? frozenOrbit.originMode
-          : scientificMode;
+    const effectiveScientificMode =
+      frozenSnap || frozenXyz
+        ? "sar"
+        : frozenDem
+          ? "dem"
+          : frozenOrbit
+            ? frozenOrbit.originMode
+            : scientificMode;
     const effectiveStartDate = frozenSnap ? frozenSnap.startDate : startDate;
     const effectiveEndDate = frozenSnap
       ? frozenSnap.endDate
@@ -3838,8 +3677,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (downloadedDir && downloadedDir === cleanDir && rowState?.task_status === "completed") {
         return true;
       }
+      const metaTaskId =
+        typeof meta.task_id === "string" && meta.task_id.trim() ? meta.task_id.trim() : null;
+      const requiresVerifiedTaskId =
+        activeResourceId === "science.mpc.sentinel-1-rtc.v1" ||
+        activeResourceId === "geodesy.gem.active-faults.v1";
+      const recordedOnDisk =
+        meta.task_recorded !== false &&
+        (!requiresVerifiedTaskId || metaTaskId !== null);
       if (
         Boolean(meta.already_downloaded) &&
+        recordedOnDisk &&
         localFile &&
         (localFile.startsWith(`${cleanDir}/`) || localFile.startsWith(`${cleanDir}\\`))
       ) {
@@ -4127,6 +3975,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit",
               sourceBatchRevision: 0,
@@ -4402,6 +4256,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
           if (!explicitOverrideOutputDir) {
             const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
+            if (!prefillOut) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             const multiSnaps =
               execOpts?.frozenXyzSnapshots && execOpts.frozenXyzSnapshots.length > 1
                 ? execOpts.frozenXyzSnapshots
@@ -4939,11 +4799,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 return Boolean(savedPath) && taskRecorded;
               }
               const completedId = String(
-                res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
+                res.target_item_id ||
+                  explicitTargetItemId ||
+                  mapped[0]?.scene_id ||
+                  "",
               );
               const affectedRowIds = Array.from(
                 new Set(
-                  [completedId, explicitTargetItemId]
+                  [explicitTargetItemId, completedId]
                     .map((id) => String(id || "").trim())
                     .filter(Boolean),
                 ),
@@ -5041,13 +4904,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     typeof meta.task_id === "string" && meta.task_id.trim()
                       ? meta.task_id.trim()
                       : null;
-                  nextRows.set(sc.scene_id, {
-                    item_id: sc.scene_id,
-                    task_id: metaTaskId,
-                    task_status: "completed",
-                    item_status: "completed",
-                    actions: [],
-                  });
+                  const recordedVerified =
+                    meta.task_recorded !== false &&
+                    ((effectiveResourceId !== "science.mpc.sentinel-1-rtc.v1" &&
+                      effectiveResourceId !== "geodesy.gem.active-faults.v1") ||
+                      metaTaskId !== null);
+                  if (recordedVerified) {
+                    nextRows.set(sc.scene_id, {
+                      item_id: sc.scene_id,
+                      task_id: metaTaskId,
+                      task_status: "completed",
+                      item_status: "completed",
+                      actions: [],
+                    });
+                  }
                 }
               }
               setRowStates(nextRows);
@@ -5274,6 +5144,38 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else if (effectiveResourceId === "science.opera.disp-s1.v1") {
             const sub = pickSub(["DISP-S1", "CSLC-S1", "RTC-S1"], "DISP-S1");
             keyword = `${openStartDate}..${openEndDate}|${sub}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.opera.rtc-s1.v1") {
+            const rtcLayer = pickSub(
+              [
+                "VV",
+                "VH",
+                "HH",
+                "HV",
+                "MASK",
+                "STATIC_LOCAL_INCIDENCE",
+                "STATIC_INCIDENCE",
+                "STATIC_MASK",
+                "STATIC_NLK",
+                "STATIC_ANF_SIGMA0",
+                "STATIC_ANF_BETA0",
+              ],
+              "VV",
+            );
+            const dateSeg = rtcLayer.startsWith("STATIC_")
+              ? ""
+              : `${openStartDate}..${openEndDate}|`;
+            keyword = `${dateSeg}layer:${rtcLayer}${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.mpc.sentinel-1-rtc.v1") {
+            const rtcPol = pickSub(["VV", "VH", "HH", "HV"], "VV");
+            const platSeg =
+              toolOpts.mpcS1RtcPlatform && toolOpts.mpcS1RtcPlatform !== "ALL"
+                ? `|platform:${toolOpts.mpcS1RtcPlatform}`
+                : "";
+            const mpcDateSeg =
+              openStartDate || openEndDate
+                ? `${openStartDate || ""}..${openEndDate || ""}|`
+                : "";
+            keyword = `${mpcDateSeg}pol:${rtcPol}${orbitToken}${trackSeg}${platSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.aria.s1-gunw.v1") {
             keyword = `${openStartDate}..${openEndDate}|GUNW${orbitToken}${trackSeg}${frameSeg}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.comet.licsar.v1") {
@@ -5288,6 +5190,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           } else if (effectiveResourceId === "geodesy.ngl.gnss.v1") {
             const cleanAoi = sanitizeToken(effectiveAoiLabel);
             keyword = isExplicitDownload ? `${cleanAoi}|download` : `${cleanAoi}|search`;
+          } else if (effectiveResourceId === "geodesy.gem.active-faults.v1") {
+            const slipSeg =
+              toolOpts.gemSlipType && toolOpts.gemSlipType !== "ALL"
+                ? `slip_type:${toolOpts.gemSlipType}`
+                : "";
+            const rateClean = sanitizeToken(toolOpts.gemMinSlipRate);
+            const rateSeg = rateClean ? `min_slip_rate:${rateClean}` : "";
+            const qClean = sanitizeToken(toolOpts.gemFaultQuery);
+            const qSeg = qClean ? `q:${qClean}` : "";
+            keyword = [slipSeg, rateSeg, qSeg, actionSuffix].filter(Boolean).join("|");
           } else if (effectiveResourceId === "ionospheric.igs.gim.v1") {
             keyword = `${singleObsDate}|${pickSub(["COD", "IGS", "JPL", "ESA"], "COD")}|${actionSuffix}`;
           } else if (effectiveResourceId === "science.gee.catalog.v1") {
@@ -5320,6 +5232,31 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const sub = pickSub(["ALL", "corona2", "declassii", "declassiii"], "ALL");
             const dlFilter = toolOpts.usgsDeclassDownloadableOnly ? "|downloadable_only" : "";
             keyword = `${openStartDate}..${openEndDate}|${sub}${dlFilter}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.isro.eos04.mrs-l2b.v1") {
+            const orbitSeg =
+              toolOpts.bhoonidhiEos04Orbit && toolOpts.bhoonidhiEos04Orbit !== "ALL"
+                ? `|orbit:${toolOpts.bhoonidhiEos04Orbit}`
+                : "";
+            const polSeg =
+              toolOpts.bhoonidhiEos04Polarization && toolOpts.bhoonidhiEos04Polarization !== "ALL"
+                ? `|pol:${toolOpts.bhoonidhiEos04Polarization}`
+                : "";
+            const lookSeg =
+              toolOpts.bhoonidhiEos04LookDirection && toolOpts.bhoonidhiEos04LookDirection !== "ALL"
+                ? `|look:${toolOpts.bhoonidhiEos04LookDirection}`
+                : "";
+            keyword = `${openStartDate}..${openEndDate}${orbitSeg}${polSeg}${lookSeg}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.isro.resourcesat.liss4.v1") {
+            const sub = pickSub(
+              ["ALL", "ResourceSat-2A_LISS4-MX70_L2", "ResourceSat-2_LISS4-MX70_L2"],
+              "ALL",
+            );
+            keyword = `${openStartDate}..${openEndDate}|${sub}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.isro.irs1a.liss.v1") {
+            const sub = pickSub(["ALL", "IRS-1A_LISS-2_L2", "IRS-1A_LISS-1_L2"], "ALL");
+            keyword = `${openStartDate}..${openEndDate}|${sub}|${actionSuffix}`;
+          } else if (effectiveResourceId === "science.isro.eos04.sm.v1") {
+            keyword = `${openStartDate}..${openEndDate}|${actionSuffix}`;
           } else if (
             dedicatedDataset === "nisar_products" ||
             dedicatedDataset === "bhoonidhi_sband_products"
@@ -5335,6 +5272,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             dedicatedDataset === "aws_sentinel1_grd" ||
             dedicatedDataset === "noaa_aws_weather" ||
             dedicatedDataset === "overture_maps";
+          const usesCompositeRowIdentity =
+            effectiveResourceId.startsWith("science.isro.") ||
+            effectiveResourceId === "science.opera.rtc-s1.v1" ||
+            effectiveResourceId === "science.mpc.sentinel-1-rtc.v1";
+          const isExplicitToolNameDataset =
+            isAwsOpenGeodataDataset ||
+            usesCompositeRowIdentity ||
+            dedicatedDataset === "gem_active_faults";
           const res: any = await queryOpenGeodata({
             dataset: dedicatedDataset,
             bbox: [resolvedAoi.west, resolvedAoi.south, resolvedAoi.east, resolvedAoi.north],
@@ -5359,7 +5304,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             code:
               effectiveResourceId === "science.gee.catalog.v1"
                 ? effectiveGeeAssetId
-                : effectiveResourceId === "science.usgs.declass.v1" &&
+                : (effectiveResourceId === "science.usgs.declass.v1" || usesCompositeRowIdentity) &&
                     isExplicitDownload &&
                     explicitTargetItemId
                   ? (() => {
@@ -5371,15 +5316,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                             s.scene_id === explicitTargetItemId ||
                             s.product_key === explicitTargetItemId,
                         ) ?? checkedScenesRef.current.get(explicitTargetItemId);
-                      const alias = (
-                        targetScene?.native_metadata as Record<string, unknown> | undefined
-                      )?.dataset_alias;
+                      const metaObj = targetScene?.native_metadata as
+                        | Record<string, unknown>
+                        | undefined;
+                      const alias = metaObj?.dataset_alias ?? metaObj?.layer ?? metaObj?.collection;
                       return typeof alias === "string" && alias.trim() ? alias.trim() : undefined;
                     })()
                   : undefined,
-            osm_tag: explicitTargetItemId || undefined,
+            osm_tag: (() => {
+              if (!explicitTargetItemId) return undefined;
+              if (usesCompositeRowIdentity) {
+                const frozenRawId = frozenSnap?.rawItemIds?.[explicitTargetItemId];
+                if (frozenRawId) return frozenRawId;
+                const targetScene =
+                  scenesRef.current.find(
+                    (s) =>
+                      s.scene_id === explicitTargetItemId ||
+                      s.product_key === explicitTargetItemId,
+                  ) ?? checkedScenesRef.current.get(explicitTargetItemId);
+                const rawId = (targetScene?.native_metadata as Record<string, unknown> | undefined)?.id;
+                if (typeof rawId === "string" && rawId.trim()) return rawId.trim();
+                const sepIdx = explicitTargetItemId.indexOf("::");
+                if (sepIdx > 0) return explicitTargetItemId.slice(sepIdx + 2);
+              }
+              return explicitTargetItemId;
+            })(),
             keyword,
-            tool_name: isAwsOpenGeodataDataset
+            tool_name: isExplicitToolNameDataset
               ? (isExplicitDownload ? "download" : "search")
               : undefined,
             output_path:
@@ -5406,7 +5369,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return false;
           }
           if (res && res.ok) {
-            const mapped = mapOpenGeodataResponseToScenes(effectiveResourceId, res, resolvedAoi, openEndDate);
+            const mapped = mapOpenGeodataResponseToScenes(
+              effectiveResourceId,
+              res,
+              resolvedAoi,
+              openFilterSpec.timeMode === "none" ? "" : openEndDate,
+            );
             if (isExplicitDownload) {
               const savedPath = String(
                 res.downloaded_file || res.downloaded_path || res.output_path || "",
@@ -5434,11 +5402,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 return Boolean(savedPath) && taskRecorded;
               }
               const completedId = String(
-                res.target_item_id || explicitTargetItemId || mapped[0]?.scene_id || "",
+                res.target_item_id ||
+                  explicitTargetItemId ||
+                  mapped[0]?.scene_id ||
+                  "",
               );
               const affectedRowIds = Array.from(
                 new Set(
-                  [completedId, explicitTargetItemId]
+                  [explicitTargetItemId, completedId]
                     .map((id) => String(id || "").trim())
                     .filter(Boolean),
                 ),
@@ -5520,10 +5491,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 return false;
               }
               const datasetAliases: Record<string, string> = {};
+              const rawItemIds: Record<string, string> = {};
               for (const sc of mapped) {
-                const alias = (sc.native_metadata as Record<string, unknown> | undefined)?.dataset_alias;
+                const metaObj = sc.native_metadata as Record<string, unknown> | undefined;
+                const alias = metaObj?.dataset_alias;
                 if (typeof alias === "string" && alias.trim()) {
                   datasetAliases[sc.scene_id] = alias.trim();
+                }
+                const rawId = metaObj?.id;
+                if (typeof rawId === "string" && rawId.trim()) {
+                  rawItemIds[sc.scene_id] = rawId.trim();
                 }
               }
               lastCompletedGeodataSearchRef.current = {
@@ -5531,6 +5508,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 datasetProvider: getActiveDatasetProvider(effectiveResourceId),
                 geeAssetId: effectiveGeeAssetId,
                 ...(Object.keys(datasetAliases).length > 0 ? { datasetAliases } : {}),
+                ...(Object.keys(rawItemIds).length > 0 ? { rawItemIds } : {}),
                 startDate: openStartDate,
                 endDate: openEndDate,
                 aoiLabel: effectiveAoiLabel,
@@ -5549,13 +5527,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     typeof meta.task_id === "string" && meta.task_id.trim()
                       ? meta.task_id.trim()
                       : null;
-                  nextRows.set(sc.scene_id, {
-                    item_id: sc.scene_id,
-                    task_id: metaTaskId,
-                    task_status: "completed",
-                    item_status: "completed",
-                    actions: [],
-                  });
+                  const recordedVerified =
+                    meta.task_recorded !== false &&
+                    ((effectiveResourceId !== "science.mpc.sentinel-1-rtc.v1" &&
+                      effectiveResourceId !== "geodesy.gem.active-faults.v1") ||
+                      metaTaskId !== null);
+                  if (recordedVerified) {
+                    nextRows.set(sc.scene_id, {
+                      item_id: sc.scene_id,
+                      task_id: metaTaskId,
+                      task_status: "completed",
+                      item_status: "completed",
+                      actions: [],
+                    });
+                  }
                 }
               }
               setRowStates(nextRows);
@@ -5573,6 +5558,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const authHint =
                 mapped.length > 0 &&
                 (effectiveResourceId === "science.opera.disp-s1.v1"
+                  || effectiveResourceId === "science.opera.rtc-s1.v1"
                   || effectiveResourceId === "science.aria.s1-gunw.v1"
                   || effectiveResourceId === "science.nasa.black-marble.v1"
                   || effectiveResourceId === "science.nasa.emit.l2a.v1"
@@ -5584,6 +5570,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   ? translate("mapWorkbench.desktop.authHintNisarOrbit")
                   : mapped.length > 0 && effectiveResourceId === "orbit.copernicus.pod.v1"
                   ? translate("mapWorkbench.desktop.authHintCdsePod")
+                  : mapped.length > 0 && effectiveResourceId.startsWith("science.isro.")
+                  ? translate("mapWorkbench.desktop.authHintBhoonidhiScience")
                   : "";
               const emptyReason =
                 locale === "zh-CN"
@@ -5713,6 +5701,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
             const prefillDemDir = resolveConfiguredNonTmpDir(toolOpts.demOutputDir) || "";
+            if (!prefillDemDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-dem-gee",
               sourceBatchRevision: 0,
@@ -5837,7 +5831,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const toolOpts = getWorkbenchToolOptions();
         let targetDemDir = explicitOverrideOutputDir || resolveConfiguredNonTmpDir(toolOpts.demOutputDir);
         if (!explicitOverrideOutputDir && !targetDemDir) {
-          pendingStorageResumeRef.current = { type: "dem_plan" };
+          pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
           setStorageRequiredPrompt(true);
           finishSearchBusy();
           return false;
@@ -6155,6 +6149,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
               nonTemporaryOutputDir(storageRootPath) ||
               "";
+            if (!prefillOrbitDir) {
+              pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
+              setStorageRequiredPrompt(true);
+              finishCurrentSearchBusy();
+              return false;
+            }
             setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
               sourceBatchId: "geodata-direct-orbit-mode",
               sourceBatchRevision: 0,
@@ -6382,10 +6382,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         finishSearchBusy();
       }
     } catch (err: any) {
-      if (!canUpdateActiveView() || !isCurrentResultContext()) {
-        finishCurrentSearchBusy();
-        return false;
-      }
       const errorObj = err?.error || err;
       const codeStr = errorObj?.code;
       const code = codeStr ? `[${codeStr}] ` : "";
@@ -6398,6 +6394,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         : preferCodeExplanation(errorObj?.message_zh, codeStr) || errorObj?.message || translate("mapWorkbench.desktop.searchServiceFailed");
       const fullErrorText = isOpenGeodataFailure ? msg : `${code}${msg}`;
       lastTriggerErrorRef.current = fullErrorText;
+      if (!canUpdateActiveView() || !isCurrentResultContext()) {
+        finishCurrentSearchBusy();
+        return false;
+      }
       const isOpticalFailover =
         activeResourceId === "science.sentinel-2.l2a.v1" ||
         activeResourceId === "science.sentinel-2.l1c.v1" ||
@@ -8275,6 +8275,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const rowAlias = typeof rowMeta?.dataset_alias === "string" && rowMeta.dataset_alias.trim()
           ? rowMeta.dataset_alias.trim()
           : "";
+        const rowRawId = typeof rowMeta?.id === "string" && rowMeta.id.trim()
+          ? rowMeta.id.trim()
+          : "";
         setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
           sourceBatchId: `geodata-direct-${activeResourceId}`,
           sourceBatchRevision: 0,
@@ -8310,6 +8313,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   toolOptions: { ...toolOpts },
                 }),
                 ...(rowAlias ? { datasetAliases: { [itemId]: rowAlias } } : {}),
+                ...(rowRawId ? { rawItemIds: { [itemId]: rowRawId } } : {}),
                 rowGeeAssets: (() => {
                   const rowAsset =
                     (typeof rowMeta?.gee_asset_id === "string" && rowMeta.gee_asset_id.trim()) ||
@@ -8971,6 +8975,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
                 return Object.keys(map).length > 0 ? map : undefined;
               })(),
+              rawItemIds: (() => {
+                const map: Record<string, string> = {};
+                for (const id of downloadableIds) {
+                  const sc =
+                    scenesRef.current.find((row) => row.scene_id === id || row.product_key === id) ??
+                    checkedScenesRef.current.get(id);
+                  const rowMeta = sc?.native_metadata as Record<string, unknown> | undefined;
+                  const rawId = typeof rowMeta?.id === "string" ? rowMeta.id.trim() : "";
+                  if (rawId) map[id] = rawId;
+                }
+                return Object.keys(map).length > 0 ? map : undefined;
+              })(),
               rowGeeAssets: (() => {
                 const map: Record<string, string> = {};
                 for (const id of downloadableIds) {
@@ -9284,7 +9300,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (pending.type === "row") {
       void handleRowAction(pending.itemId, "download");
     } else if (pending.type === "dem_plan") {
-      void handleTriggerSearch();
+      void handleTriggerSearch(pending.execOpts);
     } else {
       void handleDownloadChecked();
     }
@@ -10390,17 +10406,46 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return localizedSourceDisplayName(activeResourceId, locale) || agentSourceNames[activeResourceId] || canonicalSourceDisplayName(activeResourceId);
   }, [scientificMode, demSource, activeResourceId, agentSourceNames, locale]);
 
+  const agentProjectedBatchCollection = useMemo(() => {
+    if (!agentIsIsolated) return null;
+    const projected = projectAgentSessionBatchCollection(
+      agentSessionWorkspace?.batches ?? [],
+      agentSessionWorkspace?.activeBatchFilter ?? "all"
+    );
+    return filterBatchCollectionByAoi(projected, agentEffectiveAoi);
+  }, [
+    agentIsIsolated,
+    agentSessionWorkspace?.batches,
+    agentSessionWorkspace?.activeBatchFilter,
+    agentEffectiveAoi,
+  ]);
+
+  const agentTitlebarSceneCount = useMemo(() => {
+    if (agentProjectedBatchCollection && agentProjectedBatchCollection.batches.length > 0) {
+      return agentProjectedBatchCollection.totalCount;
+    }
+    const filtered = agentEffectiveScenes.filter((s) =>
+      sceneIntersectsAoiBbox(s, agentEffectiveAoi)
+    );
+    if (filtered.length !== agentEffectiveScenes.length) {
+      return filtered.length;
+    }
+    return agentEffectiveBatchTotalCount;
+  }, [
+    agentProjectedBatchCollection,
+    agentEffectiveScenes,
+    agentEffectiveAoi,
+    agentEffectiveBatchTotalCount,
+  ]);
+
   const activeRailSourceLabel = useMemo(() => {
     if (effectivePageRoute !== "agent") {
       return activeWorkbenchSourceLabel;
     }
-    const projected = filterBatchCollectionByAoi(
-      projectAgentSessionBatchCollection(
-        agentIsIsolated ? (agentSessionWorkspace?.batches ?? []) : [],
-        agentIsIsolated ? (agentSessionWorkspace?.activeBatchFilter ?? "all") : "all"
-      ),
-      agentEffectiveAoi
-    );
+    const projected = agentProjectedBatchCollection ?? {
+      batches: [],
+      activeFilter: "all" as const,
+    };
     return resolveAgentSessionSourceLabel({
       batches: projected.batches,
       activeFilter: projected.activeFilter,
@@ -10413,10 +10458,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [
     effectivePageRoute,
     activeWorkbenchSourceLabel,
-    agentIsIsolated,
-    agentSessionWorkspace?.batches,
-    agentSessionWorkspace?.activeBatchFilter,
-    agentEffectiveAoi,
+    agentProjectedBatchCollection,
     agentEffectiveScenes,
     agentEffectiveSourceId,
     agentSourceNames,
@@ -11296,7 +11338,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             ? {
                 open: agentPanelOpen,
                 onToggle: () => setAgentPanelOpen((prev) => !prev),
-                sceneCount: agentEffectiveScenes.length,
+                sceneCount: agentTitlebarSceneCount,
               }
             : undefined
         }
@@ -12296,6 +12338,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               const frozenGeoSnapshot = (frozen?.frozen_geodata_snapshot ?? undefined) as
                 | FrozenGeodataSnapshot
                 | undefined;
+              const frozenResourceId =
+                frozenGeoSnapshot?.resourceId ||
+                (typeof frozen?.resource_id === "string" ? frozen.resource_id : activeResourceIdRef.current);
               setPendingDownloadPreparations((prev) => [
                 {
                   id: prepId,
@@ -12351,9 +12396,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     failureReasons.length > 0
                       ? failureReasons.join("；")
                       : translate("mapWorkbench.desktop.actionFailed");
+                  const accountAction = resolveAccountActionFromError(errMsg, frozenResourceId);
                   setPendingDownloadPreparations((prev) =>
                     prev.map((item) =>
-                      item.id === prepId ? { ...item, status: "failed", error: errMsg } : item,
+                      item.id === prepId
+                        ? {
+                            ...item,
+                            status: "failed",
+                            error: errMsg,
+                            ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
+                            ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
+                          }
+                        : item,
                     ),
                   );
                 } else {
@@ -12363,8 +12417,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 const message = cause instanceof Error && cause.message.trim()
                   ? cause.message
                   : translate("mapWorkbench.desktop.actionFailed");
+                const accountAction = resolveAccountActionFromError(cause, frozenResourceId);
                 setPendingDownloadPreparations((prev) =>
-                  prev.map((item) => item.id === prepId ? { ...item, status: "failed", error: message } : item),
+                  prev.map((item) =>
+                    item.id === prepId
+                      ? {
+                          ...item,
+                          status: "failed",
+                          error: message,
+                          ...(accountAction.actionAccountId ? { actionAccountId: accountAction.actionAccountId } : {}),
+                          ...(accountAction.actionLabel ? { actionLabel: accountAction.actionLabel } : {}),
+                        }
+                      : item,
+                  ),
                 );
               } finally {
                 setDownloadBusy(false);

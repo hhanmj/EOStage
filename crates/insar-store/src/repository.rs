@@ -4049,6 +4049,7 @@ fn normalize_external_dedup_path(raw: &std::path::Path) -> std::path::PathBuf {
 }
 
 impl TaskStore {
+    #[allow(clippy::too_many_arguments)]
     pub fn record_completed_external_download_task_atomic(
         &mut self,
         provider_id: &str,
@@ -4182,6 +4183,40 @@ impl TaskStore {
             output_root: output_root.to_path_buf(),
             already_recorded: false,
         })
+    }
+
+    pub fn find_completed_external_download_task_id(
+        &self,
+        provider_id: &str,
+        saved_file_path: &std::path::Path,
+    ) -> Result<Option<String>, StoreError> {
+        let canon_saved_file = normalize_external_dedup_path(saved_file_path);
+        let mut stmt = self.connection.prepare(
+            "SELECT s.task_id, dr.result_json
+             FROM task_snapshots s
+             JOIN task_runtime r ON r.task_id = s.task_id
+             JOIN download_results dr ON dr.task_id = s.task_id
+             WHERE s.provider_id = ?1
+               AND r.status = 'completed'
+               AND dr.outcome = 'completed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM task_tombstones t WHERE t.task_id = s.task_id
+               )
+             ORDER BY s.rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![provider_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row_res in rows {
+            let (task_id, result_json) = row_res?;
+            if let Ok(parsed) = serde_json::from_str::<insar_core::DownloadItemResult>(&result_json)
+            {
+                if normalize_external_dedup_path(&parsed.destination) == canon_saved_file {
+                    return Ok(Some(task_id));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

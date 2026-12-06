@@ -41,6 +41,9 @@ const CONCISE_DATASET_LABELS: Readonly<Record<string, string>> = {
   "science.alos.palsar.v1": "ALOS PALSAR",
   "science.alos.palsar.l1.0-1.5.v1": "ALOS PALSAR",
   "science.opera.disp-s1.v1": "OPERA Sentinel-1",
+  "science.opera.rtc-s1.v1": "OPERA RTC-S1",
+  "science.mpc.sentinel-1-rtc.v1": "MPC S1 RTC",
+  "geodesy.gem.active-faults.v1": "GEM Active Faults",
   "science.aria.s1-gunw.v1": "ARIA S1 GUNW",
   "science.seasat.sar.v1": "SEASAT SAR",
   "dem.cop30.v1": "Copernicus DEM 30m",
@@ -228,11 +231,24 @@ function inferCanonicalResourceFromScenes(scenes: readonly SceneRow[]): string |
     if (combinedUpper.includes("ALPSRP") || combinedUpper.includes("ALOS PALSAR")) {
       return "science.alos.palsar.v1";
     }
+    if (combinedUpper.includes("OPERA_L2_RTC")) {
+      return "science.opera.rtc-s1.v1";
+    }
     if (collectionId === "C2834279090-ASF" || combinedUpper.includes("OPERA_L")) {
       return "science.opera.disp-s1.v1";
     }
     if (collectionId === "C1595771383-ASF" || combinedUpper.includes("S1-GUNW")) {
       return "science.aria.s1-gunw.v1";
+    }
+    if (
+      combinedUpper.includes("MPC_S1_RTC") ||
+      combinedUpper.includes("SENTINEL-1-RTC") ||
+      /(?:^|::|\b)S1[ABCD]_(IW|EW|SM)_GRD.*_RTC(?:\b|$|_)/.test(combinedUpper)
+    ) {
+      return "science.mpc.sentinel-1-rtc.v1";
+    }
+    if (combinedUpper.includes("GEM_ACTIVE_FAULTS") || combinedUpper.includes("GEM.ACTIVE-FAULTS")) {
+      return "geodesy.gem.active-faults.v1";
     }
     if (/\bS1_.*_BURST\b/.test(combinedUpper) || combinedUpper.includes("SLC-BURST")) {
       return "science.sentinel-1.slc-burst.v1";

@@ -905,7 +905,7 @@ impl LiveBodyInterruptionControl {
         }
         let Ok(previous) =
             self.interruptions
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |interruptions| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |interruptions| {
                     (interruptions < BODY_INTERRUPTION_ATTEMPTS).then_some(interruptions + 1)
                 })
         else {

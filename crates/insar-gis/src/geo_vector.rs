@@ -770,7 +770,7 @@ pub fn validate_png_bytes_strict(bytes: &[u8]) -> Result<(u32, u32), String> {
                         || matches!(color_type, 0 | 4)
                         || cdata.is_empty()
                         || cdata.len() > 768
-                        || cdata.len() % 3 != 0
+                        || !cdata.len().is_multiple_of(3)
                         || (color_type == 3 && (cdata.len() / 3) > (1usize << bit_depth))
                     {
                         return Err("INVALID_PNG: 非法 PLTE 调色板块".to_owned());
@@ -1077,7 +1077,11 @@ fn acquire_geo_vector_job_lock(job_dir: &Path) -> Result<GeoVectorJobLockGuard, 
     };
     let in_process_guard = per_job_mtx.lock().unwrap_or_else(|e| e.into_inner());
     let mut lock_opts = OpenOptions::new();
-    lock_opts.create(true).read(true).write(true);
+    lock_opts
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1500,7 +1504,7 @@ fn write_file_atomic_in_dir_fd_inner(
         Ok(Some(st))
             if unix_dir_io::is_reg_stat(&st)
                 && st.st_dev as u64 == exp_dev
-                && st.st_ino as u64 == exp_ino => {}
+                && st.st_ino == exp_ino => {}
         _ => {
             let outcome = restore_backup(&backup_name);
             drop(handle);
@@ -3177,8 +3181,6 @@ pub fn prepare_geo_vector_job(
             }
         };
         #[cfg(not(unix))]
-        let mut stage_path_fallback: Option<PathBuf> = None;
-        #[cfg(not(unix))]
         fs::create_dir_all(&request.job_dir).map_err(|e| {
             NativeGisError::contract(
                 NativeGisErrorCode::DemInvalidRaster,
@@ -3206,8 +3208,7 @@ pub fn prepare_geo_vector_job(
                             &ctx.job_dir_name,
                         ) {
                             if crate::stream_ops::unix_dir_io::is_dir_stat(&cur_st)
-                                && (cur_st.st_dev as u64, cur_st.st_ino as u64)
-                                    == ctx.job_dir_dev_ino
+                                && (cur_st.st_dev as u64, cur_st.st_ino) == ctx.job_dir_dev_ino
                             {
                                 let _ = crate::stream_ops::unix_dir_io::unlinkat_anchored_flags(
                                     ctx.parent_fd.as_raw_fd(),
@@ -3377,7 +3378,6 @@ pub fn prepare_geo_vector_job(
                             format!("无法创建瓦片暂存目录: {e}"),
                         ));
                     }
-                    stage_path_fallback = Some(rev_stage_dir.clone());
                 }
                 if let Err(err) = (|| -> Result<(), NativeGisError> {
                     #[cfg(unix)]
@@ -3446,7 +3446,7 @@ pub fn prepare_geo_vector_job(
                     #[cfg(unix)]
                     rollback_prepare(&prepare_ctx);
                     #[cfg(not(unix))]
-                    rollback_prepare(stage_path_fallback.as_deref());
+                    rollback_prepare(Some(&rev_stage_dir));
                     return Err(err);
                 }
                 #[cfg(not(unix))]
@@ -3698,8 +3698,8 @@ pub fn read_geo_vector_tile_png(
     Ok((tile, bytes))
 }
 
-fn preflight_tile_png_target<'a>(
-    meta: &'a GeoVectorJobMeta,
+fn preflight_tile_png_target(
+    meta: &GeoVectorJobMeta,
     trimmed_tile_id: &str,
 ) -> Result<(), NativeGisError> {
     if meta.confirm_required {
@@ -5759,7 +5759,6 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
-                ..Default::default()
             })
             .expect("projected metric vectorize succeeds");
         assert_eq!(utm_vec.metric_crs, "EPSG:32650");
@@ -5957,7 +5956,6 @@ mod tests {
                 point_dedup_px: Some(12.0),
                 line_dedup_px: Some(10.0),
                 stitch_touching: Some(true),
-                ..Default::default()
             })
             .expect("vectorize pixel space succeeds");
 
@@ -6030,7 +6028,6 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
-                ..Default::default()
             })
             .expect("normalized space succeeds");
         assert_eq!(out_norm.feature_counts.polygons, 1);
@@ -6063,7 +6060,6 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(false),
-                ..Default::default()
             })
             .expect("normalized_1000_yx succeeds");
         assert_eq!(out_1000.feature_counts.polygons, 1);
@@ -6191,7 +6187,6 @@ mod tests {
                 point_dedup_px: None,
                 line_dedup_px: None,
                 stitch_touching: Some(true),
-                ..Default::default()
             })
             .expect("corner-touching cross-tile polygons succeed");
         assert_eq!(corner_out.feature_counts.polygons, 2);
@@ -6995,7 +6990,7 @@ mod tests {
             !ok_lock.exists(),
             "corrupt overview.png must create zero .gv.lock"
         );
-        fs::write(job_dir.join("overview.png"), &missing_adler32_png).unwrap();
+        fs::write(job_dir.join("overview.png"), missing_adler32_png).unwrap();
         assert!(read_geo_vector_tile_png_with_revision(&job_dir, "overview").is_err());
         assert!(
             !ok_lock.exists(),
