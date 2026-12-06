@@ -8397,6 +8397,57 @@ fn synthetic_question_card_and_workspace_sync_tools_emit_typed_events() {
 }
 
 #[test]
+fn cancelled_spatial_analysis_does_not_emit_late_workspace_sync() {
+    let f = fixture("agent2-cancel-spatial", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "sar_distortion_analyze".into(),
+        description: "SAR distortion analysis".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "tool_id": "sar_distortion_analyze",
+        "overlay_id": "sar-dist-late",
+        "bbox": [102.0, 29.5, 102.3, 29.8],
+        "recommended_orbit": "ascending",
+        "summary_zh": "升轨可用"
+    }));
+    let gate_id = "cancel-spatial-gate";
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.to_owned(), (started_tx, release_rx));
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "sar-late",
+            "sar_distortion_analyze",
+            json!({"bbox": [102.0, 29.5, 102.3, 29.8], "gate_id": gate_id}),
+        ),
+        raw_turn("分析完成"),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "请分析 SAR 几何畸变", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("spatial tool did not enter wait gate");
+    assert!(f.host.run_cancel(&run_id).unwrap());
+    release_tx.send(()).unwrap();
+    assert_eq!(wait_run_terminal(&f, &run_id), "cancelled");
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        !page.events.iter().any(|event| {
+            event.kind == "workspace_sync" && event.payload["action"] == "spatial_overlay"
+        }),
+        "cancelled spatial analysis must not emit a late overlay: {:?}",
+        page.events
+    );
+}
+
+#[test]
 fn session_truncate_removes_later_turns_and_restores_pre_turn_working_aoi() {
     let f = fixture("agent2-truncate", vec![]);
     f.fake

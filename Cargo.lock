@@ -2333,6 +2333,7 @@ dependencies = [
 name = "insar-agent"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "insar-agent-model",
  "insar-core",
  "insar-store",
@@ -2453,6 +2454,7 @@ dependencies = [
  "insar-core",
  "libc",
  "libloading 0.8.9",
+ "png 0.17.16",
  "quick-xml",
  "serde",
  "serde_json",

@@ -351,6 +351,95 @@ test("Agent 2.0 Slice D 协同工作台集成交互测试", async (suite) => {
   );
 
   await suite.test(
+    "2b. 地球外部提示词使用冻结 AOI，后续消息恢复当前工作区 AOI",
+    async () => {
+      const sentContexts: Array<AgentSendContext | null | undefined> = [];
+      installBridge({
+        send: async (_sid, _text, ctx) => {
+          sentContexts.push(ctx);
+          return "run-globe-context";
+        },
+        runsList: async () => [
+          {
+            run_id: "run-globe-context",
+            session_id: "sess-slice-d",
+            status: "completed",
+            started_at: "2026-11-11T00:00:00Z",
+            ended_at: "2026-11-11T00:00:02Z",
+          },
+        ],
+      });
+      const globeGeometry = {
+        type: "Polygon" as const,
+        coordinates: [
+          [
+            [102.0, 29.5],
+            [102.3, 29.5],
+            [102.3, 29.8],
+            [102.0, 29.8],
+            [102.0, 29.5],
+          ],
+        ],
+      };
+      const view = render(
+        <DesktopAgentWorkbench
+          openSessionId="sess-slice-d"
+          workbenchAoi={{ west: 117.05, south: 31.65, east: 117.62, north: 32.11 }}
+          workingGeometry={{
+            type: "Polygon",
+            coordinates: [
+              [
+                [117.12, 31.65],
+                [117.45, 31.68],
+                [117.62, 31.82],
+                [117.58, 32.04],
+                [117.28, 32.11],
+                [117.05, 31.91],
+                [117.12, 31.65],
+              ],
+            ],
+          }}
+          aoiLabel="安徽省合肥市"
+          externalPromptRequest={{
+            prompt: "分析地球视角中的 SAR 畸变",
+            nonce: 1,
+            autoSend: true,
+            context: {
+              label: "地球视角",
+              geometry: globeGeometry,
+              aoi: { west: 102.0, south: 29.5, east: 102.3, north: 29.8 },
+            },
+          }}
+          onConsumeExternalPrompt={() => {}}
+        />
+      );
+
+      await waitFor(() => assert.equal(sentContexts.length, 1));
+      assert.equal(sentContexts[0]?.aoi?.name, "地球视角");
+      assert.deepEqual((sentContexts[0]?.aoi?.geometry as any)?.coordinates?.[0]?.[0], [
+        102.0, 29.5,
+      ]);
+
+      const input = (await waitFor(() =>
+        view.getByRole("textbox", { name: "科学需求输入框" })
+      )) as HTMLTextAreaElement;
+      await waitFor(() => assert.equal(input.value, ""));
+      fireEvent.change(input, { target: { value: "继续分析当前工作区" } });
+      await waitFor(() =>
+        assert.equal((view.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled, false)
+      );
+      fireEvent.click(view.getByRole("button", { name: "发送" }));
+      await waitFor(() => assert.equal(sentContexts.length, 2));
+      assert.equal(sentContexts[1]?.aoi?.name, "安徽省合肥市");
+      assert.equal(
+        (sentContexts[1]?.aoi?.geometry as any)?.coordinates?.[0]?.length,
+        7,
+        "follow-up turn must use the live working polygon, not the frozen globe bbox"
+      );
+    }
+  );
+
+  await suite.test(
     "3. 对话文本允许自由选取 (select-text)，支持回退此轮 (sessionTruncate) 与编辑重发",
     async () => {
       const truncateCalls: Array<{

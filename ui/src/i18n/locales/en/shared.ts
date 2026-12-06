@@ -486,6 +486,7 @@ export const shared: Messages["shared"] = {
     agent: "Chat",
     history: "All chats",
     workbench: "Map Workbench",
+    globe: "Spatial Globe",
     downloads: "Download Center",
     plugins: "Plugins & Skills",
     settings: "Preferences",

@@ -11,6 +11,7 @@ export default defineConfig(({ command, mode }) => {
   return {
     plugins: [react(), tailwindcss(), createEoAtlasLocalCdnPlugin(localPackAvailable)],
     base: "./",
+    worker: { format: "es" },
     define,
     resolve: {
       alias: {

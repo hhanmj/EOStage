@@ -5992,6 +5992,94 @@ pub async fn application_experiment_project_export(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+#[tauri::command]
+pub async fn application_spatial_fetch_tile(
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<crate::spatial_globe::SpatialTileFetchResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&state);
+        crate::spatial_globe::fetch_spatial_tile(&data_dir, &url).map_err(|err| {
+            ShellError::application_service_with_context("V3_SPATIAL_TILE_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_spatial_orbit_catalog(
+    window: tauri::WebviewWindow,
+    force_refresh: Option<bool>,
+) -> Result<crate::spatial_globe::SpatialOrbitCatalogResponse, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let refresh = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&state);
+        crate::spatial_globe::fetch_spatial_orbit_catalog(&data_dir, refresh).map_err(|err| {
+            ShellError::application_service_with_context("V3_SPATIAL_ORBIT_CATALOG_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_sar_distortion_analyze(
+    window: tauri::WebviewWindow,
+    request: crate::spatial_globe::SarDistortionAnalyzeRequest,
+) -> Result<crate::spatial_globe::SarDistortionAnalysisResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&state);
+        crate::spatial_globe::run_sar_distortion_analysis(&data_dir, &request).map_err(|err| {
+            ShellError::application_service_with_context("V3_SAR_DISTORTION_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_spatial_get_overlay(
+    window: tauri::WebviewWindow,
+    overlay_id: String,
+) -> Result<Option<crate::spatial_globe::SarDistortionAnalysisResult>, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::spatial_globe::get_stored_spatial_overlay(
+            &overlay_id,
+        ))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_optical_aoi_cloud_check(
+    window: tauri::WebviewWindow,
+    request: crate::spatial_globe::OpticalAoiCloudCheckRequest,
+) -> Result<crate::spatial_globe::OpticalAoiCloudCheckResult, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let data_dir = crate::application::resolve_app_data_dir(&state);
+        crate::spatial_globe::run_optical_aoi_cloud_check(&data_dir, &request).map_err(|err| {
+            ShellError::application_service_with_context("V3_OPTICAL_CLOUD_CHECK_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
 // --- BEGIN AUTO-GENERATED MACOS CDP DISPATCH ---
 #[cfg(target_os = "macos")]
 fn extract_cdp_arg<T: serde::de::DeserializeOwned>(
@@ -10235,6 +10323,78 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(shell_download_and_apply_app_update(
                 window.clone(),
                 parsed_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_spatial_fetch_tile" => {
+            let arg_url: String = extract_cdp_arg(args, "url", "url")?;
+            match tauri::async_runtime::block_on(application_spatial_fetch_tile(
+                window.clone(),
+                arg_url,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_spatial_orbit_catalog" => {
+            let arg_refresh: Option<bool> = extract_cdp_arg(args, "force_refresh", "forceRefresh")?;
+            match tauri::async_runtime::block_on(application_spatial_orbit_catalog(
+                window.clone(),
+                arg_refresh,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_sar_distortion_analyze" => {
+            let arg_req: crate::spatial_globe::SarDistortionAnalyzeRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_sar_distortion_analyze(
+                window.clone(),
+                arg_req,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_spatial_get_overlay" => {
+            let arg_id: String = extract_cdp_arg(args, "overlay_id", "overlayId")?;
+            match tauri::async_runtime::block_on(application_spatial_get_overlay(
+                window.clone(),
+                arg_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_optical_aoi_cloud_check" => {
+            let arg_req: crate::spatial_globe::OpticalAoiCloudCheckRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_optical_aoi_cloud_check(
+                window.clone(),
+                arg_req,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

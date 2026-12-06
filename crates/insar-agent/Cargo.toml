@@ -12,6 +12,7 @@ insar-agent-model = { path = "../insar-agent-model" }
 insar-core = { path = "../insar-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 sha2 = "0.10"
 thiserror = "1"
 

@@ -15,6 +15,7 @@ test("shellRoutes - 路由解析与持久化套件", async (t) => {
     assert.equal(parseShellRoute("#/agent"), "agent");
     assert.equal(parseShellRoute("#/history"), "history");
     assert.equal(parseShellRoute("#/workbench"), "workbench");
+    assert.equal(parseShellRoute("#/globe"), "globe");
     assert.equal(parseShellRoute("#/downloads"), "downloads");
     assert.equal(parseShellRoute("#/plugins"), "plugins");
     assert.equal(parseShellRoute("#/settings"), "settings");
@@ -40,6 +41,25 @@ test("shellRoutes - 路由解析与持久化套件", async (t) => {
     assert.equal(stored, "plugins");
     assert.equal(resolveInitialRoute("", stored), "plugins");
     assert.equal(initialHashToWrite("", "plugins"), "#/plugins");
+  });
+
+  await t.test("resolveInitialRoute 支持存储的 globe 路由回退", () => {
+    const memStorage: Record<string, string> = {
+      "eostage.shell.lastRoute": "globe",
+    };
+    const mockStorage: SimpleStorage = {
+      getItem: (k) => memStorage[k] ?? null,
+      setItem: (k, v) => {
+        memStorage[k] = v;
+      },
+    };
+
+    const stored = readLastRoute(mockStorage);
+    assert.equal(stored, "globe");
+    assert.equal(resolveInitialRoute("", stored), "globe");
+    assert.equal(initialHashToWrite("", "globe"), "#/globe");
+    writeLastRoute(mockStorage, "globe");
+    assert.equal(memStorage["eostage.shell.lastRoute"], "globe");
   });
 
   await t.test("routeMeta 返回三语支持的 plugins 标签", () => {

@@ -199,6 +199,32 @@ fn administrative_provider_commands_run_blocking_clients_off_the_async_runtime()
 }
 
 #[test]
+fn spatial_commands_run_blocking_network_and_analysis_off_the_async_runtime() {
+    let commands = include_str!("../src/commands.rs");
+    for command in [
+        "application_spatial_fetch_tile",
+        "application_spatial_orbit_catalog",
+        "application_sar_distortion_analyze",
+        "application_spatial_get_overlay",
+        "application_optical_aoi_cloud_check",
+    ] {
+        let body = command_block(commands, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must be an async IPC adapter"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate the invoking window"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking"),
+            "{command} must keep blocking network or analysis work off Tauri's async runtime"
+        );
+    }
+}
+
+#[test]
 fn saved_cdse_and_usgs_credentials_are_resolved_only_at_the_native_login_boundary() {
     let commands = include_str!("../src/commands.rs");
     let credentials = include_str!("../../crates/insar-download/src/credentials.rs");
@@ -306,6 +332,11 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_experiment_project_add_task",
         "application_experiment_project_remove_item",
         "application_experiment_project_export",
+        "application_spatial_fetch_tile",
+        "application_spatial_orbit_catalog",
+        "application_sar_distortion_analyze",
+        "application_spatial_get_overlay",
+        "application_optical_aoi_cloud_check",
         "application_service_readiness",
         "application_core_restore",
         "application_task_overview",

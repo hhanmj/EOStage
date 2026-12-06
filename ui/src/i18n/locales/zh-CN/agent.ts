@@ -101,6 +101,11 @@ export const agent = {
     defaultMissingKey: "默认模型渠道未就绪（缺少有效密钥），请前往「设置 → 模型设置」配置",
     switchFailed: "切换默认模型渠道失败",
   },
+  spatialSync: {
+    openInGlobe: "在地球态势中 3D 查看",
+    defaultSummary: "已同步空间分析 / SAR 几何畸变叠加图层",
+    unavailable: "叠加图层已过期，请重新分析",
+  },
   permission: {
     label: "权限模式",
     loading: "正在读取权限模式",

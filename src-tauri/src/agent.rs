@@ -715,7 +715,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools.extend([
             ToolDescription {
                 name: "toolset_activate".into(),
-                description: "按需激活专域工具包（gee / nisar / local_gis / mcp），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
+                description: "按需激活专域工具包（gee / nisar / local_gis / spatial / mcp），避免首轮注入大量无关长 Schema；收到确认后下一轮即可直接调用解锁工具。".into(),
                 parameters: json!({
                     "type": "object",
                     "additionalProperties": false,
@@ -724,10 +724,10 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "toolsets": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 4,
+                            "maxItems": 5,
                             "items": {
                                 "type": "string",
-                                "enum": ["gee", "nisar", "local_gis", "mcp"]
+                                "enum": ["gee", "nisar", "local_gis", "spatial", "mcp"]
                             },
                             "description": "要解锁的专域工具包名称列表"
                         }
@@ -1021,6 +1021,51 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }),
             },
             ToolDescription {
+                name: "sar_distortion_analyze".into(),
+                description: "使用 AWS Terrarium 数字高程模型在本地计算研究区 SAR 几何畸变分区（叠掩 Layover、阴影 Shadow、透视收缩 Foreshortening 与可用区域），支持升轨/降轨对比与推荐，并将畸变结果同步推送至「地球态势」工作台叠加。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "bbox": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "可选：[west, south, east, north]；省略时自动使用当前工作区 AOI"
+                        },
+                        "orbit_direction": {
+                            "type": "string",
+                            "enum": ["both", "ascending", "descending"],
+                            "description": "分析轨道方向：both（同时对比升降轨，默认）、ascending（升轨）或 descending（降轨）"
+                        },
+                        "look_side": {
+                            "type": "string",
+                            "enum": ["right", "left"],
+                            "description": "雷达侧视方向：right（右视，Sentinel-1/NISAR 默认）或 left（左视）"
+                        },
+                        "incidence_angle_deg": {
+                            "type": "number",
+                            "minimum": 15,
+                            "maximum": 65,
+                            "description": "雷达入射角（度，默认 39.0）"
+                        },
+                        "foreshortening_slope_deg": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 45,
+                            "description": "透视收缩坡度阈值（度，默认 12.0）"
+                        },
+                        "heading_deg": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 360,
+                            "description": "可选：自定义航向角（度）；省略时使用太阳同步轨道倾角反算默认值"
+                        }
+                    }
+                }),
+            },
+            ToolDescription {
                 name: "aoi_validate_boundary".into(),
                 description: "对候选地名边界或包围盒做双源交叉体检：校验几何是否退化、等积面积是否超出单次检索安全上限（默认 150000 km²），以及与参考地理坐标点的质心偏离（防止同名异地误框），不合规时返回安全回退包围盒与中文建议。".into(),
                 parameters: json!({
@@ -1040,7 +1085,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         },
                         "reference_lon": {
                             "type": "number",
-                            "description": "可选：参考地名或灾害震中经度（WGS84，-180..180）"
+                            "description": "可选：参考地名或灾害震心经度（WGS84，-180..180）"
                         },
                         "max_area_km2": {
                             "type": "number",
@@ -1049,6 +1094,32 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         "max_centroid_drift_km": {
                             "type": "number",
                             "description": "可选：质心与参考坐标最大允许偏差（km，默认 120）"
+                        }
+                    }
+                }),
+            },
+            ToolDescription {
+                name: "optical_aoi_cloud_check".into(),
+                description: "基于 Planetary Computer TiTiler 64x64 SCL/qa_pixel 点云与云影采样，评估指定光学影像在当前研究区（AOI）内的实际可用比例。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["collection", "item_id"],
+                    "properties": {
+                        "collection": {
+                            "type": "string",
+                            "description": "STAC 数据集标识，如 sentinel-2-l2a 或 landsat-c2-l2"
+                        },
+                        "item_id": {
+                            "type": "string",
+                            "description": "影像景 item_id"
+                        },
+                        "bbox": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "description": "可选：[west, south, east, north]；省略时自动使用当前工作区 AOI"
                         }
                     }
                 }),
@@ -1314,6 +1385,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 self.execute_open_geodata_query_extension(&app_data_dir, input)
             ));
         }
+        if tool_id == "sar_distortion_analyze" {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let result = self.execute_sar_distortion_analyze(&app_data_dir, input, None);
+            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                &result,
+            )));
+        }
+        if tool_id == "optical_aoi_cloud_check" {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let result = self.execute_optical_aoi_cloud_check(&app_data_dir, input);
+            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                &result,
+            )));
+        }
         if matches!(
             tool_id,
             "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
@@ -1521,6 +1610,30 @@ impl UnifiedApplication for DesktopGeeAgentService {
         };
         Some(Ok(trace_safe))
     }
+    fn application_call_extension_tool_cancellable(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        cancel: &CancellationToken,
+    ) -> Option<Result<Value, ErrorClass>> {
+        if tool_id == "sar_distortion_analyze" {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            let result = self.execute_sar_distortion_analyze(&app_data_dir, input, Some(cancel));
+            return Some(Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(
+                &result,
+            )));
+        }
+        if tool_id == "optical_aoi_cloud_check" && cancel.is_cancelled() {
+            return Some(Ok(json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "error": "SPATIAL_CANCELLED",
+            })));
+        }
+        self.application_call_extension_tool(tool_id, input)
+    }
 }
 
 const BUILTIN_SKILLS_MANIFEST_JSON: &str = include_str!("../../ui/public/skills/manifest.json");
@@ -1648,8 +1761,9 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
     };
     prompt.push_str(
         "<available_toolsets>\n\
-         专域工具按需解锁（命中关键词自动开启，或调用 `toolset_activate`，支持 `nisar` / `local_gis` / `mcp` / `gee`）：\n\
-         - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`\n",
+         为节省首轮上下文，高专用领域工具采用按需披露（Progressive Disclosure）：核心检索/规划/任务工具及 `skill_read`、`toolset_activate` 始终可用；其余专域工具包在用户问题命中对应领域关键词时自动解锁，若未自动解锁可先调用 `toolset_activate(toolsets=[...])`：\n\
+         - `nisar`: `nisar_subset_preflight` / `nisar_create_subset_task`（NISAR HTTP Byte-Range V2 按研究区局部裁剪）\n\
+         - `spatial`: `sar_distortion_analyze` / `optical_aoi_cloud_check`（SAR 升/降轨几何畸变热力分析与光学 AOI 点云预检）\n",
     );
     prompt.push_str(local_gis_summary);
     prompt.push_str("- `mcp`: `mcp__*`\n");
@@ -2951,6 +3065,223 @@ impl DesktopGeeAgentService {
             "estimated_saved_bytes": preflight_val["estimated_saved_bytes"],
             "estimated_savings_pct": preflight_val["estimated_savings_pct"],
         })
+    }
+
+    fn execute_sar_distortion_analyze(
+        &self,
+        app_data_dir: &Path,
+        input: &Value,
+        cancel: Option<&CancellationToken>,
+    ) -> Value {
+        let bbox = match input.get("bbox") {
+            Some(v) => match serde_json::from_value::<[f64; 4]>(v.clone()) {
+                Ok(b)
+                    if b.iter().all(|x| x.is_finite())
+                        && b[0] < b[2]
+                        && b[1] < b[3]
+                        && b[0] >= -180.0
+                        && b[2] <= 180.0
+                        && b[1] >= -85.1
+                        && b[3] <= 85.1 =>
+                {
+                    b
+                }
+                _ => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "sar_distortion_analyze",
+                        "error": "INVALID_BBOX",
+                        "message": "bbox 必须为合法的 [west, south, east, north] 经纬度数组",
+                    });
+                }
+            },
+            None => match self.resolve_working_bbox() {
+                Some(b) => b,
+                None => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "sar_distortion_analyze",
+                        "error": "MISSING_WORKING_AOI",
+                        "message": "未提供 bbox 且当前未设置工作区 AOI，请先指定 bbox 或通过 working_aoi_set 设定研究区。",
+                    });
+                }
+            },
+        };
+        let orbit_direction = match input.get("orbit_direction") {
+            None => "both".to_owned(),
+            Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
+            Some(_) => {
+                return json!({
+                    "ok": false,
+                    "tool_id": "sar_distortion_analyze",
+                    "error": "INVALID_ORBIT_DIRECTION",
+                    "message": "orbit_direction 需为 both / ascending / descending。",
+                });
+            }
+        };
+        if !matches!(
+            orbit_direction.as_str(),
+            "both" | "ascending" | "descending"
+        ) {
+            return json!({
+                "ok": false,
+                "tool_id": "sar_distortion_analyze",
+                "error": "INVALID_ORBIT_DIRECTION",
+                "message": "orbit_direction 需为 both / ascending / descending。",
+            });
+        }
+        let look_side = match input.get("look_side") {
+            None => insar_gis::sar_distortion::SarLookSide::Right,
+            Some(Value::String(text)) if text == "right" => {
+                insar_gis::sar_distortion::SarLookSide::Right
+            }
+            Some(Value::String(text)) if text == "left" => {
+                insar_gis::sar_distortion::SarLookSide::Left
+            }
+            Some(_) => {
+                return json!({
+                    "ok": false,
+                    "tool_id": "sar_distortion_analyze",
+                    "error": "INVALID_LOOK_SIDE",
+                    "message": "look_side 需为 right 或 left。",
+                });
+            }
+        };
+        let incidence_angle_deg = match input.get("incidence_angle_deg") {
+            None => 39.0,
+            Some(value) => match value.as_f64() {
+                Some(angle) if angle.is_finite() && (15.0..=65.0).contains(&angle) => angle,
+                _ => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "sar_distortion_analyze",
+                        "error": "INVALID_INCIDENCE_ANGLE",
+                        "message": "incidence_angle_deg 需为 15..=65 度。",
+                    });
+                }
+            },
+        };
+        let foreshortening_slope_deg = match input.get("foreshortening_slope_deg") {
+            None => 12.0,
+            Some(value) => match value.as_f64() {
+                Some(slope) if slope.is_finite() && (1.0..=45.0).contains(&slope) => slope,
+                _ => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "sar_distortion_analyze",
+                        "error": "INVALID_FORESHORTENING_SLOPE",
+                        "message": "foreshortening_slope_deg 需为 1..=45 度。",
+                    });
+                }
+            },
+        };
+        let heading_deg = match input.get("heading_deg") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_f64() {
+                Some(heading) if heading.is_finite() && (0.0..=360.0).contains(&heading) => {
+                    Some(heading)
+                }
+                _ => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "sar_distortion_analyze",
+                        "error": "INVALID_HEADING",
+                        "message": "heading_deg 需为 0..=360 度。",
+                    });
+                }
+            },
+        };
+
+        let req = crate::spatial_globe::SarDistortionAnalyzeRequest {
+            bbox,
+            orbit_direction,
+            look_side,
+            incidence_angle_deg,
+            foreshortening_slope_deg,
+            heading_deg,
+        };
+        let result = match cancel {
+            Some(token) => crate::spatial_globe::run_sar_distortion_analysis_cancellable(
+                app_data_dir,
+                &req,
+                token,
+            ),
+            None => crate::spatial_globe::run_sar_distortion_analysis(app_data_dir, &req),
+        };
+        match result {
+            Ok(result) => crate::spatial_globe::strip_overlay_images_for_agent(&result),
+            Err(err) => json!({
+                "ok": false,
+                "tool_id": "sar_distortion_analyze",
+                "error": err,
+            }),
+        }
+    }
+
+    fn execute_optical_aoi_cloud_check(&self, app_data_dir: &Path, input: &Value) -> Value {
+        let collection = input
+            .get("collection")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let item_id = input
+            .get("item_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if collection.is_empty() || item_id.is_empty() {
+            return json!({
+                "ok": false,
+                "tool_id": "optical_aoi_cloud_check",
+                "error": "INVALID_PARAMS",
+                "message": "缺少必需参数 collection 或 item_id。",
+            });
+        }
+        let bbox = match input.get("bbox") {
+            Some(v) => match serde_json::from_value::<[f64; 4]>(v.clone()) {
+                Ok(b) if b.iter().all(|x| x.is_finite()) && b[0] < b[2] && b[1] < b[3] => b,
+                _ => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "optical_aoi_cloud_check",
+                        "error": "INVALID_BBOX",
+                        "message": "bbox 必须为合法的 [west, south, east, north] 经纬度数组",
+                    });
+                }
+            },
+            None => match self.resolve_working_bbox() {
+                Some(b) => b,
+                None => {
+                    return json!({
+                        "ok": false,
+                        "tool_id": "optical_aoi_cloud_check",
+                        "error": "MISSING_WORKING_AOI",
+                        "message": "未提供 bbox 且当前未设置工作区 AOI。",
+                    });
+                }
+            },
+        };
+        let req = crate::spatial_globe::OpticalAoiCloudCheckRequest {
+            collection,
+            item_id,
+            bbox,
+        };
+        match crate::spatial_globe::run_optical_aoi_cloud_check(app_data_dir, &req) {
+            Ok(res) => serde_json::to_value(res).unwrap_or_else(|e| {
+                json!({
+                    "ok": false,
+                    "tool_id": "optical_aoi_cloud_check",
+                    "error": format!("SERIALIZE_ERROR: {e}"),
+                })
+            }),
+            Err(err) => json!({
+                "ok": false,
+                "tool_id": "optical_aoi_cloud_check",
+                "error": err,
+            }),
+        }
     }
 }
 
@@ -6653,11 +6984,13 @@ data: [DONE]
         let application = AgentApplication(Arc::new(svc_inner));
         let svc = DesktopGeeAgentService { inner: application };
         let tools = svc.application_extension_tools();
-        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 1 open_geodata_query
-        assert_eq!(tools.len(), 21);
+        // 8 built-in GEE tools + 1 toolset_activate + 3 GIS tools + 3 geo_vector tools + 3 skill/NISAR tools + 2 disaster/AOI-guard tools + 2 spatial tools + 1 open_geodata_query
+        assert_eq!(tools.len(), 23);
         assert!(svc.application_extension_system_prompt().is_some());
         assert!(tools.iter().any(|t| t.name == "global_disaster_search"));
         assert!(tools.iter().any(|t| t.name == "aoi_validate_boundary"));
+        assert!(tools.iter().any(|t| t.name == "sar_distortion_analyze"));
+        assert!(tools.iter().any(|t| t.name == "optical_aoi_cloud_check"));
 
         let aoi_check = svc
             .application_call_extension_tool(
@@ -7966,9 +8299,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 11 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 13 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 11, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 13, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -8030,7 +8363,7 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated_preflight["error"], "AGENT_PLUGIN_DISABLED");
 
-        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 19), and each functional module unlocks independently
+        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 21), and each functional module unlocks independently
         let plugin_dir = root.join("plugins").join("eostage-gee-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
@@ -8038,7 +8371,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 19);
+        assert_eq!(svc.application_extension_tools().len(), 21);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -8047,7 +8380,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 20);
+        assert_eq!(svc.application_extension_tools().len(), 22);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -8060,7 +8393,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 21);
+        assert_eq!(svc.application_extension_tools().len(), 23);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -8100,7 +8433,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 13);
+        assert_eq!(svc.application_extension_tools().len(), 15);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -8120,7 +8453,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 11);
+        assert_eq!(svc.application_extension_tools().len(), 13);
 
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -8722,7 +9055,7 @@ data: [DONE]
             );
         }
 
-        // Also prove updated GEE prompt + all 21 tools (including advisor, preflight, disaster, geo_vector, AOI guard & open_geodata_query) pass all 4 protocols
+        // Also prove updated GEE prompt + all 23 tools (including advisor, preflight, disaster, geo_vector, AOI guard, spatial tools & open_geodata_query) pass all 4 protocols
         for plugin_id in [
             "eostage-gee-plugin",
             "eostage-gdal-stream-plugin",
@@ -8738,7 +9071,7 @@ data: [DONE]
         }
         let gee_prompt = build_desktop_extension_system_prompt(Some(&root));
         let gee_tools = svc.application_extension_tools();
-        assert_eq!(gee_tools.len(), 21);
+        assert_eq!(gee_tools.len(), 23);
         let gee_msgs = vec![
             Message {
                 role: "system".into(),
@@ -10145,6 +10478,79 @@ data: [DONE]
         svc_inner.startup().expect("startup");
         let app = AgentApplication(Arc::new(svc_inner));
         let svc = DesktopGeeAgentService { inner: app.clone() };
+        let spatial_tools = svc.application_extension_tools();
+        assert!(spatial_tools
+            .iter()
+            .any(|tool| tool.name == "sar_distortion_analyze"));
+        assert!(spatial_tools
+            .iter()
+            .any(|tool| tool.name == "optical_aoi_cloud_check"));
+        let sar_missing_aoi = svc
+            .application_call_extension_tool("sar_distortion_analyze", &json!({}))
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(sar_missing_aoi["ok"], false);
+        assert_eq!(sar_missing_aoi["error"], "MISSING_WORKING_AOI");
+        let cloud_invalid = svc
+            .application_call_extension_tool(
+                "optical_aoi_cloud_check",
+                &json!({"collection": "sentinel-2-l2a"}),
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(cloud_invalid["ok"], false);
+        assert_eq!(cloud_invalid["error"], "INVALID_PARAMS");
+        let cancel = CancellationToken::new();
+        for (input, expected) in [
+            (
+                json!({
+                    "bbox": [102.0, 29.5, 102.3, 29.8],
+                    "orbit_direction": 123
+                }),
+                "INVALID_ORBIT_DIRECTION",
+            ),
+            (
+                json!({
+                    "bbox": [102.0, 29.5, 102.3, 29.8],
+                    "look_side": null
+                }),
+                "INVALID_LOOK_SIDE",
+            ),
+            (
+                json!({
+                    "bbox": [102.0, 29.5, 102.3, 29.8],
+                    "incidence_angle_deg": "39"
+                }),
+                "INVALID_INCIDENCE_ANGLE",
+            ),
+        ] {
+            let rejected = svc
+                .application_call_extension_tool_cancellable(
+                    "sar_distortion_analyze",
+                    &input,
+                    &cancel,
+                )
+                .expect("handled")
+                .expect("ok envelope");
+            assert_eq!(rejected["ok"], false);
+            assert_eq!(rejected["error"], expected);
+        }
+        let optical_bad_bbox = svc
+            .application_call_extension_tool_cancellable(
+                "optical_aoi_cloud_check",
+                &json!({
+                    "collection": "sentinel-2-l2a",
+                    "item_id": "S2B_TEST",
+                    "bbox": [200.0, 30.0, 201.0, 31.0]
+                }),
+                &cancel,
+            )
+            .expect("handled")
+            .expect("ok envelope");
+        assert_eq!(optical_bad_bbox["ok"], false);
+        assert!(optical_bad_bbox["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("INVALID_BBOX")));
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let host = AgentHost::open(root.clone(), svc, ScriptedSource(Arc::clone(&queue))).unwrap();
 
@@ -10283,7 +10689,11 @@ data: [DONE]
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                assert!(completed, "direct bad case {idx} did not finish within 3s");
+                let detail = host.run_open(&run_id).ok();
+                assert!(
+                    completed,
+                    "direct bad case {idx} did not finish within 3s: {detail:?}"
+                );
             }
 
             // 2. propose_plan wrapping the exact same invalid extension calls

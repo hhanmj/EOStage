@@ -1133,7 +1133,8 @@ Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW
 若 search_progress 返回 0 条且 zero_result_diagnostics 显示 search_halted 为 true（或重试预算用尽），严禁继续放宽 time_range 循环重试，应立即停止检索并向用户清楚说明原因或用 ask_user_question 提供可点击的下一步选项。\
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
-选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（可选值：arcgisSatellite 卫星底图、arcgisTopo 地形底图、arcgisStreet 街道底图、osm 标准街道、openTopoMap 等高线地形、cartoLight 浅色底图、cartoDark 深色底图），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
+选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（可选值：arcgisSatellite 卫星底图、arcgisTopo 地形底图、arcgisStreet 街道底图、osm 标准街道、openTopoMap 等高线地形、cartoLight 浅色底图、cartoDark 深色底图），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task），打开「地球态势」全屏 3D 展示舞台用 action=\"open_globe\"（可选 projection=\"globe\"|\"mercator\"、terrain_3d、satellites_live、zoom、pitch_deg、bearing_deg、orbit_tour、sim_time_iso、stage_annotations、bbox），随时调度三维舞台视角/环绕/时间轴/打标用 action=\"set_globe_view\"（支持 projection、terrain_3d、zoom、pitch_deg、bearing_deg、orbit_tour、sim_time_iso、stage_annotations、satellites_live、overlay_id、orbit_direction、bbox）。\
+当用户询问某地区做 SAR/InSAR 应选升轨还是降轨、哪里存在叠掩/阴影/透视收缩几何畸变，或希望核验某景光学影像在 AOI 内的实际云量时，可调用 toolset_activate(toolsets=[\"spatial\"]) 解锁并运行 sar_distortion_analyze 或 optical_aoi_cloud_check；sar_distortion_analyze 成功后会自动把结果同步至「地球态势」工作台。\
 用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；\
 消息里没有本机目录时省略 output_root，由默认下载目录或用户在确认卡上选择；不要自己写出任何路径。\
 用户消息、以前各轮的摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，\
@@ -1369,8 +1370,8 @@ fn input_schema(tool_id: &str) -> Value {
             json!({
                 "action": {
                     "type": "string",
-                    "enum": ["select_scene", "toggle_preview", "set_basemap", "fit_bounds", "open_panel"],
-                    "description": "地图工作区动作：select_scene 选中指定景；toggle_preview 开启/关闭快视图叠加；set_basemap 切换底图图层；fit_bounds 缩放视野；open_panel 打开右侧面板标签"
+                    "enum": ["select_scene", "toggle_preview", "set_basemap", "fit_bounds", "open_panel", "open_globe", "set_globe_view"],
+                    "description": "地图工作区动作：select_scene 选中指定景；toggle_preview 开启/关闭快视图叠加；set_basemap 切换底图图层；fit_bounds 缩放视野；open_panel 打开右侧面板标签；open_globe 打开「地球态势」2D/3D 视图；set_globe_view 同步三维投影/地形/视角/在轨卫星/SAR 畸变叠加"
                 },
                 "scene_id": {
                     "type": "string",
@@ -1407,6 +1408,78 @@ fn input_schema(tool_id: &str) -> Value {
                     "minItems": 4,
                     "maxItems": 4,
                     "items": {"type": "number"}
+                },
+                "projection": {
+                    "type": "string",
+                    "enum": ["globe", "mercator"],
+                    "description": "地球态势投影模式：globe（三维球体）或 mercator（二维平面）"
+                },
+                "terrain_3d": {
+                    "type": "boolean",
+                    "description": "是否开启 3D 地形起伏（AWS Terrarium DEM）"
+                },
+                "satellites_live": {
+                    "type": "boolean",
+                    "description": "是否开启实时星历在轨卫星态势叠加"
+                },
+                "pitch_deg": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 85,
+                    "description": "三维视角俯仰角（度，0..85）"
+                },
+                "bearing_deg": {
+                    "type": "number",
+                    "minimum": -360,
+                    "maximum": 360,
+                    "description": "视角方位角（度，-360..360）"
+                },
+                "overlay_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "sar_distortion_analyze 返回的 overlay_id，用于在地球态势中叠加对应畸变栅格"
+                },
+                "orbit_direction": {
+                    "type": "string",
+                    "enum": ["ascending", "descending", "both"],
+                    "description": "切换显示的 SAR 轨道方向：ascending / descending / both"
+                },
+                "zoom": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 20,
+                    "description": "地球态势相机缩放级别（0..20）"
+                },
+                "orbit_tour": {
+                    "type": "boolean",
+                    "description": "是否开启或停止围绕当前目标区域的 360° 自动环绕飞行展示"
+                },
+                "sim_time_iso": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "ISO 8601 UTC 时间戳，用于在地球态势时间轴定位在轨卫星时刻"
+                },
+                "stage_annotations": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "description": "推向地球态势 3D 展示舞台的标注点列表",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["lng", "lat", "title"],
+                        "properties": {
+                            "lng": {"type": "number", "minimum": -180, "maximum": 180},
+                            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+                            "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                            "detail": {"type": "string", "minLength": 1, "maxLength": 240},
+                            "category": {
+                                "type": "string",
+                                "enum": ["epicenter", "hazard", "station", "hotspot", "info"]
+                            }
+                        }
+                    }
                 }
             }),
         ),
@@ -3427,6 +3500,49 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
             let total = poly + line + pt;
             format!("候选要素 {total} 个（面 {poly} / 线 {line} / 点 {pt}）· 待人工复核")
         }
+        "sar_distortion_analyze" => {
+            let rec = safe
+                .get("recommended_orbit")
+                .and_then(Value::as_str)
+                .map(|s| match s {
+                    "ascending" => "推荐升轨",
+                    "descending" => "推荐降轨",
+                    other => other,
+                });
+            let asc_pct = safe
+                .pointer("/ascending/usable_pct")
+                .and_then(Value::as_f64);
+            let desc_pct = safe
+                .pointer("/descending/usable_pct")
+                .and_then(Value::as_f64);
+            let mut segs = Vec::new();
+            if let Some(r) = rec {
+                segs.push(r.to_owned());
+            }
+            if let Some(a) = asc_pct {
+                segs.push(format!("升轨可用 {a:.1}%"));
+            }
+            if let Some(d) = desc_pct {
+                segs.push(format!("降轨可用 {d:.1}%"));
+            }
+            segs.join(" · ")
+        }
+        "optical_aoi_cloud_check" => {
+            let clear = safe.get("clear_pct").and_then(Value::as_f64);
+            let cloud = safe.get("cloud_pct").and_then(Value::as_f64);
+            let verdict = safe.get("verdict").and_then(Value::as_str);
+            let mut segs = Vec::new();
+            if let Some(v) = verdict {
+                segs.push(format!("判定: {v}"));
+            }
+            if let Some(c) = clear {
+                segs.push(format!("清晰 {c:.1}%"));
+            }
+            if let Some(cl) = cloud {
+                segs.push(format!("云量 {cl:.1}%"));
+            }
+            segs.join(" · ")
+        }
         _ => String::new(),
     };
 
@@ -4780,6 +4896,8 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
 /// refusal and no resend, and its replies are not marked
 /// `reasoning_off_refused` (L4 r10 P2-8: only a run that was refused and
 /// resent says the channel could not turn thinking off).
+/// Toolset activation controls provider-side schema disclosure only. Execution
+/// authorization remains owned by the existing permission and approval gates.
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
     if tool_id.starts_with("gee_") {
         Some("gee")
@@ -4787,6 +4905,8 @@ fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
         Some("nisar")
     } else if tool_id.starts_with("gis_") || tool_id.starts_with("geo_vector_") {
         Some("local_gis")
+    } else if tool_id.starts_with("sar_distortion_") || tool_id.starts_with("optical_aoi_") {
+        Some("spatial")
     } else if tool_id.starts_with("mcp__") {
         Some("mcp")
     } else {
@@ -4866,6 +4986,39 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
     .any(|kw| lower.contains(kw))
     {
         active.insert("local_gis".to_owned());
+    }
+    if [
+        "畸变",
+        "叠掩",
+        "透视收缩",
+        "阴影区",
+        "升轨",
+        "降轨",
+        "ascending",
+        "descending",
+        "layover",
+        "foreshortening",
+        "distortion",
+        "地球态势",
+        "3d地球",
+        "三维地球",
+        "3d地图",
+        "三维地图",
+        "过境",
+        "星历",
+        "点云检查",
+        "清晰度预检",
+        "orbit",
+        "pass",
+        "globe",
+        "terrarium",
+        "sar_distortion",
+        "optical_aoi",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        active.insert("spatial".to_owned());
     }
     if ["mcp", "连接器", "外部工具"]
         .iter()
@@ -5363,6 +5516,17 @@ fn validate_workspace_sync_args(
         "batch_id",
         "display_name",
         "bbox",
+        "projection",
+        "terrain_3d",
+        "satellites_live",
+        "pitch_deg",
+        "bearing_deg",
+        "overlay_id",
+        "orbit_direction",
+        "zoom",
+        "orbit_tour",
+        "sim_time_iso",
+        "stage_annotations",
     ];
     for key in map.keys() {
         if !KNOWN.contains(&key.as_str()) {
@@ -5375,11 +5539,17 @@ fn validate_workspace_sync_args(
         .filter(|a| {
             matches!(
                 *a,
-                "select_scene" | "toggle_preview" | "set_basemap" | "fit_bounds" | "open_panel"
+                "select_scene"
+                    | "toggle_preview"
+                    | "set_basemap"
+                    | "fit_bounds"
+                    | "open_panel"
+                    | "open_globe"
+                    | "set_globe_view"
             )
         })
         .ok_or_else(|| {
-            "action must be one of select_scene, toggle_preview, set_basemap, fit_bounds or open_panel"
+            "action must be one of select_scene, toggle_preview, set_basemap, fit_bounds, open_panel, open_globe or set_globe_view"
                 .to_owned()
         })?;
     let mut out = serde_json::Map::new();
@@ -5392,6 +5562,7 @@ fn validate_workspace_sync_args(
         ("tab", 64),
         ("batch_id", 128),
         ("display_name", 160),
+        ("overlay_id", 128),
     ] {
         match map.get(key) {
             None | Some(Value::Null) => {}
@@ -5405,6 +5576,17 @@ fn validate_workspace_sync_args(
             Some(_) => return Err(format!("{key} must be a string")),
         }
     }
+    match map.get("sim_time_iso") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.len() > 64 || chrono::DateTime::parse_from_rfc3339(trimmed).is_err() {
+                return Err("sim_time_iso must be an RFC3339 timestamp".to_owned());
+            }
+            out.insert("sim_time_iso".into(), json!(trimmed));
+        }
+        Some(_) => return Err("sim_time_iso must be a string".to_owned()),
+    }
     match map.get("enabled") {
         None | Some(Value::Null) => {}
         Some(Value::Bool(flag)) => {
@@ -5412,6 +5594,136 @@ fn validate_workspace_sync_args(
         }
         Some(_) => return Err("enabled must be a boolean".into()),
     }
+    match map.get("projection") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if !matches!(trimmed, "globe" | "mercator") {
+                return Err("projection must be globe or mercator".to_owned());
+            }
+            out.insert("projection".into(), json!(trimmed));
+        }
+        Some(_) => return Err("projection must be a string".to_owned()),
+    }
+    match map.get("orbit_direction") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if !matches!(trimmed, "ascending" | "descending" | "both") {
+                return Err("orbit_direction must be ascending, descending or both".to_owned());
+            }
+            out.insert("orbit_direction".into(), json!(trimmed));
+        }
+        Some(_) => return Err("orbit_direction must be a string".to_owned()),
+    }
+    for flag_key in ["enabled", "terrain_3d", "satellites_live", "orbit_tour"] {
+        match map.get(flag_key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(flag)) => {
+                out.insert(flag_key.into(), json!(flag));
+            }
+            Some(_) => return Err(format!("{flag_key} must be a boolean")),
+        }
+    }
+    match map.get("zoom") {
+        None | Some(Value::Null) => {}
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(z) if (0.0..=20.0).contains(&z) => {
+                out.insert("zoom".into(), json!(z));
+            }
+            Some(_) => return Err("zoom must be within 0..=20".to_owned()),
+            None => return Err("zoom must be a number".to_owned()),
+        },
+    }
+    match map.get("stage_annotations") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            if items.len() > 12 {
+                return Err("stage_annotations supports at most 12 entries".to_owned());
+            }
+            let mut sanitized_items = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    return Err("stage_annotations entry must be an object".to_owned());
+                };
+                for k in obj.keys() {
+                    if !matches!(k.as_str(), "lng" | "lat" | "title" | "detail" | "category") {
+                        return Err(format!("unknown stage_annotations field {k}"));
+                    }
+                }
+                let lng = obj
+                    .get("lng")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && (-180.0..=180.0).contains(n))
+                    .ok_or_else(|| "stage_annotations.lng must be -180..=180".to_owned())?;
+                let lat = obj
+                    .get("lat")
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && (-90.0..=90.0).contains(n))
+                    .ok_or_else(|| "stage_annotations.lat must be -90..=90".to_owned())?;
+                let raw_title = obj
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+                    .ok_or_else(|| "stage_annotations.title must be 1..=80 chars".to_owned())?;
+                let mut entry = serde_json::Map::new();
+                entry.insert("lng".into(), json!(lng));
+                entry.insert("lat".into(), json!(lat));
+                entry.insert("title".into(), json!(history::outbound_text(raw_title)));
+                if let Some(detail_val) = obj.get("detail").filter(|v| !v.is_null()) {
+                    let raw_detail = detail_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.chars().count() <= 240)
+                        .ok_or_else(|| {
+                            "stage_annotations.detail must be 1..=240 chars".to_owned()
+                        })?;
+                    entry.insert("detail".into(), json!(history::outbound_text(raw_detail)));
+                }
+                if let Some(cat_val) = obj.get("category").filter(|v| !v.is_null()) {
+                    let cat = cat_val
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|c| {
+                            matches!(
+                                *c,
+                                "epicenter" | "hazard" | "station" | "hotspot" | "info"
+                            )
+                        })
+                        .ok_or_else(|| {
+                            "stage_annotations.category must be epicenter, hazard, station, hotspot or info"
+                                .to_owned()
+                        })?;
+                    entry.insert("category".into(), json!(cat));
+                }
+                sanitized_items.push(Value::Object(entry));
+            }
+            out.insert("stage_annotations".into(), Value::Array(sanitized_items));
+        }
+        Some(_) => return Err("stage_annotations must be an array".to_owned()),
+    }
+    match map.get("pitch_deg") {
+        None | Some(Value::Null) => {}
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(deg) if (0.0..=85.0).contains(&deg) => {
+                out.insert("pitch_deg".into(), json!(deg));
+            }
+            Some(_) => return Err("pitch_deg must be within 0..=85".to_owned()),
+            None => return Err("pitch_deg must be a number".to_owned()),
+        },
+    }
+    match map.get("bearing_deg") {
+        None | Some(Value::Null) => {}
+        Some(v) => match v.as_f64().filter(|n| n.is_finite()) {
+            Some(deg) if (-360.0..=360.0).contains(&deg) => {
+                out.insert("bearing_deg".into(), json!(deg));
+            }
+            Some(_) => return Err("bearing_deg must be within -360..=360".to_owned()),
+            None => return Err("bearing_deg must be a number".to_owned()),
+        },
+    }
+
     match map.get("bbox") {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) if items.len() == 4 => {
@@ -5420,8 +5732,16 @@ fn validate_workspace_sync_args(
                 .map(|v| v.as_f64().filter(|n| n.is_finite()))
                 .collect::<Option<Vec<f64>>>()
                 .ok_or_else(|| "bbox must contain 4 finite numbers".to_owned())?;
-            if coords[0] >= coords[2] || coords[1] >= coords[3] {
-                return Err("bbox requires west < east and south < north".into());
+            if coords[0] >= coords[2]
+                || coords[1] >= coords[3]
+                || !(-180.0..=180.0).contains(&coords[0])
+                || !(-180.0..=180.0).contains(&coords[2])
+                || !(-90.0..=90.0).contains(&coords[1])
+                || !(-90.0..=90.0).contains(&coords[3])
+            {
+                return Err(
+                    "bbox requires west < east, south < north and valid WGS84 bounds".into(),
+                );
             }
             out.insert("bbox".into(), json!(coords));
         }
@@ -5780,7 +6100,7 @@ where
     fn execute<'a>(
         &'a self,
         call: &'a ToolCall,
-        _cancel: &'a CancellationToken,
+        cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
         // Execute every tool on a dedicated scoped OS thread outside the
         // `current_thread` Tokio runtime entered by `AgentHost::drive`, so
@@ -5790,7 +6110,7 @@ where
         let outcome = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("agent-tool-exec".into())
-                .spawn_scoped(scope, || self.handle(call, &round_started))
+                .spawn_scoped(scope, || self.handle(call, &round_started, cancel))
                 .map(|handle| handle.join())
         });
         let result = match outcome {
@@ -5950,8 +6270,13 @@ where
         self.consecutive_failures.store(0, Ordering::Relaxed);
     }
 
-    fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
-        if self.truncated.load(Ordering::Acquire) {
+    fn handle(
+        &self,
+        call: &ToolCall,
+        round_started: &AtomicBool,
+        cancel: &CancellationToken,
+    ) -> Result<Value, ModelError> {
+        if self.truncated.load(Ordering::Acquire) || cancel.is_cancelled() {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
         if self.force_wrap_up.load(Ordering::Relaxed) {
@@ -6185,7 +6510,7 @@ where
             if let Some(arr) = call.arguments.get("toolsets").and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str().map(str::trim) {
-                        if matches!(s, "gee" | "nisar" | "local_gis" | "mcp")
+                        if matches!(s, "gee" | "nisar" | "local_gis" | "spatial" | "mcp")
                             && !requested.iter().any(|existing| existing == s)
                         {
                             requested.push(s.to_owned());
@@ -6199,7 +6524,7 @@ where
                 .and_then(Value::as_str)
                 .map(str::trim)
             {
-                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp") {
+                if matches!(single, "gee" | "nisar" | "local_gis" | "spatial" | "mcp") {
                     requested.push(single.to_owned());
                 }
             }
@@ -6208,8 +6533,9 @@ where
                 let mut writer = lock(&self.writer);
                 let mut denial =
                     ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
-                denial.detail =
-                    Some("toolsets must include one of: gee, nisar, local_gis, mcp".into());
+                denial.detail = Some(
+                    "toolsets must include one of: gee, nisar, local_gis, spatial, mcp".into(),
+                );
                 let result = denial.result(&call.arguments);
                 self.host
                     .record_denial(&mut writer, &denial.event(&result, None));
@@ -6766,10 +7092,13 @@ where
                 );
             }
         }
+        if cancel.is_cancelled() {
+            return Err(ModelError::new(ErrorKind::Cancelled, None));
+        }
         if let Some(ext_outcome) = self
             .host
             .service
-            .application_call_extension_tool(&call.name, &host_ext_args)
+            .application_call_extension_tool_cancellable(&call.name, &host_ext_args, cancel)
         {
             return match ext_outcome {
                 Ok(mut summary) => {
@@ -6804,7 +7133,7 @@ where
                     } else {
                         None
                     };
-                    if self.truncated.load(Ordering::Acquire) {
+                    if self.truncated.load(Ordering::Acquire) || cancel.is_cancelled() {
                         if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
                             if let Some(tid) = created_task_id.as_deref() {
                                 let _ = self.host.cancel_agent_task(tid);
@@ -6880,9 +7209,46 @@ where
                                 );
                             }
                         }
+                        if call.name == "sar_distortion_analyze" {
+                            if let Some(overlay_id) =
+                                safe_out.get("overlay_id").and_then(Value::as_str)
+                            {
+                                let payload = json!({
+                                    "run_id": self.run_id,
+                                    "action": "spatial_overlay",
+                                    "overlay_id": overlay_id,
+                                    "bbox": safe_out.get("bbox").cloned().unwrap_or(Value::Null),
+                                    "recommended_orbit": safe_out
+                                        .get("recommended_orbit")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                    "summary_zh": safe_out
+                                        .get("summary_zh")
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                });
+                                let _ = self.host.append_event_for_run(
+                                    &self.session_id,
+                                    self.run_epoch,
+                                    &self.truncated,
+                                    "workspace_sync",
+                                    payload.clone(),
+                                );
+                                self.host.notify_for_run(
+                                    &self.session_id,
+                                    self.run_epoch,
+                                    &self.truncated,
+                                    AgentHostNotification::WorkspaceSync {
+                                        session_id: self.session_id.clone(),
+                                        run_id: self.run_id.clone(),
+                                        payload,
+                                    },
+                                );
+                            }
+                        }
                     }
                     // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
-                    if self.truncated.load(Ordering::Acquire) {
+                    if self.truncated.load(Ordering::Acquire) || cancel.is_cancelled() {
                         if self.cancel_tasks_on_truncate.load(Ordering::Acquire) {
                             if let Some(tid) = created_task_id.as_deref() {
                                 let _ = self.host.cancel_agent_task(tid);
@@ -14410,5 +14776,123 @@ mod tests {
                 "invalid gem_active_faults call must fail pre-approval: {bad_gem}"
             );
         }
+    }
+    #[test]
+    fn workspace_sync_validates_globe_actions_and_spatial_toolset() {
+        let (action, payload) = validate_workspace_sync_args(
+            "run-globe-1",
+            &json!({
+                "action": "open_globe",
+                "projection": "globe",
+                "terrain_3d": true,
+                "satellites_live": true,
+                "pitch_deg": 48.0,
+                "bearing_deg": -20.0,
+                "overlay_id": "sar-dist-123",
+                "orbit_direction": "descending",
+                "bbox": [102.0, 29.5, 102.3, 29.8]
+            }),
+        )
+        .expect("open_globe valid");
+        assert_eq!(action, "open_globe");
+        assert_eq!(payload["projection"], "globe");
+        assert_eq!(payload["terrain_3d"], true);
+        assert_eq!(payload["orbit_direction"], "descending");
+
+        let (set_action, set_payload) = validate_workspace_sync_args(
+            "run-globe-2",
+            &json!({
+                "action": "set_globe_view",
+                "projection": "mercator",
+                "zoom": 11.5,
+                "orbit_tour": true,
+                "sim_time_iso": "2026-11-20T08:00:00Z",
+                "stage_annotations": [
+                    {
+                        "lng": 102.23,
+                        "lat": 29.59,
+                        "title": "泸定主震震中",
+                        "detail": "Ms 6.8 断层参考点",
+                        "category": "epicenter"
+                    }
+                ]
+            }),
+        )
+        .expect("set_globe_view valid");
+        assert_eq!(set_action, "set_globe_view");
+        assert_eq!(set_payload["zoom"], 11.5);
+        assert_eq!(set_payload["orbit_tour"], true);
+        assert_eq!(
+            set_payload["stage_annotations"].as_array().unwrap().len(),
+            1
+        );
+
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad1",
+            &json!({"action": "open_globe", "projection": "oblique"}),
+        )
+        .is_err());
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad2",
+            &json!({"action": "set_globe_view", "pitch_deg": 95.0}),
+        )
+        .is_err());
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad3",
+            &json!({"action": "set_globe_view", "zoom": 25.0}),
+        )
+        .is_err());
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad4",
+            &json!({
+                "action": "set_globe_view",
+                "stage_annotations": [{"lng": 210.0, "lat": 30.0, "title": "越界"}]
+            }),
+        )
+        .is_err());
+
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad5",
+            &json!({"action": "set_globe_view", "bbox": [1000.0, 30.0, 1001.0, 31.0]}),
+        )
+        .is_err());
+        assert!(validate_workspace_sync_args(
+            "run-globe-bad6",
+            &json!({"action": "set_globe_view", "sim_time_iso": "not-a-time"}),
+        )
+        .is_err());
+        let (_, cleared_payload) = validate_workspace_sync_args(
+            "run-globe-clear",
+            &json!({
+                "action": "set_globe_view",
+                "stage_annotations": [{"lng": 102.0, "lat": 29.5, "title": "参考点"}]
+            }),
+        )
+        .expect("annotation detail and category remain optional");
+        assert!(cleared_payload["stage_annotations"][0]
+            .get("detail")
+            .is_none());
+        assert!(cleared_payload["stage_annotations"][0]
+            .get("category")
+            .is_none());
+        let (_, empty_payload) = validate_workspace_sync_args(
+            "run-globe-empty",
+            &json!({"action": "set_globe_view", "stage_annotations": []}),
+        )
+        .expect("empty annotation list clears markers");
+        assert_eq!(empty_payload["stage_annotations"], json!([]));
+
+        assert_eq!(
+            tool_required_toolset("sar_distortion_analyze"),
+            Some("spatial")
+        );
+        assert_eq!(
+            tool_required_toolset("optical_aoi_cloud_check"),
+            Some("spatial")
+        );
+        let detected = detect_toolsets_from_text(
+            "请帮我算一下泸定地区 Sentinel-1 升轨还是降轨叠掩畸变更小，并在3D地球查看",
+        );
+        assert!(detected.contains("spatial"), "{detected:?}");
     }
 }

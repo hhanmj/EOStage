@@ -473,6 +473,7 @@ export const shared = {
     agent: "对话",
     history: "全部对话",
     workbench: "地图工作台",
+    globe: "地球态势",
     downloads: "下载中心",
     plugins: "插件与技能",
     settings: "设置",

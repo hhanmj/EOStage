@@ -103,6 +103,11 @@ export const agent: Messages["agent"] = {
     defaultMissingKey: "The default model channel is not ready (valid API key missing). Go to Settings → Model channels",
     switchFailed: "Could not switch the default model channel",
   },
+  spatialSync: {
+    openInGlobe: "View in 3D globe",
+    defaultSummary: "Spatial analysis / SAR distortion overlay synced",
+    unavailable: "Overlay expired. Run the analysis again.",
+  },
   permission: {
     label: "Permission mode",
     loading: "Loading permission mode",
