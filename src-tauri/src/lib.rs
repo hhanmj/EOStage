@@ -20,6 +20,7 @@ mod macos_cdp_bridge;
 pub mod mcp_client;
 mod oauth_login;
 pub mod pmtiles_writer;
+pub mod spatial_globe;
 mod transfer_engine_commands;
 pub mod ui_smoke;
 pub(crate) mod vp8_keyframe;
@@ -2378,6 +2379,11 @@ fn run_desktop_with_application_service(
             commands::application_experiment_project_add_task,
             commands::application_experiment_project_remove_item,
             commands::application_experiment_project_export,
+            commands::application_spatial_fetch_tile,
+            commands::application_spatial_orbit_catalog,
+            commands::application_sar_distortion_analyze,
+            commands::application_spatial_get_overlay,
+            commands::application_optical_aoi_cloud_check,
             commands::application_service_readiness,
             commands::application_core_restore,
             commands::application_task_overview,

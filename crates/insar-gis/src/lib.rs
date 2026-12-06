@@ -19,6 +19,7 @@ pub mod mapgis;
 pub mod optical_clip;
 mod raster;
 mod runtime;
+pub mod sar_distortion;
 pub mod stream_ops;
 mod vector;
 pub mod vector_ops;
