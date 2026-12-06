@@ -1230,6 +1230,50 @@ mod tests {
     }
 
     #[test]
+    fn npy_parser_decodes_supported_numeric_dtypes_and_rejects_truncation() {
+        fn payload(descr: &str, data: &[u8]) -> Vec<u8> {
+            let header = format!(
+                "{{'descr': '{descr}', 'fortran_order': False, 'shape': (2, 2), }}          \n"
+            );
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"\x93NUMPY\x01\x00");
+            bytes.extend_from_slice(&(header.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(data);
+            bytes
+        }
+
+        let cases: [(&str, Vec<u8>, [f64; 4]); 4] = [
+            (
+                "<u2",
+                vec![0, 0, 1, 0, 0, 1, 255, 255],
+                [0.0, 1.0, 256.0, 65_535.0],
+            ),
+            (
+                "<i2",
+                vec![0, 128, 255, 255, 0, 0, 255, 127],
+                [-32_768.0, -1.0, 0.0, 32_767.0],
+            ),
+            (
+                "<u4",
+                vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 255, 255, 255, 255],
+                [0.0, 1.0, 65_536.0, 4_294_967_295.0],
+            ),
+            (
+                "<f4",
+                vec![0, 0, 0, 63, 0, 0, 160, 191, 0, 0, 0, 64, 0, 0, 96, 64],
+                [0.5, -1.25, 2.0, 3.5],
+            ),
+        ];
+        for (descr, data, expected) in cases {
+            let (_, _, _, values) = parse_npy_numeric(&payload(descr, &data)).expect("parse npy");
+            assert_eq!(values, expected, "{descr}");
+            let truncated = &payload(descr, &data)[..payload(descr, &data).len() - 1];
+            assert!(parse_npy_numeric(truncated).is_err(), "{descr} truncation");
+        }
+    }
+
+    #[test]
     fn invalid_sar_requests_are_rejected_before_cache_or_network_io() {
         let root = std::env::temp_dir().join(format!(
             "eostage-spatial-invalid-{}-{}",

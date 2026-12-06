@@ -399,6 +399,11 @@ export function SpatialGlobeWorkbench({
   const analysisKey = `${effectiveAoiKey}|${orbitMode}|${lookSide}|${incidenceDeg}`;
   const analysisKeyRef = useRef(analysisKey);
   analysisKeyRef.current = analysisKey;
+  const invalidateOverlayRequest = useCallback(() => {
+    overlayRequestGenerationRef.current += 1;
+    overlayRequestRef.current = null;
+    return overlayRequestGenerationRef.current;
+  }, []);
   useEffect(() => {
     sarRequestGenerationRef.current += 1;
     const overlayRequest = overlayRequestRef.current;
@@ -435,6 +440,9 @@ export function SpatialGlobeWorkbench({
     setLocalAoiOverride(null);
   }, [agentSessionId, locale]);
   const styleBasemapRef = useRef<SpatialBasemapKey>(basemapKey);
+  const styleTiandituTokenRef = useRef(tiandituToken);
+  const tiandituTokenRef = useRef(tiandituToken);
+  tiandituTokenRef.current = tiandituToken;
   const cameraInitializedRef = useRef<boolean>(false);
   const pendingCameraRef = useRef<
     | { kind: "fit"; bbox: Bbox; pitch?: number; bearing?: number; instant?: boolean }
@@ -528,6 +536,8 @@ export function SpatialGlobeWorkbench({
       setActiveScenarioId(scenario.id);
       setOrbitTour(false);
       setFollowSelectedSat(false);
+      invalidateOverlayRequest();
+      effectiveAoiKeyRef.current = bboxToArray(scenario.bbox).join(",");
       setLocalAoiOverride({ bbox: scenario.bbox, label: localizedTitle });
       setStageAnnotations(getLocalizedScenarioAnnotations(scenario, locale));
       if (scenario.id !== "global_overview") {
@@ -543,7 +553,7 @@ export function SpatialGlobeWorkbench({
         bearing: scenario.bearing,
       });
     },
-    [flyCameraTo, locale, onApplyPresetAoi, projection],
+    [flyCameraTo, invalidateOverlayRequest, locale, onApplyPresetAoi, projection],
   );
 
   const applyOverlayResult = useCallback(
@@ -565,6 +575,7 @@ export function SpatialGlobeWorkbench({
       }
       if (!workingAoi && res.bbox?.length === 4) {
         const b = arrayToBbox(res.bbox);
+        effectiveAoiKeyRef.current = bboxToArray(b).join(",");
         setLocalAoiOverride({
           bbox: b,
           label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}`,
@@ -599,6 +610,14 @@ export function SpatialGlobeWorkbench({
         }
         if (cmd.bbox && cmd.bbox.length === 4) {
           const b = arrayToBbox(cmd.bbox);
+          const nextAoiKey = bboxToArray(b).join(",");
+          if (nextAoiKey !== effectiveAoiKeyRef.current) {
+            invalidateOverlayRequest();
+            effectiveAoiKeyRef.current = nextAoiKey;
+            setAnalysisResult((current) =>
+              current && current.bbox.join(",") !== nextAoiKey ? null : current
+            );
+          }
           setLocalAoiOverride({ bbox: b, label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}` });
           fitMapToBbox(b, {
             pitch: typeof cmd.pitchDeg === "number" ? cmd.pitchDeg : undefined,
@@ -619,12 +638,18 @@ export function SpatialGlobeWorkbench({
       }
 
       if (cmd.type === "attach_overlay") {
-        const requestGeneration = ++overlayRequestGenerationRef.current;
+        const requestGeneration = invalidateOverlayRequest();
         const requestBbox = cmd.bbox && cmd.bbox.length === 4 ? arrayToBbox(cmd.bbox) : null;
+        const requestAoiKey = requestBbox
+          ? bboxToArray(requestBbox).join(",")
+          : effectiveAoiKeyRef.current;
+        if (requestBbox) {
+          effectiveAoiKeyRef.current = requestAoiKey;
+        }
         const request: OverlayRequestIdentity = {
           generation: requestGeneration,
           sessionId: agentSessionId,
-          aoiKey: requestBbox ? bboxToArray(requestBbox).join(",") : effectiveAoiKeyRef.current,
+          aoiKey: requestAoiKey,
         };
         overlayRequestRef.current = request;
         const requestIsCurrent = () =>
@@ -644,12 +669,24 @@ export function SpatialGlobeWorkbench({
         }
         if (cmd.result) {
           overlayRequestRef.current = null;
+          if (requestBbox && cmd.result.bbox.join(",") !== request.aoiKey) {
+            setAnalysisResult(null);
+            setShowDistortionLayer(false);
+            setDistortionError(t("shell.globe.overlayUnavailable"));
+            return;
+          }
           applyOverlayResult(cmd.result, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
           return;
         }
         const cached = getCachedSpatialOverlay(cmd.overlayId);
         if (cached) {
           overlayRequestRef.current = null;
+          if (requestBbox && cached.bbox.join(",") !== request.aoiKey) {
+            setAnalysisResult(null);
+            setShowDistortionLayer(false);
+            setDistortionError(t("shell.globe.overlayUnavailable"));
+            return;
+          }
           applyOverlayResult(cached, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
           return;
         }
@@ -668,6 +705,12 @@ export function SpatialGlobeWorkbench({
             if (!requestIsCurrent()) return;
             overlayRequestRef.current = null;
             if (fetched) {
+              if (requestBbox && fetched.bbox.join(",") !== request.aoiKey) {
+                setAnalysisResult(null);
+                setShowDistortionLayer(false);
+                setDistortionError(t("shell.globe.overlayUnavailable"));
+                return;
+              }
               applyOverlayResult(fetched, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
             } else {
               setAnalysisResult(null);
@@ -684,7 +727,7 @@ export function SpatialGlobeWorkbench({
           });
       }
     },
-    [agentSessionId, applyOverlayResult, fitMapToBbox, flyCameraTo, t],
+    [agentSessionId, applyOverlayResult, fitMapToBbox, flyCameraTo, invalidateOverlayRequest, t],
   );
 
   useEffect(() => {
@@ -1414,9 +1457,10 @@ export function SpatialGlobeWorkbench({
           hillshade,
           terrainExaggeration,
           projection,
-          tiandituToken,
+          tiandituToken: tiandituTokenRef.current,
         });
         styleBasemapRef.current = basemapKey;
+        styleTiandituTokenRef.current = tiandituTokenRef.current;
         const queued = pendingCameraRef.current;
         const initCenter: [number, number] =
           queued?.kind === "fly" && queued.cam.center
@@ -1542,6 +1586,7 @@ export function SpatialGlobeWorkbench({
 
         let lastHoverTs = 0;
         let lastHoveredNorad: number | null = null;
+        let lastPointerOnGlobe: boolean | null = null;
 
         map.on("load", () => {
           if (cancelled) return;
@@ -1580,8 +1625,10 @@ export function SpatialGlobeWorkbench({
           updateTelemetry(map.getCenter(), true);
         });
         map.on("mousemove", (ev) => {
-          const pointerLngLat = isMapPointerOnGlobeSurface(map, ev.point) ? ev.lngLat : null;
-          updateTelemetry(pointerLngLat, pointerLngLat === null);
+          const pointerOnGlobe = isMapPointerOnGlobeSurface(map, ev.point);
+          const pointerLngLat = pointerOnGlobe ? ev.lngLat : null;
+          updateTelemetry(pointerLngLat, pointerOnGlobe !== lastPointerOnGlobe);
+          lastPointerOnGlobe = pointerOnGlobe;
           if (orbitDragStateRef.current?.active || !map.getLayer("live-sats-dots")) {
             if (lastHoveredNorad !== null) {
               lastHoveredNorad = null;
@@ -1735,8 +1782,12 @@ export function SpatialGlobeWorkbench({
     const map = mapInstanceRef.current;
     if (!map) return;
 
-    if (styleBasemapRef.current !== basemapKey) {
+    if (
+      styleBasemapRef.current !== basemapKey ||
+      styleTiandituTokenRef.current !== tiandituToken
+    ) {
       styleBasemapRef.current = basemapKey;
+      styleTiandituTokenRef.current = tiandituToken;
       lastRasterSigRef.current = {};
       map.setStyle(
         buildSpatialMapStyle({

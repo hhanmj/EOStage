@@ -17,6 +17,7 @@ import {
   publishSpatialGlobeCommand,
   resetSpatialGlobeBusForTest,
 } from "@/lib/spatial/spatialGlobeBus";
+import { publishSpatialWorkspacePayload } from "@/lib/spatial/workspaceSync";
 import { SpatialGlobeWorkbench } from "./SpatialGlobeWorkbench";
 
 const FAKE_PNG =
@@ -458,6 +459,103 @@ test("SpatialGlobeWorkbench discards a delayed overlay after the AOI changes els
     });
   });
 
+  assert.equal(queryByTestId("globe-distortion-results"), null);
+  assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /104\.00, 31\.00/);
+});
+
+test("SpatialGlobeWorkbench preserves an in-flight overlay when set_view repeats the same bbox", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  let resolveOverlay: ((result: SarDistortionAnalysisResult | null) => void) | null = null;
+  installMockSpatialBridge(calls, () =>
+    new Promise((resolve) => {
+      resolveOverlay = resolve;
+    }),
+  );
+  const { getByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-repeat-view" />
+    </I18nProvider>
+  );
+  const bbox = SAMPLE_DISTORTION.bbox;
+  await act(async () => {
+    publishSpatialWorkspacePayload(
+      { action: "spatial_overlay", overlay_id: "overlay-repeat", bbox },
+      false,
+      { sessionId: "sess-overlay-repeat-view" }
+    );
+    publishSpatialWorkspacePayload(
+      { action: "set_globe_view", bbox },
+      true,
+      { sessionId: "sess-overlay-repeat-view" }
+    );
+  });
+  await waitFor(() => assert.equal(calls.overlaysFetched.length, 1));
+  await act(async () => {
+    resolveOverlay?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-repeat",
+      bbox,
+      summary_zh: "overlay survives repeated set_view",
+    });
+  });
+  assert.match(getByTestId("globe-distortion-results").textContent ?? "", /overlay survives repeated set_view/);
+});
+
+test("SpatialGlobeWorkbench accepts an immediately resolved overlay for its own AOI transition", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  installMockSpatialBridge(calls);
+  const { getByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-immediate" />
+    </I18nProvider>
+  );
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-immediate",
+      overlayId: "overlay-immediate",
+      bbox: SAMPLE_DISTORTION.bbox,
+    });
+  });
+  assert.match(getByTestId("globe-distortion-results").textContent ?? "", /推荐降轨/);
+  assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /102\.05, 29\.55/);
+});
+
+test("SpatialGlobeWorkbench rejects an old overlay resolved in the same batch as a newer set_view", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  let resolveOverlay: ((result: SarDistortionAnalysisResult | null) => void) | null = null;
+  installMockSpatialBridge(calls, () =>
+    new Promise((resolve) => {
+      resolveOverlay = resolve;
+    }),
+  );
+  const { getByTestId, queryByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-same-batch" />
+    </I18nProvider>
+  );
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-same-batch",
+      overlayId: "overlay-old",
+      bbox: [103.5, 30.25, 103.75, 30.5],
+    });
+  });
+  await waitFor(() => assert.equal(calls.overlaysFetched.length, 1));
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "set_view",
+      sessionId: "sess-overlay-same-batch",
+      bbox: [104.0, 31.0, 104.25, 31.25],
+    });
+    resolveOverlay?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-old",
+      bbox: [103.5, 30.25, 103.75, 30.5],
+      summary_zh: "STALE_OLD",
+    });
+  });
   assert.equal(queryByTestId("globe-distortion-results"), null);
   assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /104\.00, 31\.00/);
 });
