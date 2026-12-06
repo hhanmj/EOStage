@@ -10,6 +10,7 @@ import {
   Search,
   Terminal,
   Map as MapIcon,
+  Radar,
   Compass,
   SlidersHorizontal,
   Download,
@@ -26,6 +27,7 @@ import {
 } from "lucide-react";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { cn } from "@/lib/utils";
+import { useI18n } from "@/i18n";
 import { EmptyState } from "@/components/ui/EmptyState";
 import {
   SPRING_PRESETS,
@@ -109,7 +111,7 @@ interface PaletteCommandItem {
   subtitle: string;
   badge?: string;
   keywords: string;
-  icon: "workbench" | "dem" | "gee" | "download" | "plugins" | "settings" | "source" | "skill" | "session" | "task" | "folder" | "chat";
+  icon: "workbench" | "insar" | "dem" | "gee" | "download" | "plugins" | "settings" | "source" | "skill" | "session" | "task" | "folder" | "chat";
   disabled?: boolean;
   onSelect: () => void;
 }
@@ -139,6 +141,8 @@ function renderCommandIcon(kind: PaletteCommandItem["icon"]) {
   switch (kind) {
     case "workbench":
       return <MapIcon className={cls} strokeWidth={1.75} />;
+    case "insar":
+      return <Radar className={cls} strokeWidth={1.75} />;
     case "dem":
       return <Compass className={cls} strokeWidth={1.75} />;
     case "gee":
@@ -186,6 +190,7 @@ export function GlobalCommandPalette({
   localPaths: providedLocalPaths = [],
   disabledSourceIds,
 }: GlobalCommandPaletteProps) {
+  const { t } = useI18n();
   const [internalOpen, setInternalOpen] = useState(false);
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
 
@@ -350,6 +355,17 @@ export function GlobalCommandPalette({
           if (onOpenScientificMode) onOpenScientificMode("sar");
           onNavigate?.("workbench");
         },
+      },
+      {
+        id: "cmd-insar-cloud",
+        group: "workbench",
+        groupLabel: "功能与工作台",
+        title: t("insar.title"),
+        subtitle: t("insar.subtitle"),
+        badge: t("insar.beta"),
+        keywords: "insar hyp3 mintpy sentinel-1 sar 云处理 干涉 时序 大气校正",
+        icon: "insar",
+        onSelect: () => onNavigate?.("insar"),
       },
       {
         id: "cmd-dem-convert",

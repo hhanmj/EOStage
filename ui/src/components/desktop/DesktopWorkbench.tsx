@@ -95,6 +95,7 @@ import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
+import { InSarWorkbench } from "./InSarWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import {
   getWorkbenchToolOptions,
@@ -522,6 +523,7 @@ import { Loader2, KeyRound,
   MessageSquare,
   History,
   Map as MapIcon,
+  Radar,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
@@ -10302,6 +10304,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       } else if (key === "5") {
         e.preventDefault();
         handleRailNavigate("plugins");
+      } else if (key === "6") {
+        e.preventDefault();
+        handleRailNavigate("insar");
       }
     };
     window.addEventListener("keydown", onGlobalShortcut);
@@ -11243,6 +11248,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return <History className="h-4 w-4 text-sp-text-secondary" />;
       case "workbench":
         return <MapIcon className="h-4 w-4 text-sp-text-secondary" />;
+      case "insar":
+        return <Radar className="h-4 w-4 text-sp-text-secondary" />;
       case "downloads":
         return <DownloadIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "plugins":
@@ -11929,6 +11936,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
+            </div>
+          )}
+
+          {workbenchMountReady && effectivePageRoute === "insar" && (
+            <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
+              <InSarWorkbench
+                searchScenes={scenes.filter((scene) => checkedSceneIds.has(scene.scene_id))}
+                onOpenGacosRequest={() => {
+                  navigate("workbench");
+                  void handleSelectSource("atmospheric.gacos.ztd.v1").catch(() => {});
+                }}
+              />
             </div>
           )}
 

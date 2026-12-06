@@ -24,10 +24,11 @@ test("W5-1a Shell Navigation & Titlebar Specification", async (t) => {
   // ==========================================================================
   // 1. parseShellRoute
   // ==========================================================================
-  await t.test("1. parseShellRoute: parses strict 5 shell routes, rejects other hashes", () => {
+  await t.test("1. parseShellRoute: parses strict shell routes, rejects other hashes", () => {
     assert.strictEqual(parseShellRoute("#/agent"), "agent");
     assert.strictEqual(parseShellRoute("#/history"), "history");
     assert.strictEqual(parseShellRoute("#/workbench"), "workbench");
+    assert.strictEqual(parseShellRoute("#/insar"), "insar");
     assert.strictEqual(parseShellRoute("#/downloads"), "downloads");
     assert.strictEqual(parseShellRoute("#/settings"), "settings");
 
@@ -68,10 +69,11 @@ test("W5-1a Shell Navigation & Titlebar Specification", async (t) => {
   // ==========================================================================
   // 3. routeMeta
   // ==========================================================================
-  await t.test("3. routeMeta: carries pure labels for all 5 routes", () => {
+  await t.test("3. routeMeta: carries pure labels for all shell routes", () => {
     assert.deepStrictEqual(routeMeta("agent"), { label: "对话" });
     assert.deepStrictEqual(routeMeta("history"), { label: "全部对话" });
     assert.deepStrictEqual(routeMeta("workbench"), { label: "地图工作台" });
+    assert.deepStrictEqual(routeMeta("insar"), { label: "InSAR 云处理" });
     assert.deepStrictEqual(routeMeta("downloads"), { label: "下载中心" });
     assert.deepStrictEqual(routeMeta("settings"), { label: "设置" });
   });
