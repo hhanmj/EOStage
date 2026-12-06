@@ -93,6 +93,8 @@ export const insar = {
     cancelled: "Cancelled",
     completed: "Completed",
     taskRecordError: "The file downloaded, but task recording failed: {error}",
+    submissionBatch: "Batch {batchName} · {deployment}",
+    acceptedJobs: "Accepted jobs: {jobIds}",
     submissionWarning: "Submission status needs review",
     refreshBeforeResubmit: "Refresh cloud jobs before deciding whether to resubmit, to avoid duplicate charges.",
     partialSubmission: "Some job submissions failed: {error}",

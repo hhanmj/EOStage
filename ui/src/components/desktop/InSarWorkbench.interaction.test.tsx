@@ -303,6 +303,41 @@ test("partial submission, persistence failure, and reconciliation warnings stay 
   assert.ok(view.getByText(/请先刷新云端任务/));
 });
 
+test("in-flight submission outcomes survive batch edits and never leave Submit stuck", async () => {
+  const { api } = createApi();
+  const pendingSubmit = deferred<Hyp3SubmitResponse>();
+  api.submitJobs = async () => pendingSubmit.promise;
+  const view = render(<InSarWorkbench api={api} searchScenes={[scene(reference), scene(secondary)]} />);
+  addScenes(view);
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-a" } });
+  fireEvent.click(view.getByRole("button", { name: "生成参考干涉对" }));
+  fireEvent.click(view.getByRole("button", { name: "校验批次" }));
+  await waitFor(() => assert.ok(view.getByText(/校验通过/)));
+  fireEvent.click(view.getByRole("button", { name: "提交 1 个任务" }));
+  fireEvent.change(view.getByLabelText("批次名称"), { target: { value: "batch-b" } });
+  await act(async () => pendingSubmit.resolve({
+    submitted_jobs: [],
+    confirmed_job_ids: ["job-a"],
+    total_credits_estimated: 1,
+    partial_error: "batch-a chunk failed",
+    failed_from_index: 0,
+    local_persistence_status: "failed",
+    local_persistence_error: "batch-a local store failed",
+    reconciliation_required: true,
+    reconciliation_chunks: [{ chunk_index: 0, from_index: 0, job_count: 1, remote_names: ["remote-a"], reason: "unknown" }],
+  }));
+  assert.ok(view.getByText(/批次 batch-a/));
+  assert.ok(view.getByText(/job-a/));
+  assert.ok(view.getByText(/batch-a chunk failed/));
+  assert.ok(view.getByText(/batch-a local store failed/));
+  assert.ok(view.getByText(/云端提交结果需要对账/));
+  fireEvent.click(view.getByRole("button", { name: "校验批次" }));
+  await waitFor(() => assert.ok(view.getByText(/校验通过/)));
+  const submitButton = view.getByRole("button", { name: "提交 1 个任务" }) as HTMLButtonElement;
+  assert.equal(submitButton.disabled, false);
+  assert.ok(view.getByText(/batch-a chunk failed/));
+});
+
 test("deployment changes discard out-of-order validation responses and invalidate prior validation", async () => {
   const { api } = createApi();
   const first = deferred<Awaited<ReturnType<Hyp3Api["validateJobs"]>>>();

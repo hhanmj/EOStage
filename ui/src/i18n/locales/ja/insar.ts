@@ -93,6 +93,8 @@ export const insar = {
     cancelled: "中止済み",
     completed: "完了",
     taskRecordError: "ファイルは取得しましたが、タスク記録に失敗しました: {error}",
+    submissionBatch: "バッチ {batchName} · {deployment}",
+    acceptedJobs: "受付済みタスク: {jobIds}",
     submissionWarning: "送信状態の確認が必要です",
     refreshBeforeResubmit: "重複課金を避けるため、再送信する前にクラウドタスクを更新してください。",
     partialSubmission: "一部のタスク送信に失敗しました: {error}",

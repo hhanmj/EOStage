@@ -93,6 +93,8 @@ export const insar = {
     cancelled: "已取消",
     completed: "已完成",
     taskRecordError: "文件已下载，但任务记录失败: {error}",
+    submissionBatch: "批次 {batchName} · {deployment}",
+    acceptedJobs: "已接受任务: {jobIds}",
     submissionWarning: "提交状态需要核对",
     refreshBeforeResubmit: "请先刷新云端任务，再决定是否重新提交，避免重复计费。",
     partialSubmission: "部分任务提交失败: {error}",
