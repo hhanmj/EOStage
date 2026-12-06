@@ -2218,7 +2218,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   // Drop the old source immediately, before any request for the next source.
-  const beginResultTransition = useCallback(() => {
+  const beginResultTransition = useCallback((preserveDownloadConfirmation = false) => {
     sourceSwitchGenerationRef.current += 1;
     searchRunTokenRef.current += 1;
     searchingRef.current = false;
@@ -2251,7 +2251,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setInlineToolResult(null);
     setTaskOutcomeNotice(null);
     setPageWaitingAt(null);
-    setDownloadConfirmationDraft(null);
+    if (!preserveDownloadConfirmation) setDownloadConfirmationDraft(null);
     setLandsatDownloadRequest(null);
     setOpticalAoiClipSession(null);
     setPendingRetryAction(null);
@@ -2303,7 +2303,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return view?.batch_id ? { batch_id: view.batch_id, revision: view.revision ?? 0 } : null;
   }, []);
 
-  const clearManualAoiSearchState = useCallback(() => {
+  const clearManualAoiSearchState = useCallback((preserveDownloadConfirmation = false) => {
     const pendingReqId = activeSearchIdRef.current;
     if (pendingReqId) {
       activeSearchIdRef.current = null;
@@ -2325,7 +2325,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         batchIdsToClear.add(view.batch_id);
       }
     }
-    beginResultTransition();
+    beginResultTransition(preserveDownloadConfirmation);
     setSourceViewLoading(false);
     setCancellingSearch(false);
     sourceViewsRef.current = [];
@@ -9371,7 +9371,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setWorkingGeometry(null);
         setAoiLabel(translate("mapWorkbench.desktop.globalView"));
         setDrawActive(false);
-        clearManualAoiSearchState();
+        const preserveFrozenDownload =
+          downloadConfirmationDraft?.acquisition.frozenParameters.dedicated_geodata === true &&
+          downloadConfirmationDraft.frozenAoiGeometry !== undefined;
+        clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
@@ -9379,7 +9382,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     } catch (err: any) {
       alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.clearAoiFailed")));
     }
-  }, [clearManualAoiSearchState]);
+  }, [clearManualAoiSearchState, downloadConfirmationDraft]);
 
   const handleAoiChange = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
