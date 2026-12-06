@@ -4,6 +4,7 @@ import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
 import { buildGlobeMapStyle, globePointerLonLat } from "@/lib/spatial/globeProtocol";
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 
 export type GlobeRuntime = {
   Map: new (options: MapOptions) => MapLibreMap;
@@ -42,6 +43,77 @@ function zoomForBbox(bbox: Bbox, width: number): number {
   return Math.max(0, Math.min(12, Math.log2(360 * width / (256 * Math.max(span, 0.01))) - 1));
 }
 
+type GlobeDrawState = {
+  start: [number, number] | null;
+  current: [number, number] | null;
+  vertices: [number, number][];
+  hover: [number, number] | null;
+};
+
+function emptyDrawState(): GlobeDrawState {
+  return { start: null, current: null, vertices: [], hover: null };
+}
+
+function drawPreviewData(state: GlobeDrawState, mode: "rect" | "polygon" | "point") {
+  const features: any[] = [];
+  if (mode === "rect" && state.start && state.current) {
+    const [west, south] = state.start;
+    const [east, north] = state.current;
+    const coordinates = [[
+      [west, south], [east, south], [east, north], [west, north], [west, south],
+    ]];
+    features.push({ type: "Feature", properties: { kind: "polygon" }, geometry: { type: "Polygon", coordinates } });
+  }
+  if (mode === "polygon" && state.vertices.length > 0) {
+    const vertices = state.hover ? [...state.vertices, state.hover] : state.vertices;
+    if (vertices.length > 1) {
+      features.push({
+        type: "Feature", properties: { kind: "line" },
+        geometry: { type: "LineString", coordinates: vertices },
+      });
+    }
+    if (state.vertices.length >= 3) {
+      features.push({
+        type: "Feature", properties: { kind: "polygon" },
+        geometry: { type: "Polygon", coordinates: [[...state.vertices, state.vertices[0]]] },
+      });
+    }
+    features.push({
+      type: "Feature", properties: { kind: "vertices" },
+      geometry: { type: "MultiPoint", coordinates: state.vertices },
+    });
+  }
+  return { type: "FeatureCollection", features };
+}
+
+function syncDrawPreview(map: MapLibreMap, state: GlobeDrawState, mode: "rect" | "polygon" | "point") {
+  const source = map.getSource("globe-draw-preview");
+  const data = drawPreviewData(state, mode);
+  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
+  else map.addSource("globe-draw-preview", { type: "geojson", data: data as never });
+  if (!map.getLayer("globe-draw-fill")) {
+    map.addLayer({
+      id: "globe-draw-fill", type: "fill", source: "globe-draw-preview",
+      filter: ["==", ["get", "kind"], "polygon"],
+      paint: { "fill-color": "#eab308", "fill-opacity": 0.12 },
+    });
+  }
+  if (!map.getLayer("globe-draw-line")) {
+    map.addLayer({
+      id: "globe-draw-line", type: "line", source: "globe-draw-preview",
+      filter: ["in", ["get", "kind"], ["literal", ["polygon", "line"]]],
+      paint: { "line-color": "#facc15", "line-width": 3 },
+    });
+  }
+  if (!map.getLayer("globe-draw-vertices")) {
+    map.addLayer({
+      id: "globe-draw-vertices", type: "circle", source: "globe-draw-preview",
+      filter: ["==", ["get", "kind"], "vertices"],
+      paint: { "circle-color": "#facc15", "circle-radius": 5, "circle-stroke-color": "#ffffff", "circle-stroke-width": 1 },
+    });
+  }
+}
+
 export type GlobeZoomControls = { zoomIn: () => void; zoomOut: () => void };
 export type GlobeMapStatus = {
   center: [number, number];
@@ -57,6 +129,12 @@ export function WorkbenchGlobeMap({
   onSceneSelect,
   onZoomControlsChange,
   onStatusChange,
+  drawMode,
+  drawActive,
+  clearEpoch,
+  onRectDraw,
+  onPolygonDraw,
+  onDrawActiveChange,
   loadRuntime = loadGlobeRuntime,
   loadImage = loadGlobeImage,
 }: {
@@ -67,6 +145,12 @@ export function WorkbenchGlobeMap({
   onSceneSelect?: (sceneId: string) => void;
   onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
   onStatusChange?: (status: GlobeMapStatus) => void;
+  drawMode: "rect" | "polygon" | "point";
+  drawActive: boolean;
+  clearEpoch: number;
+  onRectDraw: (bbox: Bbox) => void;
+  onPolygonDraw: (ring: [number, number][]) => void;
+  onDrawActiveChange: (active: boolean) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
 }) {
@@ -80,16 +164,21 @@ export function WorkbenchGlobeMap({
   const selectRef = useRef(onSceneSelect);
   const zoomControlsCallbackRef = useRef(onZoomControlsChange);
   const statusCallbackRef = useRef(onStatusChange);
+  const drawConfigRef = useRef({ drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange });
+  const drawStateRef = useRef<GlobeDrawState>(emptyDrawState());
+  const resetDrawRef = useRef<() => void>(() => {});
   layersRef.current = layers;
   selectRef.current = onSceneSelect;
   zoomControlsCallbackRef.current = onZoomControlsChange;
   statusCallbackRef.current = onStatusChange;
+  drawConfigRef.current = { drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange };
   const [styleVersion, setStyleVersion] = useState(0);
   const [error, setError] = useState(false);
 
   useEffect(() => {
     let disposed = false;
     let observer: ResizeObserver | null = null;
+    let removeDrawListeners = () => {};
     void loadRuntime().then((runtime) => {
       if (disposed || !containerRef.current) return;
       try {
@@ -124,21 +213,128 @@ export function WorkbenchGlobeMap({
           styleReadyRef.current = true;
           setStyleVersion((value) => value + 1);
         });
+        const eventCoordinate = (event: { point: { x: number; y: number } }) => {
+          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
+          return pointerCoordinates(map, camera?.projectedCamera, event.point);
+        };
+        const resetDraw = () => {
+          drawStateRef.current = emptyDrawState();
+          if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
+        };
+        resetDrawRef.current = resetDraw;
+        const appendUnique = (point: [number, number]) => {
+          const vertices = drawStateRef.current.vertices;
+          const last = vertices[vertices.length - 1];
+          if (last) {
+            const a = map.project(last);
+            const b = map.project(point);
+            if (Math.hypot(a.x - b.x, a.y - b.y) < 2) return;
+          }
+          drawStateRef.current.vertices = [...vertices, point];
+        };
+        const finishRect = () => {
+          const state = drawStateRef.current;
+          if (!state.start || !state.current) return;
+          const authoritative = canonicalizeLeafletRectangle(state.start, state.current);
+          resetDraw();
+          if (authoritative?.kind === "bbox") drawConfigRef.current.onRectDraw(authoritative.bbox);
+          if (authoritative?.kind === "polygon") drawConfigRef.current.onPolygonDraw(authoritative.ring);
+        };
+        const finishPolygon = () => {
+          const vertices = drawStateRef.current.vertices;
+          if (vertices.length < 3) {
+            resetDraw();
+            return;
+          }
+          const ring = canonicalizeLeafletPolygonRing(vertices);
+          resetDraw();
+          if (ring) drawConfigRef.current.onPolygonDraw(ring);
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+          if (!drawConfigRef.current.drawActive) return;
+          if (event.key === "Escape") {
+            resetDraw();
+            drawConfigRef.current.onDrawActiveChange(false);
+          }
+          if (event.key === "Enter" && drawConfigRef.current.drawMode === "polygon") finishPolygon();
+        };
+        const onWindowPointerUp = () => {
+          if (drawConfigRef.current.drawActive && drawConfigRef.current.drawMode === "rect") finishRect();
+        };
+        window.addEventListener("keydown", onKeyDown);
+        window.addEventListener("pointerup", onWindowPointerUp);
+        removeDrawListeners = () => {
+          window.removeEventListener("keydown", onKeyDown);
+          window.removeEventListener("pointerup", onWindowPointerUp);
+        };
         map.on("mousemove", (event) => {
           if (disposed) return;
-          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
-          const coordinate = pointerCoordinates(map, camera?.projectedCamera, event.point);
+          const coordinate = eventCoordinate(event);
           reportStatus(coordinate);
-          map.getCanvas().style.cursor = coordinate === null ? "default" : "";
+          const config = drawConfigRef.current;
+          if (config.drawActive && coordinate) {
+            if (config.drawMode === "rect" && drawStateRef.current.start) {
+              drawStateRef.current.current = coordinate;
+            } else if (config.drawMode === "polygon" && drawStateRef.current.vertices.length) {
+              drawStateRef.current.hover = coordinate;
+            }
+            if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
+          }
+          map.getCanvas().style.cursor = coordinate === null
+            ? config.drawActive ? "not-allowed" : "default"
+            : config.drawActive ? "crosshair" : "";
         });
         map.on("mouseout", () => { if (!disposed) reportStatus(); });
+        map.on("mousedown", (event) => {
+          const config = drawConfigRef.current;
+          if (!config.drawActive || config.drawMode !== "rect") return;
+          const coordinate = eventCoordinate(event);
+          if (!coordinate) return;
+          event.preventDefault();
+          drawStateRef.current = { start: coordinate, current: coordinate, vertices: [], hover: null };
+          if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
+        });
+        map.on("mouseup", (event) => {
+          const config = drawConfigRef.current;
+          if (!config.drawActive || config.drawMode !== "rect" || !drawStateRef.current.start) return;
+          const coordinate = eventCoordinate(event);
+          if (!coordinate) {
+            resetDraw();
+            return;
+          }
+          drawStateRef.current.current = coordinate;
+          finishRect();
+        });
         map.on("click", (event) => {
-          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
-          if (pointerCoordinates(map, camera?.projectedCamera, event.point) === null) return;
+          const config = drawConfigRef.current;
+          const coordinate = eventCoordinate(event);
+          if (!coordinate) return;
+          if (config.drawActive) {
+            if (config.drawMode === "polygon" && (event.originalEvent?.detail ?? 1) <= 1) {
+              const first = drawStateRef.current.vertices[0];
+              if (first && drawStateRef.current.vertices.length >= 3) {
+                const a = map.project(first);
+                if (Math.hypot(a.x - event.point.x, a.y - event.point.y) <= 10) {
+                  finishPolygon();
+                  return;
+                }
+              }
+              appendUnique(coordinate);
+              drawStateRef.current.hover = null;
+              if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
+            }
+            return;
+          }
           if (!map.getLayer("globe-scene-fill")) return;
           const features = map.queryRenderedFeatures(event.point, { layers: ["globe-scene-fill"] });
           const sceneId = features[0]?.properties?.sceneId;
           if (typeof sceneId === "string") selectRef.current?.(sceneId);
+        });
+        map.on("dblclick", (event) => {
+          const config = drawConfigRef.current;
+          if (!config.drawActive || config.drawMode !== "polygon") return;
+          event.preventDefault();
+          finishPolygon();
         });
         observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => map.resize());
         if (observer && containerRef.current) observer.observe(containerRef.current);
@@ -149,6 +345,7 @@ export function WorkbenchGlobeMap({
     return () => {
       disposed = true;
       observer?.disconnect();
+      removeDrawListeners();
       mapRef.current?.remove();
       mapRef.current = null;
       styleReadyRef.current = false;
@@ -176,6 +373,22 @@ export function WorkbenchGlobeMap({
   }, [mapApi, fitBbox.west, fitBbox.south, fitBbox.east, fitBbox.north]);
 
   useEffect(() => {
+    resetDrawRef.current();
+    if (!mapApi) return;
+    const dragWasEnabled = mapApi.dragPan.isEnabled();
+    const doubleClickWasEnabled = mapApi.doubleClickZoom.isEnabled();
+    if (drawActive && (drawMode === "rect" || drawMode === "polygon")) mapApi.dragPan.disable();
+    if (drawActive && drawMode === "polygon") mapApi.doubleClickZoom.disable();
+    mapApi.getCanvas().style.cursor = drawActive ? "crosshair" : "";
+    return () => {
+      if (dragWasEnabled) mapApi.dragPan.enable();
+      else mapApi.dragPan.disable();
+      if (doubleClickWasEnabled) mapApi.doubleClickZoom.enable();
+      else mapApi.doubleClickZoom.disable();
+    };
+  }, [mapApi, drawActive, drawMode, clearEpoch]);
+
+  useEffect(() => {
     const map = mapApi;
     if (!map || !styleVersion || !styleReadyRef.current) return;
     const data = layersRef.current;
@@ -183,12 +396,13 @@ export function WorkbenchGlobeMap({
     syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
     syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
     void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
+    syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layers, styleVersion, mapApi, loadImage]);
 
   return (
-    <div className="absolute inset-0 z-0 bg-[#0b1324]" data-testid="workbench-globe-map" data-map-mode="3d">
+    <div className={`absolute inset-0 z-0 bg-[#0b1324] ${drawActive ? "cursor-crosshair" : ""}`} data-testid="workbench-globe-map" data-map-mode="3d">
       <div ref={containerRef} className="h-full w-full" />
       {error ? (
         <div role="alert" className="absolute inset-x-4 top-4 rounded-sp-md border border-sp-line bg-sp-surface p-3 text-sm text-sp-text">

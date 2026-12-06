@@ -1909,31 +1909,15 @@ function MapToolbar({
           >
             <Minus className="h-4 w-4" />
           </MapToolButton>
-          {globeToggleEnabled && (
-            <MapToolButton
-              declutter
-              dataTestId="btn-toggle-map-mode"
-              ariaPressed={globeMode}
-              title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
-              active={globeMode}
-              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 2 ? tooltipId : undefined}
-              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 2)}
-              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 2)}
-              onBlurButton={hideFluidTooltip}
-              onClick={onToggleGlobe}
-            >
-              <Globe2 className="h-4 w-4" />
-            </MapToolButton>
-          )}
           <MapToolButton
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-draw-polygon"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 3 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 2 ? tooltipId : undefined}
             title={t("panels.map.drawPolygon")}
             active={!drawDisabled && drawActive && drawMode === "polygon"}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 3)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 3)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 2)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 2)}
             onBlurButton={hideFluidTooltip}
             onClick={() => activate("polygon")}
           >
@@ -1943,11 +1927,11 @@ function MapToolbar({
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-draw-rect"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 4 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 3 ? tooltipId : undefined}
             title={t("panels.map.drawRectangle")}
             active={!drawDisabled && drawActive && drawMode === "rect"}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 4)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 4)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 3)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 3)}
             onBlurButton={hideFluidTooltip}
             onClick={() => activate("rect")}
           >
@@ -1957,15 +1941,31 @@ function MapToolbar({
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-clear"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 4 ? tooltipId : undefined}
             title={t("panels.map.clearLayers")}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 5)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 5)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 4)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 4)}
             onBlurButton={hideFluidTooltip}
             onClick={onClearLayers}
           >
             <Trash2 className="h-4 w-4" />
           </MapToolButton>
+          {globeToggleEnabled && (
+            <MapToolButton
+              declutter
+              dataTestId="btn-toggle-map-mode"
+              ariaPressed={globeMode}
+              title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+              active={globeMode}
+              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
+              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
+              onBlurButton={hideFluidTooltip}
+              onClick={onToggleGlobe}
+            >
+              <Globe2 className="h-4 w-4" />
+            </MapToolButton>
+          )}
           <MapToolButton
             declutter
             dataTestId="map-tool-btn-layers"
@@ -2009,19 +2009,6 @@ function MapToolbar({
               <Minus className="h-4 w-4" />
             </MapToolButton>
           </div>
-          {globeToggleEnabled && (
-            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-              <MapToolButton
-                dataTestId="btn-toggle-map-mode"
-                ariaPressed={globeMode}
-                title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
-                active={globeMode}
-                onClick={onToggleGlobe}
-              >
-                <Globe2 className="h-4 w-4" />
-              </MapToolButton>
-            </div>
-          )}
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton
               disabled={drawDisabled}
@@ -2045,6 +2032,19 @@ function MapToolbar({
               <Trash2 className="h-4 w-4" />
             </MapToolButton>
           </div>
+          {globeToggleEnabled && (
+            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
+              <MapToolButton
+                dataTestId="btn-toggle-map-mode"
+                ariaPressed={globeMode}
+                title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+                active={globeMode}
+                onClick={onToggleGlobe}
+              >
+                <Globe2 className="h-4 w-4" />
+              </MapToolButton>
+            </div>
+          )}
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton title={t("panels.map.switchBasemap")} active={layersOpen} onClick={onToggleLayers}>
               <Layers className="h-4 w-4" />
@@ -3191,6 +3191,11 @@ function WorkbenchMapComponent({
   const [globeMode, setGlobeMode] = useState(false);
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const [mapClearEpoch, setMapClearEpoch] = useState(0);
+  const clearMapLayers = useCallback(() => {
+    setMapClearEpoch((value) => value + 1);
+    onClearLayers();
+  }, [onClearLayers]);
   const globeBasemapKey = effectiveLayerKey;
   const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
   const [layersOpen, setLayersOpen] = useState(false);
@@ -4224,6 +4229,12 @@ function WorkbenchMapComponent({
           onSceneSelect={handleSceneSelect}
           onZoomControlsChange={setGlobeZoomControls}
           onStatusChange={setGlobeStatus}
+          drawMode={drawMode}
+          drawActive={drawDisabled ? false : drawActive}
+          clearEpoch={mapClearEpoch}
+          onRectDraw={onRectDraw}
+          onPolygonDraw={onPolygonDraw}
+          onDrawActiveChange={onDrawActiveChange}
           loadRuntime={globeRuntimeLoader}
           loadImage={globeImageLoader}
         />
@@ -5135,7 +5146,7 @@ function WorkbenchMapComponent({
           map={mapApi}
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
-          drawDisabled={drawDisabled || globeMode}
+          drawDisabled={drawDisabled}
           globeMode={globeMode}
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
@@ -5146,7 +5157,7 @@ function WorkbenchMapComponent({
           layersOpen={layersOpen}
           onDrawModeChange={onDrawModeChange}
           onDrawActiveChange={onDrawActiveChange}
-          onClearLayers={onClearLayers}
+          onClearLayers={clearMapLayers}
           onToggleLayers={toggleLayers}
           onZoomIn={() => globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn()}
           onZoomOut={() => globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut()}
