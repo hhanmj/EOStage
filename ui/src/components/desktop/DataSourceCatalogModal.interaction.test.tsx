@@ -517,10 +517,12 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     assert.ok(view.container.querySelector('[data-resource-id="orbit.copernicus.pod.v1"]'));
     assert.strictEqual(view.container.querySelector('[data-resource-id="event.usgs.earthquake.v1"]'), null);
     assert.strictEqual(view.container.querySelector('[data-resource-id="geodesy.ngl.gnss.v1"]'), null);
+    assert.strictEqual(view.container.querySelector('[data-resource-id="geodesy.gem.active-faults.v1"]'), null);
 
     fireEvent.click(view.getByTestId("catalog-nav-auxiliary-geodesy"));
     assert.ok(view.container.querySelector('[data-resource-id="event.usgs.earthquake.v1"]'));
     assert.ok(view.container.querySelector('[data-resource-id="geodesy.ngl.gnss.v1"]'));
+    assert.ok(view.container.querySelector('[data-resource-id="geodesy.gem.active-faults.v1"]'));
 
     fireEvent.click(view.getByTestId("catalog-nav-primary-thematic"));
     assert.ok(view.container.querySelector('[data-resource-id="auxiliary.xyz-tiles.v1"]'));

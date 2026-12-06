@@ -77,6 +77,16 @@ Thumbs.db
 .cursor/
 .release-assets/
 
+# ---- Local agent governance (never commit to the public repository) ----
+/AGENTS.md
+/CLAUDE.md
+/.agents/
+/.agent/
+/.superpowers/
+/memories/
+/docs/agent-handoff.md
+/docs/development-standard.md
+
 # ---- InSAR data: never commit user data or downloaded products ----
 *.SAFE
 *.SAFE/

@@ -32,6 +32,7 @@ export function inferRequiredAccountFromCode(code?: string | null): AccountId | 
     normalized === "EARTHDATA_TOKEN_INVALID" ||
     normalized === "EARTHDATA_UNAUTHORIZED" ||
     normalized === "ASF_UNAUTHORIZED" ||
+    normalized === "OPERA_RTC_AUTH_REQUIRED" ||
     normalized.startsWith("EARTHDATA_AUTH_")
   ) {
     return "earthdata";
@@ -47,6 +48,11 @@ export function inferRequiredAccountFromCode(code?: string | null): AccountId | 
   if (
     normalized === "BHOONIDHI_ACCOUNT_LOGIN_REQUIRED" ||
     normalized === "BHOONIDHI_CREDENTIALS_MISSING" ||
+    normalized === "BHOONIDHI_CREDENTIALS_REQUIRED" ||
+    normalized === "BHOONIDHI_LOGIN_FAILED" ||
+    normalized === "BHOONIDHI_SESSION_INIT_FAILED" ||
+    normalized === "BHOONIDHI_TOKEN_FAILED" ||
+    normalized === "BHOONIDHI_REFRESH_FAILED" ||
     normalized.startsWith("BHOONIDHI_AUTH_") ||
     normalized === "BHOONIDHI_UNAUTHORIZED" ||
     normalized === "BHOONIDHI_FORBIDDEN"
@@ -106,7 +112,7 @@ function inferAccountFromMessageAndResource(
     const res = fallbackResourceId.toLowerCase();
     if (res.includes("landsat")) return "usgs_m2m";
     if (res.includes("sentinel-2") || res.includes("sentinel-3")) return "cdse";
-    if (res.includes("bhoonidhi") || res.includes("nisar.s")) return "bhoonidhi";
+    if (res.includes("bhoonidhi") || res.includes("nisar.s") || res.includes("science.isro.")) return "bhoonidhi";
     if (
       res.includes("sentinel-1") ||
       res.includes("nisar") ||
@@ -196,6 +202,19 @@ export function resolveAccountActionFromError(
               .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
               .join(" ")
           : "";
+  const prefixCodeMatch = msg.match(/^\s*([A-Z][A-Z0-9_]{3,})(?:\s*\([^)\n]+\))?\s*:/);
+  if (prefixCodeMatch?.[1]) {
+    const fromPrefixCode = inferRequiredAccountFromCode(prefixCodeMatch[1]);
+    if (fromPrefixCode) {
+      return {
+        actionAccountId: fromPrefixCode,
+        actionLabel: explicitLabel || defaultAccountActionLabel(fromPrefixCode),
+      };
+    }
+    if (isExplicitNonAuthErrorCode(prefixCodeMatch[1])) {
+      return { actionAccountId: null, actionLabel: null };
+    }
+  }
   if (isBhoonidhiStaleProductRejection(rawCode, msg)) {
     return { actionAccountId: null, actionLabel: null };
   }

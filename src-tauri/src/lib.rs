@@ -2367,6 +2367,7 @@ fn run_desktop_with_application_service(
             commands::application_external_gis_execute,
             commands::application_conda_install_geo_package,
             commands::application_lbs_coord_transform,
+            commands::application_coordinate_convert,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,

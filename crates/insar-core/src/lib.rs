@@ -2,6 +2,7 @@ mod asf;
 mod burst_assets;
 mod cache;
 mod catalog_identity;
+mod coordinate;
 mod dataset_presentation;
 mod error;
 mod frozen_task_graph;
@@ -36,6 +37,12 @@ pub use burst_assets::{
 };
 pub use cache::{asf_search_cache_key, cache_satisfies_limit, query_covers, ranges_cover};
 pub use catalog_identity::{provider_product_key, stable_asset_key};
+pub use coordinate::{
+    coordinate_decimal_places, format_coordinate_pair, round_coordinate,
+    AgentCoordinateConvertInput, CoordinateAxisOrder, CoordinateCrs, CoordinateFormat,
+    CoordinateInputError, ValidatedCoordinateInput, MAX_COORDINATE_PRECISION_M,
+    MIN_COORDINATE_PRECISION_M,
+};
 pub use dataset_presentation::{project_dataset_presentation, DatasetPresentation};
 pub use error::{sanitize_external_error_message, validate_debug_context, SENSITIVE_CONTEXT_KEYS};
 pub use frozen_task_graph::{

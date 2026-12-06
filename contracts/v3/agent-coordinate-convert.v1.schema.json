@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eostage.local/contracts/v3/agent-coordinate-convert.v1.schema.json",
+  "title": "EOStage Agent coordinate conversion v1",
+  "$defs": {
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["coordinate", "format", "source_crs", "source_axis_order", "target_crs", "target_axis_order", "requested_precision_m"],
+      "properties": {
+        "coordinate": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string", "maxLength": 128}},
+        "format": {"enum": ["dd", "dms"]},
+        "source_crs": {"enum": ["EPSG:4326", "EPSG:4490"]},
+        "source_axis_order": {"enum": ["lon_lat", "lat_lon"]},
+        "target_crs": {"enum": ["EPSG:4326", "EPSG:4490"]},
+        "target_axis_order": {"enum": ["lon_lat", "lat_lon"]},
+        "requested_precision_m": {"type": "number", "minimum": 0.01, "maximum": 1000}
+      }
+    },
+    "identityBasis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["same_crs", "ballpark", "epoch_used"],
+      "properties": {
+        "same_crs": {"const": true},
+        "ballpark": {"const": false},
+        "epoch_used": {"const": false}
+      }
+    },
+    "areaOfUse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["west_lon_degree", "south_lat_degree", "east_lon_degree", "north_lat_degree"],
+      "properties": {
+        "west_lon_degree": {"type": "number", "minimum": -180, "maximum": 180},
+        "south_lat_degree": {"type": "number", "minimum": -90, "maximum": 90},
+        "east_lon_degree": {"type": "number", "minimum": -180, "maximum": 180},
+        "north_lat_degree": {"type": "number", "minimum": -90, "maximum": 90}
+      }
+    },
+    "projBasis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_name", "operation_accuracy_m", "ballpark", "epoch_used", "proj_version", "runtime_id", "runtime_manifest_sha256", "area_of_use"],
+      "properties": {
+        "operation_name": {"type": "string", "minLength": 1},
+        "operation_accuracy_m": {"type": "number", "minimum": 0},
+        "ballpark": {"const": false},
+        "epoch_used": {"const": false},
+        "proj_version": {"type": "string", "minLength": 1},
+        "runtime_id": {"type": "string", "minLength": 1},
+        "runtime_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "area_of_use": {"$ref": "#/$defs/areaOfUse"}
+      }
+    },
+    "success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "method", "basis", "input", "output", "requested_precision_m", "operation_accuracy_m", "ballpark", "epoch_used"],
+      "properties": {
+        "ok": {"const": true},
+        "method": {"enum": ["identity_same_crs", "proj_crs_to_crs"]},
+        "basis": {"oneOf": [{"$ref": "#/$defs/identityBasis"}, {"$ref": "#/$defs/projBasis"}]},
+        "input": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["longitude", "latitude", "axis_order"],
+          "properties": {
+            "longitude": {"type": "number", "minimum": -180, "maximum": 180},
+            "latitude": {"type": "number", "minimum": -90, "maximum": 90},
+            "axis_order": {"enum": ["lon_lat", "lat_lon"]}
+          }
+        },
+        "output": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["longitude", "latitude", "axis_order", "formatted"],
+          "properties": {
+            "longitude": {"type": "number", "minimum": -180, "maximum": 180},
+            "latitude": {"type": "number", "minimum": -90, "maximum": 90},
+            "axis_order": {"enum": ["lon_lat", "lat_lon"]},
+            "formatted": {"type": "string", "minLength": 1}
+          }
+        },
+        "requested_precision_m": {"type": "number", "minimum": 0.01, "maximum": 1000},
+        "operation_accuracy_m": {"type": "number", "minimum": 0},
+        "ballpark": {"const": false},
+        "epoch_used": {"const": false}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"method": {"const": "identity_same_crs"}}, "required": ["method"]},
+          "then": {
+            "properties": {
+              "basis": {"$ref": "#/$defs/identityBasis"},
+              "operation_accuracy_m": {"const": 0}
+            }
+          }
+        },
+        {
+          "if": {"properties": {"method": {"const": "proj_crs_to_crs"}}, "required": ["method"]},
+          "then": {"properties": {"basis": {"$ref": "#/$defs/projBasis"}}}
+        }
+      ]
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "error", "message_zh"],
+      "properties": {
+        "ok": {"const": false},
+        "error": {"enum": ["GIS_RUNTIME_UNAVAILABLE", "COORDINATE_CRS_UNAVAILABLE", "TRANSFORMATION_PARAMETERS_REQUIRED", "COORDINATE_ACCURACY_UNKNOWN", "COORDINATE_EPOCH_REQUIRED", "COORDINATE_TRANSFORM_FAILED"]},
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {"status": {"const": "unavailable"}}
+        },
+        "message_zh": {"type": "string", "minLength": 1}
+      }
+    },
+    "toolDenied": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "code", "reason", "message_zh", "hint_zh", "tool_id", "unknown_fields", "missing_fields"],
+      "properties": {
+        "error": {"const": "tool_denied"},
+        "code": {"type": "string"},
+        "reason": {"type": "string"},
+        "message_zh": {"type": "string"},
+        "hint_zh": {"type": "string"},
+        "tool_id": {"const": "coordinate_convert"},
+        "unknown_fields": {"type": "array", "items": {"type": "string"}},
+        "missing_fields": {"type": "array", "items": {"type": "string"}},
+        "detail": {"type": ["string", "null"]},
+        "expected_input": {"type": ["object", "null"]}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/success"},
+    {"$ref": "#/$defs/failure"},
+    {"$ref": "#/$defs/toolDenied"}
+  ]
+}

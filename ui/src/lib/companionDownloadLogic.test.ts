@@ -17,6 +17,7 @@ if (typeof globalThis.localStorage === "undefined") {
 }
 
 import {
+  isSarCompanionResource,
   isSentinel1Resource,
   getDefaultPreciseOrbit,
   getSavedCompanionOrbitPreference,
@@ -36,6 +37,8 @@ test("companionDownloadLogic test suite", async (suite) => {
     assert.strictEqual(isSentinel1Resource("science.sentinel-2.l2a.v1"), false);
     assert.strictEqual(isSentinel1Resource("science.aria.s1-gunw.v1"), false);
     assert.strictEqual(isSentinel1Resource("science.opera.disp-s1.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.opera.rtc-s1.v1"), false);
+    assert.strictEqual(isSentinel1Resource("science.mpc.sentinel-1-rtc.v1"), false);
     assert.strictEqual(isSentinel1Resource("science.comet.licsar.v1"), false);
 
     // SLC / Burst default true, GRD default false
@@ -138,5 +141,12 @@ test("companionDownloadLogic test suite", async (suite) => {
     // redraw_on_map mode
     const extentRedraw = resolveAuxiliaryExtent("redraw_on_map", studyArea, scenes, customBbox);
     assert.deepStrictEqual(extentRedraw, customBbox);
+  });
+
+  await suite.test("7. isSarCompanionResource rejects geodesy/event sources even with fallback sar family", () => {
+    assert.strictEqual(isSarCompanionResource("geodesy.gem.active-faults.v1", "sar"), false);
+    assert.strictEqual(isSarCompanionResource("gem_active_faults", "sar"), false);
+    assert.strictEqual(isSarCompanionResource("geodesy.ngl.gnss.v1", "sar"), false);
+    assert.strictEqual(isSarCompanionResource("event.usgs.earthquake.v1", "sar"), false);
   });
 });

@@ -14,6 +14,7 @@ import {
   type DesktopShellBridge,
 } from "../src/lib/desktopShellBridge.ts";
 import {
+  MAX_UI_WORKBENCH_PAGE_SIZE,
   parseCoreRestore,
   projectWorkbenchPage,
 } from "../src/lib/coreRestoreProjection.ts";
@@ -230,7 +231,10 @@ test("actual Tauri search hydration rejects wrong pages and missing whole render
     core: corePayload(),
     aoi_display: authority,
   };
-  let responsePage: Record<string, unknown> = pagePayload();
+  let responsePage: Record<string, unknown> = {
+    ...pagePayload(),
+    page_size: MAX_UI_WORKBENCH_PAGE_SIZE,
+  };
   let responseRender: Record<string, unknown> | null = pageRender();
   registerTestDesktopShellBridge({
     kind: "tauri",
@@ -260,7 +264,7 @@ test("actual Tauri search hydration rejects wrong pages and missing whole render
   try {
     responsePage = { ...pagePayload(), page_index: 1 };
     assert.equal((await searchSarProducts(request, options)).ok, false);
-    responsePage = pagePayload();
+    responsePage = { ...pagePayload(), page_size: MAX_UI_WORKBENCH_PAGE_SIZE };
     const validResult = await searchSarProducts(request, options);
     assert.equal(validResult.ok, true);
     responseRender = null;

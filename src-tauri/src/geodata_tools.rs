@@ -1,6 +1,10 @@
+use insar_core::{
+    coordinate_decimal_places, format_coordinate_pair, round_coordinate,
+    AgentCoordinateConvertInput,
+};
 use insar_gis::{
     convert_mapgis_file, inspect_mapgis_file, transform_lbs_coordinates, LazyNativeGisEngine,
-    RasterProcessRequest, VectorProcessRequest,
+    NativeGisErrorCode, RasterProcessRequest, VectorProcessRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,6 +158,36 @@ pub fn discover_native_gis_engine() -> LazyNativeGisEngine {
     LazyNativeGisEngine::unavailable()
 }
 
+pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
+    let discovered = LazyNativeGisEngine::discover_product_for_coordinate();
+    if discovered.is_discovered() {
+        return discovered;
+    }
+    let mut candidates = Vec::new();
+    if let Some(env_root) = std::env::var_os("INSAR_GIS_RUNTIME_ROOT") {
+        candidates.push(PathBuf::from(env_root));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../runtime/gis"));
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..7 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("runtime").join("gis"));
+                candidates.push(dir.join("Resources").join("runtime").join("gis"));
+                cur = dir.parent();
+            }
+        }
+    }
+    for candidate in candidates {
+        if candidate.join("manifest.json").is_file() {
+            if let Ok(engine) = LazyNativeGisEngine::from_product_root_for_coordinate(&candidate) {
+                return engine;
+            }
+        }
+    }
+    LazyNativeGisEngine::unavailable()
+}
+
 pub fn execute_gis_raster_inspect(
     app_data_dir: &Path,
     req: &GisRasterInspectRequest,
@@ -177,6 +211,91 @@ pub fn execute_gis_raster_inspect(
     engine
         .inspect_raster_source(&req.source)
         .map_err(|err| format!("{}: {err}", err.code().as_str()))
+}
+
+fn coordinate_identity_result(request: &insar_core::ValidatedCoordinateInput) -> Value {
+    let decimal_places =
+        coordinate_decimal_places(request.input.requested_precision_m, 0.0, request.latitude);
+    let formatted_longitude = round_coordinate(request.longitude, decimal_places);
+    let formatted_latitude = round_coordinate(request.latitude, decimal_places);
+    json!({
+        "ok": true,
+        "method": "identity_same_crs",
+        "basis": {
+            "same_crs": true,
+            "ballpark": false,
+            "epoch_used": false
+        },
+        "input": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.source_axis_order.as_str()
+        },
+        "output": {
+            "longitude": request.longitude,
+            "latitude": request.latitude,
+            "axis_order": request.input.target_axis_order.as_str(),
+            "formatted": format_coordinate_pair(
+                formatted_longitude,
+                formatted_latitude,
+                request.input.target_axis_order,
+                decimal_places
+            )
+        },
+        "requested_precision_m": request.input.requested_precision_m,
+        "operation_accuracy_m": 0.0,
+        "ballpark": false,
+        "epoch_used": false
+    })
+}
+
+pub fn execute_coordinate_convert(input: &Value) -> Result<Value, String> {
+    let request: AgentCoordinateConvertInput = serde_json::from_value(input.clone())
+        .map_err(|error| format!("COORDINATE_INPUT_INVALID: {error}"))?;
+    let validated = request
+        .validate()
+        .map_err(|error| format!("{}: invalid coordinate input", error.code()))?;
+    if validated.source_crs == validated.target_crs {
+        return Ok(coordinate_identity_result(&validated));
+    }
+    let engine = discover_native_gis_engine_for_coordinate();
+    match engine.convert_coordinate(&validated) {
+        Ok(result) => Ok(result),
+        Err(error) => match error.code() {
+            NativeGisErrorCode::GisEngineUnavailable => Ok(json!({
+                "ok": false,
+                "error": "GIS_RUNTIME_UNAVAILABLE",
+                "runtime": {"status": "unavailable"},
+                "message_zh": "原生 GIS 运行时不可用，无法执行坐标转换。"
+            })),
+            NativeGisErrorCode::CoordinateCrsUnavailable => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_CRS_UNAVAILABLE",
+                "message_zh": "原生 GIS 运行时缺少所需的 CRS 定义。"
+            })),
+            NativeGisErrorCode::CoordinateTransformationRequired => Ok(json!({
+                "ok": false,
+                "error": "TRANSFORMATION_PARAMETERS_REQUIRED",
+                "message_zh": "没有满足请求精度的非 ballpark 坐标转换参数。"
+            })),
+            NativeGisErrorCode::CoordinateAccuracyUnknown => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_ACCURACY_UNKNOWN",
+                "message_zh": "PROJ 未公布所选坐标转换操作的精度。"
+            })),
+            NativeGisErrorCode::CoordinateEpochRequired => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_EPOCH_REQUIRED",
+                "message_zh": "P0 不接受依赖历元的坐标转换操作。"
+            })),
+            NativeGisErrorCode::CoordinateTransformFailed => Ok(json!({
+                "ok": false,
+                "error": "COORDINATE_TRANSFORM_FAILED",
+                "message_zh": "坐标转换失败或返回了无效结果。"
+            })),
+            _ => Err(format!("{}: {error}", error.code().as_str())),
+        },
+    }
 }
 
 fn collect_geotiffs_bounded(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
@@ -300,7 +419,7 @@ pub(crate) fn validate_optional_absolute_output_path(
     Ok(())
 }
 
-fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
+pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
     app_data_dir: &Path,
     remote_url: &str,
     bearer_token: Option<&str>,
@@ -309,16 +428,58 @@ fn run_with_ssrf_guarded_vsicurl_bridge<F, T>(
 where
     F: FnOnce(&str) -> Result<T, String>,
 {
+    run_with_ssrf_guarded_vsicurl_bridge_allowlisted(
+        app_data_dir,
+        remote_url,
+        bearer_token,
+        Some(is_trusted_builtin_geodata_host),
+        operation,
+    )
+}
+
+pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge_allowlisted<F, T>(
+    app_data_dir: &Path,
+    remote_url: &str,
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&str) -> Result<T, String>,
+{
     let urls = [remote_url.trim().to_owned()];
-    run_with_ssrf_guarded_vsicurl_bridge_multi(app_data_dir, &urls, bearer_token, |bridged| {
-        operation(&bridged[0])
-    })
+    run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist(
+        app_data_dir,
+        &urls,
+        bearer_token,
+        host_allowlist_fn,
+        |bridged| operation(&bridged[0]),
+    )
 }
 
 pub(crate) fn run_with_ssrf_guarded_vsicurl_bridge_multi<F, T>(
     app_data_dir: &Path,
     remote_urls: &[String],
     bearer_token: Option<&str>,
+    operation: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&[String]) -> Result<T, String>,
+{
+    run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist(
+        app_data_dir,
+        remote_urls,
+        bearer_token,
+        Some(is_trusted_builtin_geodata_host),
+        operation,
+    )
+}
+
+fn run_with_ssrf_guarded_vsicurl_bridge_multi_with_allowlist<F, T>(
+    app_data_dir: &Path,
+    remote_urls: &[String],
+    bearer_token: Option<&str>,
+    host_allowlist_fn: Option<fn(&str) -> bool>,
     operation: F,
 ) -> Result<T, String>
 where
@@ -336,12 +497,16 @@ where
     // Validate every remote URL, host, scheme, and resolved public IP upfront before spawning bridge
     let clean_urls: Vec<String> = remote_urls.iter().map(|u| u.trim().to_owned()).collect();
     for raw in &clean_urls {
-        let parsed =
-            reqwest::Url::parse(raw).map_err(|e| format!("VSICURL_BRIDGE_INVALID_URL: {e}"))?;
+        let parsed = reqwest::Url::parse(raw).map_err(|e| {
+            format!(
+                "VSICURL_BRIDGE_INVALID_URL ({}): {e}",
+                sanitize_url_without_query(raw)
+            )
+        })?;
         let chk_hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed,
-            Some(is_trusted_builtin_geodata_host),
+            host_allowlist_fn,
             false,
             15,
             None,
@@ -444,7 +609,7 @@ where
                         target_url,
                         bearer_owned.as_deref(),
                         range_hdr.as_deref(),
-                        Some(is_trusted_builtin_geodata_host),
+                        host_allowlist_fn,
                         false,
                         60,
                         "VSICURL_BRIDGE",
@@ -460,7 +625,12 @@ where
                             }
                             let status = resp.status().as_u16();
                             let reason = resp.status().canonical_reason().unwrap_or("OK");
-                            let cl_opt = resp.content_length();
+                            let cl_opt = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .or_else(|| resp.content_length());
                             let cr_opt = resp
                                 .headers()
                                 .get(reqwest::header::CONTENT_RANGE)
@@ -2834,6 +3004,15 @@ pub(crate) mod wayback;
 #[path = "usgs_declass.rs"]
 pub(crate) mod usgs_declass;
 
+#[path = "bhoonidhi_catalog.rs"]
+pub(crate) mod bhoonidhi_catalog;
+#[path = "gem_active_faults_catalog.rs"]
+pub(crate) mod gem_active_faults_catalog;
+#[path = "mpc_s1_rtc_catalog.rs"]
+pub(crate) mod mpc_s1_rtc_catalog;
+#[path = "opera_rtc_catalog.rs"]
+pub(crate) mod opera_rtc_catalog;
+
 pub(crate) fn xyz_source_max_zoom(source_key: &str) -> u32 {
     if wayback::parse_wayback_version_id(source_key).is_some() {
         return 20;
@@ -3919,7 +4098,26 @@ pub(crate) fn redact_tile_url_secrets(raw_url: &str) -> String {
             let lower_key = key.trim().to_ascii_lowercase();
             if matches!(
                 lower_key.as_str(),
-                "tk" | "token" | "key" | "apikey" | "access_token"
+                "tk" | "token"
+                    | "key"
+                    | "apikey"
+                    | "access_token"
+                    | "sig"
+                    | "st"
+                    | "se"
+                    | "sp"
+                    | "sv"
+                    | "sr"
+                    | "skoid"
+                    | "sktid"
+                    | "skt"
+                    | "ske"
+                    | "sks"
+                    | "skv"
+                    | "si"
+                    | "sip"
+                    | "spr"
+                    | "sdd"
             ) && !val.is_empty()
             {
                 redacted_pairs.push(format!("{key}=[REDACTED]"));
@@ -16301,7 +16499,7 @@ where
     let clean_host = host.trim_matches(['[', ']']);
     let literal_ip = clean_host.parse::<std::net::IpAddr>().ok();
     if !is_loopback_test {
-        let safe_url = redact_tile_url_secrets(url_str);
+        let safe_url = sanitize_url_without_query(url_str);
         if parsed_url.scheme() != "https" {
             return Err(format!("SSRF_REJECTED_NON_HTTPS_URL: {safe_url}"));
         }
@@ -16474,8 +16672,8 @@ fn execute_ssrf_guarded_request_with_headers(
             rb = rb.header(reqwest::header::RANGE, range_val);
         }
         let resp = rb.send().map_err(|e| {
-            let safe_url = redact_tile_url_secrets(&current_url);
-            let safe_err = redact_tile_url_secrets(&e.to_string());
+            let safe_url = sanitize_url_without_query(&current_url);
+            let safe_err = redact_tile_url_secrets(&e.without_url().to_string());
             format!("{context_tag}_REQUEST_FAILED ({safe_url}): {safe_err}")
         })?;
         if resp.status().is_redirection() {
@@ -16617,22 +16815,68 @@ fn is_trusted_edl_or_science_host(host: &str) -> bool {
             || h.ends_with(".ornl.gov"))
 }
 
+fn sanitize_url_without_query(raw_url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw_url) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.into();
+    }
+    raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_owned()
+}
+
+fn is_trusted_edl_redirect_host(host: &str) -> bool {
+    if is_trusted_edl_or_science_host(host) {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    // NASA/ASF Earthdatacloud & Datapool redirect authenticated downloads to
+    // CloudFront CDN edges (matching EARTHDATA_REDIRECT_ALLOWLIST_DOMAINS in
+    // crates/insar-download/src/redirect_policy.rs). Only allowed on hop > 0
+    // after starting from a trusted NASA/ASF origin, with Authorization stripped.
+    h.ends_with(".cloudfront.net") && h.len() > ".cloudfront.net".len() && !h.starts_with('.')
+}
+
 fn execute_edl_manual_get(
     app_data_dir: &Path,
     data_url: &str,
     auth: &EarthdataAuthMaterials,
     auth_err_msg: &str,
 ) -> Result<reqwest::blocking::Response, String> {
+    execute_edl_manual_get_with_loopback(app_data_dir, data_url, auth, auth_err_msg, false)
+}
+
+fn execute_edl_manual_get_with_loopback(
+    app_data_dir: &Path,
+    data_url: &str,
+    auth: &EarthdataAuthMaterials,
+    auth_err_msg: &str,
+    allow_debug_loopback: bool,
+) -> Result<reqwest::blocking::Response, String> {
     let mut current_url = data_url.to_owned();
     let cookie_jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-    for _hop in 0..10 {
-        let parsed_url = reqwest::Url::parse(&current_url)
-            .map_err(|e| format!("INVALID_DATA_URL ({current_url}): {e}"))?;
+    for hop_idx in 0..10 {
+        let parsed_url = reqwest::Url::parse(&current_url).map_err(|e| {
+            format!(
+                "INVALID_DATA_URL ({}): {e}",
+                sanitize_url_without_query(&current_url)
+            )
+        })?;
+        let host_guard: fn(&str) -> bool = if hop_idx == 0 {
+            is_trusted_edl_or_science_host
+        } else {
+            is_trusted_edl_redirect_host
+        };
         let hop = build_ssrf_guarded_hop_client(
             app_data_dir,
             &parsed_url,
-            Some(is_trusted_edl_or_science_host),
-            false,
+            Some(host_guard),
+            allow_debug_loopback,
             1800,
             Some(cookie_jar.clone()),
         )?;
@@ -16640,7 +16884,8 @@ fn execute_edl_manual_get(
 
         let is_presigned_s3 = current_url.contains("X-Amz-Signature=")
             || current_url.contains("x-amz-signature=")
-            || host.ends_with(".amazonaws.com");
+            || host.ends_with(".amazonaws.com")
+            || host.ends_with(".cloudfront.net");
         let is_edl_host = host == "urs.earthdata.nasa.gov";
         let is_nasa_or_asf = host.ends_with(".nasa.gov") || host.ends_with(".alaska.edu");
 
@@ -16661,9 +16906,13 @@ fn execute_edl_manual_get(
             }
         }
 
-        let resp = rb
-            .send()
-            .map_err(|e| format!("EARTHDATA_DOWNLOAD_REQUEST_FAILED ({current_url}): {e}"))?;
+        let resp = rb.send().map_err(|e| {
+            format!(
+                "EARTHDATA_DOWNLOAD_REQUEST_FAILED ({}): {}",
+                sanitize_url_without_query(&current_url),
+                redact_tile_url_secrets(&e.without_url().to_string())
+            )
+        })?;
         let st = resp.status();
         if st.is_redirection() {
             let Some(loc) = resp
@@ -16673,10 +16922,12 @@ fn execute_edl_manual_get(
             else {
                 return Err(auth_err_msg.to_owned());
             };
-            current_url = parsed_url
-                .join(loc)
-                .map(|u| u.to_string())
-                .map_err(|e| format!("INVALID_REDIRECT_URL ({loc}): {e}"))?;
+            current_url = parsed_url.join(loc).map(|u| u.to_string()).map_err(|e| {
+                format!(
+                    "INVALID_REDIRECT_URL ({}): {e}",
+                    sanitize_url_without_query(loc)
+                )
+            })?;
             continue;
         }
         if st.as_u16() == 401 || st.as_u16() == 403 {
@@ -17354,6 +17605,21 @@ pub(crate) fn preflight_validate_open_geodata_request(
         }
         "esri_wayback_scan_cancel" => {
             validate_supported_tool_name(req, &["cancel"], &dataset)?;
+        }
+        "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => {
+            bhoonidhi_catalog::validate_bhoonidhi_catalog_request_stateless(req)?;
+        }
+        "opera_rtc_s1" => {
+            opera_rtc_catalog::validate_opera_rtc_request_stateless(req)?;
+        }
+        "mpc_s1_rtc" => {
+            mpc_s1_rtc_catalog::validate_mpc_s1_rtc_request_stateless(req)?;
+        }
+        "gem_active_faults" => {
+            gem_active_faults_catalog::validate_gem_active_faults_request_stateless(req)?;
         }
         _ => {}
     }
@@ -27572,8 +27838,19 @@ pub fn execute_open_geodata_query_with_progress(
         "usgs_declass" | "usgs_keyhole" | "corona2" | "declassii" | "declassiii" => {
             usgs_declass::execute_usgs_declass_query(app_data_dir, req)
         }
+        "bhoonidhi_eos04_mrs_l2b"
+        | "bhoonidhi_resourcesat_liss4"
+        | "bhoonidhi_irs1a_liss"
+        | "bhoonidhi_eos04_sm" => {
+            bhoonidhi_catalog::execute_bhoonidhi_catalog_query(app_data_dir, req)
+        }
+        "opera_rtc_s1" => opera_rtc_catalog::execute_opera_rtc_query(app_data_dir, req),
+        "mpc_s1_rtc" => mpc_s1_rtc_catalog::execute_mpc_s1_rtc_query(app_data_dir, req),
+        "gem_active_faults" => {
+            gem_active_faults_catalog::execute_gem_active_faults_query(app_data_dir, req)
+        }
         other => Err(format!(
-            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / usgs_declass)"
+            "UNSUPPORTED_OPEN_GEODATA_DATASET: {other} (支持 open_dem_tiles / xyz_satellite_tiles / mca_xzqh / mca_placename / datav_bound / open_meteo_era5 / overpass_osm / worldpop / whitebox_run / duckdb_sql / gee_catalog / gee_map_tiles / whu_clcd / tum_eot20 / gebco_2026 / noaa_etopo_2022 / aws_sentinel1_grd / noaa_aws_weather / overture_maps / opera_rtc_s1 / mpc_s1_rtc / gem_active_faults / usgs_declass / bhoonidhi_eos04_mrs_l2b / bhoonidhi_resourcesat_liss4 / bhoonidhi_irs1a_liss / bhoonidhi_eos04_sm)"
         )),
     }
 }
@@ -28526,16 +28803,21 @@ pub fn maybe_record_geodata_download_task_on_service(
                     "comet_licsar" => "COMET_LICSAR",
                     "open_meteo_era5" => "OPEN_METEO_ERA5",
                     "mpc_stac_science" | "esa_worldcover" | "jrc_gsw" | "alos_palsar_mosaic"
-                    | "modis_ndvi" | "sentinel_5p" => "MPC_SCIENCE",
-                    "asf_cmr_science" | "opera_disp_s1" | "aria_s1_gunw" | "nisar_asf_cmr"
-                    | "nisar_products" => "ASF_CMR",
+                    | "modis_ndvi" | "sentinel_5p" | "mpc_s1_rtc" => "MPC_SCIENCE",
+                    "asf_cmr_science" | "opera_disp_s1" | "opera_rtc_s1" | "aria_s1_gunw"
+                    | "nisar_asf_cmr" | "nisar_products" => "ASF_CMR",
                     "nasa_black_marble" | "black_marble" | "viirs_black_marble" => "NASA_LAADS_CMR",
                     "nasa_emit" | "emit" | "emit_l2a" | "nasa_ecostress" | "ecostress"
                     | "ecostress_l2t" => "NASA_LPDAAC_CMR",
-                    "bhoonidhi_sband_products" => "ISRO_BHOONIDHI",
+                    "bhoonidhi_sband_products"
+                    | "bhoonidhi_eos04_mrs_l2b"
+                    | "bhoonidhi_resourcesat_liss4"
+                    | "bhoonidhi_irs1a_liss"
+                    | "bhoonidhi_eos04_sm" => "ISRO_BHOONIDHI",
                     "nisar_hdf5_subset" => "NISAR_SUBSET",
                     "usgs_earthquake" => "USGS_FDSN",
                     "ngl_gnss" => "UNR_NGL",
+                    "gem_active_faults" => "GEM_GAF_DB",
                     "ionospheric_ionex" | "igs_gim" => "IGS_IONEX",
                     "gee_catalog" | "gee_chunked_download" | "gee_download" => "GEE_CLOUD",
                     "xyz_satellite_tiles" => "XYZ_TILES",
@@ -28637,6 +28919,48 @@ pub fn maybe_record_geodata_download_task_on_service(
         } else {
             result["task_recorded"] = serde_json::json!(false);
             result["task_record_error"] = serde_json::json!("SAVED_FILE_STAT_FAILED");
+        }
+    } else {
+        reconcile_search_items_with_task_store(service, request, result);
+    }
+}
+
+fn reconcile_search_items_with_task_store(
+    service: &insar_application_service::ApplicationService,
+    request: &OpenGeodataQueryRequest,
+    result: &mut serde_json::Value,
+) {
+    let dataset_str = result
+        .get("dataset")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(request.dataset.as_str())
+        .to_owned();
+    let Some(items) = result.get_mut("items").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items.iter_mut() {
+        if item.get("already_downloaded").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(local_path) = item
+            .get("local_file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let task_id_opt = service
+            .find_completed_external_download_task_id(&dataset_str, Path::new(local_path))
+            .ok()
+            .flatten();
+        if let Some(tid) = task_id_opt {
+            item["task_id"] = serde_json::json!(tid);
+            item["task_recorded"] = serde_json::json!(true);
+        } else {
+            item["task_id"] = Value::Null;
+            item["task_recorded"] = serde_json::json!(false);
         }
     }
 }
@@ -31423,6 +31747,74 @@ mod aws_open_data_tests {
 mod tests {
     use super::*;
     use insar_gis::build_synthetic_mapgis_binary_wl;
+
+    #[test]
+    fn coordinate_identity_is_explicit_and_offline() {
+        let input = json!({
+            "coordinate": ["116.404321", "31.824321"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4326",
+            "target_axis_order": "lat_lon",
+            "requested_precision_m": 1000.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["method"], "identity_same_crs");
+        assert_eq!(result["basis"]["same_crs"], true);
+        assert_eq!(result["ballpark"], false);
+        assert_eq!(result["output"]["axis_order"], "lat_lon");
+        assert_eq!(result["output"]["longitude"], 116.404321);
+        assert_eq!(result["output"]["latitude"], 31.824321);
+        assert_eq!(result["output"]["formatted"], "31.8, 116.4");
+    }
+
+    #[test]
+    fn coordinate_invalid_input_fails_before_runtime() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 0.0
+        });
+        let error = execute_coordinate_convert(&input).unwrap_err();
+        assert!(error.contains("COORDINATE_PRECISION_INVALID"), "{error}");
+    }
+
+    #[test]
+    fn coordinate_cross_crs_never_silently_returns_identity() {
+        let input = json!({
+            "coordinate": ["116.4", "31.8"],
+            "format": "dd",
+            "source_crs": "EPSG:4326",
+            "source_axis_order": "lon_lat",
+            "target_crs": "EPSG:4490",
+            "target_axis_order": "lon_lat",
+            "requested_precision_m": 1.0
+        });
+        let result = execute_coordinate_convert(&input).unwrap();
+        if result["ok"] == true {
+            assert_eq!(result["method"], "proj_crs_to_crs");
+            assert_eq!(result["ballpark"], false);
+            assert_eq!(result["epoch_used"], false);
+            assert!(result.get("output").is_some());
+        } else {
+            assert!(matches!(
+                result["error"].as_str(),
+                Some("GIS_RUNTIME_UNAVAILABLE")
+                    | Some("COORDINATE_CRS_UNAVAILABLE")
+                    | Some("TRANSFORMATION_PARAMETERS_REQUIRED")
+                    | Some("COORDINATE_ACCURACY_UNKNOWN")
+                    | Some("COORDINATE_EPOCH_REQUIRED")
+                    | Some("COORDINATE_TRANSFORM_FAILED")
+            ));
+            assert!(result.get("output").is_none());
+        }
+    }
 
     static GEE_TEST_KEYRING_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -42242,6 +42634,39 @@ files = [\n\
         );
         assert_eq!(res["task_already_recorded"], true);
 
+        // Search reconciliation attaches real task_id for persisted files and sets task_recorded=false for unrecorded files
+        let mut search_reconcile = json!({
+            "ok": true,
+            "dataset": "xyz_satellite_tiles",
+            "items": [
+                {
+                    "id": "recorded_row",
+                    "already_downloaded": true,
+                    "local_file_path": pmt_path.to_string_lossy().to_string(),
+                },
+                {
+                    "id": "orphan_row",
+                    "already_downloaded": true,
+                    "local_file_path": dir.join("unrecorded_orphan.tif").to_string_lossy().to_string(),
+                }
+            ]
+        });
+        let search_probe_req = OpenGeodataQueryRequest {
+            dataset: "xyz_satellite_tiles".to_owned(),
+            tool_name: Some("search".to_owned()),
+            ..Default::default()
+        };
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &search_probe_req,
+            &mut search_reconcile,
+            Duration::from_millis(5),
+        );
+        assert_eq!(search_reconcile["items"][0]["task_recorded"], true);
+        assert_eq!(search_reconcile["items"][0]["task_id"], res["task_id"]);
+        assert_eq!(search_reconcile["items"][1]["task_recorded"], false);
+        assert_eq!(search_reconcile["items"][1]["task_id"], Value::Null);
+
         let disjoint_err = execute_open_geodata_query(
             &dir,
             &OpenGeodataQueryRequest {
@@ -45390,5 +45815,135 @@ files = [\n\
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unit_gem_active_faults_task_recording_and_reconciliation() {
+        let dir = make_unique_tmp_path(&std::env::temp_dir(), "gem_sqlite_rec", "dir");
+        fs::create_dir_all(&dir).unwrap();
+        let svc = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                dir.join("store.sqlite"),
+            ),
+        );
+        svc.startup().expect("business_store startup");
+
+        let fault_path = dir.join("gem_active_fault_GEM_GAF_1.geojson");
+        fs::write(
+            &fault_path,
+            json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "id": "GEM_GAF_1",
+                    "geometry": { "type": "LineString", "coordinates": [[102.0, 30.5], [102.5, 31.0]] },
+                    "properties": { "catalog_id": "GAF_1", "slip_type": "Reverse" }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let bundle_path = dir.join("gem_active_faults_aoi_deadbeef.geojson");
+        fs::write(
+            &bundle_path,
+            json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "id": "GEM_GAF_1",
+                    "geometry": { "type": "LineString", "coordinates": [[102.0, 30.5], [102.5, 31.0]] },
+                    "properties": { "catalog_id": "GAF_1", "slip_type": "Reverse" }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dl_bundle_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("download".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            ..Default::default()
+        };
+        let mut bundle_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "target_item_id": "GEM_ACTIVE_FAULTS_AOI_deadbeef",
+            "downloaded_file": bundle_path.to_string_lossy().to_string(),
+            "downloaded_path": bundle_path.to_string_lossy().to_string(),
+            "items": [{ "id": "GEM_GAF_1", "already_downloaded": false }]
+        });
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &dl_bundle_req,
+            &mut bundle_res,
+            Duration::from_millis(50),
+        );
+        assert_eq!(bundle_res["task_recorded"], true);
+        let bundle_tid = bundle_res["task_id"].as_str().unwrap().to_owned();
+        assert!(!bundle_tid.is_empty());
+
+        let dl_single_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("download".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            osm_tag: Some("GEM_GAF_1".to_owned()),
+            ..Default::default()
+        };
+        let mut single_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "target_item_id": "GEM_GAF_1",
+            "downloaded_file": fault_path.to_string_lossy().to_string(),
+            "downloaded_path": fault_path.to_string_lossy().to_string(),
+            "items": [{ "id": "GEM_GAF_1", "already_downloaded": true, "local_file_path": fault_path.to_string_lossy().to_string() }]
+        });
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &dl_single_req,
+            &mut single_res,
+            Duration::from_millis(50),
+        );
+        assert_eq!(single_res["task_recorded"], true);
+        let single_tid = single_res["task_id"].as_str().unwrap().to_owned();
+        assert_ne!(single_tid, bundle_tid);
+
+        // Verify search reconciliation binds real task_id for persisted file and flags orphan file unrecorded
+        let mut search_res = json!({
+            "ok": true,
+            "dataset": "gem_active_faults",
+            "items": [
+                {
+                    "id": "GEM_GAF_1",
+                    "already_downloaded": true,
+                    "local_file_path": fault_path.to_string_lossy().to_string()
+                },
+                {
+                    "id": "GEM_GAF_ORPHAN",
+                    "already_downloaded": true,
+                    "local_file_path": dir.join("orphan.geojson").to_string_lossy().to_string()
+                }
+            ]
+        });
+        let search_req = OpenGeodataQueryRequest {
+            dataset: "gem_active_faults".to_owned(),
+            tool_name: Some("search".to_owned()),
+            bbox: Some([101.0, 29.0, 104.0, 32.0]),
+            ..Default::default()
+        };
+        maybe_record_geodata_download_task_on_service(
+            &svc,
+            &search_req,
+            &mut search_res,
+            Duration::from_millis(5),
+        );
+        assert_eq!(search_res["items"][0]["task_recorded"], true);
+        assert_eq!(search_res["items"][0]["task_id"], single_tid);
+        assert_eq!(search_res["items"][1]["task_recorded"], false);
+        assert_eq!(search_res["items"][1]["task_id"], Value::Null);
+
+        let _ = svc.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

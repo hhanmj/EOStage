@@ -318,6 +318,8 @@ export const agent = {
     createTask: "创建下载任务",
     taskAction: "任务操作",
     adminBoundarySearch: "检索行政区边界",
+    localRasterInspect: "检查本地栅格元数据",
+    coordinateConvert: "坐标与 CRS 转换",
     globalDisasterSearch: "检索全球实时灾害",
     aoiValidateBoundary: "研究区边界安全校验",
     workingAoiSet: "设置工作区 AOI",

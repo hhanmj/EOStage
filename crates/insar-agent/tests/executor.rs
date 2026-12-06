@@ -1,7 +1,7 @@
 use insar_agent::{
     executor::{
         check_file, classify, recovery, verify_task_file, ErrorClass, ExecutionError, Executor,
-        Recovery, ToolPort, ToolResult,
+        ReadContext, Recovery, ToolPort, ToolResult,
     },
     plan::{approve, build_plan},
     run::{read_sealed, RunWriter},
@@ -171,6 +171,59 @@ fn seed_task(store: &mut TaskStore, root: &Path) {
             created_at: "2026-10-23T09:00:01Z".into(),
         })
         .unwrap();
+}
+
+struct ContextPort {
+    seen: Option<PathBuf>,
+}
+
+impl ToolPort for ContextPort {
+    fn read(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
+        panic!("context read must use read_with_context")
+    }
+    fn read_with_context(
+        &mut self,
+        command: &str,
+        input: &Value,
+        context: &ReadContext,
+    ) -> Result<ToolResult, ErrorClass> {
+        assert_eq!(command, "application_gis_raster_inspect");
+        assert_eq!(input, &json!({}));
+        self.seen = context.message_file.clone();
+        Ok(ToolResult {
+            summary: json!({"ok": true, "format": "GTiff"}),
+            observed_at: "2026-12-04T00:00:00Z".into(),
+            source: "native_gis".into(),
+        })
+    }
+    fn submit(&mut self, _: &str, _: &Value) -> Result<ToolResult, ErrorClass> {
+        unreachable!()
+    }
+    fn task_state(&mut self, _: &str, _: &str) -> Result<Option<Value>, ErrorClass> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn typed_read_context_reaches_the_port_without_entering_the_trace() {
+    let (root, _store, mut writer) = setup("read-context");
+    let path = root.join("private-scene.tif");
+    let mut executor = Executor::new(ContextPort { seen: None });
+    let summary = executor
+        .call_read_with_context(
+            "local_raster_inspect",
+            &json!({}),
+            &mut writer,
+            &ReadContext {
+                message_file: Some(path.clone()),
+            },
+        )
+        .unwrap();
+    assert_eq!(summary["format"], "GTiff");
+    assert_eq!(executor.into_port().seen, Some(path.clone()));
+    let trace = insar_agent::run::read_trace(&root.join("agent/runs/run-execution")).unwrap();
+    let text = serde_json::to_string(&trace).unwrap();
+    assert!(!text.contains("private-scene.tif"), "{text}");
 }
 
 #[test]

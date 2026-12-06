@@ -124,20 +124,6 @@ type ProjTrans = unsafe extern "C" fn(ProjObject, c_int, ProjCoord) -> ProjCoord
 
 const PJ_WKT2_2019: c_int = 2;
 
-#[repr(C)]
-struct ProjInfo {
-    major: c_int,
-    minor: c_int,
-    patch: c_int,
-    release: *const c_char,
-    version: *const c_char,
-    searchpath: *const c_char,
-    paths: *const *const c_char,
-    path_count: usize,
-}
-
-type ProjInfoFn = unsafe extern "C" fn() -> ProjInfo;
-
 /// Verify the capabilities that the product runtime actually exports.  The
 /// manifest is still validated before this point, but a manifest declaration
 /// alone is not evidence that the loaded GDAL binary contains usable drivers.
@@ -212,28 +198,7 @@ pub(crate) fn verify_runtime_capabilities(
                 ),
             ));
         }
-        let proj_info = runtime.proj_symbol::<ProjInfoFn>(b"proj_info\0")?();
-        let proj_version = if proj_info.version.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(proj_info.version)
-                .to_string_lossy()
-                .into_owned()
-        };
-        if proj_version != runtime.manifest().proj_version {
-            return Err(error(
-                NativeGisErrorCode::GisEngineUnavailable,
-                format!(
-                    "实际 PROJ runtime 版本 {} 与 manifest 版本 {} 不一致",
-                    if proj_version.is_empty() {
-                        "<missing>"
-                    } else {
-                        &proj_version
-                    },
-                    runtime.manifest().proj_version
-                ),
-            ));
-        }
+        runtime.verify_proj_version()?;
 
         runtime.ensure_gdal_registered()?;
         let get_driver = runtime.gdal_symbol::<GdalGetDriverByName>(b"GDALGetDriverByName\0")?;

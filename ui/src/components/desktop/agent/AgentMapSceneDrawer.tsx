@@ -98,6 +98,9 @@ export function inferResourceIdFromSceneId(raw: string): string | null {
   ) {
     return "science.alos-2.palsar-2.scansar-l1.1.v1";
   }
+  if (upper.includes("OPERA_L2_RTC")) {
+    return "science.opera.rtc-s1.v1";
+  }
   if (
     upper.includes("C2834279090-ASF") ||
     upper.includes("OPERA_L")
@@ -109,6 +112,16 @@ export function inferResourceIdFromSceneId(raw: string): string | null {
     upper.includes("S1-GUNW")
   ) {
     return "science.aria.s1-gunw.v1";
+  }
+  if (
+    upper.includes("MPC_S1_RTC") ||
+    upper.includes("SENTINEL-1-RTC") ||
+    /(?:^|::)S1[ABCD]_(IW|EW|SM)_GRD.*_RTC(?:\b|$|_)/.test(upper)
+  ) {
+    return "science.mpc.sentinel-1-rtc.v1";
+  }
+  if (upper.includes("GEM_ACTIVE_FAULTS") || upper.includes("GEM.ACTIVE-FAULTS")) {
+    return "geodesy.gem.active-faults.v1";
   }
   if (
     upper.includes("::COLLECTION::SENTINEL-1::") ||

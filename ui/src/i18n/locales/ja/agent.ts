@@ -320,6 +320,8 @@ export const agent: Messages["agent"] = {
     createTask: "ダウンロードタスクを作成",
     taskAction: "タスク操作",
     adminBoundarySearch: "行政区画境界を検索",
+    localRasterInspect: "ローカルラスターのメタデータを確認",
+    coordinateConvert: "座標と CRS を変換",
     globalDisasterSearch: "世界のリアルタイム災害を検索",
     aoiValidateBoundary: "AOI 境界の安全性を検証",
     workingAoiSet: "ワークスペース AOI を設定",
