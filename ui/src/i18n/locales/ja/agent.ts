@@ -468,9 +468,17 @@ export const agent: Messages["agent"] = {
   },
   liveContext: {
     aoi: "対象領域：{name}",
+    viewAoiOnMap: "右側の地図パネルで現在の対象領域を表示",
+    selectedBounds: "選択済みの範囲",
+    globalViewSelectAoi: "グローバル表示 · 対象領域を選択",
     clearAoi: "対象領域をクリア",
     batch: "現在のバッチ：{name} ({count} シーン)",
+    currentResults: "現在の結果",
+    batchInline: "{name} · {count} シーン",
     checked: "{count} シーン選択中",
+    tasksDownloading: "ダウンロード中 {active}",
+    tasksDownloadingWithDone: "ダウンロード中 {active} · 完了 {done}",
+    tasksCompleted: "完了タスク {done}",
   },
   conversation: {
     milliseconds: "{count} ミリ秒",

@@ -466,9 +466,17 @@ export const agent = {
   },
   liveContext: {
     aoi: "研究区：{name}",
+    viewAoiOnMap: "在右侧地图面板查看当前研究区",
+    selectedBounds: "已框选范围",
+    globalViewSelectAoi: "全球视图 · 选择研究区",
     clearAoi: "清除研究区",
     batch: "当前批次：{name} ({count} 景)",
+    currentResults: "当前结果",
+    batchInline: "{name} · {count} 景",
     checked: "已勾选 {count} 景",
+    tasksDownloading: "下载中 {active}",
+    tasksDownloadingWithDone: "下载中 {active} · 已完成 {done}",
+    tasksCompleted: "已完成任务 {done}",
   },
   conversation: {
     milliseconds: "{count} 毫秒",

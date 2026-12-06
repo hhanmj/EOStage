@@ -7671,11 +7671,14 @@ data: [DONE]
 
         let srv = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut served = 0;
             while served < 2 && std::time::Instant::now() < deadline {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    s.set_nonblocking(false).unwrap();
+                    let request_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
                     let mut data = Vec::new();
                     let mut buf = [0u8; 4096];
                     loop {
@@ -7698,13 +7701,48 @@ data: [DONE]
                                     }
                                 }
                             }
+                            Err(error)
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) && std::time::Instant::now() < request_deadline =>
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
                             Err(_) => break,
                         }
                     }
-                    let pos = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-                    let req_json: Value = serde_json::from_slice(&data[pos + 4..]).unwrap();
-                    let w = req_json["grid"]["dimensions"]["width"].as_u64().unwrap() as usize;
-                    let h = req_json["grid"]["dimensions"]["height"].as_u64().unwrap() as usize;
+                    let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let hdr_txt = String::from_utf8_lossy(&data[..pos]);
+                    let clen = hdr_txt
+                        .lines()
+                        .find_map(|ln| {
+                            ln.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    let body_start = pos + 4;
+                    let Some(body_end) = body_start.checked_add(clen) else {
+                        continue;
+                    };
+                    if data.len() < body_end {
+                        continue;
+                    }
+                    let Some(req_json) =
+                        serde_json::from_slice::<Value>(&data[body_start..body_end]).ok()
+                    else {
+                        continue;
+                    };
+                    let Some(w) = req_json["grid"]["dimensions"]["width"].as_u64() else {
+                        continue;
+                    };
+                    let Some(h) = req_json["grid"]["dimensions"]["height"].as_u64() else {
+                        continue;
+                    };
+                    let (w, h) = (w as usize, h as usize);
                     let dict = format!(
                         "{{'descr': [('NDVI', '<f4')], 'fortran_order': False, 'shape': ({h}, {w}), }}"
                     );
@@ -7733,6 +7771,9 @@ data: [DONE]
                 }
             }
         });
+
+        // An incomplete connection must not panic the fixture or consume a computePixels response.
+        drop(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap());
 
         // Adversarial Attempt A: absolute path `/tmp/evil_target_<uniq>.tif` + `output_root`
         let res_abs = svc

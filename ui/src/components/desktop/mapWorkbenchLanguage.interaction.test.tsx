@@ -13,6 +13,7 @@ import { I18nProvider, LOCALE_STORAGE_KEY, setCurrentLocale, translate, useI18n,
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { ManualWorkbench, type ManualWorkbenchProps } from "./ManualWorkbench";
 import { WaybackPanel } from "./WaybackPanel";
+import { AgentComposerEyebrow } from "./agent/AgentComposerEyebrow";
 import type { Bbox } from "../../lib/bridge";
 
 const geometry = {
@@ -222,6 +223,10 @@ test("Switching locale live from zh-CN to ja updates mounted ManualWorkbench mem
   assert.ok(bodyText.includes("条件に一致する画像が見つかりませんでした"));
   assert.ok(bodyText.includes("条件をリセット"));
   assert.ok(bodyText.includes("NISAR Sバンド SAR"));
+  assert.equal(bodyText.includes("軌道 / Frame"), false);
+  assert.equal(bodyText.includes("空欄の場合は制限なし"), false);
+  assert.equal(translate("ja", "mapWorkbench.helpers.orbitPolarizationGroup"), "軌道 / フレーム / 偏波");
+  assert.equal(translate("ja", "mapWorkbench.conditions.noRestriction"), "制限なし");
 });
 
 test("Sentinel-2 L2A optical workbench & result rows translate filters, preview buttons, and AX attributes to ja with zero Simplified Chinese leftovers", () => {
@@ -344,7 +349,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   assert.ok(bodyText.includes("プレビュー"));
   assert.ok(bodyText.includes("最大雲量"));
   assert.ok(bodyText.includes("プラットフォーム"));
-  assert.ok(bodyText.includes("空欄の場合は制限なし"));
+  assert.ok(bodyText.includes("制限なし"));
   assert.ok(attrValues.includes("画像メタデータを表示・コピー"));
   assert.ok(attrValues.includes("空間範囲をクリア"));
   assert.ok(attrValues.includes("制限なし"));
@@ -702,6 +707,74 @@ test("ManualWorkbench renders actionable localized BHOONIDHI_RESPONSE_INVALID gu
     fireEvent.click(retainedView.getByTestId("retained-batch-retry-btn"));
     assert.equal(retryClicks, 1);
     retainedView.unmount();
+  } finally {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  }
+});
+
+test("AgentComposerEyebrow renders localized ja and en live-context pills without Simplified Chinese leftovers", () => {
+  try {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "ja");
+    setCurrentLocale("ja");
+    const jaView = render(
+      <I18nProvider>
+        <AgentComposerEyebrow
+          hasBoundAoi={true}
+          aoiLabel="東京都"
+          onOpenMap={() => {}}
+          onClearAoi={() => {}}
+          sourceLabel="Sentinel-2 L2A"
+          scenesCount={11}
+          checkedCount={3}
+          onOpenResults={() => {}}
+          activeTaskCount={1}
+          completedTaskCount={2}
+          onOpenTasks={() => {}}
+          queuedMessages={[]}
+          onSteerQueued={() => {}}
+          onEditQueued={() => {}}
+          onRemoveQueued={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const jaText = jaView.container.textContent || "";
+    assert.ok(jaText.includes("対象領域：東京都"));
+    assert.ok(jaText.includes("Sentinel-2 L2A · 11 シーン"));
+    assert.ok(jaText.includes("3 シーン選択中"));
+    assert.ok(jaText.includes("ダウンロード中 1 · 完了 2"));
+    for (const forbidden of ["研究区：", "已勾选", "下载中", "已完成", "清除研究区"]) {
+      assert.equal(jaText.includes(forbidden), false, `ja eyebrow leaked zh-CN: ${forbidden}`);
+    }
+    assert.equal(jaView.getByTestId("btn-clear-context-aoi").getAttribute("title"), "対象領域をクリア");
+    jaView.unmount();
+
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, "en");
+    setCurrentLocale("en");
+    const enView = render(
+      <I18nProvider>
+        <AgentComposerEyebrow
+          hasBoundAoi={false}
+          onOpenMap={() => {}}
+          scenesCount={0}
+          checkedCount={0}
+          onOpenResults={() => {}}
+          activeTaskCount={0}
+          completedTaskCount={4}
+          onOpenTasks={() => {}}
+          queuedMessages={[]}
+          onSteerQueued={() => {}}
+          onEditQueued={() => {}}
+          onRemoveQueued={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const enText = enView.container.textContent || "";
+    assert.ok(enText.includes("Global view · Select AOI"));
+    assert.ok(enText.includes("Completed tasks 4"));
+    assert.equal(/[\u4e00-\u9fff]/.test(enText), false, `en eyebrow leaked CJK: ${enText}`);
+    enView.unmount();
   } finally {
     cleanup();
     setCurrentLocale("zh-CN");

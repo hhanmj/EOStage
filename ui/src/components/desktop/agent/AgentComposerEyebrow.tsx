@@ -161,11 +161,13 @@ export function AgentComposerEyebrow({
             type="button"
             onClick={onOpenMap}
             className="inline-flex items-center gap-1 min-w-0 text-left hover:text-sp-accent cursor-pointer transition-colors"
-            title="在右侧地图面板查看当前研究区"
+            title={t("agent.liveContext.viewAoiOnMap")}
           >
             <MapPin className="h-3.5 w-3.5 text-sp-accent shrink-0" />
             <span className="max-w-[200px] truncate font-medium">
-              研究区：{aoiLabel || "已框选范围"}
+              {t("agent.liveContext.aoi", {
+                name: aoiLabel || t("agent.liveContext.selectedBounds"),
+              })}
             </span>
           </button>
           {onClearAoi && (
@@ -173,8 +175,8 @@ export function AgentComposerEyebrow({
               type="button"
               data-testid="btn-clear-context-aoi"
               onClick={onClearAoi}
-              aria-label="清除研究区"
-              title="清除研究区"
+              aria-label={t("agent.liveContext.clearAoi")}
+              title={t("agent.liveContext.clearAoi")}
               className="rounded-full p-0.5 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >
               <X className="h-3 w-3" />
@@ -189,7 +191,7 @@ export function AgentComposerEyebrow({
           className="inline-flex items-center gap-1 text-sp-text-secondary hover:text-sp-text cursor-pointer transition-colors"
         >
           <MapPin className="h-3.5 w-3.5 text-sp-text-muted shrink-0" />
-          <span>全球视图 · 选择研究区</span>
+          <span>{t("agent.liveContext.globalViewSelectAoi")}</span>
         </button>
       )}
 
@@ -204,7 +206,10 @@ export function AgentComposerEyebrow({
           >
             <Layers className="h-3.5 w-3.5 text-sp-accent shrink-0" />
             <span className="max-w-[210px] truncate font-medium">
-              {sourceLabel || "当前结果"} · {scenesCount} 景
+              {t("agent.liveContext.batchInline", {
+                name: sourceLabel || t("agent.liveContext.currentResults"),
+                count: scenesCount,
+              })}
             </span>
           </button>
         </>
@@ -220,7 +225,7 @@ export function AgentComposerEyebrow({
             className="inline-flex items-center gap-1 font-medium text-sp-accent hover:underline cursor-pointer transition-colors"
           >
             <CheckSquare className="h-3.5 w-3.5 shrink-0" />
-            <span>已勾选 {checkedCount} 景</span>
+            <span>{t("agent.liveContext.checked", { count: checkedCount })}</span>
           </button>
         </>
       )}
@@ -240,8 +245,13 @@ export function AgentComposerEyebrow({
             <Download className="h-3.5 w-3.5 shrink-0" />
             <span className="tabular-nums">
               {activeTaskCount > 0
-                ? `下载中 ${activeTaskCount}${completedTaskCount > 0 ? ` · 已完成 ${completedTaskCount}` : ""}`
-                : `已完成任务 ${completedTaskCount}`}
+                ? completedTaskCount > 0
+                  ? t("agent.liveContext.tasksDownloadingWithDone", {
+                      active: activeTaskCount,
+                      done: completedTaskCount,
+                    })
+                  : t("agent.liveContext.tasksDownloading", { active: activeTaskCount })
+                : t("agent.liveContext.tasksCompleted", { done: completedTaskCount })}
             </span>
           </button>
         </>
