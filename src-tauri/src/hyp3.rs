@@ -4268,9 +4268,14 @@ def validate_cdsapirc() -> None:
             continue
         name, value = line.split(":", 1)
         entries[name.strip().lower()] = value.strip().strip("\"'")
-    if not entries.get("url") or not entries.get("key"):
+    cds_key = entries.get("key", "")
+    if not entries.get("url") or not cds_key:
         raise SystemExit(
             "~/.cdsapirc must contain non-empty url and key entries. Update the file with the current CDS API format; no credential values are shown."
+        )
+    if ":" in cds_key:
+        raise SystemExit(
+            "~/.cdsapirc key uses a legacy colon-prefixed format. Replace it with the current CDS API key; no credential values are shown."
         )
 
 
@@ -6521,6 +6526,17 @@ with tempfile.TemporaryDirectory() as home:
             raise AssertionError("invalid .cdsapirc was accepted")
 
     reject(f"url: https://example.invalid/api\nkey: {sentinel}\nuid: legacy-user\n")
+    legacy_key = "12345:" + "PLACEHOLDER_SECRET"
+    config.write_text(
+        f"url: https://example.invalid/api\nkey: {legacy_key}\n", encoding="utf-8"
+    )
+    try:
+        module.validate_cdsapirc()
+    except SystemExit as error:
+        assert legacy_key not in str(error)
+        assert "PLACEHOLDER_SECRET" not in str(error)
+    else:
+        raise AssertionError("legacy colon-prefixed .cdsapirc key was accepted")
     reject("url: https://example.invalid/api\nkey: \"\"\n")
     reject(f"key: {sentinel}\n")
     reject("url: https://example.invalid/api\n")
