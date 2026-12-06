@@ -513,7 +513,7 @@ export function GeeScriptConfirmCard({
               disabled={busy || awaitingRedactedHydration}
               data-testid="gee-approve-run-script-btn"
               onClick={() => void handleApproveRun()}
-              className="h-8 px-4 rounded-sp-card bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+              className="h-8 px-4 rounded-sp-card bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
             >
               {busy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -725,7 +725,7 @@ export function GeeScriptConfirmCard({
             disabled={busy}
             data-testid="gee-confirm-full-res-btn"
             onClick={() => void handleResolutionChoice(true)}
-            className="h-8 px-3 rounded-sp-card bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+            className="h-8 px-3 rounded-sp-card bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
           >
             {busy ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

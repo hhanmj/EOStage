@@ -333,6 +333,7 @@ export function isSceneStackable(
   const key = stackKey(scene);
   if (!key) return false;
   return (
+    key.startsWith("SAR:") ||
     key.startsWith("ASC:") ||
     key.startsWith("DESC:") ||
     key.startsWith("MGRS:") ||

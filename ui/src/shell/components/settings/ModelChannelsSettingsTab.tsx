@@ -479,6 +479,20 @@ function ProtocolSelect({ value, onChange, disabled }: ProtocolSelectProps) {
   );
 }
 
+export const SUBSCRIPTION_QUOTA_TTL_MS = 5 * 60 * 1000;
+const subscriptionQuotaCache = new Map<
+  string,
+  { data: SubscriptionChannelQuota; fetchedAt: number }
+>();
+
+export function invalidateSubscriptionQuotaCache(channelId?: string): void {
+  if (channelId) {
+    subscriptionQuotaCache.delete(channelId);
+  } else {
+    subscriptionQuotaCache.clear();
+  }
+}
+
 export interface ModelChannelsSettingsTabProps {
   tourOpenAddProviderSignal?: number;
 }
@@ -494,7 +508,16 @@ export function ModelChannelsSettingsTab({
   const [channelAuthMetaMap, setChannelAuthMetaMap] = useState<Record<string, ChannelAuthMeta>>({});
   const channelAuthMetaMapRef = useRef<Record<string, ChannelAuthMeta>>({});
   channelAuthMetaMapRef.current = channelAuthMetaMap;
-  const [quotaMap, setQuotaMap] = useState<Record<string, SubscriptionChannelQuota>>({});
+  const [quotaMap, setQuotaMap] = useState<Record<string, SubscriptionChannelQuota>>(() => {
+    const initial: Record<string, SubscriptionChannelQuota> = {};
+    const now = Date.now();
+    for (const [id, entry] of subscriptionQuotaCache.entries()) {
+      if (now - entry.fetchedAt < SUBSCRIPTION_QUOTA_TTL_MS) {
+        initial[id] = entry.data;
+      }
+    }
+    return initial;
+  });
   const quotaMapRef = useRef<Record<string, SubscriptionChannelQuota>>({});
   quotaMapRef.current = quotaMap;
   const [quotaLoadingId, setQuotaLoadingId] = useState<string | null>(null);
@@ -701,7 +724,9 @@ export function ModelChannelsSettingsTab({
 
   const helperPollTimerRef = useRef<number | null>(null);
   const pkcePollInFlightRef = useRef<boolean>(false);
-  const loadChannelsRef = useRef<((options?: { forceSelect?: boolean }) => Promise<void>) | null>(null);
+  const loadChannelsRef = useRef<
+    ((focusChannelId?: string, options?: { silent?: boolean; forceSelect?: boolean }) => Promise<void>) | null
+  >(null);
 
   const stopHelperPolling = useCallback(() => {
     if (helperPollTimerRef.current !== null) {
@@ -719,9 +744,9 @@ export function ModelChannelsSettingsTab({
 
   const showNoticeRef = useRef<((type: "success" | "error" | "info", text: string) => void) | null>(null);
 
-  const refreshChannelsAfterOAuth = useCallback(async () => {
+  const refreshChannelsAfterOAuth = useCallback(async (focusChannelId?: string) => {
     if (loadChannelsRef.current) {
-      await loadChannelsRef.current({ forceSelect: true });
+      await loadChannelsRef.current(focusChannelId, { silent: true, forceSelect: true });
     }
     notifyChannelsChanged();
   }, []);
@@ -866,13 +891,14 @@ export function ModelChannelsSettingsTab({
                         done.message || t("settings.channels.pkceSavedToast")
                       );
                       if (done.channel_id) {
+                        invalidateSubscriptionQuotaCache(done.channel_id);
                         setQuotaMap((prev) => {
                           const next = { ...prev };
                           delete next[done.channel_id!];
                           return next;
                         });
                       }
-                      await refreshChannelsAfterOAuth();
+                      await refreshChannelsAfterOAuth(done.channel_id || "github-copilot");
                     } else if (done.status === "expired" || done.status === "error") {
                       stopHelperPolling();
                       setPkceStatusOk(false);
@@ -958,13 +984,14 @@ export function ModelChannelsSettingsTab({
                         done.message || t("settings.channels.pkceSavedToast")
                       );
                       if (done.channel_id) {
+                        invalidateSubscriptionQuotaCache(done.channel_id);
                         setQuotaMap((prev) => {
                           const next = { ...prev };
                           delete next[done.channel_id!];
                           return next;
                         });
                       }
-                      await refreshChannelsAfterOAuth();
+                      await refreshChannelsAfterOAuth(done.channel_id || nativeProviderId);
                     } else if (done.status === "expired" || done.status === "error") {
                       stopHelperPolling();
                       setPkceStatusOk(false);
@@ -1132,13 +1159,22 @@ export function ModelChannelsSettingsTab({
                 res.message || t("settings.channels.pkceBrowserSavedToast")
               );
               if (res.channel_id) {
+                invalidateSubscriptionQuotaCache(res.channel_id);
                 setQuotaMap((prev) => {
                   const next = { ...prev };
                   delete next[res.channel_id!];
                   return next;
                 });
               }
-              await refreshChannelsAfterOAuth();
+              const fallbackProvider =
+                pkceProviderId === "openai_codex_pkce"
+                  ? "openai_codex"
+                  : pkceProviderId === "claude_oauth_pkce"
+                    ? "claude_code"
+                    : pkceProviderId === "github_copilot_device"
+                      ? "github-copilot"
+                      : "openrouter";
+              await refreshChannelsAfterOAuth(res.channel_id || fallbackProvider);
             } else if (res.status === "pending") {
               setPkceStatusOk(true);
               setPkceStatusText(res.message || t("settings.channels.pkceNativeCodexStarted"));
@@ -1388,9 +1424,18 @@ export function ModelChannelsSettingsTab({
   );
 
   const fetchChannelQuota = useCallback(
-    async (channelId: string) => {
+    async (channelId: string, options?: { force?: boolean }) => {
       if (!channelId || !isTauri || !hasNativeTauriInvoke()) {
         return;
+      }
+      if (!options?.force) {
+        const cached = subscriptionQuotaCache.get(channelId);
+        if (cached && Date.now() - cached.fetchedAt < SUBSCRIPTION_QUOTA_TTL_MS) {
+          setQuotaMap((prev) =>
+            prev[channelId] === cached.data ? prev : { ...prev, [channelId]: cached.data }
+          );
+          return;
+        }
       }
       setQuotaLoadingId(channelId);
       setQuotaErrorMap((prev) => ({ ...prev, [channelId]: null }));
@@ -1399,6 +1444,7 @@ export function ModelChannelsSettingsTab({
           "agent_oauth_channel_quota",
           { channelId }
         );
+        subscriptionQuotaCache.set(channelId, { data: res, fetchedAt: Date.now() });
         setQuotaMap((prev) => ({ ...prev, [channelId]: res }));
       } catch (err: unknown) {
         setQuotaErrorMap((prev) => ({
@@ -1416,7 +1462,7 @@ export function ModelChannelsSettingsTab({
   const selectChannel = useCallback(
     (
       channel: AgentChannelView,
-      options?: { preserveLoadedKey?: string; skipRemember?: boolean }
+      options?: { preserveLoadedKey?: string; skipRemember?: boolean; forceQuota?: boolean }
     ) => {
       resetAutoSaveState();
       invalidateProbe();
@@ -1445,8 +1491,8 @@ export function ModelChannelsSettingsTab({
         loadedChannelKeyRef.current = "";
         initialDraftRef.current = { draft: d, apiKey: "" };
         setApiKeyInput("");
-        if (isTauri && hasNativeTauriInvoke() && channel.key_ready && !quotaMapRef.current[channel.id]) {
-          void fetchChannelQuota(channel.id);
+        if (isTauri && hasNativeTauriInvoke() && channel.key_ready) {
+          void fetchChannelQuota(channel.id, { force: options?.forceQuota });
         }
       } else if (options?.preserveLoadedKey !== undefined) {
         ++keyLoadGenRef.current;
@@ -1536,7 +1582,8 @@ export function ModelChannelsSettingsTab({
     [channels, checkUnsavedAndProceed, invalidateProbe, resetAutoSaveState, selectChannel]
   );
 
-  const loadChannels = useCallback(async (options?: { forceSelect?: boolean }) => {
+  const loadChannels = useCallback(
+    async (focusChannelId?: string, options?: { silent?: boolean; forceSelect?: boolean }) => {
     const actionSeqAtStart = userActionSeqRef.current;
     if (!isTauri) {
       if (
@@ -1564,7 +1611,9 @@ export function ModelChannelsSettingsTab({
     }
 
     try {
-      setInitialLoading(true);
+      if (!options?.silent) {
+        setInitialLoading(true);
+      }
       const bridge = getDesktopShellBridge();
       if (!bridge.agent) throw new Error(t("settings.channels.bridgeUnavailable"));
       const [list, acct, , authMetaList] = await Promise.all([
@@ -1626,13 +1675,26 @@ export function ModelChannelsSettingsTab({
         return;
       }
 
+      const focusTarget = focusChannelId
+        ? (list.find((channel) => channel.id === focusChannelId) ??
+          list.find(
+            (channel) =>
+              nextAuthMetaMap[channel.id]?.oauth_provider === focusChannelId ||
+              channel.id.startsWith(focusChannelId)
+          ) ??
+          null)
+        : null;
       const official = list.find((channel) => isOfficialChannelId(channel.id)) ?? null;
       const rememberedId = readLastViewedChannelId();
       const rememberedCustom =
         rememberedId && !isOfficialChannelId(rememberedId)
           ? list.find((channel) => channel.id === rememberedId) ?? null
           : null;
-      if (rememberedId && isOfficialChannelId(rememberedId)) {
+      if (focusTarget) {
+        setPkceSession(null);
+        setPkceCallbackInput("");
+        selectChannel(focusTarget, { forceQuota: true });
+      } else if (rememberedId && isOfficialChannelId(rememberedId)) {
         if (official) {
           selectChannel(official, { skipRemember: true });
         } else {
@@ -2560,7 +2622,7 @@ export function ModelChannelsSettingsTab({
         </div>
 
         {/* 右侧主详情面板：添加供应商目录视图 vs 供应商紧耦合配置详情视图 */}
-        <div className="md:col-span-8 p-5 flex flex-col justify-between">
+        <div className="md:col-span-8 p-5 flex flex-col">
           {isAddingProviderCatalog ? (
             <div data-testid="add-provider-catalog-view" className="space-y-5">
               {/* 顶部返回栏：← 添加供应商 */}
@@ -3306,7 +3368,7 @@ export function ModelChannelsSettingsTab({
                           <button
                             type="button"
                             data-testid="subscription-quota-refresh-btn"
-                            onClick={() => void fetchChannelQuota(draft.id)}
+                            onClick={() => void fetchChannelQuota(draft.id, { force: true })}
                             disabled={isQuotaLoading}
                             className={quietButtonClass}
                           >

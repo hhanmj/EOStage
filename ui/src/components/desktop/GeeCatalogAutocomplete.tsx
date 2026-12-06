@@ -1457,7 +1457,7 @@ export function GeeWorkbenchPanel({
               data-testid="gee-workbench-confirm-full-btn"
               disabled={busyMode !== null}
               onClick={() => void handleChunkedDownload({ confirmFull: true })}
-              className="h-7 px-3 rounded-sp-md bg-sp-accent-fill text-white text-[13px] font-semibold cursor-pointer"
+              className="h-7 px-3 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold cursor-pointer"
             >
               {t("mapWorkbench.gee.confirmFullResDownload", {
                 scale: quotaPrompt.grid_plan?.requested_scale_m ?? 10,
@@ -1552,7 +1552,7 @@ export function GeeWorkbenchPanel({
                 : undefined
             }
             onClick={() => void handleCloudAnalyze()}
-            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
           >
             {busyMode === "analyze" && showGeeActionSpinner ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
@@ -1575,7 +1575,7 @@ export function GeeWorkbenchPanel({
                 : undefined
             }
             onClick={() => void handleChunkedDownload()}
-            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+            className="min-w-0 overflow-hidden h-8 px-2 rounded-sp-md bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
           >
             {busyMode === "download" && showGeeActionSpinner ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />

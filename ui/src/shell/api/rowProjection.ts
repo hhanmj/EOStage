@@ -150,11 +150,24 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
       ? rawPath
       : (propertyNumber(props.Track) ?? propertyNumber(props.track));
 
-  const rawFrame = meta.frame ?? payload.frame;
+  const rawFrame =
+    meta.frame ??
+    payload.frame ??
+    meta.asf_frame ??
+    payload.asf_frame ??
+    meta.frame_number ??
+    payload.frame_number ??
+    meta.frameNumber ??
+    payload.frameNumber;
   const frame =
     typeof rawFrame === "number" && !Number.isNaN(rawFrame)
       ? rawFrame
-      : (propertyNumber(props.frame) ?? propertyNumber(props.Frame));
+      : (propertyNumber(rawFrame) ??
+        propertyNumber(props.frame) ??
+        propertyNumber(props.Frame) ??
+        propertyNumber(props.asf_frame) ??
+        propertyNumber(props.frame_number) ??
+        propertyNumber(props.frameNumber));
 
   const rawAbsOrbit = meta.absolute_orbit ?? payload.absolute_orbit;
   const absoluteOrbit =
@@ -218,6 +231,17 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     "collection_concept_id",
     "collection_short_name",
     "short_name",
+    "asf_frame",
+    "frame_number",
+    "frameNumber",
+    "burst_id",
+    "burstId",
+    "full_burst_id",
+    "fullBurstID",
+    "look_direction",
+    "lookDirection",
+    "frame_coverage",
+    "band",
   ] as const) {
     if (nativeMetadata[key] === undefined && payload[key] !== undefined) {
       nativeMetadata[key] = payload[key];

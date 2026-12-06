@@ -19,6 +19,19 @@ fn is_codex_endpoint_url(url: &Url) -> bool {
     url.path().contains("/backend-api/codex") || url.host_str() == Some("chatgpt.com")
 }
 
+fn is_explicit_non_reasoning_responses_model(model: &str) -> bool {
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    id.starts_with("gpt-4o")
+        || id.starts_with("gpt-4.1")
+        || id.starts_with("gpt-4.5")
+        || id.starts_with("gpt-5-chat")
+        || id.starts_with("computer-use")
+}
+
 /// No credentials, URL query, user info or fragment may be part of the route.
 #[derive(Clone)]
 pub struct Endpoint {
@@ -140,6 +153,36 @@ impl ModelFamily {
     }
 }
 
+/// Reasoning summary verbosity requested on Responses API turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResponsesReasoningSummary {
+    /// Request full structured reasoning summaries when supported.
+    #[default]
+    Detailed,
+    /// Fallback for models/gateways that reject `"detailed"`.
+    Auto,
+    /// Omit `reasoning.summary` altogether when unsupported.
+    Omit,
+}
+
+impl ResponsesReasoningSummary {
+    fn as_api_str(self) -> Option<&'static str> {
+        match self {
+            Self::Detailed => Some("detailed"),
+            Self::Auto => Some("auto"),
+            Self::Omit => None,
+        }
+    }
+
+    fn downgrade(self) -> Option<Self> {
+        match self {
+            Self::Detailed => Some(Self::Auto),
+            Self::Auto => Some(Self::Omit),
+            Self::Omit => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelRoute {
     pub endpoint: Endpoint,
@@ -161,6 +204,9 @@ pub struct ModelRoute {
     /// When true on ChatCompletions, omit `stream_options` (used when retrying
     /// gateways that reject `stream_options` with HTTP 400).
     pub omit_stream_options: bool,
+    /// Controls `reasoning.summary` verbosity on Responses requests (starts at
+    /// `Detailed` and falls back `Detailed -> Auto -> Omit` on HTTP 400/422).
+    pub reasoning_summary: ResponsesReasoningSummary,
     /// Stable per-session cache routing key (ASCII, secret-free, path-free).
     /// Sent as `prompt_cache_key` (and `session_id` header on Codex) on
     /// Responses, and enables `cache_control: {"type":"ephemeral"}` prefix
@@ -182,6 +228,7 @@ impl ModelRoute {
             max_output_tokens: None,
             extra_headers: Vec::new(),
             omit_stream_options: false,
+            reasoning_summary: ResponsesReasoningSummary::Detailed,
             prompt_cache_key: None,
         })
     }
@@ -609,6 +656,17 @@ impl ModelRoute {
         self.reasoning_switch_applies() && self.reasoning_switch_unsupported
     }
 
+    /// Whether this Responses request should include `reasoning.summary`
+    /// to surface live reasoning summaries when thinking is enabled.
+    fn sends_responses_reasoning_summary(&self) -> bool {
+        self.endpoint.protocol == Protocol::Responses
+            && self.reasoning == ReasoningMode::ProviderDefault
+            && self.reasoning_summary.as_api_str().is_some()
+            && (self.reasoning_effort.is_some()
+                || (is_codex_endpoint_url(&self.endpoint.base)
+                    && !is_explicit_non_reasoning_responses_model(&self.model)))
+    }
+
     /// Token budget and reasoning switch; the table is on [`ReasoningMode`].
     fn apply_generation_options(&self, body: &mut Value) {
         let object = body.as_object_mut().expect("known JSON object");
@@ -658,22 +716,36 @@ impl ModelRoute {
                 }
             }
         }
-        let Some(effort) = self
+        let include_responses_summary = self.sends_responses_reasoning_summary();
+        let effort_for_default = self
             .reasoning_effort
             .as_deref()
-            .filter(|_| self.reasoning == ReasoningMode::ProviderDefault)
-        else {
+            .filter(|_| self.reasoning == ReasoningMode::ProviderDefault);
+        if effort_for_default.is_none() && !include_responses_summary {
             return;
-        };
+        }
         match self.endpoint.protocol {
             Protocol::ChatCompletions => {
-                object.insert("reasoning_effort".into(), json!(effort));
+                if let Some(effort) = effort_for_default {
+                    object.insert("reasoning_effort".into(), json!(effort));
+                }
             }
             Protocol::Responses => {
-                object.insert("reasoning".into(), json!({"effort": effort}));
+                let mut reasoning_obj = serde_json::Map::new();
+                if let Some(effort) = effort_for_default {
+                    reasoning_obj.insert("effort".into(), json!(effort));
+                }
+                if include_responses_summary {
+                    if let Some(summary_level) = self.reasoning_summary.as_api_str() {
+                        reasoning_obj.insert("summary".into(), json!(summary_level));
+                    }
+                }
+                if !reasoning_obj.is_empty() {
+                    object.insert("reasoning".into(), Value::Object(reasoning_obj));
+                }
             }
             Protocol::AnthropicMessages => {
-                if let Ok(budget) = effort.parse::<u64>() {
+                if let Some(Ok(budget)) = effort_for_default.map(str::parse::<u64>) {
                     object.insert(
                         "thinking".into(),
                         json!({"type": "enabled", "budget_tokens": budget}),
@@ -977,7 +1049,7 @@ impl ModelClient {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     let (provider_code, detail) = extract_http_error_diagnostic(response).await;
-                    if matches!(status, 400 | 422) && !emitted_any && option_fallbacks < 2 {
+                    if matches!(status, 400 | 422) && !emitted_any && option_fallbacks < 4 {
                         let diag_lower = format!(
                             "{} {}",
                             provider_code.as_deref().unwrap_or(""),
@@ -992,6 +1064,21 @@ impl ModelClient {
                             effective_route.omit_stream_options = true;
                             option_fallbacks += 1;
                             continue;
+                        }
+                        let summary_diag = diag_lower.contains("summary")
+                            || diag_lower.contains("reasoning")
+                            || (effective_route.reasoning_effort.is_none()
+                                && (diag_lower.contains("unknown field")
+                                    || diag_lower.contains("unrecognized request argument")
+                                    || diag_lower.contains("extra_forbidden")
+                                    || diag_lower.contains("additional properties")));
+                        if effective_route.sends_responses_reasoning_summary() && summary_diag {
+                            if let Some(next_level) = effective_route.reasoning_summary.downgrade()
+                            {
+                                effective_route.reasoning_summary = next_level;
+                                option_fallbacks += 1;
+                                continue;
+                            }
                         }
                         let cache_key_diag = diag_lower.contains("prompt_cache_key")
                             || (status == 400

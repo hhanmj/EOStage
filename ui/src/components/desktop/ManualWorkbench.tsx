@@ -22,6 +22,8 @@ import {
   Layers,
   Clock,
   RefreshCw,
+  ChevronsDownUp,
+  ChevronsUpDown,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -66,7 +68,6 @@ import {
   isStoppedEarly,
   pageArrival,
   selectAllMatchingAvailable,
-  RESULT_PAGE_SIZE,
   type BatchDelivery,
 } from "@/shell/api/batchDeliveryLogic";
 import {
@@ -127,6 +128,7 @@ import {
   type WorkbenchDrawMode,
   type MapLayerKey,
   type GeodataRasterOverlaySpec,
+  type SyncedAgentMapLayer,
 } from "@/components/WorkbenchMap";
 import { ORBIT_LEGEND_LABELS_EN } from "@/shell/api/orbitTerms";
 import { isSettingsModalOpen } from "@/shell/api/settingsModalLayer";
@@ -250,6 +252,7 @@ export interface ManualWorkbenchProps {
   loadingMore?: boolean;
   loadMoreError?: string | null;
   onLoadMore?: () => void;
+  onLoadAll?: () => void;
   /** #22 B slice 5: delivery state of the shown batch (loading, complete, stopped early). */
   batchDelivery?: BatchDelivery | null;
   /** A page read answered "not yet loaded"; it is read again when more rows arrive. */
@@ -334,6 +337,9 @@ export interface ManualWorkbenchProps {
     reason: RuntimeComponentPromptReason,
     onContinue?: () => void | Promise<void>
   ) => void;
+  syncedAgentLayers?: readonly SyncedAgentMapLayer[];
+  onToggleSyncedAgentLayer?: (layerId: string) => void;
+  onRemoveSyncedAgentLayer?: (layerId: string) => void;
 }
 
 export function ManualWorkbench({
@@ -405,6 +411,7 @@ export function ManualWorkbench({
   loadingMore = false,
   loadMoreError,
   onLoadMore,
+  onLoadAll,
   batchDelivery = null,
   pageWaiting = false,
   onCancelSearch,
@@ -479,6 +486,9 @@ export function ManualWorkbench({
   gacosSubmitting = false,
   forceExpandSearchSignal = 0,
   onRequireRuntimeComponents,
+  syncedAgentLayers = [],
+  onToggleSyncedAgentLayer,
+  onRemoveSyncedAgentLayer,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -805,7 +815,6 @@ export function ManualWorkbench({
       </div>
     );
   };
-  const [currentPage, setCurrentPage] = useState<number>(1);
 
   // 失败原因展开状态管理（以 scene_id 为键）
   const [expandedFailureSceneIds, setExpandedFailureSceneIds] = useState<Set<string>>(new Set());
@@ -1032,18 +1041,9 @@ export function ManualWorkbench({
     return sortScenes(filteredScenes, effectiveSort.key, effectiveSort.dir);
   }, [filteredScenes, effectiveSort.key, effectiveSort.dir]);
 
-  const effectivePageable = activeQuickFilter === "all" ? counts.pageable : sortedScenes.length;
-
-  // Pages reach every row the batch can hold, also rows that have not been
-  // read (or have not arrived) yet; such a page shows a loading state.
-  const paginated = useMemo(() => {
-    const pageCount = Math.max(1, Math.ceil(Math.max(sortedScenes.length, effectivePageable) / RESULT_PAGE_SIZE));
-    const page = Math.min(Math.max(1, Math.floor(currentPage) || 1), pageCount);
-    const start = (page - 1) * RESULT_PAGE_SIZE;
-    return { items: sortedScenes.slice(start, start + RESULT_PAGE_SIZE), page, pageCount };
-  }, [sortedScenes, currentPage, effectivePageable]);
+  // 累加列表展示：首个 250 景前缀到达后即就绪，后续由用户点击「加载下一页」或「加载全部」累加进当前列表与地图。
   const arrival = activeQuickFilter === "all"
-    ? pageArrival(scenes.length, paginated.page, counts.pageable)
+    ? pageArrival(scenes.length, 1, counts.pageable)
     : "ready";
   const showSearchProgressSpinner = useDelayedFlag(isSearching || deliveryLoading);
   const showBatchCreatingSpinner = useDelayedFlag(Boolean(downloadBusy || batchCreating));
@@ -1053,22 +1053,18 @@ export function ManualWorkbench({
   const showLoadMoreSpinner = useDelayedFlag(loadingMore);
 
   React.useEffect(() => {
-    setCurrentPage(1);
-  }, [shownBatchId, activeQuickFilter]);
-
-  React.useEffect(() => {
     if (sourceViewLoading || sourceViewError || arrival === "ready" || loadingMore || loadMoreError || pageWaiting) return;
     onLoadMore?.();
   }, [arrival, loadingMore, loadMoreError, pageWaiting, onLoadMore, scenes.length, sourceViewLoading, sourceViewError]);
 
-  // 可选行与三态表头复选框计算（本页 / 已加载 / 全部匹配）
+  // 可选行与三态表头复选框计算（当前已加载列表 / 全部匹配）
   const allMatchState = useMemo(
     () => (allMatchingSelected ? { active: true, excludedIds: excludedSceneIds ?? new Set<string>() } : null),
     [allMatchingSelected, excludedSceneIds],
   );
   const pageSelectable = useMemo(() => {
-    return selectableIds(paginated.items, rowStates || new Map());
-  }, [paginated.items, rowStates]);
+    return selectableIds(sortedScenes, rowStates || new Map());
+  }, [sortedScenes, rowStates]);
   const pageCheckState = useMemo(() => {
     return checkStateInScope(pageSelectable, checkedSceneIds, allMatchState);
   }, [pageSelectable, checkedSceneIds, allMatchState]);
@@ -1121,7 +1117,7 @@ export function ManualWorkbench({
     handleSceneSelectFromMap,
   } = useWorkbenchMapPreview({
     scenes: filteredScenes,
-    selectableScenes: paginated.items,
+    selectableScenes: sortedScenes,
     selectedSceneId,
     batchId: shownBatchId,
     onSelectScene,
@@ -1133,8 +1129,34 @@ export function ManualWorkbench({
 
   const groupedSarStacks = useMemo(() => {
     if (!groupByStack || !supportsStackGrouping) return null;
-    return groupScenesByStack(paginated.items, { sortByStackSize: true });
-  }, [groupByStack, supportsStackGrouping, paginated.items]);
+    return groupScenesByStack(sortedScenes, { sortByStackSize: true });
+  }, [groupByStack, supportsStackGrouping, sortedScenes]);
+
+  const showToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
+  const allSarStacksCollapsed = Boolean(
+    groupedSarStacks &&
+      groupedSarStacks.length > 1 &&
+      groupedSarStacks.every((g) => collapsedStackKeys.has(g.key))
+  );
+  const handleToggleAllStacks = useCallback(() => {
+    if (!groupedSarStacks || groupedSarStacks.length <= 1) return;
+    setCollapsedStackKeys((prev) => {
+      const allCollapsed = groupedSarStacks.every((g) => prev.has(g.key));
+      if (allCollapsed) return new Set();
+      return new Set(groupedSarStacks.map((g) => g.key));
+    });
+  }, [groupedSarStacks]);
+  const toggleAllStacksTitle = allSarStacksCollapsed
+    ? locale === "en"
+      ? "Expand all groups"
+      : locale === "ja"
+        ? "すべてのグループを展開"
+        : "全部展开"
+    : locale === "en"
+      ? "Collapse all groups"
+      : locale === "ja"
+        ? "すべてのグループを折りたたむ"
+        : "全部收起";
 
   React.useEffect(() => {
     if (!supportsStackGrouping && groupByStack) {
@@ -1144,7 +1166,7 @@ export function ManualWorkbench({
 
   React.useEffect(() => {
     if (!selectedSceneId || !groupByStack) return;
-    const match = paginated.items.find((s) => s.scene_id === selectedSceneId);
+    const match = sortedScenes.find((s) => s.scene_id === selectedSceneId);
     if (!match) return;
     const targetKey = sceneStackGroupKey(match);
     setCollapsedStackKeys((prev) => {
@@ -1153,7 +1175,7 @@ export function ManualWorkbench({
       next.delete(targetKey);
       return next;
     });
-  }, [selectedSceneId, groupByStack, paginated.items]);
+  }, [selectedSceneId, groupByStack, sortedScenes]);
 
   const resultsScrollRef = React.useRef<HTMLDivElement | null>(null);
   const firstSceneId = scenes[0]?.scene_id ?? null;
@@ -1192,7 +1214,7 @@ export function ManualWorkbench({
       }
     }, 50);
     return () => clearTimeout(timer);
-  }, [selectedSceneId, currentPage, firstSceneId]);
+  }, [selectedSceneId, firstSceneId]);
 
   const prevResourceIdRef = React.useRef(activeResourceId);
   React.useEffect(() => {
@@ -1316,8 +1338,57 @@ export function ManualWorkbench({
       onLayerChange={onLayerChange}
       tiandituToken={tiandituToken}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
+      extraFootprintLayers={syncedAgentLayers}
       topControls={
         <>
+          {syncedAgentLayers.length > 0 && (
+            <div
+              data-testid="workbench-layer-provenance-bar"
+              className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 max-w-[26rem]"
+            >
+              {scenes.length > 0 && (
+                <span
+                  data-testid="workbench-manual-source-chip"
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-sp-line bg-sp-surface/95 px-2.5 text-xs font-medium text-sp-text shadow-overlay"
+                >
+                  <span className="h-2 w-2 rounded-full bg-sp-accent-fill shrink-0" />
+                  <span>{`工作台检索 · ${scenes.length} 景`}</span>
+                </span>
+              )}
+              {syncedAgentLayers.map((layer) => (
+                <div
+                  key={layer.id}
+                  data-testid={`workbench-synced-layer-${layer.id}`}
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-sp-line bg-sp-surface/95 pl-2.5 pr-1 text-xs text-sp-text shadow-overlay"
+                >
+                  <span className="h-2 w-2 rounded-full bg-[#8b5cf6] shrink-0" />
+                  <span className="max-w-[11rem] truncate font-medium" title={`${layer.sessionTitle} · ${layer.sourceLabel}`}>
+                    {`来自对话「${layer.sessionTitle}」· ${layer.scenes.length} 景`}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`btn-toggle-synced-layer-${layer.id}`}
+                    aria-label={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
+                    title={layer.visible ? "隐藏该对话图层" : "显示该对话图层"}
+                    onClick={() => onToggleSyncedAgentLayer?.(layer.id)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    {layer.visible ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`btn-remove-synced-layer-${layer.id}`}
+                    aria-label="移出该对话图层"
+                    title="移出该对话图层"
+                    onClick={() => onRemoveSyncedAgentLayer?.(layer.id)}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           {(hasMapPreviewAvailable || pinnedPreviewIds.size > 0) && (
             <div className="pointer-events-auto inline-flex items-center gap-1">
               <button
@@ -1328,7 +1399,7 @@ export function ManualWorkbench({
                 className={cn(
                   "h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer",
                   mapPreviewEnabled
-                    ? "bg-sp-accent-fill text-white"
+                    ? "bg-sp-accent-fill text-sp-accent-ink"
                     : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text"
                 )}
               >
@@ -1551,8 +1622,13 @@ export function ManualWorkbench({
               </span>
             ) : (
               <>
-            <span className="text-[13px] font-semibold text-sp-text tabular-nums tracking-tight whitespace-nowrap shrink-0">
-              {t("mapWorkbench.results.sceneCount", { total: counts.headline })}
+            <span data-testid="result-displayed-total-count" className="text-[13px] font-semibold text-sp-text tabular-nums tracking-tight whitespace-nowrap shrink-0">
+              {counts.headline > 0
+                ? t("mapWorkbench.results.displayedOfTotalScenes", {
+                    displayed: scenes.length,
+                    total: counts.headline,
+                  })
+                : t("mapWorkbench.results.sceneCount", { total: 0 })}
             </span>
             {counts.loaded && (
               <span data-testid="result-loaded-count" className="text-xs text-sp-text-muted tabular-nums whitespace-nowrap shrink-0">
@@ -1677,10 +1753,10 @@ export function ManualWorkbench({
                       ? t("mapWorkbench.results.addCheckedTitle")
                       : t("mapWorkbench.results.selectScenesTitle"))
               }
-              className="eo-tactile-primary h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm bg-sp-accent-fill text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
+              className="eo-tactile-primary h-8 justify-center px-2.5 xl:min-w-[116px] xl:px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-opacity cursor-pointer shrink-0 whitespace-nowrap"
             >
               {showBatchCreatingSpinner ? (
-                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-white" />
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-sp-accent-ink" />
               ) : (
                 <Download className="w-3.5 h-3.5 shrink-0" />
               )}
@@ -1794,7 +1870,7 @@ export function ManualWorkbench({
             className={cn(
               "w-5 h-5 rounded-sp-sm flex items-center justify-center transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
               checkState !== "none"
-                ? "bg-sp-accent-strong text-white"
+                ? "bg-sp-accent-strong text-sp-accent-ink"
                 : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
             )}
           >
@@ -1805,7 +1881,7 @@ export function ManualWorkbench({
           {/* #22 B slice 5 (Owner 11-03, option A): arrived rows can be
               checked one by one; select-all over every match waits for the
               batch to finish loading. */}
-          {paginated.items.length > 0 && (
+          {sortedScenes.length > 0 && (
             <button
               type="button"
               data-testid="select-current-page"
@@ -1860,7 +1936,7 @@ export function ManualWorkbench({
               className={cn(
                 "h-6 px-1.5 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
                 allMatchingSelected
-                  ? "bg-sp-accent-strong text-white font-semibold shadow-card"
+                  ? "bg-sp-accent-strong text-sp-accent-ink font-semibold shadow-card"
                   : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface ring-1 ring-sp-line",
               )}
             >
@@ -1889,6 +1965,22 @@ export function ManualWorkbench({
                   >
                     <Layers className="w-3 h-3 shrink-0" />
                     <span>{t("mapWorkbench.results.groupByFrame")}</span>
+                  </button>
+                )}
+                {showToggleAllStacks && quickFilters.length === 0 && (
+                  <button
+                    type="button"
+                    data-testid="toggle-all-stack-groups-btn"
+                    onClick={handleToggleAllStacks}
+                    title={toggleAllStacksTitle}
+                    aria-label={toggleAllStacksTitle}
+                    className="h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp shrink-0 mr-0.5"
+                  >
+                    {allSarStacksCollapsed ? (
+                      <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
+                    )}
                   </button>
                 )}
                 {availableSortKeys.map((item) => {
@@ -1976,6 +2068,22 @@ export function ManualWorkbench({
                 </button>
               );
             })}
+            {showToggleAllStacks && (
+              <button
+                type="button"
+                data-testid="toggle-all-stack-groups-btn"
+                onClick={handleToggleAllStacks}
+                title={toggleAllStacksTitle}
+                aria-label={toggleAllStacksTitle}
+                className="ml-auto h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card cursor-pointer transition-colors duration-fast ease-sp shrink-0"
+              >
+                {allSarStacksCollapsed ? (
+                  <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+            )}
           </div>
         )}
 
@@ -2298,7 +2406,13 @@ export function ManualWorkbench({
                           <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
                           <span className="font-semibold text-sp-text truncate">{stack.label}</span>
                           <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
-                            {t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })}
+                            {stack.confirmed
+                              ? t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
+                              : locale === "en"
+                                ? "Unconfirmed"
+                                : locale === "ja"
+                                  ? "未確認"
+                                  : "未确认同幅"}
                           </span>
                         </button>
                         <button
@@ -2387,8 +2501,8 @@ export function ManualWorkbench({
                   );
                 })
               ) : (
-                /* scenes.map (paginated items) */
-                paginated.items.map((scene, idx) => (
+                /* scenes.map (accumulated items) */
+                sortedScenes.map((scene, idx) => (
                   <CatalogResultRow
                     key={scene.scene_id}
                     scene={scene}
@@ -2469,56 +2583,38 @@ export function ManualWorkbench({
                 </div>
               )}
               {(loadMoreError || (arrival === "ready" && !deliveryLoading && (hasMoreResults || loadingMore))) && (
-                <div className="flex min-h-11 items-center justify-center gap-2 px-4 py-2 text-xs text-sp-text-secondary">
+                <div className="flex min-h-11 flex-wrap items-center justify-center gap-2 px-4 py-2 text-xs text-sp-text-secondary">
                   <button
                     type="button"
                     onClick={onLoadMore}
                     aria-busy={loadingMore}
                     disabled={loadingMore || !onLoadMore}
-                    className="inline-flex min-w-[104px] justify-center items-center gap-1.5 rounded-sp-sm px-3 py-1.5 hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer"
+                    className="inline-flex min-w-[104px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
                   >
                     {showLoadMoreSpinner && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />}
                     <span>{loadMoreError ? t("mapWorkbench.results.retryLoadMore") : t("mapWorkbench.results.loadMore")}</span>
                   </button>
-                  <span className={loadMoreError ? "text-sp-danger-text" : "tabular-nums"}>
-                    {loadMoreError ?? t("mapWorkbench.results.loadedCount", { loaded: scenes.length, total: totalCount })}
-                  </span>
+                  {hasMoreResults && (
+                    <button
+                      type="button"
+                      data-testid="btn-load-all-results"
+                      onClick={onLoadAll}
+                      aria-busy={loadingMore}
+                      disabled={loadingMore || !onLoadAll}
+                      className="inline-flex min-w-[96px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
+                    >
+                      <span>{loadingMore ? t("mapWorkbench.results.loadingAll") : t("mapWorkbench.results.loadAll")}</span>
+                    </button>
+                  )}
+                  {loadMoreError && (
+                    <span className="text-sp-danger-text">{loadMoreError}</span>
+                  )}
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {/* 分页栏（当场景总数超过 50 时展示） */}
-        {paginated.pageCount > 1 && (
-          <div className="h-10 shrink-0 flex items-center justify-between px-4 border-t border-sp-line bg-sp-surface-muted text-xs text-sp-text-secondary">
-            <span className="tabular-nums">
-              {t("mapWorkbench.results.pageCount", { page: paginated.page, pages: paginated.pageCount })}
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                disabled={paginated.page <= 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                aria-label={t("mapWorkbench.results.previousPage")}
-                title={t("mapWorkbench.results.previousPage")}
-                className="w-7 h-7 inline-flex items-center justify-center rounded-sp-sm text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                disabled={paginated.page >= paginated.pageCount}
-                onClick={() => setCurrentPage((p) => Math.min(paginated.pageCount, p + 1))}
-                aria-label={t("mapWorkbench.results.nextPage")}
-                title={t("mapWorkbench.results.nextPage")}
-                className="w-7 h-7 inline-flex items-center justify-center rounded-sp-sm text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        )}
         {/* 结果栏底部操作条 (改版第 7 步) */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
         <div

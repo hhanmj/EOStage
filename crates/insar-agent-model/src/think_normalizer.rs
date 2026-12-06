@@ -123,6 +123,10 @@ impl ThinkNormalizer {
         self.reasoning_text.len()
     }
 
+    pub fn has_reasoned(&self) -> bool {
+        self.has_reasoned
+    }
+
     /// Feed a dedicated reasoning delta (`reasoning_content`, `reasoning`, `thought`,
     /// `thinking`, Responses `reasoning*_text.delta`, Anthropic `thinking_delta`).
     pub fn push_reasoning(&mut self, chunk: &str, emit: &mut impl FnMut(ModelEvent)) {

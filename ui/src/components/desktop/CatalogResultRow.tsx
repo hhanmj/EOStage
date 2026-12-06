@@ -306,7 +306,7 @@ export function CatalogResultRow({
               !selectable
                 ? "bg-sp-surface-muted ring-1 ring-sp-line cursor-not-allowed"
                 : isChecked
-                ? "bg-sp-accent-strong text-white"
+                ? "bg-sp-accent-strong text-sp-accent-ink"
                 : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
             )}
           >

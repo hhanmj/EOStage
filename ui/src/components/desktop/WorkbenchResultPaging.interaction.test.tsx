@@ -143,11 +143,13 @@ test("load more reaches the second batch page (250/page) and select-all covers e
 
   const sourceSelect = await waitFor(() => view.getByTestId("manual-workbench").querySelector(`select:has(option[value="${resourceId}"])`) as HTMLSelectElement);
   fireEvent.change(sourceSelect, { target: { value: resourceId } });
-  await waitFor(() => assert.ok(view.getByText("288 景", { exact: true })));
+  await waitFor(() => assert.ok(view.getByText("250 / 288 景", { exact: true })));
   await waitFor(() => assert.ok(calls.some((call) => call.page === 0 && call.pageSize === 250)));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
   assert.ok(view.container.querySelector('[data-scene-id="s2-item-250"]'));
   assert.equal(view.container.querySelector('[data-scene-id="s2-item-251"]'), null);
+  assert.equal(view.queryByText(/第 .* 页/), null, "accumulated view removes bottom page switcher");
+  assert.ok(view.getByRole("button", { name: "加载全部", exact: true }));
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Sentinel-2A/);
   assert.match(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Tile T48RXQ/);
   assert.doesNotMatch(view.container.querySelector('[data-scene-id="s2-item-001"]')?.textContent ?? "", /Path --|未知/);
@@ -155,15 +157,102 @@ test("load more reaches the second batch page (250/page) and select-all covers e
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 250/));
 
-  fireEvent.click(view.getByRole("button", { name: "加载更多", exact: true }));
+  fireEvent.click(view.getByRole("button", { name: "加载下一页", exact: true }));
   await waitFor(() => assert.ok(calls.some((call) => call.page === 1 && call.pageSize === 250)));
-  await waitFor(() => assert.equal(view.queryByRole("button", { name: "加载更多", exact: true }), null));
+  await waitFor(() => assert.ok(view.getByText("288 / 288 景", { exact: true })));
+  await waitFor(() => assert.equal(view.queryByRole("button", { name: "加载下一页", exact: true }), null));
+  assert.equal(view.queryByRole("button", { name: "加载全部", exact: true }), null);
+
+  assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'), "earlier page stays mounted after loading next page");
+  assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]'));
 
   fireEvent.click(view.getByRole("button", { name: "全选已加载", exact: true }));
   assert.ok(view.getByText(/^已勾选 288/));
-  fireEvent.click(view.getByRole("button", { name: "下一页", exact: true }));
-  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s2-item-251"]')));
-  assert.ok(view.getByText("第 2 / 2 页", { exact: true }));
+});
+
+test("load all appends every remaining page into the list and updates displayed/total header", async () => {
+  const manyItems = Array.from({ length: 560 }, (_, index) => storeItem(index));
+  const calls: Array<{ page: number; pageSize: number }> = [];
+  const base = createWorkbenchTestDesktopShellBridge();
+  const source: SourceDescriptor = {
+    resource_id: resourceId,
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+    filter_schema_id: "search.optical.sentinel-2.l2a.v1",
+    filter_schema_revision: 1,
+    result_cap: 600,
+    accounts: ["cdse"],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+  const sarSource: SourceDescriptor = {
+    ...source,
+    resource_id: "science.sentinel-1.standard.v1",
+    group_id: "sentinel-1",
+    display_name_zh: "Sentinel-1",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    accounts: ["earthdata"],
+  };
+  const sourceView: SourceView = {
+    resource_id: resourceId,
+    batch_id: "sentinel-2-560",
+    revision: 3,
+    item_count: manyItems.length,
+    searched_at: "2026-10-31T11:09:00Z",
+    pending_request_id: null,
+    last_error: null,
+  };
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sarSource, source],
+        sourceViews: async () => [sourceView],
+        batchPage: async (requestedBatchId, requestedRevision, page, pageSize) => {
+          if (requestedBatchId === "sentinel-1-initial") {
+            return { batch_id: requestedBatchId, revision: requestedRevision, page, page_size: pageSize, total_count: 0, items: [], rows: [] };
+          }
+          calls.push({ page, pageSize });
+          return {
+            batch_id: "sentinel-2-560",
+            revision: 3,
+            page,
+            page_size: pageSize,
+            total_count: manyItems.length,
+            items: manyItems.slice(page * pageSize, (page + 1) * pageSize),
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  window.location.hash = "#/workbench";
+  const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+
+  const sourceSelect = await waitFor(() => {
+    const el = view.getByTestId("manual-workbench").querySelector(`select:has(option[value="${resourceId}"])`);
+    assert.ok(el);
+    return el as HTMLSelectElement;
+  });
+  fireEvent.change(sourceSelect, { target: { value: resourceId } });
+  await waitFor(() => assert.ok(view.getByText("250 / 560 景", { exact: true })));
+  fireEvent.click(view.getByTestId("btn-load-all-results"));
+
+  await waitFor(() => assert.ok(view.getByText("560 / 560 景", { exact: true })));
+  assert.ok(calls.some((call) => call.page === 1 && call.pageSize === 250));
+  assert.ok(calls.some((call) => call.page === 2 && call.pageSize === 250));
+  assert.ok(view.container.querySelector('[data-scene-id="s2-item-001"]'));
+  assert.ok(view.container.querySelector('[data-scene-id="s2-item-560"]'));
+  assert.equal(view.queryByTestId("btn-load-all-results"), null);
 });
 
 test("left sidebar auto-collapses on map workbench and restores when returning to chat", async () => {

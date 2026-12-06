@@ -726,7 +726,7 @@ test("Item 14 & ARIA/NISAR polish: sumbar stats nowrap, notice break-words, resu
     />
   );
 
-  const sceneCountEl = view.getByText("1 景");
+  const sceneCountEl = view.getByText("1 / 1 景");
   const checkedCountEl = view.getByText(/已勾选 1/);
   const noticeSpan = view.getByText("Copernicus DEM GLO-30 检索完成");
   assert.ok(sceneCountEl.className.includes("whitespace-nowrap"));
@@ -1287,18 +1287,17 @@ test("quick filter scopes header checkAll, hides select-all-matching, clamps pag
   }
 
   const view = render(<StatefulSelectionHarness />);
-  // 1. Navigate to Page 2 and select Path sort (`asc`)
-  assert.ok(view.getByText("第 1 / 2 页"));
-  fireEvent.click(view.getByRole("button", { name: "下一页" }));
-  assert.ok(view.getByText("第 2 / 2 页"));
+  // 1. User-refactored paging displays accumulated count / total in header without legacy 第 1 / 2 页 local pager
+  assert.ok(view.getByText("260 / 260 景"));
+  assert.ok(view.queryByText(/第 \d+ \/ \d+ 页/) === null);
   fireEvent.click(view.getByRole("button", { name: "Path" }));
   assert.ok(view.getByRole("button", { name: "Path升序" }));
   assert.ok(view.getByTestId("select-all-matching"));
 
-  // 2. Activate orbit:desc quick filter (5 items -> shrinks Page 2 to 1 page cleanly)
+  // 2. Activate orbit:desc quick filter (5 items -> visible list shrinks cleanly, hides select-all-matching)
   fireEvent.click(view.getByTestId("result-quick-filter-orbit:desc"));
   assert.ok(view.queryByTestId("select-all-matching") === null, "filtered subset must hide unfiltered 全选全部");
-  assert.ok(view.queryByText(/第 \d+ \/ \d+ 页/) === null, "5 filtered rows clamp to 1 page");
+  assert.equal(view.container.querySelectorAll("[data-scene-id]").length, 5, "orbit:desc quick filter shrinks visible list to 5 matching rows");
   assert.equal(view.getByTestId("load-more-probe").textContent, "0", "filtered page must not trigger spurious onLoadMore");
 
   // Non-Wayback sources (SAR / KeyHole) must never display the bottom Wayback timeline bar
@@ -1471,3 +1470,85 @@ test("quick filter filters map footprints in lockstep and static JRC GSW hides t
   });
   jrcView.unmount();
 });
+
+test("Issue #2 stack grouping renders icon-only expand/collapse-all button in quick-filter bar only when multiple groups exist", async () => {
+  const twoGroupScenes: ManualWorkbenchProps["scenes"] = [
+    {
+      scene_id: "s1-g1-a",
+      file_name: "S1A_IW_SLC_G1_A.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-04-08T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 84,
+      path: 84,
+      frame: 88,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+    {
+      scene_id: "s1-g1-b",
+      file_name: "S1A_IW_SLC_G1_B.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-03-27T10:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 84,
+      path: 84,
+      frame: 88,
+      orbit_direction: "ascending",
+      file_size_remote: 1024,
+      has_url: true,
+    },
+    {
+      scene_id: "s1-g2-a",
+      file_name: "S1A_IW_SLC_G2_A.zip",
+      platform: "Sentinel-1A",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2024-04-12T22:01:32Z",
+      absolute_orbit: null,
+      relative_orbit: 142,
+      path: 142,
+      frame: 120,
+      orbit_direction: "descending",
+      file_size_remote: 2048,
+      has_url: true,
+    },
+  ];
+
+  const multiView = render(<Harness scenes={twoGroupScenes} resultTotalCount={3} />);
+  // Enable 同幅归组
+  fireEvent.click(multiView.getByTestId("toggle-sar-stack-grouping"));
+
+  const quickBar = multiView.getByTestId("result-quick-filter-bar");
+  const toggleBtn = within(quickBar).getByTestId("toggle-all-stack-groups-btn");
+  assert.ok(toggleBtn.querySelector("svg") !== null, "button must render an SVG icon");
+  assert.equal((toggleBtn.textContent ?? "").trim(), "", "button must be icon-only with no text label");
+
+  // Initially all groups are expanded -> both scenes visible; click collapses all groups
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g1-a"]') !== null);
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g2-a"]') !== null);
+  fireEvent.click(toggleBtn);
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g1-a"]') === null);
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g2-a"]') === null);
+
+  // Clicking again expands all groups back
+  fireEvent.click(toggleBtn);
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g1-a"]') !== null);
+  assert.ok(multiView.container.querySelector('[data-scene-id="s1-g2-a"]') !== null);
+  multiView.unmount();
+
+  // Single group must hide the expand/collapse-all button
+  const singleGroupView = render(<Harness scenes={[twoGroupScenes[0], twoGroupScenes[1]]} resultTotalCount={2} />);
+  fireEvent.click(singleGroupView.getByTestId("toggle-sar-stack-grouping"));
+  assert.ok(singleGroupView.queryByTestId("toggle-all-stack-groups-btn") === null);
+  singleGroupView.unmount();
+});
+
