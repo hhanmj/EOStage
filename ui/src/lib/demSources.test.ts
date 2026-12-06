@@ -136,7 +136,7 @@ test("a sub-millidegree DEM rectangle is not collapsed by display precision", ()
   assert.equal(formatDemBboxCoordinate(bbox.west), "100.000");
 });
 
-test("DEM_RESOURCE_ID_TO_CODE and DEM_CODE_TO_RESOURCE_ID stay aligned with dropdown options and formalDemIdentity (#54)", () => {
+test("DEM resource codes stay aligned with dropdown options and formal dataset identities", () => {
   assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.aw3d30-ellipsoidal.v1"], "AW3D30_ELLIPSOIDAL");
   assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.srtm-gl1-ellipsoidal.v1"], "SRTM_GL1_ELLIPSOIDAL");
   assert.equal(DEM_RESOURCE_ID_TO_CODE["dem.aster-gdem.v3"], "ASTER_GDEM_V3");
