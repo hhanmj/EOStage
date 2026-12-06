@@ -697,6 +697,8 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   const officialGear = await waitFor(() =>
     officialView.getByRole("button", { name: "设置模型 neohorse-1.5-flash-preview" })
   );
+  assert.ok(officialView.getByText("glm-5.3-flash"));
+  assert.ok(officialView.getByRole("button", { name: "设置模型 glm-5.3-flash" }));
   const freeBadge = officialView.getByTestId("model-free-badge-0");
   assert.equal(freeBadge.textContent, "Free");
   assert.ok(freeBadge.className.includes("eo-settings-badge-free"));
@@ -707,7 +709,7 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   fireEvent.click(officialView.getByRole("button", { name: "完成" }));
 });
 
-test("logged-out official settings keep free models visible beside the sign-in CTA", async () => {
+test("logged-out official settings hide paid models and keep free models beside the sign-in CTA", async () => {
   const officialLoggedOut: AgentChannelView = {
     id: "eostage-official",
     protocol: "chat_completions",
@@ -752,7 +754,9 @@ test("logged-out official settings keep free models visible beside the sign-in C
   const view = render(<ModelChannelsSettingsTab />);
   const login = await waitFor(() => view.getByTestId("official-panel-login-btn"));
   assert.ok(view.getByTestId("model-free-badge-0"));
-  assert.ok(view.getByText("paid-model"));
+  assert.ok(view.getByRole("button", { name: "设置模型 free-model" }));
+  assert.equal(view.queryByText("paid-model"), null);
+  assert.equal(view.queryByRole("button", { name: "设置模型 paid-model" }), null);
   assert.equal(view.queryByTestId("official-open-billing-btn"), null);
   fireEvent.click(login);
   assert.ok(await waitFor(() => view.getByTestId("eostage-login-modal")));

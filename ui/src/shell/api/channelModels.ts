@@ -158,11 +158,15 @@ export function groupChannelModels(channels: readonly AgentChannelView[]): Chann
   };
   const sorted = [...channels].sort((a, b) => rank(a) - rank(b));
   return sorted
-    // The official catalog is public. Keep it visible while logged out so
-    // server-marked free models can be selected and paid models can explain
-    // that sign-in is required. Custom channels still require a saved key.
+    // The official catalog is public, but logged-out guests can only use
+    // server-marked free models. Custom channels still require a saved key.
     .filter((channel) => channel.key_ready || isOfficialChannelId(channel.id))
-    .map((channel) => ({ channel, models: channelModels(channel) }));
+    .map((channel) => ({
+      channel,
+      models: isOfficialChannelId(channel.id) && !channel.key_ready
+        ? channelModels(channel).filter((model) => model.is_free === true)
+        : channelModels(channel),
+    }));
 }
 
 export function filterEnabledChannelGroups(

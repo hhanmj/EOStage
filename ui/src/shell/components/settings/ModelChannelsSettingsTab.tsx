@@ -1421,6 +1421,10 @@ export function ModelChannelsSettingsTab({
       resetAutoSaveState();
       invalidateProbe();
       const d = channelDraftFromView(channel);
+      if (isOfficialChannelId(channel.id) && !channel.key_ready) {
+        const firstFreeModel = d.models.find((model) => model.is_free === true);
+        if (firstFreeModel) d.model = firstFreeModel.id;
+      }
       const authKind = resolveChannelAuthKind(channel, channelAuthMetaMapRef.current);
       setShowApiKey(false);
       setSelectedOfficialLoggedOut(false);
@@ -2270,6 +2274,13 @@ export function ModelChannelsSettingsTab({
     [channels]
   );
   const isOfficialSelected = !isNewDraft && isOfficialChannelId(draft.id) && !selectedOfficialLoggedOut;
+  const visibleModels = useMemo(
+    () =>
+      isOfficialSelected && !draft.key_ready
+        ? draft.models.filter((model) => model.is_free === true)
+        : draft.models,
+    [draft.key_ready, draft.models, isOfficialSelected]
+  );
   const hasSelectedChannel = (isNewDraft || Boolean(activeChannelId)) && !selectedOfficialLoggedOut;
 
   const handleSelectOfficialChannel = () => {
@@ -3506,7 +3517,7 @@ export function ModelChannelsSettingsTab({
                   {/* 模型列表（统一复用 ChannelModelsEditor） */}
                   <ChannelModelsEditor
                     channelId={!isNewDraft ? draft.id : undefined}
-                    models={draft.models}
+                    models={visibleModels}
                     protocol={draft.protocol}
                     disabled={saving}
                     fetching={isOfficialSelected ? syncingOfficialModels : loadingModels}

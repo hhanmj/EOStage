@@ -28,14 +28,9 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
-test("logged-out picker selects free models, sends paid models to login, and syncs publicly", async () => {
-  let loginRequests = 0;
+test("logged-out picker hides paid models, defaults to free, and shows all models after login", async () => {
   let syncRequests = 0;
   const selections: Array<AgentModelSelection | null> = [];
-  const onLogin = () => {
-    loginRequests += 1;
-  };
-  window.addEventListener("eostage:open-eostage-login", onLogin);
   __setEOStageAccountTestAdapter({
     syncModels: async () => {
       syncRequests += 1;
@@ -43,42 +38,48 @@ test("logged-out picker selects free models, sends paid models to login, and syn
     },
   });
 
-  try {
-    const view = render(
-      <AgentModelPicker
-        channels={[officialLoggedOut]}
-        sessionId="guest-free-session"
-        ready={true}
-        onChange={(selection) => selections.push(selection)}
-      />,
-    );
+  const view = render(
+    <AgentModelPicker
+      channels={[officialLoggedOut]}
+      sessionId="guest-free-session"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
 
-    assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-model");
-    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    await waitFor(() => view.getByTestId("model-picker-models-pane"));
-    assert.ok(view.getByTestId("model-picker-free-badge-free-model"));
-    assert.equal(
-      view.getByTestId("model-picker-login-badge-paid-model").textContent,
-      "需登录"
-    );
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-model");
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-models-pane"));
+  assert.ok(view.getByTestId("model-picker-free-badge-free-model"));
+  assert.equal(view.queryByTestId("model-picker-model-paid-model"), null);
+  assert.equal(view.queryByTestId("model-picker-login-badge-paid-model"), null);
 
-    fireEvent.click(view.getByTestId("model-picker-model-paid-model"));
-    await waitFor(() => assert.equal(loginRequests, 1));
-    assert.equal(selections.length, 0);
-    assert.equal(view.queryByTestId("model-picker-models-pane"), null);
+  fireEvent.click(view.getByTestId("model-picker-model-free-model"));
+  await waitFor(() => assert.deepEqual(selections, [{
+    channel_id: "eostage-official",
+    model_id: "free-model",
+  }]));
 
-    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-model-free-model")));
-    await waitFor(() => assert.deepEqual(selections, [{
-      channel_id: "eostage-official",
-      model_id: "free-model",
-    }]));
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  fireEvent.click(await waitFor(() => view.getByTestId("model-picker-sync-official-btn")));
+  await waitFor(() => assert.equal(syncRequests, 1));
+  assert.ok(await waitFor(() => view.getByTestId("model-picker-sync-status")));
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
 
-    fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
-    fireEvent.click(await waitFor(() => view.getByTestId("model-picker-sync-official-btn")));
-    await waitFor(() => assert.equal(syncRequests, 1));
-    assert.ok(await waitFor(() => view.getByTestId("model-picker-sync-status")));
-  } finally {
-    window.removeEventListener("eostage:open-eostage-login", onLogin);
-  }
+  view.rerender(
+    <AgentModelPicker
+      channels={[{ ...officialLoggedOut, key_ready: true }]}
+      sessionId="guest-free-session"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+  fireEvent.click(view.getByTestId("agent-model-picker-trigger"));
+  await waitFor(() => view.getByTestId("model-picker-model-paid-model"));
+  assert.ok(view.getByTestId("model-picker-model-free-model"));
+  fireEvent.click(view.getByTestId("model-picker-model-paid-model"));
+  await waitFor(() => assert.deepEqual(selections, [
+    { channel_id: "eostage-official", model_id: "free-model" },
+    { channel_id: "eostage-official", model_id: "paid-model" },
+  ]));
 });

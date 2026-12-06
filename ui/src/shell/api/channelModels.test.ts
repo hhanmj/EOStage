@@ -95,7 +95,7 @@ test("picker groups only ready channels and resolves exact models and levels", (
   );
 });
 
-test("logged-out official free models are selectable while paid models require login", () => {
+test("logged-out official groups hide paid models and select free models by default", () => {
   const official: AgentChannelView = {
     id: "eostage-official",
     protocol: "chat_completions",
@@ -111,6 +111,9 @@ test("logged-out official free models are selectable while paid models require l
   assert.deepEqual(groupChannelModels([official]).map((group) => group.channel.id), [
     "eostage-official",
   ]);
+  assert.deepEqual(groupChannelModels([official])[0].models.map((model) => model.id), [
+    "free-model",
+  ]);
   assert.deepEqual(buildModelSelection([official], "eostage-official", "free-model"), {
     channel_id: "eostage-official",
     model_id: "free-model",
@@ -118,6 +121,16 @@ test("logged-out official free models are selectable while paid models require l
   assert.equal(buildModelSelection([official], "eostage-official", "paid-model"), null);
   assert.equal(resolveActiveModelMeta([official], null).model?.id, "free-model");
   assert.equal(resolveActiveModelMeta([official], null).isFree, true);
+
+  const loggedIn = { ...official, key_ready: true };
+  assert.deepEqual(groupChannelModels([loggedIn])[0].models.map((model) => model.id), [
+    "paid-model",
+    "free-model",
+  ]);
+  assert.deepEqual(buildModelSelection([loggedIn], "eostage-official", "paid-model"), {
+    channel_id: "eostage-official",
+    model_id: "paid-model",
+  });
 });
 
 test("normalization trims ids, keeps default selectable, and forces off to null", () => {

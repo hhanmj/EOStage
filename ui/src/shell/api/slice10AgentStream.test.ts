@@ -380,6 +380,7 @@ test("W4 Slice 10 Subtask 2: Agent Stream Logic Suite", async (t) => {
       is_default: true,
     };
     assert.equal(channelReadinessFromViews([officialFree]).ready, true);
+    assert.equal(channelReadinessFromViews([{ ...officialFree, key_ready: true }]).ready, true);
     assert.equal(
       channelReadinessFromViews([{ ...officialFree, models: [{ id: "paid-model", is_free: false }] }])
         .ready,

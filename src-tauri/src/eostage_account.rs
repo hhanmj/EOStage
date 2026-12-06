@@ -449,6 +449,20 @@ pub(crate) fn clear_local_official_account_state_with(data_root: &Path, keys: &i
     let _ = keys.delete_key(OFFICIAL_CHANNEL_ID);
     let _ = keys.delete_key(LEGACY_OFFICIAL_CHANNEL_ID);
     let _ = std::fs::remove_file(cache_path(data_root));
+
+    let store = ChannelStore::new(data_root.join("agent"));
+    if let Ok(Some(mut channel)) = store.saved(OFFICIAL_CHANNEL_ID) {
+        if let Some(free_model) = channel
+            .models
+            .iter()
+            .find(|model| model.is_free == Some(true))
+        {
+            if channel.model != free_model.id {
+                channel.model = free_model.id.clone();
+                let _ = store.save(channel, None, keys);
+            }
+        }
+    }
 }
 
 pub(crate) fn clear_local_official_account_state(data_root: &Path) {
@@ -707,12 +721,23 @@ fn upsert_official_channel_with_keys(
         .map(|c| merge_official_models(&c.models, remote_models))
         .unwrap_or_else(|| merge_official_models(&[], remote_models));
 
-    let default_model = existing
+    let existing_model = existing
         .as_ref()
         .map(|c| c.model.trim().to_owned())
-        .filter(|m| !m.is_empty() && merged_models.iter().any(|x| x.id == *m))
-        .or_else(|| merged_models.first().map(|m| m.id.clone()))
-        .unwrap_or_else(|| "glm-5.3-flash".to_owned());
+        .filter(|m| !m.is_empty() && merged_models.iter().any(|x| x.id == *m));
+    let default_model = if new_session_token.is_none() {
+        merged_models
+            .iter()
+            .find(|model| model.is_free == Some(true))
+            .map(|model| model.id.clone())
+            .or(existing_model)
+            .or_else(|| merged_models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+    } else {
+        existing_model
+            .or_else(|| merged_models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+    };
 
     let channel = ChannelConfig {
         id: OFFICIAL_CHANNEL_ID.to_owned(),
@@ -1132,7 +1157,7 @@ where
         .and_then(Value::as_array)
         .cloned()
         .ok_or_else(|| "官方模型目录格式异常".to_owned())?;
-    upsert_official_channel_with_keys(data_root, &remote_models, None, keys)?;
+    upsert_official_channel_with_keys(data_root, &remote_models, token, keys)?;
     refresh_views()
 }
 
@@ -1574,7 +1599,7 @@ mod tests {
 
         let (origin, handle, request) = spawn_http_once(
             "200 OK",
-            r#"{"ok":true,"models":[{"id":"free-model","is_free":true},{"id":"paid-model","is_free":false}]}"#,
+            r#"{"ok":true,"models":[{"id":"paid-model","is_free":false},{"id":"free-model","is_free":true}]}"#,
         );
         let views =
             sync_official_models_with(&tmp, None, &origin, &client, &keys, || Ok(vec![])).unwrap();
@@ -1587,9 +1612,11 @@ mod tests {
 
         let store = ChannelStore::new(tmp.join("agent"));
         let saved = store.saved(OFFICIAL_CHANNEL_ID).unwrap().unwrap();
-        assert_eq!(saved.models[0].id, "free-model");
-        assert_eq!(saved.models[0].is_free, Some(true));
-        assert_eq!(saved.models[1].is_free, Some(false));
+        assert_eq!(saved.model, "free-model");
+        assert_eq!(saved.models[0].id, "paid-model");
+        assert_eq!(saved.models[0].is_free, Some(false));
+        assert_eq!(saved.models[1].id, "free-model");
+        assert_eq!(saved.models[1].is_free, Some(true));
         assert!(!keys.has_key(OFFICIAL_CHANNEL_ID).unwrap());
 
         // Seed cached account + official session for the HTTP 401 check
@@ -1685,12 +1712,20 @@ mod tests {
             .saved(OFFICIAL_CHANNEL_ID)
             .unwrap()
             .unwrap();
+        assert_eq!(before.model, "free-model");
+
+        let mut signed_in_with_paid_default = before.clone();
+        signed_in_with_paid_default.model = "paid-model".to_owned();
+        ChannelStore::new(tmp.join("agent"))
+            .save(signed_in_with_paid_default, None, &keys)
+            .unwrap();
 
         clear_local_official_account_state_with(&tmp, &keys);
 
         let store = ChannelStore::new(tmp.join("agent"));
         let after = store.saved(OFFICIAL_CHANNEL_ID).unwrap().unwrap();
-        assert_eq!(after, before);
+        assert_eq!(after.models, before.models);
+        assert_eq!(after.model, "free-model");
         assert_eq!(
             store.default_id().unwrap().as_deref(),
             Some(OFFICIAL_CHANNEL_ID)

@@ -28,7 +28,6 @@ import {
   channelHasUsableModel,
   filterEnabledChannelGroups,
   isOfficialChannelId,
-  isOfficialGuestFreeModel,
   modelSelectionLabel,
   parseStoredModelSelection,
   resolveActiveModelMeta,
@@ -50,13 +49,6 @@ import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
 const STORAGE_KEY = "eostage.agent.modelSelection";
 const GLOBAL_SESSION = "__global__";
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
-const EOSTAGE_LOGIN_EVENT = "eostage:open-eostage-login";
-
-function requestEOStageLogin(): void {
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new window.CustomEvent(EOSTAGE_LOGIN_EVENT));
-  }
-}
 
 const sessionSelections: Record<string, AgentModelSelection | null> = {};
 
@@ -866,16 +858,7 @@ export function AgentModelPicker({
                       model.id,
                       preservedLevel
                     );
-                    const requiresLogin =
-                      isOfficialChannelId(activeGroup.channel.id) &&
-                      !activeGroup.channel.key_ready &&
-                      !isOfficialGuestFreeModel(activeGroup.channel, model);
                     const activateModel = () => {
-                      if (requiresLogin) {
-                        setOpen(false);
-                        requestEOStageLogin();
-                        return;
-                      }
                       choose(modelSelection, true);
                     };
                     const modelDisplayName = model.id;
@@ -907,15 +890,6 @@ export function AgentModelPicker({
                             className="eo-settings-badge eo-settings-badge-free shrink-0"
                           >
                             Free
-                          </span>
-                        )}
-                        {requiresLogin && (
-                          <span
-                            data-testid={`model-picker-login-badge-${model.id}`}
-                            title={t("agent.modelPicker.loginRequiredBadge")}
-                            className="eo-settings-badge shrink-0"
-                          >
-                            {t("agent.modelPicker.loginRequiredBadge")}
                           </span>
                         )}
                         {modelActive && (
