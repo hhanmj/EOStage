@@ -47,6 +47,57 @@ test("groupScenesByStack groups SAR Path-Frame and optical MGRS scenes consisten
   const insertionOrder = groupScenesByStack(scenes, { sortByStackSize: false });
   assert.equal(insertionOrder.length, 2);
   assert.equal(insertionOrder[0].items.length, 2);
+  assert.equal(bySize[0].confirmed, true);
+});
+
+test("groupScenesByStack refuses Lxxx/BBOX pseudo-stacking and keeps unconfirmed SAR scenes separate", () => {
+  const scenes: SceneRow[] = [
+    makeScene({
+      scene_id: "nisar-unconfirmed-1",
+      file_name: "NISAR_L1_1.h5",
+      dataset: "nisar_gslc",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 84,
+      frame: null,
+      footprint_bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9, crs: "EPSG:4326" },
+    }),
+    makeScene({
+      scene_id: "nisar-unconfirmed-2",
+      file_name: "NISAR_L1_2.h5",
+      dataset: "nisar_gslc",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 84,
+      frame: null,
+      footprint_bbox: { west: 117.12, south: 31.71, east: 117.31, north: 31.89, crs: "EPSG:4326" },
+    }),
+    makeScene({
+      scene_id: "s1-burst-1",
+      file_name: "S1A_SLC_BURST_1.tiff",
+      dataset: "sentinel1_burst",
+      orbit_direction: "DESCENDING",
+      relative_orbit: 11,
+      native_metadata: { properties: { full_burst_id: "011_021345_IW2" } },
+    }),
+    makeScene({
+      scene_id: "s1-burst-2",
+      file_name: "S1B_SLC_BURST_2.tiff",
+      dataset: "sentinel1_burst",
+      orbit_direction: "DESCENDING",
+      relative_orbit: 11,
+      native_metadata: { properties: { fullBurstID: "011_021345_IW2" } },
+    }),
+  ];
+
+  const groups = groupScenesByStack(scenes, { sortByStackSize: true });
+  assert.equal(groups.length, 3);
+  assert.equal(groups[0].confirmed, true);
+  assert.equal(groups[0].items.length, 2);
+  assert.equal(groups[1].confirmed, false);
+  assert.equal(groups[1].items.length, 1);
+  assert.equal(groups[1].key, "unconfirmed:nisar-unconfirmed-1");
+  assert.equal(groups[2].confirmed, false);
+  assert.equal(groups[2].items.length, 1);
+  assert.equal(groups[2].key, "unconfirmed:nisar-unconfirmed-2");
 });
 
 test("resultListLogic supports mixed multi-source sorting with missing values anchored last", () => {

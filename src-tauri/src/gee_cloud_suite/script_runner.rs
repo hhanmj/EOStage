@@ -971,7 +971,9 @@ fn find_host_python3() -> Result<PathBuf, String> {
     }
 
     for cand in candidates {
-        let ok = Command::new(&cand)
+        let mut probe_cmd = Command::new(&cand);
+        insar_gis::apply_no_window(&mut probe_cmd);
+        let ok = probe_cmd
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -999,7 +1001,9 @@ pub fn ensure_gee_python_env(
     let base_py = find_host_python3()?;
     if !py.is_file() {
         fs::create_dir_all(app_data_dir).map_err(|e| format!("GEE_VENV_DIR_FAILED: {e}"))?;
-        let status = Command::new(&base_py)
+        let mut venv_cmd = Command::new(&base_py);
+        insar_gis::apply_no_window(&mut venv_cmd);
+        let status = venv_cmd
             .arg("-m")
             .arg("venv")
             .arg(&venv_dir)
@@ -1011,6 +1015,7 @@ pub fn ensure_gee_python_env(
     }
 
     let mut pip_cmd = Command::new(&py);
+    insar_gis::apply_no_window(&mut pip_cmd);
     pip_cmd.args([
         "-m",
         "pip",
@@ -1177,6 +1182,7 @@ if __name__ == "__main__":
 
     // 4. Spawn isolated child process with env_clear()
     let mut cmd = Command::new(&py);
+    insar_gis::apply_no_window(&mut cmd);
     cmd.env_clear();
     cmd.current_dir(&work_dir);
     cmd.arg(&runner_script_path);

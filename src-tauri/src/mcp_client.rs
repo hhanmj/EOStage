@@ -285,7 +285,9 @@ impl StdioSession {
         let Some((program, args)) = parts.split_first() else {
             return Err("MCP_STDIO_EMPTY_COMMAND".to_owned());
         };
-        let mut child = Command::new(program)
+        let mut cmd = Command::new(program);
+        insar_gis::apply_no_window(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

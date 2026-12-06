@@ -463,7 +463,7 @@ export function AdminRegionSearch({
                 type="button"
                 data-testid="aoi-merge-apply-btn"
                 onClick={() => void handleApplyMergedRegions()}
-                className="rounded-[6px] bg-sp-accent-fill px-2 py-0.5 text-xs font-semibold text-white hover:opacity-90 cursor-pointer"
+                className="rounded-[6px] bg-sp-accent-fill px-2 py-0.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 cursor-pointer"
               >
                 {t("mapWorkbench.admin.mergeApplyBtn")}
               </button>

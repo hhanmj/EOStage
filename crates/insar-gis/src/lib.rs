@@ -55,7 +55,7 @@ pub use stream_ops::{
 pub use vector_ops::VectorProcessRequest;
 
 pub use runtime::{
-    measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
+    apply_no_window, measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
     RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
 };
 pub use vector::import_vector;

@@ -12,6 +12,7 @@ import type {
 } from "../shell/api/types.ts";
 import type {
   AgentSessionSummary,
+  AgentSessionAttachmentData,
   AgentSessionTruncateResult,
   AgentWorkspace,
   AgentSessionExport,
@@ -4857,6 +4858,11 @@ export function createTauriDesktopShellBridge(
         dependencies.invoke("agent_send", { sessionId, text, context: context ?? null }) as Promise<string>,
       streamPoll: (sessionId: string, cursor: number) =>
         dependencies.invoke("agent_stream_poll", { sessionId, cursor }) as Promise<AgentStreamPage>,
+      readSessionAttachment: (sessionId: string, attachmentId: string) =>
+        dependencies.invoke("agent_read_session_attachment", {
+          sessionId,
+          attachmentId,
+        }) as Promise<AgentSessionAttachmentData>,
       planApprove: (planId: string, snapshot: unknown, outputDir?: string | null) =>
         dependencies.invoke("agent_plan_approve", { planId, snapshot, outputDir: outputDir ?? null }) as Promise<void>,
       planReject: (planId: string) =>

@@ -300,7 +300,7 @@ export function DesktopAssistantWidget({
                     className={cn(
                       "absolute right-1 flex h-6 w-6 items-center justify-center rounded-sm transition-colors duration-fast ease-sp cursor-pointer",
                       inputText.trim()
-                        ? "bg-sp-accent-fill text-white hover:opacity-90"
+                        ? "bg-sp-accent-fill text-sp-accent-ink hover:opacity-90"
                         : "bg-sp-surface-muted text-sp-text-disabled cursor-not-allowed"
                     )}
                   >

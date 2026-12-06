@@ -13,6 +13,8 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Download,
   ExternalLink,
   FolderOpen,
@@ -472,6 +474,30 @@ export function AgentUnifiedResultsDeck({
               <span>{t("mapWorkbench.results.groupByFrame")}</span>
             </button>
           )}
+          {stackGrouped && hasStackableScenes && sortedGroups.length > 1 && (() => {
+            const allCollapsed = sortedGroups.every((g) => collapsedStackKeys.has(g.key));
+            const title = allCollapsed ? "全部展开" : "全部收起";
+            return (
+              <button
+                type="button"
+                data-testid="agent-toggle-all-stack-groups-btn"
+                onClick={() =>
+                  setCollapsedStackKeys(
+                    allCollapsed ? new Set() : new Set(sortedGroups.map((g) => g.key))
+                  )
+                }
+                title={title}
+                aria-label={title}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
+              >
+                {allCollapsed ? (
+                  <ChevronsUpDown className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ChevronsDownUp className="h-3.5 w-3.5 shrink-0" />
+                )}
+              </button>
+            );
+          })()}
 
           <div className="hidden sm:inline-flex items-center gap-0.5 pl-1 border-l border-sp-line">
             {availableSortKeys.map((item) => {
@@ -508,7 +534,7 @@ export function AgentUnifiedResultsDeck({
               data-testid="btn-agent-batch-download"
               onClick={onDownloadChecked}
               disabled={downloadBusy}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-sp-sm bg-sp-accent-fill text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink hover:opacity-90 disabled:opacity-50 cursor-pointer transition-colors"
             >
               <Download className="h-3 w-3" />
               <span>{t("agent.workbench.batchDownload")}</span>
@@ -683,7 +709,9 @@ export function AgentUnifiedResultsDeck({
                     )}
                     <span className="truncate">{group.label}</span>
                     <span className="shrink-0 rounded-full bg-sp-hover px-2 py-0.5 text-xs font-medium text-sp-text-secondary tabular-nums">
-                      {t("mapWorkbench.results.frameGroupCount", { count: group.items.length })}
+                      {group.confirmed
+                        ? t("mapWorkbench.results.frameGroupCount", { count: group.items.length })
+                        : "未确认同幅"}
                     </span>
                   </button>
                   {onToggleCheckScene && (

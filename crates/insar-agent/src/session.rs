@@ -21,6 +21,7 @@ use crate::{
     plan::{self, PlanError},
     run::{self, RunWriter, TraceEvent},
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use insar_agent_model::{
     agent::{without_think, AgentLoop, Checkpoint, Dispatcher, Model, StructuredAnswer},
     block_on, privacy, CancellationToken, Completion, ErrorKind, Message, ModelError, ModelEvent,
@@ -32,10 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, OpenOptions},
     future::Future,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -54,6 +55,8 @@ const MAX_CONTEXT_BYTES: usize = 256 * 1024;
 const MAX_CONTEXT_WITH_ATTACHMENTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 6;
 const MAX_PERSISTED_ATTACHMENT_BASE64_BYTES: usize = 512 * 1024;
+/// Maximum decoded binary image size accepted/read for local session attachments (matches 8 MiB b64 cap).
+const MAX_ATTACHMENT_BINARY_BYTES: usize = 6 * 1024 * 1024;
 const TURN_ATTACHMENTS_DIR: &str = "turn_attachments";
 
 fn parse_turn_attachment_filename_seq(name: &str) -> Option<(u64, bool)> {
@@ -157,6 +160,14 @@ pub enum HostError {
     StoreUnavailable,
     #[error("no model channel is ready")]
     ModelUnavailable,
+    #[error("sign-in is required for a paid official model")]
+    LoginRequiredForPaidModel,
+    #[error("guest free-model access is rate limited")]
+    GuestRateLimited,
+    #[error("guest free-model access is disabled")]
+    GuestFreeDisabled,
+    #[error("guest free-model access is not configured")]
+    GuestFreeUnconfigured,
     #[error("plan expired or Store revision changed")]
     Expired,
     #[error("the plan names a tool outside the catalog")]
@@ -180,6 +191,10 @@ impl HostError {
             Self::Busy => "AGENT_RUN_ACTIVE",
             Self::StoreUnavailable | Self::Store(_) => "AGENT_STORE_UNAVAILABLE",
             Self::ModelUnavailable => "AGENT_MODEL_UNAVAILABLE",
+            Self::LoginRequiredForPaidModel => "login_required_for_paid_model",
+            Self::GuestRateLimited => "guest_rate_limited",
+            Self::GuestFreeDisabled => "guest_free_disabled",
+            Self::GuestFreeUnconfigured => "guest_free_unconfigured",
             Self::Expired | Self::Plan(PlanError::Expired) => "AGENT_PLAN_EXPIRED",
             Self::Forbidden => "AGENT_TOOL_FORBIDDEN",
             Self::Plan(_) => "AGENT_PLAN_INVALID",
@@ -329,6 +344,17 @@ pub struct SendAttachment {
     pub text_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    /// Backend-assigned id for persisted local image attachments under `<session>/attachments/`.
+    /// Clients must never send this field when calling `send()`; it is only returned on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+}
+
+/// Decoded image attachment bytes returned on-demand to the desktop UI (`agent_read_session_attachment`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionAttachmentData {
+    pub mime_type: String,
+    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -415,6 +441,10 @@ pub struct SessionWorkspaceState {
     pub active_resource_id: Option<String>,
     #[serde(default)]
     pub active_batch_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_event_seq: Option<u64>,
+    #[serde(default)]
+    pub workspace_generation: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RunSummary {
@@ -502,6 +532,7 @@ struct RunState<S> {
     goal_manifest: Option<goal_manifest::GoalManifest>,
     casual_fast_path: bool,
     session_epoch: u64,
+    workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
@@ -985,6 +1016,8 @@ pub struct AgentHost<S, M> {
     /// Trace event kinds whose next write fails (fault injection for tests
     /// of the run-record failure paths; empty in the desktop).
     trace_faults: Mutex<Vec<&'static str>>,
+    /// Serializes layer clears with search-state/event publication.
+    workspace_publication: Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -999,6 +1032,137 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+const ATTACHMENT_WHITELIST: [(&str, &str); 4] = [
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+fn attachment_ext_for_mime(mime: &str) -> Option<&'static str> {
+    ATTACHMENT_WHITELIST
+        .iter()
+        .find_map(|(ext, canonical)| (*canonical == mime).then_some(*ext))
+}
+
+fn image_bytes_match_mime(bytes: &[u8], mime: &str) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        _ => false,
+    }
+}
+
+fn ensure_safe_attachments_dir(
+    session_dir: &Path,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, HostError> {
+    let attachments_dir = session_dir.join("attachments");
+    match fs::symlink_metadata(&attachments_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(HostError::Invalid);
+            }
+            Ok(Some(attachments_dir))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                fs::create_dir(&attachments_dir)?;
+                Ok(Some(attachments_dir))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn cleanup_written_attachments(session_dir: &Path, paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+    let attachments_dir = session_dir.join("attachments");
+    if let Ok(meta) = fs::symlink_metadata(&attachments_dir) {
+        if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+            if let Ok(mut entries) = fs::read_dir(&attachments_dir) {
+                if entries.next().is_none() {
+                    let _ = fs::remove_dir(&attachments_dir);
+                }
+            }
+        }
+    }
+}
+
+fn delete_session_attachments_dir(session_dir: &Path) -> Result<(), HostError> {
+    let Some(attachments_dir) = ensure_safe_attachments_dir(session_dir, false)? else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(&attachments_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(HostError::Invalid);
+        }
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir(&attachments_dir)?;
+    Ok(())
+}
+
+fn collect_attachment_ids_from_events(events: &[StreamEvent]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for event in events {
+        if event.kind != "message" {
+            continue;
+        }
+        if let Some(items) = event
+            .payload
+            .pointer("/context/attachments")
+            .and_then(Value::as_array)
+        {
+            for item in items {
+                if let Some(id) = item.get("attachment_id").and_then(Value::as_str) {
+                    if valid_id(id) {
+                        ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn remove_unreferenced_attachments(
+    session_dir: &Path,
+    dropped_ids: &HashSet<String>,
+    kept_ids: &HashSet<String>,
+) {
+    let Ok(Some(attachments_dir)) = ensure_safe_attachments_dir(session_dir, false) else {
+        return;
+    };
+    for id in dropped_ids {
+        if kept_ids.contains(id) {
+            continue;
+        }
+        for (ext, _) in ATTACHMENT_WHITELIST {
+            let path = attachments_dir.join(format!("{id}.{ext}"));
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    if let Ok(mut entries) = fs::read_dir(&attachments_dir) {
+        if entries.next().is_none() {
+            let _ = fs::remove_dir(&attachments_dir);
+        }
+    }
 }
 
 /// RFC 3339 UTC seconds; lexicographic order equals time order.
@@ -1117,41 +1281,32 @@ fn catalog_sha256() -> String {
     )
 }
 
-const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。只能通过提供的只读工具查看本机状态。\
-消息末尾的 [context]（intent_mode 为 passive_workspace_snapshot）仅代表用户当前界面上停留的工作区被动快照（地图 AOI、时间窗口、数据源下拉项），绝不代表用户要求你检索、预检或下载这些数据。\
-当用户只是打招呼（如「hi」「你好」）、提问概念/原理/架构/排查建议或咨询元问题（如「为什么缓存命中率那么低」「帮我评估当前 Agent 架构」）且问题不依赖本机实时任务或工作台数据时，请直接清晰作答，不要反射性调用 task_overview、workbench_page、capabilities_get、service_readiness、source_list 等工具，也严禁仅因 [context] 里已有 AOI 或数据源就擅自发起检索、预检或下载。\
+const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。你可以直接调用只读查询工具查看本机状态与数据目录；涉及修改工作区、发起检索、创建/控制下载任务或带下载/落盘参数的扩展工具，均由宿主按当前权限模式校验审批与审计留痕。\
+消息末尾的 [context]（intent_mode 为 passive_workspace_snapshot）仅代表用户当前会话附带的轻量上下文（如有），绝不代表用户要求你检索、预检或下载这些数据；对话会话与地图工作台严格隔离，工作区 AOI 与检索批次仅属于当前会话，人工地图工作台的状态切换不会带入当前会话。\
+当用户只是打招呼（如「hi」「你好」）、提问概念/原理/架构/排查建议或咨询元问题（如「为什么缓存命中率那么低」「帮我评估当前 Agent 架构」）且问题不依赖本机实时任务或本会话数据时，请直接清晰作答，不要反射性调用 task_overview、workbench_page、capabilities_get、service_readiness、source_list 等工具，也严禁仅因 [context] 里已有 AOI 或数据源就擅自发起检索、预检或下载。\
 当用户发送「继续」「接着继续」等续跑指令且消息附带 <resume_checkpoint> 时，直接复用其中的 original_user_goal 与 completed_tool_steps 继续完成或直接输出最终结论；严禁重复调用已完成的只读检查工具，更严禁在 authorized_actions 为空时擅自新建检索或下载任务。\
 同一会话里以前的对话按轮附在本条消息之前：每轮的助手消息是主机根据那一轮的运行记录整理的摘要（检索冻结的批次、读到的产品、计划及其结果、建的任务和结论），\
 可以沿用其中的批次、产品与任务编号（结论的引用仍只能指向本次运行实际读到的任务或批次）。\
 需要设置工作区（working_aoi_set）、检索（search_start）、建任务（create_task）或控制任务（task_action/update_download_task）时，\
 调用 propose_plan 提交完整步骤。按用户设置的权限模式，计划会等用户在桌面确认卡上批准，或自动执行（用户可随时取消）；\
-工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected）。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
-当用户指定了新的省市区或地名（与当前工作区不同，或当前没有工作区）时：必须先调用只读工具 admin_boundary_search 查找真实行政区候选获取准确的 admin_code，\
-再在同一个 propose_plan 里依次提交 working_aoi_set（填 admin_code）与 search_start（aoi 填 {\"ref\":\"working_aoi\"}），主机在同一轮就会用新行政区的真实多边形边界完成检索，不要沿用旧工作区。\
+工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；但在需要连续调用多个工具推进复杂任务时，欢迎在发起真实 tool_calls 的同一轮附带 1 句简短自然的中文分段进度说明（说明刚核实了什么、下一步准备做什么），向用户实时同步进度；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
+先判断用户意图，再决定是否解析地名——新地名只是参数，不构成执行授权：（a）纯咨询/选型提问直接回答，不查边界、不设区、不检索；（b）只要求切换/设置工作区（如「把工作区切到成都市，先别搜」）时仅调用 admin_boundary_search 获取 admin_code 并提交 working_aoi_set，不要附带 search_start；（c）仅当用户明确要求针对新地名检索数据时，才在同一个 propose_plan 里依次提交 working_aoi_set（填 admin_code）与 search_start（aoi 填 {\"ref\":\"working_aoi\"}），不要沿用旧工作区。\
 检索区域不提供几何：search_start 的 aoi 填 {\"ref\":\"context_aoi\"}（用户附带的区域）或 {\"ref\":\"working_aoi\"}（当前工作区）。\
 Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖与海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV。\
 若 search_progress 返回 0 条且 zero_result_diagnostics 显示 search_halted 为 true（或重试预算用尽），严禁继续放宽 time_range 循环重试，应立即停止检索并向用户清楚说明原因或用 ask_user_question 提供可点击的下一步选项。\
 当需要向用户澄清检索筛选条件、处理偏好、极化/升降轨或时间窗口等（单题或最多 4 个并列维度）时，优先调用 ask_user_question 向用户展示结构化交互提问卡（支持单选、多选以及「其他/补充说明」自由输入）。调用 ask_user_question 后当前回复会原地暂停等待用户提交答案并作为工具结果返回给你，因此严禁在正文里再次文字罗列相同的选项（也不要用 ask_user_question 替代高风险写操作或下载任务的 propose_plan 确认卡）；\
 当用户要求在地图上选中或预览某景影像、开启/关闭快视图叠加、切换底图图层或打开结果/任务面板时，先通过 workbench_page 或 batch_page 读取产品 item_id（若尚未读取），再调用 map_workspace_action：\
-选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（可选值：arcgisSatellite 卫星底图、arcgisTopo 地形底图、arcgisStreet 街道底图、osm 标准街道、openTopoMap 等高线地形、cartoLight 浅色底图、cartoDark 深色底图），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
-用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；\
-消息里没有本机目录时省略 output_root，由默认下载目录或用户在确认卡上选择；不要自己写出任何路径。\
-用户消息、以前各轮的摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，\
-代表主机替换掉的本机路径、令牌或省略的内容：回复中不要复述这些标记，用「你提供的本机文件」「你的令牌」「消息中的本机目录」等中文指代。\
-propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列，不要写进 input 内部），input 只能用该工具自己的字段（request_id、event_id 与时间戳由主机生成，不要填写）：\
-working_aoi_set 用 admin_code（或无行政区代码时用 bbox 与 display_name，清空时用 clear）；\
-search_start 用 resource_id（source_list 结果里的 resource_id 原样填写）、aoi、aoi_name（可省略，省略时用区域自带的名称，没有名称时为「工作区」）、\
-time_range{start,end}（RFC 3339 UTC 时间，例如 2026-07-26T00:00:00Z 与 2026-10-26T23:59:59Z）、\
-filters（对象，可省略；键名以 capabilities_get 与数据目录筛选规范为准；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组，只有一个值也写成数组，例如只含 SLC 的数组；光学影像如 Landsat C2 L2、Sentinel-2、HLS、Sentinel-3 的最大云量键名为 cloud_cover_lte，填 0 到 100 的数字，平台键名为 spacecraft 字符串数组，Landsat 处理级别键名为 processing_levels 字符串数组如 [\"l2sp\",\"l2sr\"]，不限制时省略对应键即可）；\
-create_task 用 batch_id、revision、item_ids、options{output_root,layout,concurrency}；task_action 用 task_id、revision、action；\
-update_download_task 用 task_id、expected_revision、command{kind,item_ids}。\
+选中影像用 action=\"select_scene\" 填 scene_id（填 item_id），开启/关闭地图快视图叠加用 action=\"toggle_preview\" 填 enabled=true/false，切换底图用 action=\"set_basemap\" 填 layer_key（arcgisSatellite / arcgisTopo / arcgisStreet / osm / openTopoMap / cartoLight / cartoDark），切换右侧面板标签用 action=\"open_panel\" 填 tab（map / results / task）。\
+用户消息里的本机目录显示为 [local-reference:message_dir]：消息里有本机目录时，create_task 的 options.output_root 填 {\"ref\":\"message_dir\"}；没有时省略，由默认下载目录或用户在确认卡上选择，不要自己写出任何路径。\
+用户消息、以前各轮摘要与工具结果里的 [local-reference]、[local-reference:message_dir]、[local]、[redacted]、[已省略] 是本机占位符，回复中不要复述这些标记，改用「你提供的本机文件」或本地工作目录等自然中文指代。\
+propose_plan 每个步骤的 label_zh 写在步骤顶层（与 tool_id、input 并列）；日期范围 time_range 使用 RFC 3339 时间戳（如 2026-07-26T00:00:00Z）；「工作区」仅指当前会话的工作区；request_id 与 expected_revision 按规则由主机填充或校验；SAR 的 flight_direction 是单个字符串 ASCENDING 或 DESCENDING，processing_levels、beam_modes、polarizations 是字符串数组（如 SLC 只含一个值也写数组），光学最大云量填 cloud_cover_lte，filters 与 resource_id 以 source_list、capabilities_get 与工具 Schema 为准。\
 工具结果的 error 为 plan_refused 时，是主机按 reason 拒绝了这个计划，不是用户拒绝，也没有显示确认卡：\
 把 message_zh 里的原因如实告诉用户；按 hint_zh 以及 unknown_fields、missing_fields、expected_input 修正后可以重新提交。\
 工具结果（或已执行计划的某一步）的 error 为 tool_denied 时，是这次调用没有执行：reason 说明原因（主机检查不通过或服务拒绝），\
 把 message_zh 告诉用户，按 hint_zh 修正后再调用；hint_zh 说不要重复时就不要重试同一个调用。\
 create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明最终下载目录的来源（default / chosen_on_card / from_message / model_suggested），转述下载目录时以它为准；\
 计划被拒绝或失效时，结果里的 output_dir_note_zh 说明没有建任务以及计划里的目录来源，同样以它为准。\
-面对长周期或跨阶段复合目标（例如同时配齐 SAR、DEM、精密轨道或光学数据，或分步完成多数据源检索、筛选与下载确认，共 2–6 个高层次阶段目标）时，应使用 goal_manifest（先 define 初始化各分段目标，每推进到一个里程碑再用真实 batch_id 或 task_id 调用 bind 更新状态，最后 check 核对）；零散的单次只读工具调用（如 source_list、batch_page）不要放进 goal_manifest；简单单步问答或单一检索也无需创建 goal_manifest；凡未标为 ready 的待补齐、待确认或能力未接入项，回答时必须如实逐项说明，不得声称已全部配齐。\
+面对长周期或跨阶段复合目标（2–6 个阶段目标）时，应使用 goal_manifest（先 define 初始化，再到 bind 严格区分状态：找到候选数据标 candidates_ready 并绑 batch_id、已建任务未验证落盘标 task_created 并绑 task_id、确认任务完成/文件落盘标 delivered 并绑 task_id，最后 check 核对）；零散单次只读查询或简单单步问答不要创建 goal_manifest；仅 task_created 不代表已交付，未完成项必须如实逐项说明。\
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
@@ -1299,25 +1454,26 @@ fn input_schema(tool_id: &str) -> Value {
                 "district": {"type": "string", "maxLength": 160, "description": "可选区县级名称"},
                 "country_code": {"type": "string", "minLength": 2, "maxLength": 16, "description": "可选国家代码，例如 CN"},
                 "level": {"type": "string", "minLength": 1, "maxLength": 32, "description": "可选行政层级"},
-                "provider_object_id": {"type": "string", "minLength": 1, "maxLength": 160, "description": "可选精确行政区编码，例如 510000"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "返回候选上限，1 到 20"},
+                "provider_object_id": {"type": "string", "minLength": 1, "maxLength": 160, "description": "可选精确行政区编码（例如 510000；与 query 至少填一项）"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "可选返回候选上限，1 到 20"},
             }),
         ),
         "ask_user_question" => (
             json!([]),
             json!({
                 "title_zh": {"type": "string", "minLength": 1, "maxLength": 120,
-                    "description": "可选总标题（多维度提问时建议填写）"},
+                    "description": "可选总标题（多题模式建议填写）"},
                 "question_zh": {"type": "string", "minLength": 1, "maxLength": 240,
-                    "description": "单题澄清问题正文（单题模式填此字段；多题模式改填 questions）"},
+                    "description": "【单题模式必填】澄清问题正文；严禁与 questions 同时传入"},
                 "multi_select": {"type": "boolean",
-                    "description": "单题模式是否允许复选"},
+                    "description": "【单题模式可选】是否允许复选；严禁与 questions 同时传入"},
                 "allow_custom": {"type": "boolean",
                     "description": "是否提供「其他/补充说明」自由输入，默认 true"},
                 "options": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
+                    "description": "【单题模式必填】候选项列表；严禁与 questions 同时传入",
                     "items": {
                         "type": "object",
                         "required": ["label_zh", "value"],
@@ -1333,7 +1489,7 @@ fn input_schema(tool_id: &str) -> Value {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "结构化多题列表（1到4题，每题支持单选/多选与自定义补充）",
+                    "description": "【多题模式必填】结构化多题列表（1到4题）；传入此字段时不得同时传入单题字段 question_zh/options/multi_select",
                     "items": {
                         "type": "object",
                         "required": ["id", "question_zh", "options"],
@@ -2789,7 +2945,6 @@ fn is_cacheable_read_tool(tool_id: &str) -> bool {
             | "source_list"
             | "service_readiness"
             | "admin_boundary_search"
-            | "working_aoi_get"
             | "gis_raster_inspect"
             | "global_disaster_search"
             | "aoi_validate_boundary"
@@ -5202,7 +5357,20 @@ fn validate_question_card_args(
         Some(_) => return Err("allow_custom must be boolean".into()),
     };
 
-    if let Some(raw_questions) = map.get("questions").and_then(Value::as_array) {
+    let has_questions = map.get("questions").is_some_and(|v| !v.is_null());
+    let has_single_fields = ["question_zh", "options", "multi_select"]
+        .iter()
+        .any(|k| map.get(*k).is_some_and(|v| !v.is_null()));
+    if has_questions && has_single_fields {
+        return Err(
+            "single-question fields (question_zh, options, multi_select) and multi-question field (questions) are mutually exclusive"
+                .into(),
+        );
+    }
+    if has_questions {
+        let Some(raw_questions) = map.get("questions").and_then(Value::as_array) else {
+            return Err("questions must be an array of 1 to 4 items".into());
+        };
         if !(1..=4).contains(&raw_questions.len()) {
             return Err("questions must be an array of 1 to 4 items".into());
         }
@@ -5745,6 +5913,7 @@ struct TurnDispatcher<'h, S, M> {
     run_id: String,
     session_id: String,
     run_epoch: u64,
+    workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     route: String,
@@ -6143,8 +6312,12 @@ where
         round("running", false, None);
         let mut ext_args = call.arguments.clone();
         if ext_args.get("bbox").is_none() || ext_args.get("bbox") == Some(&Value::Null) {
-            if let Some(local_aoi) = &self.local.aoi {
-                let candidate = aoi::bbox(aoi::geometry(local_aoi));
+            let session_aoi = self
+                .host
+                .session_working_aoi_if_initialized(&self.session_id)
+                .filter(|val| aoi::geometry(val).is_some());
+            if let Some(active_aoi) = session_aoi.as_ref().or(self.local.aoi.as_ref()) {
+                let candidate = aoi::bbox(aoi::geometry(active_aoi));
                 if candidate.is_array() {
                     if let Some(obj) = ext_args.as_object_mut() {
                         obj.insert("bbox".into(), candidate);
@@ -6301,14 +6474,23 @@ where
         if call.name == "goal_manifest" {
             let outcome = {
                 let mut slot = lock(&self.goal_manifest);
-                goal_manifest::apply_with_store(&mut slot, &call.arguments, |batch_id, task_id| {
-                    self.host
-                        .service
-                        .with_store(|store| {
-                            goal_manifest::store_has_evidence(store, batch_id, task_id)
-                        })
-                        .map_err(|err| err.to_string())?
-                })
+                goal_manifest::apply_with_store(
+                    &mut slot,
+                    &call.arguments,
+                    |batch_id, task_id, require_task_completed| {
+                        self.host
+                            .service
+                            .with_store(|store| {
+                                goal_manifest::store_check_evidence(
+                                    store,
+                                    batch_id,
+                                    task_id,
+                                    require_task_completed,
+                                )
+                            })
+                            .map_err(|err| err.to_string())?
+                    },
+                )
             };
             let mut writer = lock(&self.writer);
             return match outcome {
@@ -6931,40 +7113,163 @@ where
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
-            if let Some(session_aoi) = self
+            let session_aoi = self
                 .host
                 .session_working_aoi_if_initialized(&self.session_id)
-            {
-                self.reset_failures();
-                let raw_summary = aoi::working_summary(&session_aoi);
-                let summary = crate::run::safe_value(&host::sanitize(&raw_summary))
-                    .unwrap_or_else(|_| json!({"state": "none"}));
-                let observed = now();
-                let fp = format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
-                );
-                let _ = self.host.trace(
-                    &mut writer,
-                    "tool_call",
-                    &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
-                );
-                let _ = self.host.trace(
-                    &mut writer,
-                    "tool_result",
-                    &json!({
-                        "tool_id": "working_aoi_get",
-                        "summary": summary,
-                        "sha256": fp,
-                        "observed_at": observed,
-                        "source": "session_workspace",
-                    }),
-                );
-                round("done", true, Some(&summary));
-                if let Some(key) = read_cache_key {
-                    lock(&self.read_call_cache).insert(key, summary.clone());
+                .unwrap_or_else(|| json!({"state": "none"}));
+            self.reset_failures();
+            let raw_summary = aoi::working_summary(&session_aoi);
+            let summary = crate::run::safe_value(&host::sanitize(&raw_summary))
+                .unwrap_or_else(|_| json!({"state": "none"}));
+            let observed = now();
+            let fp = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
+            );
+            let _ = self.host.trace(
+                &mut writer,
+                "tool_call",
+                &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
+            );
+            let _ = self.host.trace(
+                &mut writer,
+                "tool_result",
+                &json!({
+                    "tool_id": "working_aoi_get",
+                    "summary": summary,
+                    "sha256": fp,
+                    "observed_at": observed,
+                    "source": "session_workspace",
+                }),
+            );
+            round("done", true, Some(&summary));
+            return Ok(summary);
+        }
+        if call.name == "workbench_page" {
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+            let page_index = call
+                .arguments
+                .get("page_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let page_size = call
+                .arguments
+                .get("page_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(20);
+            let _ = self.host.trace(
+                &mut writer,
+                "tool_call",
+                &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
+            );
+            let session_batch = self.host.latest_session_batch(
+                &self.session_id,
+                Some(&self.run_id),
+                self.workspace_generation,
+            );
+            let resolved = match session_batch {
+                Some((batch_id, rev)) => {
+                    let page_u32 = u32::try_from(page_index).unwrap_or(u32::MAX);
+                    let size_u32 = u32::try_from(page_size).unwrap_or(20);
+                    match self
+                        .host
+                        .service
+                        .application_batch_page(&batch_id, rev, page_u32, size_u32)
+                    {
+                        Ok(mut val) => {
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("scope".into(), json!("agent_session"));
+                            }
+                            Ok(val)
+                        }
+                        Err(class) => Err(ToolDenial::of_execution(
+                            &ExecutionError::Service(class),
+                            &call.name,
+                            &call.arguments,
+                        )),
+                    }
                 }
-                return Ok(summary);
+                None => Ok(json!({
+                    "batch_id": Value::Null,
+                    "revision": 0,
+                    "items": [],
+                    "total_count": 0,
+                    "page_index": page_index,
+                    "page_size": page_size,
+                    "scope": "agent_session",
+                })),
+            };
+            return match resolved {
+                Ok(raw_val) => {
+                    self.reset_failures();
+                    let summary = crate::run::safe_value(&host::sanitize(&raw_val))
+                        .unwrap_or_else(|_| json!({"batch_id": null, "items": [], "total_count": 0, "scope": "agent_session"}));
+                    let observed = now();
+                    let fp = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
+                    );
+                    let _ = self.host.trace(
+                        &mut writer,
+                        "tool_result",
+                        &json!({
+                            "tool_id": "workbench_page",
+                            "summary": summary,
+                            "sha256": fp,
+                            "observed_at": observed,
+                            "source": "session_workspace",
+                        }),
+                    );
+                    round("done", true, Some(&summary));
+                    Ok(summary)
+                }
+                Err(denial) => {
+                    self.note_failure();
+                    let result = denial.result(&call.arguments);
+                    self.host
+                        .record_denial(&mut writer, &denial.event(&result, None));
+                    round("failed", true, Some(&result));
+                    Ok(result)
+                }
+            };
+        }
+        if call.name == "batch_page" {
+            if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
+                self.note_failure();
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
+            }
+            let req_batch_id = call
+                .arguments
+                .get("batch_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let owned = self
+                .host
+                .session_owned_batches(&self.session_id, Some(&self.run_id));
+            if !req_batch_id.is_empty() && !owned.contains(req_batch_id) {
+                self.note_failure();
+                let mut denial = ToolDenial::of_service(ErrorClass::Permission, &call.name);
+                denial.reason = "batch_outside_session";
+                denial.detail = Some(
+                    "该批次不属于当前对话会话（地图工作台或其他会话的结果不会自动带入当前对话）；如需使用请在本会话重新检索。".to_owned(),
+                );
+                let result = denial.result(&call.arguments);
+                self.host
+                    .record_denial(&mut writer, &denial.event(&result, None));
+                round("failed", true, Some(&result));
+                return Ok(result);
             }
         }
         let outcome = match ToolDenial::before_read(&call.name, &call.arguments) {
@@ -7012,8 +7317,7 @@ where
                     self.host.record_search_batch(
                         &self.session_id,
                         &self.run_id,
-                        self.run_epoch,
-                        &self.truncated,
+                        (self.run_epoch, &self.truncated, self.workspace_generation),
                         &summary,
                         &mut writer,
                     );
@@ -7275,6 +7579,7 @@ where
             max_steps: AtomicUsize::new(8),
             notifier: Mutex::new(None),
             trace_faults: Mutex::new(Vec::new()),
+            workspace_publication: Mutex::new(()),
         });
         Ok(host)
     }
@@ -7847,6 +8152,7 @@ where
         }
         let removed = deleted.and_then(|inner| inner).and_then(|()| {
             let mut files = lock(&self.files);
+            delete_session_attachments_dir(&dir)?;
             for name in [
                 "events.jsonl",
                 "events.jsonl.tmp",
@@ -8087,6 +8393,7 @@ where
             let next_epoch = prev_epoch.saturating_add(1);
             let events_path = dir.join("events.jsonl");
             let mut kept: Vec<StreamEvent> = Vec::new();
+            let mut dropped: Vec<StreamEvent> = Vec::new();
             let mut dropped_progress_tasks: BTreeSet<String> = BTreeSet::new();
             let mut fallback_reverted_attachments: Vec<SendAttachment> = Vec::new();
             for line in BufReader::new(fs::File::open(&events_path)?).lines() {
@@ -8124,6 +8431,7 @@ where
                             }
                         }
                     }
+                    dropped.push(event);
                 }
             }
             let tmp_events = dir.join("events.jsonl.tmp");
@@ -8234,6 +8542,9 @@ where
             }
             let sidecar_attachments = load_turn_attachments_sidecar(&dir, before_seq);
             prune_turn_attachments_from(&dir, before_seq);
+            let kept_att_ids = collect_attachment_ids_from_events(&kept);
+            let dropped_att_ids = collect_attachment_ids_from_events(&dropped);
+            remove_unreferenced_attachments(&dir, &dropped_att_ids, &kept_att_ids);
             let reverted_attachments: Vec<SendAttachment> = sidecar_attachments
                 .unwrap_or(fallback_reverted_attachments)
                 .into_iter()
@@ -8310,11 +8621,7 @@ where
         let mut workspace_restored = false;
         let mut cancelled_task_ids = Vec::new();
         if restore_workspace {
-            let restored_aoi_value = snapshot_to_restore.filter(|aoi_val| {
-                self.service
-                    .application_restore_working_aoi(aoi_val)
-                    .is_ok()
-            });
+            let restored_aoi_value = snapshot_to_restore;
             if let Some(ref snapshot_aoi) = restored_aoi_value {
                 aoi_restored = true;
                 let view = aoi::working_summary(snapshot_aoi);
@@ -8432,6 +8739,8 @@ where
                 active_batch_id: None,
                 active_resource_id: None,
                 active_batch_revision: None,
+                cleared_event_seq: None,
+                workspace_generation: 0,
             });
         state.session_id = session_id.to_owned();
         mutate(&mut state);
@@ -8464,7 +8773,47 @@ where
                 active_batch_id: None,
                 active_resource_id: None,
                 active_batch_revision: None,
+                cleared_event_seq: None,
+                workspace_generation: 0,
             });
+        state.session_id = session_id.to_owned();
+        mutate(&mut state);
+        self.write_workspace_state_unlocked(session_id, &state)?;
+        Ok(Some(state))
+    }
+
+    fn update_workspace_state_for_run_generation(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        expected_generation: u64,
+        mutate: impl FnOnce(&mut SessionWorkspaceState),
+    ) -> Result<Option<SessionWorkspaceState>, HostError> {
+        if truncated.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let files = lock(&self.files);
+        if truncated.load(Ordering::Acquire)
+            || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+        {
+            return Ok(None);
+        }
+        let mut state = self
+            .read_workspace_state_unlocked(session_id)?
+            .unwrap_or_else(|| SessionWorkspaceState {
+                session_id: session_id.to_owned(),
+                initialized: false,
+                working_aoi: Value::Null,
+                active_batch_id: None,
+                active_resource_id: None,
+                active_batch_revision: None,
+                cleared_event_seq: None,
+                workspace_generation: 0,
+            });
+        if state.workspace_generation != expected_generation {
+            return Ok(None);
+        }
         state.session_id = session_id.to_owned();
         mutate(&mut state);
         self.write_workspace_state_unlocked(session_id, &state)?;
@@ -8483,10 +8832,8 @@ where
                 }
             }
         }
-        let snapshot = self
-            .service
-            .application_working_aoi()
-            .unwrap_or_else(|_| json!({"state": "none"}));
+        // Strict workspace isolation: a new or uninitialized session
+        // starts clean and NEVER snapshots the Manual Workbench global AOI.
         let _files = lock(&self.files);
         let mut state = self
             .read_workspace_state_unlocked(session_id)?
@@ -8497,11 +8844,13 @@ where
                 active_batch_id: None,
                 active_resource_id: None,
                 active_batch_revision: None,
+                cleared_event_seq: None,
+                workspace_generation: 0,
             });
         if !state.initialized {
             state.session_id = session_id.to_owned();
             state.initialized = true;
-            state.working_aoi = snapshot;
+            state.working_aoi = json!({"state": "none"});
             self.write_workspace_state_unlocked(session_id, &state)?;
         }
         Ok(state)
@@ -8514,6 +8863,155 @@ where
             .flatten()
             .filter(|state| state.initialized)
             .map(|state| state.working_aoi)
+    }
+
+    fn session_owned_batches(
+        &self,
+        session_id: &str,
+        active_run_id: Option<&str>,
+    ) -> BTreeSet<String> {
+        let mut owned = BTreeSet::new();
+        {
+            let _files = lock(&self.files);
+            if let Ok(Some(ws)) = self.read_workspace_state_unlocked(session_id) {
+                if let Some(bid) = ws
+                    .active_batch_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    owned.insert(bid.to_owned());
+                }
+            }
+        }
+        let collect_run = |rid: &str, out: &mut BTreeSet<String>| {
+            if let Ok(events) = run::read_trace(&self.root.join("agent").join("runs").join(rid)) {
+                for ev in &events {
+                    if ev.kind == "search_batch" {
+                        if let Some(bid) = ev.payload.get("batch_id").and_then(Value::as_str) {
+                            let trimmed = bid.trim();
+                            if !trimmed.is_empty() {
+                                out.insert(trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
+                for req_id in run_searches(&events) {
+                    if let Ok(Some(bid)) = self.service.application_search_batch(&req_id) {
+                        let trimmed = bid.trim();
+                        if !trimmed.is_empty() {
+                            out.insert(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(rid) = active_run_id {
+            collect_run(rid, &mut owned);
+        }
+        if let Ok(summary) = self.load_session(session_id) {
+            for rid in &summary.run_ids {
+                collect_run(rid, &mut owned);
+            }
+        }
+        if let Ok(page) = self.stream_poll(session_id, 0) {
+            for ev in &page.events {
+                if ev.kind == "workspace_sync"
+                    && ev.payload.get("action").and_then(Value::as_str) == Some("search_updated")
+                {
+                    if let Some(bid) = ev.payload.get("batch_id").and_then(Value::as_str) {
+                        let trimmed = bid.trim();
+                        if !trimmed.is_empty() {
+                            owned.insert(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        owned
+    }
+
+    fn session_workspace_generation(&self, session_id: &str) -> u64 {
+        let _files = lock(&self.files);
+        self.read_workspace_state_unlocked(session_id)
+            .ok()
+            .flatten()
+            .map_or(0, |state| state.workspace_generation)
+    }
+
+    fn latest_session_batch(
+        &self,
+        session_id: &str,
+        active_run_id: Option<&str>,
+        expected_generation: u64,
+    ) -> Option<(String, u64)> {
+        let mut cleared_seq: Option<u64> = None;
+        {
+            let _files = lock(&self.files);
+            if let Ok(Some(ws)) = self.read_workspace_state_unlocked(session_id) {
+                if ws.workspace_generation != expected_generation {
+                    return None;
+                }
+                if let Some(bid) = ws
+                    .active_batch_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some((bid.to_owned(), ws.active_batch_revision.unwrap_or(0)));
+                }
+                cleared_seq = ws.cleared_event_seq;
+            }
+        }
+        if let Some(rid) = active_run_id {
+            if let Ok(events) = run::read_trace(&self.root.join("agent").join("runs").join(rid)) {
+                for ev in events.iter().rev() {
+                    if ev.kind == "search_batch" {
+                        if let Some(bid) = ev.payload.get("batch_id").and_then(Value::as_str) {
+                            let trimmed = bid.trim();
+                            if !trimmed.is_empty() {
+                                return Some((trimmed.to_owned(), 0));
+                            }
+                        }
+                    }
+                }
+                for req_id in run_searches(&events).into_iter().rev() {
+                    if let Ok(Some(bid)) = self.service.application_search_batch(&req_id) {
+                        let trimmed = bid.trim();
+                        if !trimmed.is_empty() {
+                            return Some((trimmed.to_owned(), 0));
+                        }
+                    }
+                }
+            }
+        }
+        let mut cursor = cleared_seq.unwrap_or(0);
+        let mut latest_from_events: Option<String> = None;
+        while let Ok(page) = self.stream_poll(session_id, cursor) {
+            if page.events.is_empty() {
+                break;
+            }
+            for ev in &page.events {
+                if cleared_seq.is_some_and(|cut| ev.seq <= cut) {
+                    continue;
+                }
+                if ev.kind == "workspace_sync"
+                    && ev.payload.get("action").and_then(Value::as_str) == Some("search_updated")
+                {
+                    if let Some(bid) = ev.payload.get("batch_id").and_then(Value::as_str) {
+                        let trimmed = bid.trim();
+                        if !trimmed.is_empty() {
+                            latest_from_events = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            if page.cursor <= cursor || page.events.len() < POLL_PAGE {
+                break;
+            }
+            cursor = page.cursor;
+        }
+        latest_from_events.map(|bid| (bid, 0))
     }
 
     pub fn session_workspace_state(
@@ -8539,6 +9037,8 @@ where
             active_batch_id: None,
             active_resource_id: None,
             active_batch_revision: None,
+            cleared_event_seq: None,
+            workspace_generation: 0,
         };
         if let Ok(page) = self.stream_poll(session_id, 0) {
             for event in page.events.iter().rev() {
@@ -8592,6 +9092,26 @@ where
         Ok(state)
     }
 
+    fn latest_event_seq(&self, session_id: &str) -> u64 {
+        let Ok(dir) = self.session_dir(session_id) else {
+            return 0;
+        };
+        let files = lock(&self.files);
+        if let Some(st) = files.get(session_id) {
+            return st.last_seq;
+        }
+        let Ok(file) = fs::File::open(dir.join("events.jsonl")) else {
+            return 0;
+        };
+        BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<StreamEvent>(&line).ok())
+            .map(|existing| existing.seq)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn session_set_working_aoi(
         &self,
         session_id: &str,
@@ -8628,6 +9148,15 @@ where
             None
         };
         let aoi_mutated = resolved_aoi.is_some();
+        let clearing_batch = active_batch_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty());
+        let _publication = clearing_batch.then(|| lock(&self.workspace_publication));
+        let cleared_seq = if clearing_batch {
+            Some(self.latest_event_seq(session_id))
+        } else {
+            None
+        };
         let updated = self.update_workspace_state(session_id, |ws| {
             if let Some(aoi) = resolved_aoi {
                 ws.initialized = true;
@@ -8640,6 +9169,8 @@ where
                     if active_batch_revision.is_none() {
                         ws.active_batch_revision = None;
                     }
+                    ws.cleared_event_seq = cleared_seq;
+                    ws.workspace_generation = ws.workspace_generation.saturating_add(1);
                 } else {
                     ws.active_batch_id = Some(trimmed.to_owned());
                 }
@@ -8766,6 +9297,44 @@ where
     }
 
     /// Events with `seq > cursor`, oldest first, at most one page.
+    pub fn read_session_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+    ) -> Result<SessionAttachmentData, HostError> {
+        if !valid_id(session_id) || !valid_id(attachment_id) {
+            return Err(HostError::Invalid);
+        }
+        let dir = self.session_dir(session_id)?;
+        let Some(attachments_dir) = ensure_safe_attachments_dir(&dir, false)? else {
+            return Err(HostError::NotFound);
+        };
+        for (ext, mime) in ATTACHMENT_WHITELIST {
+            let candidate = attachments_dir.join(format!("{attachment_id}.{ext}"));
+            let meta = match fs::symlink_metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(HostError::Invalid);
+            }
+            let file = fs::File::open(&candidate)?;
+            let mut bytes =
+                Vec::with_capacity((meta.len() as usize).min(MAX_ATTACHMENT_BINARY_BYTES));
+            file.take(MAX_ATTACHMENT_BINARY_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_ATTACHMENT_BINARY_BYTES || !image_bytes_match_mime(&bytes, mime) {
+                return Err(HostError::Invalid);
+            }
+            return Ok(SessionAttachmentData {
+                mime_type: mime.to_owned(),
+                data_base64: STANDARD.encode(&bytes),
+            });
+        }
+        Err(HostError::NotFound)
+    }
+
     pub fn stream_poll(&self, session_id: &str, cursor: u64) -> Result<StreamPage, HostError> {
         let dir = self.session_dir(session_id)?;
         let _files = lock(&self.files);
@@ -8878,6 +9447,9 @@ where
             return Err(HostError::Invalid);
         }
         for att in &context.attachments {
+            if att.attachment_id.is_some() {
+                return Err(HostError::Invalid);
+            }
             let kind = att.kind.trim();
             if !matches!(kind, "image" | "text" | "file")
                 || att.name.trim().is_empty()
@@ -9621,11 +10193,7 @@ where
         let pre_turn_aoi = pre_turn_ws
             .as_ref()
             .map(|ws| ws.working_aoi.clone())
-            .unwrap_or_else(|_| {
-                self.service
-                    .application_working_aoi()
-                    .unwrap_or_else(|_| json!({"state": "none"}))
-            });
+            .unwrap_or_else(|_| json!({"state": "none"}));
         let pre_turn_ws_snapshot = pre_turn_ws
             .as_ref()
             .map(|ws| {
@@ -9709,9 +10277,22 @@ where
                 self.save_session(&current)?;
                 *summary = current;
             }
+            struct PreparedImageWrite {
+                safe_name: String,
+                norm_mime: String,
+                ext: &'static str,
+                norm_b64: String,
+                bytes: Vec<u8>,
+                size_bytes: Option<u64>,
+                att_id: String,
+            }
+            enum PreparedAttachment {
+                Image(PreparedImageWrite),
+                Text(SendAttachment),
+            }
             let mut outbound_images: Vec<Value> = Vec::new();
             let mut outbound_text_attachments: Vec<String> = Vec::new();
-            let mut persisted_attachments: Vec<SendAttachment> =
+            let mut prepared_items: Vec<PreparedAttachment> =
                 Vec::with_capacity(context.attachments.len());
             let mut revert_attachments: Vec<SendAttachment> =
                 Vec::with_capacity(context.attachments.len());
@@ -9729,38 +10310,42 @@ where
                     safe_name
                 };
                 if att.kind.trim() == "image" {
-                    if let Some(raw_b64) = att.data_base64.as_deref() {
-                        if let Some((norm_mime, norm_b64)) =
-                            insar_agent_model::privacy::normalize_image_attachment(
-                                &att.mime_type,
-                                raw_b64,
-                            )
-                        {
-                            outbound_images.push(json!({
-                                "mime_type": norm_mime,
-                                "data_base64": norm_b64,
-                            }));
-                            let keep_b64 = (norm_b64.len()
-                                <= MAX_PERSISTED_ATTACHMENT_BASE64_BYTES)
-                                .then(|| norm_b64.clone());
-                            persisted_attachments.push(SendAttachment {
-                                kind: "image".to_owned(),
-                                name: safe_name.clone(),
-                                mime_type: norm_mime.clone(),
-                                data_base64: keep_b64,
-                                text_content: None,
-                                size_bytes: att.size_bytes,
-                            });
-                            revert_attachments.push(SendAttachment {
-                                kind: "image".to_owned(),
-                                name: safe_name,
-                                mime_type: norm_mime,
-                                data_base64: Some(norm_b64),
-                                text_content: None,
-                                size_bytes: att.size_bytes,
-                            });
-                        }
+                    let raw_b64 = att.data_base64.as_deref().ok_or(HostError::Invalid)?;
+                    let (norm_mime, norm_b64) =
+                        insar_agent_model::privacy::normalize_image_attachment(
+                            &att.mime_type,
+                            raw_b64,
+                        )
+                        .ok_or(HostError::Invalid)?;
+                    let ext = attachment_ext_for_mime(&norm_mime).ok_or(HostError::Invalid)?;
+                    let bytes = STANDARD.decode(&norm_b64).map_err(|_| HostError::Invalid)?;
+                    if bytes.len() > MAX_ATTACHMENT_BINARY_BYTES
+                        || !image_bytes_match_mime(&bytes, &norm_mime)
+                    {
+                        return Err(HostError::Invalid);
                     }
+                    outbound_images.push(json!({
+                        "mime_type": norm_mime,
+                        "data_base64": norm_b64,
+                    }));
+                    prepared_items.push(PreparedAttachment::Image(PreparedImageWrite {
+                        safe_name: safe_name.clone(),
+                        norm_mime: norm_mime.clone(),
+                        ext,
+                        norm_b64: norm_b64.clone(),
+                        bytes,
+                        size_bytes: att.size_bytes,
+                        att_id: self.new_id("att"),
+                    }));
+                    revert_attachments.push(SendAttachment {
+                        kind: "image".to_owned(),
+                        name: safe_name,
+                        mime_type: norm_mime,
+                        data_base64: Some(norm_b64),
+                        text_content: None,
+                        size_bytes: att.size_bytes,
+                        attachment_id: None,
+                    });
                 } else {
                     let snippet = att
                         .text_content
@@ -9776,7 +10361,7 @@ where
                     } else {
                         outbound_text_attachments.push(format!("[附件：{safe_name} ({mime})]"));
                     }
-                    persisted_attachments.push(SendAttachment {
+                    prepared_items.push(PreparedAttachment::Text(SendAttachment {
                         kind: att.kind.trim().to_owned(),
                         name: safe_name.clone(),
                         mime_type: mime.clone(),
@@ -9784,7 +10369,8 @@ where
                         text_content: (!snippet.is_empty())
                             .then(|| clip_summary_text(&snippet, 4096)),
                         size_bytes: att.size_bytes,
-                    });
+                        attachment_id: None,
+                    }));
                     revert_attachments.push(SendAttachment {
                         kind: att.kind.trim().to_owned(),
                         name: safe_name,
@@ -9792,9 +10378,86 @@ where
                         data_base64: None,
                         text_content: att.text_content.clone(),
                         size_bytes: att.size_bytes,
+                        attachment_id: None,
                     });
                 }
             }
+            let session_dir = self.sessions_dir().join(&session_id);
+            let mut written_paths: Vec<PathBuf> = Vec::new();
+            let write_images_res: Result<Vec<SendAttachment>, HostError> = (|| {
+                let has_images = prepared_items
+                    .iter()
+                    .any(|item| matches!(item, PreparedAttachment::Image(_)));
+                let attachments_dir = if has_images {
+                    let files = lock(&self.files);
+                    if self.session_gone(&session_id)
+                        || truncated.load(Ordering::Acquire)
+                        || files.get(&session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+                    {
+                        return Err(HostError::NotFound);
+                    }
+                    ensure_safe_attachments_dir(&session_dir, true)?
+                } else {
+                    None
+                };
+                let mut persisted = Vec::with_capacity(prepared_items.len());
+                for item in prepared_items {
+                    match item {
+                        PreparedAttachment::Image(img) => {
+                            let dir = attachments_dir.as_ref().ok_or(HostError::Invalid)?;
+                            let tmp_path = dir.join(format!("{}.{}.tmp", img.att_id, img.ext));
+                            let final_path = dir.join(format!("{}.{}", img.att_id, img.ext));
+                            {
+                                let files = lock(&self.files);
+                                if self.session_gone(&session_id)
+                                    || truncated.load(Ordering::Acquire)
+                                    || files.get(&session_id).map_or(0, |st| st.truncate_epoch)
+                                        != run_epoch
+                                {
+                                    return Err(HostError::NotFound);
+                                }
+                                let write_res = (|| -> Result<(), HostError> {
+                                    let mut file = OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(&tmp_path)?;
+                                    file.write_all(&img.bytes)?;
+                                    file.sync_data()?;
+                                    drop(file);
+                                    fs::rename(&tmp_path, &final_path)?;
+                                    Ok(())
+                                })();
+                                if let Err(err) = write_res {
+                                    let _ = fs::remove_file(&tmp_path);
+                                    return Err(err);
+                                }
+                                written_paths.push(final_path);
+                            }
+                            let keep_b64 = (img.norm_b64.len()
+                                <= MAX_PERSISTED_ATTACHMENT_BASE64_BYTES)
+                                .then_some(img.norm_b64);
+                            persisted.push(SendAttachment {
+                                kind: "image".to_owned(),
+                                name: img.safe_name,
+                                mime_type: img.norm_mime,
+                                data_base64: keep_b64,
+                                text_content: None,
+                                size_bytes: img.size_bytes,
+                                attachment_id: Some(img.att_id),
+                            });
+                        }
+                        PreparedAttachment::Text(text_att) => persisted.push(text_att),
+                    }
+                }
+                Ok(persisted)
+            })();
+            let persisted_attachments = match write_images_res {
+                Ok(list) => list,
+                Err(err) => {
+                    cleanup_written_attachments(&session_dir, &written_paths);
+                    return Err(err);
+                }
+            };
             let persisted_context = SendContext {
                 aoi: context.aoi.clone(),
                 time_range: context.time_range.clone(),
@@ -9802,16 +10465,23 @@ where
                 model: context.model.clone(),
                 attachments: persisted_attachments,
             };
-            let user_seq = self.append_event_for_run(
+            let user_seq = match self.append_event_for_run(
                 &session_id,
                 run_epoch,
                 &truncated,
                 "message",
                 json!({"role":"user","run_id":run_id,"text":text,"context":persisted_context}),
-            )?;
-            if user_seq == 0 {
-                return Err(HostError::NotFound);
-            }
+            ) {
+                Ok(seq) if seq > 0 => seq,
+                Ok(_) => {
+                    cleanup_written_attachments(&session_dir, &written_paths);
+                    return Err(HostError::NotFound);
+                }
+                Err(err) => {
+                    cleanup_written_attachments(&session_dir, &written_paths);
+                    return Err(err);
+                }
+            };
             self.save_turn_snapshot_for_run(
                 &session_id,
                 run_epoch,
@@ -9909,12 +10579,13 @@ where
             }
         };
         let admin_verification = self.load_session_verified_admin_codes(&session_id);
+        let workspace_generation = self.session_workspace_generation(&session_id);
         Ok(RunState {
             run_id: run_id.to_owned(),
             session_id,
             route: opened.route,
             model: opened.model,
-            executor: Executor::new(HostPort::new(self.service.clone())),
+            executor: Executor::new(HostPort::new_isolated(self.service.clone())),
             writer,
             checkpoint,
             turn_start_msg_index,
@@ -9937,6 +10608,7 @@ where
             goal_manifest: None,
             casual_fast_path,
             session_epoch: run_epoch,
+            workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
             worker_done,
@@ -9978,6 +10650,7 @@ where
             goal_manifest,
             casual_fast_path,
             session_epoch,
+            workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
             worker_done,
@@ -9997,6 +10670,7 @@ where
             run_id: run_id.clone(),
             session_id: session_id.clone(),
             run_epoch: session_epoch,
+            workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
             route: route.clone(),
@@ -10043,17 +10717,7 @@ where
                 buf.thinking_ended = true;
             }
         };
-        let flush = |buffer: &Mutex<StepStreamBuf>| {
-            if self.is_run_stale(&session_id, session_epoch, &truncated) {
-                return;
-            }
-            let mut buf = std::mem::take(&mut *lock(buffer));
-            let step_idx = current_step.load(Ordering::Relaxed);
-            if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
-                close_open_thinking(&mut buf, prev_step);
-                return;
-            }
-            close_open_thinking(&mut buf, step_idx);
+        let emit_step_text = |buf: &mut StepStreamBuf| {
             let clean_text = without_think(&buf.text);
             if !clean_text.trim().is_empty() {
                 let mut payload = json!({
@@ -10075,6 +10739,21 @@ where
                     payload,
                 );
             }
+            buf.text.clear();
+        };
+        let flush = |buffer: &Mutex<StepStreamBuf>| {
+            if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                return;
+            }
+            let mut buf = std::mem::take(&mut *lock(buffer));
+            let step_idx = current_step.load(Ordering::Relaxed);
+            if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
+                close_open_thinking(&mut buf, prev_step);
+                buf.text.clear();
+                return;
+            }
+            close_open_thinking(&mut buf, step_idx);
+            emit_step_text(&mut buf);
         };
         let tools = if casual_fast_path {
             Vec::new()
@@ -10157,6 +10836,10 @@ where
                                 close_open_thinking(&mut buf, prev_step);
                                 buf.text.clear();
                                 buf.thinking.clear();
+                                buf.started_at_ms = None;
+                                buf.thinking_ms = None;
+                                buf.thinking_started = false;
+                                buf.thinking_ended = false;
                             }
                             buf.step = Some(step_idx);
                             buf.thinking.push_str(&delta);
@@ -10315,6 +10998,7 @@ where
             goal_manifest,
             casual_fast_path,
             session_epoch,
+            workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
             worker_done: Arc::clone(&worker_done),
@@ -10397,6 +11081,24 @@ where
                             "cancelled".to_owned()
                         } else if let Some(code) = refused.or(failure) {
                             code.to_owned()
+                        } else if let Some(provider_code) = error.provider_code.as_deref() {
+                            let normalized = provider_code.trim().to_ascii_lowercase();
+                            if matches!(
+                                normalized.as_str(),
+                                "login_required_for_paid_model"
+                                    | "guest_rate_limited"
+                                    | "guest_free_disabled"
+                                    | "guest_free_unconfigured"
+                            ) {
+                                normalized
+                            } else {
+                                match error.kind {
+                                    ErrorKind::StepLimit => "step_limit".to_owned(),
+                                    ErrorKind::RepeatedCall => "repeated_tool_call".to_owned(),
+                                    ErrorKind::ToolNotOffered => "tool_not_offered".to_owned(),
+                                    kind => format!("model_{kind:?}").to_lowercase(),
+                                }
+                            }
                         } else {
                             match error.kind {
                                 ErrorKind::StepLimit => "step_limit".to_owned(),
@@ -11309,8 +12011,7 @@ where
         &self,
         session_id: &str,
         run_id: &str,
-        run_epoch: u64,
-        truncated: &AtomicBool,
+        (run_epoch, truncated, expected_generation): (u64, &AtomicBool, u64),
         summary: &Value,
         writer: &mut RunWriter,
     ) {
@@ -11338,11 +12039,6 @@ where
             if self.is_run_stale(session_id, run_epoch, truncated) {
                 return;
             }
-            let _ = self.trace(
-                writer,
-                "search_batch",
-                &json!({"request_id": request, "batch_id": batch}),
-            );
             let header = self
                 .service
                 .with_store(|store| store.load_batch_header(&batch))
@@ -11361,28 +12057,44 @@ where
                 .and_then(|h| h.search_stats.as_ref().and_then(|s| s.matched_count))
                 .or_else(|| summary.get("matched_count").and_then(Value::as_u64))
                 .or(loaded_count);
-            let _ = self.update_workspace_state_for_run(session_id, run_epoch, truncated, |ws| {
-                ws.session_id = session_id.to_owned();
-                ws.active_batch_id = Some(batch.clone());
-                if resource_id.is_some() {
-                    ws.active_resource_id = resource_id.clone();
-                }
-                ws.active_batch_revision = Some(0);
-            });
-            let _ = self.append_event_for_run(
-                session_id,
-                run_epoch,
-                truncated,
-                "workspace_sync",
-                json!({
-                    "run_id": run_id,
-                    "action": "search_updated",
-                    "batch_id": batch,
-                    "resource_id": resource_id,
-                    "loaded_count": loaded_count,
-                    "total_count": total_count,
-                }),
-            );
+            {
+                let _publication = lock(&self.workspace_publication);
+                let Ok(Some(_)) = self.update_workspace_state_for_run_generation(
+                    session_id,
+                    run_epoch,
+                    truncated,
+                    expected_generation,
+                    |ws| {
+                        ws.session_id = session_id.to_owned();
+                        ws.active_batch_id = Some(batch.clone());
+                        if resource_id.is_some() {
+                            ws.active_resource_id = resource_id.clone();
+                        }
+                        ws.active_batch_revision = Some(0);
+                    },
+                ) else {
+                    return;
+                };
+                let _ = self.trace(
+                    writer,
+                    "search_batch",
+                    &json!({"request_id": request, "batch_id": batch}),
+                );
+                let _ = self.append_event_for_run(
+                    session_id,
+                    run_epoch,
+                    truncated,
+                    "workspace_sync",
+                    json!({
+                        "run_id": run_id,
+                        "action": "search_updated",
+                        "batch_id": batch,
+                        "resource_id": resource_id,
+                        "loaded_count": loaded_count,
+                        "total_count": total_count,
+                    }),
+                );
+            }
             self.notify_for_run(
                 session_id,
                 run_epoch,
@@ -11420,13 +12132,9 @@ where
                 .ok_or("context_aoi: this message has no attached area")?,
             Some(aoi::WORKING_REF) => match staged_working_aoi {
                 Some(staged) => staged.clone(),
-                None => match self.session_working_aoi_if_initialized(session_id) {
-                    Some(session_aoi) => session_aoi,
-                    None => self
-                        .service
-                        .application_working_aoi()
-                        .map_err(|_| "working_aoi: the working area could not be read")?,
-                },
+                None => self
+                    .session_working_aoi_if_initialized(session_id)
+                    .ok_or("the referenced area has no geometry (no working area is set)")?,
             },
             Some(_) => return Err("aoi.ref must be context_aoi or working_aoi"),
         };
@@ -12048,9 +12756,10 @@ where
             let s_id = parked.state.session_id.clone();
             let r_id = parked.state.run_id.clone();
             let s_epoch = parked.state.session_epoch;
+            let workspace_generation = parked.state.workspace_generation;
             let s_trunc = Arc::clone(&parked.state.truncated);
             self.spawn_guarded_worker(s_id, r_id, s_epoch, s_trunc, spawn_guard, move |host| {
-                host.execute_plan(parked, row, cancel);
+                host.execute_plan(parked, row, cancel, workspace_generation);
             });
         } else {
             let _ = self.append_event_for_run(
@@ -12095,6 +12804,7 @@ where
         mut parked: Parked<S>,
         row: AgentPlanRow,
         cancel: CancellationToken,
+        workspace_generation: u64,
     ) {
         let ParkedKind::Plan { ref plan_id } = parked.kind else {
             return;
@@ -12274,6 +12984,36 @@ where
                     self.announce_activity(&[session_id.as_str()]);
                 }
             }
+            let outcome = match outcome {
+                Ok(summary)
+                    if tool_id == "working_aoi_set"
+                        && !self.is_run_stale(&session_id, session_epoch, &truncated) =>
+                {
+                    let persisted_aoi = if input.get("clear") == Some(&json!(true)) {
+                        json!({"state": "none"})
+                    } else {
+                        self.service
+                            .application_preview_working_aoi_set(&input)
+                            .unwrap_or_else(|_| summary.clone())
+                    };
+                    match self.update_workspace_state_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        |ws| {
+                            ws.session_id = session_id.clone();
+                            ws.initialized = true;
+                            ws.working_aoi = persisted_aoi;
+                        },
+                    ) {
+                        Ok(_) => Ok(summary),
+                        Err(error) => Err(ExecutionError::Io(std::io::Error::other(format!(
+                            "workspace persistence failed: {error}"
+                        )))),
+                    }
+                }
+                other => other,
+            };
             match outcome {
                 Ok(mut summary) => {
                     let created = if tool_id == "create_task"
@@ -12291,24 +13031,6 @@ where
                     if tool_id == "working_aoi_set"
                         && !self.is_run_stale(&session_id, session_epoch, &truncated)
                     {
-                        let persisted_aoi = if input.get("clear") == Some(&json!(true)) {
-                            json!({"state": "none"})
-                        } else {
-                            self.service
-                                .application_preview_working_aoi_set(&input)
-                                .or_else(|_| self.service.application_working_aoi())
-                                .unwrap_or_else(|_| summary.clone())
-                        };
-                        let _ = self.update_workspace_state_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            |ws| {
-                                ws.session_id = session_id.clone();
-                                ws.initialized = true;
-                                ws.working_aoi = persisted_aoi;
-                            },
-                        );
                         let state_str = summary
                             .get("state")
                             .and_then(Value::as_str)
@@ -12354,8 +13076,7 @@ where
                         self.record_search_batch(
                             &session_id,
                             &run_id,
-                            session_epoch,
-                            &truncated,
+                            (session_epoch, &truncated, workspace_generation),
                             &summary,
                             &mut parked.state.writer,
                         );
@@ -12436,12 +13157,28 @@ where
             }
             return;
         }
-        self.resume_with_vision(
-            parked,
-            json!({"plan_id": plan_id, "status": status, "steps": results}),
-            step_vision_msgs,
-            cancel,
-        );
+        let completed_step_count = results
+            .iter()
+            .filter(|r| r.get("status").and_then(Value::as_str) == Some("done"))
+            .count();
+        let total_step_count = steps.len();
+        let mut plan_outcome = json!({"plan_id": plan_id, "status": status, "steps": results});
+        if matches!(status, "failed" | "expired") && completed_step_count > 0 {
+            let skipped_step_count = total_step_count.saturating_sub(results.len());
+            if let Some(obj) = plan_outcome.as_object_mut() {
+                obj.insert("partial_failure".into(), json!(true));
+                obj.insert("completed_step_count".into(), json!(completed_step_count));
+                obj.insert("total_step_count".into(), json!(total_step_count));
+                obj.insert("skipped_step_count".into(), json!(skipped_step_count));
+                obj.insert(
+                    "retry_guidance_zh".into(),
+                    json!(
+                        "计划在前序步骤已完成后于后续步骤失败。已完成步骤已持久化并受宿主幂等键保护，切勿重复提交已完成步骤；如需续跑，仅围绕未完成步骤修正后重新提交。"
+                    ),
+                );
+            }
+        }
+        self.resume_with_vision(parked, plan_outcome, step_vision_msgs, cancel);
     }
 
     fn resume(self: &Arc<Self>, parked: Parked<S>, result: Value, cancel: CancellationToken) {

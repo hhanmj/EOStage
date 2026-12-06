@@ -308,7 +308,7 @@ export function VectorFeaturePickerModal({
               data-testid="vector-picker-confirm"
               disabled={selectedIds.size === 0 || busy}
               onClick={handleConfirm}
-              className="h-8 rounded-sp-sm bg-sp-accent-fill px-3.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              className="h-8 rounded-sp-sm bg-sp-accent-fill px-3.5 text-xs font-semibold text-sp-accent-ink hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
               {busy ? "正在合并导入..." : `合并并添加所选 (${selectedIds.size})`}
             </button>

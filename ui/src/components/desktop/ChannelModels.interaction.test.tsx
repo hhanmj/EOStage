@@ -697,6 +697,8 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   const officialGear = await waitFor(() =>
     officialView.getByRole("button", { name: "设置模型 neohorse-1.5-flash-preview" })
   );
+  assert.ok(officialView.getByText("glm-5.3-flash"));
+  assert.ok(officialView.getByRole("button", { name: "设置模型 glm-5.3-flash" }));
   const freeBadge = officialView.getByTestId("model-free-badge-0");
   assert.equal(freeBadge.textContent, "Free");
   assert.ok(freeBadge.className.includes("eo-settings-badge-free"));
@@ -705,6 +707,59 @@ test("Free badge is read-only on official channel only, absent from edit modal, 
   fireEvent.click(officialGear);
   assert.equal(officialView.queryByTestId("model-modal-toggle-free"), null);
   fireEvent.click(officialView.getByRole("button", { name: "完成" }));
+});
+
+test("logged-out official settings hide paid models and keep free models beside the sign-in CTA", async () => {
+  const officialLoggedOut: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1/proxy/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "free-model", name: "Free Model", is_free: true },
+      { id: "paid-model", name: "Paid Model", is_free: false },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  installBridge({ channelsGet: async () => [officialLoggedOut] });
+  __setEOStageAccountTestAdapter({
+    status: async () => ({
+      logged_in: false,
+      session_expired: false,
+      email: null,
+      display_name: null,
+      status: "logged_out",
+      trial_granted: false,
+      total_credits: 0,
+      remaining_credits: 0,
+      trial_credits: 0,
+      account_credits: 0,
+      used_credits: 0,
+      initial_trial_credits: 0,
+      total_recharged_credits: 0,
+      trial_expires_at: null,
+      active_sessions: 0,
+      proxy_base_url: null,
+    }),
+    loginStart: async () => ({
+      session_id: "guest-login-session",
+      authorize_url: "https://example.invalid/login",
+      expires_in_secs: 300,
+    }),
+    loginPoll: async () => ({ status: "pending", account: null, message: null }),
+  });
+
+  const view = render(<ModelChannelsSettingsTab />);
+  const login = await waitFor(() => view.getByTestId("official-panel-login-btn"));
+  assert.ok(view.getByTestId("model-free-badge-0"));
+  assert.ok(view.getByRole("button", { name: "设置模型 free-model" }));
+  assert.equal(view.queryByText("paid-model"), null);
+  assert.equal(view.queryByRole("button", { name: "设置模型 paid-model" }), null);
+  assert.equal(view.queryByTestId("official-open-billing-btn"), null);
+  fireEvent.click(login);
+  assert.ok(await waitFor(() => view.getByTestId("eostage-login-modal")));
 });
 
 test("channel list & detail badges distinguish API vs 订阅 and subscription channels render quota card without reading raw secret", async () => {
@@ -1141,4 +1196,113 @@ test("new custom channel uses sequential 新渠道/新渠道1 naming, auto-saves
   fireEvent.blur(savedNameInput);
   await waitFor(() => assert.equal(savedPayloads.length, 2));
   assert.equal(savedPayloads[1].display_name, "");
+});
+
+test("OAuth authorization from 添加供应商 auto-exits the catalog, focuses the new subscription channel, and refreshes its quota", async () => {
+  let authorized = false;
+  const codexChannel: AgentChannelView = {
+    id: "openai-codex",
+    protocol: "responses",
+    base_url: "https://chatgpt.com/backend-api/codex",
+    model: "gpt-5",
+    reasoning_mode: "default",
+    key_ready: true,
+    is_default: false,
+  } as AgentChannelView;
+  const quotaCalls: string[] = [];
+
+  const prevTauriInternals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  Object.defineProperty(window, "__TAURI_INTERNALS__", {
+    configurable: true,
+    writable: true,
+    value: {
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "agent_oauth_channels_meta") {
+          return authorized
+            ? [
+                {
+                  channel_id: "openai-codex",
+                  auth_kind: "subscription",
+                  oauth_provider: "openai_codex",
+                  account_id: "acct_test",
+                },
+              ]
+            : [];
+        }
+        if (cmd === "agent_oauth_channel_quota") {
+          quotaCalls.push(String(args?.channelId ?? args?.channel_id ?? ""));
+          return {
+            channel_id: "openai-codex",
+            oauth_provider: "openai_codex",
+            plan_type: "plus",
+            account_id: "acct_test",
+            primary_window: {
+              used_percent: 10,
+              remaining_percent: 90,
+              window_minutes: 300,
+              reset_at_secs: Math.floor(Date.now() / 1000) + 3600,
+            },
+            secondary_window: null,
+            reset_credits_available: null,
+            credits_has_credits: false,
+            credits_unlimited: false,
+            credits_balance: null,
+            fetched_at_ms: Date.now(),
+          };
+        }
+        if (cmd === "agent_oauth_pkce_start") {
+          return {
+            session_id: "pkce_focus_1",
+            provider_id: "openai_codex",
+            authorize_url: "https://auth.openai.com/oauth/authorize?state=st_focus",
+            redirect_uri: "http://localhost:1455/auth/callback",
+            state: "st_focus",
+            expires_in_secs: 600,
+          };
+        }
+        if (cmd === "agent_oauth_pkce_complete") {
+          if (args?.callbackInput) {
+            authorized = true;
+            return { status: "authorized", channel_id: "openai-codex", message: "已完成授权" };
+          }
+          return { status: "pending" };
+        }
+        if (cmd === "agent_oauth_open_browser") {
+          return { url: String(args?.url ?? "") };
+        }
+        return null;
+      },
+    },
+  });
+
+  try {
+    installBridge({
+      channelsGet: async () => (authorized ? [channel, codexChannel] : [channel]),
+    });
+    const view = render(<ModelChannelsSettingsTab />);
+
+    fireEvent.click(await waitFor(() => view.getByRole("button", { name: /添加供应商/ })));
+    fireEvent.click(await waitFor(() => view.getByTestId("pkce-provider-openai_codex_pkce")));
+    fireEvent.click(view.getByTestId("generate-pkce-auth-url-btn"));
+    const cbInput = await waitFor(() => view.getByTestId("pkce-callback-input"));
+    fireEvent.change(cbInput, {
+      target: { value: "http://localhost:1455/auth/callback?code=abc123&state=st_focus" },
+    });
+    fireEvent.click(view.getByTestId("verify-pkce-callback-btn"));
+
+    // Catalog / callback view closes and the new subscription channel is focused with a forced quota refresh.
+    await waitFor(() => assert.ok(view.queryByTestId("pkce-callback-input") === null), { timeout: 3000 });
+    await waitFor(() => assert.ok(quotaCalls.includes("openai-codex")), { timeout: 3000 });
+    await waitFor(() => assert.ok(view.getByTestId("subscription-quota-primary")), { timeout: 3000 });
+  } finally {
+    if (prevTauriInternals === undefined) {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    } else {
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        configurable: true,
+        writable: true,
+        value: prevTauriInternals,
+      });
+    }
+  }
 });

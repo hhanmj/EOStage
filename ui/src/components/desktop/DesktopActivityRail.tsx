@@ -108,12 +108,19 @@ export interface DesktopActivityRailProps {
   onLogoutAccount?: () => void;
 }
 
-export {
+import {
   SHELL_FONT_SIZES,
   MIN_SHELL_FONT_SIZE,
   MAX_SHELL_FONT_SIZE,
   DEFAULT_SHELL_FONT_SIZE,
 } from "../SettingsModal";
+
+export {
+  SHELL_FONT_SIZES,
+  MIN_SHELL_FONT_SIZE,
+  MAX_SHELL_FONT_SIZE,
+  DEFAULT_SHELL_FONT_SIZE,
+};
 
 export const NAV_ITEMS = [
   { route: "workbench", labelKey: "shell.nav.mapWorkbench", icon: Map },
@@ -209,6 +216,7 @@ export function DesktopActivityRail({
   onOpenSession,
   activeSessionId,
   sessionsRefreshKey,
+  fontSize = DEFAULT_SHELL_FONT_SIZE,
   settingsCategory,
   onSettingsCategoryChange,
   onCloseSettings,
@@ -236,6 +244,19 @@ export function DesktopActivityRail({
   const { t } = useI18n();
   const [localWidth, setLocalWidth] = useState<number>(readPersistedSidebarWidth);
   const currentWidth = controlledWidth ?? localWidth;
+  const fontScale = Number(
+    (
+      Math.min(
+        MAX_SHELL_FONT_SIZE,
+        Math.max(MIN_SHELL_FONT_SIZE, fontSize ?? DEFAULT_SHELL_FONT_SIZE)
+      ) / DEFAULT_SHELL_FONT_SIZE
+    ).toFixed(4)
+  );
+  const scaledCollapsedWidth = Math.round(COLLAPSED_RAIL_WIDTH * fontScale);
+  const scaledExpandedWidth = Math.max(
+    MIN_SIDEBAR_WIDTH,
+    Math.min(420, Math.round(currentWidth * fontScale))
+  );
   const navItems = NAV_ITEMS.map((item) => ({ ...item, label: t(item.labelKey) }));
   const [isDragging, setIsDragging] = useState(false);
   const [dragLiveWidth, setDragLiveWidth] = useState<number | null>(null);
@@ -287,7 +308,7 @@ export function DesktopActivityRail({
 
   const widthSpringRef = useRef<Spring1D>(
     createSpring(
-      expanded ? currentWidth : COLLAPSED_RAIL_WIDTH,
+      expanded ? scaledExpandedWidth : scaledCollapsedWidth,
       SPRING_PRESETS.sidebarExpand.k,
       SPRING_PRESETS.sidebarExpand.c
     )
@@ -492,7 +513,7 @@ export function DesktopActivityRail({
     setDragZoneExpanded(expanded);
 
     const startX = e.clientX;
-    const startW = expanded ? currentWidth : COLLAPSED_RAIL_WIDTH;
+    const startW = expanded ? scaledExpandedWidth : scaledCollapsedWidth;
     let zoneExpanded = expanded;
     const collapseBelow = expanded ? DRAG_COLLAPSE_BELOW : DRAG_EXPAND_ABOVE - DRAG_HYSTERESIS;
     const expandAbove = expanded ? DRAG_COLLAPSE_BELOW + DRAG_HYSTERESIS : DRAG_EXPAND_ABOVE;
@@ -508,12 +529,16 @@ export function DesktopActivityRail({
         clearSnapAnimation();
       }
 
+      const maxScaledWidth = Math.max(
+        MAX_SIDEBAR_WIDTH,
+        Math.min(420, Math.round(MAX_SIDEBAR_WIDTH * fontScale))
+      );
       if (!zoneExpanded) {
-        setDragLiveWidth(COLLAPSED_RAIL_WIDTH);
+        setDragLiveWidth(scaledCollapsedWidth);
       } else if (expanded) {
-        setDragLiveWidth(Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, rawW)));
+        setDragLiveWidth(Math.max(MIN_SIDEBAR_WIDTH, Math.min(maxScaledWidth, rawW)));
       } else {
-        setDragLiveWidth(Math.min(MAX_SIDEBAR_WIDTH, Math.max(currentWidth, Math.round(rawW))));
+        setDragLiveWidth(Math.min(maxScaledWidth, Math.max(scaledExpandedWidth, Math.round(rawW))));
       }
     };
 
@@ -539,11 +564,11 @@ export function DesktopActivityRail({
         if (!zoneExpanded) {
           onToggleExpanded?.();
         } else {
-          updateWidth(finalRawW);
+          updateWidth(finalRawW / fontScale);
         }
       } else if (zoneExpanded) {
-        if (finalRawW > currentWidth) {
-          updateWidth(finalRawW);
+        if (finalRawW > scaledExpandedWidth) {
+          updateWidth(finalRawW / fontScale);
         }
         onToggleExpanded?.();
       }
@@ -579,11 +604,11 @@ export function DesktopActivityRail({
   };
 
   const effectiveWidth = isDragging
-    ? (dragLiveWidth ?? (expanded ? currentWidth : COLLAPSED_RAIL_WIDTH))
-    : (expanded ? currentWidth : COLLAPSED_RAIL_WIDTH);
+    ? (dragLiveWidth ?? (expanded ? scaledExpandedWidth : scaledCollapsedWidth))
+    : (expanded ? scaledExpandedWidth : scaledCollapsedWidth);
   const sheetWidth = Math.max(
     MIN_SIDEBAR_WIDTH,
-    effectiveWidth >= MIN_SIDEBAR_WIDTH ? effectiveWidth : currentWidth
+    effectiveWidth >= MIN_SIDEBAR_WIDTH ? effectiveWidth : scaledExpandedWidth
   );
   const widthAnimating = !reducedMotion && !springWidthActive && (!isDragging || snapAnimating);
 
@@ -766,7 +791,7 @@ export function DesktopActivityRail({
     }
     widthSpringRef.current.t = effectiveWidth;
 
-    const fullExpandedW = Math.max(MIN_SIDEBAR_WIDTH, currentWidth);
+    const fullExpandedW = Math.max(MIN_SIDEBAR_WIDTH, scaledExpandedWidth);
     const hdrNaturalH = headerNaturalHeightRef.current;
     const fadeEls = Array.from(navEl!.querySelectorAll<HTMLElement>("[data-rail-fade]"));
     const activeBtnForMorph =
@@ -778,7 +803,7 @@ export function DesktopActivityRail({
 
     const applyContinuousMorph = (w: number) => {
       const p = clamp(
-        (w - COLLAPSED_RAIL_WIDTH) / Math.max(1, fullExpandedW - COLLAPSED_RAIL_WIDTH),
+        (w - scaledCollapsedWidth) / Math.max(1, fullExpandedW - scaledCollapsedWidth),
         0,
         1
       );
@@ -794,14 +819,18 @@ export function DesktopActivityRail({
       }
 
       // 顶部保持固定高度槽位（展开横向展示标题与搜索/收件箱；收起后在同高槽位内上下堆叠搜索与收件箱），确保下方 6 枚导航图标绝不垂直上移跳跃
-      // 激活导航项底色胶囊随宽度从整行平滑收缩为 30x30 图标方块（使用首帧预测量尺寸，保持 top 恒定零垂直跳跃）
+      // 激活导航项底色胶囊随宽度从整行平滑收缩为居中缩放后的图标方块（使用首帧预测量尺寸，保持 top 恒定零垂直跳跃）
       const pill = navHighlightRef.current;
       if (pill && initialActiveRect) {
-        const expandedLeft = initialActiveRect.width > 30 ? initialActiveRect.left : 10;
+        const collapsedBtnSize = Math.round(30 * fontScale);
+        const collapsedBtnLeft = Math.max(0, (scaledCollapsedWidth - collapsedBtnSize) / 2);
+        const expandedLeft = initialActiveRect.width > collapsedBtnSize ? initialActiveRect.left : 10;
         const expandedWidth =
-          initialActiveRect.width > 30 ? initialActiveRect.width : Math.max(30, fullExpandedW - 20);
-        const contractedLeft = expandedLeft + (11 - expandedLeft) * (1 - p);
-        const contractedWidth = 30 + Math.max(0, expandedWidth - 30) * p;
+          initialActiveRect.width > collapsedBtnSize
+            ? initialActiveRect.width
+            : Math.max(collapsedBtnSize, fullExpandedW - 20);
+        const contractedLeft = expandedLeft + (collapsedBtnLeft - expandedLeft) * (1 - p);
+        const contractedWidth = collapsedBtnSize + Math.max(0, expandedWidth - collapsedBtnSize) * p;
         const currentTop = initialActiveRect.top;
         const currentRect = {
           left: contractedLeft,
@@ -835,10 +864,10 @@ export function DesktopActivityRail({
         railSettleTimerRef.current = null;
       }
       if (!targetExpanded) {
-        applyContinuousMorph(COLLAPSED_RAIL_WIDTH);
-        snapSpring(widthSpringRef.current, COLLAPSED_RAIL_WIDTH);
+        applyContinuousMorph(scaledCollapsedWidth);
+        snapSpring(widthSpringRef.current, scaledCollapsedWidth);
         if (navRef.current) {
-          navRef.current.style.width = `${COLLAPSED_RAIL_WIDTH}px`;
+          navRef.current.style.width = `${scaledCollapsedWidth}px`;
         }
         resetHelpWrapStyles();
         try {
@@ -898,8 +927,8 @@ export function DesktopActivityRail({
 
       stepSpringSubdivided(widthSpringRef.current, dt);
       const w = targetExpanded
-        ? clamp(widthSpringRef.current.x, COLLAPSED_RAIL_WIDTH, effectiveWidth)
-        : Math.max(COLLAPSED_RAIL_WIDTH, widthSpringRef.current.x);
+        ? clamp(widthSpringRef.current.x, scaledCollapsedWidth, effectiveWidth)
+        : Math.max(scaledCollapsedWidth, widthSpringRef.current.x);
 
       if (navRef.current) {
         navRef.current.style.width = `${w.toFixed(2)}px`;
@@ -916,7 +945,7 @@ export function DesktopActivityRail({
 
     railRafRef.current = window.requestAnimationFrame(tick);
     railSettleTimerRef.current = window.setTimeout(finishWidthSpringSettle, 460);
-  }, [activePrimaryNavIdx, activeRoute, currentWidth, effectiveWidth, isDragging, reducedMotion, snapAnimating, targetExpanded]);
+  }, [activePrimaryNavIdx, activeRoute, currentWidth, effectiveWidth, fontScale, isDragging, reducedMotion, scaledCollapsedWidth, snapAnimating, targetExpanded]);
 
   // 主导航栏共享弹性跟随高亮条（悬停与激活态平滑拉伸切换；收放宽度动画进行中由连续形变循环统一接管）
   useLayoutEffect(() => {
@@ -963,7 +992,7 @@ export function DesktopActivityRail({
         const rect = measureRelativeLayoutRect(container, targetBtn);
         targetStretchyHighlight(
           navHighlightStateRef.current,
-          { left: 11, top: rect.top, width: 30, height: rect.height },
+          { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
           true,
           SPRING_PRESETS.trail
         );
@@ -1063,7 +1092,7 @@ export function DesktopActivityRail({
     navHighlightRafRef.current = window.requestAnimationFrame(tickPill);
     // WKWebView 后台/节流导致 rAF 停顿时的确定性落定兜底，确保移出后阴影必归 0
     navHighlightSettleTimerRef.current = window.setTimeout(settleNavHighlight, 220);
-  }, [activePrimaryNavIdx, activeRoute, hoveredNavIdx, isExpandedView, sheetWidth, springWidthActive]);
+  }, [activePrimaryNavIdx, activeRoute, fontScale, hoveredNavIdx, isExpandedView, scaledCollapsedWidth, sheetWidth, springWidthActive]);
 
   // 设置侧边栏共享弹性跟随高亮条（与主侧边栏 UX 统一）
   useEffect(() => {
@@ -1193,7 +1222,7 @@ export function DesktopActivityRail({
     };
     settingsHighlightRafRef.current = window.requestAnimationFrame(tickPill);
     settingsHighlightSettleTimerRef.current = window.setTimeout(settleSettingsHighlight, 220);
-  }, [activeRoute, hoveredSettingsKey, normalizedSettingsKey, reducedMotion, sheetWidth, targetExpanded]);
+  }, [activeRoute, fontScale, hoveredSettingsKey, normalizedSettingsKey, reducedMotion, scaledCollapsedWidth, sheetWidth, targetExpanded]);
 
   const navMotionClass = cn(
     widthAnimating
@@ -1241,7 +1270,11 @@ export function DesktopActivityRail({
 
   const navStyleWidth =
     springBrowserMode && !isDragging && !snapAnimating && !reducedMotion
-      ? clamp(widthSpringRef.current.x, COLLAPSED_RAIL_WIDTH, MAX_SIDEBAR_WIDTH)
+      ? clamp(
+          widthSpringRef.current.x,
+          scaledCollapsedWidth,
+          Math.max(MAX_SIDEBAR_WIDTH, scaledExpandedWidth)
+        )
       : effectiveWidth;
 
   return (
@@ -1263,8 +1296,8 @@ export function DesktopActivityRail({
       {activeRoute === "settings" ? (
         <div
           style={{
-            width: targetExpanded ? `${sheetWidth}px` : `${COLLAPSED_RAIL_WIDTH}px`,
-            minWidth: targetExpanded ? `${sheetWidth}px` : `${COLLAPSED_RAIL_WIDTH}px`,
+            width: targetExpanded ? `${sheetWidth}px` : `${scaledCollapsedWidth}px`,
+            minWidth: targetExpanded ? `${sheetWidth}px` : `${scaledCollapsedWidth}px`,
           }}
           className={cn(
             "flex h-full shrink-0 flex-col pt-2 pb-2",
@@ -1278,13 +1311,13 @@ export function DesktopActivityRail({
               aria-label={t("shell.nav.backToWorkspace")}
               title={t("shell.nav.backToWorkspace")}
               className={cn(
-                "relative z-10 flex h-[30px] items-center text-[13px] font-medium text-[#18181b] transition-colors hover:bg-black/[0.06] cursor-pointer overflow-hidden whitespace-nowrap dark:text-[#f4f4f5] dark:hover:bg-white/[0.07]",
+                "relative z-10 flex sp-rail-row items-center text-[13px] font-medium text-[#18181b] transition-colors hover:bg-black/[0.06] cursor-pointer overflow-hidden whitespace-nowrap dark:text-[#f4f4f5] dark:hover:bg-white/[0.07]",
                 targetExpanded
                   ? "flex-1 gap-2.5 rounded-[9px] px-[8.5px]"
-                  : "w-[30px] justify-center rounded-[8px] px-0"
+                  : "sp-rail-icon-btn justify-center rounded-[8px] px-0"
               )}
             >
-              <ArrowLeft className="h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
+              <ArrowLeft className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6]" />
               {targetExpanded && <span className="truncate">{t("shell.nav.back")}</span>}
             </button>
           </div>
@@ -1351,10 +1384,10 @@ export function DesktopActivityRail({
                       aria-current={isActive ? "page" : undefined}
                       data-active={isActive ? "true" : "false"}
                       className={cn(
-                        "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden whitespace-nowrap",
+                        "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden whitespace-nowrap",
                         targetExpanded
                           ? "w-full gap-2.5 rounded-[9px] px-[8.5px]"
-                          : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                          : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                         isActive
                           ? cn(
                               "font-medium text-[#18181b] dark:text-white",
@@ -1371,7 +1404,7 @@ export function DesktopActivityRail({
                             )
                       )}
                     >
-                      <Icon className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                      <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                       {targetExpanded && <span className="truncate whitespace-nowrap">{label}</span>}
                     </button>
                   );
@@ -1384,18 +1417,19 @@ export function DesktopActivityRail({
         <div
           ref={expandedSheetRef}
           style={{
-            width: isExpandedView ? `${sheetWidth}px` : `${COLLAPSED_RAIL_WIDTH}px`,
-            minWidth: isExpandedView ? `${sheetWidth}px` : `${COLLAPSED_RAIL_WIDTH}px`,
+            width: isExpandedView ? `${sheetWidth}px` : `${scaledCollapsedWidth}px`,
+            minWidth: isExpandedView ? `${sheetWidth}px` : `${scaledCollapsedWidth}px`,
           }}
           className="flex h-full shrink-0 flex-col"
         >
-          {/* 1. Fixed-Height Top Header Slot: keeps primary nav pinned at identical Y coordinates in expanded & collapsed modes */}
+          {/* 1. Scaled Header Slot: keeps Search/Inbox accessible in both expanded & collapsed modes without clipping under font scaling */}
           <div
             ref={headerBlockRef}
             data-rail-spring-row=""
+            style={{ height: fontScale === 1 && !isExpandedView ? undefined : `${Math.round(60 * fontScale)}px` }}
             className={cn(
-              "flex h-[60px] shrink-0 items-center",
-              isExpandedView ? "justify-between px-3.5" : "justify-center px-2"
+              "flex shrink-0 items-center",
+              isExpandedView ? "justify-between px-3.5" : "h-[60px] justify-center px-0"
             )}
           >
             {isExpandedView && (
@@ -1423,12 +1457,9 @@ export function DesktopActivityRail({
                 onClick={() => onOpenCommandPalette?.()}
                 title={t("shell.nav.commandPaletteTitle")}
                 aria-label={t("shell.nav.commandPaletteAria")}
-                className={cn(
-                  "flex items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
-                  isExpandedView ? "h-[27px] w-[27px]" : "h-[26px] w-[30px]"
-                )}
+                className="flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
               >
-                <Search className="h-[15px] w-[15px] stroke-[1.75]" />
+                <Search className="sp-rail-icon h-[15px] w-[15px] stroke-[1.75]" />
               </button>
 
               <button
@@ -1440,12 +1471,11 @@ export function DesktopActivityRail({
                 title={t("shell.titlebar.notifications")}
                 aria-label={t("shell.titlebar.notifications")}
                 className={cn(
-                  "relative flex items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
-                  isExpandedView ? "h-[27px] w-[27px]" : "h-[26px] w-[30px]",
+                  "relative flex sp-rail-header-icon-btn items-center justify-center rounded-[8px] text-[#52525b] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
                   inboxOpen && "bg-black/[0.072] text-[#18181b] dark:bg-white/[0.09] dark:text-white"
                 )}
               >
-                <Inbox className="h-[15px] w-[15px] stroke-[1.75]" />
+                <Inbox className="sp-rail-icon h-[15px] w-[15px] stroke-[1.75]" />
                 {(unreadCount > 0 || hasUnreadChangelog) && (
                   <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[#2563eb]" />
                 )}
@@ -1494,13 +1524,13 @@ export function DesktopActivityRail({
                 aria-label={t("shell.titlebar.newChat")}
                 title={t("shell.titlebar.newChat")}
                 className={cn(
-                  "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
-                  isExpandedView ? "w-full gap-2.5 rounded-[9px] px-[8.5px]" : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                  "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
+                  isExpandedView ? "w-full gap-2.5 rounded-[9px] px-[8.5px]" : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                   "text-[#3f3f46] dark:text-[#a1a1aa]",
                   !springNavReady && (isExpandedView ? "hover:bg-black/[0.045] dark:hover:bg-white/[0.052]" : "hover:bg-black/[0.048] dark:hover:bg-white/[0.06]")
                 )}
               >
-                <Plus className="h-[15px] w-[15px] shrink-0 stroke-[1.75] text-[#52525b] dark:text-[#a1a1aa]" />
+                <Plus className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.75] text-[#52525b] dark:text-[#a1a1aa]" />
                 {isExpandedView && (
                   <span data-rail-fade="" className="truncate">
                     {t("shell.titlebar.newChat")}
@@ -1543,13 +1573,13 @@ export function DesktopActivityRail({
                       title={t(item.labelKey)}
                       aria-current={isActive ? "page" : undefined}
                       className={cn(
-                        "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
+                        "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                         isExpandedView
                           ? cn(
                               "w-full rounded-[9px] px-[8.5px]",
                               isDownloads ? "justify-between gap-2" : "gap-2.5"
                             )
-                          : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                          : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                         isActive
                           ? cn(
                               "font-medium text-[#18181b] dark:text-white",
@@ -1564,7 +1594,7 @@ export function DesktopActivityRail({
                       {isDownloads ? (
                         <>
                           <span className="flex items-center gap-2.5 truncate">
-                            <Icon className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                            <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                             {isExpandedView && (
                               <span data-rail-fade="" className="truncate">
                                 {expandedText}
@@ -1587,7 +1617,7 @@ export function DesktopActivityRail({
                         </>
                       ) : (
                         <>
-                          <Icon className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                          <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                           {isExpandedView && (
                             <span data-rail-fade="" className="truncate">
                               {expandedText}
@@ -1632,10 +1662,10 @@ export function DesktopActivityRail({
                           }
                           aria-expanded={dataCatalogOpen}
                           className={cn(
-                            "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
+                            "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                             isExpandedView
                               ? "w-full justify-between gap-2 rounded-[9px] px-[8.5px]"
-                              : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                              : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                             dataCatalogOpen
                               ? cn(
                                   "font-medium text-[#18181b] dark:text-white",
@@ -1648,7 +1678,7 @@ export function DesktopActivityRail({
                           )}
                         >
                           <span className="flex min-w-0 items-center gap-2.5 truncate">
-                            <Layers className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                            <Layers className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                             {isExpandedView && (
                               <span data-rail-fade="" className="truncate">
                                 {t("shell.titlebar.dataCatalog")}
@@ -1687,10 +1717,10 @@ export function DesktopActivityRail({
                           title={t("shell.nav.allChats")}
                           aria-current={!dataCatalogOpen && activeRoute === "history" ? "page" : undefined}
                           className={cn(
-                            "relative z-10 flex h-[30px] items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
+                            "relative z-10 flex sp-rail-row items-center text-[13px] transition-colors cursor-pointer outline-none overflow-hidden",
                             isExpandedView
                               ? "w-full gap-2.5 rounded-[9px] px-[8.5px]"
-                              : "mx-auto w-[30px] justify-center rounded-[8px] px-0",
+                              : "mx-auto sp-rail-icon-btn justify-center rounded-[8px] px-0",
                             !dataCatalogOpen && activeRoute === "history"
                               ? cn(
                                   "font-medium text-[#18181b] dark:text-white",
@@ -1702,7 +1732,7 @@ export function DesktopActivityRail({
                                 )
                           )}
                         >
-                          <BookOpen className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+                          <BookOpen className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                           {isExpandedView && (
                             <span data-rail-fade="" className="truncate">
                               {t("shell.nav.allChats")}
@@ -1747,7 +1777,13 @@ export function DesktopActivityRail({
           )}
 
           {/* 4. Bottom Account Card + Footer Help/Settings */}
-          <div ref={accountRef} className="relative mt-auto border-t border-black/[0.06] px-[11px] pt-2 dark:border-white/[0.08]">
+          <div
+            ref={accountRef}
+            className={cn(
+              "relative mt-auto border-t border-black/[0.06] pt-2 dark:border-white/[0.08]",
+              isExpandedView ? "px-[11px]" : "px-0 flex flex-col items-center"
+            )}
+          >
             <button
               type="button"
               data-testid="rail-account-btn"
@@ -1773,11 +1809,11 @@ export function DesktopActivityRail({
                 "flex items-center rounded-[8px] text-left transition-colors cursor-pointer outline-none",
                 isExpandedView
                   ? "w-full gap-2 px-2 py-1.5 text-[#3f3f46] hover:bg-black/[0.048] hover:text-[#18181b] dark:text-[#d4d4d8] dark:hover:bg-white/[0.06] dark:hover:text-white"
-                  : "h-[30px] w-[30px] justify-center text-[#71717a] hover:bg-black/[0.06] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
+                  : "mx-auto sp-rail-icon-btn justify-center text-[#71717a] hover:bg-black/[0.06] hover:text-[#18181b] dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
                 accountMenuOpen && "bg-black/[0.072] dark:bg-white/[0.09]"
               )}
             >
-              <User className="h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
+              <User className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
               {isExpandedView && (
                 <div data-rail-fade="" className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-[12.5px] font-medium leading-[1.25] text-[#18181b] dark:text-[#f4f4f5]">
@@ -1879,8 +1915,8 @@ export function DesktopActivityRail({
           <div
             ref={helpRef}
             className={cn(
-              "relative flex px-[11px] py-2",
-              isExpandedView ? "flex-row items-center" : "flex-col items-center gap-1"
+              "relative flex py-2",
+              isExpandedView ? "px-[11px] flex-row items-center" : "px-0 flex-col items-center gap-1"
             )}
           >
             <div
@@ -1895,10 +1931,10 @@ export function DesktopActivityRail({
                 title={t("shell.accountRail.aboutEostageTitle")}
                 className={cn(
                   "flex items-center justify-center rounded-[8px] text-[#71717a] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white",
-                  isExpandedView ? "h-[27px] w-[27px]" : "h-[30px] w-[30px]"
+                  isExpandedView ? "sp-rail-header-icon-btn" : "sp-rail-icon-btn"
                 )}
               >
-                <HelpCircle className="h-[15px] w-[15px] stroke-[1.6]" />
+                <HelpCircle className="sp-rail-icon h-[15px] w-[15px] stroke-[1.6]" />
               </button>
             </div>
 
@@ -1908,9 +1944,9 @@ export function DesktopActivityRail({
               onClick={handleOpenSettings}
               aria-label={t("shell.nav.settings")}
               title={t("shell.nav.settings")}
-              className="flex h-[30px] w-[30px] items-center justify-center rounded-[8px] text-[#71717a] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
+              className="flex sp-rail-icon-btn items-center justify-center rounded-[8px] text-[#71717a] transition-colors hover:bg-black/[0.06] hover:text-[#18181b] cursor-pointer dark:text-[#a1a1aa] dark:hover:bg-white/[0.07] dark:hover:text-white"
             >
-              <Settings className="h-[15px] w-[15px] stroke-[1.6]" />
+              <Settings className="sp-rail-icon h-[15px] w-[15px] stroke-[1.6]" />
             </button>
           </div>
         </div>
