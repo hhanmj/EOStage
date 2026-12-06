@@ -289,6 +289,54 @@ pub struct Hyp3LocalProductDetails {
     pub product_manifest: Option<Hyp3ProductManifest>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hyp3MintpyTropoMethod {
+    #[default]
+    Pyaps,
+    Opera,
+    Gacos,
+    HeightCorrelation,
+    No,
+}
+
+impl Hyp3MintpyTropoMethod {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pyaps => "pyaps",
+            Self::Opera => "opera",
+            Self::Gacos => "gacos",
+            Self::HeightCorrelation => "height_correlation",
+            Self::No => "no",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hyp3MintpyUnwrapErrorMethod {
+    #[default]
+    No,
+    Bridging,
+    PhaseClosure,
+    BridgingPhaseClosure,
+}
+
+impl Hyp3MintpyUnwrapErrorMethod {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Bridging => "bridging",
+            Self::PhaseClosure => "phase_closure",
+            Self::BridgingPhaseClosure => "bridging+phase_closure",
+        }
+    }
+
+    const fn requires_conncomp(self) -> bool {
+        matches!(self, Self::Bridging | Self::BridgingPhaseClosure)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hyp3PrepareMintpyWorkspaceRequest {
     pub deployment: Hyp3Deployment,
@@ -298,9 +346,23 @@ pub struct Hyp3PrepareMintpyWorkspaceRequest {
     #[serde(default)]
     pub use_gacos: bool,
     #[serde(default)]
+    pub tropo_method: Option<Hyp3MintpyTropoMethod>,
+    #[serde(default)]
+    pub unwrap_error_method: Option<Hyp3MintpyUnwrapErrorMethod>,
+    #[serde(default)]
     pub coherence_threshold: Option<f64>,
     #[serde(default)]
     pub reference_lalo: Option<String>,
+}
+
+impl Hyp3PrepareMintpyWorkspaceRequest {
+    fn resolved_tropo_method(&self) -> Hyp3MintpyTropoMethod {
+        self.tropo_method.unwrap_or(if self.use_gacos {
+            Hyp3MintpyTropoMethod::Gacos
+        } else {
+            Hyp3MintpyTropoMethod::Pyaps
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1729,6 +1791,7 @@ impl Hyp3RuntimeState {
         let mut parsed_pairs: Vec<ParsedHyp3TxtMetadata> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut all_pairs_have_conncomp = true;
+        let mut all_pairs_have_water_mask = true;
 
         for plan in &planned_archives {
             let pair_dir = canon_interferograms.join(&plan.stem);
@@ -1778,11 +1841,24 @@ impl Hyp3RuntimeState {
                 parsed_pairs.push(meta);
             }
             all_pairs_have_conncomp &= plan.has_conncomp;
+            all_pairs_have_water_mask &= plan.has_water_mask;
             unpacked_pair_count += 1;
         }
-        if !all_pairs_have_conncomp {
+        if let Some(warning) = mintpy_water_mask_warning(all_pairs_have_water_mask) {
+            warnings.push(warning.to_owned());
+        }
+        let requested_unwrap_error_method = req.unwrap_error_method.unwrap_or_default();
+        let (unwrap_error_method, unwrap_warning) = resolve_mintpy_unwrap_error_method(
+            requested_unwrap_error_method,
+            all_pairs_have_conncomp,
+        );
+        if let Some(warning) = unwrap_warning {
+            warnings.push(warning);
+        }
+        let tropo_method = req.resolved_tropo_method();
+        if tropo_method == Hyp3MintpyTropoMethod::Gacos {
             warnings.push(
-                "部分产物缺少 connected-components 栅格，MintPy unwrapError.method 将使用 no。"
+                "GACOS 模式会将工作区重投影到 WGS84（EPSG:4326），并要求在 ./GACOS 下提供与全部 SAR 观测日期配对且非空的 .ztd + .ztd.rsc（或 .ztd.tif）文件。"
                     .to_owned(),
             );
         }
@@ -1807,15 +1883,16 @@ impl Hyp3RuntimeState {
 
         let cfg_text = build_mintpy_cfg_text(
             &batch_slug,
-            req.use_gacos,
+            tropo_method,
+            unwrap_error_method,
             coh_thresh,
             safe_ref_lalo.as_deref(),
             all_pairs_have_conncomp,
+            all_pairs_have_water_mask,
         );
         let prep_text = build_mintpy_prep_script_text();
         let plot_text = build_workspace_plot_script_text(&batch_slug);
-        let run_sh_text = "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 prepare_hyp3_for_mintpy.py\nsmallbaselineApp.py smallbaselineApp.cfg\npython3 plot_baseline_network.py --input ./bperp_file.txt --color-by coherence --coh-file ./coherenceSpatialAvg.txt -o ./out_baseline_network\n";
-        let run_ps1_text = "$ErrorActionPreference = 'Stop'\nSet-Location -Path $PSScriptRoot\npython prepare_hyp3_for_mintpy.py\nsmallbaselineApp.py smallbaselineApp.cfg\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\n";
+        let (run_sh_text, run_ps1_text) = build_mintpy_launcher_scripts(tropo_method);
 
         let cfg_path = canon_ws.join("smallbaselineApp.cfg");
         let prep_script_path = canon_ws.join("prepare_hyp3_for_mintpy.py");
@@ -1828,8 +1905,8 @@ impl Hyp3RuntimeState {
         write_text_file_checked(&prep_script_path, &canon_ws, &prep_text)?;
         write_text_file_checked(&bperp_file_path, &canon_ws, &bperp_text)?;
         write_text_file_checked(&plot_script_path, &canon_ws, &plot_text)?;
-        write_text_file_checked(&run_script_sh_path, &canon_ws, run_sh_text)?;
-        write_text_file_checked(&run_script_ps1_path, &canon_ws, run_ps1_text)?;
+        write_text_file_checked(&run_script_sh_path, &canon_ws, &run_sh_text)?;
+        write_text_file_checked(&run_script_ps1_path, &canon_ws, &run_ps1_text)?;
 
         // Persist workspace directory in allowlist so `hyp3_open_output_dir` can safely open it
         let canon_ws_str = canon_ws.to_string_lossy().into_owned();
@@ -3402,6 +3479,7 @@ struct PlannedWorkspaceArchive {
     zip_path: PathBuf,
     entries: Vec<PlannedWorkspaceEntry>,
     has_conncomp: bool,
+    has_water_mask: bool,
 }
 
 fn ensure_no_symlink_components(root: &Path, path: &Path) -> Result<(), ShellError> {
@@ -3489,6 +3567,7 @@ fn plan_workspace_archive(
     let mut entries = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut has_conncomp = false;
+    let mut has_water_mask = false;
     let mut has_metadata = false;
     let mut has_unwrapped = false;
     let mut has_coherence = false;
@@ -3543,6 +3622,7 @@ fn plan_workspace_archive(
             .ok_or_else(|| shell_err("HYP3_ZIP_BOMB_BLOCKED", "解压体积计数溢出"))?;
         let lower = stripped.to_string_lossy().to_ascii_lowercase();
         has_conncomp |= lower.ends_with("_conncomp.tif");
+        has_water_mask |= lower.ends_with("_water_mask.tif");
         has_unwrapped |= lower.ends_with("_unw_phase.tif");
         has_coherence |= lower.ends_with("_corr.tif");
         has_metadata |= lower.ends_with(".txt") && !lower.ends_with("readme.md.txt");
@@ -3564,6 +3644,7 @@ fn plan_workspace_archive(
         zip_path,
         entries,
         has_conncomp,
+        has_water_mask,
     })
 }
 
@@ -3976,23 +4057,72 @@ pub(crate) fn sanitize_reference_lalo(raw: &str) -> Option<String> {
     Some(format!("{lat:.6}, {lon:.6}"))
 }
 
+fn mintpy_water_mask_warning(all_pairs_have_water_mask: bool) -> Option<&'static str> {
+    if all_pairs_have_water_mask {
+        None
+    } else {
+        Some(
+            "部分产物缺少水体掩膜，smallbaselineApp.cfg 已注释 mintpy.load.waterMaskFile；MintPy 将不应用水体掩膜。",
+        )
+    }
+}
+
+fn resolve_mintpy_unwrap_error_method(
+    requested: Hyp3MintpyUnwrapErrorMethod,
+    all_pairs_have_conncomp: bool,
+) -> (Hyp3MintpyUnwrapErrorMethod, Option<String>) {
+    if requested.requires_conncomp() && !all_pairs_have_conncomp {
+        (
+            Hyp3MintpyUnwrapErrorMethod::No,
+            Some(
+                "请求的 bridging 解缠误差校正缺少完整的 connected-components 栅格，已自动降级为 no，避免掩盖低相干山体滑坡信号。"
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (requested, None)
+    }
+}
+
 fn build_mintpy_cfg_text(
     batch_slug: &str,
-    use_gacos: bool,
+    tropo_method: Hyp3MintpyTropoMethod,
+    unwrap_error_method: Hyp3MintpyUnwrapErrorMethod,
     coh_thresh: f64,
     ref_lalo: Option<&str>,
     has_conncomp: bool,
+    has_water_mask: bool,
 ) -> String {
-    let tropo_method = if use_gacos { "gacos" } else { "pyaps" };
-    let unwrap_method = if has_conncomp {
-        "bridging+phase_closure"
-    } else {
-        "no"
-    };
     let conncomp_line = if has_conncomp {
         "mintpy.load.connCompFile      = ./aligned/*/*_conncomp_clip.tif"
     } else {
         "# mintpy.load.connCompFile omitted: no connected-components layers were supplied"
+    };
+    let water_mask_line = if has_water_mask {
+        "mintpy.load.waterMaskFile     = ./aligned/*/*_water_mask_clip.tif"
+    } else {
+        "# mintpy.load.waterMaskFile omitted: no water-mask layers were supplied"
+    };
+    let unwrap_method = unwrap_error_method.as_str();
+    let unwrap_parameters = if unwrap_error_method.requires_conncomp() {
+        "mintpy.unwrapError.connCompMinArea = 100\nmintpy.unwrapError.bridgePtsRadius = 5"
+    } else {
+        ""
+    };
+    let tropo_options = match tropo_method {
+        Hyp3MintpyTropoMethod::Pyaps => {
+            "mintpy.troposphericDelay.method = pyaps\nmintpy.troposphericDelay.weatherModel = ERA5"
+        }
+        Hyp3MintpyTropoMethod::Opera => {
+            "# OPERA correction reuses the configured NASA Earthdata credentials.\nmintpy.troposphericDelay.method = opera"
+        }
+        Hyp3MintpyTropoMethod::Gacos => {
+            "mintpy.troposphericDelay.method = gacos\nmintpy.troposphericDelay.gacosDir = ./GACOS"
+        }
+        Hyp3MintpyTropoMethod::HeightCorrelation => {
+            "# Height correlation can trade high-relief topography errors against deformation.\nmintpy.troposphericDelay.method = height_correlation"
+        }
+        Hyp3MintpyTropoMethod::No => "mintpy.troposphericDelay.method = no",
     };
     let ref_line = match ref_lalo {
         Some(lalo) => format!("mintpy.reference.lalo             = {lalo}"),
@@ -4001,13 +4131,14 @@ fn build_mintpy_cfg_text(
     format!(
         r#"# EOStage / HyP3-to-MintPy Configuration (workspace batch: {batch_slug})
 mintpy.load.processor         = hyp3
+mintpy.load.updateMode        = yes
 ##-------- Geotiff inputs (generated by prepare_hyp3_for_mintpy.py)
 mintpy.load.unwFile           = ./aligned/*/*_unw_phase_clip.tif
 mintpy.load.corFile           = ./aligned/*/*_corr_clip.tif
 mintpy.load.demFile           = ./aligned/*/*_dem_clip.tif
 mintpy.load.incAngleFile      = ./aligned/*/*_lv_theta_clip.tif
 mintpy.load.azAngleFile       = ./aligned/*/*_lv_phi_clip.tif
-mintpy.load.waterMaskFile     = ./aligned/*/*_water_mask_clip.tif
+{water_mask_line}
 {conncomp_line}
 ##-------- Network & Phase Unwrapping Quality
 mintpy.network.coherenceBased = yes
@@ -4015,13 +4146,31 @@ mintpy.network.minCoherence   = {coh_thresh:.2}
 mintpy.network.keepMinSpanTree = yes
 mintpy.networkInversion.weightFunc = var
 mintpy.unwrapError.method     = {unwrap_method}
+{unwrap_parameters}
 ##-------- Reference & Tropospheric Delay
+mintpy.solidEarthTides        = yes
 {ref_line}
-mintpy.troposphericDelay.method = {tropo_method}
+{tropo_options}
 mintpy.deramp                 = linear
 mintpy.topographicResidual    = yes
 "#
     )
+}
+
+fn build_mintpy_launcher_scripts(tropo_method: Hyp3MintpyTropoMethod) -> (String, String) {
+    let target_srs_arg = if tropo_method == Hyp3MintpyTropoMethod::Gacos {
+        " --target-srs EPSG:4326"
+    } else {
+        ""
+    };
+    let tropo_method = tropo_method.as_str();
+    let run_sh_text = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 prepare_hyp3_for_mintpy.py --tropo-method {tropo_method}{target_srs_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython3 plot_baseline_network.py --input ./bperp_file.txt --color-by coherence --coh-file ./coherenceSpatialAvg.txt -o ./out_baseline_network\n"
+    );
+    let run_ps1_text = format!(
+        "$ErrorActionPreference = 'Stop'\nSet-Location -Path $PSScriptRoot\npython prepare_hyp3_for_mintpy.py --tropo-method {tropo_method}{target_srs_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\n"
+    );
+    (run_sh_text, run_ps1_text)
 }
 
 pub(crate) fn build_mintpy_prep_script_text() -> String {
@@ -4030,17 +4179,20 @@ pub(crate) fn build_mintpy_prep_script_text() -> String {
 Align unpacked EOStage HyP3 GeoTIFF interferograms onto a common bounding grid for MintPy
 and export 3-column mean spatial coherence table (`coherenceSpatialAvg.txt`).
 Usage:
-  python3 prepare_hyp3_for_mintpy.py
+  python3 prepare_hyp3_for_mintpy.py --tropo-method pyaps
+  python3 prepare_hyp3_for_mintpy.py --tropo-method gacos --target-srs EPSG:4326
 """
 
 from __future__ import annotations
 
 import argparse
+from importlib import metadata
 import re
 import shutil
 from pathlib import Path
+
 import numpy as np
-from osgeo import gdal
+from osgeo import gdal, osr
 
 gdal.UseExceptions()
 
@@ -4055,37 +4207,188 @@ LAYER_SUFFIXES = (
 )
 
 
-def compute_common_bounds(tifs: list[Path]):
-    lefts, bottoms, rights, tops = [], [], [], []
-    srs_wkt, x_res, y_res = None, None, None
+def parse_version(value: str) -> tuple[int, int, int] | None:
+    match = re.match(r"^\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", value)
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor or 0), int(patch or 0)
+
+
+def require_distribution_version(distribution: str, minimum: tuple[int, int, int]) -> None:
+    try:
+        installed = metadata.version(distribution)
+    except metadata.PackageNotFoundError:
+        raise SystemExit(
+            f"{distribution} is not installed. Install {distribution} >= {'.'.join(map(str, minimum))}."
+        )
+    parsed = parse_version(installed)
+    if parsed is None:
+        raise SystemExit(
+            f"Cannot parse the installed {distribution} version. Reinstall {distribution} >= {'.'.join(map(str, minimum))}."
+        )
+    if parsed < minimum:
+        raise SystemExit(
+            f"{distribution} {installed} is too old. Install {distribution} >= {'.'.join(map(str, minimum))}."
+        )
+
+
+def validate_cdsapirc() -> None:
+    config = Path.home() / ".cdsapirc"
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise SystemExit(
+            "CDS credentials are missing or unreadable. Create ~/.cdsapirc with a current key and URL, then retry."
+        )
+    if "api/v2" in text.lower() or re.search(r"(?im)^\s*UID\s*:", text):
+        raise SystemExit(
+            "~/.cdsapirc uses a legacy CDS configuration. Replace the api/v2 URL and colon-prefixed UID key with the current CDS API format; no credential values are shown."
+        )
+
+
+def extract_pair_dates(name: str) -> tuple[str, str] | None:
+    match = re.search(r"_(\d{8})(?:T\d{6})?_(\d{8})(?:T\d{6})?_", name)
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def remove_stale_gacos_h5() -> None:
+    cache = Path("./inputs/GACOS.h5")
+    if not cache.is_file():
+        return
+    try:
+        if cache.stat().st_size == 0:
+            cache.unlink()
+            print("Removed empty stale ./inputs/GACOS.h5.")
+            return
+        import h5py
+    except OSError:
+        raise SystemExit("Cannot inspect ./inputs/GACOS.h5. Remove it manually if it is corrupted, then retry.")
+    except ImportError:
+        return
+    try:
+        with h5py.File(cache, "r"):
+            pass
+    except (OSError, ValueError):
+        try:
+            cache.unlink()
+        except OSError:
+            raise SystemExit("Cannot remove unreadable ./inputs/GACOS.h5. Remove it manually, then retry.")
+        print("Removed unreadable stale ./inputs/GACOS.h5.")
+
+
+def preflight_gacos(input_dir: Path) -> None:
+    gacos_dir = Path("./GACOS")
+    if not gacos_dir.is_dir():
+        raise SystemExit("GACOS mode requires a ./GACOS directory containing dated ZTD files.")
+    remove_stale_gacos_h5()
+    dates: set[str] = set()
+    for path in input_dir.rglob("*"):
+        pair_dates = extract_pair_dates(path.name)
+        if pair_dates:
+            dates.update(pair_dates)
+    if not dates:
+        raise SystemExit("Cannot determine SAR observation dates from interferogram pair names.")
+    missing: list[str] = []
+    for date in sorted(dates):
+        ztd = gacos_dir / f"{date}.ztd"
+        ztd_rsc = gacos_dir / f"{date}.ztd.rsc"
+        ztd_tif = gacos_dir / f"{date}.ztd.tif"
+        raw_pair_ready = (
+            ztd.is_file()
+            and ztd.stat().st_size > 0
+            and ztd_rsc.is_file()
+            and ztd_rsc.stat().st_size > 0
+        )
+        tif_ready = ztd_tif.is_file() and ztd_tif.stat().st_size > 0
+        if not raw_pair_ready and not tif_ready:
+            missing.append(date)
+    if missing:
+        raise SystemExit(
+            "GACOS files are missing or empty for SAR observation dates: "
+            + ", ".join(missing)
+            + ". Provide non-empty YYYYMMDD.ztd + YYYYMMDD.ztd.rsc (or YYYYMMDD.ztd.tif) for every date."
+        )
+
+
+def preflight_check(tropo_method: str, input_dir: Path) -> None:
+    require_distribution_version("mintpy", (1, 6, 4))
+    if tropo_method == "pyaps":
+        require_distribution_version("pyaps3", (0, 3, 7))
+        require_distribution_version("cdsapi", (0, 7, 2))
+        validate_cdsapirc()
+    elif tropo_method == "gacos":
+        preflight_gacos(input_dir)
+
+
+def compute_common_bounds(tifs: list[Path], target_srs: str | None = None):
+    records = []
+    projection_refs = []
     for tif in tifs:
         ds = gdal.Open(str(tif), gdal.GA_ReadOnly)
         if ds is None:
             continue
+        projection = ds.GetProjection()
+        source_srs = osr.SpatialReference()
+        if source_srs.ImportFromWkt(projection) != 0:
+            raise RuntimeError(f"Missing or invalid SRS for {tif}")
+        if not any(source_srs.IsSame(existing) for existing in projection_refs):
+            projection_refs.append(source_srs)
         gt = ds.GetGeoTransform()
-        w, h = ds.RasterXSize, ds.RasterYSize
-        if srs_wkt is None:
-            srs_wkt = ds.GetProjection()
-            x_res = abs(gt[1])
-            y_res = abs(gt[5])
+        records.append((source_srs, gt, ds.RasterXSize, ds.RasterYSize))
+    if not records:
+        raise RuntimeError("No readable GeoTIFF rasters found for common-grid calculation.")
+
+    if target_srs:
+        destination_srs = osr.SpatialReference()
+        if destination_srs.SetFromUserInput(target_srs) != 0:
+            raise RuntimeError(f"Invalid target SRS: {target_srs}")
+    elif len(projection_refs) > 1:
+        print("Mixed SRS/UTM zones detected; using WGS84 (EPSG:4326) for the common grid.")
+        destination_srs = osr.SpatialReference()
+        destination_srs.ImportFromEPSG(4326)
+    else:
+        destination_srs = None
+
+    lefts, bottoms, rights, tops = [], [], [], []
+    first_bounds = None
+    first_size = None
+    for source_srs, gt, width, height in records:
         x0, y1 = gt[0], gt[3]
-        x1 = x0 + w * gt[1]
-        y0 = y1 + h * gt[5]
-        lefts.append(min(x0, x1))
-        rights.append(max(x0, x1))
-        bottoms.append(min(y0, y1))
-        tops.append(max(y0, y1))
+        x1 = x0 + width * gt[1]
+        y0 = y1 + height * gt[5]
+        if destination_srs is not None:
+            transform = osr.CoordinateTransformation(source_srs, destination_srs)
+            xmin, ymin, xmax, ymax = transform.TransformBounds(
+                min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), 21
+            )
+        else:
+            xmin, ymin, xmax, ymax = min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+        lefts.append(xmin)
+        rights.append(xmax)
+        bottoms.append(ymin)
+        tops.append(ymax)
+        if first_bounds is None:
+            first_bounds = (xmin, ymin, xmax, ymax)
+            first_size = (width, height)
+
     bounds = (max(lefts), max(bottoms), min(rights), min(tops))
     if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
         raise RuntimeError(f"Empty spatial intersection across HyP3 files: {bounds}")
+    if destination_srs is None:
+        srs_wkt = records[0][0].ExportToWkt()
+        x_res = abs(records[0][1][1])
+        y_res = abs(records[0][1][5])
+    else:
+        srs_wkt = destination_srs.ExportToWkt()
+        width, height = first_size
+        x_res = (first_bounds[2] - first_bounds[0]) / width
+        y_res = (first_bounds[3] - first_bounds[1]) / height
+    if x_res <= 0.0 or y_res <= 0.0:
+        raise RuntimeError("GeoTIFF rasters must have positive pixel dimensions.")
     return bounds, srs_wkt, x_res, y_res
-
-
-def extract_pair_dates(name: str) -> tuple[str, str] | None:
-    m = re.search(r"_(\d{8})(?:T\d{6})?_(\d{8})(?:T\d{6})?_", name)
-    if not m:
-        return None
-    return m.group(1), m.group(2)
 
 
 def main() -> None:
@@ -4093,16 +4396,27 @@ def main() -> None:
     parser.add_argument("--input-dir", type=Path, default=Path("./interferograms"))
     parser.add_argument("--aligned-dir", type=Path, default=Path("./aligned"))
     parser.add_argument("--coh-out", type=Path, default=Path("./coherenceSpatialAvg.txt"))
+    parser.add_argument(
+        "--target-srs",
+        default=None,
+        help="Explicit output SRS, for example EPSG:4326; mixed source SRS/UTM zones default to WGS84.",
+    )
+    parser.add_argument(
+        "--tropo-method",
+        choices=("pyaps", "opera", "gacos", "height_correlation", "no"),
+        default="pyaps",
+    )
     args = parser.parse_args()
 
+    preflight_check(args.tropo_method, args.input_dir)
     pair_dirs = sorted(d for d in args.input_dir.iterdir() if d.is_dir())
     corrs = [next(iter(d.rglob("*_corr.tif")), None) for d in pair_dirs]
     corrs = [p for p in corrs if p is not None]
     if not corrs:
         raise SystemExit("No *_corr.tif found under ./interferograms.")
 
-    (xmin, ymin, xmax, ymax), srs_wkt, xres, yres = compute_common_bounds(corrs)
-    print(f"Common grid bounds: {xmin:.2f}, {ymin:.2f}, {xmax:.2f}, {ymax:.2f} (res={xres}m)")
+    (xmin, ymin, xmax, ymax), srs_wkt, xres, yres = compute_common_bounds(corrs, args.target_srs)
+    print(f"Common grid bounds: {xmin:.2f}, {ymin:.2f}, {xmax:.2f}, {ymax:.2f} (res={xres})")
 
     coh_rows: list[str] = ["# date1    date2     mean_coherence"]
     for d in pair_dirs:
@@ -5841,12 +6155,53 @@ mod tests {
 
     #[test]
     fn mintpy_cfg_selects_unwrap_mode_from_conncomp_and_plot_text_is_generic() {
-        let with_conncomp = build_mintpy_cfg_text("batch", false, 0.4, None, true);
+        assert_eq!(
+            Hyp3MintpyTropoMethod::default(),
+            Hyp3MintpyTropoMethod::Pyaps
+        );
+        assert_eq!(
+            Hyp3MintpyUnwrapErrorMethod::default(),
+            Hyp3MintpyUnwrapErrorMethod::No
+        );
+        let default_cfg = build_mintpy_cfg_text(
+            "batch",
+            Hyp3MintpyTropoMethod::Pyaps,
+            Hyp3MintpyUnwrapErrorMethod::No,
+            0.4,
+            None,
+            true,
+            true,
+        );
+        assert!(default_cfg.contains("mintpy.unwrapError.method     = no"));
+        assert!(default_cfg.contains("mintpy.load.updateMode        = yes"));
+        assert!(default_cfg.contains("mintpy.solidEarthTides        = yes"));
+        assert!(default_cfg.contains("mintpy.troposphericDelay.weatherModel = ERA5"));
+        assert!(!default_cfg.contains("mintpy.unwrapError.connCompMinArea"));
+
+        let with_conncomp = build_mintpy_cfg_text(
+            "batch",
+            Hyp3MintpyTropoMethod::Pyaps,
+            Hyp3MintpyUnwrapErrorMethod::BridgingPhaseClosure,
+            0.4,
+            None,
+            true,
+            true,
+        );
         assert!(with_conncomp.contains("mintpy.unwrapError.method     = bridging+phase_closure"));
+        assert!(with_conncomp.contains("mintpy.unwrapError.connCompMinArea = 100"));
+        assert!(with_conncomp.contains("mintpy.unwrapError.bridgePtsRadius = 5"));
         assert!(with_conncomp
             .lines()
             .any(|line| { line.trim_start().starts_with("mintpy.load.connCompFile") }));
-        let without_conncomp = build_mintpy_cfg_text("batch", false, 0.4, None, false);
+        let without_conncomp = build_mintpy_cfg_text(
+            "batch",
+            Hyp3MintpyTropoMethod::Pyaps,
+            Hyp3MintpyUnwrapErrorMethod::No,
+            0.4,
+            None,
+            false,
+            true,
+        );
         assert!(without_conncomp.contains("mintpy.unwrapError.method     = no"));
         assert!(!without_conncomp
             .lines()
@@ -5854,6 +6209,108 @@ mod tests {
         let plot = build_workspace_plot_script_text("batch");
         assert!(plot.contains("whitespace-delimited 9-column baseline"));
         assert!(plot.contains("PLOT_STYLE"));
+    }
+
+    #[test]
+    fn mintpy_cfg_omits_water_mask_when_absent_and_warns() {
+        let cfg = build_mintpy_cfg_text(
+            "batch",
+            Hyp3MintpyTropoMethod::Pyaps,
+            Hyp3MintpyUnwrapErrorMethod::No,
+            0.4,
+            None,
+            false,
+            false,
+        );
+        assert!(cfg.contains("# mintpy.load.waterMaskFile omitted"));
+        assert!(!cfg
+            .lines()
+            .any(|line| { line.trim_start().starts_with("mintpy.load.waterMaskFile") }));
+        let warning = mintpy_water_mask_warning(false).unwrap();
+        assert!(warning.contains("mintpy.load.waterMaskFile"));
+        assert!(mintpy_water_mask_warning(true).is_none());
+    }
+
+    #[test]
+    fn mintpy_request_maps_legacy_use_gacos_and_adds_wgs84_warp_flag() {
+        let legacy: Hyp3PrepareMintpyWorkspaceRequest =
+            serde_json::from_str(r#"{"deployment":"basic","batch_name":"batch","use_gacos":true}"#)
+                .unwrap();
+        assert_eq!(legacy.resolved_tropo_method(), Hyp3MintpyTropoMethod::Gacos);
+        let default_request: Hyp3PrepareMintpyWorkspaceRequest =
+            serde_json::from_str(r#"{"deployment":"basic","batch_name":"batch"}"#).unwrap();
+        assert_eq!(
+            default_request.resolved_tropo_method(),
+            Hyp3MintpyTropoMethod::Pyaps
+        );
+        assert_eq!(
+            legacy.unwrap_error_method.unwrap_or_default(),
+            Hyp3MintpyUnwrapErrorMethod::No
+        );
+        let (run_sh, run_ps1) = build_mintpy_launcher_scripts(legacy.resolved_tropo_method());
+        assert!(run_sh.contains("--tropo-method gacos --target-srs EPSG:4326"));
+        assert!(run_ps1.contains("--tropo-method gacos --target-srs EPSG:4326"));
+
+        let explicit: Hyp3PrepareMintpyWorkspaceRequest = serde_json::from_str(
+            r#"{"deployment":"basic","batch_name":"batch","use_gacos":true,"tropo_method":"opera"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.resolved_tropo_method(),
+            Hyp3MintpyTropoMethod::Opera
+        );
+        let (run_sh, run_ps1) = build_mintpy_launcher_scripts(explicit.resolved_tropo_method());
+        assert!(run_sh.contains("--tropo-method opera"));
+        assert!(!run_sh.contains("--target-srs"));
+        assert!(!run_ps1.contains("--target-srs"));
+    }
+
+    #[test]
+    fn mintpy_cfg_supports_opera_tropo_method() {
+        let cfg = build_mintpy_cfg_text(
+            "batch",
+            Hyp3MintpyTropoMethod::Opera,
+            Hyp3MintpyUnwrapErrorMethod::No,
+            0.4,
+            None,
+            false,
+            true,
+        );
+        assert!(cfg.contains("mintpy.troposphericDelay.method = opera"));
+        assert!(cfg.contains("NASA Earthdata credentials"));
+        assert!(!cfg.contains("mintpy.troposphericDelay.weatherModel"));
+    }
+
+    #[test]
+    fn mintpy_unwrap_downgrades_to_no_with_warning_when_conncomp_missing() {
+        let (resolved, warning) =
+            resolve_mintpy_unwrap_error_method(Hyp3MintpyUnwrapErrorMethod::Bridging, false);
+        assert_eq!(resolved, Hyp3MintpyUnwrapErrorMethod::No);
+        assert!(warning.unwrap().contains("自动降级为 no"));
+        let (resolved, warning) = resolve_mintpy_unwrap_error_method(
+            Hyp3MintpyUnwrapErrorMethod::BridgingPhaseClosure,
+            true,
+        );
+        assert_eq!(resolved, Hyp3MintpyUnwrapErrorMethod::BridgingPhaseClosure);
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn mintpy_generated_prep_script_compiles() {
+        let dir = TempDirGuard::new("mintpy-prep-compile");
+        let script_path = dir.0.join("prepare_hyp3_for_mintpy.py");
+        fs::write(&script_path, build_mintpy_prep_script_text()).unwrap();
+        let output = Command::new("python3")
+            .arg("-m")
+            .arg("py_compile")
+            .arg(&script_path)
+            .output()
+            .expect("python3 must be available to validate the generated MintPy prep script");
+        assert!(
+            output.status.success(),
+            "generated Python script failed syntax validation: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -6191,6 +6648,8 @@ Baseline: -61.24\n";
                     batch_name: "test-job".to_owned(),
                     workspace_dir: Some(ws_dir.to_string_lossy().into_owned()),
                     use_gacos: true,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: Some(0.42),
                     reference_lalo: Some("31.86, 117.28".to_owned()),
                 },
@@ -6198,6 +6657,14 @@ Baseline: -61.24\n";
             .unwrap();
         assert_eq!(result.unpacked_pair_count, 1);
         assert_eq!(result.valid_bperp_count, 1);
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("mintpy.load.waterMaskFile")));
+        assert!(result
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("EPSG:4326")));
         assert!(Path::new(&result.cfg_path).is_file());
         assert!(Path::new(&result.bperp_file_path).is_file());
         assert!(Path::new(&result.plot_script_path).is_file());
@@ -6237,6 +6704,8 @@ Baseline: -61.24\n";
                     batch_name: "test-job".to_owned(),
                     workspace_dir: Some(ws_dir.to_string_lossy().into_owned()),
                     use_gacos: true,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: Some(0.42),
                     reference_lalo: Some("31.86, 117.28".to_owned()),
                 },
@@ -6276,6 +6745,8 @@ Baseline: -61.24\n";
                     batch_name: "test-job".to_owned(),
                     workspace_dir: Some(ws_slip.to_string_lossy().into_owned()),
                     use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: None,
                     reference_lalo: None,
                 },
@@ -6299,6 +6770,8 @@ Baseline: -61.24\n";
                     batch_name: "test-job".to_owned(),
                     workspace_dir: Some(ws_slip.to_string_lossy().into_owned()),
                     use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: None,
                     reference_lalo: None,
                 },
@@ -6321,6 +6794,8 @@ Baseline: -61.24\n";
                         batch_name: "test-job".to_owned(),
                         workspace_dir: Some(symlink_ws.to_string_lossy().into_owned()),
                         use_gacos: false,
+                        tropo_method: None,
+                        unwrap_error_method: None,
                         coherence_threshold: None,
                         reference_lalo: None,
                     },
