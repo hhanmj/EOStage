@@ -133,7 +133,7 @@ import {
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
 
-import { WorkbenchGlobeMap, type GlobeRuntime } from "./WorkbenchGlobeMap";
+import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap } from "@/lib/spatial/globeProtocol";
 
@@ -1791,6 +1791,8 @@ function MapToolbar({
   onDrawActiveChange,
   onClearLayers,
   onToggleLayers,
+  onZoomIn,
+  onZoomOut,
   declutter = false,
 }: {
   declutter?: boolean;
@@ -1806,6 +1808,8 @@ function MapToolbar({
   onDrawActiveChange: (active: boolean) => void;
   onClearLayers: () => void;
   onToggleLayers: () => void;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
 }) {
   const { t } = useI18n();
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -1881,34 +1885,30 @@ function MapToolbar({
     >
       {declutter ? (
         <>
-          {!globeMode && (
-            <>
-              <MapToolButton
-                declutter
-                dataTestId="map-tool-btn-zoom-in"
-                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 0 ? tooltipId : undefined}
-                title={t("panels.map.zoomIn")}
-                onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
-                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
-                onBlurButton={hideFluidTooltip}
-                onClick={() => map?.zoomIn()}
-              >
-                <Plus className="h-4 w-4" />
-              </MapToolButton>
-              <MapToolButton
-                declutter
-                dataTestId="map-tool-btn-zoom-out"
-                ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 1 ? tooltipId : undefined}
-                title={t("panels.map.zoomOut")}
-                onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
-                onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
-                onBlurButton={hideFluidTooltip}
-                onClick={() => map?.zoomOut()}
-              >
-                <Minus className="h-4 w-4" />
-              </MapToolButton>
-            </>
-          )}
+          <MapToolButton
+            declutter
+            dataTestId="map-tool-btn-zoom-in"
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 0 ? tooltipId : undefined}
+            title={t("panels.map.zoomIn")}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
+            onBlurButton={hideFluidTooltip}
+            onClick={onZoomIn}
+          >
+            <Plus className="h-4 w-4" />
+          </MapToolButton>
+          <MapToolButton
+            declutter
+            dataTestId="map-tool-btn-zoom-out"
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 1 ? tooltipId : undefined}
+            title={t("panels.map.zoomOut")}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
+            onBlurButton={hideFluidTooltip}
+            onClick={onZoomOut}
+          >
+            <Minus className="h-4 w-4" />
+          </MapToolButton>
           {globeToggleEnabled && (
             <MapToolButton
               declutter
@@ -1995,22 +1995,20 @@ function MapToolbar({
         </>
       ) : (
         <>
-          {!globeMode && (
-            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
-              <MapToolButton
-                title={t("panels.map.zoomIn")}
-                onClick={() => map?.zoomIn()}
-              >
-                <Plus className="h-4 w-4" />
-              </MapToolButton>
-              <MapToolButton
-                title={t("panels.map.zoomOut")}
-                onClick={() => map?.zoomOut()}
-              >
-                <Minus className="h-4 w-4" />
-              </MapToolButton>
-            </div>
-          )}
+          <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
+            <MapToolButton
+              title={t("panels.map.zoomIn")}
+              onClick={onZoomIn}
+            >
+              <Plus className="h-4 w-4" />
+            </MapToolButton>
+            <MapToolButton
+              title={t("panels.map.zoomOut")}
+              onClick={onZoomOut}
+            >
+              <Minus className="h-4 w-4" />
+            </MapToolButton>
+          </div>
           {globeToggleEnabled && (
             <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
               <MapToolButton
@@ -2543,6 +2541,31 @@ function MapStatusOverlay({
       </div>
       {contextMenuOverlay}
     </>
+  );
+}
+
+function GlobeStatusOverlay({ status }: { status: GlobeMapStatus }) {
+  const { t } = useI18n();
+  const pointer = status.pointer;
+  const coordinate = pointer === null
+    ? t("panels.map.offGlobeCoordinates")
+    : `${(pointer?.[0] ?? status.center[0]).toFixed(4)}, ${(pointer?.[1] ?? status.center[1]).toFixed(4)}`;
+  return (
+    <div
+      data-testid="map-coordinate-overlay"
+      data-map-status="external_tiles_ready"
+      data-on-globe={pointer === null ? "false" : "true"}
+      className={cn(
+        MAP_CHIP_BASE_CLASS,
+        "pointer-events-none absolute left-3 bottom-3 z-[520] flex max-w-[calc(100%-3rem)] items-center gap-2 select-none",
+      )}
+    >
+      <span className="w-[6px] h-[6px] rounded-full shrink-0 bg-sp-success-text" />
+      <span className="shrink-0 text-sp-text-secondary">{t(pointer !== undefined ? "panels.map.coordinatePointer" : "panels.map.coordinateCenter")}</span>
+      <span data-testid="map-context-coords" className="min-w-0 truncate font-mono tabular-nums text-sp-text">
+        {coordinate} · Z{Math.round(status.zoom)}
+      </span>
+    </div>
   );
 }
 
@@ -3166,6 +3189,8 @@ function WorkbenchMapComponent({
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
   const [globeMode, setGlobeMode] = useState(false);
+  const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
+  const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
   const globeBasemapKey = effectiveLayerKey;
   const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
   const [layersOpen, setLayersOpen] = useState(false);
@@ -3856,6 +3881,7 @@ function WorkbenchMapComponent({
       : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
     : tileUrlWithUserToken(layer.url, effectiveToken);
   const effectiveBaseSubdomains = isCartoLayer && cartoFallbackActive ? [] : layer.subdomains;
+  const globeAttributionLayer = MAP_LAYERS[resolveGlobeBasemap(effectiveLayerKey)];
   const effectiveBaseAttribution =
     isCartoLayer && cartoFallbackActive ? "&copy; Esri" : layer.attribution;
   const effectiveBaseAttributionFull =
@@ -3875,9 +3901,10 @@ function WorkbenchMapComponent({
         .trim();
 
     if (effectiveBaseAttribution) {
-      const cleaned = clean(effectiveBaseAttribution);
+      const cleaned = clean(globeMode ? globeAttributionLayer.attribution : effectiveBaseAttribution);
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
+    if (globeMode) return credits;
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
       const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
       if (enabled && hasTiandituToken && annotation.attribution) {
@@ -3899,6 +3926,8 @@ function WorkbenchMapComponent({
   }, [
     declutter,
     effectiveBaseAttribution,
+    globeMode,
+    globeAttributionLayer,
     effectiveAnnotations,
     hasTiandituToken,
     previewTileLayerVisible,
@@ -3911,16 +3940,16 @@ function WorkbenchMapComponent({
 
   const attributionCreditsText = useMemo(() => {
     if (!declutter) return "";
-    const fullBase = effectiveBaseAttributionFull
+    const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
       .replaceAll("天地图", t("panels.mapAttribution.tianditu"))
       .replaceAll("高德地图", t("panels.mapAttribution.amap"))
       .trim();
     const extraCredits = attributionLayerCredits.slice(1);
-    const parts = ["Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
+    const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [declutter, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [declutter, globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
 
   useEffect(() => {
     if (baseTileRuntime.status === "loading") {
@@ -4193,6 +4222,8 @@ function WorkbenchMapComponent({
           fitBbox={displayFitBbox}
           layers={globeLayers}
           onSceneSelect={handleSceneSelect}
+          onZoomControlsChange={setGlobeZoomControls}
+          onStatusChange={setGlobeStatus}
           loadRuntime={globeRuntimeLoader}
           loadImage={globeImageLoader}
         />
@@ -4925,6 +4956,8 @@ function WorkbenchMapComponent({
       </MapContainer>
       )}
 
+      {globeMode && globeStatus && <GlobeStatusOverlay status={globeStatus} />}
+
       {globeToggleEnabled && globeMode && globeBasemapFallback && (
         <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
           {t("panels.map.globeGcj02FallbackHint")}
@@ -5107,6 +5140,7 @@ function WorkbenchMapComponent({
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
             if (!globeMode && drawActive) onDrawActiveChange(false);
+            if (!globeMode) setGlobeStatus(null);
             setGlobeMode((current) => !current);
           }}
           layersOpen={layersOpen}
@@ -5114,6 +5148,8 @@ function WorkbenchMapComponent({
           onDrawActiveChange={onDrawActiveChange}
           onClearLayers={onClearLayers}
           onToggleLayers={toggleLayers}
+          onZoomIn={() => globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn()}
+          onZoomOut={() => globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut()}
           declutter={declutter}
         />
       )}
@@ -5354,7 +5390,7 @@ function WorkbenchMapComponent({
         </div>
       ) : null}
 
-      {declutter && !globeMode && (
+      {declutter && (
         <div
           ref={attributionRef}
           onMouseEnter={() => setAttributionHovered(true)}
@@ -5370,13 +5406,13 @@ function WorkbenchMapComponent({
               title={attributionCreditsText}
             >
               <a
-                href="https://leafletjs.com"
+                href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="shrink-0 text-sp-text hover:underline cursor-pointer"
                 onClick={(e) => e.stopPropagation()}
               >
-                Leaflet
+                {globeMode ? "MapLibre" : "Leaflet"}
               </a>
               {attributionLayerCredits.length > 0 && (
                 <span className="min-w-0 truncate"> · {attributionLayerCredits.join(" · ")}</span>

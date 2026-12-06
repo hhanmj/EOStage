@@ -35,7 +35,7 @@ function fakeRuntime(styleLoaded = true) {
   const handlers = new Map<string, (...args: any[]) => void>();
   const sources = new Map<string, any>();
   const layers = new Map<string, any>();
-  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, canvas: { style: { cursor: "" } }, map: null as any };
+  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, canvas: { style: { cursor: "" } }, map: null as any };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
@@ -45,9 +45,11 @@ function fakeRuntime(styleLoaded = true) {
       sources.clear();
       layers.clear();
       state.styles.push(options.style);
+      state.center = { lng: options.center[0], lat: options.center[1] };
+      state.zoom = options.zoom;
       queueMicrotask(() => handlers.get("style.load")?.());
     }
-    addControl() {}
+    addControl() { state.controls += 1; }
     on(event: string, handler: (...args: any[]) => void) { handlers.set(event, handler); return this; }
     setStyle(style: unknown) {
       state.styles.push(style);
@@ -70,7 +72,17 @@ function fakeRuntime(styleLoaded = true) {
     removeLayer(id: string) { layers.delete(id); }
     removeSource(id: string) { sources.delete(id); }
     isStyleLoaded() { return styleLoaded; }
-    fitBounds(bounds: unknown, options: unknown) { state.fits.push({ bounds, options }); }
+    fitBounds(bounds: unknown, options: unknown) {
+      state.fits.push({ bounds, options });
+      const [[south, west], [north, east]] = bounds as [[number, number], [number, number]];
+      state.center = { lng: (west + east) / 2, lat: (south + north) / 2 };
+      state.zoom = 5;
+      handlers.get("move")?.();
+    }
+    getCenter() { return state.center; }
+    getZoom() { return state.zoom; }
+    zoomIn() { state.zoom += 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
+    zoomOut() { state.zoom -= 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
     getStyle() { return { layers: [...layers.values()] }; }
     queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
     getCanvas() { return state.canvas; }
@@ -143,7 +155,7 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   await waitFor(() => assert.equal(imageInstances.length, 1));
-  assert.equal(view.queryByTestId("map-coordinate-overlay"), null);
+  assert.ok(view.getByTestId("map-context-coords").textContent?.includes("· Z"));
 
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
@@ -207,9 +219,12 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
   } };
   act(() => globe.handlers.get("mousemove")?.({ point: { x: 200, y: 50 } }));
   assert.equal(view.getByTestId("map-coordinate-overlay").getAttribute("data-on-globe"), "false");
-  assert.equal(view.getByTestId("map-context-coords").textContent, "球外 · 坐标不可用");
+  assert.ok(view.getByTestId("map-context-coords").textContent?.startsWith("球外 · 坐标不可用"));
   act(() => globe.handlers.get("mouseout")?.());
-  assert.equal(view.queryByTestId("map-coordinate-overlay"), null);
+  assert.ok(view.getByTestId("map-coordinate-overlay"));
+  assert.equal(view.getByTestId("map-context-coords").textContent?.includes("球外"), false);
+  act(() => globe.handlers.get("mousemove")?.({ point: { x: 50, y: 50 } }));
+  assert.equal(view.getByTestId("map-context-coords").textContent, "0.0000, 0.0000 · Z5");
   act(() => globe.handlers.get("click")?.({ point: { x: 200, y: 50 } }));
   assert.equal(selections, 0);
   act(() => globe.handlers.get("click")?.({ point: { x: 50, y: 50 } }));
@@ -278,17 +293,28 @@ test("invalid AOI bounds do not move the globe camera", async () => {
   assert.equal(globe.state.fits.length, fits);
 });
 
-test("3D mode hides Leaflet zoom controls, status, and attribution", async () => {
+test("3D keeps toolbar zoom working and unified bottom-right attribution without engine controls", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
-  assert.equal(view.queryByRole("button", { name: "放大" }), null);
-  assert.equal(view.queryByRole("button", { name: "缩小" }), null);
-  assert.equal(view.queryByTestId("map-tool-btn-zoom-in"), null);
-  assert.equal(view.queryByTestId("map-tool-btn-zoom-out"), null);
-  assert.equal(view.queryByRole("button", { name: "地图来源" }), null);
-  assert.equal(view.container.querySelector("[data-map-status]"), null);
+  const zoomIn = view.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
+  const zoomOut = view.getByTestId("map-tool-btn-zoom-out") as HTMLButtonElement;
+  assert.equal(zoomIn.disabled, false);
+  assert.equal(zoomOut.disabled, false);
+  const initialZoom = globe.state.zoom;
+  fireEvent.click(zoomIn);
+  assert.equal(globe.state.zoom, initialZoom + 1);
+  fireEvent.click(zoomOut);
+  assert.equal(globe.state.zoom, initialZoom);
+  assert.equal(globe.state.options[0].attributionControl, false);
+  assert.equal(globe.state.controls, 0);
+  const attribution = view.getByRole("button", { name: "地图来源" });
+  assert.ok(attribution.closest(".right-3"));
+  fireEvent.click(attribution);
+  assert.ok(view.getByText("MapLibre"));
+  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("Esri"));
+  assert.equal(view.queryByText("Leaflet"), null);
   assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-14"));
   assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-2"));
 });

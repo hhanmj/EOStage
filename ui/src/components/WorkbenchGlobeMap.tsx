@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { AttributionControl, GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions, NavigationControl } from "maplibre-gl";
+import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
 import { buildGlobeMapStyle, globePointerLonLat } from "@/lib/spatial/globeProtocol";
@@ -7,8 +7,6 @@ import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterO
 
 export type GlobeRuntime = {
   Map: new (options: MapOptions) => MapLibreMap;
-  NavigationControl: typeof NavigationControl;
-  AttributionControl: typeof AttributionControl;
 };
 
 export async function loadGlobeRuntime(): Promise<GlobeRuntime> {
@@ -44,12 +42,21 @@ function zoomForBbox(bbox: Bbox, width: number): number {
   return Math.max(0, Math.min(12, Math.log2(360 * width / (256 * Math.max(span, 0.01))) - 1));
 }
 
+export type GlobeZoomControls = { zoomIn: () => void; zoomOut: () => void };
+export type GlobeMapStatus = {
+  center: [number, number];
+  zoom: number;
+  pointer?: [number, number] | null;
+};
+
 export function WorkbenchGlobeMap({
   basemapKey,
   tiandituToken,
   fitBbox,
   layers,
   onSceneSelect,
+  onZoomControlsChange,
+  onStatusChange,
   loadRuntime = loadGlobeRuntime,
   loadImage = loadGlobeImage,
 }: {
@@ -58,6 +65,8 @@ export function WorkbenchGlobeMap({
   fitBbox: Bbox;
   layers: GlobeLayers;
   onSceneSelect?: (sceneId: string) => void;
+  onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
+  onStatusChange?: (status: GlobeMapStatus) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
 }) {
@@ -69,10 +78,13 @@ export function WorkbenchGlobeMap({
   const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
   const layersRef = useRef(layers);
   const selectRef = useRef(onSceneSelect);
+  const zoomControlsCallbackRef = useRef(onZoomControlsChange);
+  const statusCallbackRef = useRef(onStatusChange);
   layersRef.current = layers;
   selectRef.current = onSceneSelect;
+  zoomControlsCallbackRef.current = onZoomControlsChange;
+  statusCallbackRef.current = onStatusChange;
   const [styleVersion, setStyleVersion] = useState(0);
-  const [pointer, setPointer] = useState<[number, number] | null | undefined>(undefined);
   const [error, setError] = useState(false);
 
   useEffect(() => {
@@ -95,20 +107,31 @@ export function WorkbenchGlobeMap({
         mapRef.current = map;
         appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}`;
         setMapApi(map);
-        map.addControl(new runtime.NavigationControl({ visualizePitch: true }), "bottom-right");
-        map.addControl(new runtime.AttributionControl({ compact: true }), "bottom-left");
+        const reportStatus = (pointer?: [number, number] | null) => {
+          const center = map.getCenter();
+          statusCallbackRef.current?.({ center: [center.lng, center.lat], zoom: map.getZoom(), pointer });
+        };
+        zoomControlsCallbackRef.current?.({
+          zoomIn: () => map.zoomIn(),
+          zoomOut: () => map.zoomOut(),
+        });
+        reportStatus();
+        map.on("move", () => { if (!disposed) reportStatus(); });
+        map.on("zoom", () => { if (!disposed) reportStatus(); });
+        map.on("load", () => { if (!disposed) reportStatus(); });
         map.on("style.load", () => {
           if (disposed) return;
           styleReadyRef.current = true;
           setStyleVersion((value) => value + 1);
         });
         map.on("mousemove", (event) => {
+          if (disposed) return;
           const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
           const coordinate = pointerCoordinates(map, camera?.projectedCamera, event.point);
-          setPointer(coordinate);
+          reportStatus(coordinate);
           map.getCanvas().style.cursor = coordinate === null ? "default" : "";
         });
-        map.on("mouseout", () => setPointer(undefined));
+        map.on("mouseout", () => { if (!disposed) reportStatus(); });
         map.on("click", (event) => {
           const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
           if (pointerCoordinates(map, camera?.projectedCamera, event.point) === null) return;
@@ -129,6 +152,7 @@ export function WorkbenchGlobeMap({
       mapRef.current?.remove();
       mapRef.current = null;
       styleReadyRef.current = false;
+      zoomControlsCallbackRef.current?.(null);
     };
     // The map is created once; style changes are handled below without losing overlays.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -169,17 +193,6 @@ export function WorkbenchGlobeMap({
       {error ? (
         <div role="alert" className="absolute inset-x-4 top-4 rounded-sp-md border border-sp-line bg-sp-surface p-3 text-sm text-sp-text">
           {t("panels.map.globeUnavailable")}
-        </div>
-      ) : pointer !== undefined ? (
-        <div
-          data-testid="map-coordinate-overlay"
-          data-on-globe={pointer === null ? "false" : "true"}
-          className="pointer-events-none absolute bottom-10 left-3 z-[500] flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary shadow-overlay select-none"
-        >
-          <span>{t("panels.map.coordinatePointer")}</span>
-          <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
-            {pointer ? `${pointer[0].toFixed(4)}, ${pointer[1].toFixed(4)}` : t("panels.map.offGlobeCoordinates")}
-          </span>
         </div>
       ) : null}
     </div>
