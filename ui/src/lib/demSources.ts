@@ -235,6 +235,26 @@ export type FormalDemIdentity = {
   provider: string;
 };
 
+export const DEM_CODE_TO_RESOURCE_ID: Record<string, string> = {
+  COP30: "dem.cop30.v1",
+  COP90: "dem.cop90.v1",
+  FABDEM: "dem.fabdem.v1",
+  GEM15_DTM: "dem.gem15-dtm.v1",
+  GEM15_DSM: "dem.gem15-dsm.v1",
+  NISAR_DEM: "dem.nisar-dem.v1",
+  NASADEM: "dem.nasadem.v1",
+  SRTM_GL3: "dem.srtm-gl3.v1",
+  SRTM_GL1: "dem.srtm-gl1.v1",
+  AW3D30: "dem.aw3d30.v1",
+  SRTM_GL1_ELLIPSOIDAL: "dem.srtm-gl1-ellipsoidal.v1",
+  AW3D30_ELLIPSOIDAL: "dem.aw3d30-ellipsoidal.v1",
+  ASTER_GDEM_V3: "dem.aster-gdem.v3",
+};
+
+export const DEM_RESOURCE_ID_TO_CODE: Record<string, string> = Object.fromEntries(
+  Object.entries(DEM_CODE_TO_RESOURCE_ID).map(([code, resId]) => [resId, code]),
+);
+
 export function formalDemIdentity(dataset: string, requestedProvider = "auto"): FormalDemIdentity | null {
   const normalizedDataset = dataset.trim().toUpperCase();
   if (normalizedDataset === "USER_LOCAL") {
@@ -247,22 +267,7 @@ export function formalDemIdentity(dataset: string, requestedProvider = "auto"): 
   }
   const provider = resolvedDemProvider(normalizedDataset, requestedProvider);
   if (!provider) return null;
-  const resourceByDataset: Record<string, string> = {
-    COP30: "dem.cop30.v1",
-    COP90: "dem.cop90.v1",
-    FABDEM: "dem.fabdem.v1",
-    GEM15_DTM: "dem.gem15-dtm.v1",
-    GEM15_DSM: "dem.gem15-dsm.v1",
-    NISAR_DEM: "dem.nisar-dem.v1",
-    NASADEM: "dem.nasadem.v1",
-    SRTM_GL3: "dem.srtm-gl3.v1",
-    SRTM_GL1: "dem.srtm-gl1.v1",
-    AW3D30: "dem.aw3d30.v1",
-    SRTM_GL1_ELLIPSOIDAL: "dem.srtm-gl1-ellipsoidal.v1",
-    AW3D30_ELLIPSOIDAL: "dem.aw3d30-ellipsoidal.v1",
-    ASTER_GDEM_V3: "dem.aster-gdem.v3",
-  };
-  const resource_id = resourceByDataset[normalizedDataset];
+  const resource_id = DEM_CODE_TO_RESOURCE_ID[normalizedDataset];
   if (!resource_id) return null;
   const capability_id = normalizedDataset === "COP30" || normalizedDataset === "COP90"
     ? `capability.dem.${normalizedDataset.toLowerCase()}.${provider === "COPERNICUS_AWS" ? "aws" : "opentopography"}-download.v1`

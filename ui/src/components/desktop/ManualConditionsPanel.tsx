@@ -1348,7 +1348,7 @@ export function ManualConditionsPanel({
         if (missing.length > 0 && onRequireRuntimeComponents) {
           onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
         } else {
-          recordPreviewFailure(String(res.error || "本地 DEM 转换预览失败"));
+          recordPreviewFailure(String(res.error || t("mapWorkbench.helpers.conversionFailed")));
         }
       }
     } catch (err) {
@@ -1358,7 +1358,7 @@ export function ManualConditionsPanel({
       if (missing.length > 0 && onRequireRuntimeComponents) {
         onRequireRuntimeComponents(missing, "local_dem_convert", () => handlePreviewLocalDemConversion());
       } else {
-        recordPreviewFailure(explainActionError(err, "本地 DEM 转换预览失败"));
+        recordPreviewFailure(explainActionError(err, t("mapWorkbench.helpers.conversionFailed")));
       }
     } finally {
       setToolPreviewBusy(false);
