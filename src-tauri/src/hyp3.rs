@@ -371,6 +371,8 @@ pub struct Hyp3RuntimeState {
     token_cache: Arc<Mutex<Option<ResolvedEarthdataBearerToken>>>,
     downloads: Arc<Mutex<HashMap<DownloadKey, ActiveDownloadEntry>>>,
     orbit_sv_cache: Arc<Mutex<OrbitSvCache>>,
+    #[cfg(test)]
+    reuse_verification_barrier: Arc<std::sync::Barrier>,
 }
 
 impl Default for Hyp3RuntimeState {
@@ -386,6 +388,8 @@ impl Hyp3RuntimeState {
             token_cache: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(HashMap::new())),
             orbit_sv_cache: Arc::new(Mutex::new(OrbitSvCache::new())),
+            #[cfg(test)]
+            reuse_verification_barrier: Arc::new(std::sync::Barrier::new(1)),
         }
     }
 
@@ -634,7 +638,14 @@ impl Hyp3RuntimeState {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut store = load_store_unlocked(data_dir)?;
                 for (key, local_name) in id_aliases {
-                    store.job_name_aliases.insert(key, local_name);
+                    store
+                        .job_name_aliases
+                        .insert(key.clone(), local_name.clone());
+                    if key.starts_with("eo-") {
+                        store
+                            .job_name_aliases
+                            .insert(deployment_alias_key(deployment, &key), local_name);
+                    }
                 }
                 trim_alias_map(&mut store.job_name_aliases, 1_000);
                 merge_tracked_jobs(
@@ -677,7 +688,7 @@ impl Hyp3RuntimeState {
         recorder: Option<ExternalTaskRecorder>,
     ) -> Result<Hyp3SyncResponse, ShellError> {
         let (
-            resolved_name_filter,
+            resolved_name_filters,
             requested_name_filter,
             auto_download_enabled,
             has_output_dir,
@@ -689,9 +700,13 @@ impl Hyp3RuntimeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let prefs = load_prefs_unlocked(data_dir)?;
             let store = load_store_unlocked(data_dir)?;
-            let mapped = name_filter.as_deref().map(|nf| {
-                resolve_remote_name_filter(nf, &store.job_name_aliases)
-                    .unwrap_or_else(|| nf.to_owned())
+            let mapped = name_filter.as_deref().map(|requested| {
+                resolve_remote_name_filters(
+                    requested,
+                    deployment,
+                    &store.job_name_aliases,
+                    &store.jobs,
+                )
             });
             let out_ready = prefs
                 .default_output_dir
@@ -700,7 +715,7 @@ impl Hyp3RuntimeState {
                 .is_some_and(|s| !s.is_empty());
             (
                 mapped,
-                name_filter.clone(),
+                name_filter.clone().filter(|value| !value.trim().is_empty()),
                 prefs.auto_download_succeeded,
                 out_ready,
                 store.job_name_aliases,
@@ -708,17 +723,36 @@ impl Hyp3RuntimeState {
         };
 
         let client = Hyp3Client::new(deployment, proxy_policy).map_err(hyp3_err_to_shell)?;
-        let query = Hyp3ListJobsQuery {
-            name: resolved_name_filter.clone(),
-            ..Hyp3ListJobsQuery::default()
+        let query_names = if requested_name_filter.is_none() {
+            vec![None]
+        } else {
+            resolved_name_filters
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect::<Vec<_>>()
         };
-        let listed =
-            self.with_bearer_retry(proxy_policy, |token| client.list_jobs(token, &query))?;
+        let mut listed_by_id = HashMap::new();
+        let mut truncated = false;
+        for query_name in query_names {
+            let query = Hyp3ListJobsQuery {
+                name: query_name,
+                ..Hyp3ListJobsQuery::default()
+            };
+            let listed =
+                self.with_bearer_retry(proxy_policy, |token| client.list_jobs(token, &query))?;
+            truncated |= listed.truncated;
+            for job in listed.jobs {
+                listed_by_id.insert(job.job_id.clone(), job);
+            }
+        }
+        let listed_jobs = listed_by_id.into_values().collect::<Vec<_>>();
         let now = now_rfc3339();
         let listed_ids: HashSet<String> =
-            listed.jobs.iter().map(|job| job.job_id.clone()).collect();
-        let incoming: Vec<Hyp3TrackedJob> = listed
-            .jobs
+            listed_jobs.iter().map(|job| job.job_id.clone()).collect();
+        let incoming: Vec<Hyp3TrackedJob> = listed_jobs
             .into_iter()
             .map(|job| Hyp3TrackedJob {
                 deployment,
@@ -741,7 +775,7 @@ impl Hyp3RuntimeState {
                 &mut store.jobs,
                 deployment,
                 &incoming,
-                query.name.is_none() && !listed.truncated,
+                requested_name_filter.is_none() && !truncated,
                 &store.job_name_aliases,
             );
             refresh_local_existence(&mut store.jobs);
@@ -751,14 +785,19 @@ impl Hyp3RuntimeState {
 
         let response_jobs = match (
             requested_name_filter.as_deref(),
-            resolved_name_filter.as_deref(),
+            resolved_name_filters.as_deref(),
         ) {
-            (Some(requested), Some(remote)) => jobs_snapshot
+            (Some(requested), Some(remote_names)) => jobs_snapshot
                 .iter()
                 .filter(|tracked| {
                     tracked.deployment == deployment
                         && listed_ids.contains(&tracked.job.job_id)
-                        && tracked_job_matches_name_filter(tracked, requested, remote, &aliases)
+                        && tracked_job_matches_name_filter(
+                            tracked,
+                            requested,
+                            remote_names,
+                            &aliases,
+                        )
                 })
                 .cloned()
                 .collect::<Vec<_>>(),
@@ -777,7 +816,7 @@ impl Hyp3RuntimeState {
 
         Ok(Hyp3SyncResponse {
             jobs: response_jobs,
-            truncated: listed.truncated,
+            truncated,
             synced_at: now,
         })
     }
@@ -1055,93 +1094,85 @@ impl Hyp3RuntimeState {
                     };
                     let identity_ok =
                         load_download_identity(&dest_path).as_ref() == Some(&identity);
-                    if size_ok && identity_ok && validate_hyp3_zip_archive(&dest_path).is_ok() {
-                        let product_manifest =
-                            inspect_hyp3_zip_manifest(&dest_path, &tracked.job.job_type)
-                                .map_err(|msg| shell_err("HYP3_ZIP_CORRUPT", &msg))?;
-                        let prior_task_id = {
-                            let _io = self
-                                .io_lock
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let store = load_store_unlocked(data_dir)?;
-                            store
-                                .jobs
-                                .iter()
-                                .find(|item| {
-                                    item.deployment == deployment && item.job.job_id == job_id
-                                })
-                                .and_then(|item| item.local_downloads.get(&safe_filename))
-                                .and_then(|record| record.task_id.clone())
-                        };
-                        let saved_str = dest_path.to_string_lossy().into_owned();
-                        let started_at = Instant::now();
-                        let mut recorder_error = None;
-                        let recorded = if let Some(rec) = recorder.as_ref() {
-                            match rec(external_download_request(
+                    if size_ok && identity_ok {
+                        #[cfg(test)]
+                        self.reuse_verification_barrier.wait();
+                        if validate_hyp3_zip_archive(&dest_path).is_ok() {
+                            let product_manifest =
+                                inspect_hyp3_zip_manifest(&dest_path, &tracked.job.job_type)
+                                    .map_err(|msg| shell_err("HYP3_ZIP_CORRUPT", &msg))?;
+                            let saved_str = dest_path.to_string_lossy().into_owned();
+                            let started_at = Instant::now();
+                            let mut recorder_error = None;
+                            let recorded = if let Some(rec) = recorder.as_ref() {
+                                match rec(external_download_request(
+                                    deployment,
+                                    job_id,
+                                    &safe_filename,
+                                    &canonical_job_dir,
+                                    &dest_path,
+                                    len,
+                                    tracked.job.request_time.clone(),
+                                    started_at,
+                                )) {
+                                    Ok(recorded) => Some(recorded.task_id),
+                                    Err(err) => {
+                                        recorder_error =
+                                            Some(application_service_error_message(&err));
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let task_recorded = recorded.is_some();
+                            let task_id = recorded;
+                            let local_result = self.record_completed_download(
+                                data_dir,
                                 deployment,
                                 job_id,
                                 &safe_filename,
-                                &canonical_job_dir,
-                                &dest_path,
+                                &saved_str,
                                 len,
-                                tracked.job.request_time.clone(),
-                                started_at,
-                            )) {
-                                Ok(recorded) => Some(recorded.task_id),
-                                Err(err) => {
-                                    recorder_error = Some(application_service_error_message(&err));
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let task_id = recorded.or(prior_task_id);
-                        let task_recorded = task_id.is_some();
-                        let local_result = self.record_completed_download(
-                            data_dir,
-                            deployment,
-                            job_id,
-                            &safe_filename,
-                            &saved_str,
-                            len,
-                            task_id.clone(),
-                            product_manifest,
-                        );
-                        let task_record_error = recorder_error.or_else(|| {
-                            local_result
-                                .err()
-                                .map(|err| err.context.unwrap_or(err.message_key))
-                        });
-                        let status = if task_record_error.is_some() {
-                            "completed_with_task_error"
-                        } else {
-                            "completed"
-                        };
-                        return Ok(Some(Hyp3DownloadStartResponse {
-                            progress: Hyp3DownloadProgress {
-                                deployment,
-                                job_id: job_id.to_owned(),
-                                filename: safe_filename.clone(),
-                                status: status.to_owned(),
-                                bytes_downloaded: len,
-                                total_bytes: Some(len),
-                                speed_bps: 0,
-                                local_path: Some(saved_str),
-                                error: task_record_error.clone(),
-                                destination_path: Some(dest_path.to_string_lossy().into_owned()),
+                                task_id.clone(),
+                                product_manifest,
+                            );
+                            let task_record_error = recorder_error.or_else(|| {
+                                local_result
+                                    .err()
+                                    .map(|err| err.context.unwrap_or(err.message_key))
+                            });
+                            let status = if task_record_error.is_some() {
+                                "completed_with_task_error"
+                            } else {
+                                "completed"
+                            };
+                            return Ok(Some(Hyp3DownloadStartResponse {
+                                progress: Hyp3DownloadProgress {
+                                    deployment,
+                                    job_id: job_id.to_owned(),
+                                    filename: safe_filename.clone(),
+                                    status: status.to_owned(),
+                                    bytes_downloaded: len,
+                                    total_bytes: Some(len),
+                                    speed_bps: 0,
+                                    local_path: Some(saved_str),
+                                    error: task_record_error.clone(),
+                                    destination_path: Some(
+                                        dest_path.to_string_lossy().into_owned(),
+                                    ),
+                                    file_saved: true,
+                                    task_recorded,
+                                    task_id: task_id.clone(),
+                                    task_record_error: task_record_error.clone(),
+                                },
+                                already_downloaded: true,
                                 file_saved: true,
                                 task_recorded,
-                                task_id: task_id.clone(),
-                                task_record_error: task_record_error.clone(),
-                            },
-                            already_downloaded: true,
-                            file_saved: true,
-                            task_recorded,
-                            task_id,
-                            task_record_error,
-                        }));
+                                task_id,
+                                task_record_error,
+                            }));
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -1157,18 +1188,25 @@ impl Hyp3RuntimeState {
         })();
         match reuse_result {
             Ok(Some(response)) => {
-                self.downloads
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
+                // Publish the terminal reuse outcome before returning. Duplicate
+                // callers that observed the reserved entry can now finish polling.
+                update_download_progress(&self.downloads, &key, |progress| {
+                    *progress = response.progress.clone();
+                });
                 return Ok(response);
             }
             Ok(None) => {}
             Err(err) => {
-                self.downloads
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
+                update_download_progress(&self.downloads, &key, |progress| {
+                    progress.status = "failed".to_owned();
+                    progress.speed_bps = 0;
+                    progress.file_saved = false;
+                    progress.error = Some(
+                        err.context
+                            .clone()
+                            .unwrap_or_else(|| err.message_key.clone()),
+                    );
+                });
                 return Err(err);
             }
         }
@@ -1180,10 +1218,15 @@ impl Hyp3RuntimeState {
             &canonical_root,
             job_file.size,
         ) {
-            self.downloads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+            update_download_progress(&self.downloads, &key, |progress| {
+                progress.status = "failed".to_owned();
+                progress.speed_bps = 0;
+                progress.file_saved = false;
+                progress.error = Some(format!(
+                    "目标磁盘剩余空间不足（可用 {} MB），已拒绝启动下载",
+                    reason.free_bytes / (1024 * 1024)
+                ));
+            });
             return Err(shell_err(
                 "HYP3_DISK_LOW",
                 &format!(
@@ -1228,11 +1271,12 @@ impl Hyp3RuntimeState {
                 );
             })
         {
-            let mut guard = self
-                .downloads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.remove(&key_for_cleanup);
+            update_download_progress(&self.downloads, &key_for_cleanup, |progress| {
+                progress.status = "failed".to_owned();
+                progress.speed_bps = 0;
+                progress.file_saved = false;
+                progress.error = Some(format!("启动下载线程失败: {e}"));
+            });
             return Err(shell_err(
                 "HYP3_SPAWN_FAILED",
                 &format!("启动下载线程失败: {e}"),
@@ -2274,6 +2318,7 @@ fn update_download_task_id_unlocked(
     deployment: Hyp3Deployment,
     job_id: &str,
     filename: &str,
+    saved_path: &Path,
     task_id: &str,
 ) -> Result<(), ShellError> {
     let mut store = load_store_unlocked(data_dir)?;
@@ -2283,6 +2328,12 @@ fn update_download_task_id_unlocked(
         .find(|t| t.deployment == deployment && t.job.job_id == job_id)
         .and_then(|tracked| tracked.local_downloads.get_mut(filename))
         .ok_or_else(|| shell_err("HYP3_JOB_NOT_FOUND", "下载完成时本地任务记录已丢失"))?;
+    if Path::new(&record.saved_path) != saved_path {
+        return Err(shell_err(
+            "HYP3_TASK_RECORD_PATH_MISMATCH",
+            "本地下载记录已指向其他目录，拒绝跨目录附加 task_id",
+        ));
+    }
     record.task_id = Some(task_id.to_owned());
     write_atomic_json(&data_dir.join(HYP3_JOBS_FILENAME), &store)
 }
@@ -2381,6 +2432,7 @@ fn run_s3_download_worker(
                                 deployment,
                                 job_id,
                                 filename,
+                                dest_path,
                                 task_id.as_deref().unwrap_or_default(),
                             )
                         };
@@ -2474,6 +2526,15 @@ fn execute_s3_download(
     } else {
         0
     };
+    if !identity_matches {
+        // Reset unrelated partial bytes before publishing the new identity. A
+        // timeout after this point can only leave an empty, safely restartable part.
+        drop(
+            open_part_for_transfer(dest_path, FilePreparation::Restart)
+                .map_err(|e| S3DownloadWorkerErr::Failed(format!("重置过期暂存文件失败: {e}")))?,
+        );
+        existing_part_len = 0;
+    }
     write_part_identity(dest_path, identity).map_err(S3DownloadWorkerErr::Failed)?;
 
     if let Some(exp) = expected_size {
@@ -3053,26 +3114,62 @@ fn anonymize_job_batch(
     (rewritten, local_names, alias_pairs)
 }
 
-fn resolve_remote_name_filter(
+fn deployment_alias_key(deployment: Hyp3Deployment, remote_alias: &str) -> String {
+    format!("{}:{}", deployment.as_str(), remote_alias)
+}
+
+fn resolve_remote_name_filters(
     requested: &str,
+    deployment: Hyp3Deployment,
     aliases: &BTreeMap<String, String>,
-) -> Option<String> {
+    jobs: &[Hyp3TrackedJob],
+) -> Vec<String> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
-    // Job UUID -> local-name entries are display aliases, never remote filters.
-    aliases
+    let prefix = format!("{}:", deployment.as_str());
+    let mut matches = HashSet::new();
+    for (key, local_name) in aliases {
+        if key.starts_with(&prefix) && local_name.as_str() == trimmed {
+            matches.insert(key[prefix.len()..].to_owned());
+        }
+    }
+    for tracked in jobs
         .iter()
-        .find(|(key, local)| key.starts_with("eo-") && local.as_str() == trimmed)
-        .map(|(key, _)| key.clone())
-        .or_else(|| Some(trimmed.to_owned()))
+        .filter(|tracked| tracked.deployment == deployment)
+    {
+        let local_matches = tracked
+            .local_project_name
+            .as_deref()
+            .is_some_and(|name| name.trim() == trimmed)
+            || aliases
+                .get(&tracked.job.job_id)
+                .is_some_and(|name| name.trim() == trimmed);
+        if local_matches {
+            if let Some(remote_name) = tracked
+                .job
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                matches.insert(remote_name.to_owned());
+            }
+        }
+    }
+    if matches.is_empty() {
+        matches.insert(trimmed.to_owned());
+    }
+    let mut matches = matches.into_iter().collect::<Vec<_>>();
+    matches.sort();
+    matches
 }
 
 fn tracked_job_matches_name_filter(
     tracked: &Hyp3TrackedJob,
     requested: &str,
-    remote_name: &str,
+    remote_names: &[String],
     aliases: &BTreeMap<String, String>,
 ) -> bool {
     let requested = requested.trim();
@@ -3084,7 +3181,7 @@ fn tracked_job_matches_name_filter(
             .job
             .name
             .as_deref()
-            .is_some_and(|name| name.trim() == requested || name.trim() == remote_name)
+            .is_some_and(|name| remote_names.iter().any(|remote| name.trim() == remote))
         || aliases
             .get(&tracked.job.job_id)
             .is_some_and(|name| name.trim() == requested)
@@ -5118,9 +5215,19 @@ mod tests {
             .is_file());
 
         // Local reuse must still backfill the JSON record when SQLite backfill
-        // fails, while reporting the ledger failure explicitly.
+        // fails, while reporting the ledger failure explicitly and never borrowing
+        // another directory's prior task_id.
         let mut store = load_store_unlocked(&dir.0).unwrap();
-        store.jobs[0].local_downloads.clear();
+        let mut prior = store.jobs[0].local_downloads["product.zip"].clone();
+        prior.saved_path = dir
+            .0
+            .join("other-directory/product.zip")
+            .to_string_lossy()
+            .into_owned();
+        prior.task_id = Some("task-other-directory".to_owned());
+        store.jobs[0]
+            .local_downloads
+            .insert("product.zip".to_owned(), prior);
         write_atomic_json(&dir.0.join(HYP3_JOBS_FILENAME), &store).unwrap();
         let failing_recorder: ExternalTaskRecorder =
             Arc::new(|_| Err(ApplicationServiceError::StoreNotReady));
@@ -5138,10 +5245,15 @@ mod tests {
         assert!(reused.already_downloaded);
         assert!(reused.file_saved);
         assert!(!reused.task_recorded);
+        assert!(reused.task_id.is_none());
         assert!(reused.task_record_error.is_some());
-        assert!(state.get_state(&dir.0).unwrap().jobs[0]
-            .local_downloads
-            .contains_key("product.zip"));
+        let store = load_store_unlocked(&dir.0).unwrap();
+        let record = &store.jobs[0].local_downloads["product.zip"];
+        assert_eq!(
+            Path::new(&record.saved_path),
+            fs::canonicalize(out_dir.join("test-job_job-ledg").join("product.zip")).unwrap()
+        );
+        assert!(record.task_id.is_none());
     }
 
     #[test]
@@ -5199,6 +5311,288 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|error| error.contains("记录已丢失")));
+    }
+
+    #[test]
+    fn duplicate_start_observes_terminal_status_after_reuse_verification() {
+        let dir = TempDirGuard::new("reuse-terminal");
+        let out_dir = dir.0.join("downloads");
+        let payload = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let mut state = Hyp3RuntimeState::new();
+        state.reuse_verification_barrier = Arc::new(std::sync::Barrier::new(2));
+        let url =
+            "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/job-reuse/product.zip";
+        seed_job(
+            &state,
+            &dir.0,
+            "job-reuse",
+            url,
+            Some(payload.len() as u64),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let job_dir = out_dir.join("test-job_job-reus");
+        fs::create_dir_all(&job_dir).unwrap();
+        let dest = fs::canonicalize(&job_dir).unwrap().join("product.zip");
+        fs::write(&dest, &payload).unwrap();
+        let identity = DownloadIdentity::from_job_file(
+            Hyp3Deployment::Basic,
+            "job-reuse",
+            &Hyp3JobFile {
+                filename: "product.zip".to_owned(),
+                size: Some(payload.len() as u64),
+                url: url.to_owned(),
+                s3: None,
+            },
+        );
+        write_download_identity(&dest, &identity).unwrap();
+
+        let first_state = state.clone();
+        let first_data_dir = dir.0.clone();
+        let first_out_dir = out_dir.clone();
+        let first = thread::spawn(move || {
+            first_state
+                .start_file_download(
+                    &first_data_dir,
+                    Hyp3Deployment::Basic,
+                    "job-reuse",
+                    "product.zip",
+                    Some(first_out_dir.to_string_lossy().into_owned()),
+                    ProxyPolicy::Direct,
+                    None,
+                )
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if snap.active_downloads.iter().any(|progress| {
+                progress.destination_path.as_deref() == Some(dest.to_string_lossy().as_ref())
+                    && progress.status == "downloading"
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reuse verification never became active: {:?}",
+                snap.active_downloads
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let duplicate = state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-reuse",
+                "product.zip",
+                Some(out_dir.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                None,
+            )
+            .unwrap();
+        assert_eq!(duplicate.progress.status, "downloading");
+        state.reuse_verification_barrier.wait();
+        let completed = first.join().unwrap();
+        assert!(completed.already_downloaded);
+        assert_eq!(completed.progress.status, "completed");
+        let snap = state.get_state(&dir.0).unwrap();
+        assert!(snap.active_downloads.iter().any(|progress| {
+            progress.destination_path.as_deref() == Some(dest.to_string_lossy().as_ref())
+                && progress.status == "completed"
+        }));
+    }
+
+    #[test]
+    fn mismatched_part_is_reset_before_new_identity_on_dropped_response() {
+        let dir = TempDirGuard::new("part-reset");
+        let dest = dir.0.join("product.zip");
+        let stale = b"OLD_OBJECT_BYTES";
+        fs::write(part_path(&dest), stale).unwrap();
+        let old_identity = DownloadIdentity {
+            deployment: Hyp3Deployment::Basic,
+            job_id: "old-job".to_owned(),
+            filename: "product.zip".to_owned(),
+            size: Some(stale.len() as u64),
+            object_url:
+                "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/old/product.zip"
+                    .to_owned(),
+            s3_bucket: None,
+            s3_key: None,
+        };
+        write_part_identity(&dest, &old_identity).unwrap();
+        let new_identity = DownloadIdentity {
+            job_id: "new-job".to_owned(),
+            object_url:
+                "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/new/product.zip"
+                    .to_owned(),
+            ..old_identity.clone()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                headers.push(line.trim().to_owned());
+            }
+            headers
+        });
+        let downloads = Arc::new(Mutex::new(
+            HashMap::<DownloadKey, ActiveDownloadEntry>::new(),
+        ));
+        let key = DownloadKey {
+            destination_path: dest.clone(),
+        };
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let result = execute_s3_download(
+            &downloads,
+            &key,
+            &cancel_flag,
+            &dest,
+            &new_identity,
+            reqwest::Url::parse(&format!("http://{addr}/product.zip")).unwrap(),
+            None,
+            Some(stale.len() as u64),
+            ProxyPolicy::Direct,
+        );
+        assert!(result.is_err());
+        let headers = server.join().unwrap();
+        assert!(headers
+            .iter()
+            .all(|header| !header.to_ascii_lowercase().starts_with("range:")));
+        assert_eq!(fs::metadata(part_path(&dest)).unwrap().len(), 0);
+        assert_eq!(load_part_identity(&dest), Some(new_identity));
+    }
+
+    #[test]
+    fn concurrent_task_ids_never_cross_attach_between_destination_directories() {
+        let dir = TempDirGuard::new("task-path-scope");
+        let out_one = dir.0.join("one");
+        let out_two = dir.0.join("two");
+        fs::create_dir_all(&out_one).unwrap();
+        fs::create_dir_all(&out_two).unwrap();
+        let out_one = fs::canonicalize(out_one).unwrap();
+        let out_two = fs::canonicalize(out_two).unwrap();
+        let payload = build_synthetic_hyp3_zip(&[
+            ("pair/pair_unw_phase.tif", b"UNW"),
+            ("pair/pair_corr.tif", b"COR"),
+        ]);
+        let payload_len = payload.len() as u64;
+        let (url, server) = spawn_download_server(payload, 2, Duration::from_millis(20));
+        let state = Hyp3RuntimeState::new();
+        seed_job(
+            &state,
+            &dir.0,
+            "job-taskpath",
+            &url,
+            Some(payload_len),
+            Some("2099-01-01T00:00:00+00:00"),
+        );
+        let a_in_recorder = Arc::new(std::sync::Barrier::new(2));
+        let release_a = Arc::new(std::sync::Barrier::new(2));
+        let a_in_recorder_for_recorder = a_in_recorder.clone();
+        let release_a_for_recorder = release_a.clone();
+        let out_one_for_recorder = out_one.clone();
+        let recorder: ExternalTaskRecorder = Arc::new(move |request| {
+            if request.saved_file_path.starts_with(&out_one_for_recorder) {
+                a_in_recorder_for_recorder.wait();
+                release_a_for_recorder.wait();
+                Ok(RecordedExternalDownloadTask {
+                    task_id: "task-a".to_owned(),
+                    revision: 1,
+                    output_root: request.output_root,
+                    already_recorded: false,
+                })
+            } else {
+                Ok(RecordedExternalDownloadTask {
+                    task_id: "task-b".to_owned(),
+                    revision: 1,
+                    output_root: request.output_root,
+                    already_recorded: false,
+                })
+            }
+        });
+        state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-taskpath",
+                "product.zip",
+                Some(out_one.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                Some(recorder.clone()),
+            )
+            .unwrap();
+        a_in_recorder.wait();
+        state
+            .start_file_download(
+                &dir.0,
+                Hyp3Deployment::Basic,
+                "job-taskpath",
+                "product.zip",
+                Some(out_two.to_string_lossy().into_owned()),
+                ProxyPolicy::Direct,
+                Some(recorder),
+            )
+            .unwrap();
+        let dest_two = out_two.join("test-job_job-task").join("product.zip");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if snap.active_downloads.iter().any(|progress| {
+                progress.destination_path.as_deref() == Some(dest_two.to_string_lossy().as_ref())
+                    && progress.status == "completed"
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second directory download timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        release_a.wait();
+        loop {
+            let snap = state.get_state(&dir.0).unwrap();
+            if snap.active_downloads.iter().any(|progress| {
+                progress.destination_path.as_deref()
+                    == Some(
+                        out_one
+                            .join("test-job_job-task")
+                            .join("product.zip")
+                            .to_string_lossy()
+                            .as_ref(),
+                    )
+                    && progress.status != "downloading"
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first directory recorder timed out"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        let store = load_store_unlocked(&dir.0).unwrap();
+        let record = &store.jobs[0].local_downloads["product.zip"];
+        assert_eq!(Path::new(&record.saved_path), dest_two);
+        assert_eq!(record.task_id.as_deref(), Some("task-b"));
+        let snap = state.get_state(&dir.0).unwrap();
+        assert!(snap.active_downloads.iter().any(|progress| {
+            progress.task_id.as_deref() == Some("task-a")
+                && progress
+                    .task_record_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("跨目录"))
+        }));
     }
 
     #[test]
@@ -5352,35 +5746,79 @@ mod tests {
     }
 
     #[test]
-    fn batch_name_filter_uses_remote_alias_and_matches_local_rows() {
+    fn batch_name_filter_scopes_all_aliases_by_deployment() {
         let dir = TempDirGuard::new("batch-filter");
         let state = Hyp3RuntimeState::new();
         seed_job(
             &state,
             &dir.0,
-            "job-uuid",
-            "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/job-uuid/product.zip",
+            "job-basic-1",
+            "https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/job-basic-1/product.zip",
             Some(100),
             Some("2099-01-01T00:00:00+00:00"),
         );
         let mut store = load_store_unlocked(&dir.0).unwrap();
-        store.jobs[0].job.name = Some("eo-alias".to_owned());
+        store.jobs[0].job.name = Some("eo-basic-1".to_owned());
         store.jobs[0].local_project_name = Some("private-batch".to_owned());
-        store
-            .job_name_aliases
-            .insert("job-uuid".to_owned(), "private-batch".to_owned());
-        store
-            .job_name_aliases
-            .insert("eo-alias".to_owned(), "private-batch".to_owned());
+        let mut repeated = store.jobs[0].clone();
+        repeated.job.job_id = "job-basic-2".to_owned();
+        repeated.job.name = Some("eo-basic-2".to_owned());
+        let mut plus = store.jobs[0].clone();
+        plus.deployment = Hyp3Deployment::Plus;
+        plus.job.job_id = "job-plus".to_owned();
+        plus.job.name = Some("eo-plus".to_owned());
+        store.jobs.push(repeated);
+        store.jobs.push(plus);
+        for (job_id, remote_alias) in [
+            ("job-basic-1", "eo-basic-1"),
+            ("job-basic-2", "eo-basic-2"),
+            ("job-plus", "eo-plus"),
+        ] {
+            store
+                .job_name_aliases
+                .insert(job_id.to_owned(), "private-batch".to_owned());
+            store
+                .job_name_aliases
+                .insert(remote_alias.to_owned(), "private-batch".to_owned());
+        }
+        for (deployment, remote_alias) in [
+            (Hyp3Deployment::Basic, "eo-basic-1"),
+            (Hyp3Deployment::Basic, "eo-basic-2"),
+            (Hyp3Deployment::Plus, "eo-plus"),
+        ] {
+            store.job_name_aliases.insert(
+                deployment_alias_key(deployment, remote_alias),
+                "private-batch".to_owned(),
+            );
+        }
         write_atomic_json(&dir.0.join(HYP3_JOBS_FILENAME), &store).unwrap();
-        assert_eq!(
-            resolve_remote_name_filter("private-batch", &store.job_name_aliases).as_deref(),
-            Some("eo-alias")
+        let basic = resolve_remote_name_filters(
+            "private-batch",
+            Hyp3Deployment::Basic,
+            &store.job_name_aliases,
+            &store.jobs,
         );
+        assert_eq!(
+            basic,
+            vec!["eo-basic-1".to_owned(), "eo-basic-2".to_owned()]
+        );
+        let plus = resolve_remote_name_filters(
+            "private-batch",
+            Hyp3Deployment::Plus,
+            &store.job_name_aliases,
+            &store.jobs,
+        );
+        assert_eq!(plus, vec!["eo-plus".to_owned()]);
         assert!(tracked_job_matches_name_filter(
             &store.jobs[0],
             "private-batch",
-            "eo-alias",
+            &basic,
+            &store.job_name_aliases,
+        ));
+        assert!(tracked_job_matches_name_filter(
+            &store.jobs[1],
+            "private-batch",
+            &basic,
             &store.job_name_aliases,
         ));
         let mut other = store.jobs[0].clone();
@@ -5390,7 +5828,13 @@ mod tests {
         assert!(!tracked_job_matches_name_filter(
             &other,
             "private-batch",
-            "eo-alias",
+            &basic,
+            &store.job_name_aliases,
+        ));
+        assert!(tracked_job_matches_name_filter(
+            &store.jobs[2],
+            "private-batch",
+            &plus,
             &store.job_name_aliases,
         ));
     }
@@ -5437,12 +5881,17 @@ mod tests {
         assert!(!remote_name.contains("hefei"));
         assert_eq!(local_names[0].as_deref(), Some("hefei-secret-fault-study"));
         let mut alias_map = BTreeMap::new();
-        for (k, v) in pairs {
-            alias_map.insert(k, v);
+        for (key, value) in pairs {
+            alias_map.insert(deployment_alias_key(Hyp3Deployment::Basic, &key), value);
         }
         assert_eq!(
-            resolve_remote_name_filter("hefei-secret-fault-study", &alias_map).as_deref(),
-            Some(remote_name)
+            resolve_remote_name_filters(
+                "hefei-secret-fault-study",
+                Hyp3Deployment::Basic,
+                &alias_map,
+                &[],
+            ),
+            vec![remote_name.to_owned()]
         );
     }
 
