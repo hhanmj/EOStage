@@ -697,6 +697,7 @@ export function ModelChannelsSettingsTab({
   const [officialLoginOpen, setOfficialLoginOpen] = useState<boolean>(false);
   const [officialBillingOpen, setOfficialBillingOpen] = useState<boolean>(false);
   const [syncingOfficialModels, setSyncingOfficialModels] = useState<boolean>(false);
+  const showOfficialSyncSpinner = useDelayedFlag(syncingOfficialModels);
 
   const helperPollTimerRef = useRef<number | null>(null);
   const pkcePollInFlightRef = useRef<boolean>(false);
@@ -2846,6 +2847,21 @@ export function ModelChannelsSettingsTab({
                     {t("settings.channels.officialSignInDesc")}
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="official-panel-sync-btn"
+                      disabled={syncingOfficialModels}
+                      onClick={() => void handleSyncOfficialModels()}
+                      className={quietButtonClass}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "mr-1 inline h-3 w-3",
+                          showOfficialSyncSpinner && "animate-spin"
+                        )}
+                      />
+                      {t("settings.channels.syncOfficialModels")}
+                    </button>
                     <button
                       type="button"
                       data-testid="official-panel-login-btn"

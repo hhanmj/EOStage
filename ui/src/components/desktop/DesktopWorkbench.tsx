@@ -234,12 +234,12 @@ import {
 import {
   eostageAccountLogout,
   eostageAccountStatus,
-  eostageAccountSyncModels,
   notifyEOStageAccountChanged,
   subscribeEOStageAccountChanged,
   type EOStageAccountStatus,
 } from "@/shell/api/eostageAccount";
 import { saveAoiSearchHistory } from "@/lib/aoiBookmarksAndMerge";
+import { useOfficialCatalogAutoSync } from "./useOfficialCatalogAutoSync";
 import { explainActionError, preferCodeExplanation } from "@/shell/api/errorExplanations";
 import {
   resolveAccountActionFromError,
@@ -1217,7 +1217,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
   }, [autoUpdateEnabled, runCoordinatedUpdateCheck]);
 
-  const officialModelsAutoSyncedRef = useRef(false);
+  const { sync: syncOfficialModels, reset: resetOfficialModelSync } = useOfficialCatalogAutoSync();
   const refreshingAccountRef = useRef(false);
   const accountSectionMountedRef = useRef(true);
 
@@ -1225,28 +1225,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     accountSectionMountedRef.current = true;
     let active = true;
     const syncAccount = async (refresh = false) => {
-      let sessionExpired = false;
       try {
         const st = await eostageAccountStatus(refresh);
         if (!active) return;
         setEostageAccount(st);
-        sessionExpired = st.session_expired;
       } catch {
         // Account status is optional; the public model catalog must still sync.
       }
-      if (!officialModelsAutoSyncedRef.current) {
-        officialModelsAutoSyncedRef.current = true;
-        void eostageAccountSyncModels()
-          .then(() => {
-            if (active) notifyChannelsChanged();
-          })
-          .catch(() => {
-            /* non-blocking startup model sync */
-          });
-      }
-      if (sessionExpired) {
-        notifyChannelsChanged();
-      }
+      await syncOfficialModels().catch(() => {
+        /* non-blocking startup model sync; the next trigger retries */
+      });
+      // Native 401 recovery reports logged_out rather than session_expired;
+      // both transitions invalidate cached channel key_ready state.
+      if (active) notifyChannelsChanged();
     };
     void syncAccount(false);
     const timer = window.setTimeout(() => void syncAccount(true), 1200);
@@ -1268,7 +1259,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       window.removeEventListener("eostage:open-eostage-login", onOpenLogin);
       window.removeEventListener("eostage:open-eostage-billing", onOpenBilling);
     };
-  }, []);
+  }, [syncOfficialModels]);
   const [workingAoi, setWorkingAoiState] = useState<Bbox | null>(null);
   const [workingGeometry, setWorkingGeometry] = useState<Record<string, unknown> | null>(null);
   const [aoiLabel, setAoiLabel] = useState<string>(() => translate("mapWorkbench.desktop.globalView"));
@@ -11280,17 +11271,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               .then((st) => {
                 if (!accountSectionMountedRef.current) return;
                 setEostageAccount(st);
-                if (!officialModelsAutoSyncedRef.current) {
-                  officialModelsAutoSyncedRef.current = true;
-                  void eostageAccountSyncModels()
-                    .then(() => {
-                      if (accountSectionMountedRef.current) notifyChannelsChanged();
-                    })
-                    .catch(() => {});
-                }
-                if (st.session_expired) {
-                  notifyChannelsChanged();
-                }
+                void syncOfficialModels().catch(() => {});
+                notifyChannelsChanged();
               })
               .catch(() => {})
               .finally(() => {
@@ -11298,7 +11280,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
           }}
           onLogoutAccount={() => {
-            officialModelsAutoSyncedRef.current = false;
+            resetOfficialModelSync();
             void eostageAccountLogout()
               .then((next) => {
                 setEostageAccount(next);

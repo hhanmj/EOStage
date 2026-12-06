@@ -442,7 +442,7 @@ fn read_cached_account(data_root: &Path) -> Option<EOStageAccountStatus> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn clear_local_official_account_state_with(data_root: &Path, keys: &impl ChannelKeys) {
+pub(crate) fn clear_local_official_account_state_with(data_root: &Path, keys: &impl ChannelKeys) {
     // Account logout invalidates only the session credential and cached profile.
     // The official channel metadata is public catalog state and must remain so
     // logged-out guests can still see and select server-marked free models.
@@ -451,7 +451,7 @@ fn clear_local_official_account_state_with(data_root: &Path, keys: &impl Channel
     let _ = std::fs::remove_file(cache_path(data_root));
 }
 
-fn clear_local_official_account_state(data_root: &Path) {
+pub(crate) fn clear_local_official_account_state(data_root: &Path) {
     clear_local_official_account_state_with(data_root, &DesktopKeys);
 }
 
