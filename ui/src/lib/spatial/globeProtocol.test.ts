@@ -35,6 +35,17 @@ test("globe style includes the zero-key Terrarium DEM source", () => {
   assert.deepEqual(source.tiles, ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"]);
 });
 
+test("globe style layers place hillshade and labels between basemap and vectors", () => {
+  const style = buildGlobeMapStyle({ basemapKey: "arcgisSatellite" });
+  assert.equal(style.layers.find((layer) => layer.id === "globe-basemap")?.paint?.["raster-resampling"], "linear");
+  const ids = style.layers.map((layer) => layer.id);
+  assert.ok(ids.indexOf("globe-basemap") < ids.indexOf("globe-hillshade"));
+  assert.ok(ids.indexOf("globe-hillshade") < ids.indexOf("globe-place-labels"));
+  assert.equal(style.layers.find((layer) => layer.id === "globe-place-labels")?.layout?.visibility, "visible");
+  const hybrid = buildGlobeMapStyle({ basemapKey: "googleHybrid" });
+  assert.equal(hybrid.layers.find((layer) => layer.id === "globe-place-labels")?.layout?.visibility, "none");
+});
+
 test("Carto retina templates use MapLibre ratio tokens", () => {
   const source = styleBasemap(buildGlobeMapStyle({ basemapKey: "cartoDark" }));
   assert.equal(source.tiles?.length, 4);

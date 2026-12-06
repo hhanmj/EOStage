@@ -7,6 +7,7 @@ export const panels = {
     globeGcj02FallbackHint: "当前 GCJ-02 底图不适用于三维地球，已切换为 WGS84 卫星影像底图以避免科学图层错位。",
     globeUnavailable: "无法初始化三维地球，请切回二维地图。",
     toggle3dView: "倾斜视图",
+    topDownView: "垂直俯视",
     resetNorthPitch: "重置北向与俯仰",
     terrain3d: "3D 地形",
     providerTokenReady: "应用凭据已就绪，可在设置中覆盖",

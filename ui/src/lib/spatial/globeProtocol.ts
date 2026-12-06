@@ -1,10 +1,20 @@
-import type { StyleSpecification } from "maplibre-gl";
+import type { SkySpecification, StyleSpecification } from "maplibre-gl";
 import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
+import { PLACE_NAME_LABELS_ATTRIBUTION, PLACE_NAME_LABELS_URL, placeNameLabelsEnabled } from "../mapPlaceLabels.ts";
 
 export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
 export const TERRAIN_SOURCE_ID = "globe-terrain";
 export const TERRAIN_TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
 export const TERRAIN_ATTRIBUTION = "AWS Terrain Tiles";
+export const GLOBE_SKY: SkySpecification = {
+  "sky-color": "#050b18",
+  "horizon-color": "#254b70",
+  "fog-color": "#0b1324",
+  "sky-horizon-blend": 0.5,
+  "horizon-fog-blend": 0.6,
+  "fog-ground-blend": 0.25,
+  "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 7, 0],
+};
 
 /** Scientific overlays are WGS84. Never put a shifted GCJ-02 raster under them. */
 export function isGlobeSafeBasemap(key: string): key is MapProviderKey {
@@ -38,6 +48,13 @@ export function buildGlobeMapStyle(opts: {
         maxzoom: provider.max_zoom ?? 18,
         attribution: provider.attribution,
       },
+      "place-labels": {
+        type: "raster",
+        tiles: [PLACE_NAME_LABELS_URL],
+        tileSize: 256,
+        maxzoom: 16,
+        attribution: PLACE_NAME_LABELS_ATTRIBUTION,
+      },
       [TERRAIN_SOURCE_ID]: {
         type: "raster-dem",
         tiles: [TERRAIN_TILE_URL],
@@ -53,18 +70,28 @@ export function buildGlobeMapStyle(opts: {
         id: "globe-basemap",
         type: "raster",
         source: "basemap",
-        paint: { "raster-fade-duration": 0, "raster-opacity": 1 },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 1, "raster-resampling": "linear" },
+      },
+      {
+        id: "globe-hillshade",
+        type: "hillshade",
+        source: TERRAIN_SOURCE_ID,
+        layout: { visibility: "none" },
+        paint: {
+          "hillshade-exaggeration": 0.25,
+          "hillshade-shadow-color": "#0f172a",
+          "hillshade-highlight-color": "#ffffff",
+        },
+      },
+      {
+        id: "globe-place-labels",
+        type: "raster",
+        source: "place-labels",
+        layout: { visibility: placeNameLabelsEnabled(key) ? "visible" : "none" },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
       },
     ],
-    sky: {
-      "sky-color": "#050b18",
-      "horizon-color": "#254b70",
-      "fog-color": "#0b1324",
-      "sky-horizon-blend": 0.5,
-      "horizon-fog-blend": 0.6,
-      "fog-ground-blend": 0.25,
-      "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 7, 0],
-    },
+    sky: GLOBE_SKY,
   };
 }
 

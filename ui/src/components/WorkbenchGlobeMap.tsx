@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
-import { buildGlobeMapStyle, globePointerLonLat, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
+import { buildGlobeMapStyle, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 
@@ -188,6 +188,7 @@ export function WorkbenchGlobeMap({
     let disposed = false;
     let observer: ResizeObserver | null = null;
     let removeDrawListeners = () => {};
+    let removeOrbitListeners = () => {};
     void loadRuntime().then((runtime) => {
       if (disposed || !containerRef.current) return;
       try {
@@ -199,9 +200,10 @@ export function WorkbenchGlobeMap({
           minZoom: 0,
           maxZoom: 18,
           maxPitch: 75,
-          dragRotate: true,
+          dragRotate: false,
           pitchWithRotate: true,
           touchPitch: true,
+          dragPan: { linearity: 0.35, maxSpeed: 900, deceleration: 3600 },
           attributionControl: false,
           refreshExpiredTiles: false,
           canvasContextAttributes: { antialias: true },
@@ -219,8 +221,8 @@ export function WorkbenchGlobeMap({
         zoomControlsCallbackRef.current?.({
           zoomIn: () => map.zoomIn(),
           zoomOut: () => map.zoomOut(),
-          togglePitch: () => map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 450 }),
-          resetNorth: () => map.easeTo({ bearing: 0, pitch: 0, duration: 450 }),
+          togglePitch: () => map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 380 }),
+          resetNorth: () => map.easeTo({ bearing: 0, pitch: 0, duration: 380 }),
         });
         reportStatus();
         map.on("move", () => { if (!disposed) reportStatus(); });
@@ -269,6 +271,61 @@ export function WorkbenchGlobeMap({
           const ring = canonicalizeLeafletPolygonRing(vertices);
           resetDraw();
           if (ring) drawConfigRef.current.onPolygonDraw(ring);
+        };
+        let orbit: { x: number; y: number; bearing: number; pitch: number; dragWasEnabled: boolean } | null = null;
+        const endOrbit = () => {
+          if (!orbit) return;
+          const dragWasEnabled = orbit.dragWasEnabled;
+          orbit = null;
+          if (dragWasEnabled) map.dragPan.enable();
+          else map.dragPan.disable();
+          map.getCanvas().style.cursor = "";
+        };
+        const updateOrbit = (event: MouseEvent | PointerEvent) => {
+          if (!orbit) return;
+          event.preventDefault();
+          const bearing = orbit.bearing + (event.clientX - orbit.x) * 0.26;
+          const pitch = Math.max(0, Math.min(75, orbit.pitch - (event.clientY - orbit.y) * 0.22));
+          map.jumpTo({ bearing, pitch });
+        };
+        const onCanvasMouseDown = (event: MouseEvent) => {
+          if (drawConfigRef.current.drawActive) return;
+          const middle = event.button === 1;
+          const modifiedLeft = event.button === 0 && (event.shiftKey || event.altKey);
+          if (!middle && !modifiedLeft) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          orbit = {
+            x: event.clientX, y: event.clientY,
+            bearing: map.getBearing(), pitch: map.getPitch(),
+            dragWasEnabled: map.dragPan.isEnabled(),
+          };
+          map.dragPan.disable();
+          map.getCanvas().style.cursor = "grabbing";
+        };
+        const onAuxClick = (event: MouseEvent) => {
+          if (event.button === 1) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        };
+        const canvas = map.getCanvas();
+        canvas.addEventListener("mousedown", onCanvasMouseDown, true);
+        canvas.addEventListener("auxclick", onAuxClick, true);
+        window.addEventListener("mousemove", updateOrbit);
+        window.addEventListener("pointermove", updateOrbit);
+        window.addEventListener("mouseup", endOrbit);
+        window.addEventListener("pointerup", endOrbit);
+        window.addEventListener("blur", endOrbit);
+        removeOrbitListeners = () => {
+          canvas.removeEventListener("mousedown", onCanvasMouseDown, true);
+          canvas.removeEventListener("auxclick", onAuxClick, true);
+          window.removeEventListener("mousemove", updateOrbit);
+          window.removeEventListener("pointermove", updateOrbit);
+          window.removeEventListener("mouseup", endOrbit);
+          window.removeEventListener("pointerup", endOrbit);
+          window.removeEventListener("blur", endOrbit);
+          endOrbit();
         };
         const onKeyDown = (event: KeyboardEvent) => {
           if (!drawConfigRef.current.drawActive) return;
@@ -370,6 +427,7 @@ export function WorkbenchGlobeMap({
       disposed = true;
       observer?.disconnect();
       removeDrawListeners();
+      removeOrbitListeners();
       mapRef.current?.remove();
       mapRef.current = null;
       styleReadyRef.current = false;
@@ -426,7 +484,11 @@ export function WorkbenchGlobeMap({
           attribution: "AWS Terrain Tiles",
         });
       }
-      map.setTerrain(terrainEnabled ? { source: TERRAIN_SOURCE_ID, exaggeration: 1.4 } : null);
+      map.setTerrain(terrainEnabled ? { source: TERRAIN_SOURCE_ID, exaggeration: 1.0 } : null);
+      if (map.getLayer("globe-hillshade")) {
+        map.setLayoutProperty("globe-hillshade", "visibility", terrainEnabled ? "visible" : "none");
+      }
+      if (typeof map.setSky === "function") map.setSky(GLOBE_SKY);
     } catch {
       // Terrain is an enhancement; a blocked or malformed DEM must not break the globe.
     }

@@ -9,6 +9,7 @@ export const panels: Messages["panels"] = {
     globeGcj02FallbackHint: "The selected GCJ-02 basemap is not used on the 3D globe; a WGS84 satellite basemap is shown to keep scientific layers aligned.",
     globeUnavailable: "The 3D globe could not be initialized. Switch back to the 2D map.",
     toggle3dView: "Tilt view",
+    topDownView: "Top-down view",
     resetNorthPitch: "Reset north and pitch",
     terrain3d: "3D terrain",
     providerTokenReady: "App credentials ready; can be overridden in Settings",

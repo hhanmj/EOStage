@@ -137,6 +137,7 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
+import { PLACE_NAME_LABELS_ATTRIBUTION, PLACE_NAME_LABELS_URL, placeNameLabelsEnabled } from "@/lib/mapPlaceLabels";
 
 export type { MapSwipeLayerSpec };
 
@@ -3911,6 +3912,10 @@ function WorkbenchMapComponent({
       const cleaned = clean(globeMode ? globeAttributionLayer.attribution : effectiveBaseAttribution);
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
+    if (placeNameLabelsEnabled(effectiveLayerKey)
+      && !credits.some((credit) => credit.toLowerCase().includes("esri"))) {
+      credits.push(PLACE_NAME_LABELS_ATTRIBUTION);
+    }
     if (globeMode) {
       if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
       return credits;
@@ -3939,6 +3944,7 @@ function WorkbenchMapComponent({
     globeMode,
     globeAttributionLayer,
     terrainEnabled,
+    effectiveLayerKey,
     effectiveAnnotations,
     hasTiandituToken,
     previewTileLayerVisible,
@@ -4290,6 +4296,20 @@ function WorkbenchMapComponent({
             },
           }}
         />
+        {placeNameLabelsEnabled(effectiveLayerKey) && (
+          <TileLayer
+            key={`place-labels:${effectiveLayerKey}`}
+            zIndex={MAP_TILE_Z_INDEX.base + 5}
+            url={PLACE_NAME_LABELS_URL}
+            attribution={PLACE_NAME_LABELS_ATTRIBUTION}
+            maxZoom={21}
+            maxNativeZoom={16}
+            updateWhenIdle={false}
+            updateWhenZooming={true}
+            keepBuffer={2}
+            detectRetina={false}
+          />
+        )}
         <ParentZoomTilePrewarmer
           urlTemplate={effectiveBaseTileUrl}
           subdomains={effectiveBaseSubdomains}
@@ -5419,17 +5439,17 @@ function WorkbenchMapComponent({
             className="flex h-9 w-9 items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
           >
             <svg viewBox="0 0 24 24" className="h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-              <path d="M12 3 15 12 12 10 9 12Z" fill="#dc2626" />
-              <path d="M12 21 9 12 12 14 15 12Z" fill="currentColor" opacity="0.35" />
-              <circle cx="12" cy="12" r="1.25" fill="currentColor" />
+              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" />
+              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" />
+              <circle cx="12" cy="12" r="1.25" fill="#0f172a" />
             </svg>
           </button>
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button
               type="button"
               data-testid="camera-dock-tilt"
-              title={t("panels.map.toggle3dView")}
-              aria-label={t("panels.map.toggle3dView")}
+              title={t((globeStatus?.pitch ?? 0) > 5 ? "panels.map.topDownView" : "panels.map.toggle3dView")}
+              aria-label={t((globeStatus?.pitch ?? 0) > 5 ? "panels.map.topDownView" : "panels.map.toggle3dView")}
               aria-pressed={(globeStatus?.pitch ?? 0) > 5}
               onClick={() => globeZoomControls?.togglePitch()}
               className={cn(
@@ -5437,7 +5457,11 @@ function WorkbenchMapComponent({
                 (globeStatus?.pitch ?? 0) > 5 ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
               )}
             >
-              {(globeStatus?.pitch ?? 0) > 5 ? "3D" : "2D"}
+              <svg data-testid="tilt-perspective-icon" viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m3 9 9-5 9 5-9 5-9-5Z" />
+                <path d="m3 14 9 5 9-5" />
+                <path d="M12 14v5" />
+              </svg>
             </button>
             <div className="mx-1 h-px w-5 bg-sp-line" role="separator" />
             <button
