@@ -6,7 +6,7 @@ import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import { WorkbenchMap, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { GlobeRuntime } from "./WorkbenchGlobeMap";
-import { loadGlobeImage } from "./WorkbenchGlobeMap";
+import { GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
 import type { SceneRow } from "../lib/bridge";
 import { sceneProductKey } from "../lib/sarProduct";
 
@@ -49,7 +49,7 @@ function fakeRuntime(styleLoaded = true) {
       return true;
     },
   };
-  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any };
+  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
@@ -99,7 +99,7 @@ function fakeRuntime(styleLoaded = true) {
     }
     dragPan = {
       isEnabled: () => state.dragPan,
-      enable: () => { state.dragPan = true; },
+      enable: (options?: unknown) => { state.dragPan = true; state.dragPanEnableOptions.push(options); },
       disable: () => { state.dragPan = false; },
     };
     doubleClickZoom = {
@@ -153,7 +153,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -437,6 +437,7 @@ test("3D rectangle drawing commits a WGS84 bbox and ignores outer-space pointer 
     kind: "bbox", bbox: { west: 110, east: 118, south: 30, north: 32, crs: "EPSG:4326" },
   });
   assert.equal(globe.state.dragPan, true);
+  assert.deepEqual(globe.state.dragPanEnableOptions.at(-1), GLOBE_DRAG_PAN_OPTIONS);
   assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
   act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
@@ -643,6 +644,7 @@ test("middle-mouse and modified-left drag orbit directly with jumpTo and no rele
   assert.deepEqual(globe.state.jumps.at(-1), { bearing: 10.4, pitch: 4.4 });
   act(() => window.dispatchEvent(new window.MouseEvent("mouseup", { button: 1 })));
   assert.equal(globe.state.dragPan, true);
+  assert.deepEqual(globe.state.dragPanEnableOptions.at(-1), GLOBE_DRAG_PAN_OPTIONS);
   const jumpsAfterRelease = globe.state.jumps.length;
   act(() => window.dispatchEvent(new window.MouseEvent("mousemove", { clientX: 180, clientY: 40 })));
   assert.equal(globe.state.jumps.length, jumpsAfterRelease);
@@ -716,4 +718,36 @@ test("3D right-click opens the shared coordinate menu and ignores outer space", 
   } };
   act(() => globe.handlers.get("contextmenu")?.({ point: { x: 200, y: 50 }, preventDefault() {} }));
   assert.equal(view.queryByTestId("map-context-menu"), null);
+});
+
+
+test("Tianditu label visibility toggles in 3D without rebuilding the style", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const popover = within(view.getByTestId("map-layers-popover"));
+  const labels = popover.getByRole("checkbox", { name: /天地图影像注记/ });
+  const stylesBefore = globe.state.styles.length;
+  assert.equal(labels.getAttribute("aria-checked"), "true");
+  fireEvent.click(labels);
+  assert.equal(labels.getAttribute("aria-checked"), "false");
+  assert.equal(globe.state.layouts["globe-place-labels:visibility"], "none");
+  assert.equal(globe.state.styles.length, stylesBefore);
+  fireEvent.click(labels);
+  assert.equal(labels.getAttribute("aria-checked"), "true");
+  assert.equal(globe.state.layouts["globe-place-labels:visibility"], "visible");
+  assert.equal(globe.state.styles.length, stylesBefore);
+});
+
+test("annotation controls are enabled on OSM and locked only for Google Hybrid", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} layerKey="osm" />);
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const labels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
+  assert.equal((labels as HTMLButtonElement).disabled, false);
+  view.rerender(<Harness globe={globe} layerKey="googleHybrid" />);
+  const hybridLabels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
+  assert.equal((hybridLabels as HTMLButtonElement).disabled, true);
 });

@@ -6,6 +6,8 @@ import { buildGlobeMapStyle, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } 
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 
+export const GLOBE_DRAG_PAN_OPTIONS = { linearity: 0.35, maxSpeed: 900, deceleration: 3600 };
+
 export type GlobeRuntime = {
   Map: new (options: MapOptions) => MapLibreMap;
 };
@@ -210,7 +212,7 @@ export function WorkbenchGlobeMap({
           dragRotate: false,
           pitchWithRotate: true,
           touchPitch: true,
-          dragPan: { linearity: 0.35, maxSpeed: 900, deceleration: 3600 },
+          dragPan: GLOBE_DRAG_PAN_OPTIONS,
           attributionControl: false,
           refreshExpiredTiles: false,
           canvasContextAttributes: { antialias: true },
@@ -293,7 +295,7 @@ export function WorkbenchGlobeMap({
           if (!orbit) return;
           const dragWasEnabled = orbit.dragWasEnabled;
           orbit = null;
-          if (dragWasEnabled) map.dragPan.enable();
+          if (dragWasEnabled) map.dragPan.enable(GLOBE_DRAG_PAN_OPTIONS);
           else map.dragPan.disable();
           map.getCanvas().style.cursor = "";
         };
@@ -469,7 +471,14 @@ export function WorkbenchGlobeMap({
     appliedStyleRef.current = signature;
     styleReadyRef.current = false;
     mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelsEnabled }));
-  }, [basemapKey, tiandituToken, placeLabelsEnabled, mapApi]);
+  }, [basemapKey, tiandituToken, mapApi]);
+
+  useEffect(() => {
+    if (!mapApi || !styleVersion || !styleReadyRef.current) return;
+    if (!mapApi.getLayer("globe-place-labels")) return;
+    const shouldShow = placeLabelsEnabled && basemapKey !== "googleHybrid";
+    mapApi.setLayoutProperty("globe-place-labels", "visibility", shouldShow ? "visible" : "none");
+  }, [mapApi, styleVersion, basemapKey, placeLabelsEnabled]);
 
   useEffect(() => {
     if (!mapApi || !validBbox(fitBbox)) return;
@@ -489,7 +498,7 @@ export function WorkbenchGlobeMap({
     if (drawActive && drawMode === "polygon") mapApi.doubleClickZoom.disable();
     mapApi.getCanvas().style.cursor = drawActive ? "crosshair" : "";
     return () => {
-      if (dragWasEnabled) mapApi.dragPan.enable();
+      if (dragWasEnabled) mapApi.dragPan.enable(GLOBE_DRAG_PAN_OPTIONS);
       else mapApi.dragPan.disable();
       if (doubleClickWasEnabled) mapApi.doubleClickZoom.enable();
       else mapApi.doubleClickZoom.disable();

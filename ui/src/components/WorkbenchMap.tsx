@@ -5670,7 +5670,7 @@ function WorkbenchMapComponent({
               const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
               const preferred = annotationPreference[preferenceKey];
               const effective = effectiveAnnotations[preferenceKey];
-              const lockedByLabels = layer.containsLabels;
+              const lockedByLabels = effectiveLayerKey === "googleHybrid";
               const locked = !hasTiandituToken || lockedByLabels;
               const description = !hasTiandituToken
                 ? t("panels.map.tokenRequired")
