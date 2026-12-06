@@ -78,3 +78,36 @@ test("spatialGlobeBus queues pending commands until subscriber mounts and caches
   cacheSpatialOverlay({ ...sampleOverlay, overlay_id: "sar-dist-unit-2" });
   assert.equal(getLatestSpatialOverlay()?.overlay_id, "sar-dist-unit-2");
 });
+
+test("spatialGlobeBus keeps queued commands and annotations scoped to their Agent session", () => {
+  publishSpatialGlobeCommand({
+    type: "set_view",
+    sessionId: "session-a",
+    annotations: [{ lng: 102.0, lat: 29.5, title: "A" }],
+  });
+  publishSpatialGlobeCommand({
+    type: "set_view",
+    sessionId: "session-b",
+    annotations: [{ lng: 103.0, lat: 30.5, title: "B" }],
+  });
+
+  const receivedA: SpatialGlobeCommand[] = [];
+  const receivedB: SpatialGlobeCommand[] = [];
+  subscribeSpatialGlobeCommands((cmd) => receivedA.push(cmd), { sessionId: "session-a" });
+  subscribeSpatialGlobeCommands((cmd) => receivedB.push(cmd), { sessionId: "session-b" });
+
+  assert.equal(receivedA.length, 1);
+  assert.equal(receivedB.length, 1);
+  assert.equal(getLatestStageAnnotations("session-a")[0].title, "A");
+  assert.equal(getLatestStageAnnotations("session-b")[0].title, "B");
+  assert.deepEqual(getLatestStageAnnotations("session-c"), []);
+
+  publishSpatialGlobeCommand({
+    type: "set_view",
+    sessionId: "session-a",
+    annotations: [],
+  });
+  assert.equal(receivedA.length, 2);
+  assert.equal(receivedB.length, 1);
+  assert.deepEqual(getLatestStageAnnotations("session-a"), []);
+});

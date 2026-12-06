@@ -981,6 +981,33 @@ function rustArrayItemValidationLines(node, schema, collectionExpression, indent
       ...rustArrayItemValidationLines(node.items, schema, "value", valueIndent, "value_path"),
     );
   } else {
+    if (nonNullType(node) === "number") {
+      lines.push(`${valueIndent}if !value.is_finite() {`);
+      lines.push(`${valueIndent}    return Err(format!("{} must be finite", value_path));`);
+      lines.push(`${valueIndent}}`);
+      if (node.minimum !== undefined) {
+        lines.push(`${valueIndent}if *value < ${node.minimum} as _ {`);
+        lines.push(`${valueIndent}    return Err(format!("{} must be >= ${node.minimum}", value_path));`);
+        lines.push(`${valueIndent}}`);
+      }
+      if (node.maximum !== undefined) {
+        lines.push(`${valueIndent}if *value > ${node.maximum} as _ {`);
+        lines.push(`${valueIndent}    return Err(format!("{} must be <= ${node.maximum}", value_path));`);
+        lines.push(`${valueIndent}}`);
+      }
+    }
+    if (nonNullType(node) === "string") {
+      if (node.minLength !== undefined) {
+        lines.push(`${valueIndent}if value.chars().count() < ${node.minLength} {`);
+        lines.push(`${valueIndent}    return Err(format!("{} is too short", value_path));`);
+        lines.push(`${valueIndent}}`);
+      }
+      if (node.maxLength !== undefined) {
+        lines.push(`${valueIndent}if value.chars().count() > ${node.maxLength} {`);
+        lines.push(`${valueIndent}    return Err(format!("{} is too long", value_path));`);
+        lines.push(`${valueIndent}}`);
+      }
+    }
     if (Array.isArray(node.enum)) {
       const comparisonValue = nonNullType(node) === "string" ? "value.as_str()" : "*value";
       lines.push(...rustEnumValidationLines(node, comparisonValue, "value_path", valueIndent));
@@ -1009,6 +1036,14 @@ function requiresRustArrayItemValidation(node, schema) {
   if (Array.isArray(node.enum)) return true;
   if (node.$ref) {
     return schema.$defs[referenceName(node)]?.type === "object";
+  }
+  if (
+    node.minimum !== undefined
+    || node.maximum !== undefined
+    || node.minLength !== undefined
+    || node.maxLength !== undefined
+  ) {
+    return true;
   }
   return nonNullType(node) === "array"
     && requiresRustArrayItemValidation(node.items, schema);

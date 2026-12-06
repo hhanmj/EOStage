@@ -145,11 +145,32 @@ export type StreamQuestionCardItem = {
   answer_summary_zh?: string | null;
 };
 
+export type StageAnnotationCategory =
+  | "epicenter"
+  | "hazard"
+  | "station"
+  | "hotspot"
+  | "info";
+
+export type StageAnnotationItem = {
+  lng: number;
+  lat: number;
+  title: string;
+  detail?: string;
+  category?: StageAnnotationCategory;
+};
+
+export type SpatialWorkspaceSyncAction =
+  | AgentWorkspaceSyncAction
+  | "open_globe"
+  | "set_globe_view"
+  | "spatial_overlay";
+
 export type StreamWorkspaceSyncItem = {
   kind: "workspace_sync";
   seq: number;
   run_id: string;
-  action: AgentWorkspaceSyncAction;
+  action: SpatialWorkspaceSyncAction;
   scene_id: string | null;
   enabled: boolean | null;
   layer_key: string | null;
@@ -158,6 +179,19 @@ export type StreamWorkspaceSyncItem = {
   batch_id: string | null;
   display_name: string | null;
   bbox: [number, number, number, number] | null;
+  projection?: "globe" | "mercator" | null;
+  terrain_3d?: boolean | null;
+  satellites_live?: boolean | null;
+  pitch_deg?: number | null;
+  bearing_deg?: number | null;
+  zoom?: number | null;
+  orbit_tour?: boolean | null;
+  sim_time_iso?: string | null;
+  stage_annotations?: StageAnnotationItem[] | null;
+  overlay_id?: string | null;
+  orbit_direction?: "ascending" | "descending" | "both" | null;
+  recommended_orbit?: "ascending" | "descending" | null;
+  summary_zh?: string | null;
 };
 
 export type StreamGeeArtifactItem = {
@@ -688,11 +722,40 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
         ) {
           bbox = [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]];
         }
+        const rawAnns = Array.isArray(payload.stage_annotations)
+          ? payload.stage_annotations
+              .map((entry: unknown): StageAnnotationItem | null => {
+                if (!entry || typeof entry !== "object") return null;
+                const obj = entry as Record<string, unknown>;
+                const lng = typeof obj.lng === "number" && Number.isFinite(obj.lng) ? obj.lng : null;
+                const lat = typeof obj.lat === "number" && Number.isFinite(obj.lat) ? obj.lat : null;
+                const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : null;
+                if (lng === null || lat === null || !title) return null;
+                const cat =
+                  obj.category === "epicenter" ||
+                  obj.category === "hazard" ||
+                  obj.category === "station" ||
+                  obj.category === "hotspot" ||
+                  obj.category === "info"
+                    ? obj.category
+                    : undefined;
+                return {
+                  lng,
+                  lat,
+                  title,
+                  ...(typeof obj.detail === "string" && obj.detail.trim()
+                    ? { detail: obj.detail.trim() }
+                    : {}),
+                  ...(cat ? { category: cat } : {}),
+                };
+              })
+              .filter((x: StageAnnotationItem | null): x is StageAnnotationItem => x !== null)
+          : null;
         items.push({
           kind: "workspace_sync",
           seq,
           run_id: String(payload.run_id || ""),
-          action: (payload.action || "aoi_changed") as AgentWorkspaceSyncAction,
+          action: (payload.action || "aoi_changed") as SpatialWorkspaceSyncAction,
           scene_id: typeof payload.scene_id === "string" ? payload.scene_id : null,
           enabled: typeof payload.enabled === "boolean" ? payload.enabled : null,
           layer_key: typeof payload.layer_key === "string" ? payload.layer_key : null,
@@ -701,6 +764,41 @@ export function classifyStreamEvents(events: AgentStreamEvent[]): StreamItem[] {
           batch_id: typeof payload.batch_id === "string" ? payload.batch_id : null,
           display_name: typeof payload.display_name === "string" ? payload.display_name : null,
           bbox,
+          projection:
+            payload.projection === "globe" || payload.projection === "mercator"
+              ? payload.projection
+              : null,
+          terrain_3d: typeof payload.terrain_3d === "boolean" ? payload.terrain_3d : null,
+          satellites_live:
+            typeof payload.satellites_live === "boolean" ? payload.satellites_live : null,
+          pitch_deg:
+            typeof payload.pitch_deg === "number" && Number.isFinite(payload.pitch_deg)
+              ? payload.pitch_deg
+              : null,
+          bearing_deg:
+            typeof payload.bearing_deg === "number" && Number.isFinite(payload.bearing_deg)
+              ? payload.bearing_deg
+              : null,
+          zoom:
+            typeof payload.zoom === "number" && Number.isFinite(payload.zoom)
+              ? payload.zoom
+              : null,
+          orbit_tour: typeof payload.orbit_tour === "boolean" ? payload.orbit_tour : null,
+          sim_time_iso: typeof payload.sim_time_iso === "string" ? payload.sim_time_iso : null,
+          stage_annotations: rawAnns,
+          overlay_id: typeof payload.overlay_id === "string" ? payload.overlay_id : null,
+          orbit_direction:
+            payload.orbit_direction === "ascending" ||
+            payload.orbit_direction === "descending" ||
+            payload.orbit_direction === "both"
+              ? payload.orbit_direction
+              : null,
+          recommended_orbit:
+            payload.recommended_orbit === "ascending" ||
+            payload.recommended_orbit === "descending"
+              ? payload.recommended_orbit
+              : null,
+          summary_zh: typeof payload.summary_zh === "string" ? payload.summary_zh : null,
         });
         break;
       }

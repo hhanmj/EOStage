@@ -82,9 +82,9 @@ fn default_agent_channel_view_reasoning_mode() -> AgentReasoningMode {
     AgentReasoningMode::Default
 }
 
-pub const V3_CONTRACT_VERSION: &str = "3.43.0";
+pub const V3_CONTRACT_VERSION: &str = "3.44.0";
 pub const V3_PROTOCOL_MAJOR: u64 = 1;
-pub const V3_PROTOCOL_MINOR: u64 = 42;
+pub const V3_PROTOCOL_MINOR: u64 = 43;
 pub const V3_PROTOCOL_MIN_MINOR: u64 = 4;
 
 fn deserialize_required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -952,6 +952,12 @@ impl SarSourceCapability {
         if self.display_name.chars().count() < 1 {
             return Err("display_name is too short".to_string());
         }
+        for (index, value) in self.supported_actions.iter().enumerate() {
+            let value_path = format!("{}[{}]", "supported_actions", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         Ok(())
     }
 }
@@ -1776,6 +1782,24 @@ impl TaskRetryFallbackOutcome {
         if self.refreshed_batch_id.chars().count() < 1 {
             return Err("refreshed_batch_id is too short".to_string());
         }
+        for (index, value) in self.rebuilt_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "rebuilt_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.missing_product_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "missing_product_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.added_product_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "added_product_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         Ok(())
     }
 }
@@ -1859,6 +1883,12 @@ pub struct TaskFailureSummary {
 
 impl TaskFailureSummary {
     pub fn validate(&self) -> Result<(), String> {
+        for (index, value) in self.codes.iter().enumerate() {
+            let value_path = format!("{}[{}]", "codes", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.failed_items < 0 as _ {
             return Err("failed_items must be >= 0".to_string());
         }
@@ -2729,6 +2759,12 @@ impl ProviderAsset {
                 .validate()
                 .map_err(|error| format!("{}.{}", "access_descriptor", error))?;
         }
+        for (index, value) in self.native_roles.iter().enumerate() {
+            let value_path = format!("{}[{}]", "native_roles", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         for native_role in &self.native_roles {
             if native_role.is_empty() || native_role.chars().any(char::is_control) {
                 return Err(
@@ -2928,6 +2964,12 @@ pub struct PreviewDescriptor {
 
 impl PreviewDescriptor {
     pub fn validate(&self) -> Result<(), String> {
+        for (index, value) in self.source_asset_keys.iter().enumerate() {
+            let value_path = format!("{}[{}]", "source_asset_keys", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.render_profile_id.chars().count() < 1 {
             return Err("render_profile_id is too short".to_string());
         }
@@ -3548,6 +3590,12 @@ impl SearchWorkbenchState {
         if self.batch_id.chars().count() < 1 {
             return Err("batch_id is too short".to_string());
         }
+        for (index, value) in self.checked_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "checked_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.page_index < 0 as _ {
             return Err("page_index must be >= 0".to_string());
         }
@@ -3839,6 +3887,12 @@ impl FrozenTaskSnapshot {
                 .validate()
                 .map_err(|error| format!("{}.{}", value_path, error))?;
         }
+        for (index, value) in self.initial_selected_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "initial_selected_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if let Some(value) = &self.operation {
             value
                 .validate()
@@ -4055,6 +4109,12 @@ impl FrozenTransferItemV1 {
         if self.source_item_ids.is_empty() {
             return Err("source_item_ids must contain at least 1 item".to_string());
         }
+        for (index, value) in self.source_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "source_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         self.asset_access
             .validate()
             .map_err(|error| format!("{}.{}", "asset_access", error))?;
@@ -4161,6 +4221,12 @@ impl FrozenTaskSnapshotV3 {
         if self.initial_selected_item_ids.is_empty() {
             return Err("initial_selected_item_ids must contain at least 1 item".to_string());
         }
+        for (index, value) in self.initial_selected_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "initial_selected_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self
             .output_root
             .as_os_str()
@@ -4223,11 +4289,65 @@ impl TaskRuntimeSnapshot {
         if self.task_id.chars().count() < 1 {
             return Err("task_id is too short".to_string());
         }
+        for (index, value) in self.selected_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "selected_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.checked_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "checked_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.page_index < 0 as _ {
             return Err("page_index must be >= 0".to_string());
         }
         if self.page_size < 1 as _ {
             return Err("page_size must be >= 1".to_string());
+        }
+        for (index, value) in self.active_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "active_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.paused_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "paused_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.queued_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "queued_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.completed_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "completed_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.failed_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "failed_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.skipped_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "skipped_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.cancelled_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "cancelled_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
         }
         if self.concurrency < 1 as _ {
             return Err("concurrency must be >= 1".to_string());
@@ -4889,6 +5009,12 @@ impl WorkbenchSelectionCommand {
         if self.expected_revision < 0 as _ {
             return Err("expected_revision must be >= 0".to_string());
         }
+        for (index, value) in self.item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.page_index < 0 as _ {
             return Err("page_index must be >= 0".to_string());
         }
@@ -5022,6 +5148,12 @@ impl AppendTaskFromSourceBatchRequest {
         if self.item_ids.is_empty() {
             return Err("item_ids must contain at least 1 item".to_string());
         }
+        for (index, value) in self.item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.event_id.chars().count() < 1 {
             return Err("event_id is too short".to_string());
         }
@@ -5058,11 +5190,23 @@ impl CreateTaskFromHistoricalSourceBatchRequest {
         if self.item_ids.is_empty() {
             return Err("item_ids must contain at least 1 item".to_string());
         }
+        for (index, value) in self.item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.concurrency < 1 as _ {
             return Err("concurrency must be >= 1".to_string());
         }
         if self.concurrency > 10 as _ {
             return Err("concurrency must be <= 10".to_string());
+        }
+        for (index, value) in self.reacquire_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "reacquire_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
         }
         Ok(())
     }
@@ -5091,6 +5235,18 @@ impl StoreCreateTaskRequest {
         if self.batch_id.chars().count() < 1 {
             return Err("batch_id is too short".to_string());
         }
+        for (index, value) in self.selected_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "selected_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.checked_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "checked_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.page_index < 0 as _ {
             return Err("page_index must be >= 0".to_string());
         }
@@ -5113,6 +5269,12 @@ pub struct StoreTaskCommand {
 
 impl StoreTaskCommand {
     pub fn validate(&self) -> Result<(), String> {
+        for (index, value) in self.item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         Ok(())
     }
 }
@@ -5160,6 +5322,12 @@ impl StoreUpdateTaskViewRequest {
         if self.task_id.chars().count() < 1 {
             return Err("task_id is too short".to_string());
         }
+        for (index, value) in self.checked_item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "checked_item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         if self.page_index < 0 as _ {
             return Err("page_index must be >= 0".to_string());
         }
@@ -5187,6 +5355,12 @@ impl StoreAppendTaskRequest {
         }
         if self.expected_revision < 0 as _ {
             return Err("expected_revision must be >= 0".to_string());
+        }
+        for (index, value) in self.item_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "item_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
         }
         if self.event_id.chars().count() < 1 {
             return Err("event_id is too short".to_string());
@@ -7359,6 +7533,61 @@ impl AgentQuestionCardPayload {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStageAnnotation {
+    pub lng: f64,
+    pub lat: f64,
+    pub title: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+impl AgentStageAnnotation {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.lng.is_finite() {
+            return Err("lng must be finite".to_string());
+        }
+        if self.lng < -180 as _ {
+            return Err("lng must be >= -180".to_string());
+        }
+        if self.lng > 180 as _ {
+            return Err("lng must be <= 180".to_string());
+        }
+        if !self.lat.is_finite() {
+            return Err("lat must be finite".to_string());
+        }
+        if self.lat < -90 as _ {
+            return Err("lat must be >= -90".to_string());
+        }
+        if self.lat > 90 as _ {
+            return Err("lat must be <= 90".to_string());
+        }
+        if self.title.chars().count() < 1 {
+            return Err("title is too short".to_string());
+        }
+        if self.title.chars().count() > 80 {
+            return Err("title is too long".to_string());
+        }
+        if let Some(value) = &self.detail {
+            if value.chars().count() < 1 {
+                return Err("detail is too short".to_string());
+            }
+            if value.chars().count() > 240 {
+                return Err("detail is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.category {
+            if !["epicenter", "hazard", "station", "hotspot", "info"].contains(&value.as_str()) {
+                return Err("category must be one of the declared values".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum AgentWorkspaceSyncAction {
     #[serde(rename = "select_scene")]
@@ -7375,6 +7604,12 @@ pub enum AgentWorkspaceSyncAction {
     AoiChanged,
     #[serde(rename = "search_updated")]
     SearchUpdated,
+    #[serde(rename = "open_globe")]
+    OpenGlobe,
+    #[serde(rename = "set_globe_view")]
+    SetGlobeView,
+    #[serde(rename = "spatial_overlay")]
+    SpatialOverlay,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -7399,6 +7634,32 @@ pub struct AgentWorkspaceSyncPayload {
     #[serde(default)]
     pub bbox: Option<Vec<f64>>,
     #[serde(default)]
+    pub projection: Option<String>,
+    #[serde(default)]
+    pub terrain_3d: Option<bool>,
+    #[serde(default)]
+    pub satellites_live: Option<bool>,
+    #[serde(default)]
+    pub pitch_deg: Option<f64>,
+    #[serde(default)]
+    pub bearing_deg: Option<f64>,
+    #[serde(default)]
+    pub overlay_id: Option<String>,
+    #[serde(default)]
+    pub orbit_direction: Option<String>,
+    #[serde(default)]
+    pub recommended_orbit: Option<String>,
+    #[serde(default)]
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    pub orbit_tour: Option<bool>,
+    #[serde(default)]
+    pub sim_time_iso: Option<String>,
+    #[serde(default)]
+    pub stage_annotations: Option<Vec<AgentStageAnnotation>>,
+    #[serde(default)]
+    pub summary_zh: Option<String>,
+    #[serde(default)]
     pub resource_id: Option<String>,
     #[serde(default)]
     pub loaded_count: Option<u64>,
@@ -7410,6 +7671,105 @@ impl AgentWorkspaceSyncPayload {
     pub fn validate(&self) -> Result<(), String> {
         if self.run_id.chars().count() < 1 {
             return Err("run_id is too short".to_string());
+        }
+        if let Some(value) = &self.bbox {
+            if value.len() < 4 {
+                return Err("bbox must contain at least 4 items".to_string());
+            }
+            if value.len() > 4 {
+                return Err("bbox must contain at most 4 items".to_string());
+            }
+        }
+        if let Some(value) = &self.bbox {
+            for (index, value) in value.iter().enumerate() {
+                let value_path = format!("{}[{}]", "bbox", index);
+                if !value.is_finite() {
+                    return Err(format!("{} must be finite", value_path));
+                }
+                if *value < -180 as _ {
+                    return Err(format!("{} must be >= -180", value_path));
+                }
+                if *value > 180 as _ {
+                    return Err(format!("{} must be <= 180", value_path));
+                }
+            }
+        }
+        if let Some(value) = &self.projection {
+            if !["globe", "mercator"].contains(&value.as_str()) {
+                return Err("projection must be one of the declared values".to_string());
+            }
+        }
+        if let Some(value) = &self.pitch_deg {
+            if !value.is_finite() {
+                return Err("pitch_deg must be finite".to_string());
+            }
+            if *value < 0 as _ {
+                return Err("pitch_deg must be >= 0".to_string());
+            }
+            if *value > 85 as _ {
+                return Err("pitch_deg must be <= 85".to_string());
+            }
+        }
+        if let Some(value) = &self.bearing_deg {
+            if !value.is_finite() {
+                return Err("bearing_deg must be finite".to_string());
+            }
+            if *value < -360 as _ {
+                return Err("bearing_deg must be >= -360".to_string());
+            }
+            if *value > 360 as _ {
+                return Err("bearing_deg must be <= 360".to_string());
+            }
+        }
+        if let Some(value) = &self.overlay_id {
+            if value.chars().count() < 1 {
+                return Err("overlay_id is too short".to_string());
+            }
+            if value.chars().count() > 128 {
+                return Err("overlay_id is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.orbit_direction {
+            if !["ascending", "descending", "both"].contains(&value.as_str()) {
+                return Err("orbit_direction must be one of the declared values".to_string());
+            }
+        }
+        if let Some(value) = &self.recommended_orbit {
+            if !["ascending", "descending"].contains(&value.as_str()) {
+                return Err("recommended_orbit must be one of the declared values".to_string());
+            }
+        }
+        if let Some(value) = &self.zoom {
+            if !value.is_finite() {
+                return Err("zoom must be finite".to_string());
+            }
+            if *value < 0 as _ {
+                return Err("zoom must be >= 0".to_string());
+            }
+            if *value > 20 as _ {
+                return Err("zoom must be <= 20".to_string());
+            }
+        }
+        if let Some(value) = &self.sim_time_iso {
+            if value.chars().count() < 1 {
+                return Err("sim_time_iso is too short".to_string());
+            }
+            if value.chars().count() > 64 {
+                return Err("sim_time_iso is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.stage_annotations {
+            if value.len() > 12 {
+                return Err("stage_annotations must contain at most 12 items".to_string());
+            }
+        }
+        if let Some(value) = &self.stage_annotations {
+            for (index, value) in value.iter().enumerate() {
+                let value_path = format!("{}[{}]", "stage_annotations", index);
+                value
+                    .validate()
+                    .map_err(|error| format!("{}.{}", value_path, error))?;
+            }
         }
         if let Some(value) = &self.loaded_count {
             if *value < 0 as _ {
@@ -7749,6 +8109,12 @@ impl AgentCardSnapshot {
                 return Err("already_queued_count must be >= 0".to_string());
             }
         }
+        for (index, value) in self.orbit_directions.iter().enumerate() {
+            let value_path = format!("{}[{}]", "orbit_directions", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         for (index, value) in self.selected_items_preview.iter().enumerate() {
             let value_path = format!("{}[{}]", "selected_items_preview", index);
             value
@@ -7825,6 +8191,12 @@ impl AgentProgressCard {
         if let Some(value) = &self.step_index {
             if *value < 0 as _ {
                 return Err("step_index must be >= 0".to_string());
+            }
+        }
+        for (index, value) in self.created_task_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "created_task_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
             }
         }
         Ok(())
@@ -8054,6 +8426,30 @@ pub struct AgentStopAllResult {
 
 impl AgentStopAllResult {
     pub fn validate(&self) -> Result<(), String> {
+        for (index, value) in self.cancelled_runs.iter().enumerate() {
+            let value_path = format!("{}[{}]", "cancelled_runs", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.failed_runs.iter().enumerate() {
+            let value_path = format!("{}[{}]", "failed_runs", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.cancelled_tasks.iter().enumerate() {
+            let value_path = format!("{}[{}]", "cancelled_tasks", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.failed_tasks.iter().enumerate() {
+            let value_path = format!("{}[{}]", "failed_tasks", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         Ok(())
     }
 }
@@ -8073,6 +8469,12 @@ impl AgentActivityStatus {
         }
         if self.agent_active_tasks < 0 as _ {
             return Err("agent_active_tasks must be >= 0".to_string());
+        }
+        for (index, value) in self.sessions_with_live_runs.iter().enumerate() {
+            let value_path = format!("{}[{}]", "sessions_with_live_runs", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
         }
         Ok(())
     }
@@ -8222,6 +8624,18 @@ impl AgentWorkItem {
         self.run
             .validate()
             .map_err(|error| format!("{}.{}", "run", error))?;
+        for (index, value) in self.plan_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "plan_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
+        for (index, value) in self.created_task_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "created_task_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
+        }
         Ok(())
     }
 }
@@ -8261,6 +8675,12 @@ impl AgentSessionSummary {
         }
         if self.updated_at.chars().count() < 1 {
             return Err("updated_at is too short".to_string());
+        }
+        for (index, value) in self.run_ids.iter().enumerate() {
+            let value_path = format!("{}[{}]", "run_ids", index);
+            if value.chars().count() < 1 {
+                return Err(format!("{} is too short", value_path));
+            }
         }
         if let Some(value) = &self.last_run_status {
             if ![

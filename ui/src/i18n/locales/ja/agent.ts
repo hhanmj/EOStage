@@ -103,6 +103,11 @@ export const agent: Messages["agent"] = {
     defaultMissingKey: "デフォルトモデルチャネルの準備ができていません（有効な API キーがありません）。「設定 → モデルチャネル」で設定してください",
     switchFailed: "デフォルトモデルチャネルを切り替えられませんでした",
   },
+  spatialSync: {
+    openInGlobe: "3D 地球で表示",
+    defaultSummary: "空間解析 / SAR 幾何歪みオーバーレイを同期しました",
+    unavailable: "オーバーレイの有効期限が切れています。解析を再実行してください。",
+  },
   permission: {
     label: "権限モード",
     loading: "権限モードを読み込んでいます",

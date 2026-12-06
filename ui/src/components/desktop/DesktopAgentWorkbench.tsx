@@ -53,10 +53,12 @@ import {
   EyeOff,
   LocateFixed,
   ChevronUp,
+  Globe,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { Bbox, AoiPreviewOk } from "@/lib/bridge";
+import { publishSpatialWorkspacePayload } from "@/lib/spatial/workspaceSync";
 import {
   previewAoiFileBytes,
   resolveAdminBoundary,
@@ -107,6 +109,7 @@ import {
   type StreamConclusionItem,
   type StreamErrorItem,
   type StreamQuestionCardItem,
+  type StreamWorkspaceSyncItem,
   type ExtractedConfirmSnapshot,
   type ChannelReadinessResult,
 } from "@/shell/api/agentStreamLogic";
@@ -327,7 +330,10 @@ export interface DesktopAgentWorkbenchProps {
     totalCount: number | null;
     selectThisBatch?: boolean;
   }) => void | Promise<void>;
-  onSessionCreatedSnapshot?: (sessionId: string) => void | Promise<void>;
+  onSessionCreatedSnapshot?: (
+    sessionId: string,
+    context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox }
+  ) => void | Promise<void>;
   onAgentSessionTruncated?: (info: {
     sessionId: string;
     keptBatchIds: string[];
@@ -377,6 +383,14 @@ export interface DesktopAgentWorkbenchProps {
   mapLayerKey?: MapLayerKey;
   onMapLayerChange?: (key: MapLayerKey) => void;
   tiandituToken?: string;
+  onOpenSpatialGlobe?: () => void;
+  externalPromptRequest?: {
+    prompt: string;
+    nonce: number;
+    autoSend?: boolean;
+    context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
+  } | null;
+  onConsumeExternalPrompt?: (nonce: number) => void;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   forcedSubscene?:
     | "plan-pending"
@@ -489,6 +503,73 @@ function normalizeAgentBasemapKey(raw: string): MapLayerKey | null {
   };
   const mapped = aliasMap[lower];
   return mapped && isEnabledMapProvider(mapped) ? mapped : null;
+}
+
+function AgentSpatialSyncCard({
+  item,
+  onOpen,
+}: {
+  item: StreamWorkspaceSyncItem;
+  onOpen: () => void;
+}) {
+  const { t } = useI18n();
+  const [overlayState, setOverlayState] = useState<"checking" | "available" | "unavailable">(
+    item.action === "spatial_overlay" && item.overlay_id ? "checking" : "available"
+  );
+  useEffect(() => {
+    if (item.action !== "spatial_overlay" || !item.overlay_id || !isTauriDesktopHost()) {
+      setOverlayState("available");
+      return;
+    }
+    let cancelled = false;
+    setOverlayState("checking");
+    const bridge = getDesktopShellBridge();
+    const spatial = bridge?.application?.spatial;
+    if (!spatial) {
+      setOverlayState("unavailable");
+      return;
+    }
+    void spatial
+      .getOverlay(item.overlay_id)
+      .then((overlay) => {
+        if (!cancelled) setOverlayState(overlay ? "available" : "unavailable");
+      })
+      .catch(() => {
+        if (!cancelled) setOverlayState("unavailable");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [item.action, item.overlay_id]);
+  const disabled = overlayState !== "available";
+  return (
+    <div
+      key={`spatial-sync-${item.seq}`}
+      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sp-line bg-sp-card/60 px-3 py-2 text-xs text-sp-text"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <Globe className="h-4 w-4 shrink-0 text-sp-accent" />
+        <span className="truncate font-medium">
+          {item.summary_zh || t("agent.spatialSync.defaultSummary")}
+        </span>
+      </div>
+      <button
+        type="button"
+        data-testid="agent-open-spatial-globe-btn"
+        disabled={disabled}
+        title={disabled ? t("agent.spatialSync.unavailable") : undefined}
+        onClick={onOpen}
+        className="inline-flex items-center gap-1 rounded-md border border-sp-accent/35 bg-sp-accent/10 px-2.5 py-1 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <Globe className="h-3 w-3" />
+        <span>
+          {disabled
+            ? t("agent.spatialSync.unavailable")
+            : t("agent.spatialSync.openInGlobe")}
+        </span>
+      </button>
+    </div>
+  );
 }
 
 function extractToolGroupFocusTarget(
@@ -616,6 +697,9 @@ export function DesktopAgentWorkbench({
   mapLayerKey = "arcgisSatellite",
   onMapLayerChange,
   tiandituToken = "",
+  onOpenSpatialGlobe,
+  externalPromptRequest = null,
+  onConsumeExternalPrompt,
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
 }: DesktopAgentWorkbenchProps) {
@@ -1031,6 +1115,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 3. 会话列表状态（真实模式取自 bridge.agent.sessionsList）
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
+  const spatialHistoryBaselineSeqRef = useRef<number>(0);
   const [liveDelta, setLiveDelta] = useState<{
     runId: string;
     stepIndex: number;
@@ -1058,6 +1143,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onNewChat: () => {
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      spatialHistoryBaselineSeqRef.current = 0;
+      pendingAutoSendPromptRef.current = null;
+      pendingExternalContextRef.current = null;
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
@@ -1078,6 +1166,41 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
   const cursorRef = useRef<number>(0);
   const seenSearchCallIdsRef = useRef<Set<string>>(new Set());
+  const lastExternalPromptNonceRef = useRef<number>(0);
+  const pendingAutoSendPromptRef = useRef<{
+    prompt: string;
+    nonce: number;
+    sessionId: string | null;
+    context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
+  } | null>(null);
+  const pendingExternalContextRef = useRef<{
+    label: string;
+    geometry: Record<string, unknown>;
+    aoi: Bbox;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!externalPromptRequest || externalPromptRequest.nonce === lastExternalPromptNonceRef.current) {
+      return;
+    }
+    lastExternalPromptNonceRef.current = externalPromptRequest.nonce;
+    const key = activeSessionId || "__new__";
+    if (!externalPromptRequest.autoSend) {
+      sessionDraftsRef.current[key] = externalPromptRequest.prompt;
+      saveStoredSessionDraft(key, externalPromptRequest.prompt);
+    }
+    setInputTextState(externalPromptRequest.prompt);
+    pendingExternalContextRef.current = externalPromptRequest.context ?? null;
+    pendingAutoSendPromptRef.current = externalPromptRequest.autoSend
+      ? {
+          prompt: externalPromptRequest.prompt,
+          nonce: externalPromptRequest.nonce,
+          sessionId: activeSessionId ?? null,
+          context: externalPromptRequest.context,
+        }
+      : null;
+    onConsumeExternalPrompt?.(externalPromptRequest.nonce);
+  }, [externalPromptRequest, activeSessionId, onConsumeExternalPrompt]);
 
   useEffect(() => {
     const newCallIds = newlySettledSearchCallIds(events, seenSearchCallIdsRef.current);
@@ -1114,6 +1237,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
         continue;
       }
       if (ev.seq > maxSeq) maxSeq = ev.seq;
+      if (ev.kind === "workspace_sync") {
+        const historyAction = String((ev.payload as Record<string, any>)?.action || "");
+        if (
+          ev.seq <= spatialHistoryBaselineSeqRef.current &&
+          (historyAction === "open_globe" ||
+            historyAction === "set_globe_view" ||
+            historyAction === "spatial_overlay")
+        ) {
+          continue;
+        }
+      }
       const payload = (ev.payload || {}) as Record<string, any>;
       if (ev.kind === "tool_round" || ev.kind === "progress_card") {
         const toolId = String(payload.tool_id || "");
@@ -1122,7 +1256,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           toolId === "working_aoi_set" ||
           toolId === "search_start" ||
           toolId === "search_progress" ||
-          toolId === "map_workspace_action"
+          (toolId === "map_workspace_action" &&
+            payload.action !== "open_globe" &&
+            payload.action !== "set_globe_view")
         ) {
           openSplitPanel("map");
         }
@@ -1235,6 +1371,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
               onMapLayerChange?.(validKey);
             }
           }
+        } else if (action === "open_globe" || action === "set_globe_view") {
+          publishSpatialWorkspacePayload(payload, true, {
+            sessionId: activeSessionId,
+            runId: typeof payload.run_id === "string" ? payload.run_id : null,
+          });
+          if (action === "open_globe") {
+            onOpenSpatialGlobe?.();
+          }
+        } else if (action === "spatial_overlay") {
+          publishSpatialWorkspacePayload(payload, false, {
+            sessionId: activeSessionId,
+            runId: typeof payload.run_id === "string" ? payload.run_id : null,
+          });
         }
       }
     }
@@ -1245,6 +1394,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onAgentSearchSettled,
     onAgentSessionBatchSettled,
     onMapLayerChange,
+    onOpenSpatialGlobe,
     onSelectScene,
     onSyncWorkingAoi,
     openSplitPanel,
@@ -2075,18 +2225,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, []);
   const [queuedMessages, setQueuedMessages] = useState<
-    Array<QueuedComposerMessage & { attachments?: ComposerAttachment[] }>
+    Array<
+      QueuedComposerMessage & {
+        attachments?: ComposerAttachment[];
+        context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
+      }
+    >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
   const pendingSteerPayloadRef = useRef<{
     text: string;
     attachments?: ComposerAttachment[];
+    context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
   } | null>(null);
   useEffect(() => {
     setQueuedMessages([]);
     setIsSteering(false);
     pendingSteerPayloadRef.current = null;
     setAttachmentError(null);
+    const currentSid = activeSessionId ?? null;
+    if (pendingAutoSendPromptRef.current && pendingAutoSendPromptRef.current.sessionId !== currentSid) {
+      pendingAutoSendPromptRef.current = null;
+      pendingExternalContextRef.current = null;
+    }
     const nextDraftKey = activeSessionId || "__new__";
     const rememberedDraft = Object.prototype.hasOwnProperty.call(
       sessionDraftsRef.current,
@@ -2095,7 +2256,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       ? sessionDraftsRef.current[nextDraftKey]
       : loadStoredSessionDraft(nextDraftKey);
     sessionDraftsRef.current[nextDraftKey] = rememberedDraft;
-    setInputTextState(rememberedDraft);
+    if (!pendingAutoSendPromptRef.current) {
+      setInputTextState(rememberedDraft);
+    }
     const sessionKey = activeSessionId || "__global__";
     modelSelectionRef.current = Object.prototype.hasOwnProperty.call(
       sessionModelSelections,
@@ -2494,10 +2657,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       for (const cid of newlySettledSearchCallIds(fixtureEvents, seenSearchCallIdsRef.current)) {
         seenSearchCallIdsRef.current.add(cid);
       }
-      lastProcessedWorkspaceSeqRef.current = fixtureEvents.reduce(
+      spatialHistoryBaselineSeqRef.current = fixtureEvents.reduce(
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
+      lastProcessedWorkspaceSeqRef.current = spatialHistoryBaselineSeqRef.current;
       setEvents(fixtureEvents);
       cursorRef.current = fixtureEvents.length;
       setRuns(fixtureRunsFactory(sessionId));
@@ -2510,6 +2674,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setRuns([]);
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      spatialHistoryBaselineSeqRef.current = 0;
       return;
     }
 
@@ -2524,16 +2689,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       for (const cid of newlySettledSearchCallIds(page.events, seenSearchCallIdsRef.current)) {
         seenSearchCallIdsRef.current.add(cid);
       }
-      // 仅对刚创建/正在运行的会话允许首包触发面板同步；历史已完成会话静默回填
+      const historyMaxSeq = page.events.reduce(
+        (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
+        0
+      );
+      spatialHistoryBaselineSeqRef.current = historyMaxSeq;
       const runList = await bridge.agent.runsList(sessionId);
       if (!sessionGuard.stillCurrent(token)) return;
       const runningRun = runList.find((r) => r.status === "running");
-      if (!runningRun) {
-        lastProcessedWorkspaceSeqRef.current = page.events.reduce(
-          (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
-          0
-        );
-      }
+      // 运行中会话允许首包恢复 AOI/检索同步，但历史空间动作不得重新导航地球。
+      lastProcessedWorkspaceSeqRef.current = runningRun ? 0 : historyMaxSeq;
       setEvents(page.events);
       cursorRef.current = page.cursor;
       setRuns(runList);
@@ -3359,6 +3524,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       targetSessionOverride?: string | null;
       retryOnBusy?: boolean;
       modelSelectionOverride?: AgentModelSelection | null;
+      contextOverride?: { label: string; geometry: Record<string, unknown>; aoi: Bbox } | null;
     }
   ) => {
     const trimmed = rawText.trim();
@@ -3383,7 +3549,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const demoSessId = activeSessionId || `demo-sess-${Date.now().toString(36)}`;
       if (!activeSessionId) {
         if (onSessionCreatedSnapshot) {
-          await onSessionCreatedSnapshot(demoSessId);
+          await onSessionCreatedSnapshot(demoSessId, options?.contextOverride ?? undefined);
         }
         const nowIso = new Date().toISOString();
         setSessions((prev) => [
@@ -3419,6 +3585,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setAttachmentError(null);
       }
       setDemoNotice(t("agent.workbench.demoMessageSent"));
+      if (options?.contextOverride ?? undefined) {
+        pendingExternalContextRef.current = null;
+      }
       return;
     }
     if (!bridge?.agent) return;
@@ -3442,7 +3611,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         sessionModelSelections[created.session_id] = draftSelection;
         modelSelectionRef.current = draftSelection;
         if (onSessionCreatedSnapshot) {
-          await onSessionCreatedSnapshot(created.session_id);
+          await onSessionCreatedSnapshot(created.session_id, options?.contextOverride ?? undefined);
         }
         sessionDraftsRef.current["__new__"] = "";
         saveStoredSessionDraft("__new__", "");
@@ -3477,18 +3646,20 @@ function saveStoredSessionDraft(key: string, value: string): void {
       // 当工作区高精度多边形序列化超过 200 KiB（如成都市 276 KiB、合肥市 784 KiB 等精细行政边界）时，
       // 传递轻量引用 { ref: "working_aoi" }，由后端直接从 Store 的 working_aoi 水合完整真实多边形，
       // 既严格保留真实多边形几何（CAPB-AOI-001），又避免触发 SendContext 256 KiB IPC 上限与事件流膨胀。
-      const effectiveAoiLabel = aoiLabel && aoiLabel !== "全球视图" ? aoiLabel : "工作区范围"; // i18n-exempt: model-facing send-context content and existing label identity
+      const effectiveAoiLabel = options?.contextOverride?.label ??
+        (aoiLabel && aoiLabel !== "全球视图" ? aoiLabel : "工作区范围"); // i18n-exempt: model-facing send-context content and existing label identity
       const INLINE_WORKING_AOI_MAX_BYTES = 200 * 1024;
+      const selectedGeometry = options?.contextOverride?.geometry ?? workingGeometry;
       const workingGeometryOversized =
-        workingGeometry &&
-        typeof workingGeometry === "object" &&
-        new TextEncoder().encode(JSON.stringify(workingGeometry)).length >
+        selectedGeometry &&
+        typeof selectedGeometry === "object" &&
+        new TextEncoder().encode(JSON.stringify(selectedGeometry)).length >
           INLINE_WORKING_AOI_MAX_BYTES;
       const resolvedGeometry: Record<string, unknown> | null =
-        workingGeometry && typeof workingGeometry === "object"
+        selectedGeometry && typeof selectedGeometry === "object"
           ? workingGeometryOversized
             ? { ref: "working_aoi" }
-            : workingGeometry
+            : selectedGeometry
           : workbenchAoi
             ? {
                 type: "Polygon",
@@ -3548,7 +3719,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
       if (!runId) return;
-
+      if (options?.contextOverride ?? undefined) {
+        pendingExternalContextRef.current = null;
+      }
       if (options?.clearComposerOnSuccess) {
         setInputText("");
       }
@@ -3581,6 +3754,34 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   };
 
+  useEffect(() => {
+    const pending = pendingAutoSendPromptRef.current;
+    if (!pending) return;
+    if (channelReadiness.disabled) {
+      if (channelReadiness.reason_zh !== t("agent.channels.checking")) {
+        const key = (pending.sessionId ?? activeSessionId) || "__new__";
+        sessionDraftsRef.current[key] = pending.prompt;
+        saveStoredSessionDraft(key, pending.prompt);
+        pendingAutoSendPromptRef.current = null;
+      }
+      return;
+    }
+    if (loadingSessionHistory || activeRunId) return;
+    pendingAutoSendPromptRef.current = null;
+    void handleSendText(pending.prompt, {
+      clearComposerOnSuccess: true,
+      contextOverride: pending.context ?? pendingExternalContextRef.current,
+    });
+  }, [
+    externalPromptRequest,
+    channelReadiness.disabled,
+    channelReadiness.reason_zh,
+    loadingSessionHistory,
+    activeRunId,
+    activeSessionId,
+    t,
+  ]);
+
   // 发送输入框消息：空闲时直接发送（支持纯文本或附带图片/文件）；回复进行中按「通用设置」走排队等待或立即引导
   const handleSendMessage = async () => {
     const trimmed = inputText.trim();
@@ -3592,10 +3793,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
         attachments: pendingAttachments,
+        contextOverride: pendingExternalContextRef.current,
       });
       return;
     }
 
+    const queuedContext = pendingExternalContextRef.current;
+    pendingExternalContextRef.current = null;
     if (busySendMode === "steer") {
       setInputText("");
       setComposerAttachments([]);
@@ -3603,6 +3807,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: trimmed,
         ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
+        ...(queuedContext ? { context: queuedContext } : {}),
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
@@ -3627,6 +3832,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ...(pendingAttachments.length > 0
           ? { attachments: pendingAttachments, attachmentCount: pendingAttachments.length }
           : {}),
+        ...(queuedContext ? { context: queuedContext } : {}),
       },
     ]);
   };
@@ -3640,6 +3846,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: target.text,
         ...(target.attachments?.length ? { attachments: target.attachments } : {}),
+        ...(target.context ? { context: target.context } : {}),
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
@@ -3656,6 +3863,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           void handleSendText(nextSteer.text, {
             retryOnBusy: true,
             attachments: nextSteer.attachments,
+            contextOverride: nextSteer.context,
           });
         }
       }
@@ -3667,6 +3875,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setQueuedMessages((prev) => {
       const target = prev.find((m) => m.id === id);
       if (target) {
+        if (target.context) pendingExternalContextRef.current = target.context;
         setInputText((cur) => (cur.trim().length > 0 ? `${cur}\n${target.text}` : target.text));
         if (target.attachments?.length) {
           setComposerAttachments((cur) => [
@@ -3693,6 +3902,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(steerPayload.text, {
         retryOnBusy: true,
         attachments: steerPayload.attachments,
+        contextOverride: steerPayload.context,
       });
       return;
     }
@@ -3702,6 +3912,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(first.text, {
         retryOnBusy: true,
         attachments: first.attachments,
+        contextOverride: first.context,
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5728,7 +5939,39 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           );
                         }
 
-                        case "workspace_sync":
+                        case "workspace_sync": {
+                          if (item.action !== "spatial_overlay" && item.action !== "open_globe" && item.action !== "set_globe_view") {
+                            return null;
+                          }
+                          const parsedSimTimeMs =
+                            typeof item.sim_time_iso === "string"
+                              ? Date.parse(item.sim_time_iso)
+                              : NaN;
+                          const includeView =
+                            item.action !== "spatial_overlay" &&
+                            (!item.overlay_id ||
+                              item.zoom != null ||
+                              item.pitch_deg != null ||
+                              item.bearing_deg != null ||
+                              item.orbit_tour != null ||
+                              Number.isFinite(parsedSimTimeMs) ||
+                              (item.stage_annotations && item.stage_annotations.length >= 0) ||
+                              item.projection != null ||
+                              item.terrain_3d != null ||
+                              item.satellites_live != null);
+                          return (
+                            <AgentSpatialSyncCard
+                              item={item}
+                              onOpen={() => {
+                                publishSpatialWorkspacePayload(item, includeView, {
+                                  sessionId: activeSessionId,
+                                  runId: item.run_id,
+                                });
+                                onOpenSpatialGlobe?.();
+                              }}
+                            />
+                          );
+                        }
                         case "goal_manifest": {
                           return null;
                         }

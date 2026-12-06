@@ -937,6 +937,7 @@ export const shell: Messages["shell"] = {
     legendLayover: "Layover",
     legendShadow: "Shadow",
     overlayOrbitSwitch: "Displayed Overlay",
+    overlayUnavailable: "This saved overlay is no longer available. Run the analysis again.",
     overlayOpacity: "Overlay Opacity",
     sendToSearchBtn: "Search Recommended Orbit",
     sendToAgentBtn: "Analyze with Agent",

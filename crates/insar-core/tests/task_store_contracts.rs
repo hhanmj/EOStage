@@ -76,8 +76,8 @@ fn task_page_value() -> Value {
 #[test]
 fn sentinel1_and_orbit_use_one_frozen_snapshot_contract() {
     let fixture = fixture();
-    assert_eq!(V3_CONTRACT_VERSION, "3.43.0");
-    assert_eq!(V3_PROTOCOL_MINOR, 42);
+    assert_eq!(V3_CONTRACT_VERSION, "3.44.0");
+    assert_eq!(V3_PROTOCOL_MINOR, 43);
     assert_eq!(V3_PROTOCOL_MIN_MINOR, 4);
 
     for key in ["sentinel1", "orbit"] {

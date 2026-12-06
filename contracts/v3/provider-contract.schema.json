@@ -3,9 +3,9 @@
   "$id": "urn:eostage:contracts:v3:provider",
   "title": "EOStage v3 Provider Contract",
   "description": "Language-neutral contracts for the staged Rust v3 migration.",
-  "x-insar-contract-version": "3.43.0",
+  "x-insar-contract-version": "3.44.0",
   "x-insar-protocol-major": 1,
-  "x-insar-protocol-minor": 42,
+  "x-insar-protocol-minor": 43,
   "x-insar-protocol-minimum-minor": 4,
   "$defs": {
     "DataSourceKind": {
@@ -6995,6 +6995,56 @@
         }
       }
     },
+    "AgentStageAnnotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "lng",
+        "lat",
+        "title"
+      ],
+      "properties": {
+        "lng": {
+          "type": "number",
+          "minimum": -180,
+          "maximum": 180
+        },
+        "lat": {
+          "type": "number",
+          "minimum": -90,
+          "maximum": 90
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 240,
+          "default": null
+        },
+        "category": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "epicenter",
+            "hazard",
+            "station",
+            "hotspot",
+            "info",
+            null
+          ],
+          "default": null
+        }
+      }
+    },
     "AgentWorkspaceSyncAction": {
       "type": "string",
       "enum": [
@@ -7004,7 +7054,10 @@
         "fit_bounds",
         "open_panel",
         "aoi_changed",
-        "search_updated"
+        "search_updated",
+        "open_globe",
+        "set_globe_view",
+        "spatial_overlay"
       ]
     },
     "AgentWorkspaceSyncPayload": {
@@ -7077,8 +7130,133 @@
             "null"
           ],
           "items": {
-            "type": "number"
+            "type": "number",
+            "minimum": -180,
+            "maximum": 180
           },
+          "minItems": 4,
+          "maxItems": 4,
+          "default": null
+        },
+        "projection": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "globe",
+            "mercator",
+            null
+          ],
+          "default": null
+        },
+        "terrain_3d": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "satellites_live": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "pitch_deg": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 85,
+          "default": null
+        },
+        "bearing_deg": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": -360,
+          "maximum": 360,
+          "default": null
+        },
+        "overlay_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "default": null
+        },
+        "orbit_direction": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "ascending",
+            "descending",
+            "both",
+            null
+          ],
+          "default": null
+        },
+        "recommended_orbit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "ascending",
+            "descending",
+            null
+          ],
+          "default": null
+        },
+        "zoom": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 20,
+          "default": null
+        },
+        "orbit_tour": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "sim_time_iso": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 64,
+          "default": null
+        },
+        "stage_annotations": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/AgentStageAnnotation"
+          },
+          "default": null
+        },
+        "summary_zh": {
+          "type": [
+            "string",
+            "null"
+          ],
           "default": null
         },
         "resource_id": {

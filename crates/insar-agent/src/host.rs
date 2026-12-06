@@ -5,6 +5,7 @@ use crate::{
     catalog,
     executor::{ErrorClass, ToolPort, ToolResult},
 };
+use insar_agent_model::CancellationToken;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -149,6 +150,16 @@ pub trait UnifiedApplication: Send {
         _input: &Value,
     ) -> Option<Result<Value, ErrorClass>> {
         None
+    }
+    /// Cancellation-aware dispatch for tools that can perform blocking native I/O.
+    /// The default preserves existing extension-tool behavior.
+    fn application_call_extension_tool_cancellable(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        _cancel: &CancellationToken,
+    ) -> Option<Result<Value, ErrorClass>> {
+        self.application_call_extension_tool(tool_id, input)
     }
 }
 

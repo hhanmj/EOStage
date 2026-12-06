@@ -935,6 +935,7 @@ export const shell = {
     legendLayover: "叠掩 (Layover)",
     legendShadow: "雷达阴影",
     overlayOrbitSwitch: "当前叠加轨道",
+    overlayUnavailable: "保存的叠加图层已不可用，请重新运行分析。",
     overlayOpacity: "热力图透明度",
     sendToSearchBtn: "按推荐轨道去检索",
     sendToAgentBtn: "发给智能体深度分析",

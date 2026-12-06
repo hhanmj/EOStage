@@ -785,8 +785,8 @@ fn legacy_sar_payloads_default_new_optional_fields() {
 #[test]
 fn generated_sidecar_protocol_versions_and_response_invariants() {
     assert_eq!(V3_PROTOCOL_MAJOR, 1);
-    assert_eq!(V3_CONTRACT_VERSION, "3.43.0");
-    assert_eq!(V3_PROTOCOL_MINOR, 42);
+    assert_eq!(V3_CONTRACT_VERSION, "3.44.0");
+    assert_eq!(V3_PROTOCOL_MINOR, 43);
     assert_eq!(V3_PROTOCOL_MIN_MINOR, 4);
 
     let usgs_scheme: insar_core::AssetAccessScheme =
@@ -1562,4 +1562,40 @@ fn agent_20_thinking_question_workspace_sync_and_aoi_set_contracts_round_trip() 
     }))
     .unwrap();
     assert!(sync.validate().is_ok());
+
+    let globe_sync: insar_core::AgentWorkspaceSyncPayload =
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "action": "set_globe_view",
+            "projection": "globe",
+            "bbox": [100.0, 30.0, 101.0, 31.0],
+            "stage_annotations": [{"lng": 100.5, "lat": 30.5, "title": "震中"}]
+        }))
+        .unwrap();
+    assert!(globe_sync.validate().is_ok());
+    let annotations = globe_sync.stage_annotations.expect("annotations");
+    assert_eq!(annotations[0].detail, None);
+    assert_eq!(annotations[0].category, None);
+
+    let cleared_sync: insar_core::AgentWorkspaceSyncPayload =
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "action": "set_globe_view",
+            "stage_annotations": []
+        }))
+        .unwrap();
+    assert!(cleared_sync.validate().is_ok());
+    assert!(cleared_sync
+        .stage_annotations
+        .expect("annotations")
+        .is_empty());
+
+    let invalid_bbox: insar_core::AgentWorkspaceSyncPayload =
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "action": "set_globe_view",
+            "bbox": [1000.0, 30.0, 1001.0, 31.0]
+        }))
+        .unwrap();
+    assert!(invalid_bbox.validate().is_err());
 }

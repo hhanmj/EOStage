@@ -91,6 +91,7 @@ import {
 import { DesktopAgentDrawer, type AgentSpatialArtifact } from "./DesktopAgentDrawer";
 import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWorkbench";
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
+import { publishSpatialWorkspacePayload } from "@/lib/spatial/workspaceSync";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
@@ -1822,6 +1823,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [agentSessionWorkspace, setAgentSessionWorkspace] = useState<AgentSessionWorkspaceState | null>(null);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
+  const [agentExternalPrompt, setAgentExternalPrompt] = useState<{
+    prompt: string;
+    nonce: number;
+    autoSend?: boolean;
+    context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
+  } | null>(null);
   const adminModalCallerRef = useRef<"workbench" | "agent">("workbench");
   const pendingResearchAfterFilterRemoveRef = useRef(false);
   const silentFallbackAttemptsRef = useRef(new Map<string, number>());
@@ -1829,6 +1836,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ((execOpts?: { forceDownload?: boolean; targetItemId?: string; isSilentFallback?: boolean; overrideOutputDir?: string; bypassCache?: boolean; explicitWaybackPeriods?: WaybackPeriodSelection[] }) => Promise<boolean | void>) | null
   >(null);
   const effectivePageRouteRef = useRef<ShellRoute>("agent");
+  const navigateRef = useRef<(route: ShellRoute) => void>(() => {});
+  navigateRef.current = navigate;
 
   // 光学 GRANULE 数据源静默多源回退顺序（用户无感知切换，彻底移除顶部手工切换条与告警横幅）
   const trySilentOpticalFallback = useCallback((resourceId: string): boolean => {
@@ -3172,16 +3181,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const handleAgentSessionCreatedSnapshot = useCallback(
-    async (newSessionId: string) => {
+    async (
+      newSessionId: string,
+      context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox }
+    ) => {
+      const snapshotAoi = context?.aoi ?? workingAoi;
+      const snapshotGeometry = context?.geometry ?? workingGeometry;
+      const snapshotLabel = context?.label ?? aoiLabel;
       const currentBatchId =
         displayedBatchRef.current ?? batchFor(activeResourceIdRef.current)?.batch_id ?? null;
       // Only inherit Manual Workbench search scenes into a newly created Agent session
       // when a working AOI is set AND the scenes intersect that AOI. Never copy stale out-of-AOI batches.
-      const intersectingScenes = workingAoi
-        ? scenesRef.current.filter((sc) => sceneIntersectsAoiBbox(sc, workingAoi))
+      const intersectingScenes = snapshotAoi
+        ? scenesRef.current.filter((sc) => sceneIntersectsAoiBbox(sc, snapshotAoi))
         : [];
       const shouldInheritBatch = Boolean(
-        workingAoi && currentBatchId && intersectingScenes.length > 0
+        snapshotAoi && currentBatchId && intersectingScenes.length > 0
       );
       const nextRowStates = new Map<string, RowTaskState>();
       if (shouldInheritBatch) {
@@ -3209,9 +3224,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ]
         : [];
       const saved = await setAgentSessionWorkspaceState(newSessionId, {
-        workingAoi,
-        workingGeometry,
-        aoiLabel,
+        workingAoi: snapshotAoi,
+        workingGeometry: snapshotGeometry,
+        aoiLabel: snapshotLabel,
         batchId: shouldInheritBatch ? currentBatchId : null,
         resourceId: activeResourceIdRef.current,
         scenes: intersectingScenes,
@@ -3501,9 +3516,39 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         void handleAgentSearchSettledRef.current({ resourceId: null }).catch(() => {});
       }
     );
+    const unsubWorkspaceSync = subscribeDesktopHostEvent<{
+      session_id?: string;
+      run_id?: string;
+      payload?: Record<string, any>;
+    }>("agent:workspace-sync", (event) => {
+      if (effectivePageRouteRef.current === "agent") return;
+      const targetSid =
+        typeof event?.session_id === "string" && event.session_id.trim()
+          ? event.session_id.trim()
+          : null;
+      if (targetSid && activeAgentSessionIdRef.current !== targetSid) return;
+      const syncPayload = event?.payload;
+      if (!syncPayload || typeof syncPayload !== "object") return;
+      const action = String(syncPayload.action || "");
+      if (
+        action !== "open_globe" &&
+        action !== "set_globe_view" &&
+        action !== "spatial_overlay"
+      ) {
+        return;
+      }
+      publishSpatialWorkspacePayload(syncPayload, action !== "spatial_overlay", {
+        sessionId: targetSid,
+        runId: typeof event?.run_id === "string" ? event.run_id : null,
+      });
+      if (action === "open_globe") {
+        navigateRef.current("globe");
+      }
+    });
     return () => {
       unsubAoi();
       unsubSearch();
+      unsubWorkspaceSync();
     };
   }, []);
 
@@ -11399,6 +11444,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onPointDraw={(lat, lng) => void handleAgentPointDraw(lat, lng)}
                 mapLayerKey={mapLayerKey}
                 onMapLayerChange={setMapLayerKey}
+                onOpenSpatialGlobe={() => navigate("globe")}
+                externalPromptRequest={agentExternalPrompt}
+                onConsumeExternalPrompt={(nonce) =>
+                  setAgentExternalPrompt((current) =>
+                    current && current.nonce === nonce ? null : current
+                  )
+                }
                 tiandituToken={tiandituToken}
                 onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
                 forcedSubscene={
@@ -11785,6 +11837,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
                 scenes={displayedWorkbenchScenes.length > 0 ? displayedWorkbenchScenes : agentEffectiveScenes}
                 selectedSceneId={displayedWorkbenchScenes.length > 0 ? selectedSceneId : agentEffectiveSelectedSceneId}
+                agentSessionId={activeAgentSessionId}
                 onSelectScene={
                   displayedWorkbenchScenes.length === 0 && agentEffectiveScenes.length > 0
                     ? handleAgentSelectScene
@@ -11820,6 +11873,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     setOrbitDirection(orbit);
                   }
                   navigate("workbench");
+                }}
+                onAskAgent={(prompt, options) => {
+                  setAgentExternalPrompt((previous) => ({
+                    prompt,
+                    nonce: (previous?.nonce ?? 0) + 1,
+                    autoSend: options?.autoSend,
+                    context: options?.context,
+                  }));
+                  navigate("agent");
                 }}
               />
             </div>

@@ -26,7 +26,7 @@ import {
   ScanLine,
   Search,
   Send,
-  Sparkles,
+  Bot,
   Sun,
   X,
 } from "lucide-react";
@@ -44,6 +44,7 @@ import {
   cacheSpatialOverlay,
   getCachedSpatialOverlay,
   getLatestStageAnnotations,
+  hasLatestStageAnnotations,
   subscribeSpatialGlobeCommands,
   type SpatialGlobeCommand,
   type StageAnnotation,
@@ -89,6 +90,7 @@ export type SpatialGlobeWorkbenchProps = {
   aoiLabel?: string | null;
   scenes?: SceneRow[];
   selectedSceneId?: string | null;
+  agentSessionId?: string | null;
   onSelectScene?: (sceneId: string | null) => void;
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
   dark?: boolean;
@@ -98,7 +100,13 @@ export type SpatialGlobeWorkbenchProps = {
   onApplyPresetAoi?: (bbox: Bbox, label: string) => void;
   onLocateAdminBoundary?: () => void;
   onOpenWorkbenchSearch?: (orbitDirection?: "ascending" | "descending" | null) => void;
-  onAskAgent?: (prompt: string, options?: { autoSend?: boolean }) => void;
+  onAskAgent?: (
+    prompt: string,
+    options?: {
+      autoSend?: boolean;
+      context?: { label: string; geometry: Record<string, unknown>; aoi: Bbox };
+    }
+  ) => void;
 };
 
 type GlobeInspectorTab = "layers" | "passes" | "distortion";
@@ -230,6 +238,7 @@ export function SpatialGlobeWorkbench({
   aoiLabel,
   scenes = [],
   selectedSceneId = null,
+  agentSessionId = null,
   onSelectScene,
   geodataRasterOverlay = null,
   dark = false,
@@ -287,16 +296,20 @@ export function SpatialGlobeWorkbench({
 
   // ── Preset AOI fallback when no workbench AOI is active ──
   const [localAoiOverride, setLocalAoiOverride] = useState<{ bbox: Bbox; label: string } | null>(null);
-  const effectiveAoi = workingAoi ?? localAoiOverride?.bbox ?? STAGE_SCENARIOS[0].bbox;
+  const workingAoiKey = workingAoi ? bboxToArray(workingAoi).join(",") : "";
+  useEffect(() => {
+    setLocalAoiOverride(null);
+  }, [workingAoiKey]);
+  const effectiveAoi = localAoiOverride?.bbox ?? workingAoi ?? STAGE_SCENARIOS[0].bbox;
   const defaultScenarioTitle =
     locale === "en"
       ? STAGE_SCENARIOS[0].titleEn
       : locale === "ja"
         ? STAGE_SCENARIOS[0].titleJa
         : STAGE_SCENARIOS[0].titleZh;
-  const effectiveAoiLabel = workingAoi
+  const effectiveAoiLabel = localAoiOverride?.label ?? (workingAoi
     ? aoiLabel || `${workingAoi.west.toFixed(2)}, ${workingAoi.south.toFixed(2)}`
-    : localAoiOverride?.label ?? defaultScenarioTitle;
+    : defaultScenarioTitle);
 
   // ── Stage Multi-Layer Visibility Controls ──
   const [showAoiLayer, setShowAoiLayer] = useState<boolean>(true);
@@ -356,8 +369,10 @@ export function SpatialGlobeWorkbench({
 
   // ── Annotations & Stage Co-Pilot Command Bar ──
   const [stageAnnotations, setStageAnnotations] = useState<StageAnnotation[]>(() => {
-    const busAnns = getLatestStageAnnotations();
-    return busAnns.length > 0 ? busAnns : getLocalizedScenarioAnnotations(STAGE_SCENARIOS[0], locale);
+    const busAnns = getLatestStageAnnotations(agentSessionId);
+    return hasLatestStageAnnotations(agentSessionId)
+      ? busAnns
+      : getLocalizedScenarioAnnotations(STAGE_SCENARIOS[0], locale);
   });
   const [stagePromptText, setStagePromptText] = useState<string>("");
 
@@ -367,6 +382,42 @@ export function SpatialGlobeWorkbench({
   const mapInstanceRef = useRef<import("maplibre-gl").Map | null>(null);
   const mapLibModuleRef = useRef<typeof import("maplibre-gl") | null>(null);
   const annotationMarkersRef = useRef<import("maplibre-gl").Marker[]>([]);
+  const overlayRequestGenerationRef = useRef(0);
+  const sarRequestGenerationRef = useRef(0);
+  const effectiveAoiKey = bboxToArray(effectiveAoi).join(",");
+  const analysisKey = `${effectiveAoiKey}|${orbitMode}|${lookSide}|${incidenceDeg}`;
+  const analysisKeyRef = useRef(analysisKey);
+  analysisKeyRef.current = analysisKey;
+  useEffect(() => {
+    overlayRequestGenerationRef.current += 1;
+    sarRequestGenerationRef.current += 1;
+    setAnalysisResult((current) =>
+      current && current.bbox.join(",") !== effectiveAoiKey ? null : current
+    );
+    setDistortionError(null);
+    setDistortionBusy(false);
+  }, [effectiveAoiKey]);
+  useEffect(() => {
+    sarRequestGenerationRef.current += 1;
+    setAnalysisResult(null);
+    setDistortionError(null);
+    setDistortionBusy(false);
+  }, [orbitMode, lookSide, incidenceDeg]);
+  useEffect(() => {
+    overlayRequestGenerationRef.current += 1;
+    sarRequestGenerationRef.current += 1;
+    const busAnnotations = getLatestStageAnnotations(agentSessionId);
+    const nextAnnotations = hasLatestStageAnnotations(agentSessionId)
+      ? busAnnotations
+      : getLocalizedScenarioAnnotations(STAGE_SCENARIOS[0], locale);
+    setStageAnnotations(nextAnnotations);
+    setShowAnnotationsLayer(nextAnnotations.length > 0);
+    setAnalysisResult(null);
+    setDistortionError(null);
+    setDistortionBusy(false);
+    setShowDistortionLayer(false);
+    setLocalAoiOverride(null);
+  }, [agentSessionId, locale]);
   const styleBasemapRef = useRef<SpatialBasemapKey>(basemapKey);
   const cameraInitializedRef = useRef<boolean>(false);
   const pendingCameraRef = useRef<
@@ -520,18 +571,19 @@ export function SpatialGlobeWorkbench({
           setSimOffsetMin(0);
           setTimelinePlaying(false);
         }
-        if (cmd.orbitDirection === "ascending" || cmd.orbitDirection === "descending") {
-          setDisplayedOrbit(cmd.orbitDirection);
+        if (cmd.orbitDirection) {
+          setOrbitMode(cmd.orbitDirection);
+          if (cmd.orbitDirection !== "both") {
+            setDisplayedOrbit(cmd.orbitDirection);
+          }
         }
-        if (Array.isArray(cmd.annotations) && cmd.annotations.length > 0) {
+        if (Array.isArray(cmd.annotations)) {
           setStageAnnotations(cmd.annotations);
-          setShowAnnotationsLayer(true);
+          setShowAnnotationsLayer(cmd.annotations.length > 0);
         }
         if (cmd.bbox && cmd.bbox.length === 4) {
           const b = arrayToBbox(cmd.bbox);
-          if (!workingAoi) {
-            setLocalAoiOverride({ bbox: b, label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}` });
-          }
+          setLocalAoiOverride({ bbox: b, label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}` });
           fitMapToBbox(b, {
             pitch: typeof cmd.pitchDeg === "number" ? cmd.pitchDeg : undefined,
             bearing: typeof cmd.bearingDeg === "number" ? cmd.bearingDeg : undefined,
@@ -551,8 +603,14 @@ export function SpatialGlobeWorkbench({
       }
 
       if (cmd.type === "attach_overlay") {
+        const requestGeneration = ++overlayRequestGenerationRef.current;
         setActiveTab("distortion");
         setShowDistortionLayer(true);
+        if (cmd.bbox && cmd.bbox.length === 4) {
+          const b = arrayToBbox(cmd.bbox);
+          setLocalAoiOverride({ bbox: b, label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}` });
+          fitMapToBbox(b);
+        }
         if (cmd.result) {
           applyOverlayResult(cmd.result, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
           return;
@@ -564,26 +622,45 @@ export function SpatialGlobeWorkbench({
         }
         const bridge = resolveBridgeSafe();
         const spatial = bridge?.application?.spatial;
-        if (spatial) {
-          void spatial
-            .getOverlay(cmd.overlayId)
-            .then((fetched) => {
-              if (fetched) {
-                applyOverlayResult(fetched, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
-              }
-            })
-            .catch(() => {
-              // ignore stale overlay lookup errors
-            });
+        if (!spatial) {
+          setAnalysisResult(null);
+          setShowDistortionLayer(false);
+          setDistortionError(t("shell.globe.overlayUnavailable"));
+          return;
         }
+        void spatial
+          .getOverlay(cmd.overlayId)
+          .then((fetched) => {
+            if (requestGeneration !== overlayRequestGenerationRef.current) return;
+            if (fetched) {
+              applyOverlayResult(fetched, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
+            } else {
+              setAnalysisResult(null);
+              setShowDistortionLayer(false);
+              setDistortionError(t("shell.globe.overlayUnavailable"));
+            }
+          })
+          .catch(() => {
+            if (requestGeneration !== overlayRequestGenerationRef.current) return;
+            setAnalysisResult(null);
+            setShowDistortionLayer(false);
+            setDistortionError(t("shell.globe.overlayUnavailable"));
+          });
       }
     },
-    [applyOverlayResult, fitMapToBbox, flyCameraTo, workingAoi],
+    [applyOverlayResult, fitMapToBbox, flyCameraTo, t],
   );
 
   useEffect(() => {
-    return subscribeSpatialGlobeCommands(handleSpatialCommand);
-  }, [handleSpatialCommand]);
+    const unsubscribe = subscribeSpatialGlobeCommands(handleSpatialCommand, {
+      sessionId: agentSessionId,
+    });
+    return () => {
+      unsubscribe();
+      overlayRequestGenerationRef.current += 1;
+      sarRequestGenerationRef.current += 1;
+    };
+  }, [handleSpatialCommand, agentSessionId]);
 
   // ── Live Catalog & Pass Calculation (offline snapshot instant-start + validated silent sync) ──
   const syncOrbitCatalog = useCallback(
@@ -769,6 +846,8 @@ export function SpatialGlobeWorkbench({
     }
     setDistortionBusy(true);
     setDistortionError(null);
+    const requestGeneration = ++sarRequestGenerationRef.current;
+    const requestAnalysisKey = analysisKey;
     try {
       const res = await spatial.analyzeSarDistortion({
         bbox: bboxToArray(effectiveAoi),
@@ -777,13 +856,22 @@ export function SpatialGlobeWorkbench({
         incidence_angle_deg: incidenceDeg,
         foreshortening_slope_deg: 12.0,
       });
-      applyOverlayResult(res, orbitMode === "both" ? null : orbitMode);
+      if (
+        requestGeneration === sarRequestGenerationRef.current &&
+        requestAnalysisKey === analysisKeyRef.current
+      ) {
+        applyOverlayResult(res, orbitMode === "both" ? null : orbitMode);
+      }
     } catch (err) {
-      setDistortionError(err instanceof Error ? err.message : String(err));
+      if (requestGeneration === sarRequestGenerationRef.current) {
+        setDistortionError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setDistortionBusy(false);
+      if (requestGeneration === sarRequestGenerationRef.current) {
+        setDistortionBusy(false);
+      }
     }
-  }, [effectiveAoi, orbitMode, lookSide, incidenceDeg, applyOverlayResult, t]);
+  }, [effectiveAoi, analysisKey, orbitMode, lookSide, incidenceDeg, applyOverlayResult, t]);
 
   const activeOrbitOverlay = useMemo(() => {
     if (!analysisResult) return null;
@@ -1855,7 +1943,25 @@ export function SpatialGlobeWorkbench({
     const finalPrompt = (promptOverride ?? stagePromptText).trim();
     if (!finalPrompt || !onAskAgent) return;
     if (!promptOverride) setStagePromptText("");
-    onAskAgent(finalPrompt, { autoSend });
+    const contextGeometry =
+      workingAoi && !localAoiOverride && workingGeometry && typeof workingGeometry === "object"
+        ? workingGeometry
+        : {
+            type: "Polygon",
+            coordinates: [
+              [
+                [effectiveAoi.west, effectiveAoi.south],
+                [effectiveAoi.east, effectiveAoi.south],
+                [effectiveAoi.east, effectiveAoi.north],
+                [effectiveAoi.west, effectiveAoi.north],
+                [effectiveAoi.west, effectiveAoi.south],
+              ],
+            ],
+          };
+    onAskAgent(finalPrompt, {
+      autoSend,
+      context: { label: effectiveAoiLabel, geometry: contextGeometry, aoi: effectiveAoi },
+    });
   };
 
   return (
@@ -2404,7 +2510,7 @@ export function SpatialGlobeWorkbench({
                   }
                   className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-sp-accent/35 bg-sp-accent/10 px-2.5 py-1.5 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 cursor-pointer"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
+                  <Bot className="h-3.5 w-3.5" />
                   <span>{t("shell.globe.satAskAgentBtn")}</span>
                 </button>
               )}
@@ -2849,7 +2955,7 @@ export function SpatialGlobeWorkbench({
                               }}
                               className="mt-1.5 flex w-full items-center justify-center gap-1 rounded border border-sp-accent/35 bg-sp-accent/10 px-2 py-1 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 cursor-pointer"
                             >
-                              <Sparkles className="h-3 w-3" />
+                              <Bot className="h-3 w-3" />
                               <span>{t("shell.globe.askAgentPassBtn")}</span>
                             </button>
                           )}
@@ -3060,7 +3166,7 @@ export function SpatialGlobeWorkbench({
                           }}
                           className="flex items-center justify-center gap-1.5 rounded-lg border border-sp-accent/35 bg-sp-accent/10 px-3 py-1.5 text-xs font-medium text-sp-accent hover:bg-sp-accent/15 cursor-pointer"
                         >
-                          <Sparkles className="h-3.5 w-3.5" />
+                          <Bot className="h-3.5 w-3.5" />
                           <span>{t("shell.globe.sendToAgentBtn")}</span>
                         </button>
                       )}
@@ -3183,7 +3289,7 @@ export function SpatialGlobeWorkbench({
         {/* Bottom Stage Co-Pilot Command Bar */}
         {!cinemaMode && onAskAgent && (
           <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-sp-line bg-sp-surface/94 px-3 py-1.5 backdrop-blur-md shadow-modal">
-            <Sparkles className="h-4 w-4 shrink-0 text-sp-accent" />
+            <Bot className="h-4 w-4 shrink-0 text-sp-accent" />
             <input
               type="text"
               data-testid="globe-agent-command-input"

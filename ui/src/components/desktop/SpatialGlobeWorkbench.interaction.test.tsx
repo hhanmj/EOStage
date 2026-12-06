@@ -4,6 +4,7 @@ import test from "node:test";
 import React from "react";
 import { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
 import { I18nProvider } from "@/i18n";
 import {
   clearTestDesktopShellBridge,
@@ -97,11 +98,14 @@ const SAMPLE_ORBITS: SpatialOrbitCatalogResponse = {
   ],
 };
 
-function installMockSpatialBridge(calls: {
-  analyzed: number;
-  orbitsLoaded: number;
-  overlaysFetched: string[];
-}) {
+function installMockSpatialBridge(
+  calls: {
+    analyzed: number;
+    orbitsLoaded: number;
+    overlaysFetched: string[];
+  },
+  overlayLoader?: (overlayId: string) => Promise<SarDistortionAnalysisResult | null>
+) {
   const base = selectDesktopShellBridge({});
   base.application.spatial = {
     fetchTile: async () => ({ content_type: "image/png", data_base64: "", cache_hit: true }),
@@ -115,6 +119,7 @@ function installMockSpatialBridge(calls: {
     },
     getOverlay: async (overlayId: string) => {
       calls.overlaysFetched.push(overlayId);
+      if (overlayLoader) return overlayLoader(overlayId);
       return { ...SAMPLE_DISTORTION, overlay_id: overlayId };
     },
     opticalAoiCloudCheck: async () => ({
@@ -146,7 +151,11 @@ test("SpatialGlobeWorkbench renders Showcase Stage controls, scenes/thematic lay
   const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
   installMockSpatialBridge(calls);
 
-  const agentCalls: Array<{ prompt: string; autoSend?: boolean }> = [];
+  const agentCalls: Array<{
+    prompt: string;
+    autoSend?: boolean;
+    context?: { label: string; geometry: Record<string, unknown>; aoi: { west: number; south: number; east: number; north: number } };
+  }> = [];
   const searchOrbits: Array<string | null | undefined> = [];
   const selectedSceneIds: Array<string | null> = [];
 
@@ -175,7 +184,9 @@ test("SpatialGlobeWorkbench renders Showcase Stage controls, scenes/thematic lay
           bbox: { west: 103.56, south: 32.0, east: 103.82, north: 32.16, crs: "EPSG:4326" },
         }}
         onOpenWorkbenchSearch={(orbit) => searchOrbits.push(orbit)}
-        onAskAgent={(prompt, opts) => agentCalls.push({ prompt, autoSend: opts?.autoSend })}
+        onAskAgent={(prompt, opts) =>
+          agentCalls.push({ prompt, autoSend: opts?.autoSend, context: opts?.context })
+        }
       />
     </I18nProvider>,
   );
@@ -232,6 +243,14 @@ test("SpatialGlobeWorkbench renders Showcase Stage controls, scenes/thematic lay
   fireEvent.click(getByTestId("globe-ask-agent-distortion-btn"));
   assert.equal(agentCalls.length, 1);
   assert.match(agentCalls[0].prompt, /sar-dist-test-1/);
+  assert.equal(agentCalls[0].context?.label, "102.05, 29.55");
+  assert.deepEqual(agentCalls[0].context?.aoi, {
+    west: 102.05,
+    south: 29.55,
+    east: 102.25,
+    north: 29.75,
+    crs: "EPSG:4326",
+  });
 
   // Switch to Layers tab: scene footprints, annotations, layer toggles
   fireEvent.click(getByTestId("globe-tab-layers"));
@@ -312,4 +331,86 @@ test("SpatialGlobeWorkbench renders Showcase Stage controls, scenes/thematic lay
   fireEvent.click(getByTestId("globe-tab-layers"));
   assert.match(getByTestId("globe-annotations-list").textContent ?? "", /AI 识别滑坡前缘/);
   assert.deepEqual(calls.overlaysFetched, ["sar-dist-from-agent"]);
+
+  await act(async () => {
+    publishSpatialGlobeCommand({ type: "set_view", annotations: [] });
+  });
+  assert.doesNotMatch(getByTestId("globe-annotations-list").textContent ?? "", /AI 识别滑坡前缘/);
+});
+
+test("SpatialGlobeWorkbench discards a slow overlay response after a newer overlay command", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  const pending = new Map<string, (result: SarDistortionAnalysisResult | null) => void>();
+  installMockSpatialBridge(calls, (overlayId) => {
+    return new Promise((resolve) => pending.set(overlayId, resolve));
+  });
+  const { getByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-race" />
+    </I18nProvider>
+  );
+
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-race",
+      overlayId: "overlay-a",
+    });
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-race",
+      overlayId: "overlay-b",
+    });
+  });
+  await waitFor(() => assert.equal(pending.size, 2));
+  await act(async () => {
+    pending.get("overlay-b")?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-b",
+      summary_zh: "newer overlay B",
+    });
+  });
+  assert.match(getByTestId("globe-distortion-results").textContent ?? "", /newer overlay B/);
+  await act(async () => {
+    pending.get("overlay-a")?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-a",
+      summary_zh: "stale overlay A",
+    });
+  });
+  assert.doesNotMatch(getByTestId("globe-distortion-results").textContent ?? "", /stale overlay A/);
+});
+
+test("SpatialGlobeWorkbench restores only the active Agent session annotations and clears session overlays", async () => {
+  installMockSpatialBridge({ analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] });
+  const view = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="session-a" />
+    </I18nProvider>
+  );
+  fireEvent.click(view.getByTestId("globe-tab-layers"));
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "set_view",
+      sessionId: "session-a",
+      annotations: [{ lng: 102.0, lat: 29.5, title: "session A pin" }],
+    });
+    publishSpatialGlobeCommand({
+      type: "set_view",
+      sessionId: "session-b",
+      annotations: [{ lng: 103.0, lat: 30.5, title: "session B pin" }],
+    });
+  });
+  assert.match(view.getByTestId("globe-annotations-list").textContent ?? "", /session A pin/);
+  assert.doesNotMatch(view.getByTestId("globe-annotations-list").textContent ?? "", /session B pin/);
+
+  view.rerender(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="session-b" />
+    </I18nProvider>
+  );
+  await waitFor(() =>
+    assert.match(view.getByTestId("globe-annotations-list").textContent ?? "", /session B pin/)
+  );
+  assert.doesNotMatch(view.getByTestId("globe-annotations-list").textContent ?? "", /session A pin/);
 });

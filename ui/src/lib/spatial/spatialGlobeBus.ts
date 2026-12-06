@@ -16,9 +16,16 @@ export type StageAnnotation = {
   category?: StageAnnotationCategory;
 };
 
+export type SpatialGlobeCommandScope = {
+  sessionId?: string | null;
+  runId?: string | null;
+};
+
 export type SpatialGlobeCommand =
   | {
       type: "set_view";
+      sessionId?: string | null;
+      runId?: string | null;
       projection?: "globe" | "mercator";
       terrain3d?: boolean;
       satellitesLive?: boolean;
@@ -33,6 +40,8 @@ export type SpatialGlobeCommand =
     }
   | {
       type: "attach_overlay";
+      sessionId?: string | null;
+      runId?: string | null;
       overlayId: string;
       bbox?: [number, number, number, number];
       orbitDirection?: "ascending" | "descending" | "both";
@@ -47,7 +56,7 @@ const listeners = new Set<Listener>();
 const pendingCommands: SpatialGlobeCommand[] = [];
 const overlayCache = new Map<string, SarDistortionAnalysisResult>();
 let latestOverlay: SarDistortionAnalysisResult | null = null;
-let latestAnnotations: StageAnnotation[] = [];
+const latestAnnotations = new Map<string | null, StageAnnotation[]>();
 const MAX_PENDING_COMMANDS = 16;
 
 export function cacheSpatialOverlay(result: SarDistortionAnalysisResult): void {
@@ -68,8 +77,12 @@ export function getLatestSpatialOverlay(): SarDistortionAnalysisResult | null {
   return latestOverlay;
 }
 
-export function getLatestStageAnnotations(): StageAnnotation[] {
-  return latestAnnotations;
+export function getLatestStageAnnotations(sessionId?: string | null): StageAnnotation[] {
+  return latestAnnotations.get(sessionId ?? null) ?? [];
+}
+
+export function hasLatestStageAnnotations(sessionId?: string | null): boolean {
+  return latestAnnotations.has(sessionId ?? null);
 }
 
 export function publishSpatialGlobeCommand(cmd: SpatialGlobeCommand): void {
@@ -77,7 +90,11 @@ export function publishSpatialGlobeCommand(cmd: SpatialGlobeCommand): void {
     cacheSpatialOverlay(cmd.result);
   }
   if (cmd.type === "set_view" && Array.isArray(cmd.annotations)) {
-    latestAnnotations = cmd.annotations.slice(0, 12);
+    latestAnnotations.set(cmd.sessionId ?? null, cmd.annotations.slice(0, 12));
+    if (latestAnnotations.size > 8) {
+      const oldest = latestAnnotations.keys().next().value;
+      if (oldest !== undefined) latestAnnotations.delete(oldest);
+    }
   }
   if (listeners.size === 0) {
     pendingCommands.push(cmd);
@@ -91,16 +108,34 @@ export function publishSpatialGlobeCommand(cmd: SpatialGlobeCommand): void {
   }
 }
 
-export function subscribeSpatialGlobeCommands(listener: Listener): () => void {
-  listeners.add(listener);
+function commandMatchesScope(
+  cmd: SpatialGlobeCommand,
+  scope?: SpatialGlobeCommandScope
+): boolean {
+  if (!cmd.sessionId) return true;
+  return Boolean(scope?.sessionId && scope.sessionId === cmd.sessionId);
+}
+
+export function subscribeSpatialGlobeCommands(
+  listener: Listener,
+  scope?: SpatialGlobeCommandScope
+): () => void {
+  const scopedListener: Listener = (cmd) => {
+    if (commandMatchesScope(cmd, scope)) listener(cmd);
+  };
+  listeners.add(scopedListener);
   if (pendingCommands.length > 0) {
     const queued = pendingCommands.splice(0, pendingCommands.length);
     for (const cmd of queued) {
-      listener(cmd);
+      if (commandMatchesScope(cmd, scope)) {
+        listener(cmd);
+      } else {
+        pendingCommands.push(cmd);
+      }
     }
   }
   return () => {
-    listeners.delete(listener);
+    listeners.delete(scopedListener);
   };
 }
 
@@ -109,5 +144,5 @@ export function resetSpatialGlobeBusForTest(): void {
   pendingCommands.length = 0;
   overlayCache.clear();
   latestOverlay = null;
-  latestAnnotations = [];
+  latestAnnotations.clear();
 }

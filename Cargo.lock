@@ -2333,6 +2333,7 @@ dependencies = [
 name = "insar-agent"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "insar-agent-model",
  "insar-core",
  "insar-store",

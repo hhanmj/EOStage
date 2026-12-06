@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use insar_agent_model::CancellationToken;
 use insar_gis::sar_distortion::{
     compute_sar_distortion, decode_terrarium_png, recommend_orbit, SarDistortionParams,
     SarDistortionStats, SarLookSide, SarOrbitDirection,
@@ -8,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -241,7 +242,11 @@ fn fetch_allowlisted_bytes(
     app_data_dir: &Path,
     raw_url: &str,
     use_disk_cache: bool,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(String, Vec<u8>, bool), String> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("SPATIAL_CANCELLED".to_owned());
+    }
     let url = validate_spatial_tile_url(raw_url)?;
     let cache_dir = spatial_tile_cache_dir(app_data_dir);
     let cache_key = sha256_hex(url.as_str());
@@ -306,22 +311,20 @@ fn fetch_allowlisted_bytes(
         .unwrap_or("application/octet-stream")
         .trim()
         .to_owned();
-
-    if let Some(len) = resp.content_length() {
-        if len as usize > SPATIAL_TILE_MAX_BYTES {
-            return Err("SPATIAL_TILE_TOO_LARGE".to_owned());
-        }
-    }
-
-    let mut bytes = Vec::new();
-    let mut reader = resp.take((SPATIAL_TILE_MAX_BYTES + 1) as u64);
-    reader
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("SPATIAL_READ_FAILED: {e}"))?;
+    let bytes = crate::geodata_tools::read_bytes_response_bounded(
+        resp,
+        SPATIAL_TILE_MAX_BYTES as u64,
+        "SPATIAL_FETCH",
+        true,
+        false,
+    )?;
     if bytes.len() > SPATIAL_TILE_MAX_BYTES {
         return Err("SPATIAL_TILE_TOO_LARGE".to_owned());
     }
 
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("SPATIAL_CANCELLED".to_owned());
+    }
     if use_disk_cache && !bytes.is_empty() {
         let mut payload = Vec::with_capacity(content_type.len() + 1 + bytes.len());
         payload.extend_from_slice(content_type.as_bytes());
@@ -339,7 +342,7 @@ pub fn fetch_spatial_tile(
     app_data_dir: &Path,
     url: &str,
 ) -> Result<SpatialTileFetchResult, String> {
-    let (content_type, bytes, cache_hit) = fetch_allowlisted_bytes(app_data_dir, url, true)?;
+    let (content_type, bytes, cache_hit) = fetch_allowlisted_bytes(app_data_dir, url, true, None)?;
     Ok(SpatialTileFetchResult {
         content_type,
         data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
@@ -407,18 +410,13 @@ pub fn fetch_spatial_orbit_catalog(
             if !resp.status().is_success() {
                 return Err(format!("HTTP {}", resp.status().as_u16()));
             }
-            if let Some(len) = resp.content_length() {
-                if len as usize > MAX_ORBIT_CATALOG_BYTES {
-                    return Err("CELESTRAK_RESPONSE_TOO_LARGE".to_owned());
-                }
-            }
-            let mut bytes = Vec::new();
-            resp.take((MAX_ORBIT_CATALOG_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|err| format!("CELESTRAK_READ_FAILED: {err}"))?;
-            if bytes.len() > MAX_ORBIT_CATALOG_BYTES {
-                return Err("CELESTRAK_RESPONSE_TOO_LARGE".to_owned());
-            }
+            let bytes = crate::geodata_tools::read_bytes_response_bounded(
+                resp,
+                MAX_ORBIT_CATALOG_BYTES as u64,
+                "CELESTRAK_FETCH",
+                true,
+                true,
+            )?;
             serde_json::from_slice(&bytes).map_err(|err| format!("JSON parse failed: {err}"))
         })();
         match result {
@@ -552,6 +550,7 @@ pub fn pick_terrarium_zoom(bbox: [f64; 4]) -> u8 {
 fn build_dem_grid_from_tiles(
     app_data_dir: &Path,
     bbox: [f64; 4],
+    cancel: Option<&CancellationToken>,
 ) -> Result<(u32, u32, Vec<f32>, u8, usize), String> {
     let [west, south, east, north] = bbox;
     let zoom = pick_terrarium_zoom(bbox);
@@ -574,10 +573,13 @@ fn build_dem_grid_from_tiles(
     let mut tile_count = 0usize;
     for ty in ty0..=ty1 {
         for tx in tx0..=tx1 {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err("SPATIAL_CANCELLED".to_owned());
+            }
             let url = format!(
                 "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom}/{tx}/{ty}.png"
             );
-            let (_, png_bytes, _) = fetch_allowlisted_bytes(app_data_dir, &url, true)?;
+            let (_, png_bytes, _) = fetch_allowlisted_bytes(app_data_dir, &url, true, cancel)?;
             let (tw, th, elevs) = decode_terrarium_png(&png_bytes)?;
             if tw != 256 || th != 256 || elevs.len() != 256 * 256 {
                 return Err(format!("TERRARIUM_UNEXPECTED_SIZE: {tw}x{th}"));
@@ -695,23 +697,72 @@ fn validate_spatial_bbox(bbox: [f64; 4]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run_sar_distortion_analysis(
-    app_data_dir: &Path,
-    request: &SarDistortionAnalyzeRequest,
-) -> Result<SarDistortionAnalysisResult, String> {
+fn validate_sar_distortion_request(request: &SarDistortionAnalyzeRequest) -> Result<(), String> {
     validate_spatial_bbox(request.bbox)?;
-    let (grid_w, grid_h, dem, zoom, tile_count) =
-        build_dem_grid_from_tiles(app_data_dir, request.bbox)?;
-
     let mode = request.orbit_direction.trim().to_ascii_lowercase();
-    let run_asc = mode == "both" || mode == "ascending" || mode == "asc";
-    let run_desc = mode == "both" || mode == "descending" || mode == "desc";
-    if !run_asc && !run_desc {
+    if !matches!(
+        mode.as_str(),
+        "both" | "ascending" | "asc" | "descending" | "desc"
+    ) {
         return Err(
             "INVALID_ORBIT_DIRECTION: orbit_direction 需为 both / ascending / descending"
                 .to_owned(),
         );
     }
+    if !request.incidence_angle_deg.is_finite()
+        || !(15.0..=65.0).contains(&request.incidence_angle_deg)
+    {
+        return Err("INVALID_INCIDENCE_ANGLE: incidence_angle_deg 需为 15..=65 度".to_owned());
+    }
+    if !request.foreshortening_slope_deg.is_finite()
+        || !(1.0..=45.0).contains(&request.foreshortening_slope_deg)
+    {
+        return Err(
+            "INVALID_FORESHORTENING_SLOPE: foreshortening_slope_deg 需为 1..=45 度".to_owned(),
+        );
+    }
+    if request
+        .heading_deg
+        .is_some_and(|heading| !heading.is_finite() || !(0.0..=360.0).contains(&heading))
+    {
+        return Err("INVALID_HEADING: heading_deg 需为 0..=360 度".to_owned());
+    }
+    Ok(())
+}
+
+pub fn run_sar_distortion_analysis(
+    app_data_dir: &Path,
+    request: &SarDistortionAnalyzeRequest,
+) -> Result<SarDistortionAnalysisResult, String> {
+    run_sar_distortion_analysis_cancellable_inner(app_data_dir, request, None)
+}
+
+pub fn run_sar_distortion_analysis_cancellable(
+    app_data_dir: &Path,
+    request: &SarDistortionAnalyzeRequest,
+    cancel: &CancellationToken,
+) -> Result<SarDistortionAnalysisResult, String> {
+    run_sar_distortion_analysis_cancellable_inner(app_data_dir, request, Some(cancel))
+}
+
+fn run_sar_distortion_analysis_cancellable_inner(
+    app_data_dir: &Path,
+    request: &SarDistortionAnalyzeRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<SarDistortionAnalysisResult, String> {
+    validate_sar_distortion_request(request)?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("SPATIAL_CANCELLED".to_owned());
+    }
+    let (grid_w, grid_h, dem, zoom, tile_count) =
+        build_dem_grid_from_tiles(app_data_dir, request.bbox, cancel)?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("SPATIAL_CANCELLED".to_owned());
+    }
+
+    let mode = request.orbit_direction.trim().to_ascii_lowercase();
+    let run_asc = mode == "both" || mode == "ascending" || mode == "asc";
+    let run_desc = mode == "both" || mode == "descending" || mode == "desc";
 
     let make_orbit = |dir: SarOrbitDirection| -> Result<SarDistortionOrbitResult, String> {
         let out = compute_sar_distortion(
@@ -759,6 +810,9 @@ pub fn run_sar_distortion_analysis(
         * mid_lat.to_radians().cos().abs().max(0.05);
     let pixel_size_m = ((width_m / f64::from(grid_w)) * 10.0).round() / 10.0;
 
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err("SPATIAL_CANCELLED".to_owned());
+    }
     let seq = OVERLAY_SEQ.fetch_add(1, Ordering::Relaxed);
     let overlay_id = format!("sar-dist-{}-{seq}", now_unix_secs());
 
@@ -1052,7 +1106,11 @@ pub fn run_optical_aoi_cloud_check(
         && east.is_finite()
         && north.is_finite()
         && west < east
-        && south < north)
+        && south < north
+        && (-180.0..=180.0).contains(&west)
+        && (-180.0..=180.0).contains(&east)
+        && (-85.05..=85.05).contains(&south)
+        && (-85.05..=85.05).contains(&north))
     {
         return Err("INVALID_BBOX: 需要合法的 [west, south, east, north]".to_owned());
     }
@@ -1064,7 +1122,7 @@ pub fn run_optical_aoi_cloud_check(
     let url = format!(
         "https://planetarycomputer.microsoft.com/api/data/v1/item/bbox/{west:.6},{south:.6},{east:.6},{north:.6}/64x64.npy?collection={collection}&item={item_id}&assets={asset}"
     );
-    let (_, bytes, _) = fetch_allowlisted_bytes(app_data_dir, &url, true)?;
+    let (_, bytes, _) = fetch_allowlisted_bytes(app_data_dir, &url, true, None)?;
     let (bands, h, w, values) = parse_npy_numeric(&bytes)?;
     Ok(summarize_optical_mask_values(
         collection,
@@ -1161,6 +1219,116 @@ mod tests {
         assert_eq!(summary.cirrus_pct, 25.0);
         assert_eq!(summary.shadow_pct, 25.0);
         assert_eq!(summary.verdict, "cloudy");
+    }
+
+    #[test]
+    fn invalid_sar_requests_are_rejected_before_cache_or_network_io() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-spatial-invalid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base = SarDistortionAnalyzeRequest {
+            bbox: [102.05, 29.55, 102.25, 29.75],
+            orbit_direction: "both".to_owned(),
+            look_side: SarLookSide::Right,
+            incidence_angle_deg: 39.0,
+            foreshortening_slope_deg: 12.0,
+            heading_deg: None,
+        };
+        let cases = [
+            (
+                SarDistortionAnalyzeRequest {
+                    orbit_direction: "sideways".to_owned(),
+                    ..base.clone()
+                },
+                "INVALID_ORBIT_DIRECTION",
+            ),
+            (
+                SarDistortionAnalyzeRequest {
+                    incidence_angle_deg: 90.0,
+                    ..base.clone()
+                },
+                "INVALID_INCIDENCE_ANGLE",
+            ),
+            (
+                SarDistortionAnalyzeRequest {
+                    foreshortening_slope_deg: 0.0,
+                    ..base.clone()
+                },
+                "INVALID_FORESHORTENING_SLOPE",
+            ),
+            (
+                SarDistortionAnalyzeRequest {
+                    heading_deg: Some(361.0),
+                    ..base
+                },
+                "INVALID_HEADING",
+            ),
+        ];
+        for (request, expected) in cases {
+            let error = run_sar_distortion_analysis(&root, &request).expect_err("must reject");
+            assert!(error.starts_with(expected), "{error}");
+            assert!(
+                !root.exists(),
+                "rejected request must not create cache directories"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_optical_bbox_is_rejected_before_cache_or_network_io() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-spatial-invalid-optical-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let request = OpticalAoiCloudCheckRequest {
+            collection: "sentinel-2-l2a".to_owned(),
+            item_id: "S2B_TEST".to_owned(),
+            bbox: [200.0, 31.0, 201.0, 32.0],
+        };
+        let error = run_optical_aoi_cloud_check(&root, &request).expect_err("must reject");
+        assert!(error.starts_with("INVALID_BBOX"), "{error}");
+        assert!(
+            !root.exists(),
+            "rejected request must not create cache directories"
+        );
+    }
+
+    #[test]
+    fn cancelled_spatial_analysis_stops_before_cache_or_network_io() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-spatial-cancelled-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let request = SarDistortionAnalyzeRequest {
+            bbox: [102.05, 29.55, 102.25, 29.75],
+            orbit_direction: "both".to_owned(),
+            look_side: SarLookSide::Right,
+            incidence_angle_deg: 39.0,
+            foreshortening_slope_deg: 12.0,
+            heading_deg: None,
+        };
+        let error = run_sar_distortion_analysis_cancellable(&root, &request, &cancel)
+            .expect_err("cancelled analysis must reject");
+        assert!(error.starts_with("SPATIAL_CANCELLED"), "{error}");
+        assert!(
+            !root.exists(),
+            "cancelled analysis must not create cache directories"
+        );
     }
 
     #[test]

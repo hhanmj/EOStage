@@ -937,6 +937,7 @@ export const shell: Messages["shell"] = {
     legendLayover: "レイオーバー",
     legendShadow: "レーダーシャドウ",
     overlayOrbitSwitch: "表示中のオーバーレイ",
+    overlayUnavailable: "保存済みオーバーレイは利用できません。解析を再実行してください。",
     overlayOpacity: "オーバーレイ不透明度",
     sendToSearchBtn: "推奨軌道で検索へ",
     sendToAgentBtn: "Agent に詳細分析を依頼",
