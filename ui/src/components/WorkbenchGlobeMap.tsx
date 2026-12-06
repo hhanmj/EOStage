@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
-import { buildGlobeMapStyle, globePointerLonLat } from "@/lib/spatial/globeProtocol";
+import { buildGlobeMapStyle, globePointerLonLat, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 
@@ -114,10 +114,17 @@ function syncDrawPreview(map: MapLibreMap, state: GlobeDrawState, mode: "rect" |
   }
 }
 
-export type GlobeZoomControls = { zoomIn: () => void; zoomOut: () => void };
+export type GlobeZoomControls = {
+  zoomIn: () => void;
+  zoomOut: () => void;
+  togglePitch: () => void;
+  resetNorth: () => void;
+};
 export type GlobeMapStatus = {
   center: [number, number];
   zoom: number;
+  pitch: number;
+  bearing: number;
   pointer?: [number, number] | null;
 };
 
@@ -129,6 +136,7 @@ export function WorkbenchGlobeMap({
   onSceneSelect,
   onZoomControlsChange,
   onStatusChange,
+  terrainEnabled,
   drawMode,
   drawActive,
   clearEpoch,
@@ -145,6 +153,7 @@ export function WorkbenchGlobeMap({
   onSceneSelect?: (sceneId: string) => void;
   onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
   onStatusChange?: (status: GlobeMapStatus) => void;
+  terrainEnabled: boolean;
   drawMode: "rect" | "polygon" | "point";
   drawActive: boolean;
   clearEpoch: number;
@@ -189,6 +198,10 @@ export function WorkbenchGlobeMap({
           zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
           minZoom: 0,
           maxZoom: 18,
+          maxPitch: 75,
+          dragRotate: true,
+          pitchWithRotate: true,
+          touchPitch: true,
           attributionControl: false,
           refreshExpiredTiles: false,
           canvasContextAttributes: { antialias: true },
@@ -198,15 +211,22 @@ export function WorkbenchGlobeMap({
         setMapApi(map);
         const reportStatus = (pointer?: [number, number] | null) => {
           const center = map.getCenter();
-          statusCallbackRef.current?.({ center: [center.lng, center.lat], zoom: map.getZoom(), pointer });
+          statusCallbackRef.current?.({
+            center: [center.lng, center.lat], zoom: map.getZoom(),
+            pitch: map.getPitch(), bearing: map.getBearing(), pointer,
+          });
         };
         zoomControlsCallbackRef.current?.({
           zoomIn: () => map.zoomIn(),
           zoomOut: () => map.zoomOut(),
+          togglePitch: () => map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 450 }),
+          resetNorth: () => map.easeTo({ bearing: 0, pitch: 0, duration: 450 }),
         });
         reportStatus();
         map.on("move", () => { if (!disposed) reportStatus(); });
         map.on("zoom", () => { if (!disposed) reportStatus(); });
+        map.on("rotate", () => { if (!disposed) reportStatus(); });
+        map.on("pitch", () => { if (!disposed) reportStatus(); });
         map.on("load", () => { if (!disposed) reportStatus(); });
         map.on("style.load", () => {
           if (disposed) return;
@@ -258,8 +278,12 @@ export function WorkbenchGlobeMap({
           }
           if (event.key === "Enter" && drawConfigRef.current.drawMode === "polygon") finishPolygon();
         };
-        const onWindowPointerUp = () => {
-          if (drawConfigRef.current.drawActive && drawConfigRef.current.drawMode === "rect") finishRect();
+        const onWindowPointerUp = (event: PointerEvent) => {
+          if (!drawConfigRef.current.drawActive || drawConfigRef.current.drawMode !== "rect") return;
+          // MapLibre's mouseup owns in-canvas completion so it can ray-check the
+          // final pointer position and use the exact release coordinate.
+          if (event.target instanceof Node && containerRef.current?.contains(event.target)) return;
+          resetDraw();
         };
         window.addEventListener("keydown", onKeyDown);
         window.addEventListener("pointerup", onWindowPointerUp);
@@ -387,6 +411,26 @@ export function WorkbenchGlobeMap({
       else mapApi.doubleClickZoom.disable();
     };
   }, [mapApi, drawActive, drawMode, clearEpoch]);
+
+  useEffect(() => {
+    const map = mapApi;
+    if (!map || !styleVersion || !styleReadyRef.current) return;
+    try {
+      if (!map.getSource(TERRAIN_SOURCE_ID)) {
+        map.addSource(TERRAIN_SOURCE_ID, {
+          type: "raster-dem",
+          tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
+          tileSize: 256,
+          maxzoom: 15,
+          encoding: "terrarium",
+          attribution: "AWS Terrain Tiles",
+        });
+      }
+      map.setTerrain(terrainEnabled ? { source: TERRAIN_SOURCE_ID, exaggeration: 1.4 } : null);
+    } catch {
+      // Terrain is an enhancement; a blocked or malformed DEM must not break the globe.
+    }
+  }, [mapApi, styleVersion, terrainEnabled]);
 
   useEffect(() => {
     const map = mapApi;

@@ -25,6 +25,16 @@ test("globe basemaps exclude GCJ-02 and fall back to WGS84 Esri imagery", () => 
   assert.equal(resolveGlobeBasemap("not-a-provider"), "arcgisSatellite");
 });
 
+test("globe style includes the zero-key Terrarium DEM source", () => {
+  const source = buildGlobeMapStyle({ basemapKey: "arcgisSatellite" }).sources?.["globe-terrain"];
+  assert.equal(source?.type, "raster-dem");
+  if (source?.type !== "raster-dem") throw new Error("missing terrain source");
+  assert.equal(source.encoding, "terrarium");
+  assert.equal(source.tileSize, 256);
+  assert.equal(source.maxzoom, 15);
+  assert.deepEqual(source.tiles, ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"]);
+});
+
 test("Carto retina templates use MapLibre ratio tokens", () => {
   const source = styleBasemap(buildGlobeMapStyle({ basemapKey: "cartoDark" }));
   assert.equal(source.tiles?.length, 4);

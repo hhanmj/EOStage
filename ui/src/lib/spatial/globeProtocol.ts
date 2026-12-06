@@ -2,6 +2,9 @@ import type { StyleSpecification } from "maplibre-gl";
 import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
 
 export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
+export const TERRAIN_SOURCE_ID = "globe-terrain";
+export const TERRAIN_TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
+export const TERRAIN_ATTRIBUTION = "AWS Terrain Tiles";
 
 /** Scientific overlays are WGS84. Never put a shifted GCJ-02 raster under them. */
 export function isGlobeSafeBasemap(key: string): key is MapProviderKey {
@@ -34,6 +37,14 @@ export function buildGlobeMapStyle(opts: {
         tileSize: 256,
         maxzoom: provider.max_zoom ?? 18,
         attribution: provider.attribution,
+      },
+      [TERRAIN_SOURCE_ID]: {
+        type: "raster-dem",
+        tiles: [TERRAIN_TILE_URL],
+        tileSize: 256,
+        maxzoom: 15,
+        encoding: "terrarium",
+        attribution: TERRAIN_ATTRIBUTION,
       },
     },
     layers: [

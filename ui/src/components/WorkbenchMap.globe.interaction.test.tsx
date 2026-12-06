@@ -35,7 +35,7 @@ function fakeRuntime(styleLoaded = true) {
   const handlers = new Map<string, (...args: any[]) => void>();
   const sources = new Map<string, any>();
   const layers = new Map<string, any>();
-  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, canvas: { style: { cursor: "" } }, map: null as any };
+  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, terrain: undefined as any, eases: [] as any[], canvasContainer: document.createElement("div"), canvas: { style: { cursor: "" } }, map: null as any };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
@@ -47,6 +47,8 @@ function fakeRuntime(styleLoaded = true) {
       state.styles.push(options.style);
       state.center = { lng: options.center[0], lat: options.center[1] };
       state.zoom = options.zoom;
+      state.pitch = options.pitch ?? 0;
+      state.bearing = options.bearing ?? 0;
       queueMicrotask(() => handlers.get("style.load")?.());
     }
     addControl() { state.controls += 1; }
@@ -92,6 +94,18 @@ function fakeRuntime(styleLoaded = true) {
     project(coordinate: [number, number]) { return { x: coordinate[0] * 10, y: coordinate[1] * 10 }; }
     getCenter() { return state.center; }
     getZoom() { return state.zoom; }
+    getPitch() { return state.pitch; }
+    getBearing() { return state.bearing; }
+    easeTo(options: any) {
+      state.eases.push(options);
+      state.pitch = options.pitch ?? state.pitch;
+      state.bearing = options.bearing ?? state.bearing;
+      handlers.get("move")?.();
+      handlers.get("rotate")?.();
+      handlers.get("pitch")?.();
+    }
+    setTerrain(terrain: unknown) { state.terrain = terrain; }
+    getCanvasContainer() { return state.canvasContainer; }
     zoomIn() { state.zoom += 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
     zoomOut() { state.zoom -= 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
     getStyle() { return { layers: [...layers.values()] }; }
@@ -216,6 +230,7 @@ test("style.load syncs AOI, scenes, and images while basemap tiles remain in fli
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
   view.rerender(<Harness globe={globe} layerKey="tiandituVector" token="rotated key" />);
   await waitFor(() => assert.equal(globe.state.styles.length, 2));
+  await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.4 }));
   await waitFor(() => assert.equal((globe.sources.get("globe-aoi") as any)?.data.features.length, 1));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
   assert.equal(globe.state.map.isStyleLoaded(), false);
@@ -358,6 +373,8 @@ test("3D rectangle drawing commits a WGS84 bbox and ignores outer-space pointer 
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   assert.equal((view.getByTestId("map-tool-btn-draw-rect") as HTMLButtonElement).disabled, false);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  globe.state.pitch = 55;
+  act(() => globe.handlers.get("pitch")?.());
   assert.equal(globe.state.dragPan, false);
   globe.state.map._camera = { projectedCamera: {
     projection: "globe", globeness: 1,
@@ -373,14 +390,22 @@ test("3D rectangle drawing commits a WGS84 bbox and ignores outer-space pointer 
   });
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+  view.getByTestId("workbench-globe-map").firstElementChild!.appendChild(globe.state.canvasContainer);
   act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
   act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
   assert.equal((globe.sources.get("globe-draw-preview") as any).data.features[0].geometry.type, "Polygon");
+  act(() => globe.state.canvasContainer.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
+  assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
   act(() => globe.handlers.get("mouseup")?.({ point: { x: 118, y: 32 } }));
   assert.deepEqual(JSON.parse(view.getByTestId("drawn-aoi").textContent || "null"), {
     kind: "bbox", bbox: { west: 110, east: 118, south: 30, north: 32, crs: "EPSG:4326" },
   });
   assert.equal(globe.state.dragPan, true);
+  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
+  act(() => window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
   assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
 });
 
@@ -478,7 +503,56 @@ test("switching modes mid-draw restores interactions and starts 3D without a sta
   assert.equal(globe.state.dragPan, false);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   assert.equal(globe.state.dragPan, true);
+  assert.equal(view.getByTestId("drawn-aoi").getAttribute("data-draw-active"), "false");
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.state.maps, 2));
   await waitFor(() => assert.equal((globe.sources.get("globe-draw-preview") as any)?.data.features.length, 0));
+});
+
+test("3D terrain source activates by default and toggles off from the layer switcher", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.4 }));
+  const terrain = globe.sources.get("globe-terrain");
+  assert.equal(terrain.type, "raster-dem");
+  assert.equal(terrain.encoding, "terrarium");
+  assert.equal(terrain.tileSize, 256);
+  assert.equal(terrain.maxzoom, 15);
+  assert.deepEqual(terrain.tiles, ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"]);
+  assert.equal(globe.state.options[0].dragRotate, true);
+  assert.equal(globe.state.options[0].pitchWithRotate, true);
+  assert.equal(globe.state.options[0].touchPitch, true);
+  assert.equal(globe.state.options[0].maxPitch, 75);
+  fireEvent.click(view.getByRole("button", { name: "地图来源" }));
+  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("AWS Terrain Tiles"));
+  fireEvent.click(view.getByRole("button", { name: "地图来源" }));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const terrainSwitch = view.getByTestId("toggle-3d-terrain");
+  assert.equal(terrainSwitch.getAttribute("aria-checked"), "true");
+  fireEvent.click(terrainSwitch);
+  await waitFor(() => assert.equal(globe.state.terrain, null));
+  assert.equal(view.getByTestId("toggle-3d-terrain").getAttribute("aria-checked"), "false");
+});
+
+test("3D tilt and compass controls animate pitch and reset bearing", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  const tilt = view.getByTestId("map-tool-btn-toggle-pitch");
+  const compass = view.getByTestId("map-tool-btn-reset-north");
+  assert.equal(view.getByTestId("btn-toggle-map-mode").nextElementSibling, view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(tilt);
+  assert.deepEqual(globe.state.eases.at(-1), { pitch: 55, duration: 450 });
+  assert.equal(tilt.getAttribute("aria-pressed"), "true");
+  fireEvent.click(tilt);
+  assert.deepEqual(globe.state.eases.at(-1), { pitch: 0, duration: 450 });
+  act(() => {
+    globe.state.bearing = 37;
+    globe.handlers.get("rotate")?.();
+  });
+  assert.equal(compass.querySelector("svg")?.style.transform, "rotate(-37deg)");
+  fireEvent.click(compass);
+  assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 450 });
 });
