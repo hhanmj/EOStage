@@ -475,6 +475,7 @@ export const shared: Messages["shared"] = {
     agent: "チャット",
     history: "すべてのチャット",
     workbench: "地図ワークベンチ",
+    globe: "地球モニター",
     downloads: "ダウンロードセンター",
     plugins: "プラグインとスキル",
     settings: "設定",

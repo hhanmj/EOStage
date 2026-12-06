@@ -31,6 +31,7 @@ export default defineConfig(({ command, mode }) => {
       renameTauriEntry,
     ],
     base: "./",
+    worker: { format: "es" },
     root: import.meta.dirname,
     define,
     resolve: {

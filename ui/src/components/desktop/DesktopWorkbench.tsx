@@ -95,6 +95,7 @@ import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
+import { SpatialGlobeWorkbench } from "./SpatialGlobeWorkbench";
 import {
   getWorkbenchToolOptions,
   updateWorkbenchToolOptions,
@@ -10196,6 +10197,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       } else if (key === "5") {
         e.preventDefault();
         handleRailNavigate("plugins");
+      } else if (key === "6") {
+        e.preventDefault();
+        handleRailNavigate("globe");
       }
     };
     window.addEventListener("keydown", onGlobalShortcut);
@@ -11758,6 +11762,66 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
+            </div>
+          )}
+
+          {effectivePageRoute === "globe" && (
+            <div className={cn("flex flex-1 min-w-0 h-full overflow-hidden", route === "settings" && "hidden")}>
+              <SpatialGlobeWorkbench
+                workingAoi={
+                  displayedWorkbenchScenes.length === 0 && agentEffectiveScenes.length > 0
+                    ? (agentEffectiveAoi ?? workingAoi)
+                    : workingAoi
+                }
+                workingGeometry={
+                  displayedWorkbenchScenes.length === 0 && agentEffectiveScenes.length > 0
+                    ? (agentEffectiveGeometry ?? workingGeometry)
+                    : workingGeometry
+                }
+                aoiLabel={
+                  displayedWorkbenchScenes.length === 0 && agentEffectiveScenes.length > 0
+                    ? (agentEffectiveAoiLabel || aoiLabel)
+                    : aoiLabel
+                }
+                scenes={displayedWorkbenchScenes.length > 0 ? displayedWorkbenchScenes : agentEffectiveScenes}
+                selectedSceneId={displayedWorkbenchScenes.length > 0 ? selectedSceneId : agentEffectiveSelectedSceneId}
+                onSelectScene={
+                  displayedWorkbenchScenes.length === 0 && agentEffectiveScenes.length > 0
+                    ? handleAgentSelectScene
+                    : setSelectedSceneId
+                }
+                geodataRasterOverlay={geodataRasterOverlay}
+                dark={dark}
+                mapLayerKey={mapLayerKey}
+                onMapLayerChange={(nextKey) => setMapLayerKey(nextKey as MapLayerKey)}
+                tiandituToken={tiandituToken}
+                onApplyPresetAoi={(bbox, label) => {
+                  adminModalCallerRef.current = "workbench";
+                  const poly = {
+                    type: "Polygon",
+                    coordinates: [
+                      [
+                        [bbox.west, bbox.south],
+                        [bbox.east, bbox.south],
+                        [bbox.east, bbox.north],
+                        [bbox.west, bbox.north],
+                        [bbox.west, bbox.south],
+                      ],
+                    ],
+                  };
+                  void handleSelectAdminBoundary(poly, label, [bbox.west, bbox.south, bbox.east, bbox.north]);
+                }}
+                onLocateAdminBoundary={() => {
+                  adminModalCallerRef.current = "workbench";
+                  setShowAdminModal(true);
+                }}
+                onOpenWorkbenchSearch={(orbit) => {
+                  if (orbit === "ascending" || orbit === "descending") {
+                    setOrbitDirection(orbit);
+                  }
+                  navigate("workbench");
+                }}
+              />
             </div>
           )}
 

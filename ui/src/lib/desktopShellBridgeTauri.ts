@@ -4812,6 +4812,31 @@ export function createTauriDesktopShellBridge(
         },
         testNetworkConnection: () => dependencies.invoke("application_test_network_connection") as Promise<string>,
       },
+      spatial: {
+        fetchTile: (url: string) =>
+          dependencies.invoke("application_spatial_fetch_tile", { url }) as Promise<
+            import("./desktopShellBridge.ts").SpatialTileFetchResult
+          >,
+        orbitCatalog: (forceRefresh?: boolean) =>
+          dependencies.invoke("application_spatial_orbit_catalog", {
+            forceRefresh: forceRefresh ?? false,
+          }) as Promise<import("./desktopShellBridge.ts").SpatialOrbitCatalogResponse>,
+        analyzeSarDistortion: (request) =>
+          dependencies.invoke("application_sar_distortion_analyze", { request }) as Promise<
+            import("./desktopShellBridge.ts").SarDistortionAnalysisResult
+          >,
+        getOverlay: (overlayId: string) =>
+          dependencies
+            .invoke("application_spatial_get_overlay", { overlayId })
+            .then(
+              (r) =>
+                (r as import("./desktopShellBridge.ts").SarDistortionAnalysisResult | null) ?? null,
+            ),
+        opticalAoiCloudCheck: (request) =>
+          dependencies.invoke("application_optical_aoi_cloud_check", { request }) as Promise<
+            import("./desktopShellBridge.ts").OpticalAoiCloudCheckResult
+          >,
+      },
     },
     compatibility,
     agent: {

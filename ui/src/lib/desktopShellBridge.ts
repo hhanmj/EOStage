@@ -2055,6 +2055,121 @@ export type DesktopApplicationBridge = {
     query: DesktopSourceMutationQuery,
   ): Promise<DesktopSourceMutationStatusResult>;
   unified?: DesktopUnifiedBridge;
+  spatial?: DesktopSpatialGlobeBridge;
+};
+
+export type SpatialTileFetchResult = {
+  content_type: string;
+  data_base64: string;
+  cache_hit: boolean;
+};
+
+export type SpatialOmmSatellite = {
+  OBJECT_NAME: string;
+  OBJECT_ID?: string;
+  EPOCH: string;
+  MEAN_MOTION: number;
+  ECCENTRICITY: number;
+  INCLINATION: number;
+  RA_OF_ASC_NODE: number;
+  ARG_OF_PERICENTER: number;
+  MEAN_ANOMALY: number;
+  EPHEMERIS_TYPE?: number;
+  CLASSIFICATION_TYPE?: string;
+  NORAD_CAT_ID: number;
+  ELEMENT_SET_NO?: number;
+  REV_AT_EPOCH?: number;
+  BSTAR: number;
+  MEAN_MOTION_DOT: number;
+  MEAN_MOTION_DDOT?: number;
+  [key: string]: unknown;
+};
+
+export type SpatialOrbitCatalogResponse = {
+  ok: boolean;
+  fetched_at_unix: number;
+  source: string;
+  cache_hit: boolean;
+  stale: boolean;
+  count: number;
+  satellites: SpatialOmmSatellite[];
+  warning_zh?: string | null;
+};
+
+export type SarDistortionStats = {
+  orbit_direction: "ascending" | "descending";
+  look_side: "right" | "left";
+  heading_deg: number;
+  look_azimuth_deg: number;
+  incidence_angle_deg: number;
+  normal_pct: number;
+  foreshortening_pct: number;
+  layover_pct: number;
+  shadow_pct: number;
+  usable_pct: number;
+  valid_pixels: number;
+  total_pixels: number;
+  dem_min_m: number;
+  dem_max_m: number;
+};
+
+export type SarDistortionOrbitResult = {
+  stats: SarDistortionStats;
+  overlay_png_data_url: string;
+};
+
+export type SarDistortionAnalyzeRequest = {
+  bbox: [number, number, number, number];
+  orbit_direction?: "both" | "ascending" | "descending";
+  look_side?: "right" | "left";
+  incidence_angle_deg?: number;
+  foreshortening_slope_deg?: number;
+  heading_deg?: number | null;
+};
+
+export type SarDistortionAnalysisResult = {
+  ok: boolean;
+  overlay_id: string;
+  bbox: [number, number, number, number];
+  dem_source: string;
+  dem_zoom: number;
+  grid_width: number;
+  grid_height: number;
+  pixel_size_m: number;
+  ascending?: SarDistortionOrbitResult | null;
+  descending?: SarDistortionOrbitResult | null;
+  recommended_orbit?: "ascending" | "descending" | null;
+  summary_zh: string;
+};
+
+export type OpticalAoiCloudCheckRequest = {
+  collection: string;
+  item_id: string;
+  bbox: [number, number, number, number];
+};
+
+export type OpticalAoiCloudCheckResult = {
+  ok: boolean;
+  collection: string;
+  item_id: string;
+  bbox: [number, number, number, number];
+  clear_pct: number;
+  cloud_pct: number;
+  cirrus_pct: number;
+  shadow_pct: number;
+  nodata_pct: number;
+  valid_cells: number;
+  total_cells: number;
+  verdict: string;
+  summary_zh: string;
+};
+
+export type DesktopSpatialGlobeBridge = {
+  fetchTile(url: string): Promise<SpatialTileFetchResult>;
+  orbitCatalog(forceRefresh?: boolean): Promise<SpatialOrbitCatalogResponse>;
+  analyzeSarDistortion(request: SarDistortionAnalyzeRequest): Promise<SarDistortionAnalysisResult>;
+  getOverlay(overlayId: string): Promise<SarDistortionAnalysisResult | null>;
+  opticalAoiCloudCheck(request: OpticalAoiCloudCheckRequest): Promise<OpticalAoiCloudCheckResult>;
 };
 
 export type DesktopUnifiedBridge = {
