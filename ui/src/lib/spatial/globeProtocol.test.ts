@@ -31,7 +31,7 @@ test("globe style includes the zero-key Terrarium DEM source", () => {
   if (source?.type !== "raster-dem") throw new Error("missing terrain source");
   assert.equal(source.encoding, "terrarium");
   assert.equal(source.tileSize, 256);
-  assert.equal(source.maxzoom, 15);
+  assert.equal(source.maxzoom, 12);
   assert.deepEqual(source.tiles, ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"]);
 });
 
@@ -41,6 +41,7 @@ test("globe style layers place hillshade and labels between basemap and vectors"
   const ids = style.layers.map((layer) => layer.id);
   assert.ok(ids.indexOf("globe-basemap") < ids.indexOf("globe-hillshade"));
   assert.ok(ids.indexOf("globe-hillshade") < ids.indexOf("globe-place-labels"));
+  assert.deepEqual(style.layers.find((layer) => layer.id === "globe-hillshade")?.paint?.["hillshade-exaggeration"], ["interpolate", ["linear"], ["zoom"], 6, 0.22, 11, 0.16, 13, 0]);
   assert.equal(style.layers.find((layer) => layer.id === "globe-place-labels")?.layout?.visibility, "visible");
   const labels = style.sources?.["place-labels"];
   assert.equal(labels?.type, "raster");

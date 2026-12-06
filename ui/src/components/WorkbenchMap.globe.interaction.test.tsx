@@ -554,7 +554,7 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.equal(terrain.type, "raster-dem");
   assert.equal(terrain.encoding, "terrarium");
   assert.equal(terrain.tileSize, 256);
-  assert.equal(terrain.maxzoom, 15);
+  assert.equal(terrain.maxzoom, 12);
   assert.equal(globe.state.layouts["globe-hillshade:visibility"], "visible");
   assert.ok(globe.state.sky);
   const basemapLayer = globe.state.styles[0].layers.find((layer: any) => layer.id === "globe-basemap");

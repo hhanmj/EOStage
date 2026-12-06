@@ -60,7 +60,7 @@ export function buildGlobeMapStyle(opts: {
         type: "raster-dem",
         tiles: [TERRAIN_TILE_URL],
         tileSize: 256,
-        maxzoom: 15,
+        maxzoom: 12,
         encoding: "terrarium",
         attribution: TERRAIN_ATTRIBUTION,
       },
@@ -79,7 +79,7 @@ export function buildGlobeMapStyle(opts: {
         source: TERRAIN_SOURCE_ID,
         layout: { visibility: "none" },
         paint: {
-          "hillshade-exaggeration": 0.25,
+          "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 6, 0.22, 11, 0.16, 13, 0],
           "hillshade-shadow-color": "#0f172a",
           "hillshade-highlight-color": "#ffffff",
         },

@@ -505,7 +505,7 @@ export function WorkbenchGlobeMap({
           type: "raster-dem",
           tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
           tileSize: 256,
-          maxzoom: 15,
+          maxzoom: 12,
           encoding: "terrarium",
           attribution: "AWS Terrain Tiles",
         });
