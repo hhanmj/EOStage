@@ -1307,7 +1307,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       cleanup();
     }
 
-    // 7d. 334x180 chrome="panel" + declutter=false -> layers shift to right-16 top-14 max-h-[calc(100%-4.25rem)]
+    // 7d. 334x180 chrome="panel" + declutter=false -> layers shift to right-16 top-14 with 56px bottom HUD clearance
     const shortNarrowPanelView = render(
       <div style={{ width: 334, height: 180 }}>
         <WorkbenchMap {...baseProps} chrome="panel" declutter={false} />
@@ -1318,7 +1318,7 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
       const layersPopover = await shortNarrowPanelView.findByTestId("map-layers-popover");
       assert.ok(layersPopover.className.includes("right-16"));
       assert.ok(layersPopover.className.includes("top-14"));
-      assert.ok(layersPopover.className.includes("max-h-[calc(100%-4.25rem)]"));
+      assert.ok(layersPopover.className.includes("max-h-[calc(100%-7rem)]"));
       assert.equal(layersPopover.className.includes("top-[8.25rem]"), false);
     } finally {
       cleanup();
