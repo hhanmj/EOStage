@@ -1784,6 +1784,8 @@ function MapToolbar({
   drawActive,
   drawDisabled = false,
   globeMode = false,
+  globeToggleEnabled = false,
+  onToggleGlobe,
   layersOpen,
   onDrawModeChange,
   onDrawActiveChange,
@@ -1797,6 +1799,8 @@ function MapToolbar({
   drawActive: boolean;
   drawDisabled?: boolean;
   globeMode?: boolean;
+  globeToggleEnabled?: boolean;
+  onToggleGlobe?: () => void;
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
@@ -1905,15 +1909,31 @@ function MapToolbar({
               </MapToolButton>
             </>
           )}
+          {globeToggleEnabled && (
+            <MapToolButton
+              declutter
+              dataTestId="btn-toggle-map-mode"
+              ariaPressed={globeMode}
+              title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+              active={globeMode}
+              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 2 ? tooltipId : undefined}
+              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 2)}
+              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 2)}
+              onBlurButton={hideFluidTooltip}
+              onClick={onToggleGlobe}
+            >
+              <Globe2 className="h-4 w-4" />
+            </MapToolButton>
+          )}
           <MapToolButton
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-draw-polygon"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 2 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 3 ? tooltipId : undefined}
             title={t("panels.map.drawPolygon")}
             active={!drawDisabled && drawActive && drawMode === "polygon"}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 2)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 2)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 3)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawPolygon"), 3)}
             onBlurButton={hideFluidTooltip}
             onClick={() => activate("polygon")}
           >
@@ -1923,11 +1943,11 @@ function MapToolbar({
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-draw-rect"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 3 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 4 ? tooltipId : undefined}
             title={t("panels.map.drawRectangle")}
             active={!drawDisabled && drawActive && drawMode === "rect"}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 3)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 3)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 4)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.drawRectangle"), 4)}
             onBlurButton={hideFluidTooltip}
             onClick={() => activate("rect")}
           >
@@ -1937,10 +1957,10 @@ function MapToolbar({
             declutter
             disabled={drawDisabled}
             dataTestId="map-tool-btn-clear"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 4 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
             title={t("panels.map.clearLayers")}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 4)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 4)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 5)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.clearLayers"), 5)}
             onBlurButton={hideFluidTooltip}
             onClick={onClearLayers}
           >
@@ -1949,11 +1969,11 @@ function MapToolbar({
           <MapToolButton
             declutter
             dataTestId="map-tool-btn-layers"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 6 ? tooltipId : undefined}
             title={t("panels.map.switchBasemap")}
             active={layersOpen}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 5)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 5)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
             onBlurButton={hideFluidTooltip}
             onClick={onToggleLayers}
           >
@@ -1988,6 +2008,19 @@ function MapToolbar({
                 onClick={() => map?.zoomOut()}
               >
                 <Minus className="h-4 w-4" />
+              </MapToolButton>
+            </div>
+          )}
+          {globeToggleEnabled && (
+            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
+              <MapToolButton
+                dataTestId="btn-toggle-map-mode"
+                ariaPressed={globeMode}
+                title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+                active={globeMode}
+                onClick={onToggleGlobe}
+              >
+                <Globe2 className="h-4 w-4" />
               </MapToolButton>
             </div>
           )}
@@ -4110,7 +4143,7 @@ function WorkbenchMapComponent({
       data-base-layer={effectiveLayerKey}
       data-map-mode={globeMode ? "3d" : "2d"}
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
-      className={cn("relative h-full w-full overflow-hidden bg-[#d9e6e2]", globeToggleEnabled && "[&_[data-testid=map-toolbar]]:top-12")}
+      className="relative h-full w-full overflow-hidden bg-[#d9e6e2]"
       onDragEnter={(e) => {
         if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -4892,23 +4925,9 @@ function WorkbenchMapComponent({
       </MapContainer>
       )}
 
-      {globeToggleEnabled && globeMode && (
-        <>
-          <div role="group" aria-label={t("panels.map.globeView")} className="pointer-events-auto absolute left-2 top-2 z-[800] flex rounded-sp-md border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
-            <button type="button" data-testid="btn-map-mode-2d" aria-pressed={false} onClick={() => setGlobeMode(false)} className="h-7 rounded-sp-sm px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover cursor-pointer">{t("panels.map.mapView2d")}</button>
-            <button type="button" data-testid="btn-map-mode-3d" aria-pressed={true} className="h-7 rounded-sp-sm bg-sp-selected px-2.5 text-xs font-semibold text-sp-text inline-flex items-center gap-1"><Globe2 className="h-3.5 w-3.5" />{t("panels.map.mapView3d")}</button>
-          </div>
-          {globeBasemapFallback && (
-            <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-44 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
-              {t("panels.map.globeGcj02FallbackHint")}
-            </div>
-          )}
-        </>
-      )}
-      {globeToggleEnabled && !globeMode && (
-        <div role="group" aria-label={t("panels.map.globeView")} className="pointer-events-auto absolute left-2 top-2 z-[800] flex rounded-sp-md border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
-          <button type="button" data-testid="btn-map-mode-2d" aria-pressed={true} className="h-7 rounded-sp-sm bg-sp-selected px-2.5 text-xs font-semibold text-sp-text">{t("panels.map.mapView2d")}</button>
-          <button type="button" data-testid="btn-map-mode-3d" aria-pressed={false} onClick={() => { if (drawActive) onDrawActiveChange(false); setGlobeMode(true); }} className="h-7 rounded-sp-sm px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover cursor-pointer inline-flex items-center gap-1"><Globe2 className="h-3.5 w-3.5" />{t("panels.map.mapView3d")}</button>
+      {globeToggleEnabled && globeMode && globeBasemapFallback && (
+        <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+          {t("panels.map.globeGcj02FallbackHint")}
         </div>
       )}
 
@@ -5085,6 +5104,11 @@ function WorkbenchMapComponent({
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled || globeMode}
           globeMode={globeMode}
+          globeToggleEnabled={globeToggleEnabled}
+          onToggleGlobe={() => {
+            if (!globeMode && drawActive) onDrawActiveChange(false);
+            setGlobeMode((current) => !current);
+          }}
           layersOpen={layersOpen}
           onDrawModeChange={onDrawModeChange}
           onDrawActiveChange={onDrawActiveChange}

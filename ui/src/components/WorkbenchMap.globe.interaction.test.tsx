@@ -90,7 +90,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = false, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
@@ -128,7 +128,19 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   assert.ok(view.container.querySelector(".leaflet-container"));
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  const toolbar = view.getByTestId("map-toolbar");
+  const toggle = view.getByTestId("btn-toggle-map-mode");
+  assert.ok(toolbar.contains(toggle));
+  assert.equal(toggle.tagName, "BUTTON");
+  assert.ok(toggle.className.includes("w-8"));
+  assert.ok(toggle.className.includes("h-8"));
+  assert.ok(toolbar.className.includes("left-2"));
+  assert.ok(toolbar.className.includes("top-2"));
+  assert.equal(view.container.querySelector("[data-map-mode=\"2d\"]")?.className.includes("[&_[data-testid=map-toolbar]]"), false);
+  assert.equal(view.queryByRole("group", { name: "3D 地球" }), null);
+  fireEvent.mouseEnter(toggle);
+  assert.equal(view.getByTestId("map-toolbar-fluid-tooltip").getAttribute("data-tooltip-label"), "三维地球");
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   await waitFor(() => assert.equal(imageInstances.length, 1));
   assert.equal(view.queryByTestId("map-coordinate-overlay"), null);
@@ -151,9 +163,12 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   assert.equal(view.container.querySelector(".leaflet-container"), null);
 
   act(() => globe.handlers.get("click")?.({ point: { x: 500, y: 300 } }));
-  await waitFor(() => assert.equal(view.getByTestId("btn-map-mode-3d").getAttribute("aria-pressed"), "true"));
+  await waitFor(() => assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "true"));
+  fireEvent.mouseEnter(view.getByTestId("btn-toggle-map-mode"));
+  assert.equal(view.getByTestId("map-toolbar-fluid-tooltip").getAttribute("data-tooltip-label"), "二维地图");
 
-  fireEvent.click(view.getByTestId("btn-map-mode-2d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "false");
   await waitFor(() => assert.ok(view.container.querySelector(".leaflet-container")));
   assert.equal(view.queryByTestId("workbench-globe-map"), null);
   assert.equal(globe.state.removed, 1);
@@ -163,7 +178,7 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
 test("style.load syncs AOI, scenes, and images while basemap tiles remain in flight", async () => {
   const globe = fakeRuntime(false);
   const view = render(<Harness globe={globe} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   assert.equal(globe.state.map.isStyleLoaded(), false);
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
@@ -180,7 +195,7 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
   const globe = fakeRuntime();
   let selections = 0;
   const view = render(<Harness globe={globe} onSelection={() => { selections += 1; }} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   globe.state.map._camera = { projectedCamera: {
     projection: "globe", globeness: 1,
@@ -204,7 +219,7 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
 test("main globe rebuild forwards rotated credentials and surfaces the GCJ-02 fallback hint", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="tiandituVector" token="initial key" />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   assert.ok(globe.state.styles[0].sources.basemap.tiles.every((url: string) => url.includes("tk=initial%20key")));
   act(() => view.rerender(<Harness globe={globe} token="rotated key" layerKey="tiandituVector" />));
@@ -223,10 +238,10 @@ test("main globe rebuild forwards rotated credentials and surfaces the GCJ-02 fa
 test("strict globe runtime survives toggle-off/toggle-on without duplicate sources", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
-  fireEvent.click(view.getByTestId("btn-map-mode-2d"));
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.state.maps, 2));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
   assert.equal(globe.state.removed, 1);
@@ -235,7 +250,7 @@ test("strict globe runtime survives toggle-off/toggle-on without duplicate sourc
 test("removing a geodata overlay removes both its globe layer and source", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
   view.rerender(<Harness globe={globe} overlayEnabled={false} />);
   await waitFor(() => assert.equal([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-")), false));
@@ -245,7 +260,7 @@ test("removing a geodata overlay removes both its globe layer and source", async
 test("changing AOI in 3D refits the globe camera", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.fits.length > 0));
   const nextBbox = { west: 110, south: 30, east: 118, north: 32 };
   view.rerender(<Harness globe={globe} currentBbox={nextBbox} />);
@@ -255,7 +270,7 @@ test("changing AOI in 3D refits the globe camera", async () => {
 test("invalid AOI bounds do not move the globe camera", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.fits.length > 0));
   const fits = globe.state.fits.length;
   view.rerender(<Harness globe={globe} currentBbox={{ west: 118, south: 32, east: 110, north: 30 }} />);
@@ -266,7 +281,7 @@ test("invalid AOI bounds do not move the globe camera", async () => {
 test("3D mode hides Leaflet zoom controls, status, and attribution", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
   assert.equal(view.queryByRole("button", { name: "放大" }), null);
   assert.equal(view.queryByRole("button", { name: "缩小" }), null);
@@ -274,7 +289,7 @@ test("3D mode hides Leaflet zoom controls, status, and attribution", async () =>
   assert.equal(view.queryByTestId("map-tool-btn-zoom-out"), null);
   assert.equal(view.queryByRole("button", { name: "地图来源" }), null);
   assert.equal(view.container.querySelector("[data-map-status]"), null);
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-44"));
+  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-14"));
   assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-2"));
 });
 
@@ -284,7 +299,7 @@ test("a pending image load cannot restore an overlay that was removed", async ()
   let resolveImage!: (image: HTMLImageElement) => void;
   const imageLoader = () => new Promise<HTMLImageElement>((resolve) => { resolveImage = resolve; });
   const view = render(<Harness globe={globe} imageLoader={imageLoader} />);
-  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(typeof resolveImage, "function"));
   view.rerender(<Harness globe={globe} overlayEnabled={false} imageLoader={imageLoader} />);
   await act(async () => { resolveImage({} as HTMLImageElement); });
