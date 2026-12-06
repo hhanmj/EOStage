@@ -59,6 +59,9 @@ function fakeRuntime() {
     addSource(id: string, source: unknown) {
       if (sources.has(id)) throw new Error(`duplicate source: ${id}`);
       const entry = source as any;
+      if (entry.type === "image" && ("image" in entry || "url" in entry)) {
+        throw new Error("ImageSource media must be supplied through updateImage");
+      }
       sources.set(id, entry.type === "geojson" ? { ...entry, setData(this: any, data: unknown) { this.data = data; } } : { ...entry, updateImage(this: any, update: any) { this.image = update.image; }, remove() { sources.delete(id); } });
     }
     getLayer(id: string) { return layers.get(id); }
@@ -223,9 +226,20 @@ test("changing AOI in 3D refits the globe camera", async () => {
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-map-mode-3d"));
   await waitFor(() => assert.ok(globe.state.fits.length > 0));
-  const nextBbox = { west: 120, south: 35, east: 122, north: 37 };
+  const nextBbox = { west: 110, south: 30, east: 118, north: 32 };
   view.rerender(<Harness globe={globe} currentBbox={nextBbox} />);
-  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[35, 120], [37, 122]]));
+  await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[110, 30], [118, 32]]));
+});
+
+test("invalid AOI bounds do not move the globe camera", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-map-mode-3d"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0));
+  const fits = globe.state.fits.length;
+  view.rerender(<Harness globe={globe} currentBbox={{ west: 118, south: 32, east: 110, north: 30 }} />);
+  await act(async () => {});
+  assert.equal(globe.state.fits.length, fits);
 });
 
 test("3D mode disables panel zoom controls and hides Leaflet status and attribution", async () => {
@@ -237,7 +251,8 @@ test("3D mode disables panel zoom controls and hides Leaflet status and attribut
   assert.equal((view.getByRole("button", { name: "缩小" }) as HTMLButtonElement).disabled, true);
   assert.equal(view.queryByRole("button", { name: "地图来源" }), null);
   assert.equal(view.container.querySelector("[data-map-status]"), null);
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-12"));
+  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-44"));
+  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-2"));
 });
 
 

@@ -4897,7 +4897,7 @@ function WorkbenchMapComponent({
             <button type="button" data-testid="btn-map-mode-3d" aria-pressed={true} className="h-7 rounded-sp-sm bg-sp-selected px-2.5 text-xs font-semibold text-sp-text inline-flex items-center gap-1"><Globe2 className="h-3.5 w-3.5" />{t("panels.map.mapView3d")}</button>
           </div>
           {globeBasemapFallback && (
-            <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-2 top-12 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+            <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-44 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
               {t("panels.map.globeGcj02FallbackHint")}
             </div>
           )}

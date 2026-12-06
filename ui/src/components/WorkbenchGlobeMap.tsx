@@ -136,10 +136,10 @@ export function WorkbenchGlobeMap({
   }, [basemapKey, tiandituToken, mapApi]);
 
   useEffect(() => {
-    if (!mapApi) return;
+    if (!mapApi || !validBbox(fitBbox)) return;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
-      [[fitBbox.south, fitBbox.west], [fitBbox.north, fitBbox.east]],
+      [[fitBbox.west, fitBbox.south], [fitBbox.east, fitBbox.north]],
       { padding: 40, duration: reducedMotion ? 0 : 300 },
     );
   }, [mapApi, fitBbox.west, fitBbox.south, fitBbox.east, fitBbox.north]);
@@ -270,8 +270,9 @@ async function syncImages(
         (existing as ImageSource).updateImage({ image: loaded });
       } else if (!existing) {
         map.addSource(sourceId, {
-          type: "image", image: loaded, coordinates: geometry.coordinates[0]!.slice(0, 4) as never,
-        } as never);
+          type: "image", coordinates: geometry.coordinates[0]!.slice(0, 4) as never,
+        });
+        (map.getSource(sourceId) as ImageSource | undefined)?.updateImage({ image: loaded });
       }
     }
     if (map.getSource(sourceId)) {
