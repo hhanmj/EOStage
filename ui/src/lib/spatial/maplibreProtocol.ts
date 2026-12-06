@@ -3,7 +3,7 @@
  * All external tiles route through Tauri IPC (`eostage-tile://`) so WebView CSP stays strict.
  */
 
-import type { StyleSpecification } from "maplibre-gl";
+import type { Map, PointLike, StyleSpecification } from "maplibre-gl";
 import type { DesktopShellBridge, SpatialOrbitCatalogResponse } from "../desktopShellBridge.ts";
 import {
   ENABLED_MAP_PROVIDERS,
@@ -24,17 +24,19 @@ export type SpatialBasemapDef = {
   maxzoom: number;
 };
 
-export const SPATIAL_BASEMAP_OPTIONS: readonly SpatialBasemapDef[] = ENABLED_MAP_PROVIDERS.map(
-  (provider) => ({
-    key: provider.key,
-    labelZh: provider.display_name,
-    labelEn: provider.display_name,
-    labelJa: provider.display_name,
-    tiles: [provider.tile_url_template],
-    attribution: provider.attribution,
-    maxzoom: provider.max_zoom ?? 18,
-  }),
-);
+// Scientific globe layers use WGS84 coordinates. Only Web Mercator tile grids are
+// datum-compatible until the tile bridge can warp other datums such as GCJ-02.
+export const SPATIAL_BASEMAP_OPTIONS: readonly SpatialBasemapDef[] = ENABLED_MAP_PROVIDERS.filter(
+  (provider) => provider.crs === "EPSG:3857",
+).map((provider) => ({
+  key: provider.key,
+  labelZh: provider.display_name,
+  labelEn: provider.display_name,
+  labelJa: provider.display_name,
+  tiles: [provider.tile_url_template],
+  attribution: provider.attribution,
+  maxzoom: provider.max_zoom ?? 18,
+}));
 
 const TERRARIUM_URL =
   "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
@@ -55,11 +57,13 @@ export function buildSpatialMapStyle(opts: {
 }): StyleSpecification {
   const key = normalizeSpatialBasemapKey(opts.basemapKey);
   const provider = mapProvider(key);
+  // The shared provider contract uses Leaflet's {r}; MapLibre expands {ratio}.
   const layer = mapTileLayer(key, opts.tiandituToken);
+  const maplibreUrl = layer.url.replaceAll("{r}", "{ratio}");
   const prefix = opts.useBridgeProtocol === false ? "" : "eostage-tile://";
   const rawTiles = provider.subdomains.length
-    ? provider.subdomains.map((subdomain) => layer.url.replaceAll("{s}", subdomain))
-    : [layer.url];
+    ? provider.subdomains.map((subdomain) => maplibreUrl.replaceAll("{s}", subdomain))
+    : [maplibreUrl];
   const tiles = rawTiles.map((url) => `${prefix}${url}`);
 
   const sources: StyleSpecification["sources"] = {
@@ -144,6 +148,95 @@ export function buildSpatialMapStyle(opts: {
           },
         }),
   };
+}
+
+type GlobeRayCamera = {
+  projection: "vertical-perspective";
+  cameraPosition: ArrayLike<number>;
+  inverseModelViewProjectionMatrix: ArrayLike<number>;
+  width: number;
+  height: number;
+};
+
+type SpatialProjectedCamera = {
+  projection: "mercator" | "vertical-perspective" | "globe";
+  globeness?: number;
+  verticalPerspective?: GlobeRayCamera;
+};
+
+function rayIntersectsUnitSphere(
+  camera: GlobeRayCamera,
+  point: PointLike,
+): boolean {
+  const { width, height, cameraPosition, inverseModelViewProjectionMatrix: matrix } = camera;
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    matrix.length < 16
+  ) {
+    return false;
+  }
+
+  const pointX = Array.isArray(point) ? point[0] : point.x;
+  const pointY = Array.isArray(point) ? point[1] : point.y;
+  const clipX = (pointX / width) * 2 - 1;
+  const clipY = 1 - (pointY / height) * 2;
+  const clipZ = 1;
+  const clipW = 1;
+  const worldX =
+    matrix[0] * clipX + matrix[4] * clipY + matrix[8] * clipZ + matrix[12] * clipW;
+  const worldY =
+    matrix[1] * clipX + matrix[5] * clipY + matrix[9] * clipZ + matrix[13] * clipW;
+  const worldZ =
+    matrix[2] * clipX + matrix[6] * clipY + matrix[10] * clipZ + matrix[14] * clipW;
+  const worldW =
+    matrix[3] * clipX + matrix[7] * clipY + matrix[11] * clipZ + matrix[15] * clipW;
+  if (!Number.isFinite(worldW) || Math.abs(worldW) < 1e-12) return false;
+
+  const targetX = worldX / worldW;
+  const targetY = worldY / worldW;
+  const targetZ = worldZ / worldW;
+  let directionX = targetX - cameraPosition[0];
+  let directionY = targetY - cameraPosition[1];
+  let directionZ = targetZ - cameraPosition[2];
+  const directionLength = Math.hypot(directionX, directionY, directionZ);
+  if (!Number.isFinite(directionLength) || directionLength === 0) return false;
+  directionX /= directionLength;
+  directionY /= directionLength;
+  directionZ /= directionLength;
+
+  const originDotDirection =
+    cameraPosition[0] * directionX +
+    cameraPosition[1] * directionY +
+    cameraPosition[2] * directionZ;
+  const originLengthSquared =
+    cameraPosition[0] * cameraPosition[0] +
+    cameraPosition[1] * cameraPosition[1] +
+    cameraPosition[2] * cameraPosition[2];
+  const discriminant = originDotDirection * originDotDirection - (originLengthSquared - 1);
+  return discriminant >= 0 && -originDotDirection + Math.sqrt(discriminant) >= 0;
+}
+
+/**
+ * MapLibre snaps off-globe pointer coordinates to the visible horizon. Test the
+ * camera ray against the unit globe before accepting a hover coordinate or pin.
+ * Mercator viewports always cover the pointer with the map surface.
+ */
+export function isMapPointerOnGlobeSurface(map: Map, point: PointLike): boolean {
+  const camera = map._camera?.projectedCamera as SpatialProjectedCamera | undefined;
+  if (!camera) return false;
+  if (camera.projection === "globe") {
+    if ((camera.globeness ?? 0) <= 0) return true;
+    return camera.verticalPerspective
+      ? rayIntersectsUnitSphere(camera.verticalPerspective, point)
+      : false;
+  }
+  if (camera.projection === "vertical-perspective") {
+    return rayIntersectsUnitSphere(camera as GlobeRayCamera, point);
+  }
+  return true;
 }
 
 export async function fetchSpatialOrbitCatalogWithDevFallback(

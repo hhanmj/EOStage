@@ -994,6 +994,7 @@ export const shell: Messages["shell"] = {
     scenesEmpty: "No search scenes loaded yet; run a search or ask the co-pilot below to drape footprints onto 3D terrain.",
     desktopOnlyDistortionError: "Browser preview mode active; local Rust/Terrarium SAR distortion analysis runs inside the desktop app.",
     elevShort: "Elev",
+    coordinatesUnavailable: "Coordinates unavailable (pointer is off the globe)",
     pinTitleCoords: "Pin ({lat}°, {lng}°){elevTag}",
     usableStat: "Usable: {val}%",
     normalStat: "Normal: {val}%",

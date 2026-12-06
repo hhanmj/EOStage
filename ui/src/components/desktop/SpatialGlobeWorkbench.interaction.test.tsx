@@ -381,6 +381,87 @@ test("SpatialGlobeWorkbench discards a slow overlay response after a newer overl
   assert.doesNotMatch(getByTestId("globe-distortion-results").textContent ?? "", /stale overlay A/);
 });
 
+test("SpatialGlobeWorkbench keeps a delayed overlay response valid across its own AOI transition", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  let resolveOverlay: ((result: SarDistortionAnalysisResult | null) => void) | null = null;
+  installMockSpatialBridge(calls, () =>
+    new Promise((resolve) => {
+      resolveOverlay = resolve;
+    }),
+  );
+  const { getByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-aoi" />
+    </I18nProvider>,
+  );
+  const overlayBbox: [number, number, number, number] = [103.5, 30.25, 103.75, 30.5];
+
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-aoi",
+      overlayId: "overlay-new-aoi",
+      bbox: overlayBbox,
+    });
+  });
+  await waitFor(() => assert.equal(calls.overlaysFetched.length, 1));
+  assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /103\.50, 30\.25/);
+
+  await act(async () => {
+    resolveOverlay?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-new-aoi",
+      bbox: overlayBbox,
+      summary_zh: "delayed overlay for new AOI",
+    });
+  });
+  assert.match(getByTestId("globe-distortion-results").textContent ?? "", /delayed overlay for new AOI/);
+  assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /103\.50, 30\.25/);
+});
+
+test("SpatialGlobeWorkbench discards a delayed overlay after the AOI changes elsewhere", async () => {
+  const calls = { analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] as string[] };
+  let resolveOverlay: ((result: SarDistortionAnalysisResult | null) => void) | null = null;
+  installMockSpatialBridge(calls, () =>
+    new Promise((resolve) => {
+      resolveOverlay = resolve;
+    }),
+  );
+  const { getByTestId, queryByTestId } = render(
+    <I18nProvider>
+      <SpatialGlobeWorkbench workingAoi={null} agentSessionId="sess-overlay-stale-aoi" />
+    </I18nProvider>,
+  );
+
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "attach_overlay",
+      sessionId: "sess-overlay-stale-aoi",
+      overlayId: "overlay-old-aoi",
+      bbox: [103.5, 30.25, 103.75, 30.5],
+    });
+  });
+  await waitFor(() => assert.equal(calls.overlaysFetched.length, 1));
+  await act(async () => {
+    publishSpatialGlobeCommand({
+      type: "set_view",
+      sessionId: "sess-overlay-stale-aoi",
+      bbox: [104.0, 31.0, 104.25, 31.25],
+    });
+  });
+  await act(async () => {
+    resolveOverlay?.({
+      ...SAMPLE_DISTORTION,
+      overlay_id: "overlay-old-aoi",
+      bbox: [103.5, 30.25, 103.75, 30.5],
+      summary_zh: "stale overlay for old AOI",
+    });
+  });
+
+  assert.equal(queryByTestId("globe-distortion-results"), null);
+  assert.match(getByTestId("globe-active-aoi-label").textContent ?? "", /104\.00, 31\.00/);
+});
+
 test("SpatialGlobeWorkbench restores only the active Agent session annotations and clears session overlays", async () => {
   installMockSpatialBridge({ analyzed: 0, orbitsLoaded: 0, overlaysFetched: [] });
   const view = render(

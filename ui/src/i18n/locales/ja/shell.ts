@@ -994,6 +994,7 @@ export const shell: Messages["shell"] = {
     scenesEmpty: "シーンはまだありません。下のコマンドバーまたは検索パネルから実データを重ねられます。",
     desktopOnlyDistortionError: "ブラウザプレビューモードのため、ローカル Rust/Terrarium SAR 幾何歪み解析はデスクトップ版で実行されます。",
     elevShort: "標高",
+    coordinatesUnavailable: "座標を利用できません（ポインターが地球外）",
     pinTitleCoords: "ピン ({lat}°, {lng}°){elevTag}",
     usableStat: "有効率：{val}%",
     normalStat: "通常：{val}%",

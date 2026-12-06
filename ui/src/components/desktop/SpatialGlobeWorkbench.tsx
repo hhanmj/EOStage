@@ -68,6 +68,7 @@ import type { SatelliteSensorCategory } from "@/lib/spatial/satelliteProfiles";
 import {
   buildSpatialMapStyle,
   fetchSpatialOrbitCatalogWithDevFallback,
+  isMapPointerOnGlobeSurface,
   isWebGlAvailable,
   loadMapLibreRuntime,
   normalizeSpatialBasemapKey,
@@ -116,6 +117,11 @@ type CameraView = {
   zoom: number;
   pitch: number;
   bearing: number;
+};
+type OverlayRequestIdentity = {
+  generation: number;
+  sessionId: string | null;
+  aoiKey: string;
 };
 
 type QuadCoords = [[number, number], [number, number], [number, number], [number, number]];
@@ -279,8 +285,8 @@ export function SpatialGlobeWorkbench({
   const [addPinMode, setAddPinMode] = useState<boolean>(false);
 
   const [telemetry, setTelemetry] = useState<{
-    lng: number;
-    lat: number;
+    lng: number | null;
+    lat: number | null;
     zoom: number;
     pitch: number;
     bearing: number;
@@ -383,14 +389,23 @@ export function SpatialGlobeWorkbench({
   const mapLibModuleRef = useRef<typeof import("maplibre-gl") | null>(null);
   const annotationMarkersRef = useRef<import("maplibre-gl").Marker[]>([]);
   const overlayRequestGenerationRef = useRef(0);
+  const overlayRequestRef = useRef<OverlayRequestIdentity | null>(null);
   const sarRequestGenerationRef = useRef(0);
   const effectiveAoiKey = bboxToArray(effectiveAoi).join(",");
+  const effectiveAoiKeyRef = useRef(effectiveAoiKey);
+  effectiveAoiKeyRef.current = effectiveAoiKey;
+  const agentSessionIdRef = useRef(agentSessionId);
+  agentSessionIdRef.current = agentSessionId;
   const analysisKey = `${effectiveAoiKey}|${orbitMode}|${lookSide}|${incidenceDeg}`;
   const analysisKeyRef = useRef(analysisKey);
   analysisKeyRef.current = analysisKey;
   useEffect(() => {
-    overlayRequestGenerationRef.current += 1;
     sarRequestGenerationRef.current += 1;
+    const overlayRequest = overlayRequestRef.current;
+    if (overlayRequest && overlayRequest.aoiKey !== effectiveAoiKey) {
+      overlayRequestGenerationRef.current += 1;
+      overlayRequestRef.current = null;
+    }
     setAnalysisResult((current) =>
       current && current.bbox.join(",") !== effectiveAoiKey ? null : current
     );
@@ -405,6 +420,7 @@ export function SpatialGlobeWorkbench({
   }, [orbitMode, lookSide, incidenceDeg]);
   useEffect(() => {
     overlayRequestGenerationRef.current += 1;
+    overlayRequestRef.current = null;
     sarRequestGenerationRef.current += 1;
     const busAnnotations = getLatestStageAnnotations(agentSessionId);
     const nextAnnotations = hasLatestStageAnnotations(agentSessionId)
@@ -604,25 +620,43 @@ export function SpatialGlobeWorkbench({
 
       if (cmd.type === "attach_overlay") {
         const requestGeneration = ++overlayRequestGenerationRef.current;
+        const requestBbox = cmd.bbox && cmd.bbox.length === 4 ? arrayToBbox(cmd.bbox) : null;
+        const request: OverlayRequestIdentity = {
+          generation: requestGeneration,
+          sessionId: agentSessionId,
+          aoiKey: requestBbox ? bboxToArray(requestBbox).join(",") : effectiveAoiKeyRef.current,
+        };
+        overlayRequestRef.current = request;
+        const requestIsCurrent = () =>
+          overlayRequestRef.current === request &&
+          overlayRequestGenerationRef.current === request.generation &&
+          request.aoiKey === effectiveAoiKeyRef.current &&
+          request.sessionId === agentSessionIdRef.current;
+
         setActiveTab("distortion");
         setShowDistortionLayer(true);
-        if (cmd.bbox && cmd.bbox.length === 4) {
-          const b = arrayToBbox(cmd.bbox);
-          setLocalAoiOverride({ bbox: b, label: `${b.west.toFixed(2)}, ${b.south.toFixed(2)}` });
-          fitMapToBbox(b);
+        if (requestBbox) {
+          setLocalAoiOverride({
+            bbox: requestBbox,
+            label: `${requestBbox.west.toFixed(2)}, ${requestBbox.south.toFixed(2)}`,
+          });
+          fitMapToBbox(requestBbox);
         }
         if (cmd.result) {
+          overlayRequestRef.current = null;
           applyOverlayResult(cmd.result, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
           return;
         }
         const cached = getCachedSpatialOverlay(cmd.overlayId);
         if (cached) {
+          overlayRequestRef.current = null;
           applyOverlayResult(cached, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
           return;
         }
         const bridge = resolveBridgeSafe();
         const spatial = bridge?.application?.spatial;
         if (!spatial) {
+          overlayRequestRef.current = null;
           setAnalysisResult(null);
           setShowDistortionLayer(false);
           setDistortionError(t("shell.globe.overlayUnavailable"));
@@ -631,7 +665,8 @@ export function SpatialGlobeWorkbench({
         void spatial
           .getOverlay(cmd.overlayId)
           .then((fetched) => {
-            if (requestGeneration !== overlayRequestGenerationRef.current) return;
+            if (!requestIsCurrent()) return;
+            overlayRequestRef.current = null;
             if (fetched) {
               applyOverlayResult(fetched, cmd.orbitDirection ?? cmd.recommendedOrbit ?? null);
             } else {
@@ -641,14 +676,15 @@ export function SpatialGlobeWorkbench({
             }
           })
           .catch(() => {
-            if (requestGeneration !== overlayRequestGenerationRef.current) return;
+            if (!requestIsCurrent()) return;
+            overlayRequestRef.current = null;
             setAnalysisResult(null);
             setShowDistortionLayer(false);
             setDistortionError(t("shell.globe.overlayUnavailable"));
           });
       }
     },
-    [applyOverlayResult, fitMapToBbox, flyCameraTo, t],
+    [agentSessionId, applyOverlayResult, fitMapToBbox, flyCameraTo, t],
   );
 
   useEffect(() => {
@@ -658,6 +694,7 @@ export function SpatialGlobeWorkbench({
     return () => {
       unsubscribe();
       overlayRequestGenerationRef.current += 1;
+      overlayRequestRef.current = null;
       sarRequestGenerationRef.current += 1;
     };
   }, [handleSpatialCommand, agentSessionId]);
@@ -1473,24 +1510,27 @@ export function SpatialGlobeWorkbench({
           }
         };
 
-        const updateTelemetry = (lngLat?: { lng: number; lat: number }, force = false) => {
+        const updateTelemetry = (
+          lngLat: { lng: number; lat: number } | null,
+          force = false,
+        ) => {
           const now = performance.now();
           if (!force && now - lastTelemetryTsRef.current < 50) return;
           lastTelemetryTsRef.current = now;
-          const c = map.getCenter();
-          const probe = lngLat ?? { lng: c.lng, lat: c.lat };
           let elevM: number | null = null;
-          try {
-            const queried = map.queryTerrainElevation(probe);
-            if (typeof queried === "number" && Number.isFinite(queried)) {
-              elevM = Math.round(queried);
+          if (lngLat) {
+            try {
+              const queried = map.queryTerrainElevation(lngLat);
+              if (typeof queried === "number" && Number.isFinite(queried)) {
+                elevM = Math.round(queried);
+              }
+            } catch {
+              // terrain not ready yet
             }
-          } catch {
-            // terrain not ready yet
           }
           setTelemetry({
-            lng: Number(probe.lng.toFixed(4)),
-            lat: Number(probe.lat.toFixed(4)),
+            lng: lngLat ? Number(lngLat.lng.toFixed(4)) : null,
+            lat: lngLat ? Number(lngLat.lat.toFixed(4)) : null,
             zoom: Number(map.getZoom().toFixed(2)),
             pitch: Math.round(map.getPitch()),
             bearing: Math.round(map.getBearing()),
@@ -1516,7 +1556,7 @@ export function SpatialGlobeWorkbench({
           }
           syncStaticLayersRef.current(map);
           syncOrbitLayersRef.current(map);
-          updateTelemetry(undefined, true);
+          updateTelemetry(map.getCenter(), true);
         });
         map.on("style.load", () => {
           if (cancelled) return;
@@ -1534,13 +1574,14 @@ export function SpatialGlobeWorkbench({
           syncOrbitLayersRef.current(map);
         });
         map.on("move", () => {
-          updateTelemetry(undefined, false);
+          updateTelemetry(map.getCenter(), false);
         });
         map.on("moveend", () => {
-          updateTelemetry(undefined, true);
+          updateTelemetry(map.getCenter(), true);
         });
         map.on("mousemove", (ev) => {
-          updateTelemetry(ev.lngLat, false);
+          const pointerLngLat = isMapPointerOnGlobeSurface(map, ev.point) ? ev.lngLat : null;
+          updateTelemetry(pointerLngLat, pointerLngLat === null);
           if (orbitDragStateRef.current?.active || !map.getLayer("live-sats-dots")) {
             if (lastHoveredNorad !== null) {
               lastHoveredNorad = null;
@@ -1579,6 +1620,7 @@ export function SpatialGlobeWorkbench({
           }
         });
         map.on("mouseout", () => {
+          updateTelemetry(null, true);
           if (lastHoveredNorad !== null) {
             lastHoveredNorad = null;
             setHoveredSatTip(null);
@@ -1603,6 +1645,10 @@ export function SpatialGlobeWorkbench({
 
         map.on("click", (ev) => {
           if (addPinModeRef.current) {
+            if (!isMapPointerOnGlobeSurface(map, ev.point)) {
+              updateTelemetry(null, true);
+              return;
+            }
             const lng = Number(ev.lngLat.lng.toFixed(4));
             const lat = Number(ev.lngLat.lat.toFixed(4));
             let elevTag = "";
@@ -1699,6 +1745,7 @@ export function SpatialGlobeWorkbench({
           hillshade,
           terrainExaggeration,
           projection,
+          tiandituToken,
         }),
       );
       return;
@@ -1716,7 +1763,7 @@ export function SpatialGlobeWorkbench({
       syncStaticLayersRef.current(map);
       syncOrbitLayersRef.current(map);
     }
-  }, [basemapKey, terrain3d, terrainExaggeration, projection]);
+  }, [basemapKey, terrain3d, terrainExaggeration, projection, tiandituToken]);
 
   // Static overlays, swipe curtain, hillshade, footprints, markers
   useEffect(() => {
@@ -3188,9 +3235,15 @@ export function SpatialGlobeWorkbench({
             data-testid="globe-telemetry-bar"
             className="flex flex-wrap items-center gap-2 font-mono text-xs text-sp-text-secondary"
           >
-            <span>
-              {telemetry.lat.toFixed(3)}°, {telemetry.lng.toFixed(3)}°
-            </span>
+            {telemetry.lat !== null && telemetry.lng !== null ? (
+              <span>
+                {telemetry.lat.toFixed(3)}°, {telemetry.lng.toFixed(3)}°
+              </span>
+            ) : (
+              <span data-testid="globe-coordinates-unavailable">
+                {t("shell.globe.coordinatesUnavailable")}
+              </span>
+            )}
             {telemetry.elevM !== null && (
               <span className="text-emerald-600 dark:text-emerald-400">
                 Alt {telemetry.elevM}m

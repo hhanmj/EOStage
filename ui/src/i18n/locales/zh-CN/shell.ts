@@ -992,6 +992,7 @@ export const shell = {
     scenesEmpty: "当前工作台尚无检索影像，切换至检索或用下方指令让智能体为您拉取真实影像足迹。",
     desktopOnlyDistortionError: "当前处于独立浏览器预览模式；本地 Rust/Terrarium SAR 畸变解算需在桌面应用内运行。",
     elevShort: "海拔",
+    coordinatesUnavailable: "坐标不可用（指针位于地球外）",
     pinTitleCoords: "标点 ({lat}°, {lng}°){elevTag}",
     usableStat: "可用率：{val}%",
     normalStat: "正常：{val}%",
