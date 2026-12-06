@@ -446,10 +446,9 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
   });
 
   await suite.test(
-    "6. 升级卡片：AgentToolGroupCard（工具执行步骤徽章、折叠态胶囊 [data-tool-id]、定位地图/在地图查看）与 AgentConclusionCard / AgentErrorCard",
+    "6. 升级卡片：AgentToolGroupCard（步骤徽章、折叠态胶囊 [data-tool-id]、定位地图、无多余眼睛按钮、详细模式可收起）与 AgentConclusionCard / AgentErrorCard",
     () => {
       const locatedTools: string[] = [];
-      const viewedTools: string[] = [];
 
       const toolGroup: StreamToolGroupItem = {
         kind: "tool_group",
@@ -463,6 +462,8 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
             tool_id: "working_aoi_set",
             status: "done",
             summary_zh: "已绑定安徽省合肥市 (340100)",
+            input_summary: "admin_code: 340100",
+            output_summary: "已保存安徽省合肥市研究区",
           },
           {
             run_id: "run-9",
@@ -475,14 +476,13 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
         ],
       };
 
-      // 6.1 折叠态下，关键空间工具胶囊仍然暴露 [data-tool-id="working_aoi_set"] 与地图跳转按钮
+      // 6.1 折叠态下，关键空间工具胶囊仍然暴露 [data-tool-id="working_aoi_set"] 与定位地图按钮，且不再渲染多余「眼睛」按钮
       const collapsedView = render(
         <AgentToolGroupCard
           item={toolGroup}
           isExpanded={false}
           stepDetailMode="detailed"
           onLocateOnMap={(r) => locatedTools.push(r.tool_id)}
-          onViewOnMap={(r) => viewedTools.push(r.tool_id)}
         />
       );
       assert.ok(collapsedView.getByText("工具执行步骤"));
@@ -492,13 +492,26 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.strictEqual(aoiPill?.getAttribute("data-tool-status"), "done");
 
       fireEvent.click(collapsedView.getByTestId("btn-tool-locate-map"));
-      const viewMapBtn = collapsedView.getByTestId("btn-tool-view-map");
-      assert.strictEqual((viewMapBtn.textContent || "").trim(), "", "地图中查看按钮仅保留图标，不展示文字");
-      assert.ok((viewMapBtn.getAttribute("aria-label") || "").trim().length > 0);
-      assert.ok((viewMapBtn.getAttribute("title") || "").trim().length > 0);
-      fireEvent.click(viewMapBtn);
+      assert.strictEqual(collapsedView.queryByTestId("btn-tool-view-map"), null);
       assert.deepStrictEqual(locatedTools, ["working_aoi_set"]);
-      assert.deepStrictEqual(viewedTools, ["search_progress"]);
+
+      cleanup();
+
+      // 6.1b 详细模式下步骤详情默认展开，点击行可收起再点击可重新展开，且行尾无眼睛按钮
+      const detailedView = render(
+        <AgentToolGroupCard
+          item={toolGroup}
+          isExpanded={true}
+          stepDetailMode="detailed"
+        />
+      );
+      assert.strictEqual(detailedView.queryByTestId("btn-tool-view-map"), null);
+      assert.strictEqual(detailedView.getAllByTestId("agent-tool-row-detail-drawer").length, 2);
+      const triggers = detailedView.getAllByTestId("agent-tool-row-trigger");
+      fireEvent.click(triggers[0]);
+      assert.strictEqual(detailedView.getAllByTestId("agent-tool-row-detail-drawer").length, 1);
+      fireEvent.click(triggers[0]);
+      assert.strictEqual(detailedView.getAllByTestId("agent-tool-row-detail-drawer").length, 2);
 
       cleanup();
 
@@ -536,6 +549,20 @@ test("Agent 2.0 Slice C 组件与交互测试套件", async (suite) => {
       assert.ok(!/[a-z]+_[a-z_]+/.test(errView.container.textContent || ""));
       fireEvent.click(errView.getByTestId("btn-error-retry"));
       assert.deepStrictEqual(retriedErrRuns, ["run-err-1"]);
+
+      cleanup();
+      let signInRequests = 0;
+      const guestErrView = render(
+        <AgentErrorCard
+          item={{ ...errItem, code: "guest_rate_limited" }}
+          onSignIn={() => {
+            signInRequests += 1;
+          }}
+        />
+      );
+      assert.ok(guestErrView.getByTestId("btn-error-sign-in").textContent?.includes("登录"));
+      fireEvent.click(guestErrView.getByTestId("btn-error-sign-in"));
+      assert.equal(signInRequests, 1);
     }
   );
 

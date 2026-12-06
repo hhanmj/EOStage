@@ -13,6 +13,7 @@ export interface WireAgentAttachment {
   data_base64?: string;
   text_content?: string;
   size_bytes?: number;
+  attachment_id?: string;
 }
 
 export interface ComposerAttachment {
@@ -177,6 +178,33 @@ export function formatAttachmentSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function attachmentContentSignature(att: ComposerAttachment): string {
+  if (att.dataBase64) {
+    return `b64::${att.mimeType}::${att.dataBase64}`;
+  }
+  if (att.textContent !== undefined) {
+    return `txt::${att.mimeType}::${att.textContent}`;
+  }
+  return `meta::${att.kind}::${att.name}::${att.sizeBytes}::${att.mimeType}`;
+}
+
+export function mergeUniqueComposerAttachments(
+  existing: ComposerAttachment[],
+  incoming: ComposerAttachment[],
+  maxCount = MAX_COMPOSER_ATTACHMENTS
+): ComposerAttachment[] {
+  const seen = new Set(existing.map(attachmentContentSignature));
+  const merged = [...existing];
+  for (const att of incoming) {
+    if (merged.length >= maxCount) break;
+    const sig = attachmentContentSignature(att);
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    merged.push(att);
+  }
+  return merged.slice(0, maxCount);
+}
+
 export function extractClipboardFiles(clipboardData: DataTransfer | null | undefined): File[] {
   if (!clipboardData) return [];
   const files: File[] = [];
@@ -184,7 +212,7 @@ export function extractClipboardFiles(clipboardData: DataTransfer | null | undef
 
   const pushUnique = (file: File | null) => {
     if (!file) return;
-    const key = `${file.name}::${file.size}::${file.type}::${file.lastModified}`;
+    const key = `${file.name}::${file.size}::${file.type}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
     files.push(file);
@@ -198,7 +226,7 @@ export function extractClipboardFiles(clipboardData: DataTransfer | null | undef
       }
     }
   }
-  if (clipboardData.files && clipboardData.files.length > 0) {
+  if (files.length === 0 && clipboardData.files && clipboardData.files.length > 0) {
     for (let i = 0; i < clipboardData.files.length; i++) {
       pushUnique(clipboardData.files[i]);
     }

@@ -641,10 +641,11 @@ export const agent = {
     usedPctLabel: "已用 {pct}",
     avgCacheHitLabel: "平均缓存命中率",
     autoCompactThresholdLabel: "{tokens} ({pct}%) 自动压缩水位",
-    remainingToCompact: "距触发还剩 ~{tokens}",
+    remainingToCompact: "距触发还剩 {tokens}",
   },
   modelPicker: {
     authKindOfficial: "官方",
+    loginRequiredBadge: "需登录",
     syncOfficialOk: "已同步最新官方模型",
     syncOfficialFailed: "同步官方模型失败",
     modelMenuAria: "模型",

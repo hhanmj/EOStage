@@ -308,3 +308,56 @@ async fn chat_completions_strips_rejected_prompt_cache_key_and_keyed_model_remem
     assert!(bodies[1].get("prompt_cache_key").is_none());
     assert!(bodies[2].get("prompt_cache_key").is_none());
 }
+
+#[tokio::test]
+async fn responses_downgrades_rejected_reasoning_summary_detailed_to_auto_and_omit() {
+    let done_sse = reply(
+        "200 OK",
+        "text/event-stream",
+        "event: response.output_text.delta\ndata: {\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"response\":{}}\n\n",
+    );
+    let (base, stop, server) = serve(vec![
+        reply(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"message":"Unsupported value: 'reasoning.summary' detailed"}}"#,
+        ),
+        reply(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"message":"Unsupported parameter: 'reasoning.summary'"}}"#,
+        ),
+        done_sse,
+    ]);
+    let client = ModelClient::new(Duration::from_secs(5)).unwrap();
+    let route = ModelRoute::new(Protocol::Responses, &base, "gpt-5.3-codex")
+        .unwrap()
+        .with_reasoning(ReasoningMode::ProviderDefault)
+        .with_reasoning_effort(Some("high".into()));
+    let model = CredentialedModel {
+        client: &client,
+        route: &route,
+        key: "fixture-only",
+    };
+    let cancel = CancellationToken::new();
+    let completion = model
+        .complete(&user(), &[], &cancel, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(completion.text, "ok");
+
+    let bodies = finish(stop, server);
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(
+        bodies[0]["reasoning"],
+        serde_json::json!({"effort": "high", "summary": "detailed"})
+    );
+    assert_eq!(
+        bodies[1]["reasoning"],
+        serde_json::json!({"effort": "high", "summary": "auto"})
+    );
+    assert_eq!(
+        bodies[2]["reasoning"],
+        serde_json::json!({"effort": "high"})
+    );
+}

@@ -1159,7 +1159,7 @@ export function OpticalAoiClipModal({
               data-testid="btn-confirm-optical-aoi-clip"
               disabled={!canSubmit}
               onClick={() => void handleConfirm()}
-              className="h-8 px-3.5 rounded-sp-sm bg-sp-accent-fill text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer"
+              className="h-8 px-3.5 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 cursor-pointer"
             >
               {submitting ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />

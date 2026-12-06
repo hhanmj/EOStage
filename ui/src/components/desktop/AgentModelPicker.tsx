@@ -25,6 +25,7 @@ import type {
 import {
   buildModelSelection,
   channelDisplayName,
+  channelHasUsableModel,
   filterEnabledChannelGroups,
   isOfficialChannelId,
   modelSelectionLabel,
@@ -48,6 +49,7 @@ import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
 const STORAGE_KEY = "eostage.agent.modelSelection";
 const GLOBAL_SESSION = "__global__";
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
+
 const sessionSelections: Record<string, AgentModelSelection | null> = {};
 
 /** Synchronize both per-session and global default model selection from external switches (e.g. ErrorCard fallback). */
@@ -361,11 +363,23 @@ export function AgentModelPicker({
 
   const selection = resolveModelSelection(enabledChannels, requested);
   const effectiveDefaultGroup = useMemo(
-    () => groups.find((g) => g.channel.is_default) ?? groups[0] ?? null,
+    () =>
+      groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??
+      groups.find((g) => channelHasUsableModel(g.channel)) ??
+      groups.find((g) => g.channel.is_default) ??
+      groups[0] ??
+      null,
     [groups]
   );
   const effectiveDefaultModelId = useMemo(() => {
     if (!effectiveDefaultGroup) return null;
+    if (
+      isOfficialChannelId(effectiveDefaultGroup.channel.id) &&
+      !effectiveDefaultGroup.channel.key_ready
+    ) {
+      const freeModel = effectiveDefaultGroup.models.find((model) => model.is_free === true);
+      if (freeModel) return freeModel.id;
+    }
     const chModel = effectiveDefaultGroup.channel.model?.trim();
     if (chModel && effectiveDefaultGroup.models.some((m) => m.id === chModel)) {
       return chModel;
@@ -408,6 +422,10 @@ export function AgentModelPicker({
     if (selection && selection.channel_id === activeGroup.channel.id) {
       const matched = activeGroup.models.find((m) => m.id === selection.model_id);
       if (matched) return matched;
+    }
+    if (isOfficialChannelId(activeGroup.channel.id) && !activeGroup.channel.key_ready) {
+      const freeModel = activeGroup.models.find((model) => model.is_free === true);
+      if (freeModel) return freeModel;
     }
     return (
       activeGroup.models.find((m) => m.id === activeGroup.channel.model) ??
@@ -634,12 +652,8 @@ export function AgentModelPicker({
             }
       }
       className={cn(
-        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none",
-        popoverLayout.fixed
-          ? popoverLayout.side === "up"
-            ? "items-end"
-            : "items-start"
-          : "absolute bottom-[calc(100%+8px)] z-50 items-end",
+        "sp-popover-blur-in flex max-w-[calc(100vw-24px)] select-none items-start",
+        !popoverLayout.fixed && "absolute bottom-[calc(100%+8px)] z-50",
         compact ? "gap-1.5" : "gap-2"
       )}
     >
@@ -840,6 +854,9 @@ export function AgentModelPicker({
                       model.id,
                       preservedLevel
                     );
+                    const activateModel = () => {
+                      choose(modelSelection, true);
+                    };
                     const modelDisplayName = model.id;
                     return (
                       <div
@@ -848,11 +865,11 @@ export function AgentModelPicker({
                         aria-checked={modelActive}
                         data-testid={`model-picker-model-${model.id}`}
                         tabIndex={0}
-                        onClick={() => choose(modelSelection, true)}
+                        onClick={activateModel}
                         onKeyDown={(event) => {
                           if (event.key === "Enter" || event.key === " ") {
                             event.preventDefault();
-                            choose(modelSelection, true);
+                            activateModel();
                           }
                         }}
                         className={cn(

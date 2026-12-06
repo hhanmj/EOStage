@@ -13,11 +13,17 @@ import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { ManualWorkbench, type ManualWorkbenchProps } from "./ManualWorkbench";
 import type { SourceDescriptor } from "@/shell/api/types";
 import { clearRecentSources, getRecentSourceIds } from "@/lib/dataSourceCatalogLogic";
+import { getStorage } from "@/lib/webStorage";
 import { getWorkbenchToolOptions, updateWorkbenchToolOptions } from "./ManualConditionsPanel";
 
 test.afterEach(() => {
   cleanup();
   clearRecentSources();
+  try {
+    getStorage()?.removeItem?.("eostage.dataCatalog.lastState.v1");
+  } catch {
+    // ignore
+  }
   updateWorkbenchToolOptions({
     geeAssetId: "ALL",
     geeTheme: "all",
@@ -712,5 +718,57 @@ test("DataSourceCatalogModal 交互测试套件", async (suite) => {
     const searchInput = getByPlaceholderText(/搜索名称|Search|検索/) as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: "EnMAP" } });
     assert.strictEqual(container.querySelector('[data-resource-id="science.dlr.enmap.l2a.v1"]'), null);
+  });
+
+  await suite.test("15. 记住上次停留的数据清单分类、选中项与筛选条件，关闭重开后不刷回 Sentinel-1", () => {
+    const first = render(
+      <DataSourceCatalogModal
+        isOpen={true}
+        onClose={() => {}}
+        availableSources={mockSources}
+        activeResourceId="science.sentinel-1.standard.v1"
+        onSelectSource={() => {}}
+      />
+    );
+
+    // 切到光学分类、点击账号筛选「需账号」并高亮 Landsat
+    fireEvent.click(first.getByTestId("catalog-nav-primary-optical"));
+    const landsatRow = first.container.querySelector(
+      '[data-resource-id="science.landsat.c2-l2.v1"]'
+    ) as HTMLElement;
+    assert.ok(landsatRow);
+    fireEvent.click(landsatRow);
+    fireEvent.click(first.getByRole("button", { name: "需账号" }));
+
+    cleanup();
+
+    // 即使外部 activeResourceId 仍是默认的 Sentinel-1，重开后仍保留光学分类、需账号筛选与 Landsat 高亮
+    const reopened = render(
+      <DataSourceCatalogModal
+        isOpen={true}
+        onClose={() => {}}
+        availableSources={mockSources}
+        activeResourceId="science.sentinel-1.standard.v1"
+        onSelectSource={() => {}}
+      />
+    );
+    assert.ok(
+      reopened.container.querySelector('[data-resource-id="science.landsat.c2-l2.v1"]')
+    );
+    assert.strictEqual(
+      reopened.container.querySelector('[data-resource-id="science.sentinel-1.standard.v1"]'),
+      null
+    );
+    assert.ok(
+      reopened.getByTestId("catalog-nav-primary-optical").className.includes("bg-sp-selected")
+    );
+    assert.ok(
+      reopened.getByRole("button", { name: "需账号" }).className.includes("bg-sp-selected")
+    );
+    assert.ok(
+      reopened
+        .container.querySelector('[data-resource-id="science.landsat.c2-l2.v1"]')
+        ?.className.includes("bg-sp-selected")
+    );
   });
 });

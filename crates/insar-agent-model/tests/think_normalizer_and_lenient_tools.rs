@@ -107,9 +107,11 @@ fn six_dedicated_sse_reasoning_shapes_extract_without_double_counting() {
     );
     assert!(c_openrouter.thinking_ms.is_some_and(|ms| ms > 0));
 
-    // 2) OpenAI Responses `response.reasoning_summary_text.delta` & `response.reasoning_text.delta`
+    // 2) OpenAI Responses `response.reasoning_summary_part.added`, `response.reasoning_summary_text.delta` & `response.reasoning_text.delta`
     let responses_frames = concat!(
-        "event: response.reasoning_summary_text.delta\ndata: {\"delta\":\"Check AOI \"}\n\n",
+        "event: response.reasoning_summary_part.added\ndata: {\"part\":{\"type\":\"summary_text\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\ndata: {\"delta\":\"Check AOI\"}\n\n",
+        "event: response.reasoning_summary_part.added\ndata: {\"part\":{\"type\":\"summary_text\"}}\n\n",
         "event: response.reasoning_text.delta\ndata: {\"delta\":\"Sichuan.\"}\n\n",
         "event: response.output_text.delta\ndata: {\"delta\":\"Done.\"}\n\n",
         "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":8}}}\n\n"
@@ -123,7 +125,7 @@ fn six_dedicated_sse_reasoning_shapes_extract_without_double_counting() {
     )
     .unwrap();
     assert_eq!(c_responses.text, "Done.");
-    assert_eq!(c_responses.reasoning_text, "Check AOI Sichuan.");
+    assert_eq!(c_responses.reasoning_text, "Check AOI\n\nSichuan.");
     assert!(c_responses.thinking_ms.is_some_and(|ms| ms > 0));
 
     // 3) Anthropic `thinking_delta`
@@ -411,4 +413,83 @@ fn agnes_parenthetical_chinese_thinking_block_with_nested_parens_routes_to_reaso
             assert!(!t.contains("context_aoi"), "leaked internal reasoning: {t}");
         }
     }
+}
+
+#[test]
+fn responses_output_item_done_and_output_text_done_fallbacks_preserve_commentary_and_reasoning() {
+    let route = ModelRoute::new(
+        Protocol::Responses,
+        "https://chatgpt.com/backend-api/codex",
+        "gpt-5.4",
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let mut decoder = StreamDecoder::for_route(&route);
+    let mut events = Vec::new();
+    let sse = [
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "**Checking capabilities**"},
+                        {"type": "summary_text", "text": "**Planning search**"}
+                    ]
+                }
+            })
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "content": [
+                        {"type": "output_text", "text": "先核实尼泊尔边界与数据源支持情况，随后启动检索。"}
+                    ]
+                }
+            })
+        ),
+        format!(
+            "event: response.output_text.done\ndata: {}\n\n",
+            json!({
+                "type": "response.output_text.done",
+                "text": "先核实尼泊尔边界与数据源支持情况，随后启动检索。"
+            })
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "call_codex_1",
+                    "name": "source_list",
+                    "arguments": "{}"
+                }
+            })
+        ),
+        format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({"response": {"usage": {"input_tokens": 100, "output_tokens": 20}}})
+        ),
+    ]
+    .concat();
+    decoder
+        .feed(&sse, &cancel, &mut |e| events.push(e))
+        .unwrap();
+    let completion = decoder.finish(&cancel, &mut |e| events.push(e)).unwrap();
+    assert_eq!(
+        completion.reasoning_text,
+        "**Checking capabilities**\n\n**Planning search**"
+    );
+    assert_eq!(
+        completion.text,
+        "先核实尼泊尔边界与数据源支持情况，随后启动检索。"
+    );
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].name, "source_list");
 }

@@ -87,6 +87,11 @@ export interface AgentLiveDeltaPayload {
   duration_ms?: number | null;
 }
 
+export interface AgentSessionAttachmentData {
+  mime_type: string;
+  data_base64: string;
+}
+
 export type DesktopAgentBridge = {
   /** Not archived sessions, pinned first; `includeArchived` adds archived ones. */
   sessionsList(options?: { includeArchived?: boolean }): Promise<AgentSessionSummary[]>;
@@ -109,6 +114,7 @@ export type DesktopAgentBridge = {
   workspacesDelete(workspaceId: string): Promise<void>;
   send(sessionId: string, text: string, context?: AgentSendContext | null): Promise<string>;
   streamPoll(sessionId: string, cursor: number): Promise<AgentStreamPage>;
+  readSessionAttachment?(sessionId: string, attachmentId: string): Promise<AgentSessionAttachmentData>;
   planApprove(planId: string, snapshot: unknown, outputDir?: string | null): Promise<void>;
   planReject(planId: string): Promise<void>;
   questionAnswer?(

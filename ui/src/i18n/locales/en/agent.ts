@@ -650,10 +650,11 @@ export const agent: Messages["agent"] = {
     usedPctLabel: "Used {pct}",
     avgCacheHitLabel: "Avg cache hit rate",
     autoCompactThresholdLabel: "{tokens} ({pct}%) auto-compact threshold",
-    remainingToCompact: "~{tokens} left before compaction",
+    remainingToCompact: "{tokens} left before compaction",
   },
   modelPicker: {
     authKindOfficial: "Official",
+    loginRequiredBadge: "Sign in required",
     syncOfficialOk: "Latest official models synced",
     syncOfficialFailed: "Failed to sync official models",
     modelMenuAria: "Models",

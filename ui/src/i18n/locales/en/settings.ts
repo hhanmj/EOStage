@@ -321,7 +321,7 @@ export const settings: Messages["settings"] = {
         description: "Complete GitHub Copilot device-code authorization in browser to obtain an access token automatically.",
       },
     },
-    officialSignInDesc: "Sign in with email to use EOStage hosted models (new accounts include 3,000 trial credits); custom API keys and local downloads work without signing in.",
+    officialSignInDesc: "Official models marked Free below work without signing in. Sign in with email to use paid official models, Credits, and balances (new accounts include 3,000 trial credits). Custom API keys and local downloads always work without signing in.",
     signInOfficial: "Sign in to EOStage",
     signedInDefaultTitle: "Signed in to EOStage Official",
     viewBalanceUsage: "Balance & usage",

@@ -643,10 +643,11 @@ export const agent: Messages["agent"] = {
     usedPctLabel: "使用率 {pct}",
     avgCacheHitLabel: "平均キャッシュ一致率",
     autoCompactThresholdLabel: "{tokens} ({pct}%) 自動圧縮しきい値",
-    remainingToCompact: "発動まで残り約 ~{tokens}",
+    remainingToCompact: "発動まで残り {tokens}",
   },
   modelPicker: {
     authKindOfficial: "公式",
+    loginRequiredBadge: "ログインが必要",
     syncOfficialOk: "最新の公式モデルを同期しました",
     syncOfficialFailed: "公式モデルの同期に失敗しました",
     modelMenuAria: "モデル",

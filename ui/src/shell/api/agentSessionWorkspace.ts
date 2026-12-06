@@ -553,6 +553,7 @@ export interface AgentSessionWorkspaceState {
   selectedSceneId?: string | null;
   batches?: AgentSessionBatchEntry[];
   activeBatchFilter?: "all" | string;
+  clearedEventSeq?: number | null;
 }
 
 export interface AgentSessionWorkspacePatch {
@@ -567,6 +568,7 @@ export interface AgentSessionWorkspacePatch {
   selectedSceneId?: string | null;
   batches?: AgentSessionBatchEntry[];
   activeBatchFilter?: "all" | string;
+  clearedEventSeq?: number | null;
 }
 
 const memoryWorkspaceBySession = new Map<string, AgentSessionWorkspaceState>();
@@ -673,6 +675,13 @@ function normalizeRemoteState(
       : rawResource === null
         ? null
         : (cached?.resourceId ?? null);
+  const rawClearedSeq = rec.cleared_event_seq ?? rec.clearedEventSeq;
+  const clearedEventSeq =
+    typeof rawClearedSeq === "number" && Number.isFinite(rawClearedSeq)
+      ? rawClearedSeq
+      : rawClearedSeq === null
+        ? null
+        : (cached?.clearedEventSeq ?? null);
 
   return {
     sessionId,
@@ -687,6 +696,7 @@ function normalizeRemoteState(
     selectedSceneId: cached?.selectedSceneId,
     batches: cached?.batches,
     activeBatchFilter: cached?.activeBatchFilter,
+    clearedEventSeq,
   };
 }
 
@@ -778,6 +788,8 @@ export async function setAgentSessionWorkspaceState(
     batches: patch.batches !== undefined ? patch.batches : prev.batches,
     activeBatchFilter:
       patch.activeBatchFilter !== undefined ? patch.activeBatchFilter : prev.activeBatchFilter,
+    clearedEventSeq:
+      patch.clearedEventSeq !== undefined ? patch.clearedEventSeq : prev.clearedEventSeq,
   };
   memoryWorkspaceBySession.set(sid, next);
 
@@ -796,13 +808,33 @@ export async function setAgentSessionWorkspaceState(
       ? buildWorkingAoiRequest(next.workingAoi, next.workingGeometry, next.aoiLabel)
       : null;
     const clearAoi = aoiChanged && !next.workingAoi && !next.workingGeometry;
-    await invokeTauri("agent_session_set_working_aoi", {
+    const remoteRes = await invokeTauri<Record<string, unknown>>("agent_session_set_working_aoi", {
       sessionId: sid,
       request: requestPayload,
       clear: clearAoi ? true : null,
-      activeBatchId: next.batchId,
-      activeResourceId: next.resourceId,
+      activeBatchId:
+        patch.batchId !== undefined ? (next.batchId === null ? "" : next.batchId) : null,
+      activeResourceId:
+        patch.resourceId !== undefined
+          ? next.resourceId === null
+            ? ""
+            : next.resourceId
+          : null,
     });
+    if (
+      remoteRes &&
+      typeof remoteRes === "object" &&
+      typeof remoteRes.cleared_event_seq === "number" &&
+      Number.isFinite(remoteRes.cleared_event_seq)
+    ) {
+      const latestCached = memoryWorkspaceBySession.get(sid) ?? next;
+      const syncedNext: AgentSessionWorkspaceState = {
+        ...latestCached,
+        clearedEventSeq: remoteRes.cleared_event_seq,
+      };
+      memoryWorkspaceBySession.set(sid, syncedNext);
+      return syncedNext;
+    }
   }
   return next;
 }
@@ -1147,10 +1179,14 @@ export interface DiscoveredEventBatch {
  * so reopening historical multi-dataset turns (e.g. 4 datasets in one prompt) restores all of them.
  */
 export function extractSessionBatchesFromEvents(
-  events: readonly AgentStreamEvent[]
+  events: readonly AgentStreamEvent[],
+  minEventSeq = 0
 ): DiscoveredEventBatch[] {
   const byBatchId = new Map<string, DiscoveredEventBatch>();
   for (const ev of events) {
+    if (minEventSeq > 0 && typeof ev.seq === "number" && ev.seq <= minEventSeq) {
+      continue;
+    }
     const p = (ev.payload || {}) as Record<string, unknown>;
     if (ev.kind === "workspace_sync" && p.action === "search_updated") {
       const bid = typeof p.batch_id === "string" ? p.batch_id.trim() : "";

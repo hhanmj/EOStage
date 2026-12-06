@@ -321,7 +321,7 @@ export const settings: Messages["settings"] = {
         description: "ブラウザで GitHub Copilot デバイスコード認証を完了し専用トークンを取得します。",
       },
     },
-    officialSignInDesc: "メールログインで公式ホストモデルを利用可能（新規登録で 3,000 クレジット付与）。独自キーやローカルダウンロードは未ログインでも使えます。",
+    officialSignInDesc: "下に Free と表示された公式モデルは未ログインでも利用できます。メールログインすると有料公式モデル、クレジット、残高を使用できます（新規登録で 3,000 クレジット付与）。独自キーとローカルダウンロードは常に未ログインで利用できます。",
     signInOfficial: "EOStage にサインイン",
     signedInDefaultTitle: "EOStage 公式アカウントにサインイン済み",
     viewBalanceUsage: "残高と使用量",

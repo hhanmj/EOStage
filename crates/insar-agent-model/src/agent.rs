@@ -149,6 +149,19 @@ impl KeyedModel {
         self.memory = Some(memory);
         self
     }
+
+    /// Owned one-shot resend used by desktop session recovery, which must
+    /// retain its unauthorized-session handler on the resent request.
+    pub fn without_reasoning_switch_owned(&self) -> Option<Self> {
+        self.route.sends_reasoning_switch().then(|| Self {
+            client: self.client.clone(),
+            route: self.route.clone().with_reasoning_switch_unsupported(true),
+            key: Zeroizing::new(self.key.to_string()),
+            memory: None,
+            refused_in_run: AtomicBool::new(false),
+            cache_key_refused_in_run: AtomicBool::new(false),
+        })
+    }
 }
 
 impl Model for KeyedModel {

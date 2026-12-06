@@ -1140,7 +1140,7 @@ export function DesktopDownloadDrawer({
                                       type="button"
                                       data-testid="prep-install-runtime-btn"
                                       onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
-                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                                     >
                                       {t("shell.runtimeComponentPrompt.installBtn")}
                                     </button>
@@ -1150,7 +1150,7 @@ export function DesktopDownloadDrawer({
                                       type="button"
                                       data-testid="prep-configure-account-btn"
                                       onClick={() => onConfigureAccount(prep.actionAccountId ?? undefined)}
-                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                                     >
                                       {prep.actionLabel || t("accounts.loginCard.openSettings")}
                                     </button>
@@ -1339,7 +1339,7 @@ export function DesktopDownloadDrawer({
                   type="button"
                   disabled={fallbackLoading || fallbackUncertain || isStaleConfirmTask}
                   onClick={() => void handleFirstStepRetryFallback()}
-                  className="flex h-sp-control items-center gap-2 px-3 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-white enabled:hover:opacity-90 transition-opacity duration-fast ease-sp disabled:opacity-50"
+                  className="flex h-sp-control items-center gap-2 px-3 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-sp-accent-ink enabled:hover:opacity-90 transition-opacity duration-fast ease-sp disabled:opacity-50"
                 >
                   {fallbackLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>{RETRY_FALLBACK_DIALOG_TEXT.confirmText}</span>
@@ -1436,7 +1436,7 @@ export function DesktopDownloadDrawer({
                   type="button"
                   disabled={fallbackLoading || fallbackUncertain || isStaleConfirmTask}
                   onClick={() => void handleSecondStepConfirm()}
-                  className="flex h-sp-control items-center gap-2 px-3 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-white enabled:hover:opacity-90 transition-opacity duration-fast ease-sp disabled:opacity-50"
+                  className="flex h-sp-control items-center gap-2 px-3 rounded-sp-sm text-[13px] font-semibold bg-sp-accent-fill text-sp-accent-ink enabled:hover:opacity-90 transition-opacity duration-fast ease-sp disabled:opacity-50"
                 >
                   {fallbackLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>{t("downloads.fallback.confirmRebuild")}</span>
@@ -1690,7 +1690,7 @@ export function TaskCard({
                       type="button"
                       data-testid="task-install-runtime-btn"
                       onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
-                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                     >
                       {t("shell.runtimeComponentPrompt.installBtn")}
                     </button>
@@ -1700,7 +1700,7 @@ export function TaskCard({
                       type="button"
                       data-testid="task-configure-account-btn"
                       onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
-                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                      className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                     >
                       {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
                     </button>
@@ -2136,7 +2136,7 @@ export function TaskDetailView({
                         type="button"
                         data-testid="task-install-runtime-btn"
                         onClick={() => onInstallRuntimeComponents(missingRuntimeComponents, "failed_task")}
-                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                       >
                         {t("shell.runtimeComponentPrompt.installBtn")}
                       </button>
@@ -2146,7 +2146,7 @@ export function TaskDetailView({
                         type="button"
                         data-testid="task-configure-account-btn"
                         onClick={() => onConfigureAccount(accountAction.actionAccountId ?? undefined)}
-                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-white text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
+                        className="inline-flex h-sp-control items-center px-3 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-[13px] font-semibold hover:opacity-90 cursor-pointer transition-colors duration-fast ease-sp"
                       >
                         {accountAction.actionLabel || t("accounts.loginCard.openSettings")}
                       </button>
