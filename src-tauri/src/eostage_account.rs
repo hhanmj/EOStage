@@ -7,10 +7,11 @@
 //! `OFFICIAL_CHANNEL_ID` and never serialized back to WebView IPC responses.
 
 use base64::Engine as _;
+use insar_agent::session::HostError;
 use insar_agent_model::channels::{
     ChannelConfig, ChannelKeys, ChannelModel, ChannelStore, ReasoningLevel,
 };
-use insar_agent_model::ReasoningMode;
+use insar_agent_model::{ReasoningMode, Zeroizing};
 use insar_application_service::AgentApplication;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,51 @@ const LEGACY_OFFICIAL_CHANNEL_ID: &str = "eostage-plan";
 const DEFAULT_EOSTAGE_API_ORIGIN: &str = "https://api.eostage.org";
 const ACCOUNT_CACHE_FILENAME: &str = "eostage-account.json";
 const DEVICE_ID_FILENAME: &str = "device-id";
+pub(crate) const GUEST_TOKEN_REFRESH_SKEW_SECS: i64 = 30;
+
+#[derive(Debug, Clone)]
+pub(crate) struct GuestToken {
+    token: Zeroizing<String>,
+    expires_at: i64,
+}
+
+impl GuestToken {
+    pub(crate) fn new(token: impl Into<String>, expires_at: i64) -> Self {
+        Self {
+            token: Zeroizing::new(token.into()),
+            expires_at,
+        }
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        self.token.as_str()
+    }
+
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.expires_at
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GuestChallenge {
+    nonce: String,
+    #[serde(default = "default_guest_difficulty")]
+    difficulty: u32,
+    expires_at: i64,
+    sig: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuestTokenResponse {
+    guest_token: String,
+    expires_at: i64,
+    #[serde(default)]
+    free_models: Vec<String>,
+}
+
+fn default_guest_difficulty() -> u32 {
+    16
+}
 
 pub fn is_official_channel_id(channel_id: &str) -> bool {
     matches!(
@@ -264,6 +310,118 @@ pub fn device_hash_for_root(data_root: &Path) -> Result<String, String> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn solve_guest_pow(nonce: &str, difficulty: u32) -> Option<u64> {
+    if difficulty > 256 {
+        return None;
+    }
+    let whole_zero_bytes = (difficulty / 8) as usize;
+    let remaining_bits = (difficulty % 8) as u8;
+    for counter in 0_u64..2_000_000_u64 {
+        let digest = Sha256::digest(format!("{nonce}:{counter}").as_bytes());
+        if digest[..whole_zero_bytes].iter().all(|byte| *byte == 0)
+            && (remaining_bits == 0
+                || digest[whole_zero_bytes] & (0xff_u8 << (8 - remaining_bits)) == 0)
+        {
+            return Some(counter);
+        }
+    }
+    None
+}
+
+fn guest_token_error(status: u16, payload: &Value) -> HostError {
+    let code = payload
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            payload
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default();
+    match (status, code) {
+        (401, "login_required_for_paid_model") => HostError::LoginRequiredForPaidModel,
+        (429, "guest_rate_limited") => HostError::GuestRateLimited,
+        (503, "guest_free_disabled") => HostError::GuestFreeDisabled,
+        (503, "guest_free_unconfigured") => HostError::GuestFreeUnconfigured,
+        (429, _) => HostError::GuestRateLimited,
+        _ => HostError::ModelUnavailable,
+    }
+}
+
+fn guest_error_from_response(response: reqwest::blocking::Response) -> HostError {
+    let status = response.status().as_u16();
+    let payload = response.json::<Value>().unwrap_or(Value::Null);
+    guest_token_error(status, &payload)
+}
+
+pub(crate) fn acquire_guest_token_with(
+    data_root: &Path,
+    origin: &str,
+    client: &reqwest::blocking::Client,
+) -> Result<GuestToken, HostError> {
+    let origin = origin.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return Err(HostError::ModelUnavailable);
+    }
+    let challenge_url = format!("{origin}/eostage/v1/auth/challenge");
+    let response = client
+        .get(&challenge_url)
+        .send()
+        .map_err(|_| HostError::ModelUnavailable)?;
+    if !response.status().is_success() {
+        return Err(guest_error_from_response(response));
+    }
+    let challenge: GuestChallenge = response.json().map_err(|_| HostError::ModelUnavailable)?;
+    let nonce = challenge.nonce.trim();
+    let signature = challenge.sig.trim();
+    if nonce.is_empty() || signature.is_empty() || challenge.expires_at <= now_secs() {
+        return Err(HostError::ModelUnavailable);
+    }
+    let counter =
+        solve_guest_pow(nonce, challenge.difficulty).ok_or(HostError::ModelUnavailable)?;
+    let device_hash = device_hash_for_root(data_root).map_err(|_| HostError::ModelUnavailable)?;
+    let token_url = format!("{origin}/eostage/v1/guest/token");
+    let response = client
+        .post(&token_url)
+        .json(&serde_json::json!({
+            "device_hash": device_hash,
+            "nonce": nonce,
+            "expires_at": challenge.expires_at,
+            "sig": signature,
+            "difficulty": challenge.difficulty,
+            "counter": counter.to_string(),
+        }))
+        .send()
+        .map_err(|_| HostError::ModelUnavailable)?;
+    if !response.status().is_success() {
+        return Err(guest_error_from_response(response));
+    }
+    let payload: GuestTokenResponse = response.json().map_err(|_| HostError::ModelUnavailable)?;
+    let token = payload.guest_token.trim();
+    if !token.starts_with("eos_guest_") || token.len() <= "eos_guest_".len() {
+        return Err(HostError::ModelUnavailable);
+    }
+    let _free_models = payload.free_models;
+    Ok(GuestToken::new(token.to_owned(), payload.expires_at))
+}
+
+pub(crate) fn acquire_guest_token(
+    application: &AgentApplication,
+    data_root: &Path,
+) -> Result<GuestToken, HostError> {
+    let client = crate::oauth_login::build_http_client(application, Duration::from_secs(15))
+        .map_err(|_| HostError::ModelUnavailable)?;
+    acquire_guest_token_with(data_root, &api_origin(), &client)
+}
+
 fn cache_path(data_root: &Path) -> std::path::PathBuf {
     data_root.join("agent").join(ACCOUNT_CACHE_FILENAME)
 }
@@ -284,14 +442,30 @@ fn read_cached_account(data_root: &Path) -> Option<EOStageAccountStatus> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn clear_local_official_account_state_with(data_root: &Path, keys: &impl ChannelKeys) {
-    let store = ChannelStore::new(data_root.join("agent"));
-    let _ = store.delete(OFFICIAL_CHANNEL_ID, keys);
-    let _ = store.delete(LEGACY_OFFICIAL_CHANNEL_ID, keys);
+pub(crate) fn clear_local_official_account_state_with(data_root: &Path, keys: &impl ChannelKeys) {
+    // Account logout invalidates only the session credential and cached profile.
+    // The official channel metadata is public catalog state and must remain so
+    // logged-out guests can still see and select server-marked free models.
+    let _ = keys.delete_key(OFFICIAL_CHANNEL_ID);
+    let _ = keys.delete_key(LEGACY_OFFICIAL_CHANNEL_ID);
     let _ = std::fs::remove_file(cache_path(data_root));
+
+    let store = ChannelStore::new(data_root.join("agent"));
+    if let Ok(Some(mut channel)) = store.saved(OFFICIAL_CHANNEL_ID) {
+        if let Some(free_model) = channel
+            .models
+            .iter()
+            .find(|model| model.is_free == Some(true))
+        {
+            if channel.model != free_model.id {
+                channel.model = free_model.id.clone();
+                let _ = store.save(channel, None, keys);
+            }
+        }
+    }
 }
 
-fn clear_local_official_account_state(data_root: &Path) {
+pub(crate) fn clear_local_official_account_state(data_root: &Path) {
     clear_local_official_account_state_with(data_root, &DesktopKeys);
 }
 
@@ -547,12 +721,23 @@ fn upsert_official_channel_with_keys(
         .map(|c| merge_official_models(&c.models, remote_models))
         .unwrap_or_else(|| merge_official_models(&[], remote_models));
 
-    let default_model = existing
+    let existing_model = existing
         .as_ref()
         .map(|c| c.model.trim().to_owned())
-        .filter(|m| !m.is_empty() && merged_models.iter().any(|x| x.id == *m))
-        .or_else(|| merged_models.first().map(|m| m.id.clone()))
-        .unwrap_or_else(|| "glm-5.3-flash".to_owned());
+        .filter(|m| !m.is_empty() && merged_models.iter().any(|x| x.id == *m));
+    let default_model = if new_session_token.is_none() {
+        merged_models
+            .iter()
+            .find(|model| model.is_free == Some(true))
+            .map(|model| model.id.clone())
+            .or(existing_model)
+            .or_else(|| merged_models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+    } else {
+        existing_model
+            .or_else(|| merged_models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+    };
 
     let channel = ChannelConfig {
         id: OFFICIAL_CHANNEL_ID.to_owned(),
@@ -943,14 +1128,13 @@ where
     K: ChannelKeys,
     F: FnOnce() -> Result<Vec<AgentChannelView>, String>,
 {
-    let token = session_token
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "请先登录 EOStage 账号".to_owned())?;
+    let token = session_token.map(str::trim).filter(|s| !s.is_empty());
     let url = format!("{}/eostage/v1/models", origin.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
-        .bearer_auth(token)
+    let mut request = client.get(&url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
         .send()
         .map_err(|e| format!("拉取官方模型目录失败: {e}"))?;
     let status = resp.status().as_u16();
@@ -973,7 +1157,7 @@ where
         .and_then(Value::as_array)
         .cloned()
         .ok_or_else(|| "官方模型目录格式异常".to_owned())?;
-    upsert_official_channel_with_keys(data_root, &remote_models, None, keys)?;
+    upsert_official_channel_with_keys(data_root, &remote_models, token, keys)?;
     refresh_views()
 }
 
@@ -984,11 +1168,11 @@ pub fn sync_official_models(
     let data_root = application
         .data_root()
         .ok_or_else(|| "应用数据目录不可用".to_owned())?;
-    let token = require_bearer_token()?;
+    let token = read_session_token().ok().flatten();
     let client = crate::oauth_login::build_http_client(application, Duration::from_secs(15))?;
     sync_official_models_with(
         &data_root,
-        Some(&token),
+        token.as_deref(),
         &api_origin(),
         &client,
         &DesktopKeys,
@@ -1225,6 +1409,7 @@ pub fn usage_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn device_hash_is_anonymous_and_stable_across_calls() {
@@ -1373,8 +1558,32 @@ mod tests {
         }
     }
 
+    fn spawn_http_once(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>, Arc<Mutex<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&request);
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                if let Ok(len) = stream.read(&mut buf) {
+                    *captured.lock().unwrap() = String::from_utf8_lossy(&buf[..len]).into_owned();
+                }
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle, request)
+    }
+
     #[test]
-    fn sync_official_models_requires_session_and_checks_http_status() {
+    fn logged_out_model_sync_is_public_and_preserves_channel_on_401() {
         let tmp = std::env::temp_dir().join(format!(
             "eostage-sync-models-{}-{}",
             std::process::id(),
@@ -1388,19 +1597,29 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Logged-out call fails before touching network or ChannelStore
-        let err =
-            sync_official_models_with(&tmp, None, "http://127.0.0.1:9", &client, &keys, || {
-                Ok(vec![])
-            })
-            .unwrap_err();
-        assert!(err.contains("登录"), "unexpected error: {err}");
-        assert!(ChannelStore::new(tmp.join("agent"))
-            .saved(OFFICIAL_CHANNEL_ID)
-            .unwrap()
-            .is_none());
+        let (origin, handle, request) = spawn_http_once(
+            "200 OK",
+            r#"{"ok":true,"models":[{"id":"paid-model","is_free":false},{"id":"free-model","is_free":true}]}"#,
+        );
+        let views =
+            sync_official_models_with(&tmp, None, &origin, &client, &keys, || Ok(vec![])).unwrap();
+        handle.join().unwrap();
+        assert!(views.is_empty());
+        let raw_request = request.lock().unwrap();
+        assert!(raw_request.starts_with("GET /eostage/v1/models "));
+        assert!(!raw_request.to_ascii_lowercase().contains("authorization:"));
+        drop(raw_request);
 
-        // Seed cached account + official channel for HTTP 500 & 401 checks
+        let store = ChannelStore::new(tmp.join("agent"));
+        let saved = store.saved(OFFICIAL_CHANNEL_ID).unwrap().unwrap();
+        assert_eq!(saved.model, "free-model");
+        assert_eq!(saved.models[0].id, "paid-model");
+        assert_eq!(saved.models[0].is_free, Some(false));
+        assert_eq!(saved.models[1].id, "free-model");
+        assert_eq!(saved.models[1].is_free, Some(true));
+        assert!(!keys.has_key(OFFICIAL_CHANNEL_ID).unwrap());
+
+        // Seed cached account + official session for the HTTP 401 check
         upsert_official_channel_with_keys(
             &tmp,
             &[serde_json::json!({"id": "glm-5.3-flash"})],
@@ -1416,25 +1635,8 @@ mod tests {
             },
         );
 
-        let spawn_once = |status_line: &'static str, body: &'static str| {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = std::thread::spawn(move || {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
-                    let resp = format!(
-                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-            });
-            (format!("http://127.0.0.1:{port}"), handle)
-        };
-
-        // 2. HTTP 500 fails cleanly without deleting existing channel
-        let (origin_500, h500) = spawn_once(
+        // HTTP 500 fails cleanly without deleting existing channel.
+        let (origin_500, h500, _) = spawn_http_once(
             "500 Internal Server Error",
             r#"{"ok":false,"message":"server busy"}"#,
         );
@@ -1454,9 +1656,9 @@ mod tests {
             .unwrap()
             .is_some());
 
-        // 3. HTTP 401 clears local official channel & cache
-        let (origin_401, h401) =
-            spawn_once("401 Unauthorized", r#"{"ok":false,"message":"expired"}"#);
+        // HTTP 401 clears the session and profile but keeps public metadata.
+        let (origin_401, h401, _) =
+            spawn_http_once("401 Unauthorized", r#"{"ok":false,"message":"expired"}"#);
         let err_401 = sync_official_models_with(
             &tmp,
             Some("eos_sess_test"),
@@ -1468,12 +1670,177 @@ mod tests {
         .unwrap_err();
         let _ = h401.join();
         assert!(err_401.contains("失效"));
-        assert!(ChannelStore::new(tmp.join("agent"))
-            .saved(OFFICIAL_CHANNEL_ID)
-            .unwrap()
-            .is_none());
+        assert!(!keys.has_key(OFFICIAL_CHANNEL_ID).unwrap());
+        assert!(store.saved(OFFICIAL_CHANNEL_ID).unwrap().is_some());
+        assert_eq!(
+            store.default_id().unwrap().as_deref(),
+            Some(OFFICIAL_CHANNEL_ID)
+        );
         assert!(!cache_path(&tmp).exists());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn logout_clears_session_and_profile_but_keeps_public_channel_metadata() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-logout-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let keys = MockKeys::default();
+        upsert_official_channel_with_keys(
+            &tmp,
+            &[
+                serde_json::json!({"id": "free-model", "is_free": true}),
+                serde_json::json!({"id": "paid-model", "is_free": false}),
+            ],
+            Some("eos_sess_test"),
+            &keys,
+        )
+        .unwrap();
+        write_cached_account(
+            &tmp,
+            &EOStageAccountStatus {
+                logged_in: true,
+                email: Some("guest@example.invalid".into()),
+                ..Default::default()
+            },
+        );
+        let before = ChannelStore::new(tmp.join("agent"))
+            .saved(OFFICIAL_CHANNEL_ID)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.model, "free-model");
+
+        let mut signed_in_with_paid_default = before.clone();
+        signed_in_with_paid_default.model = "paid-model".to_owned();
+        ChannelStore::new(tmp.join("agent"))
+            .save(signed_in_with_paid_default, None, &keys)
+            .unwrap();
+
+        clear_local_official_account_state_with(&tmp, &keys);
+
+        let store = ChannelStore::new(tmp.join("agent"));
+        let after = store.saved(OFFICIAL_CHANNEL_ID).unwrap().unwrap();
+        assert_eq!(after.models, before.models);
+        assert_eq!(after.model, "free-model");
+        assert_eq!(
+            store.default_id().unwrap().as_deref(),
+            Some(OFFICIAL_CHANNEL_ID)
+        );
+        assert!(!keys.has_key(OFFICIAL_CHANNEL_ID).unwrap());
+        assert!(!cache_path(&tmp).exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn guest_pow_solver_checks_leading_zero_bits() {
+        assert_eq!(solve_guest_pow("nonce", 0), Some(0));
+        let counter = solve_guest_pow("nonce", 8).expect("8-bit proof");
+        let digest = Sha256::digest(format!("nonce:{counter}").as_bytes());
+        assert_eq!(digest[0], 0);
+        assert!(solve_guest_pow("nonce", 257).is_none());
+    }
+
+    #[test]
+    fn guest_token_acquisition_uses_challenge_then_signed_pow_request() {
+        use std::io::{Read, Write};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eostage-guest-token-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let expires_at = now_secs() + 300;
+        let handle = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let (status, body) = if index == 0 {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"ok":true,"nonce":"guest-nonce","difficulty":8,"expires_at":{expires_at},"sig":"signed-challenge"}}"#
+                        ),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"ok":true,"guest_token":"eos_guest_test","expires_at":{expires_at},"free_models":["free-model"]}}"#
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let token =
+            acquire_guest_token_with(&tmp, &format!("http://127.0.0.1:{port}"), &client).unwrap();
+        handle.join().unwrap();
+        assert_eq!(token.token(), "eos_guest_test");
+        assert_eq!(token.expires_at(), expires_at);
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("GET /eostage/v1/auth/challenge "));
+        assert!(requests[1].starts_with("POST /eostage/v1/guest/token "));
+        let body = requests[1].split_once("\r\n\r\n").unwrap().1;
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["nonce"], "guest-nonce");
+        assert_eq!(payload["expires_at"], expires_at);
+        assert_eq!(payload["sig"], "signed-challenge");
+        assert_eq!(payload["difficulty"], 8);
+        assert_eq!(payload["device_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(
+            payload["counter"],
+            solve_guest_pow("guest-nonce", 8).unwrap().to_string()
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

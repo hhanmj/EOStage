@@ -2112,6 +2112,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   // 11. 临时状态提示与错误
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionErrorNeedsSignIn, setActionErrorNeedsSignIn] = useState(false);
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
 
   // 刷新渠道就绪状态
@@ -3425,6 +3426,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const agent = bridge.agent;
 
     setActionError(null);
+    setActionErrorNeedsSignIn(false);
     let targetSessionId = options?.targetSessionOverride ?? activeSessionId;
 
     try {
@@ -3577,6 +3579,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setActiveRunId(null);
       }
     } catch (err: any) {
+      const code = typeof err?.code === "string" ? err.code : "";
+      setActionErrorNeedsSignIn(
+        code === "login_required_for_paid_model" || code === "guest_rate_limited"
+      );
       setActionError(explainActionError(err, t("agent.workbench.sendFailed")));
     }
   };
@@ -4807,17 +4813,34 @@ function saveStoredSessionDraft(key: string, value: string): void {
           </div>
         )}
         {actionError && (
-          <div className="flex items-center justify-between px-3 py-1.5 bg-sp-danger-bg border-b border-sp-line text-xs text-sp-danger-text z-30 shrink-0">
-            <span>{actionError}</span>
-            <button
-              type="button"
-              aria-label={t("agent.workbench.closeError")}
-              title={t("agent.workbench.closeError")}
-              onClick={() => setActionError(null)}
-              className="p-1 hover:opacity-75 cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+          <div className="flex items-center justify-between gap-3 px-3 py-1.5 bg-sp-danger-bg border-b border-sp-line text-xs text-sp-danger-text z-30 shrink-0">
+            <span className="min-w-0">{actionError}</span>
+            <div className="flex shrink-0 items-center gap-2">
+              {actionErrorNeedsSignIn && (
+                <button
+                  type="button"
+                  data-testid="agent-action-error-sign-in"
+                  onClick={() => {
+                    window.dispatchEvent(new window.CustomEvent("eostage:open-eostage-login"));
+                  }}
+                  className="whitespace-nowrap font-medium hover:underline cursor-pointer"
+                >
+                  {t("settings.channels.signInOfficial")}
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label={t("agent.workbench.closeError")}
+                title={t("agent.workbench.closeError")}
+                onClick={() => {
+                  setActionError(null);
+                  setActionErrorNeedsSignIn(false);
+                }}
+                className="p-1 hover:opacity-75 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -5582,6 +5605,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 onOpenModelSettings={
                                   onOpenSettings ? () => onOpenSettings("models") : undefined
                                 }
+                                onSignIn={() =>
+                                  window.dispatchEvent(new window.CustomEvent("eostage:open-eostage-login"))
+                                }
                                 activeDownloadCount={activeDownloadCount}
                                 onOpenTaskPanel={() => setPanelTab("task")}
                               />
@@ -5810,6 +5836,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             onRetry={(rid) => handleRetryTurn(rid)}
                             onOpenModelSettings={
                               onOpenSettings ? () => onOpenSettings("models") : undefined
+                            }
+                            onSignIn={() =>
+                              window.dispatchEvent(new window.CustomEvent("eostage:open-eostage-login"))
                             }
                             activeDownloadCount={activeDownloadCount}
                             onOpenTaskPanel={() => setPanelTab("task")}

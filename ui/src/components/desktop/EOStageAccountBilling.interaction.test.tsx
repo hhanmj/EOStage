@@ -651,17 +651,69 @@ test("8. AgentModelPicker shows sync button only for official channel, syncs mod
   }
 });
 
-test("9. DesktopWorkbench startup auto-sync & sidebar refresh strictly gate on logged_in and refresh=true (PRIV-REG-001)", () => {
+test("9. DesktopWorkbench startup and sidebar refresh share retryable public catalog sync", () => {
   const wbPath = fileURLToPath(new URL("./DesktopWorkbench.tsx", import.meta.url));
   const src = readFileSync(wbPath, "utf8");
-  assert.ok(src.includes("officialModelsAutoSyncedRef"), "Missing single-flight startup sync ref");
-  assert.ok(src.includes("if (!st.logged_in)"), "Missing logged-out gate before auto-sync");
+  assert.ok(src.includes("useOfficialCatalogAutoSync"), "Missing shared startup/sidebar catalog sync");
   assert.ok(
-    src.includes("else if (refresh && !officialModelsAutoSyncedRef.current)"),
-    "Startup auto-sync must gate on refresh === true so cached cold read does not sync twice"
+    src.includes("syncOfficialModels") && src.includes("refreshingAccountRef"),
+    "Sidebar account refresh must use the same public official model sync"
   );
-  assert.ok(
-    src.includes("eostageAccountSyncModels") && src.includes("refreshingAccountRef"),
-    "Sidebar account refresh must deduplicate and also sync official models when logged in"
-  );
+});
+
+test("10. absent official settings channel exposes public sync and populates free models without login", async () => {
+  const loggedOut = {
+    ...LOGGED_IN_ACCOUNT,
+    logged_in: false,
+    email: null,
+    display_name: null,
+    status: "logged_out",
+  };
+  const freeOfficial: AgentChannelView = {
+    ...OFFICIAL_CHANNEL,
+    model: "free-model",
+    key_ready: false,
+    is_default: true,
+    models: [
+      {
+        id: "free-model",
+        input_types: ["text"],
+        reasoning_levels: [],
+        is_free: true,
+      },
+    ],
+  };
+  let channels: AgentChannelView[] = [];
+  let syncRequests = 0;
+  let loginRequests = 0;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      channelsGet: async () => channels,
+    } as DesktopAgentBridge,
+  });
+  __setEOStageAccountTestAdapter({
+    status: async () => ({ ...loggedOut }),
+    loginStart: async () => {
+      loginRequests += 1;
+      throw new Error("public catalog sync must not require login");
+    },
+    syncModels: async () => {
+      syncRequests += 1;
+      channels = [freeOfficial];
+      return channels;
+    },
+  });
+
+  const view = render(<ModelChannelsSettingsTab />);
+  fireEvent.click(await waitFor(() => view.getByTestId("official-provider-eostage-official")));
+  const syncButton = await waitFor(() => view.getByTestId("official-panel-sync-btn"));
+  assert.equal((syncButton as HTMLButtonElement).disabled, false);
+  fireEvent.click(syncButton);
+  await waitFor(() => assert.equal(syncRequests, 1));
+  await waitFor(() => assert.ok(view.getByTestId("official-account-summary-bar")));
+  assert.equal(view.getByTestId("model-free-badge-0").textContent, "Free");
+  assert.equal(loginRequests, 0);
 });

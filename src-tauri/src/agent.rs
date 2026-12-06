@@ -14,14 +14,15 @@ use insar_agent::{
     },
 };
 use insar_agent_model::{
-    agent::KeyedModel,
+    agent::{KeyedModel, Model},
     block_on,
     channels::{
         is_reserved_channel_id, ChannelConfig, ChannelError, ChannelKeys, ChannelMemory,
         ChannelModel, ChannelStore,
     },
     transport::{ModelClient, ModelProxy},
-    CancellationToken, Message, ModelError, Protocol, ReasoningMode, ToolDescription, Zeroizing,
+    CancellationToken, Completion, Message, ModelError, ModelEvent, Protocol, ReasoningMode,
+    ToolDescription, Zeroizing,
 };
 use insar_application_service::{
     AgentApplication, NisarConfirmSubsetBatchItemV2, NisarConfirmSubsetBatchTaskV2Request,
@@ -4454,6 +4455,7 @@ impl AgentHostState {
                 root,
                 application: self.application.clone(),
                 client_cache: std::sync::Mutex::new(None),
+                guest_token: std::sync::Mutex::new(None),
             },
         )
         .map_err(agent_error)?;
@@ -5372,12 +5374,74 @@ fn model_client(
     ModelClient::with_proxy(timeout, proxy)
 }
 
+/// Keeps official public catalog state while dropping a session the server
+/// rejected. The next open then takes the ordinary logged-out guest path.
+struct OfficialSessionModel {
+    model: KeyedModel,
+    clear_session: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Model for OfficialSessionModel {
+    fn complete<'a>(
+        &'a self,
+        messages: &'a [Message],
+        tools: &'a [ToolDescription],
+        cancel: &'a CancellationToken,
+        emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Completion, ModelError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let outcome = self.model.complete(messages, tools, cancel, emit).await;
+            if outcome
+                .as_ref()
+                .is_err_and(|error| error.status == Some(401))
+            {
+                (self.clear_session)();
+            }
+            outcome
+        })
+    }
+
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDescription],
+    ) -> Option<Result<serde_json::Value, ModelError>> {
+        self.model.request_body(messages, tools)
+    }
+
+    fn without_reasoning_switch(&self) -> Option<Box<dyn Model + Send + '_>> {
+        self.model.without_reasoning_switch_owned().map(|model| {
+            Box::new(Self {
+                model,
+                clear_session: Arc::clone(&self.clear_session),
+            }) as Box<dyn Model + Send>
+        })
+    }
+
+    fn reasoning_switch_unsupported(&self) -> bool {
+        self.model.reasoning_switch_unsupported()
+    }
+
+    fn remember_reasoning_switch_unsupported(&self) {
+        self.model.remember_reasoning_switch_unsupported();
+    }
+
+    fn remember_prompt_cache_key_refused(&self) {
+        self.model.remember_prompt_cache_key_refused();
+    }
+}
+
 pub struct DesktopModels {
     root: PathBuf,
     application: AgentApplication,
     /// Warm HTTP client pool keyed by (proxy_mode, proxy_url, timeout_secs)
     /// so repeated Agent turns reuse TCP/TLS connections and minimize TTFT.
     client_cache: std::sync::Mutex<Option<(String, String, u64, ModelClient)>>,
+    /// Guest bearer tokens never touch the keyring or channel metadata. They
+    /// are scoped to this desktop model source and refreshed near expiry.
+    guest_token: std::sync::Mutex<Option<crate::eostage_account::GuestToken>>,
 }
 fn session_prompt_cache_key(session_id: &str) -> String {
     use sha2::Digest as _;
@@ -5409,15 +5473,65 @@ impl DesktopModels {
         selection: Option<&ModelSelection>,
         _prefer_reasoning_off: bool,
     ) -> Result<OpenedModel, HostError> {
+        let recovery_root = self.root.clone();
+        self.open_internal_with_auth(
+            session_id,
+            selection,
+            |channel_id| {
+                Ok(
+                    insar_download::with_desktop_agent_model_key(channel_id, |key| {
+                        Zeroizing::new(key.to_owned())
+                    })
+                    .map_err(|_| HostError::ModelUnavailable)?
+                    .filter(|token| !token.trim().is_empty()),
+                )
+            },
+            || crate::eostage_account::acquire_guest_token(&self.application, &self.root),
+            Arc::new(move || {
+                crate::eostage_account::clear_local_official_account_state(&recovery_root)
+            }),
+        )
+    }
+
+    fn open_internal_with_auth<G>(
+        &self,
+        session_id: Option<&str>,
+        selection: Option<&ModelSelection>,
+        mut load_session_token: impl FnMut(&str) -> Result<Option<Zeroizing<String>>, HostError>,
+        mut acquire_guest_token: G,
+        clear_official_session: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<OpenedModel, HostError>
+    where
+        G: FnMut() -> Result<crate::eostage_account::GuestToken, HostError>,
+    {
         let store = ChannelStore::new(self.root.join("agent"));
         let disabled = load_disabled_items_at(&self.root);
-        let load_channel_key = |channel_id: &str| -> Result<Option<Zeroizing<String>>, HostError> {
-            insar_download::with_desktop_agent_model_key(channel_id, |key| {
-                Zeroizing::new(key.to_owned())
-            })
-            .map_err(|_| HostError::ModelUnavailable)
+        let mut pick_enabled_model = |ch: &ChannelConfig| -> Result<(String, bool), HostError> {
+            let has_session = load_session_token(&ch.id)?.is_some();
+            if crate::eostage_account::is_official_channel_id(&ch.id) && !has_session {
+                return ch
+                    .effective_models()
+                    .into_iter()
+                    .find(|model| {
+                        model.is_free == Some(true)
+                            && !model.id.trim().is_empty()
+                            && !disabled.is_model_disabled(&ch.id, &model.id)
+                    })
+                    .map(|model| (model.id, true))
+                    .ok_or(HostError::LoginRequiredForPaidModel);
+            }
+            if !ch.model.trim().is_empty() && !disabled.is_model_disabled(&ch.id, &ch.model) {
+                return Ok((ch.model.clone(), has_session));
+            }
+            ch.effective_models()
+                .into_iter()
+                .find(|model| {
+                    !model.id.trim().is_empty() && !disabled.is_model_disabled(&ch.id, &model.id)
+                })
+                .map(|model| (model.id, has_session))
+                .ok_or(HostError::ModelUnavailable)
         };
-        let (channel, auto_model_id, raw_key) = match selection {
+        let (channel, auto_model_id) = match selection {
             Some(selection) => {
                 if disabled.is_provider_disabled(&selection.channel_id)
                     || disabled.is_model_disabled(&selection.channel_id, &selection.model_id)
@@ -5428,26 +5542,14 @@ impl DesktopModels {
                     .saved(&selection.channel_id)
                     .map_err(|_| HostError::ModelUnavailable)?
                     .ok_or(HostError::ModelUnavailable)?;
-                let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
-                (ch, None, key)
+                (ch, None)
             }
             None => {
                 let default_id = store
                     .default_id()
                     .map_err(|_| HostError::ModelUnavailable)?;
-                let pick_enabled_model = |ch: &ChannelConfig| -> Option<String> {
-                    if !ch.model.trim().is_empty() && !disabled.is_model_disabled(&ch.id, &ch.model)
-                    {
-                        return Some(ch.model.clone());
-                    }
-                    ch.effective_models()
-                        .into_iter()
-                        .find(|m| {
-                            !m.id.trim().is_empty() && !disabled.is_model_disabled(&ch.id, &m.id)
-                        })
-                        .map(|m| m.id)
-                };
-                if let Some(ref def_id) = default_id {
+                let mut default_error = HostError::ModelUnavailable;
+                let selected = if let Some(ref def_id) = default_id {
                     if disabled.is_provider_disabled(def_id) {
                         return Err(HostError::ModelUnavailable);
                     }
@@ -5455,20 +5557,41 @@ impl DesktopModels {
                         .saved(def_id)
                         .map_err(|_| HostError::ModelUnavailable)?
                         .ok_or(HostError::ModelUnavailable)?;
-                    let model_id = pick_enabled_model(&ch).ok_or(HostError::ModelUnavailable)?;
-                    let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
-                    (ch, Some(model_id), key)
+                    match pick_enabled_model(&ch) {
+                        Ok((model_id, can_open)) => {
+                            if can_open {
+                                Some((ch, Some(model_id)))
+                            } else {
+                                None
+                            }
+                        }
+                        Err(error) => {
+                            default_error = error;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(selected) = selected {
+                    selected
                 } else {
                     let ready_list = store
                         .list(&DesktopKeys)
                         .map_err(|_| HostError::ModelUnavailable)?;
                     let (ch, model_id) = ready_list
                         .into_iter()
-                        .filter(|(ch, ready)| *ready && !disabled.is_provider_disabled(&ch.id))
-                        .find_map(|(ch, _)| pick_enabled_model(&ch).map(|mid| (ch, mid)))
-                        .ok_or(HostError::ModelUnavailable)?;
-                    let key = load_channel_key(&ch.id)?.ok_or(HostError::ModelUnavailable)?;
-                    (ch, Some(model_id), key)
+                        .filter(|(ch, ready)| {
+                            (*ready || crate::eostage_account::is_official_channel_id(&ch.id))
+                                && !disabled.is_provider_disabled(&ch.id)
+                        })
+                        .find_map(|(ch, _)| {
+                            pick_enabled_model(&ch)
+                                .ok()
+                                .map(|(model_id, _)| (ch, model_id))
+                        })
+                        .ok_or(default_error)?;
+                    (ch, Some(model_id))
                 }
             }
         };
@@ -5483,6 +5606,40 @@ impl DesktopModels {
             }
         };
         let route = route.map_err(|_| HostError::ModelUnavailable)?;
+        let channel_id = channel.id.clone();
+        let session_token = load_session_token(&channel.id)?;
+        let has_session = session_token.is_some();
+        let raw_key = if crate::eostage_account::is_official_channel_id(&channel.id) && !has_session
+        {
+            let selected_model = channel
+                .effective_models()
+                .into_iter()
+                .find(|model| model.id == model_id)
+                .ok_or(HostError::ModelUnavailable)?;
+            if selected_model.is_free != Some(true) {
+                return Err(HostError::LoginRequiredForPaidModel);
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            let mut cached = self
+                .guest_token
+                .lock()
+                .map_err(|_| HostError::ModelUnavailable)?;
+            if let Some(token) = cached.as_ref().filter(|token| {
+                token.expires_at() > now + crate::eostage_account::GUEST_TOKEN_REFRESH_SKEW_SECS
+            }) {
+                Zeroizing::new(token.token().to_owned())
+            } else {
+                let token = acquire_guest_token()?;
+                let raw = Zeroizing::new(token.token().to_owned());
+                *cached = Some(token);
+                raw
+            }
+        } else {
+            session_token.ok_or(HostError::ModelUnavailable)?
+        };
         let (key, route) = crate::oauth_login::resolve_runtime_secret_and_route(
             &self.application,
             &channel.id,
@@ -5511,8 +5668,17 @@ impl DesktopModels {
         if model_id == channel.model {
             model = model.remembering(ChannelMemory::new(store, channel));
         }
+        let model: Box<dyn insar_agent_model::agent::Model + Send> =
+            if crate::eostage_account::is_official_channel_id(&channel_id) && has_session {
+                Box::new(OfficialSessionModel {
+                    model,
+                    clear_session: clear_official_session,
+                })
+            } else {
+                Box::new(model)
+            };
         Ok(OpenedModel {
-            model: Box::new(model),
+            model,
             route: route_name,
         })
     }
@@ -5650,6 +5816,8 @@ impl AgentChannelTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::net::TcpListener;
 
     #[test]
     fn local_raster_projection_keeps_metadata_and_removes_paths() {
@@ -5742,6 +5910,447 @@ mod tests {
         fn delete_key(&self, _: &str) -> Result<bool, ChannelError> {
             Ok(false)
         }
+    }
+
+    fn test_desktop_models(root: &Path) -> DesktopModels {
+        let application = AgentApplication(Arc::new(
+            insar_application_service::ApplicationService::new(
+                insar_application_service::ApplicationServiceConfig::store(
+                    root.join("fixture.sqlite"),
+                ),
+            ),
+        ));
+        DesktopModels {
+            root: root.to_path_buf(),
+            application,
+            client_cache: std::sync::Mutex::new(None),
+            guest_token: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn seed_official_channel(root: &Path, base_url: String, default_model: &str) {
+        let store = ChannelStore::new(root.join("agent"));
+        store
+            .save(
+                ChannelConfig {
+                    id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+                    display_name: None,
+                    protocol: "chat_completions".into(),
+                    base_url,
+                    model: default_model.into(),
+                    reasoning_mode: ReasoningMode::ProviderDefault,
+                    reasoning_switch_unsupported: false,
+                    models: vec![
+                        ChannelModel {
+                            id: "paid-model".into(),
+                            is_free: Some(false),
+                            input_types: vec!["text".into()],
+                            ..ChannelModel::default()
+                        },
+                        ChannelModel {
+                            id: "free-model".into(),
+                            is_free: Some(true),
+                            input_types: vec!["text".into()],
+                            ..ChannelModel::default()
+                        },
+                    ],
+                },
+                None,
+                &NoKeys,
+            )
+            .unwrap();
+        store
+            .set_default(crate::eostage_account::OFFICIAL_CHANNEL_ID)
+            .unwrap();
+    }
+
+    #[test]
+    fn logged_out_free_model_auto_picks_guest_model_and_reuses_pow_token() {
+        use insar_agent_model::Message;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-open-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let request = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let len = stream.read(&mut chunk).unwrap();
+                assert!(len > 0);
+                raw.extend_from_slice(&chunk[..len]);
+                if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&raw[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_length {
+                let len = stream.read(&mut chunk).unwrap();
+                assert!(len > 0);
+                raw.extend_from_slice(&chunk[..len]);
+            }
+            *request.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+            let frame =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frame}",
+                frame.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        seed_official_channel(&root, format!("http://127.0.0.1:{port}/v1"), "paid-model");
+        let models = test_desktop_models(&root);
+        let mint_count = std::cell::Cell::new(0);
+        let open = || {
+            models.open_internal_with_auth(
+                None,
+                None,
+                |_| Ok(None),
+                || {
+                    mint_count.set(mint_count.get() + 1);
+                    let expires_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64
+                        + 3600;
+                    Ok(crate::eostage_account::GuestToken::new(
+                        "eos_guest_test",
+                        expires_at,
+                    ))
+                },
+                Arc::new(|| {}),
+            )
+        };
+        let initial = open().unwrap();
+        assert_eq!(initial.route, "chat_completions/free-model");
+        let _cached = open().unwrap();
+        assert_eq!(mint_count.get(), 1, "valid guest token must be cached");
+        *models.guest_token.lock().unwrap() = Some(crate::eostage_account::GuestToken::new(
+            "eos_guest_stale",
+            0,
+        ));
+        let opened = open().unwrap();
+        assert_eq!(mint_count.get(), 2, "expired guest token must be refreshed");
+        let completion = block_on(opened.model.complete(
+            &[Message {
+                role: "user".into(),
+                content: "hello".into(),
+            }],
+            &[],
+            &CancellationToken::new(),
+            &mut |_| {},
+        ))
+        .unwrap();
+        assert_eq!(completion.text, "pong");
+        server.join().unwrap();
+        let request = captured.lock().unwrap();
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer eos_guest_test"));
+        assert!(request.contains("\"model\":\"free-model\""));
+        drop(request);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[derive(Clone, Default)]
+    struct SessionKeys(Arc<Mutex<HashMap<String, String>>>);
+    impl ChannelKeys for SessionKeys {
+        fn save_key(&self, channel_id: &str, key: &str) -> Result<(), ChannelError> {
+            self.0.lock().unwrap().insert(channel_id.into(), key.into());
+            Ok(())
+        }
+        fn has_key(&self, channel_id: &str) -> Result<bool, ChannelError> {
+            Ok(self.0.lock().unwrap().contains_key(channel_id))
+        }
+        fn delete_key(&self, channel_id: &str) -> Result<bool, ChannelError> {
+            Ok(self.0.lock().unwrap().remove(channel_id).is_some())
+        }
+    }
+
+    #[test]
+    fn expired_official_session_401_clears_session_then_next_request_uses_guest_token() {
+        use insar_agent_model::Message;
+        use std::io::{Read, Write};
+
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-expired-official-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let server = std::thread::spawn(move || {
+            for attempt in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                    if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        break position + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&raw[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let len = stream.read(&mut chunk).unwrap();
+                    assert!(len > 0);
+                    raw.extend_from_slice(&chunk[..len]);
+                }
+                captured
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let (status, content_type, body) = match attempt {
+                    0 => (
+                        "401 Unauthorized",
+                        "application/json",
+                        r#"{"ok":false}"#.to_owned(),
+                    ),
+                    1 => {
+                        let expires_at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                            + 300;
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "nonce": "recovery-nonce",
+                                "difficulty": 0,
+                                "expires_at": expires_at,
+                                "sig": "signed-pow-challenge",
+                            })
+                            .to_string(),
+                        )
+                    }
+                    2 => {
+                        let expires_at = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                            + 3600;
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "guest_token": "eos_guest_recovered",
+                                "expires_at": expires_at,
+                                "free_models": ["free-model"],
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"}}]}\n\ndata: [DONE]\n\n"
+                            .to_owned(),
+                    ),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        seed_official_channel(&root, format!("http://127.0.0.1:{port}/v1"), "paid-model");
+        let before = ChannelStore::new(root.join("agent"))
+            .saved(crate::eostage_account::OFFICIAL_CHANNEL_ID)
+            .unwrap()
+            .unwrap();
+        let cache = root.join("agent/eostage-account.json");
+        std::fs::write(
+            &cache,
+            r#"{"logged_in":true,"email":"user@example.invalid"}"#,
+        )
+        .unwrap();
+        let session = Arc::new(Mutex::new(Some("eos_sess_expired".to_owned())));
+        let loaded_session = Arc::clone(&session);
+        let cleared_session = Arc::clone(&session);
+        let cleared_keys = SessionKeys::default();
+        let observed_keys = cleared_keys.clone();
+        cleared_keys
+            .save_key(
+                crate::eostage_account::OFFICIAL_CHANNEL_ID,
+                "eos_sess_expired",
+            )
+            .unwrap();
+        let recovery_root = root.clone();
+        let clear_session: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            crate::eostage_account::clear_local_official_account_state_with(
+                &recovery_root,
+                &cleared_keys,
+            );
+            *cleared_session.lock().unwrap() = None;
+        });
+        let models = test_desktop_models(&root);
+        let mint_count = std::cell::Cell::new(0);
+        let selection = ModelSelection {
+            channel_id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+            model_id: "free-model".into(),
+            reasoning_level: None,
+        };
+        let origin = format!("http://127.0.0.1:{port}");
+        let guest_client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let guest_origin = origin.clone();
+        let open = |selection: Option<&ModelSelection>| {
+            models.open_internal_with_auth(
+                None,
+                selection,
+                |_| Ok(loaded_session.lock().unwrap().clone().map(Zeroizing::new)),
+                || {
+                    mint_count.set(mint_count.get() + 1);
+                    crate::eostage_account::acquire_guest_token_with(
+                        &root,
+                        &guest_origin,
+                        &guest_client,
+                    )
+                },
+                Arc::clone(&clear_session),
+            )
+        };
+        let send = |model: &mut (dyn Model + Send)| {
+            block_on(model.complete(
+                &[Message {
+                    role: "user".into(),
+                    content: "hello".into(),
+                }],
+                &[],
+                &CancellationToken::new(),
+                &mut |_| {},
+            ))
+        };
+        let mut expired = open(Some(&selection)).unwrap();
+        let error = send(&mut *expired.model).unwrap_err();
+        assert_eq!(error.status, Some(401));
+        assert_eq!(mint_count.get(), 0);
+        assert!(!observed_keys
+            .has_key(crate::eostage_account::OFFICIAL_CHANNEL_ID)
+            .unwrap());
+        assert!(!cache.exists());
+        // Clearing an expired session preserves the catalog and selects a free default.
+        let expected = ChannelConfig {
+            model: "free-model".into(),
+            ..before
+        };
+        assert_eq!(
+            ChannelStore::new(root.join("agent"))
+                .saved(crate::eostage_account::OFFICIAL_CHANNEL_ID)
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            ChannelStore::new(root.join("agent"))
+                .default_id()
+                .unwrap()
+                .as_deref(),
+            Some(crate::eostage_account::OFFICIAL_CHANNEL_ID)
+        );
+
+        let mut recovered = open(None).unwrap();
+        assert_eq!(recovered.route, "chat_completions/free-model");
+        assert_eq!(send(&mut *recovered.model).unwrap().text, "pong");
+        assert_eq!(mint_count.get(), 1);
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer eos_sess_expired"));
+        assert!(requests[1].starts_with("GET /eostage/v1/auth/challenge "));
+        assert!(requests[2].starts_with("POST /eostage/v1/guest/token "));
+        assert!(requests[2].contains(r#""counter":"0""#));
+        assert!(requests[2].contains("signed-pow-challenge"));
+        assert!(requests[3]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer eos_guest_recovered"));
+        assert!(requests[3].contains("\"model\":\"free-model\""));
+        drop(requests);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logged_out_paid_model_is_rejected_before_guest_or_proxy_network() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-paid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
+        let models = test_desktop_models(&root);
+        let error = match models.open_internal_with_auth(
+            None,
+            Some(&ModelSelection {
+                channel_id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+                model_id: "paid-model".into(),
+                reasoning_level: None,
+            }),
+            |_| Ok(None),
+            || panic!("paid model must not mint a guest token"),
+            Arc::new(|| {}),
+        ) {
+            Ok(_) => panic!("paid model must not open while logged out"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "login_required_for_paid_model");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn approve_test_extension_call_with_expiry(
