@@ -1,5 +1,11 @@
 export const panels = {
   map: {
+    mapView2d: "二维地图",
+    mapView3d: "三维地球",
+    globeView: "3D 地球",
+    offGlobeCoordinates: "球外 · 坐标不可用",
+    globeGcj02FallbackHint: "当前 GCJ-02 底图不适用于三维地球，已切换为 WGS84 卫影像底图以避免科学图层错位。",
+    globeUnavailable: "无法初始化三维地球，请切回二维地图。",
     providerTokenReady: "应用凭据已就绪，可在设置中覆盖",
     providerReviewed: "经过来源合同审查的外部底图",
     reviewedPreviewSource: "审查后的预览来源",

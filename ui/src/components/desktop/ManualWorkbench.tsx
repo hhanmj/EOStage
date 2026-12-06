@@ -1315,6 +1315,7 @@ export function ManualWorkbench({
       layerKey={mapLayerKey}
       onLayerChange={onLayerChange}
       tiandituToken={tiandituToken}
+      globeToggleEnabled
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       topControls={
         <>

@@ -1,0 +1,234 @@
+import { useEffect, useRef, useState } from "react";
+import type { AttributionControl, GeoJSONSource, Map as MapLibreMap, MapOptions, NavigationControl } from "maplibre-gl";
+import { useI18n } from "@/i18n";
+import type { Bbox } from "@/lib/bridge";
+import { buildGlobeMapStyle, globePointerLonLat } from "@/lib/spatial/globeProtocol";
+import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+
+export type GlobeRuntime = {
+  Map: new (options: MapOptions) => MapLibreMap;
+  NavigationControl: typeof NavigationControl;
+  AttributionControl: typeof AttributionControl;
+};
+
+export async function loadGlobeRuntime(): Promise<GlobeRuntime> {
+  const maplibre = await import("maplibre-gl");
+  if (typeof maplibre.setWorkerUrl === "function") {
+    try {
+      const worker = await import("maplibre-gl/dist/maplibre-gl-worker.mjs?url");
+      if (worker.default) maplibre.setWorkerUrl(worker.default);
+    } catch {
+      // MapLibre's bundled worker remains the browser fallback.
+    }
+  }
+  return maplibre as GlobeRuntime;
+}
+
+function validBbox(bbox: Bbox): boolean {
+  return [bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)
+    && bbox.west < bbox.east && bbox.south < bbox.north;
+}
+
+function zoomForBbox(bbox: Bbox, width: number): number {
+  if (!validBbox(bbox) || width <= 0) return 2;
+  const span = Math.max(bbox.east - bbox.west, (bbox.north - bbox.south) * 1.4);
+  return Math.max(0, Math.min(12, Math.log2(360 * width / (256 * Math.max(span, 0.01))) - 1));
+}
+
+export function WorkbenchGlobeMap({
+  basemapKey,
+  tiandituToken,
+  fitBbox,
+  layers,
+  onSceneSelect,
+  loadRuntime = loadGlobeRuntime,
+}: {
+  basemapKey: string;
+  tiandituToken: string;
+  fitBbox: Bbox;
+  layers: GlobeLayers;
+  onSceneSelect?: (sceneId: string) => void;
+  loadRuntime?: () => Promise<GlobeRuntime>;
+}) {
+  const { t } = useI18n();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const appliedStyleRef = useRef("");
+  const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
+  const layersRef = useRef(layers);
+  const selectRef = useRef(onSceneSelect);
+  layersRef.current = layers;
+  selectRef.current = onSceneSelect;
+  const [styleVersion, setStyleVersion] = useState(0);
+  const [pointer, setPointer] = useState<[number, number] | null>(null);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    let disposed = false;
+    let observer: ResizeObserver | null = null;
+    void loadRuntime().then((runtime) => {
+      if (disposed || !containerRef.current) return;
+      try {
+        const map = new runtime.Map({
+          container: containerRef.current,
+          style: buildGlobeMapStyle({ basemapKey, tiandituToken }),
+          center: [(fitBbox.west + fitBbox.east) / 2, (fitBbox.south + fitBbox.north) / 2],
+          zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
+          minZoom: 0,
+          maxZoom: 18,
+          attributionControl: false,
+          canvasContextAttributes: { antialias: true },
+        });
+        mapRef.current = map;
+        appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}`;
+        setMapApi(map);
+        map.addControl(new runtime.NavigationControl({ visualizePitch: true }), "bottom-right");
+        map.addControl(new runtime.AttributionControl({ compact: true }), "bottom-left");
+        map.on("style.load", () => { if (!disposed) setStyleVersion((value) => value + 1); });
+        map.on("mousemove", (event) => {
+          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
+          const coordinate = pointerCoordinates(map, camera?.projectedCamera, event.point);
+          setPointer(coordinate);
+          map.getCanvas().style.cursor = coordinate === null ? "default" : "";
+        });
+        map.on("mouseout", () => setPointer(null));
+        map.on("click", (event) => {
+          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
+          if (pointerCoordinates(map, camera?.projectedCamera, event.point) === null) return;
+          const features = map.queryRenderedFeatures(event.point, { layers: ["globe-scene-fill"] });
+          const sceneId = features[0]?.properties?.sceneId;
+          if (typeof sceneId === "string") selectRef.current?.(sceneId);
+        });
+        observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => map.resize());
+        if (observer && containerRef.current) observer.observe(containerRef.current);
+      } catch {
+        if (!disposed) setError(true);
+      }
+    }).catch(() => { if (!disposed) setError(true); });
+    return () => {
+      disposed = true;
+      observer?.disconnect();
+      mapRef.current?.remove();
+      mapRef.current = null;
+    };
+    // The map is created once; style changes are handled below without losing overlays.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const signature = `${basemapKey}\u0000${tiandituToken}`;
+    if (!mapApi || appliedStyleRef.current === signature) return;
+    appliedStyleRef.current = signature;
+    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken }));
+  }, [basemapKey, tiandituToken, mapApi]);
+
+  useEffect(() => {
+    const map = mapApi;
+    if (!map || !styleVersion) return;
+    const data = layersRef.current;
+    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#38bdf8", "#0ea5e9", 3, 0.12);
+    syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
+    syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
+    syncImages(map, data.images);
+    // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layers, styleVersion, mapApi]);
+
+  return (
+    <div className="absolute inset-0 z-0 bg-[#0b1324]" data-testid="workbench-globe-map" data-map-mode="3d">
+      <div ref={containerRef} className="h-full w-full" />
+      {error ? (
+        <div role="alert" className="absolute inset-x-4 top-4 rounded-sp-md border border-sp-line bg-sp-surface p-3 text-sm text-sp-text">
+          {t("panels.map.globeUnavailable")}
+        </div>
+      ) : (
+        <div
+          data-testid="map-coordinate-overlay"
+          data-on-globe={pointer ? "true" : "false"}
+          className="pointer-events-none absolute bottom-10 left-3 z-[500] flex items-center gap-2 rounded-sp-md border border-sp-line bg-sp-surface px-3 py-1 text-xs text-sp-text-secondary shadow-overlay select-none"
+        >
+          <span>{t("panels.map.coordinatePointer")}</span>
+          <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
+            {pointer ? `${pointer[0].toFixed(4)}, ${pointer[1].toFixed(4)}` : t("panels.map.offGlobeCoordinates")}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function pointerCoordinates(
+  map: MapLibreMap,
+  camera: Parameters<typeof globePointerLonLat>[0],
+  point: { x: number; y: number },
+): [number, number] | null {
+  // At high zoom the globe projection is intentionally flat; unproject is exact there.
+  if (camera?.projection === "globe" && (camera.globeness ?? 0) <= 0) {
+    const coordinate = map.unproject([point.x, point.y]);
+    return [coordinate.lng, coordinate.lat];
+  }
+  return globePointerLonLat(camera, point);
+}
+
+function syncCollection(
+  map: MapLibreMap,
+  sourceId: string,
+  data: GlobeLayers["aoi"],
+  layerId: string,
+  stroke: string,
+  fill: string,
+  width: number,
+  opacity: number,
+) {
+  const source = map.getSource(sourceId);
+  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
+  else map.addSource(sourceId, { type: "geojson", data: data as never });
+  if (!map.getLayer(layerId)) {
+    map.addLayer({
+      id: layerId, type: "fill", source: sourceId,
+      paint: { "fill-color": fill, "fill-opacity": opacity },
+    });
+  }
+  const lineId = `${layerId}-outline`;
+  if (!map.getLayer(lineId)) {
+    map.addLayer({
+      id: lineId, type: "line", source: sourceId,
+      paint: { "line-color": stroke, "line-width": width },
+    });
+  }
+}
+
+function syncImages(map: MapLibreMap, images: readonly GlobeRasterOverlay[]) {
+  const layerIdFor = (image: GlobeRasterOverlay) => {
+    const signature = JSON.stringify([image.url, image.tileUrlTemplate, image.bbox, image.maxZoom]);
+    let hash = 2166136261;
+    for (let index = 0; index < signature.length; index += 1) {
+      hash = Math.imul(hash ^ signature.charCodeAt(index), 16777619);
+    }
+    return `globe-image-${image.id}-${(hash >>> 0).toString(36)}`;
+  };
+  const desired = new Set(images.map(layerIdFor));
+  for (const layer of map.getStyle().layers) {
+    if (layer.id.startsWith("globe-image-") && !desired.has(layer.id)) map.removeLayer(layer.id);
+  }
+  for (const image of images) {
+    const layerId = layerIdFor(image);
+    const sourceId = layerId;
+    if (map.getLayer(layerId)) continue;
+    const geometry = { type: "Polygon" as const, coordinates: imageCoordinates(image.bbox) };
+    if (image.tileUrlTemplate) {
+      map.addSource(sourceId, {
+        type: "raster", tiles: [image.tileUrlTemplate], tileSize: 256,
+        bounds: [image.bbox.west, image.bbox.south, image.bbox.east, image.bbox.north],
+        minzoom: 0, maxzoom: image.maxZoom ?? 18, attribution: image.attribution,
+      });
+    } else if (image.url) {
+      map.addSource(sourceId, { type: "image", url: image.url, coordinates: geometry.coordinates[0]!.slice(0, 4) as never });
+    }
+    if (map.getSource(sourceId)) {
+      map.addLayer({ id: layerId, type: "raster", source: sourceId, paint: { "raster-opacity": 1 } });
+      // Keep imagery beneath AOI and scene highlights regardless of addition order.
+      map.moveLayer(layerId, "globe-aoi-fill");
+    }
+  }
+}

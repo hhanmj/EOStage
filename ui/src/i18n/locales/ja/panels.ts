@@ -2,6 +2,12 @@ import type { Messages } from "../../types.ts";
 
 export const panels: Messages["panels"] = {
   map: {
+    mapView2d: "2D マップ",
+    mapView3d: "3D 地球",
+    globeView: "3D 地球",
+    offGlobeCoordinates: "地球外・座標を利用できません",
+    globeGcj02FallbackHint: "選択した GCJ-02 背景図は 3D 地球では使用できないため、科学レイヤーのずれを防ぐ WGS84 衛星画像に切り替えました。",
+    globeUnavailable: "3D 地球を初期化できませんでした。2D マップに戻してください。",
     providerTokenReady: "アプリの認証情報は準備済みです。設定で上書きできます",
     providerReviewed: "ソース契約の審査を経た外部ベースマップ",
     reviewedPreviewSource: "審査済みのプレビューソース",

@@ -39,6 +39,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  Globe2,
   Info,
   Layers,
   ListTree,
@@ -131,6 +132,10 @@ import {
   GeeMapLeafletOverlays,
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
+
+import { WorkbenchGlobeMap, type GlobeRuntime } from "./WorkbenchGlobeMap";
+import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { resolveGlobeBasemap } from "@/lib/spatial/globeProtocol";
 
 export type { MapSwipeLayerSpec };
 
@@ -2681,6 +2686,10 @@ export interface WorkbenchMapProps {
   disableSceneHoverCard?: boolean;
   /** Optional callback invoked when a vector AOI file/bundle is dropped directly onto the map canvas. */
   onVectorAoiImported?: (geometry: Record<string, unknown>, bbox: Bbox, label: string) => void;
+  /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
+  globeRuntimeLoader?: () => Promise<GlobeRuntime>;
+  /** Enable the pure basemap view switch only on the main manual map workbench. */
+  globeToggleEnabled?: boolean;
 }
 
 function WorkbenchMapComponent({
@@ -2753,6 +2762,8 @@ function WorkbenchMapComponent({
   onClearSwipe,
   disableSceneHoverCard = false,
   onVectorAoiImported,
+  globeRuntimeLoader,
+  globeToggleEnabled = false,
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
   const smokeMode = isUiSmokeMode();
@@ -3111,6 +3122,9 @@ function WorkbenchMapComponent({
     [displayFitBbox, providerCrs],
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
+  const [globeMode, setGlobeMode] = useState(false);
+  const globeBasemapKey = layerKey;
+  const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
@@ -4032,13 +4046,61 @@ function WorkbenchMapComponent({
   );
   suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
+  const globeLayers = useMemo(() => {
+    const images: GlobeRasterOverlay[] = [];
+    if (hasGeodataOverlayAvailable && geodataOverlayVisible && effectiveGeodataOverlay?.bbox) {
+      images.push({
+        id: effectiveGeodataOverlay.id,
+        bbox: effectiveGeodataOverlay.bbox,
+        url: effectiveGeodataOverlay.previewDataUrl,
+        tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
+        maxZoom: effectiveGeodataOverlay.maxZoom,
+        attribution: effectiveGeodataOverlay.attribution,
+      });
+    }
+    if (pinnedPreviews !== undefined) {
+      for (const entry of pinnedPreviews) {
+        images.push({
+          id: `preview-${entry.identity}`,
+          bbox: entry.bbox,
+          url: entry.tileLayer ? null : entry.url,
+          tileUrlTemplate: entry.tileLayer?.urlTemplate,
+          maxZoom: 15,
+          attribution: entry.tileLayer?.attribution,
+        });
+      }
+    } else {
+      if (previewTileLayerVisible && previewTileLayer && isValidBbox(previewBbox)) {
+        images.push({
+          id: `catalog-${previewTileLayer.identity}`,
+          bbox: previewBbox,
+          tileUrlTemplate: previewTileLayer.urlTemplate,
+          maxZoom: 15,
+          attribution: previewTileLayer.attribution,
+        });
+      } else if (previewMapVisible && preview?.url && isValidBbox(previewBbox)) {
+        images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
+      }
+    }
+    return buildGlobeLayers({
+      aoiGeometry,
+      aoiBbox: aoiBbox ?? bbox,
+      scenes,
+      selectedSceneId,
+      hoveredSceneId,
+      images,
+    });
+  }, [hasGeodataOverlayAvailable, geodataOverlayVisible, effectiveGeodataOverlay, pinnedPreviews,
+    previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
+    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId]);
 
   return (
     <div
       ref={containerRef}
       data-base-layer={effectiveLayerKey}
+      data-map-mode={globeMode ? "3d" : "2d"}
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
-      className="relative h-full w-full overflow-hidden bg-[#d9e6e2]"
+      className={cn("relative h-full w-full overflow-hidden bg-[#d9e6e2]", !globeMode && "[&_[data-testid=map-toolbar]]:top-12")}
       onDragEnter={(e) => {
         if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
         const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
@@ -4081,6 +4143,16 @@ function WorkbenchMapComponent({
           .finally(() => setVectorImportBusy(false));
       }}
     >
+      {globeMode ? (
+        <WorkbenchGlobeMap
+          basemapKey={globeBasemapKey}
+          tiandituToken={effectiveToken}
+          fitBbox={displayFitBbox}
+          layers={globeLayers}
+          onSceneSelect={handleSceneSelect}
+          loadRuntime={globeRuntimeLoader}
+        />
+      ) : (
       <MapContainer
         center={centerFromBbox(fitBbox)}
         zoom={10}
@@ -4807,6 +4879,27 @@ function WorkbenchMapComponent({
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
         <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} />
       </MapContainer>
+      )}
+
+      {globeToggleEnabled && globeMode && (
+        <>
+          <div role="group" aria-label={t("panels.map.globeView")} className="pointer-events-auto absolute left-2 top-2 z-[800] flex rounded-sp-md border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button type="button" data-testid="btn-map-mode-2d" aria-pressed={false} onClick={() => setGlobeMode(false)} className="h-7 rounded-sp-sm px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover cursor-pointer">{t("panels.map.mapView2d")}</button>
+            <button type="button" data-testid="btn-map-mode-3d" aria-pressed={true} className="h-7 rounded-sp-sm bg-sp-selected px-2.5 text-xs font-semibold text-sp-text inline-flex items-center gap-1"><Globe2 className="h-3.5 w-3.5" />{t("panels.map.mapView3d")}</button>
+          </div>
+          {globeBasemapFallback && (
+            <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-2 top-12 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+              {t("panels.map.globeGcj02FallbackHint")}
+            </div>
+          )}
+        </>
+      )}
+      {globeToggleEnabled && !globeMode && (
+        <div role="group" aria-label={t("panels.map.globeView")} className="pointer-events-auto absolute left-2 top-2 z-[800] flex rounded-sp-md border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+          <button type="button" data-testid="btn-map-mode-2d" aria-pressed={true} className="h-7 rounded-sp-sm bg-sp-selected px-2.5 text-xs font-semibold text-sp-text">{t("panels.map.mapView2d")}</button>
+          <button type="button" data-testid="btn-map-mode-3d" aria-pressed={false} onClick={() => { if (drawActive) onDrawActiveChange(false); setGlobeMode(true); }} className="h-7 rounded-sp-sm px-2.5 text-xs font-medium text-sp-text-secondary hover:bg-sp-hover cursor-pointer inline-flex items-center gap-1"><Globe2 className="h-3.5 w-3.5" />{t("panels.map.mapView3d")}</button>
+        </div>
+      )}
 
       <GeeLayerStackHud
         swipeLeftLayer={swipeLeftLayer}
