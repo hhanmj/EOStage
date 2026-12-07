@@ -7,7 +7,6 @@ import {
   Layers,
   Map,
   Map as MapIcon,
-  Radar,
   Download,
   BookOpen,
   HelpCircle,
@@ -125,7 +124,6 @@ export {
 
 export const NAV_ITEMS = [
   { route: "workbench", labelKey: "shell.nav.mapWorkbench", icon: Map },
-  { route: "insar", labelKey: "shell.nav.insarCloud", icon: Radar },
   { route: "downloads", labelKey: "shell.nav.downloads", icon: Download },
   { route: "plugins", labelKey: "shell.nav.plugins", icon: Blocks },
 ] as const;
@@ -616,18 +614,16 @@ export function DesktopActivityRail({
 
   // `+ 新建会话` 仅作为触发动作，不锁定固定选中阴影块，悬停滑出后彻底消失
   const activePrimaryNavIdx = dataCatalogOpen
-    ? 4
+    ? 3
     : activeRoute === "workbench"
       ? 1
-      : activeRoute === "insar"
+      : activeRoute === "downloads"
         ? 2
-        : activeRoute === "downloads"
-          ? 3
-          : activeRoute === "history"
+        : activeRoute === "history"
+          ? 4
+          : activeRoute === "plugins"
             ? 5
-            : activeRoute === "plugins"
-              ? 6
-              : null;
+            : null;
 
   // 4-substep 1D 侧边栏丝滑弹簧收放：收起时文字带右缘羽化渐变柔和消融、同一组导航图标连续上移归位零生硬切换（jsdom 与 reduced-motion 保持同步静态）
   const prevSpringExpandedRef = useRef<boolean>(targetExpanded);
@@ -1545,11 +1541,10 @@ export function DesktopActivityRail({
 
             {navItems.map((item) => {
               const isWorkbench = item.route === "workbench";
-              const isInsar = item.route === "insar";
               const isDownloads = item.route === "downloads";
               const isActive = !dataCatalogOpen && activeRoute === item.route;
               const Icon = item.icon;
-              const navIdx = isWorkbench ? 1 : isInsar ? 2 : isDownloads ? 3 : 6;
+              const navIdx = isWorkbench ? 1 : isDownloads ? 2 : 5;
               const expandedText = t(item.labelKey);
               return (
                 <React.Fragment key={item.route}>
@@ -1624,13 +1619,8 @@ export function DesktopActivityRail({
                         <>
                           <Icon className="sp-rail-icon h-[15px] w-[15px] shrink-0 stroke-[1.6] text-[#52525b] dark:text-[#a1a1aa]" />
                           {isExpandedView && (
-                            <span data-rail-fade="" className="flex min-w-0 items-center gap-1.5">
-                              <span className="truncate">{expandedText}</span>
-                              {isInsar && (
-                                <span className="shrink-0 rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-1 py-px text-xs font-semibold leading-none text-sp-accent">
-                                  {t("insar.beta")}
-                                </span>
-                              )}
+                            <span data-rail-fade="" className="truncate">
+                              {expandedText}
                             </span>
                           )}
                         </>
@@ -1643,7 +1633,7 @@ export function DesktopActivityRail({
                       <div data-rail-spring-row="">
                         <button
                           ref={(el) => {
-                            navBtnRefs.current[4] = el;
+                            navBtnRefs.current[3] = el;
                           }}
                           type="button"
                           data-testid="rail-nav-data-catalog"
@@ -1709,7 +1699,7 @@ export function DesktopActivityRail({
                       <div data-rail-spring-row="">
                         <button
                           ref={(el) => {
-                            navBtnRefs.current[5] = el;
+                            navBtnRefs.current[4] = el;
                           }}
                           type="button"
                           onMouseEnter={() => setHoveredNavIdx(4)}

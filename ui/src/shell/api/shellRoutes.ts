@@ -11,7 +11,6 @@ export type ShellRoute =
   | "agent"
   | "history"
   | "workbench"
-  | "insar"
   | "downloads"
   | "plugins"
   | "settings";
@@ -20,7 +19,6 @@ export const SHELL_PAGE_ROUTES: readonly ShellRoute[] = [
   "agent",
   "history",
   "workbench",
-  "insar",
   "downloads",
   "plugins",
 ] as const;
@@ -35,7 +33,6 @@ export const ROUTE_METADATA: Record<ShellRoute, RouteMeta> = {
   agent: { get label() { return t("shared.shellRoutes.agent"); } },
   history: { get label() { return t("shared.shellRoutes.history"); } },
   workbench: { get label() { return t("shared.shellRoutes.workbench"); } },
-  insar: { get label() { return t("shell.nav.insarCloud"); } },
   downloads: { get label() { return t("shared.shellRoutes.downloads"); } },
   plugins: { get label() { return t("shared.shellRoutes.plugins"); } },
   settings: { get label() { return t("shared.shellRoutes.settings"); } },
@@ -43,7 +40,7 @@ export const ROUTE_METADATA: Record<ShellRoute, RouteMeta> = {
 
 /**
  * Parses strict shell routes from a window hash.
- * Only the exact shell hash forms (#/agent, #/history, #/workbench, #/insar, #/downloads, #/plugins, #/settings) are recognized.
+ * Only the five exact hash forms (#/agent, #/history, #/workbench, #/downloads, #/settings) are recognized.
  * Query strings, prefixes, or arbitrary hashes return null.
  */
 export function parseShellRoute(hash: string): ShellRoute | null {
@@ -54,8 +51,6 @@ export function parseShellRoute(hash: string): ShellRoute | null {
       return "history";
     case "#/workbench":
       return "workbench";
-    case "#/insar":
-      return "insar";
     case "#/downloads":
       return "downloads";
     case "#/plugins":
@@ -77,7 +72,7 @@ export function routeMeta(route: ShellRoute): RouteMeta {
 /**
  * Resolves the initial route:
  * 1. If currentHash parses to a valid route, use it.
- * 2. Else if stored is one of the persistent page routes (agent/history/workbench/insar/downloads/plugins), use it.
+ * 2. Else if stored is one of the four persistent page routes (agent/history/workbench/downloads), use it.
  * 3. Otherwise fall back to "agent".
  */
 export function resolveInitialRoute(
@@ -93,7 +88,6 @@ export function resolveInitialRoute(
     stored === "agent" ||
     stored === "history" ||
     stored === "workbench" ||
-    stored === "insar" ||
     stored === "downloads" ||
     stored === "plugins"
   ) {
@@ -137,7 +131,6 @@ export function readLastRoute(storage?: SimpleStorage | null): ShellRoute | null
       val === "agent" ||
       val === "history" ||
       val === "workbench" ||
-      val === "insar" ||
       val === "downloads" ||
       val === "plugins"
     ) {
@@ -163,7 +156,6 @@ export function writeLastRoute(
     route === "agent" ||
     route === "history" ||
     route === "workbench" ||
-    route === "insar" ||
     route === "downloads" ||
     route === "plugins"
   ) {

@@ -95,7 +95,6 @@ import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
-import { InSarWorkbench } from "./InSarWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import {
   getWorkbenchToolOptions,
@@ -523,7 +522,6 @@ import { Loader2, KeyRound,
   MessageSquare,
   History,
   Map as MapIcon,
-  Radar,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
@@ -654,11 +652,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const hash = typeof window !== "undefined" ? window.location.hash : "";
     return resolveInitialRoute(hash, readLastRoute(shellStorage));
   });
-  const [insarVisited, setInsarVisited] = useState(route === "insar");
-
-  useEffect(() => {
-    if (route === "insar") setInsarVisited(true);
-  }, [route]);
 
   const initialHashSyncedRef = useRef(false);
   useEffect(() => {
@@ -10309,9 +10302,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       } else if (key === "5") {
         e.preventDefault();
         handleRailNavigate("plugins");
-      } else if (key === "6") {
-        e.preventDefault();
-        handleRailNavigate("insar");
       }
     };
     window.addEventListener("keydown", onGlobalShortcut);
@@ -11253,8 +11243,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return <History className="h-4 w-4 text-sp-text-secondary" />;
       case "workbench":
         return <MapIcon className="h-4 w-4 text-sp-text-secondary" />;
-      case "insar":
-        return <Radar className="h-4 w-4 text-sp-text-secondary" />;
       case "downloads":
         return <DownloadIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "plugins":
@@ -11941,24 +11929,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
-            </div>
-          )}
-
-          {workbenchMountReady && insarVisited && (
-            <div
-              className={cn(
-                "flex-1 min-w-0 h-full overflow-hidden",
-                effectivePageRoute === "insar" && route !== "settings" ? "flex" : "hidden",
-              )}
-            >
-              <InSarWorkbench
-                active={effectivePageRoute === "insar" && route !== "settings"}
-                searchScenes={scenes.filter((scene) => checkedSceneIds.has(scene.scene_id))}
-                onOpenGacosRequest={() => {
-                  navigate("workbench");
-                  void handleSelectSource("atmospheric.gacos.ztd.v1").catch(() => {});
-                }}
-              />
             </div>
           )}
 

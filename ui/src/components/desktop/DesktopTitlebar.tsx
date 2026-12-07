@@ -13,7 +13,6 @@ import {
   ArrowUpRight,
   MessageSquare,
   Map as MapIcon,
-  Radar,
   Plus,
   Settings,
   Download,
@@ -114,7 +113,6 @@ const ROUTE_META: Record<
 > = {
   agent: { labelKey: "shell.titlebar.routes.agent", shortcutKey: "1", icon: MessageSquare },
   workbench: { labelKey: "shell.titlebar.routes.workbench", shortcutKey: "2", icon: MapIcon },
-  insar: { labelKey: "shell.titlebar.routes.insar", shortcutKey: "6", icon: Radar },
   downloads: { labelKey: "shell.titlebar.routes.downloads", shortcutKey: "3", icon: Download },
   history: { labelKey: "shell.titlebar.routes.history", shortcutKey: "4", icon: History },
   plugins: { labelKey: "shell.titlebar.routes.plugins", shortcutKey: "5", icon: Blocks },
