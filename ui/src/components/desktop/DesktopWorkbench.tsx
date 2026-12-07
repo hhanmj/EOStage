@@ -146,6 +146,11 @@ import {
   type AgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
 import {
+  computeManualWorkbenchHandoffAvailability,
+  createWorkbenchHandoffSnapshot,
+  type WorkbenchHandoffSnapshot,
+} from "@/shell/api/workbenchAgentHandoff";
+import {
   isSentinel1OrbitApplicable,
   getPreciseOrbitPreference,
   setPreciseOrbitPreference,
@@ -1821,9 +1826,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
     aoiLabel: string;
+    scenes?: SceneRow[];
+    batchTotalCount?: number;
+    resourceId?: string | null;
   }>({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
   const agentDraftWorkspaceRef = useRef(agentDraftWorkspace);
   agentDraftWorkspaceRef.current = agentDraftWorkspace;
+  const [pendingWorkbenchHandoff, setPendingWorkbenchHandoff] = useState<WorkbenchHandoffSnapshot | null>(null);
   const [syncedAgentLayers, setSyncedAgentLayers] = useState<SyncedAgentMapLayer[]>([]);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
@@ -3240,15 +3249,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     async (newSessionId: string) => {
       const draft = agentDraftWorkspaceRef.current;
       const hasDraftAoi = Boolean(draft.workingAoi || draft.workingGeometry);
+      const hasDraftScenes = Boolean(draft.scenes && draft.scenes.length > 0);
       const saved = await setAgentSessionWorkspaceState(newSessionId, {
         workingAoi: hasDraftAoi ? draft.workingAoi : null,
         workingGeometry: hasDraftAoi ? draft.workingGeometry : null,
         aoiLabel: hasDraftAoi ? draft.aoiLabel : "",
         batchId: null,
-        resourceId: null,
-        scenes: [],
+        resourceId: hasDraftScenes ? (draft.resourceId ?? null) : null,
+        scenes: hasDraftScenes ? [...draft.scenes!] : [],
         rowStates: new Map<string, RowTaskState>(),
-        batchTotalCount: 0,
+        batchTotalCount: hasDraftScenes ? (draft.batchTotalCount ?? draft.scenes!.length) : 0,
         selectedSceneId: null,
         batches: [],
         activeBatchFilter: "all",
@@ -9606,7 +9616,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
       return;
     }
-    setAgentDraftWorkspace({ workingAoi: bbox, workingGeometry: polygonGeojson, aoiLabel: label });
+    setAgentDraftWorkspace((prev) => ({
+      ...prev,
+      workingAoi: bbox,
+      workingGeometry: polygonGeojson,
+      aoiLabel: label,
+    }));
   }, [handleAgentClearAoi]);
 
   const handleAgentPolygonDraw = useCallback(async (ring: [number, number][]) => {
@@ -9642,7 +9657,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
       return;
     }
-    setAgentDraftWorkspace({ workingAoi: bbox, workingGeometry: polygonGeojson, aoiLabel: label });
+    setAgentDraftWorkspace((prev) => ({
+      ...prev,
+      workingAoi: bbox,
+      workingGeometry: polygonGeojson,
+      aoiLabel: label,
+    }));
   }, []);
 
   const handleAgentPointDraw = useCallback(async (lat: number, lng: number) => {
@@ -10349,7 +10369,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const agentEffectiveAoiLabel = agentIsIsolated
     ? (agentSessionWorkspace?.aoiLabel ?? "")
     : agentDraftWorkspace.aoiLabel;
-  const agentEffectiveScenes = agentIsIsolated ? (agentSessionWorkspace?.scenes ?? []) : [];
+  const agentEffectiveScenes = agentIsIsolated
+    ? (agentSessionWorkspace?.scenes ?? [])
+    : (agentDraftWorkspace.scenes ?? []);
   const agentEffectiveRowStates = agentIsIsolated
     ? (agentSessionWorkspace?.rowStates ?? new Map<string, RowTaskState>())
     : new Map<string, RowTaskState>();
@@ -10358,10 +10380,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     : null;
   const agentEffectiveSourceId = agentIsIsolated
     ? (agentSessionWorkspace?.resourceId ?? null)
-    : null;
+    : (agentDraftWorkspace.resourceId ?? null);
   const agentEffectiveBatchTotalCount = agentIsIsolated
     ? (agentSessionWorkspace?.batchTotalCount ?? agentEffectiveScenes.length)
-    : 0;
+    : (agentDraftWorkspace.batchTotalCount ?? agentEffectiveScenes.length);
   const agentEffectiveSelectedSceneId = agentIsIsolated
     ? (agentSessionWorkspace?.selectedSceneId ?? null)
     : null;
@@ -10510,6 +10532,124 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleRemoveSyncedAgentLayer = useCallback((layerId: string) => {
     setSyncedAgentLayers((prev) => prev.filter((layer) => layer.id !== layerId));
+  }, []);
+
+  const manualWorkbenchHandoffAvailability = useMemo(
+    () =>
+      computeManualWorkbenchHandoffAvailability({
+        sourceId: activeResourceId,
+        sourceLabel: activeWorkbenchSourceLabel,
+        loadedCount: displayedWorkbenchScenes.length,
+        totalCount: displayedWorkbenchTotalCount,
+        selectedCount: checkedSceneIds.size,
+      }),
+    [
+      activeResourceId,
+      activeWorkbenchSourceLabel,
+      displayedWorkbenchScenes.length,
+      displayedWorkbenchTotalCount,
+      checkedSceneIds.size,
+    ]
+  );
+
+  const applyManualWorkbenchHandoff = useCallback(
+    async (options?: { switchToAgent?: boolean }) => {
+      const snapshot = createWorkbenchHandoffSnapshot({
+        sourceId: activeResourceId,
+        sourceLabel: activeWorkbenchSourceLabel,
+        scenes: displayedWorkbenchScenes,
+        totalCount: displayedWorkbenchTotalCount,
+        checkedSceneIds,
+        workingAoi,
+        workingGeometry,
+        aoiLabel,
+      });
+      if (!snapshot) return;
+
+      setPendingWorkbenchHandoff(snapshot);
+
+      const sid = activeAgentSessionIdRef.current;
+      if (sid) {
+        const existing = peekAgentSessionWorkspaceState(sid);
+        const nextAoi = snapshot.workingAoi ?? existing?.workingAoi ?? null;
+        const nextGeo = snapshot.workingGeometry ?? existing?.workingGeometry ?? null;
+        const nextLabel = snapshot.aoiLabel || existing?.aoiLabel || "";
+        const handoffBatch: AgentSessionBatchEntry = {
+          batchId: snapshot.id,
+          resourceId: snapshot.sourceId || null,
+          revision: 0,
+          scenes: snapshot.scenes,
+          rowStates: new Map<string, RowTaskState>(),
+          totalCount: snapshot.totalCount,
+          updatedAtMs: snapshot.capturedAtMs,
+        };
+        const saved = await setAgentSessionWorkspaceState(sid, {
+          workingAoi: nextAoi,
+          workingGeometry: nextGeo,
+          aoiLabel: nextLabel,
+          batchId: snapshot.id,
+          resourceId: snapshot.sourceId || null,
+          scenes: snapshot.scenes,
+          rowStates: new Map<string, RowTaskState>(),
+          batchTotalCount: snapshot.totalCount,
+          selectedSceneId: null,
+          batches: [handoffBatch],
+          activeBatchFilter: "all",
+        });
+        if (activeAgentSessionIdRef.current === sid) {
+          setAgentSessionWorkspace(saved);
+        }
+      } else {
+        setAgentDraftWorkspace((prev) => ({
+          workingAoi: snapshot.workingAoi ?? prev.workingAoi,
+          workingGeometry: snapshot.workingGeometry ?? prev.workingGeometry,
+          aoiLabel: snapshot.aoiLabel || prev.aoiLabel,
+          scenes: snapshot.scenes,
+          batchTotalCount: snapshot.totalCount,
+          resourceId: snapshot.sourceId || null,
+        }));
+      }
+
+      setAgentPanelOpen(true);
+      const focusBox =
+        snapshot.workingAoi ??
+        snapshot.scenes.find((s) => s.footprint_bbox)?.footprint_bbox ??
+        null;
+      if (focusBox) {
+        agentFocusNonceRef.current += 1;
+        setAgentFocusBoundsRequest({
+          bbox: focusBox,
+          nonce: agentFocusNonceRef.current,
+        });
+      }
+
+      if (options?.switchToAgent) {
+        navigate("agent");
+      }
+    },
+    [
+      activeResourceId,
+      activeWorkbenchSourceLabel,
+      displayedWorkbenchScenes,
+      displayedWorkbenchTotalCount,
+      checkedSceneIds,
+      workingAoi,
+      workingGeometry,
+      aoiLabel,
+      navigate,
+    ]
+  );
+
+  const handleSendManualWorkbenchToAgent = useCallback(() => {
+    void applyManualWorkbenchHandoff({ switchToAgent: true });
+  }, [applyManualWorkbenchHandoff]);
+
+  const handlePullManualWorkbenchIntoAgent = useCallback(() => {
+    void applyManualWorkbenchHandoff({ switchToAgent: false });
+  }, [applyManualWorkbenchHandoff]);
+
+  const handleDismissWorkbenchHandoff = useCallback(() => {
+    setPendingWorkbenchHandoff(null);
   }, []);
 
   const handleOpenAgentInMapWorkbench = useCallback(
@@ -11552,6 +11692,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onSelectBatchFilter={agentIsIsolated ? handleSelectAgentBatchFilter : undefined}
                 onOpenInMapWorkbench={handleOpenAgentInMapWorkbench}
                 onSyncWorkingAoi={handleAgentSyncWorkingAoi}
+                pendingWorkbenchHandoff={pendingWorkbenchHandoff}
+                onDismissWorkbenchHandoff={handleDismissWorkbenchHandoff}
+                manualWorkbenchHandoffAvailability={manualWorkbenchHandoffAvailability}
+                onPullFromManualWorkbench={handlePullManualWorkbenchIntoAgent}
                 drawMode={drawMode}
                 drawActive={drawActive}
                 onDrawModeChange={setDrawMode}
@@ -11889,6 +12033,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               syncedAgentLayers={syncedAgentLayers}
               onToggleSyncedAgentLayer={handleToggleSyncedAgentLayer}
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
+              onSendToAgent={handleSendManualWorkbenchToAgent}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
               localPmTiles={activeLocalPmTiles}

@@ -1,0 +1,593 @@
+import "../../../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React, { useState } from "react";
+import { cleanup, fireEvent, render } from "../../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
+import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { transformSync } from "esbuild";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "@/lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
+import {
+  clearAgentSessionWorkspaceCache,
+  type AgentSessionBatchEntry,
+} from "@/shell/api/agentSessionWorkspace";
+import {
+  computeManualWorkbenchHandoffAvailability,
+  createWorkbenchHandoffSnapshot,
+  type WorkbenchHandoffSnapshot,
+} from "@/shell/api/workbenchAgentHandoff";
+import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
+import type { AgentChannelView, AgentSendContext } from "@/lib/generated/v3-contracts";
+import type { Bbox, SceneRow } from "@/lib/bridge";
+
+if (typeof window !== "undefined") {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  if (typeof window.requestAnimationFrame === "undefined") {
+    window.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 16) as any;
+  }
+  if (typeof window.cancelAnimationFrame === "undefined") {
+    window.cancelAnimationFrame = (id) => clearTimeout(id as any);
+  }
+}
+
+const scopedSource = (url: string) =>
+  `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier === "react-leaflet" ||
+      specifier === "@/components/map/leafletBindings" ||
+      specifier.includes("leafletBindings")
+    ) {
+      return {
+        url: new URL("../../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
+        shortCircuit: true,
+      };
+    }
+    if (specifier === "leaflet") {
+      return {
+        url: new URL("../../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (
+      url.endsWith("/DesktopAgentWorkbench.tsx") ||
+      url.endsWith("/ManualWorkbench.tsx") ||
+      url.endsWith("/WorkbenchMap.tsx") ||
+      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
+      url.endsWith("/leafletBoundaryStub.ts")
+    ) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: transformSync(scopedSource(url), {
+          loader: url.endsWith(".ts") ? "ts" : "tsx",
+          format: "esm",
+          jsx: "automatic",
+        }).code,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { DesktopAgentWorkbench } = await import("../DesktopAgentWorkbench");
+const { ManualWorkbench } = await import("../ManualWorkbench");
+hooks.deregister();
+
+const HEFEI_BBOX: Bbox = {
+  west: 117.0,
+  south: 31.5,
+  east: 117.6,
+  north: 32.1,
+  crs: "EPSG:4326",
+};
+
+function makeScene(index: number, overrides: Partial<SceneRow> = {}): SceneRow {
+  const day = String((index % 28) + 1).padStart(2, "0");
+  return {
+    scene_id: `S1A_IW_SLC__1SDV_202610${day}T100000_${index}`,
+    file_name: `S1A_IW_SLC_${index}.zip`,
+    product_key: `key-${index}`,
+    acquisition_datetime: `2026-10-${day}T10:00:00Z`,
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    orbit_direction: index % 2 === 0 ? "ASCENDING" : "DESCENDING",
+    absolute_orbit: 50000 + index,
+    relative_orbit: 42,
+    path: 42,
+    frame: 100,
+    polarization: "VV VH",
+    beam_mode: "IW",
+    footprint_bbox: { ...HEFEI_BBOX },
+    footprint_geojson: null,
+    file_size_remote: 1_500_000_000,
+    has_url: true,
+    ...overrides,
+  };
+}
+
+function makeReadyChannel(): AgentChannelView {
+  return {
+    id: "ch-handoff",
+    protocol: "responses",
+    base_url: "https://example.invalid/v1",
+    model: "test-model",
+    reasoning_mode: "default",
+    models: [{ id: "test-model", input_types: ["text", "image"], reasoning_levels: [] }],
+    is_default: true,
+    key_ready: true,
+  } as unknown as AgentChannelView;
+}
+
+function createRecordingAgentBridge(
+  sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }>
+): DesktopAgentBridge {
+  const sessionId = "sess-handoff-1";
+  const eventsBySession = new Map<string, any[]>();
+  eventsBySession.set(sessionId, [
+    {
+      seq: 1,
+      ts: "2026-12-07T00:00:00Z",
+      kind: "user_message",
+      payload: { text: "历史消息" },
+    },
+    {
+      seq: 2,
+      ts: "2026-12-07T00:00:01Z",
+      kind: "assistant_text",
+      payload: { text: "历史回复" },
+    },
+  ]);
+
+  return {
+    channelsGet: async () => [makeReadyChannel()],
+    channelsModels: async () => ["test-model"],
+    channelsProbeDraft: async () => ({
+      result: { ok: true, code: null, status: 200, model_count: 1 },
+      models: ["test-model"],
+    }),
+    channelsSave: async () => [makeReadyChannel()],
+    sessionsList: async () => [
+      {
+        session_id: sessionId,
+        title: "Handoff Test Session",
+        created_at: "2026-12-07T00:00:00Z",
+        updated_at: "2026-12-07T00:00:01Z",
+        run_ids: [],
+      },
+    ],
+    sessionsCreate: async () => ({
+      session_id: sessionId,
+      title: "Handoff Test Session",
+      created_at: "2026-12-07T00:00:00Z",
+      updated_at: "2026-12-07T00:00:01Z",
+      run_ids: [],
+    }),
+    runsList: async () => [],
+    sessionWork: async () => [],
+    permissionModeGet: async () => ({
+      effective: "confirm_changes",
+      global_default: "confirm_changes",
+      session_override: null,
+    }),
+    permissionModeSet: async () => ({
+      effective: "confirm_changes",
+      global_default: "confirm_changes",
+      session_override: null,
+    }),
+    send: async (sid, text, context) => {
+      sentPayloads.push({ sessionId: sid, text, context });
+      const list = eventsBySession.get(sid) ?? [];
+      const nextSeq = list.length + 1;
+      list.push({
+        seq: nextSeq,
+        ts: "2026-12-07T00:01:00Z",
+        kind: "user_message",
+        payload: { text, context: context ?? null },
+      });
+      eventsBySession.set(sid, list);
+      return `run-${nextSeq}`;
+    },
+    streamPoll: async (sid, afterSeq) => {
+      const list = eventsBySession.get(sid) ?? [];
+      const filtered = list.filter((e) => e.seq > (afterSeq ?? 0));
+      const cursor = list.length > 0 ? list[list.length - 1].seq : 0;
+      return { events: filtered, cursor, has_more: false };
+    },
+    runCancel: async () => {},
+    confirmDecide: async () => {},
+    questionAnswer: async () => {},
+    stopAll: async () => ({
+      cancelled_runs: [],
+      cancelled_tasks: [],
+      failed_tasks: [],
+    }),
+    getActivityStatus: async () => ({
+      live_runs: 0,
+      agent_active_tasks: 0,
+      sessions_with_live_runs: [],
+    }),
+  } as unknown as DesktopAgentBridge;
+}
+
+test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B, dismiss, send payload, reverse sync, and 265 vs 253 total count alignment", async (t) => {
+  await t.test("1. Entry A + strict default isolation + structured SendContext delivery + clean user bubble", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    const agentBridge = createRecordingAgentBridge(sentPayloads);
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    const manualScenes = [
+      makeScene(1, { scene_id: "S2A_CLOUDY", product_type: "L2A", platform: "Sentinel-2A", native_metadata: { "eo:cloud_cover": 45.0 } }),
+      makeScene(2, { scene_id: "S2B_CLEAR", product_type: "L2A", platform: "Sentinel-2B", native_metadata: { "eo:cloud_cover": 1.8 } }),
+      makeScene(3, { scene_id: "S2A_MID", product_type: "L2A", platform: "Sentinel-2A", native_metadata: { "eo:cloud_cover": 12.5 } }),
+    ];
+
+    function Harness() {
+      const [route, setRoute] = useState<"workbench" | "agent">("workbench");
+      const [pendingHandoff, setPendingHandoff] = useState<WorkbenchHandoffSnapshot | null>(null);
+      const [agentScenes, setAgentScenes] = useState<SceneRow[]>([]);
+      const [agentTotal, setAgentTotal] = useState<number>(0);
+      const [agentAoi, setAgentAoi] = useState<Bbox | null>(null);
+      const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+      const checkedIds = new Set(["S2B_CLEAR", "S2A_MID"]);
+
+      const availability = computeManualWorkbenchHandoffAvailability({
+        sourceId: "science.sentinel-2.l2a.v1",
+        sourceLabel: "Sentinel-2 L2A",
+        loadedCount: manualScenes.length,
+        totalCount: 30,
+        selectedCount: checkedIds.size,
+      });
+
+      const handleHandoff = (switchToAgent: boolean) => {
+        const snap = createWorkbenchHandoffSnapshot({
+          sourceId: "science.sentinel-2.l2a.v1",
+          sourceLabel: "Sentinel-2 L2A",
+          scenes: manualScenes,
+          totalCount: 30,
+          checkedSceneIds: checkedIds,
+          workingAoi: HEFEI_BBOX,
+          aoiLabel: "合肥市",
+        });
+        if (!snap) return;
+        setPendingHandoff(snap);
+        setAgentScenes(snap.scenes);
+        setAgentTotal(snap.totalCount);
+        setAgentAoi(snap.workingAoi);
+        setAgentPanelOpen(true);
+        if (switchToAgent) setRoute("agent");
+      };
+
+      return (
+        <div>
+          <div data-testid="active-route">{route}</div>
+          <div data-testid="agent-map-scene-count">{agentScenes.length}</div>
+          {route === "workbench" ? (
+            <ManualWorkbench
+              scientificMode="optical"
+              onScientificModeChange={() => {}}
+              onResetParams={() => {}}
+              availableSources={[]}
+              activeResourceId="science.sentinel-2.l2a.v1"
+              onSelectSource={() => {}}
+              platforms={[]}
+              onPlatformsChange={() => {}}
+              productType=""
+              onProductTypeChange={() => {}}
+              polarizations={[]}
+              onPolarizationsChange={() => {}}
+              beamModes={[]}
+              onBeamModesChange={() => {}}
+              lookDirection=""
+              onLookDirectionChange={() => {}}
+              workingAoi={HEFEI_BBOX}
+              workingGeometry={null}
+              aoiLabel="合肥市"
+              startDate="2026-10-01"
+              endDate="2026-10-31"
+              onStartDateChange={() => {}}
+              onEndDateChange={() => {}}
+              orbitDirection=""
+              onOrbitDirectionChange={() => {}}
+              relativeOrbit=""
+              onRelativeOrbitChange={() => {}}
+              frame=""
+              onFrameChange={() => {}}
+              demSource="cop30"
+              onDemSourceChange={() => {}}
+              demAutoWgs84={true}
+              onDemAutoWgs84Change={() => {}}
+              orbitSource="current"
+              onOrbitSourceChange={() => {}}
+              orbitLocalDir=""
+              onOrbitLocalDirChange={() => {}}
+              convertInputPath=""
+              onConvertInputPathChange={() => {}}
+              isSearching={false}
+              searchDisabled={false}
+              searchDirty={false}
+              onSearch={() => {}}
+              scenes={manualScenes}
+              batchTotalCount={30}
+              rowStates={new Map()}
+              selectedSceneId={null}
+              onSelectScene={() => {}}
+              checkedSceneIds={checkedIds}
+              onToggleCheckScene={() => {}}
+              onToggleCheckAll={() => {}}
+              onRowAction={() => {}}
+              onDownloadChecked={() => {}}
+              downloadBusy={false}
+              creatingItemIds={new Set()}
+              drawMode="rect"
+              drawActive={false}
+              onDrawModeChange={() => {}}
+              onDrawActiveChange={() => {}}
+              onClearLayers={() => {}}
+              onRectDraw={() => {}}
+              onPolygonDraw={() => {}}
+              onPointDraw={() => {}}
+              mapLayerKey="arcgisSatellite"
+              onLayerChange={() => {}}
+              onSendToAgent={() => handleHandoff(true)}
+            />
+          ) : (
+            <DesktopAgentWorkbench
+              openSessionId="sess-handoff-1"
+              workbenchAoi={agentAoi}
+              aoiLabel={agentAoi ? "合肥市" : ""}
+              scenes={agentScenes}
+              batchTotalCount={agentTotal}
+              panelOpen={agentPanelOpen}
+              onPanelOpenChange={setAgentPanelOpen}
+              pendingWorkbenchHandoff={pendingHandoff}
+              onDismissWorkbenchHandoff={() => setPendingHandoff(null)}
+              manualWorkbenchHandoffAvailability={availability}
+              onPullFromManualWorkbench={() => handleHandoff(false)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<Harness />);
+      // Default isolation before clicking Entry A: Agent map has 0 scenes
+      assert.equal(view.getByTestId("agent-map-scene-count").textContent, "0");
+
+      // Entry A button exists, is enabled, and reflects checked count (2)
+      const askAgentBtn = view.getByTestId("btn-send-workbench-to-agent") as HTMLButtonElement;
+      assert.equal(askAgentBtn.disabled, false);
+      assert.ok((askAgentBtn.textContent || "").includes("2"));
+
+      // Click Entry A -> switches to Agent, mounts chip in existing eyebrow, loads visual copy on Agent map
+      fireEvent.click(askAgentBtn);
+      await waitFor(() => {
+        assert.equal(view.getByTestId("active-route").textContent, "agent");
+        assert.equal(view.getByTestId("agent-map-scene-count").textContent, "3");
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+      });
+
+      const chipText = view.getByTestId("agent-workbench-handoff-chip").textContent || "";
+      assert.ok(chipText.includes("Sentinel-2 L2A"), `chip should include source name: ${chipText}`);
+      assert.ok(chipText.includes("30"), `chip should include full total count 30: ${chipText}`);
+      assert.ok(chipText.includes("2"), `chip should include selected count 2: ${chipText}`);
+      // Reuses existing eyebrow chip slot — no duplicate batch pill alongside handoff chip
+      assert.ok(view.queryByTestId("agent-context-batch-pill") === null);
+
+      // Type a question and send -> structured metadata delivered in SendContext.attachments
+      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "挑云量最低的 3 景" } });
+      await waitFor(() => {
+        const sendBtn = view.getByTestId("agent-send-btn") as HTMLButtonElement;
+        assert.equal(sendBtn.disabled, false);
+      });
+      fireEvent.click(view.getByTestId("agent-send-btn"));
+
+      await waitFor(() => {
+        assert.equal(sentPayloads.length, 1);
+      });
+
+      const sent = sentPayloads[0];
+      assert.equal(sent.text, "挑云量最低的 3 景");
+      const rawAtts = (sent.context as unknown as { attachments?: Array<Record<string, unknown>> })?.attachments ?? [];
+      assert.equal(rawAtts.length, 1);
+      assert.equal(rawAtts[0].kind, "text");
+      assert.equal(rawAtts[0].mime_type, "text/markdown");
+      const textContent = String(rawAtts[0].text_content || "");
+      assert.ok(textContent.includes("Sentinel-2 L2A"));
+      assert.ok(textContent.includes("total_matched=30"));
+      assert.ok(textContent.includes("[SELECTED] S2B_CLEAR"));
+      assert.ok(textContent.includes("cloud=1.8%"));
+
+      // After send: pending composer chip clears while synced scenes remain visible on Agent map
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
+      assert.equal(view.getByTestId("agent-map-scene-count").textContent, "3");
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+
+  await t.test("2. Entry B visibility, pull-to-mount, dismiss via x, and reverse sync button preserved", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    const agentBridge = createRecordingAgentBridge(sentPayloads);
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    let reverseSyncCalled = 0;
+    const manualScenes = [makeScene(1), makeScene(2)];
+
+    function EntryBHarness({ hasManualResults }: { hasManualResults: boolean }) {
+      const [pendingHandoff, setPendingHandoff] = useState<WorkbenchHandoffSnapshot | null>(null);
+      const [agentScenes, setAgentScenes] = useState<SceneRow[]>([]);
+      const [panelOpen, setPanelOpen] = useState(true);
+
+      const availability = computeManualWorkbenchHandoffAvailability({
+        sourceId: "science.sentinel-1.standard.v1",
+        sourceLabel: "Sentinel-1",
+        loadedCount: hasManualResults ? manualScenes.length : 0,
+        totalCount: hasManualResults ? 48 : 0,
+        selectedCount: 0,
+      });
+
+      return (
+        <DesktopAgentWorkbench
+          openSessionId="sess-handoff-1"
+          scenes={agentScenes}
+          batchTotalCount={agentScenes.length > 0 ? 48 : 0}
+          panelOpen={panelOpen}
+          onPanelOpenChange={setPanelOpen}
+          pendingWorkbenchHandoff={pendingHandoff}
+          onDismissWorkbenchHandoff={() => setPendingHandoff(null)}
+          manualWorkbenchHandoffAvailability={availability}
+          onOpenInMapWorkbench={() => {
+            reverseSyncCalled += 1;
+          }}
+          onPullFromManualWorkbench={() => {
+            const snap = createWorkbenchHandoffSnapshot({
+              sourceId: "science.sentinel-1.standard.v1",
+              sourceLabel: "Sentinel-1",
+              scenes: manualScenes,
+              totalCount: 48,
+            });
+            if (!snap) return;
+            setPendingHandoff(snap);
+            setAgentScenes(snap.scenes);
+          }}
+        />
+      );
+    }
+
+    try {
+      // When Manual Workbench has NO results, Entry B button must NOT be rendered
+      const emptyView = render(<EntryBHarness hasManualResults={false} />);
+      await waitFor(() => {
+        assert.ok(emptyView.queryByTestId("agent-composer-toolbar") !== null);
+      });
+      assert.ok(emptyView.queryByTestId("btn-pull-workbench-handoff") === null);
+      cleanup();
+
+      // When Manual Workbench HAS results, Entry B appears, stays isolated until clicked
+      const view = render(<EntryBHarness hasManualResults={true} />);
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("btn-pull-workbench-handoff") !== null);
+      });
+      assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      const pullBtn = view.getByTestId("btn-pull-workbench-handoff");
+      assert.ok((pullBtn.getAttribute("title") || "").includes("48"));
+
+      // Click Entry B -> mounts chip & loads scenes into Agent map
+      fireEvent.click(pullBtn);
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+        assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+      });
+
+      // Reverse direction ("同步到地图工作台") remains intact
+      fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+      assert.equal(reverseSyncCalled, 1);
+
+      // Dismiss chip via x before sending -> sends clean message without handoff attachment
+      fireEvent.click(view.getByTestId("btn-dismiss-workbench-handoff"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
+
+      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "普通提问" } });
+      await waitFor(() => {
+        assert.equal((view.getByTestId("agent-send-btn") as HTMLButtonElement).disabled, false);
+      });
+      fireEvent.click(view.getByTestId("agent-send-btn"));
+      await waitFor(() => {
+        assert.equal(sentPayloads.length, 1);
+      });
+      const rawAtts = (sentPayloads[0].context as unknown as { attachments?: unknown[] })?.attachments ?? [];
+      assert.equal(rawAtts.length, 0);
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+
+  await t.test("3. Regression: composer eyebrow chip displays FULL total scene count (265) matching map bottom bar instead of loaded subset (253)", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    const agentBridge = createRecordingAgentBridge(sentPayloads);
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    const loadedSubset253 = Array.from({ length: 253 }, (_, i) => makeScene(i + 1));
+    const sessionBatch: AgentSessionBatchEntry = {
+      batchId: "batch-s1-265",
+      resourceId: "science.sentinel-1.standard.v1",
+      revision: 1,
+      scenes: loadedSubset253,
+      rowStates: new Map(),
+      totalCount: 265,
+      updatedAtMs: Date.now(),
+    };
+
+    try {
+      const view = render(
+        <DesktopAgentWorkbench
+          openSessionId="sess-handoff-1"
+          workbenchAoi={HEFEI_BBOX}
+          aoiLabel="地图绘制矩形"
+          scenes={loadedSubset253}
+          batchTotalCount={265}
+          sessionBatches={[sessionBatch]}
+          activeBatchFilter="all"
+          panelOpen={true}
+        />
+      );
+
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-context-batch-pill") !== null);
+        assert.ok(view.queryByTestId("agent-map-bottom-dock") !== null);
+      });
+
+      const eyebrowPillText = view.getByTestId("agent-context-batch-pill").textContent || "";
+      const mapDockText = view.getByTestId("agent-map-bottom-dock").textContent || "";
+
+      assert.ok(
+        eyebrowPillText.includes("265"),
+        `composer eyebrow chip must show full total 265, got: ${eyebrowPillText}`
+      );
+      assert.ok(
+        !eyebrowPillText.includes("253"),
+        `composer eyebrow chip must NOT show truncated subset 253, got: ${eyebrowPillText}`
+      );
+      assert.ok(
+        mapDockText.includes("265"),
+        `map bottom dock must also show 265, got: ${mapDockText}`
+      );
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+});

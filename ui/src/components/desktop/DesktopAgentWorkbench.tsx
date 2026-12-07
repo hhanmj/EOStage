@@ -90,6 +90,12 @@ import {
   resolveAgentToolDisplayName,
   resolveAoiSync,
 } from "@/shell/api/agentLogic";
+import {
+  buildWorkbenchHandoffWireAttachment,
+  resolveAgentComposerTotalSceneCount,
+  type ManualWorkbenchHandoffAvailability,
+  type WorkbenchHandoffSnapshot,
+} from "@/shell/api/workbenchAgentHandoff";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
 import { GeoVectorArtifactCard } from "./GeoVectorArtifactCard";
 import {
@@ -386,6 +392,10 @@ export interface DesktopAgentWorkbenchProps {
     batchId?: string | null
   ) => void | Promise<void>;
   onSyncWorkingAoi?: () => void | Promise<void>;
+  pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
+  onDismissWorkbenchHandoff?: () => void;
+  manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
+  onPullFromManualWorkbench?: () => void;
   drawMode?: WorkbenchDrawMode;
   drawActive?: boolean;
   onDrawModeChange?: (mode: WorkbenchDrawMode) => void;
@@ -627,6 +637,10 @@ export function DesktopAgentWorkbench({
   onSelectBatchFilter,
   onOpenInMapWorkbench,
   onSyncWorkingAoi,
+  pendingWorkbenchHandoff = null,
+  onDismissWorkbenchHandoff,
+  manualWorkbenchHandoffAvailability = null,
+  onPullFromManualWorkbench,
   drawMode = "rect",
   drawActive = false,
   onDrawModeChange,
@@ -878,6 +892,29 @@ export function DesktopAgentWorkbench({
       : filteredStandaloneScenes.length !== scenes.length
         ? filteredStandaloneScenes.length
         : (batchTotalCount ?? hydratedBatchTotalCount);
+  const composerTotalScenesCount = resolveAgentComposerTotalSceneCount({
+    effectiveBatchTotalCount,
+    effectiveScenesLength: effectiveScenes.length,
+  });
+  const workbenchHandoffLabel = useMemo(() => {
+    if (!pendingWorkbenchHandoff) return null;
+    const name = pendingWorkbenchHandoff.sourceLabel || t("agent.liveContext.currentResults");
+    if (pendingWorkbenchHandoff.selectedSceneIds.length > 0) {
+      return t("agent.liveContext.workbenchHandoffChipSelected", {
+        name,
+        count: pendingWorkbenchHandoff.totalCount,
+        selected: pendingWorkbenchHandoff.selectedSceneIds.length,
+      });
+    }
+    return t("agent.liveContext.workbenchHandoffChip", {
+      name,
+      count: pendingWorkbenchHandoff.totalCount,
+    });
+  }, [pendingWorkbenchHandoff, t]);
+  const pendingWorkbenchHandoffRef = useRef(pendingWorkbenchHandoff);
+  pendingWorkbenchHandoffRef.current = pendingWorkbenchHandoff;
+  const workbenchHandoffLabelRef = useRef(workbenchHandoffLabel);
+  workbenchHandoffLabelRef.current = workbenchHandoffLabel;
   const effectiveRowStates =
     effectiveBatchCollection.batches.length > 0 ? effectiveBatchCollection.rowStates : rowStates;
   const effectiveActiveBatchId = effectiveBatchCollection.activeBatchId ?? batchId;
@@ -3569,6 +3606,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     options?: {
       clearComposerOnSuccess?: boolean;
       clearAttachmentsOnSuccess?: boolean;
+      clearWorkbenchHandoffOnSuccess?: boolean;
       attachments?: readonly ComposerAttachment[];
       targetSessionOverride?: string | null;
       retryOnBusy?: boolean;
@@ -3631,6 +3669,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       if (options?.clearAttachmentsOnSuccess) {
         setComposerAttachments([]);
         setAttachmentError(null);
+      }
+      if (options?.clearWorkbenchHandoffOnSuccess) {
+        onDismissWorkbenchHandoff?.();
       }
       setDemoNotice(t("agent.workbench.demoMessageSent"));
       return;
@@ -3802,6 +3843,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setComposerAttachments([]);
         setAttachmentError(null);
       }
+      if (options?.clearWorkbenchHandoffOnSuccess) {
+        onDismissWorkbenchHandoff?.();
+      }
       setLiveDelta(null);
       ensureCachedRunStartedAt(runId, Date.now());
       setActiveRunId(runId);
@@ -3839,17 +3883,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   };
 
-  // 发送输入框消息：空闲时直接发送（支持纯文本或附带图片/文件）；回复进行中按「通用设置」走排队等待或立即引导
+  // 发送输入框消息：空闲时直接发送（支持纯文本、图片/文件或显式工作台引用）；回复进行中按「通用设置」走排队等待或立即引导
   const handleSendMessage = async () => {
     const trimmed = inputText.trim();
     const pendingAttachments = composerAttachmentsRef.current;
-    if ((!trimmed && pendingAttachments.length === 0) || channelReadiness.disabled) return;
+    const pendingHandoff = pendingWorkbenchHandoffRef.current;
+    const handoffLabel = workbenchHandoffLabelRef.current;
+    const handoffComposerAtt: ComposerAttachment | null =
+      pendingHandoff && handoffLabel
+        ? (() => {
+            const wire = buildWorkbenchHandoffWireAttachment(pendingHandoff, handoffLabel);
+            return {
+              id: `att-handoff-${pendingHandoff.id}`,
+              kind: wire.kind,
+              name: wire.name,
+              mimeType: wire.mime_type,
+              sizeBytes: wire.size_bytes ?? 0,
+              textContent: wire.text_content,
+            };
+          })()
+        : null;
+    const effectiveSendAttachments = handoffComposerAtt
+      ? [
+          ...pendingAttachments.slice(0, Math.max(0, MAX_COMPOSER_ATTACHMENTS - 1)),
+          handoffComposerAtt,
+        ]
+      : pendingAttachments;
+    if ((!trimmed && effectiveSendAttachments.length === 0) || channelReadiness.disabled) return;
 
     if ((!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) && !isSteering) {
       await handleSendText(trimmed, {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
-        attachments: pendingAttachments,
+        clearWorkbenchHandoffOnSuccess: Boolean(handoffComposerAtt),
+        attachments: effectiveSendAttachments,
       });
       return;
     }
@@ -3858,9 +3925,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setInputText("");
       setComposerAttachments([]);
       setAttachmentError(null);
+      if (handoffComposerAtt) onDismissWorkbenchHandoff?.();
       pendingSteerPayloadRef.current = {
         text: trimmed,
-        ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
+        ...(effectiveSendAttachments.length > 0 ? { attachments: effectiveSendAttachments } : {}),
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
@@ -3877,13 +3945,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
     setInputText("");
     setComposerAttachments([]);
     setAttachmentError(null);
+    if (handoffComposerAtt) onDismissWorkbenchHandoff?.();
     setQueuedMessages((prev) => [
       ...prev,
       {
         id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         text: trimmed,
-        ...(pendingAttachments.length > 0
-          ? { attachments: pendingAttachments, attachmentCount: pendingAttachments.length }
+        ...(effectiveSendAttachments.length > 0
+          ? { attachments: effectiveSendAttachments, attachmentCount: effectiveSendAttachments.length }
           : {}),
       },
     ]);
@@ -5231,6 +5300,32 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <div className="w-full" data-testid="agent-home-composer-shell">
                   <AgentComposer
                     eyebrow={
+                      pendingWorkbenchHandoff && workbenchHandoffLabel ? (
+                        <AgentComposerEyebrow
+                          hasBoundAoi={Boolean(workbenchAoi)}
+                          aoiLabel={aoiLabel}
+                          onOpenMap={() => openSplitPanel("map")}
+                          onSelectAdminRegion={onLocateAdminBoundary}
+                          onClearAoi={onClearLayers}
+                          sourceLabel={pendingWorkbenchHandoff.sourceLabel}
+                          scenesCount={composerTotalScenesCount}
+                          checkedCount={checkedSceneIds.size}
+                          onOpenResults={() => openSplitPanel("results")}
+                          activeTaskCount={sessionTaskProgress.activeTaskCount}
+                          completedTaskCount={sessionTaskProgress.completedTaskCount}
+                          onOpenTasks={() => openSplitPanel("task")}
+                          queuedMessages={queuedMessages}
+                          isSteering={isSteering}
+                          onSteerQueued={handleSteerQueued}
+                          onEditQueued={handleEditQueued}
+                          onRemoveQueued={handleRemoveQueued}
+                          workbenchHandoff={{
+                            label: workbenchHandoffLabel,
+                            onDismiss: () => onDismissWorkbenchHandoff?.(),
+                            onOpenMap: () => openSplitPanel("map"),
+                          }}
+                        />
+                      ) : (
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <span
@@ -5277,6 +5372,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           </button>
                         </div>
                       </div>
+                      )
                     }
                     value={inputText}
                     onInputChange={setInputText}
@@ -5289,6 +5385,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
+                    hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
+                    manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
+                    onPullFromManualWorkbench={onPullFromManualWorkbench}
                     channelReadiness={channelReadiness}
                     channels={channels}
                     sessionId={activeSessionId || null}
@@ -6468,7 +6567,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           sourceNames,
                           batchLabelsById,
                         })}
-                        scenesCount={effectiveScenes.length}
+                        scenesCount={composerTotalScenesCount}
                         checkedCount={checkedSceneIds.size}
                         onOpenResults={() => openSplitPanel("results")}
                         activeTaskCount={sessionTaskProgress.activeTaskCount}
@@ -6479,6 +6578,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         onSteerQueued={handleSteerQueued}
                         onEditQueued={handleEditQueued}
                         onRemoveQueued={handleRemoveQueued}
+                        workbenchHandoff={
+                          pendingWorkbenchHandoff && workbenchHandoffLabel
+                            ? {
+                                label: workbenchHandoffLabel,
+                                onDismiss: () => onDismissWorkbenchHandoff?.(),
+                                onOpenMap: () => openSplitPanel("map"),
+                              }
+                            : null
+                        }
                       />
                     }
                     value={inputText}
@@ -6493,6 +6601,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
+                    hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
+                    manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
+                    onPullFromManualWorkbench={onPullFromManualWorkbench}
                     sendTitleOverride={
                       composerActivelyBusy
                         ? busySendMode === "steer"

@@ -472,6 +472,13 @@ export const agent = {
     tasksDownloading: "下载中 {active}",
     tasksDownloadingWithDone: "下载中 {active} · 已完成 {done}",
     tasksCompleted: "已完成任务 {done}",
+    workbenchHandoffChip: "工作台检索 · {name} · {count} 景",
+    workbenchHandoffChipSelected: "工作台检索 · {name} · {count} 景（已选 {selected} 景）",
+    dismissWorkbenchHandoff: "移除工作台检索引用",
+    viewWorkbenchHandoffOnMap: "在 Agent 地图中查看带入的工作台检索结果",
+    pullWorkbenchResults: "引用工作台最近检索",
+    pullWorkbenchResultsTooltip: "导入工作台：{name} · {count} 景",
+    pullWorkbenchResultsTooltipSelected: "导入工作台：{name} · {count} 景（已选 {selected} 景）",
   },
   conversation: {
     milliseconds: "{count} 毫秒",

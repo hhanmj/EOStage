@@ -474,6 +474,13 @@ export const agent: Messages["agent"] = {
     tasksDownloading: "ダウンロード中 {active}",
     tasksDownloadingWithDone: "ダウンロード中 {active} · 完了 {done}",
     tasksCompleted: "完了タスク {done}",
+    workbenchHandoffChip: "ワークベンチ検索 · {name} · {count} シーン",
+    workbenchHandoffChipSelected: "ワークベンチ検索 · {name} · {count} シーン（{selected} 件選択）",
+    dismissWorkbenchHandoff: "ワークベンチ検索の引用を削除",
+    viewWorkbenchHandoffOnMap: "取り込んだワークベンチ検索結果を Agent 地図で表示",
+    pullWorkbenchResults: "ワークベンチ検索を引用",
+    pullWorkbenchResultsTooltip: "ワークベンチから取り込み：{name} · {count} シーン",
+    pullWorkbenchResultsTooltipSelected: "ワークベンチから取り込み：{name} · {count} シーン（{selected} 件選択）",
   },
   conversation: {
     milliseconds: "{count} ミリ秒",
