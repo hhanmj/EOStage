@@ -125,6 +125,7 @@ export interface AgentComposerProps {
   onDrawRect?: () => void;
   onOpenAdminRegion?: () => void;
   onVectorFile?: (file: File) => void;
+  onVectorFiles?: (files: File[]) => void;
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
@@ -196,6 +197,7 @@ export function AgentComposer({
   onDrawRect,
   onOpenAdminRegion,
   onVectorFile,
+  onVectorFiles,
   attachments: controlledAttachments,
   sessionHasImages = false,
   onAddAttachments,
@@ -672,10 +674,9 @@ export function AgentComposer({
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file && isAcceptedVectorFileName(file.name)) {
-      onVectorFile?.(file);
-    }
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 1 && isAcceptedVectorFileName(files[0].name)) onVectorFile?.(files[0]);
+    else if (files.length > 1) onVectorFiles?.(files);
     e.target.value = "";
   };
 
@@ -705,13 +706,10 @@ export function AgentComposer({
     setIsDragOver(false);
     const files = Array.from(e.dataTransfer?.files ?? []);
     if (files.length === 0) return;
-    if (
-      onVectorFile &&
-      files.length === 1 &&
-      isAcceptedVectorFileName(files[0].name) &&
-      !files[0].name.toLowerCase().endsWith(".json")
-    ) {
-      onVectorFile(files[0]);
+    const vectorFiles = files.filter((file) => isAcceptedVectorFileName(file.name) || ["\.dbf", "\.shx", "\.prj", "\.cpg"].some((extension) => file.name.toLowerCase().endsWith(extension)));
+    if (vectorFiles.length > 0 && (onVectorFiles || (onVectorFile && vectorFiles.length === 1 && isAcceptedVectorFileName(vectorFiles[0].name)))) {
+      if (onVectorFiles) onVectorFiles(vectorFiles);
+      else onVectorFile?.(vectorFiles[0]);
       return;
     }
     void handleAddFiles(files);

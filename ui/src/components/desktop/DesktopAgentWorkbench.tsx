@@ -58,13 +58,12 @@ import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { Bbox, AoiPreviewOk } from "@/lib/bridge";
 import {
-  previewAoiFileBytes,
   resolveAdminBoundary,
-  setWorkingAoiGeojsonFeatures,
   pickDirectory,
   getCredentialStatus,
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget } from "@/lib/vectorDropImport";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -211,7 +210,6 @@ import {
 } from "@/shell/api/agentComposerLogic";
 import { notifyChannelsChanged, subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
-import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import {
   parseStoredModelSelection,
   resolveEffectiveModelSelection,
@@ -2349,40 +2347,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
   );
 
   // 矢量文件导入处理
-  const readFileAsBase64 = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = reader.result;
-        if (typeof result === "string") {
-          const base64 = extractBase64FromDataUrl(result);
-          resolve(base64);
-        } else {
-          reject(new Error(t("agent.workbench.fileReadFailed")));
-        }
-      };
-      reader.onerror = () => reject(reader.error || new Error(t("agent.workbench.fileReadFailed")));
-      reader.readAsDataURL(file);
-    });
-  };
-
   const handleVectorFile = useCallback(
-    async (file: File) => {
+    async (files: readonly File[]) => {
       setVectorBusy(true);
       setVectorError(null);
       try {
-        const base64Data = await readFileAsBase64(file);
-        const preview = await previewAoiFileBytes(file.name, base64Data);
-        if (!preview.ok) {
-          setVectorError(preview.error || t("agent.workbench.vectorPreviewFailed"));
+        const parsed = await previewVectorFromHtml5Files(files);
+        if (!parsed.ok) {
+          setVectorError(parsed.error);
           return;
         }
+        const preview = parsed.preview;
         if (!preview.geojson) {
           setVectorError(t("agent.workbench.noGeometry"));
           return;
         }
         if (preview.features && preview.features.length > 1) {
-          setPendingVectorPreview({ fileName: file.name, preview });
+          setPendingVectorPreview({ fileName: parsed.primaryFile, preview });
           return;
         }
         const featureIds = preview.features
@@ -2390,27 +2371,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
               (f) => f.id || (f.properties?.id as string) || String(f.index ?? 0)
             )
           : [];
-        const displayName = vectorAoiDisplayName(file.name) || t("agent.workbench.vectorSelection");
-        const result = await setWorkingAoiGeojsonFeatures(
-          preview.geojson,
+        const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("agent.workbench.vectorSelection");
+        const result = await importVectorPreview(preview, parsed.primaryFile, {
+          persistWorkingAoi: false,
           featureIds,
-          preview.display_field || "",
-          "merge",
-          displayName
-        );
+          displayName,
+        });
         if (!result.ok) {
           setVectorError(result.error || t("agent.workbench.vectorNormalizeFailed"));
           return;
         }
-        if (
-          result.bbox &&
-          Array.isArray(result.bbox) &&
-          result.bbox.length === 4
-        ) {
-          const [west, south, east, north] = result.bbox;
-          const crs = (result.crs as any) || "EPSG:4326";
-          onUpdateWorkbenchAoi?.({ west, south, east, north, crs }, displayName);
-        }
+        onUpdateWorkbenchAoi?.(result.bbox, displayName);
       } catch (err) {
         setVectorError(
           explainActionError(err, t("agent.workbench.vectorUnknownError"))
@@ -2422,6 +2393,35 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [onUpdateWorkbenchAoi]
   );
 
+  useNativeVectorDropTarget({
+    enabled: true,
+    priority: 5,
+    onHoverChange: () => {},
+    onPathsDropped: (paths) => {
+      setVectorBusy(true);
+      setVectorError(null);
+      void previewVectorFromNativePaths(paths).then(async (parsed) => {
+        if (!parsed.ok) {
+          setVectorError(parsed.error);
+          return;
+        }
+        if ((parsed.preview.features?.length ?? 0) > 1) {
+          setPendingVectorPreview({ fileName: parsed.primaryFile, preview: parsed.preview });
+          return;
+        }
+        // Agent drops update only this conversation's AOI; they must not
+        // replace the Manual Workbench's persisted working AOI.
+        const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: false });
+        if (!imported.ok) {
+          setVectorError(imported.error);
+          return;
+        }
+        onUpdateWorkbenchAoi?.(imported.bbox, imported.label);
+      }).catch((err) => setVectorError(explainActionError(err, t("agent.workbench.vectorUnknownError")))
+      ).finally(() => setVectorBusy(false));
+    },
+  });
+
   const handleConfirmVectorPicker = useCallback(
     async (params: {
       featureIds: string[];
@@ -2432,26 +2432,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setVectorBusy(true);
       setVectorError(null);
       try {
-        const result = await setWorkingAoiGeojsonFeatures(
-          pendingVectorPreview.preview.geojson,
-          params.featureIds,
-          params.displayField,
-          "merge",
-          params.displayName
-        );
+        const result = await importVectorPreview(pendingVectorPreview.preview, pendingVectorPreview.fileName, {
+          persistWorkingAoi: false,
+          featureIds: params.featureIds,
+          displayName: params.displayName,
+        });
         if (!result.ok) {
           setVectorError(result.error || t("agent.workbench.vectorNormalizeFailed"));
           return;
         }
-        if (
-          result.bbox &&
-          Array.isArray(result.bbox) &&
-          result.bbox.length === 4
-        ) {
-          const [west, south, east, north] = result.bbox;
-          const crs = (result.crs as any) || "EPSG:4326";
-          onUpdateWorkbenchAoi?.({ west, south, east, north, crs }, params.displayName);
-        }
+        onUpdateWorkbenchAoi?.(result.bbox, params.displayName);
         setPendingVectorPreview(null);
       } catch (err) {
         setVectorError(
@@ -5305,7 +5295,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onPermissionClearSession={handlePermissionClearSession}
                     onDrawRect={handleDrawRectAction}
                     onOpenAdminRegion={onLocateAdminBoundary}
-                    onVectorFile={handleVectorFile}
+                    onVectorFile={(file) => { void handleVectorFile([file]); }}
+                    onVectorFiles={(files) => { void handleVectorFile(files); }}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={t("agent.composer.defaultPlaceholder")}
@@ -6516,7 +6507,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onPermissionClearSession={handlePermissionClearSession}
                     onDrawRect={handleDrawRectAction}
                     onOpenAdminRegion={onLocateAdminBoundary}
-                    onVectorFile={handleVectorFile}
+                    onVectorFile={(file) => { void handleVectorFile([file]); }}
+                    onVectorFiles={(files) => { void handleVectorFile(files); }}
                     vectorBusy={vectorBusy}
                     vectorError={vectorError}
                     placeholder={

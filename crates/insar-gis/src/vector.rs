@@ -509,7 +509,19 @@ fn transform_coordinate_arrays(
             }
         }
         Value::Object(object) => {
-            if let Some(coordinates) = object.get_mut("coordinates") {
+            if let Some(features) = object.get_mut("features").and_then(Value::as_array_mut) {
+                for feature in features {
+                    transform_coordinate_arrays(feature, transform, trans)?;
+                }
+            } else if let Some(geometries) =
+                object.get_mut("geometries").and_then(Value::as_array_mut)
+            {
+                for geometry in geometries {
+                    transform_coordinate_arrays(geometry, transform, trans)?;
+                }
+            } else if let Some(geometry) = object.get_mut("geometry") {
+                transform_coordinate_arrays(geometry, transform, trans)?;
+            } else if let Some(coordinates) = object.get_mut("coordinates") {
                 transform_coordinate_arrays(coordinates, transform, trans)?;
             }
         }
@@ -523,10 +535,13 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
     let mut buffer = Vec::new();
     let mut polygon_depth = 0usize;
     let mut outer_depth = 0usize;
+    let mut inner_depth = 0usize;
     let mut placemark_depth = 0usize;
     let mut capture_name = false;
     let mut name_text = String::new();
     let mut placemark_name = None;
+    let mut polygon_rings: Vec<Vec<Value>> = Vec::new();
+    let mut polygon_properties = json!({});
     let mut coordinates = false;
     let mut text = String::new();
     let mut features = Vec::new();
@@ -543,7 +558,8 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                 }
                 b"Polygon" => polygon_depth += 1,
                 b"outerBoundaryIs" if polygon_depth > 0 => outer_depth += 1,
-                b"coordinates" if polygon_depth > 0 && outer_depth > 0 => {
+                b"innerBoundaryIs" if polygon_depth > 0 => inner_depth += 1,
+                b"coordinates" if polygon_depth > 0 && (outer_depth > 0 || inner_depth > 0) => {
                     coordinates = true;
                     text.clear();
                 }
@@ -574,20 +590,27 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                 }
                 b"coordinates" if coordinates => {
                     let ring = parse_kml_coordinates(&text)?;
-                    let properties = placemark_name
+                    polygon_properties = placemark_name
                         .as_ref()
                         .map(|name| json!({"name": name}))
                         .unwrap_or_else(|| json!({}));
-                    features.push(json!({
-                        "type": "Feature",
-                        "properties": properties,
-                        "geometry": {"type": "Polygon", "coordinates": [ring]}
-                    }));
+                    polygon_rings.push(ring);
                     coordinates = false;
                     text.clear();
                 }
                 b"outerBoundaryIs" if outer_depth > 0 => outer_depth -= 1,
-                b"Polygon" if polygon_depth > 0 => polygon_depth -= 1,
+                b"innerBoundaryIs" if inner_depth > 0 => inner_depth -= 1,
+                b"Polygon" if polygon_depth > 0 => {
+                    polygon_depth -= 1;
+                    if !polygon_rings.is_empty() {
+                        features.push(json!({
+                            "type": "Feature",
+                            "properties": polygon_properties,
+                            "geometry": {"type": "Polygon", "coordinates": std::mem::take(&mut polygon_rings).into_iter().map(Value::Array).collect::<Vec<_>>()}
+                        }));
+                    }
+                    polygon_properties = json!({});
+                }
                 b"Placemark" if placemark_depth > 0 => placemark_depth -= 1,
                 _ => {}
             },
@@ -734,6 +757,13 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
                 format!("{label} 不是有效 ZIP"),
             )
         })?;
+    let comment_len = read_u16(bytes, eocd + 20).unwrap_or(0) as usize;
+    if eocd + 22 + comment_len != bytes.len() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            format!("{label} ZIP 结束记录不完整"),
+        ));
+    }
     let count = (read_u16(bytes, eocd + 10).unwrap_or(0) as usize).min(MAX_ZIP_ENTRIES);
     let central_size = read_u32(bytes, eocd + 12).unwrap_or(0) as usize;
     let central_offset = read_u32(bytes, eocd + 16).unwrap_or(0) as usize;
@@ -942,7 +972,7 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
             "Shapefile Polygon 坐标被截断",
         ));
     }
-    let mut rings = Vec::new();
+    let mut rings: Vec<Vec<Value>> = Vec::new();
     let mut starts = Vec::with_capacity(parts);
     for index in 0..parts {
         starts.push(read_i32_le(content, parts_start + index * 4).unwrap_or(-1));
@@ -990,17 +1020,90 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
         }
         rings.push(ring);
     }
-    let geometry_type = if rings.len() == 1 {
-        "Polygon"
+    // Shapefile stores all parts flat. Rings contained by another ring are
+    // holes, not independent polygons; keep disjoint outers in a MultiPolygon.
+    let mut outers: Vec<(usize, Vec<Vec<Value>>)> = Vec::new();
+    for (index, ring) in rings.iter().enumerate() {
+        let point = &ring[0];
+        let container_count = rings
+            .iter()
+            .enumerate()
+            .filter(|(other_index, other)| {
+                *other_index != index
+                    && signed_ring_area(other).abs() > signed_ring_area(ring).abs()
+                    && point_in_ring(
+                        point[0].as_f64().unwrap_or(f64::NAN),
+                        point[1].as_f64().unwrap_or(f64::NAN),
+                        other,
+                    )
+            })
+            .count();
+        if container_count % 2 == 0 {
+            outers.push((index, vec![ring.clone()]));
+        }
+    }
+    for (index, ring) in rings.iter().enumerate() {
+        let point = &ring[0];
+        let containers = outers
+            .iter()
+            .enumerate()
+            .filter(|(_, (outer, polygon))| {
+                *outer != index
+                    && point_in_ring(
+                        point[0].as_f64().unwrap_or(f64::NAN),
+                        point[1].as_f64().unwrap_or(f64::NAN),
+                        &polygon[0],
+                    )
+            })
+            .collect::<Vec<_>>();
+        if containers.len() % 2 == 1 {
+            let (position, _) = containers
+                .into_iter()
+                .min_by(|a, b| {
+                    signed_ring_area(&a.1 .1[0])
+                        .abs()
+                        .total_cmp(&signed_ring_area(&b.1 .1[0]).abs())
+                })
+                .expect("odd container count has a minimum");
+            outers[position].1.push(ring.clone());
+        }
+    }
+    if outers.len() == 1 {
+        Ok(json!({ "type": "Polygon", "coordinates": outers[0].1 }))
     } else {
-        "MultiPolygon"
-    };
-    let coordinates = if geometry_type == "Polygon" {
-        json!(rings)
-    } else {
-        Value::Array(rings.into_iter().map(|ring| json!([ring])).collect())
-    };
-    Ok(json!({ "type": geometry_type, "coordinates": coordinates }))
+        Ok(
+            json!({ "type": "MultiPolygon", "coordinates": outers.into_iter().map(|(_, polygon)| polygon).collect::<Vec<_>>() }),
+        )
+    }
+}
+
+fn signed_ring_area(ring: &[Value]) -> f64 {
+    let mut area = 0.0;
+    for (index, point) in ring.iter().enumerate() {
+        let next = &ring[(index + 1) % ring.len()];
+        area += point[0].as_f64().unwrap_or(0.0) * next[1].as_f64().unwrap_or(0.0)
+            - next[0].as_f64().unwrap_or(0.0) * point[1].as_f64().unwrap_or(0.0);
+    }
+    area / 2.0
+}
+
+fn point_in_ring(x: f64, y: f64, ring: &[Value]) -> bool {
+    let mut inside = false;
+    for (index, point) in ring.iter().enumerate() {
+        let next = &ring[(index + 1) % ring.len()];
+        let (x1, y1) = (
+            point[0].as_f64().unwrap_or(0.0),
+            point[1].as_f64().unwrap_or(0.0),
+        );
+        let (x2, y2) = (
+            next[0].as_f64().unwrap_or(0.0),
+            next[1].as_f64().unwrap_or(0.0),
+        );
+        if (y1 > y) != (y2 > y) && x < (x2 - x1) * (y - y1) / (y2 - y1) + x1 {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 fn parse_dbf(bytes: &[u8]) -> Result<Vec<Map<String, Value>>, NativeGisError> {

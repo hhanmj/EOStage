@@ -738,9 +738,9 @@ impl ApplicationService {
             Ok(preview) => preview,
             Err(err) if err.code() == insar_gis::NativeGisErrorCode::GisEngineUnavailable => {
                 insar_gis::import_vector(&file_name, &bytes, &bundle)
-                    .map_err(|error| invalid(error.code().as_str()))?
+                    .map_err(|error| invalid(error.to_string()))?
             }
-            Err(err) => return Err(invalid(err.code().as_str())),
+            Err(err) => return Err(invalid(err.to_string())),
         };
         preview["path"] = Value::String(path);
         preview["source_kind"] = Value::String(source.to_owned());
@@ -1450,6 +1450,17 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
                     polygons.extend(items.iter().cloned());
                 }
             }
+            Some("GeometryCollection") => {
+                let nested = json!({"type": "FeatureCollection", "features": geometry
+                    .get("geometries").and_then(Value::as_array)
+                    .ok_or_else(|| invalid("normalized AOI GeometryCollection is empty"))?
+                    .iter().map(|geometry| json!({"type": "Feature", "geometry": geometry, "properties": {}}))
+                    .collect::<Vec<_>>()});
+                let flattened = geometry_for_binding(&nested)?;
+                if let Some(items) = flattened.get("coordinates").and_then(Value::as_array) {
+                    polygons.extend(items.iter().cloned());
+                }
+            }
             _ => return Err(invalid("normalized AOI contains unsupported geometry")),
         }
     }
@@ -1460,6 +1471,7 @@ fn geometry_for_binding(value: &Value) -> Result<Value, ApplicationServiceError>
 mod tests {
     use super::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService};
     use crate::ApplicationServiceConfig;
+    use base64::Engine;
     use insar_core::{FrozenSearchBatch, SnapshotItem};
     use serde_json::{json, Map};
 
@@ -1510,6 +1522,79 @@ mod tests {
             ..Default::default()
         });
         assert!(invalid_mode.is_err());
+    }
+
+    #[test]
+    fn click_and_drop_payloads_import_bytes_and_shapefile_sidecars() {
+        let service = service();
+        let encoded = crate::BASE64_STANDARD.encode(geojson().to_string().as_bytes());
+        let imported = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "bytes".to_owned(),
+                file_name: Some("click.geojson".to_owned()),
+                base64_data: Some(encoded),
+                ..Default::default()
+            })
+            .expect("click bytes payload");
+        assert_eq!(imported["total_features"], 1);
+
+        // A projected polygon without its sibling .prj must fail with the
+        // real local cause, not a bare error code.
+        let mut shp = Vec::new();
+        shp.extend_from_slice(&9994i32.to_be_bytes());
+        shp.extend_from_slice(&[0; 20]);
+        shp.extend_from_slice(&118u32.to_be_bytes());
+        shp.extend_from_slice(&1000i32.to_le_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        for value in [500000.0f64, 0.0, 500001.0, 1.0] {
+            shp.extend_from_slice(&value.to_le_bytes());
+        }
+        shp.extend_from_slice(&[0; 32]);
+        shp.extend_from_slice(&1i32.to_be_bytes());
+        shp.extend_from_slice(&64u32.to_be_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        for value in [500000.0f64, 0.0, 500001.0, 1.0] {
+            shp.extend_from_slice(&value.to_le_bytes());
+        }
+        shp.extend_from_slice(&1i32.to_le_bytes());
+        shp.extend_from_slice(&5i32.to_le_bytes());
+        shp.extend_from_slice(&0i32.to_le_bytes());
+        for point in [
+            [500000.0f64, 0.0],
+            [500001.0, 0.0],
+            [500001.0, 1.0],
+            [500000.0, 1.0],
+            [500000.0, 0.0],
+        ] {
+            shp.extend_from_slice(&point[0].to_le_bytes());
+            shp.extend_from_slice(&point[1].to_le_bytes());
+        }
+        let request = ApplicationAoiImportRequest {
+            source: "bundle".to_owned(),
+            files: Some(vec![
+                super::ApplicationAoiBundleFile {
+                    name: "aoi.shp".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(&shp),
+                },
+                super::ApplicationAoiBundleFile {
+                    name: "aoi.prj".to_owned(),
+                    base64: crate::BASE64_STANDARD.encode(b"EPSG:32651"),
+                },
+            ]),
+            ..Default::default()
+        };
+        let err = service
+            .aoi_import(&request)
+            .expect_err("projected Shapefile requires its CRS");
+        match err {
+            crate::ApplicationServiceError::InvalidRequest { reason } => {
+                assert!(
+                    reason.contains("runtime"),
+                    "real parser detail survives: {reason}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

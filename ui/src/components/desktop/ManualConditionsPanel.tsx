@@ -100,7 +100,6 @@ import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
 import {
-  previewAoiFileBytes,
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
@@ -109,8 +108,8 @@ import {
   queryOpenGeodata,
 } from "@/lib/bridge";
 import { explainActionError } from "@/shell/api/errorExplanations";
-import { bboxArrayToBbox, readFileAsBase64 } from "@/shell/api/vectorAoiImport";
-import { importVectorFromHtml5Files } from "@/lib/vectorDropImport";
+import { bboxArrayToBbox } from "@/shell/api/vectorAoiImport";
+import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget } from "@/lib/vectorDropImport";
 import { DEM_DATASET_OPTIONS } from "@/lib/demSources";
 import {
   sarFilterProfile,
@@ -1609,26 +1608,26 @@ export function ManualConditionsPanel({
     }
   };
 
-  const processVectorFile = async (file: File) => {
-    if (!isAcceptedVectorFileName(file.name)) {
+  const processVectorFiles = async (files: readonly File[]) => {
+    if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
       return;
     }
     setVectorBusy(true);
     setVectorError(null);
     try {
-      const base64Data = await readFileAsBase64(file);
-      const preview = await previewAoiFileBytes(file.name, base64Data);
-      if (!preview.ok) {
-        setVectorError(explainActionError(preview.error || t("mapWorkbench.conditions.vectorPreviewFailed"), t("mapWorkbench.conditions.vectorImportFailed")));
+      const parsed = await previewVectorFromHtml5Files(files);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(preview);
+          const missing = detectMissingComponentsFromError(parsed);
           if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+            onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
           }
         }
         return;
       }
+      const preview = parsed.preview;
       if (!preview.geojson) {
         setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
         return;
@@ -1642,14 +1641,14 @@ export function ManualConditionsPanel({
             (f) => f.id || (f.properties?.id as string) || String(f.index ?? 0)
           )
         : [];
-      const displayName = vectorAoiDisplayName(file.name) || t("mapWorkbench.conditions.vectorSelectionName");
+      const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
       await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
     } catch (err) {
       setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
         if (missing.length > 0) {
-          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFile(file));
+          onRequireRuntimeComponents(missing, "vector_reproject", () => processVectorFiles(files));
         }
       }
     } finally {
@@ -1658,56 +1657,53 @@ export function ManualConditionsPanel({
   };
 
   const handleVectorFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    await processVectorFile(file);
+    if (files.length > 0) await processVectorFiles(files);
   };
+
+  const importDroppedPaths = async (paths: readonly string[]) => {
+    setVectorBusy(true);
+    setVectorError(null);
+    try {
+      const parsed = await previewVectorFromNativePaths(paths);
+      if (!parsed.ok) {
+        setVectorError(parsed.error);
+        return;
+      }
+      if ((parsed.preview.features?.length ?? 0) > 1) {
+        setPendingVectorPreview(parsed.preview);
+        return;
+      }
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
+      if (!imported.ok) {
+        setVectorError(imported.error);
+        return;
+      }
+      setPendingVectorPreview(null);
+      onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
+    } catch (err) {
+      setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
+    } finally {
+      setVectorBusy(false);
+    }
+  };
+
+  // Native window drops must work even when the map pane is hidden. Map-level
+  // targets keep higher priority so dropping on the map follows its own flow.
+  useNativeVectorDropTarget({
+    enabled: true,
+    priority: 5,
+    onHoverChange: () => {},
+    onPathsDropped: (paths) => { void importDroppedPaths(paths); },
+  });
 
   const handleAoiDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    if (files.length === 1 && !/\.shp$/i.test(files[0].name)) {
-      await processVectorFile(files[0]);
-      return;
-    }
-    const droppedFiles = Array.from(files);
-    const runDropImport = async (fileList: readonly File[]) => {
-      setVectorBusy(true);
-      setVectorError(null);
-      try {
-        const imported = await importVectorFromHtml5Files(fileList, { persistWorkingAoi: true });
-        if (!imported.ok) {
-          setVectorError(imported.error);
-          if (onRequireRuntimeComponents) {
-            const missing = detectMissingComponentsFromError(imported);
-            if (missing.length > 0) {
-              onRequireRuntimeComponents(missing, "vector_reproject", () =>
-                runDropImport(droppedFiles),
-              );
-            }
-          }
-          return;
-        }
-        setPendingVectorPreview(null);
-        onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
-      } catch (err) {
-        setVectorError(explainActionError(err, t("mapWorkbench.conditions.vectorImportFailed")));
-        if (onRequireRuntimeComponents) {
-          const missing = detectMissingComponentsFromError(err);
-          if (missing.length > 0) {
-            onRequireRuntimeComponents(missing, "vector_reproject", () =>
-              runDropImport(droppedFiles),
-            );
-          }
-        }
-      } finally {
-        setVectorBusy(false);
-      }
-    };
-    await runDropImport(droppedFiles);
+    await processVectorFiles(Array.from(files));
   };
 
   const handleSelectOrbitSubMode = (mode: "current" | "local") => {
@@ -1925,7 +1921,8 @@ export function ManualConditionsPanel({
           <input
             ref={fileInputRef}
             type="file"
-            accept={AGENT_VECTOR_EXTENSIONS.join(",")}
+            accept={[...AGENT_VECTOR_EXTENSIONS, ".dbf", ".shx", ".prj", ".cpg"].join(",")}
+            multiple
             onChange={handleVectorFileSelect}
             className="hidden"
           />
