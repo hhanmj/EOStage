@@ -80,6 +80,8 @@ import {
 import {
   WorkbenchMap,
 } from "@/components/WorkbenchMap";
+import type { GlobeRuntime } from "@/components/WorkbenchGlobeMap";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { StatusStateCard } from "@/shell/components/StatusStateCard";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
@@ -396,6 +398,15 @@ export interface DesktopAgentWorkbenchProps {
   onPointDraw?: (lat: number, lng: number) => void;
   mapLayerKey?: MapLayerKey;
   onMapLayerChange?: (key: MapLayerKey) => void;
+  mapGlobeMode?: boolean;
+  onMapGlobeModeChange?: (enabled: boolean) => void;
+  mapTerrainEnabled?: boolean;
+  onMapTerrainEnabledChange?: (enabled: boolean) => void;
+  mapPlaceLabelMode?: PlaceLabelMode;
+  onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  resizeSuspended?: boolean;
+  globeRuntimeLoader?: () => Promise<GlobeRuntime>;
+  globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
   tiandituToken?: string;
   onOpenTileDownloadWorkbench?: (suggestedTileSource: string) => void;
   forcedSubscene?:
@@ -637,6 +648,15 @@ export function DesktopAgentWorkbench({
   onPointDraw,
   mapLayerKey = "arcgisSatellite",
   onMapLayerChange,
+  mapGlobeMode,
+  onMapGlobeModeChange,
+  mapTerrainEnabled,
+  onMapTerrainEnabledChange,
+  mapPlaceLabelMode,
+  onMapPlaceLabelModeChange,
+  resizeSuspended = false,
+  globeRuntimeLoader,
+  globeImageLoader,
   tiandituToken = "",
   onOpenTileDownloadWorkbench,
   forcedSubscene = null,
@@ -4553,6 +4573,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <WorkbenchMap
                   declutter
                   chrome="panel"
+                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
                   disableSceneHoverCard
                   verticalTopRightControls
                   topOverlayOffsetClass="top-3"
@@ -4614,6 +4635,15 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   onPointDraw={onPointDraw || (() => {})}
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
+                  globeToggleEnabled
+                  globeMode={mapGlobeMode}
+                  onGlobeModeChange={onMapGlobeModeChange}
+                  terrainEnabled={mapTerrainEnabled}
+                  onTerrainEnabledChange={onMapTerrainEnabledChange}
+                  placeLabelMode={mapPlaceLabelMode}
+                  onPlaceLabelModeChange={onMapPlaceLabelModeChange}
+                  globeRuntimeLoader={globeRuntimeLoader}
+                  globeImageLoader={globeImageLoader}
                   onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
                   swipeLeftLayer={swipeLeftLayer}
                   swipeRightLayer={swipeRightLayer}

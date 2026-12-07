@@ -2764,8 +2764,17 @@ export interface WorkbenchMapProps {
   /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
   globeRuntimeLoader?: () => Promise<GlobeRuntime>;
   globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
-  /** Enable the pure basemap view switch only on the main manual map workbench. */
+  /** Enable the 2D/3D globe view switch on workbenches that support 3D mode. */
   globeToggleEnabled?: boolean;
+  /** Controlled 2D/3D globe mode (falls back to internal state when omitted). */
+  globeMode?: boolean;
+  onGlobeModeChange?: (enabled: boolean) => void;
+  /** Controlled 3D terrain toggle (falls back to internal state when omitted). */
+  terrainEnabled?: boolean;
+  onTerrainEnabledChange?: (enabled: boolean) => void;
+  /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
+  placeLabelMode?: PlaceLabelMode;
+  onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
   /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
@@ -2845,6 +2854,12 @@ function WorkbenchMapComponent({
   globeRuntimeLoader,
   globeImageLoader,
   globeToggleEnabled = false,
+  globeMode: globeModeProp,
+  onGlobeModeChange,
+  terrainEnabled: terrainEnabledProp,
+  onTerrainEnabledChange,
+  placeLabelMode: placeLabelModeProp,
+  onPlaceLabelModeChange,
   resizeSuspended = false,
   extraFootprintLayers = [],
 }: WorkbenchMapProps) {
@@ -3048,7 +3063,15 @@ function WorkbenchMapComponent({
     : requestedLayerKey;
   const layer = MAP_LAYERS[effectiveLayerKey];
   const providerCrs = layer.crs;
-  const [placeLabelMode, setPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const [uncontrolledPlaceLabelMode, setUncontrolledPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const placeLabelMode = placeLabelModeProp ?? uncontrolledPlaceLabelMode;
+  const setPlaceLabelMode = useCallback(
+    (next: PlaceLabelMode) => {
+      if (placeLabelModeProp === undefined) setUncontrolledPlaceLabelMode(next);
+      onPlaceLabelModeChange?.(next);
+    },
+    [placeLabelModeProp, onPlaceLabelModeChange],
+  );
   const annotationPreference = useMemo<AnnotationOverlayPreference>(
     () => ({
       image: placeLabelMode === "image",
@@ -3218,12 +3241,30 @@ function WorkbenchMapComponent({
     [displayFitBbox, providerCrs],
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
-  const [globeMode, setGlobeMode] = useState(false);
+  const [uncontrolledGlobeMode, setUncontrolledGlobeMode] = useState(false);
+  const globeMode = globeToggleEnabled ? (globeModeProp ?? uncontrolledGlobeMode) : false;
+  const setGlobeMode = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(globeMode) : next;
+      if (globeModeProp === undefined) setUncontrolledGlobeMode(resolved);
+      onGlobeModeChange?.(resolved);
+    },
+    [globeMode, globeModeProp, onGlobeModeChange],
+  );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
   const [leafletScaleResolution, setLeafletScaleResolution] = useState(0);
   const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
-  const [terrainEnabled, setTerrainEnabled] = useState(true);
+  const [uncontrolledTerrainEnabled, setUncontrolledTerrainEnabled] = useState(true);
+  const terrainEnabled = terrainEnabledProp ?? uncontrolledTerrainEnabled;
+  const setTerrainEnabled = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === "function" ? next(terrainEnabled) : next;
+      if (terrainEnabledProp === undefined) setUncontrolledTerrainEnabled(resolved);
+      onTerrainEnabledChange?.(resolved);
+    },
+    [terrainEnabled, terrainEnabledProp, onTerrainEnabledChange],
+  );
   const [mapClearEpoch, setMapClearEpoch] = useState(0);
   const clearMapLayers = useCallback(() => {
     setMapClearEpoch((value) => value + 1);

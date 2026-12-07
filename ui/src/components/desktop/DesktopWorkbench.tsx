@@ -97,6 +97,7 @@ import { hydrateAgentSessionBatchIfCurrent } from "@/shell/api/agentSessionHydra
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   getWorkbenchToolOptions,
   updateWorkbenchToolOptions,
@@ -1269,6 +1270,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState<boolean>(false);
   const [mapLayerKey, setMapLayerKey] = useState<MapLayerKey>("arcgisSatellite");
+  const [mapGlobeMode, setMapGlobeMode] = useState<boolean>(false);
+  const [mapTerrainEnabled, setMapTerrainEnabled] = useState<boolean>(true);
+  const [mapPlaceLabelMode, setMapPlaceLabelMode] = useState<PlaceLabelMode>("image");
   const [taskWarning, setTaskWarning] = useState<string | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState<boolean>(() => {
     if (typeof window !== "undefined" && import.meta.env.DEV) {
@@ -11565,6 +11569,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onPointDraw={(lat, lng) => void handleAgentPointDraw(lat, lng)}
                 mapLayerKey={mapLayerKey}
                 onMapLayerChange={setMapLayerKey}
+                mapGlobeMode={mapGlobeMode}
+                onMapGlobeModeChange={setMapGlobeMode}
+                mapTerrainEnabled={mapTerrainEnabled}
+                onMapTerrainEnabledChange={setMapTerrainEnabled}
+                mapPlaceLabelMode={mapPlaceLabelMode}
+                onMapPlaceLabelModeChange={setMapPlaceLabelMode}
                 tiandituToken={tiandituToken}
                 onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
                 forcedSubscene={
@@ -11887,6 +11897,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onPointDraw={(lat, lng) => void handlePointDraw(lat, lng)}
               mapLayerKey={mapLayerKey}
               onLayerChange={setMapLayerKey}
+              mapGlobeMode={mapGlobeMode}
+              onMapGlobeModeChange={setMapGlobeMode}
+              mapTerrainEnabled={mapTerrainEnabled}
+              onMapTerrainEnabledChange={setMapTerrainEnabled}
+              mapPlaceLabelMode={mapPlaceLabelMode}
+              onMapPlaceLabelModeChange={setMapPlaceLabelMode}
               tiandituToken={tiandituToken}
               onOpenTileDownloadWorkbench={handleOpenTileDownloadWorkbench}
               syncedAgentLayers={syncedAgentLayers}

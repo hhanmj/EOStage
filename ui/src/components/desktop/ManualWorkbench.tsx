@@ -44,6 +44,7 @@ import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
 import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { useI18n } from "@/i18n";
 import type {
   RequiredRuntimeComponentId,
@@ -343,6 +344,13 @@ export interface ManualWorkbenchProps {
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
   /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
   resizeSuspended?: boolean;
+  /** Shared map display preferences synced with Agent view (strictly UI/display only, never data/results). */
+  mapGlobeMode?: boolean;
+  onMapGlobeModeChange?: (enabled: boolean) => void;
+  mapTerrainEnabled?: boolean;
+  onMapTerrainEnabledChange?: (enabled: boolean) => void;
+  mapPlaceLabelMode?: PlaceLabelMode;
+  onMapPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
 }
 
 export function ManualWorkbench({
@@ -493,6 +501,12 @@ export function ManualWorkbench({
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
   resizeSuspended = false,
+  mapGlobeMode,
+  onMapGlobeModeChange,
+  mapTerrainEnabled,
+  onMapTerrainEnabledChange,
+  mapPlaceLabelMode,
+  onMapPlaceLabelModeChange,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -1379,6 +1393,12 @@ export function ManualWorkbench({
       onLayerChange={onLayerChange}
       tiandituToken={tiandituToken}
       globeToggleEnabled
+      globeMode={mapGlobeMode}
+      onGlobeModeChange={onMapGlobeModeChange}
+      terrainEnabled={mapTerrainEnabled}
+      onTerrainEnabledChange={onMapTerrainEnabledChange}
+      placeLabelMode={mapPlaceLabelMode}
+      onPlaceLabelModeChange={onMapPlaceLabelModeChange}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
       extraFootprintLayers={syncedAgentLayers}
       topControls={

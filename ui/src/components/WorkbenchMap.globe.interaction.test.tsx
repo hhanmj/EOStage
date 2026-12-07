@@ -1,7 +1,12 @@
 import "../test-utils/setup-dom";
 import React, { useState } from "react";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import type { PlaceLabelMode } from "../lib/mapPlaceLabels";
+import type { MapLayerKey } from "./WorkbenchMap";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import L from "leaflet";
@@ -1080,5 +1085,164 @@ test("MetricScaleBar renders inside a high-contrast frosted pill matching siblin
   const scale3d = view.getByTestId("map-scale-bar");
   for (const token of ["h-7", "rounded-sp-sm", "border", "border-sp-line", "bg-sp-surface/95", "shadow-overlay", "backdrop-blur-md", "text-sp-text", "shrink-0"]) {
     assert.ok(scale3d.className.includes(token), `3D MetricScaleBar missing token ${token}`);
+  }
+});
+
+
+test("shared map display preferences stay synced across Manual and Agent views while keeping scenes and AOI strictly isolated", async () => {
+  const globeManual = fakeRuntime();
+  const globeAgent = fakeRuntime();
+  const agentAoi = { type: "Polygon", coordinates: [[[120, 22], [121, 22], [121, 23], [120, 23], [120, 22]]] };
+  const agentBbox = { west: 120, south: 22, east: 121, north: 23 };
+  const agentScenes: SceneRow[] = [{
+    ...scenes[0]!,
+    scene_id: "agent-only-scene",
+    product_key: "agent-only-scene",
+    orbit_direction: "DESCENDING",
+    footprint_bbox: agentBbox,
+    footprint_geojson: agentAoi,
+  }];
+
+  function DualViewHost() {
+    const [activeView, setActiveView] = useState<"manual" | "agent">("manual");
+    const [layerKey, setLayerKey] = useState<MapLayerKey>("arcgisSatellite");
+    const [globeMode, setGlobeMode] = useState(false);
+    const [terrainEnabled, setTerrainEnabled] = useState(true);
+    const [placeLabelMode, setPlaceLabelMode] = useState<PlaceLabelMode>("image");
+    const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
+    const [drawActive, setDrawActive] = useState(false);
+    return (
+      <div style={{ width: 1000, height: 600 }}>
+        <button type="button" data-testid="switch-view" onClick={() => setActiveView((v) => (v === "manual" ? "agent" : "manual"))}>
+          switch
+        </button>
+        {activeView === "manual" ? (
+          <WorkbenchMap
+            key="manual-map"
+            declutter
+            chrome="panel"
+            bbox={bbox}
+            aoiBbox={bbox}
+            aoiGeometry={aoi}
+            scenes={scenes}
+            layerKey={layerKey}
+            onLayerChange={setLayerKey}
+            globeToggleEnabled
+            globeMode={globeMode}
+            onGlobeModeChange={setGlobeMode}
+            terrainEnabled={terrainEnabled}
+            onTerrainEnabledChange={setTerrainEnabled}
+            placeLabelMode={placeLabelMode}
+            onPlaceLabelModeChange={setPlaceLabelMode}
+            tiandituToken="shared-key"
+            drawMode={drawMode}
+            drawActive={drawActive}
+            onDrawModeChange={setDrawMode}
+            onDrawActiveChange={setDrawActive}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globeManual.runtime}
+            globeImageLoader={fakeImageLoader}
+          />
+        ) : (
+          <WorkbenchMap
+            key="agent-map"
+            declutter
+            chrome="panel"
+            bbox={agentBbox}
+            aoiBbox={agentBbox}
+            aoiGeometry={agentAoi}
+            scenes={agentScenes}
+            layerKey={layerKey}
+            onLayerChange={setLayerKey}
+            globeToggleEnabled
+            globeMode={globeMode}
+            onGlobeModeChange={setGlobeMode}
+            terrainEnabled={terrainEnabled}
+            onTerrainEnabledChange={setTerrainEnabled}
+            placeLabelMode={placeLabelMode}
+            onPlaceLabelModeChange={setPlaceLabelMode}
+            tiandituToken="shared-key"
+            drawMode={drawMode}
+            drawActive={drawActive}
+            onDrawModeChange={setDrawMode}
+            onDrawActiveChange={setDrawActive}
+            onClearLayers={() => {}}
+            onRectDraw={() => {}}
+            onPolygonDraw={() => {}}
+            onPointDraw={() => {}}
+            globeRuntimeLoader={async () => globeAgent.runtime}
+            globeImageLoader={fakeImageLoader}
+          />
+        )}
+      </div>
+    );
+  }
+
+  const view = render(<DualViewHost />);
+  // In Manual view: switch to 3D, disable terrain, switch place labels to vector (cva)
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globeManual.layers.has("globe-aoi-fill"), true));
+  fireEvent.click(view.getByTestId("camera-dock-terrain"));
+  await waitFor(() => assert.equal(globeManual.state.terrain, null));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(within(view.getByTestId("map-layers-popover")).getByTestId("place-labels-option-vector"));
+  assert.equal(globeManual.state.layouts["globe-place-labels-vector:visibility"], "visible");
+
+  // Switch to Agent view: 3D mode, terrain=off, and placeLabelMode=vector are preserved, while Agent keeps its own isolated scenes
+  fireEvent.click(view.getByTestId("switch-view"));
+  await waitFor(() => assert.equal(globeAgent.layers.has("globe-aoi-fill"), true));
+  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "false");
+  assert.equal(globeAgent.state.terrain, null);
+  assert.equal(globeAgent.state.layouts["globe-place-labels-vector:visibility"], "visible");
+  assert.equal(globeAgent.state.layouts["globe-place-labels:visibility"], "none");
+  const agentFeatures = globeAgent.sources.get("globe-scenes").data.features as Array<{ properties: Record<string, unknown> }>;
+  assert.deepEqual(agentFeatures.map((f) => f.properties.sceneId), ["agent-only-scene"]);
+  assert.equal(agentFeatures[0]?.properties.color, "#f97316");
+
+  // In Agent view: switch place labels to terrain (cta) and re-enable 3D terrain, then return to Manual view
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  fireEvent.click(within(view.getByTestId("map-layers-popover")).getByTestId("place-labels-option-terrain"));
+  assert.equal(globeAgent.state.layouts["globe-place-labels-terrain:visibility"], "visible");
+  fireEvent.click(view.getByTestId("camera-dock-terrain"));
+  await waitFor(() => assert.deepEqual(globeAgent.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
+
+  fireEvent.click(view.getByTestId("switch-view"));
+  await waitFor(() => assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "true"));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  assert.equal(within(view.getByTestId("map-layers-popover")).getByTestId("place-labels-option-terrain").getAttribute("aria-checked"), "true");
+  const manualFeatures = globeManual.sources.get("globe-scenes").data.features as Array<{ properties: Record<string, unknown> }>;
+  assert.deepEqual(manualFeatures.map((f) => f.properties.sceneId), [sceneKey]);
+});
+
+test("DesktopWorkbench and DesktopAgentWorkbench wire shared map display preferences and deferred resize without bridging result data", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const agentSrc = fs.readFileSync(path.join(here, "desktop/DesktopAgentWorkbench.tsx"), "utf8");
+  const manualSrc = fs.readFileSync(path.join(here, "desktop/ManualWorkbench.tsx"), "utf8");
+  const desktopSrc = fs.readFileSync(path.join(here, "desktop/DesktopWorkbench.tsx"), "utf8");
+
+  const agentMapStart = agentSrc.indexOf("<WorkbenchMap");
+  assert.ok(agentMapStart >= 0, "DesktopAgentWorkbench must render WorkbenchMap");
+  const agentMapBlock = agentSrc.slice(agentMapStart, agentMapStart + 5000);
+  assert.ok(/\bglobeToggleEnabled\b/.test(agentMapBlock), "Agent WorkbenchMap must enable 3D globe toggle");
+  assert.ok(/resizeSuspended=\{resizeSuspended \|\| isDraggingSeparator \|\| isDraggingDockSeparator\}/.test(agentMapBlock), "Agent WorkbenchMap must suspend resize while splitters drag");
+  assert.ok(/globeMode=\{mapGlobeMode\}/.test(agentMapBlock));
+  assert.ok(/terrainEnabled=\{mapTerrainEnabled\}/.test(agentMapBlock));
+  assert.ok(/placeLabelMode=\{mapPlaceLabelMode\}/.test(agentMapBlock));
+
+  const manualMapStart = manualSrc.indexOf("<WorkbenchMap");
+  assert.ok(manualMapStart >= 0, "ManualWorkbench must render WorkbenchMap");
+  const manualMapBlock = manualSrc.slice(manualMapStart, manualMapStart + 2600);
+  assert.ok(/\bglobeToggleEnabled\b/.test(manualMapBlock));
+  assert.ok(/globeMode=\{mapGlobeMode\}/.test(manualMapBlock));
+  assert.ok(/terrainEnabled=\{mapTerrainEnabled\}/.test(manualMapBlock));
+  assert.ok(/placeLabelMode=\{mapPlaceLabelMode\}/.test(manualMapBlock));
+
+  // DesktopWorkbench passes shared display preferences to both views while keeping Agent/Manual result datasets isolated
+  for (const prop of ["mapGlobeMode={mapGlobeMode}", "mapTerrainEnabled={mapTerrainEnabled}", "mapPlaceLabelMode={mapPlaceLabelMode}"]) {
+    const matches = desktopSrc.split(prop).length - 1;
+    assert.equal(matches, 2, `DesktopWorkbench must pass ${prop} to both Agent and Manual workbenches`);
   }
 });
