@@ -2,6 +2,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import type { Bbox, Json, SceneRow } from "../bridge.ts";
 import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
+import { sceneFootprintColor } from "../sceneFootprintColor.ts";
 
 export type GlobeRasterOverlay = {
   id: string;
@@ -446,6 +447,7 @@ export function buildGlobeLayers(input: {
     const geometry = footprintFor(scene);
     if (!geometry) return [];
     const id = sceneProductKey(scene);
+    const color = sceneFootprintColor(scene);
     return [{
       type: "Feature" as const,
       id,
@@ -455,6 +457,7 @@ export function buildGlobeLayers(input: {
         sceneLabel: scene.scene_id,
         selected: id === input.selectedSceneId,
         hovered: id === input.hoveredSceneId,
+        color,
       },
     }];
   });

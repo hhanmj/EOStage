@@ -3,8 +3,10 @@ import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
-import { buildGlobeMapStyle, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
+import { buildGlobeMapStyle, GLOBE_PLACE_LABEL_LAYER_IDS, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 import { sampleMapLibreMetersPerPixel } from "@/lib/mapScale";
 
@@ -144,6 +146,7 @@ export function WorkbenchGlobeMap({
   onStatusChange,
   onContextMenuChange,
   terrainEnabled,
+  placeLabelMode,
   placeLabelsEnabled,
   drawMode,
   drawActive,
@@ -164,7 +167,8 @@ export function WorkbenchGlobeMap({
   onStatusChange?: (status: GlobeMapStatus) => void;
   onContextMenuChange?: (menu: { x: number; y: number; lat: number; lng: number } | null) => void;
   terrainEnabled: boolean;
-  placeLabelsEnabled: boolean;
+  placeLabelMode?: PlaceLabelMode;
+  placeLabelsEnabled?: boolean;
   drawMode: "rect" | "polygon" | "point";
   drawActive: boolean;
   clearEpoch: number;
@@ -175,6 +179,10 @@ export function WorkbenchGlobeMap({
   loadImage?: (url: string) => Promise<HTMLImageElement>;
   resizeSuspended?: boolean;
 }) {
+  const resolvedPlaceLabelMode: PlaceLabelMode =
+    placeLabelMode ?? (placeLabelsEnabled === false ? "off" : "image");
+  const resolvedPlaceLabelModeRef = useRef(resolvedPlaceLabelMode);
+  resolvedPlaceLabelModeRef.current = resolvedPlaceLabelMode;
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
@@ -207,7 +215,7 @@ export function WorkbenchGlobeMap({
       try {
         const map = new runtime.Map({
           container: containerRef.current,
-          style: buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelsEnabled }),
+          style: buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelMode: resolvedPlaceLabelModeRef.current }),
           center: [(fitBbox.west + fitBbox.east) / 2, (fitBbox.south + fitBbox.north) / 2],
           zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
           minZoom: 0,
@@ -503,15 +511,22 @@ export function WorkbenchGlobeMap({
     if (!mapApi || appliedStyleRef.current === signature) return;
     appliedStyleRef.current = signature;
     styleReadyRef.current = false;
-    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelsEnabled }));
+    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelMode: resolvedPlaceLabelModeRef.current }));
   }, [basemapKey, tiandituToken, mapApi]);
 
   useEffect(() => {
     if (!mapApi || !styleVersion || !styleReadyRef.current) return;
-    if (!mapApi.getLayer("globe-place-labels")) return;
-    const shouldShow = placeLabelsEnabled && basemapKey !== "googleHybrid";
-    mapApi.setLayoutProperty("globe-place-labels", "visibility", shouldShow ? "visible" : "none");
-  }, [mapApi, styleVersion, basemapKey, placeLabelsEnabled]);
+    const effectiveMode: PlaceLabelMode = basemapKey === "googleHybrid" ? "off" : resolvedPlaceLabelMode;
+    const entries: Array<[string, Exclude<PlaceLabelMode, "off">]> = [
+      [GLOBE_PLACE_LABEL_LAYER_IDS.image, "image"],
+      [GLOBE_PLACE_LABEL_LAYER_IDS.vector, "vector"],
+      [GLOBE_PLACE_LABEL_LAYER_IDS.terrain, "terrain"],
+    ];
+    for (const [layerId, mode] of entries) {
+      if (!mapApi.getLayer(layerId)) continue;
+      mapApi.setLayoutProperty(layerId, "visibility", effectiveMode === mode ? "visible" : "none");
+    }
+  }, [mapApi, styleVersion, basemapKey, resolvedPlaceLabelMode]);
 
   useEffect(() => {
     if (!mapApi || !validBbox(fitBbox)) return;
@@ -567,8 +582,8 @@ export function WorkbenchGlobeMap({
     if (!map || !styleVersion || !styleReadyRef.current) return;
     const data = layersRef.current;
     syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12);
-    syncCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", "#fbbf24", "#d97706", 1.5, 0.06);
-    syncCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", "#f97316", "#fb923c", 4, 0.24);
+    syncSceneCollection(map, "globe-scenes", data.scenes, "globe-scene-fill");
+    syncSelectedSceneCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill");
     void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
     syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
@@ -627,6 +642,105 @@ function syncCollection(
     map.addLayer({
       id: lineId, type: "line", source: sourceId,
       paint: { "line-color": stroke, "line-width": width },
+    });
+  }
+}
+
+function syncSceneCollection(
+  map: MapLibreMap,
+  sourceId: string,
+  data: GlobeLayers["scenes"],
+  layerId: string,
+) {
+  const source = map.getSource(sourceId);
+  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
+  else map.addSource(sourceId, { type: "geojson", data: data as never });
+  const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
+  if (!map.getLayer(layerId)) {
+    map.addLayer({
+      id: layerId,
+      type: "fill",
+      source: sourceId,
+      paint: {
+        "fill-color": colorExpr as never,
+        "fill-opacity": ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08] as never,
+      },
+    });
+  }
+  const hoverHaloId = "globe-hovered-halo";
+  if (!map.getLayer(hoverHaloId)) {
+    map.addLayer({
+      id: hoverHaloId,
+      type: "line",
+      source: sourceId,
+      filter: ["all", ["==", ["get", "hovered"], true], ["!=", ["get", "selected"], true]],
+      paint: {
+        "line-color": "#fde047",
+        "line-width": 7,
+        "line-opacity": 0.9,
+      },
+    });
+  }
+  const lineId = `${layerId}-outline`;
+  if (!map.getLayer(lineId)) {
+    map.addLayer({
+      id: lineId,
+      type: "line",
+      source: sourceId,
+      paint: {
+        "line-color": colorExpr as never,
+        "line-width": ["case", ["boolean", ["get", "hovered"], false], 3.2, 2] as never,
+        "line-opacity": ["case", ["boolean", ["get", "hovered"], false], 0.95, 0.85] as never,
+      },
+    });
+  }
+}
+
+function syncSelectedSceneCollection(
+  map: MapLibreMap,
+  sourceId: string,
+  data: GlobeLayers["selectedScenes"],
+  layerId: string,
+) {
+  const source = map.getSource(sourceId);
+  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
+  else map.addSource(sourceId, { type: "geojson", data: data as never });
+  const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
+  if (!map.getLayer(layerId)) {
+    map.addLayer({
+      id: layerId,
+      type: "fill",
+      source: sourceId,
+      paint: {
+        "fill-color": colorExpr as never,
+        "fill-opacity": 0.16,
+      },
+    });
+  }
+  const haloId = "globe-selected-halo";
+  if (!map.getLayer(haloId)) {
+    map.addLayer({
+      id: haloId,
+      type: "line",
+      source: sourceId,
+      paint: {
+        "line-color": "#ffffff",
+        "line-width": 8,
+        "line-opacity": 0.92,
+      },
+    });
+  }
+  const lineId = `${layerId}-outline`;
+  if (!map.getLayer(lineId)) {
+    map.addLayer({
+      id: lineId,
+      type: "line",
+      source: sourceId,
+      paint: {
+        "line-color": colorExpr as never,
+        "line-width": 4.5,
+        "line-opacity": 1,
+      },
     });
   }
 }

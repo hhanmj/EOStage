@@ -1098,8 +1098,10 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     fireEvent.click(footprint!);
     await declutterView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
+    const toolbar = declutterView.getByTestId("map-toolbar");
+    assert.ok(toolbar.className.includes("top-2"));
     assert.ok(stackWrap.className.includes("left-14"));
-    assert.ok(stackWrap.className.includes("top-14"));
+    assert.ok(stackWrap.className.includes("top-2"));
     assert.ok(stackWrap.className.includes("bottom-3"));
     assert.ok(stackWrap.className.includes("overflow-hidden"));
 

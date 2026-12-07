@@ -421,3 +421,59 @@ test("ordinary polygons remain unchanged and open lines are not closed by unwrap
     type: "LineString", coordinates: [[170, 0], [190, 1]],
   });
 });
+
+test("buildGlobeLayers attaches 2D-parity footprint colors for ascending, descending, optical, unknown, and selected scenes", () => {
+  const footprint = {
+    type: "Polygon",
+    coordinates: [[[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]]],
+  };
+  const baseFields = { product_type: "GRD", beam_mode: "IW", polarization: "VV" };
+  const layers = buildGlobeLayers({
+    scenes: [
+      {
+        ...baseFields,
+        scene_id: "s1-asc",
+        product_key: "s1-asc",
+        platform: "Sentinel-1A",
+        orbit_direction: "ASCENDING",
+        footprint_geojson: footprint,
+      } as any,
+      {
+        ...baseFields,
+        scene_id: "s1-desc",
+        product_key: "s1-desc",
+        platform: "Sentinel-1B",
+        orbit_direction: "DESCENDING",
+        footprint_geojson: footprint,
+      } as any,
+      {
+        ...baseFields,
+        scene_id: "s2-opt",
+        product_key: "s2-opt",
+        dataset: "optical.sentinel2.l2a",
+        platform: "Sentinel-2A",
+        orbit_direction: "DESCENDING",
+        footprint_geojson: footprint,
+      } as any,
+      {
+        ...baseFields,
+        scene_id: "general-scene",
+        product_key: "general-scene",
+        platform: "ALOS-2",
+        orbit_direction: "",
+        footprint_geojson: footprint,
+      } as any,
+    ],
+    selectedSceneId: "s1-asc",
+    hoveredSceneId: "s1-desc",
+  });
+  const byId = new Map(layers.scenes.features.map((f) => [f.properties?.sceneId, f.properties]));
+  assert.equal(byId.get("s1-asc")?.color, "#2563eb");
+  assert.equal(byId.get("s1-asc")?.selected, true);
+  assert.equal(byId.get("s1-desc")?.color, "#f97316");
+  assert.equal(byId.get("s1-desc")?.hovered, true);
+  assert.equal(byId.get("s2-opt")?.color, "#8b5cf6");
+  assert.equal(byId.get("general-scene")?.color, "#22d3ee");
+  assert.equal(layers.selectedScenes.features.length, 1);
+  assert.equal(layers.selectedScenes.features[0]?.properties?.color, "#2563eb");
+});

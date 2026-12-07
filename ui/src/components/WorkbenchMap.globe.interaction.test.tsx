@@ -587,19 +587,18 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("© AWS Terrain"));
   fireEvent.click(view.getByRole("button", { name: "地图来源" }));
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-  const terrainSwitch = view.getByTestId("toggle-3d-terrain");
-  assert.equal(terrainSwitch.getAttribute("aria-checked"), "true");
-  fireEvent.click(terrainSwitch);
-  await waitFor(() => assert.equal(globe.state.terrain, null));
-  assert.equal(globe.state.layouts["globe-hillshade:visibility"], "none");
-  assert.equal(view.getByTestId("toggle-3d-terrain").getAttribute("aria-checked"), "false");
-  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "false");
+  assert.equal(view.queryByTestId("toggle-3d-terrain") === null, true, "redundant 3D terrain toggle must not render inside Map Layers panel");
+  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "true");
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   fireEvent.click(view.getByTestId("camera-dock-terrain"));
+  await waitFor(() => assert.equal(globe.state.terrain, null));
+  assert.equal(globe.state.layouts["globe-hillshade:visibility"], "none");
+  assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "false");
+  fireEvent.click(view.getByTestId("camera-dock-terrain"));
   await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
-  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-  assert.equal(view.getByTestId("toggle-3d-terrain").getAttribute("aria-checked"), "true");
+  assert.equal(globe.state.layouts["globe-hillshade:visibility"], "visible");
   assert.equal(view.getByTestId("camera-dock-terrain").getAttribute("aria-pressed"), "true");
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   assert.ok(view.getByTestId("map-layers-popover").className.includes("max-h-"));
 });
 
@@ -633,8 +632,21 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   assert.deepEqual([...compass.querySelectorAll("path")].map((path) => (path as SVGPathElement).style.fill), ["rgb(239, 68, 68)", "rgb(148, 163, 184)"]);
   assert.equal(compass.querySelector("circle")?.getAttribute("fill"), "#0f172a");
   assert.equal((compass.querySelector("circle") as SVGCircleElement).style.fill, "rgb(15, 23, 42)");
+  assert.ok(compass.className.includes("bg-sp-surface"));
+  assert.ok(compass.className.includes("hover:bg-sp-surface-muted"));
   assert.ok(compass.className.includes("active:bg-sp-surface"));
+  assert.ok(compass.className.includes("focus:bg-sp-surface"));
+  assert.ok(compass.className.includes("focus-visible:bg-sp-surface"));
+  assert.equal(compass.className.includes("hover:bg-sp-hover"), false);
+  assert.equal(compass.className.includes("bg-transparent"), false);
+  assert.ok(compass.parentElement?.className.includes("bg-sp-surface"));
+  fireEvent.mouseEnter(compass);
+  fireEvent.mouseDown(compass);
+  compass.focus();
   fireEvent.click(compass);
+  fireEvent.mouseUp(compass);
+  assert.ok(compass.className.includes("bg-sp-surface"));
+  assert.equal(compass.className.includes("bg-transparent"), false);
   assert.deepEqual(globe.state.eases.at(-1), { bearing: 0, pitch: 0, duration: 380 });
 });
 
@@ -735,24 +747,108 @@ test("3D right-click opens the shared coordinate menu and ignores outer space", 
 });
 
 
-test("Tianditu label visibility toggles in 3D without rebuilding the style", async () => {
+test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D and 3D without rebuilding 3D style", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
+  // 2D mode: verify default cia_w tile layer and switching to cva_w, cta_w, off
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+  const popover2d = within(view.getByTestId("map-layers-popover"));
+  assert.equal(popover2d.queryByRole("checkbox") === null, true, "duplicate annotation checkboxes must be removed");
+  assert.equal(popover2d.getByTestId("place-labels-option-image").getAttribute("aria-checked"), "true");
+  const hasLeafletTile = (needle: string) =>
+    [...view.container.querySelectorAll("img.leaflet-tile")].some((img) => img.getAttribute("src")?.includes(needle));
+  // Switch to vector (cva), terrain (cta), off, then back to image (cia) in 2D
+  fireEvent.click(popover2d.getByTestId("place-labels-option-vector"));
+  assert.equal(popover2d.getByTestId("place-labels-option-vector").getAttribute("aria-checked"), "true");
+  assert.equal(popover2d.getByTestId("place-labels-option-image").getAttribute("aria-checked"), "false");
+  fireEvent.click(popover2d.getByTestId("place-labels-option-terrain"));
+  assert.equal(popover2d.getByTestId("place-labels-option-terrain").getAttribute("aria-checked"), "true");
+  fireEvent.click(popover2d.getByTestId("place-labels-option-off"));
+  assert.equal(popover2d.getByTestId("place-labels-option-off").getAttribute("aria-checked"), "true");
+  assert.equal(hasLeafletTile("cia_w"), false);
+  assert.equal(hasLeafletTile("cva_w"), false);
+  assert.equal(hasLeafletTile("cta_w"), false);
+  fireEvent.click(popover2d.getByTestId("place-labels-option-image"));
+  fireEvent.click(view.getByTestId("map-tool-btn-layers"));
+
+  // Switch to 3D mode: verify all 3 sources exist and switching off/image/vector/terrain updates visibility without rebuilding style
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  const style0 = globe.state.styles[0];
+  assert.ok(style0.sources["place-labels"].tiles.every((u: string) => u.includes("cia_w")));
+  assert.ok(style0.sources["place-labels-vector"].tiles.every((u: string) => u.includes("cva_w")));
+  assert.ok(style0.sources["place-labels-terrain"].tiles.every((u: string) => u.includes("cta_w")));
+
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const popover = within(view.getByTestId("map-layers-popover"));
-  const labels = popover.getByRole("checkbox", { name: /天地图影像注记/ });
+  assert.equal(popover.queryByTestId("toggle-3d-terrain") === null, true);
   const stylesBefore = globe.state.styles.length;
-  assert.equal(labels.getAttribute("aria-checked"), "true");
-  fireEvent.click(labels);
-  assert.equal(labels.getAttribute("aria-checked"), "false");
+
+  fireEvent.click(popover.getByTestId("place-labels-option-off"));
   assert.equal(globe.state.layouts["globe-place-labels:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-vector:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-terrain:visibility"], "none");
   assert.equal(globe.state.styles.length, stylesBefore);
-  fireEvent.click(labels);
-  assert.equal(labels.getAttribute("aria-checked"), "true");
+
+  fireEvent.click(popover.getByTestId("place-labels-option-vector"));
+  assert.equal(globe.state.layouts["globe-place-labels:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-vector:visibility"], "visible");
+  assert.equal(globe.state.layouts["globe-place-labels-terrain:visibility"], "none");
+  assert.equal(globe.state.styles.length, stylesBefore);
+
+  fireEvent.click(popover.getByTestId("place-labels-option-terrain"));
+  assert.equal(globe.state.layouts["globe-place-labels:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-vector:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-terrain:visibility"], "visible");
+  assert.equal(globe.state.styles.length, stylesBefore);
+
+  fireEvent.click(popover.getByTestId("place-labels-option-image"));
   assert.equal(globe.state.layouts["globe-place-labels:visibility"], "visible");
+  assert.equal(globe.state.layouts["globe-place-labels-vector:visibility"], "none");
+  assert.equal(globe.state.layouts["globe-place-labels-terrain:visibility"], "none");
   assert.equal(globe.state.styles.length, stylesBefore);
+});
+
+test("3D globe footprints use data-driven colors matching 2D ascending, descending, optical, and selected styles", async () => {
+  const globe = fakeRuntime();
+  const multiScenes: SceneRow[] = [
+    {
+      ...scenes[0]!,
+      scene_id: "S1A_ASC",
+      product_key: "S1A_ASC",
+      orbit_direction: "ASCENDING",
+    },
+    {
+      ...scenes[0]!,
+      scene_id: "S1B_DESC",
+      product_key: "S1B_DESC",
+      orbit_direction: "DESCENDING",
+    },
+    {
+      ...scenes[0]!,
+      scene_id: "S2A_OPT",
+      product_key: "S2A_OPT",
+      dataset: "optical.sentinel2.l2a",
+      platform: "Sentinel-2A",
+      orbit_direction: "DESCENDING",
+    },
+  ];
+  const view = render(<Harness globe={globe} sceneList={multiScenes} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  const sceneFill = globe.layers.get("globe-scene-fill");
+  const sceneOutline = globe.layers.get("globe-scene-fill-outline");
+  const selectedOutline = globe.layers.get("globe-selected-fill-outline");
+  const selectedHalo = globe.layers.get("globe-selected-halo");
+  assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.deepEqual(sceneOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.deepEqual(selectedOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.equal(selectedHalo.paint["line-color"], "#ffffff");
+  const sceneFeatures = globe.sources.get("globe-scenes").data.features as Array<{ properties: Record<string, unknown> }>;
+  const byId = new Map(sceneFeatures.map((f) => [f.properties.sceneId, f.properties]));
+  assert.equal(byId.get("S1A_ASC")?.color, "#2563eb");
+  assert.equal(byId.get("S1B_DESC")?.color, "#f97316");
+  assert.equal(byId.get("S2A_OPT")?.color, "#8b5cf6");
 });
 
 test("3D shows a subtle 2D-only hint instead of swipe controls when comparison is active", async () => {
@@ -798,11 +894,15 @@ test("annotation controls are enabled on OSM and locked only for Google Hybrid",
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="osm" />);
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
-  const labels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
-  assert.equal((labels as HTMLButtonElement).disabled, false);
+  const osmPopover = within(view.getByTestId("map-layers-popover"));
+  for (const mode of ["off", "image", "vector", "terrain"] as const) {
+    assert.equal((osmPopover.getByTestId(`place-labels-option-${mode}`) as HTMLButtonElement).disabled, false);
+  }
   view.rerender(<Harness globe={globe} layerKey="googleHybrid" />);
-  const hybridLabels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
-  assert.equal((hybridLabels as HTMLButtonElement).disabled, true);
+  const hybridPopover = within(view.getByTestId("map-layers-popover"));
+  for (const mode of ["off", "image", "vector", "terrain"] as const) {
+    assert.equal((hybridPopover.getByTestId(`place-labels-option-${mode}`) as HTMLButtonElement).disabled, true);
+  }
 });
 
 test("engine auto-resize is disabled for both 2D Leaflet and 3D MapLibre and only fires via deferred controller after settle", async () => {

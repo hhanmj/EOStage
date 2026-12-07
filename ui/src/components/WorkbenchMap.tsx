@@ -141,6 +141,17 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  isOpticalScene,
+  MAP_ASC_COLOR,
+  MAP_DESC_COLOR,
+  MAP_GENERAL_FOOTPRINT_COLOR,
+  orbitDirectionColor,
+  sceneFootprintColor,
+} from "@/lib/sceneFootprintColor";
+
+export { MAP_ASC_COLOR, MAP_DESC_COLOR, MAP_GENERAL_FOOTPRINT_COLOR };
 
 export type { MapSwipeLayerSpec };
 
@@ -588,11 +599,15 @@ const ANNOTATION_PREFERENCE_KEY_BY_ROLE: Record<
   terrainAnnotation: "terrain",
 };
 
-const DEFAULT_ANNOTATION_PREFERENCE: AnnotationOverlayPreference = {
-  image: true,
-  vector: false,
-  terrain: false,
-};
+const PLACE_LABEL_OPTIONS: ReadonlyArray<{
+  mode: PlaceLabelMode;
+  labelKey: "panels.map.placeLabelsOff" | "panels.map.placeLabelsImage" | "panels.map.placeLabelsVector" | "panels.map.placeLabelsTerrain";
+}> = [
+  { mode: "off", labelKey: "panels.map.placeLabelsOff" },
+  { mode: "image", labelKey: "panels.map.placeLabelsImage" },
+  { mode: "vector", labelKey: "panels.map.placeLabelsVector" },
+  { mode: "terrain", labelKey: "panels.map.placeLabelsTerrain" },
+];
 
 const PROVIDER_TO_XYZ_DOWNLOAD_SOURCE: Record<MapProviderKey, string> = {
   osm: "osm",
@@ -809,17 +824,6 @@ function polarizationLabel(value: string | null | undefined, missing = "-"): str
     SH: "HH",
   };
   return labels[upper] ? `${labels[upper]} (${upper})` : upper || missing;
-}
-
-export const MAP_ASC_COLOR = "#2563eb";
-export const MAP_DESC_COLOR = "#f97316";
-export const MAP_GENERAL_FOOTPRINT_COLOR = "#22d3ee";
-
-function orbitDirectionColor(value: string | null | undefined): string {
-  const upper = (value || "").toUpperCase();
-  if (upper === "ASCENDING" || upper === "A") return MAP_ASC_COLOR;
-  if (upper === "DESCENDING" || upper === "D") return MAP_DESC_COLOR;
-  return MAP_GENERAL_FOOTPRINT_COLOR;
 }
 
 function unionBbox(boxes: (Bbox | null | undefined)[]): Bbox | null {
@@ -1054,28 +1058,6 @@ function kmlDocument(name: string, bbox: Bbox, polygons: string[]): string {
   ].join("\n");
 }
 
-function isOpticalScene(scene: SceneRow): boolean {
-  const dataset = String(scene.dataset ?? "").trim().toLowerCase();
-  const provider = String(scene.provider ?? "").trim().toLowerCase();
-  const productType = String(scene.product_type ?? "").trim().toUpperCase();
-  const family = String(scene.product_family ?? "").trim().toLowerCase();
-  const platform = String(scene.platform ?? "").trim().toLowerCase();
-  const nativeLogical = String(
-    (scene.native_metadata as Record<string, unknown> | undefined)?.logical_dataset ?? "",
-  ).trim().toLowerCase();
-  return dataset.startsWith("optical.")
-    || nativeLogical.startsWith("optical.")
-    || family.startsWith("optical")
-    || /(^|[^a-z])(hls|landsat|sentinel-2|modis)([^a-z]|$)/.test(dataset)
-    || /^(landsat|sentinel-2|hls)/.test(platform)
-    || platform === "terra" || platform === "aqua"
-    || provider === "copernicus.dataspace.odata"
-    || provider === "element84.earth-search"
-    || provider === "usgs.eros.m2m"
-    || (provider === "microsoft.planetary-computer"
-      && (dataset.includes("landsat") || dataset.includes("sentinel-2") || productType.startsWith("S2MSI")));
-}
-
 function sceneDownloadEntryLabel(scene: SceneRow): string {
   if (scene.has_url && scene.download_url?.trim()) return translateNow("panels.map.downloadEntryFrozen");
   const provider = String(scene.provider ?? "").trim().toLowerCase();
@@ -1237,9 +1219,7 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
   ) => void;
   onTooltipHide: () => void;
 }) {
-  const footprintColor = isOpticalScene(scene)
-    ? "#8b5cf6"
-    : orbitDirectionColor(scene.orbit_direction);
+  const footprintColor = sceneFootprintColor(scene);
   return (
     <SceneFootprintLayer
       scene={scene}
@@ -3068,13 +3048,26 @@ function WorkbenchMapComponent({
     : requestedLayerKey;
   const layer = MAP_LAYERS[effectiveLayerKey];
   const providerCrs = layer.crs;
-  const [annotationPreference, setAnnotationPreference] = useState<AnnotationOverlayPreference>(
-    DEFAULT_ANNOTATION_PREFERENCE,
+  const [placeLabelMode, setPlaceLabelMode] = useState<PlaceLabelMode>("image");
+  const annotationPreference = useMemo<AnnotationOverlayPreference>(
+    () => ({
+      image: placeLabelMode === "image",
+      vector: placeLabelMode === "vector",
+      terrain: placeLabelMode === "terrain",
+    }),
+    [placeLabelMode],
   );
-  const effectiveAnnotations = effectiveAnnotationOverlays(
-    annotationPreference,
-    effectiveLayerKey === "googleHybrid",
+  const effectiveAnnotations = useMemo(
+    () => effectiveAnnotationOverlays(annotationPreference, effectiveLayerKey === "googleHybrid"),
+    [annotationPreference, effectiveLayerKey],
   );
+  const effectivePlaceLabelMode: PlaceLabelMode = effectiveAnnotations.image
+    ? "image"
+    : effectiveAnnotations.vector
+      ? "vector"
+      : effectiveAnnotations.terrain
+        ? "terrain"
+        : "off";
   const aoiEnvelope = useMemo(
     () => aoiDisplayAuthority?.envelope ?? (aoiGeometry ? deriveWrappedAoiEnvelope(aoiGeometry) : null),
     [aoiDisplayAuthority, aoiGeometry],
@@ -3958,10 +3951,12 @@ function WorkbenchMapComponent({
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
     }
     if (globeMode) {
-      if (effectiveAnnotations.image) {
-        const imageLabels = MAP_ANNOTATION_PROVIDERS.find((annotation) => annotation.key === "tiandituImageLabels");
-        const cleaned = imageLabels ? clean(imageLabels.attribution) : "";
-        if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+      for (const annotation of MAP_ANNOTATION_PROVIDERS) {
+        const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
+        if (enabled && hasTiandituToken && annotation.attribution) {
+          const cleaned = clean(annotation.attribution);
+          if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+        }
       }
       if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
       return credits;
@@ -4278,7 +4273,7 @@ function WorkbenchMapComponent({
           onStatusChange={setGlobeStatus}
           onContextMenuChange={setMapContextMenu}
           terrainEnabled={terrainEnabled}
-          placeLabelsEnabled={effectiveAnnotations.image}
+          placeLabelMode={effectivePlaceLabelMode}
           drawMode={drawMode}
           drawActive={drawDisabled ? false : drawActive}
           clearEpoch={mapClearEpoch}
@@ -5150,7 +5145,7 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14", declutterStackWidthClass, declutterPopoverTopClass)
+              ? cn("left-14 top-2", declutterStackWidthClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",
@@ -5548,20 +5543,22 @@ function WorkbenchMapComponent({
 
       {globeMode && (
         <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-16 z-[530] flex flex-col items-center gap-2">
-          <button
-            type="button"
-            data-testid="camera-dock-compass"
-            title={t("panels.map.resetNorthPitch")}
-            aria-label={t("panels.map.resetNorthPitch")}
-            onClick={() => globeZoomControls?.resetNorth()}
-            className="flex h-9 w-9 select-none items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus-visible:bg-sp-surface cursor-pointer"
-          >
-            <svg viewBox="0 0 24 24" className="pointer-events-none h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
-              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
-              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
-              <circle cx="12" cy="12" r="1.25" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
-            </svg>
-          </button>
+          <div className="flex items-center justify-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button
+              type="button"
+              data-testid="camera-dock-compass"
+              title={t("panels.map.resetNorthPitch")}
+              aria-label={t("panels.map.resetNorthPitch")}
+              onClick={() => globeZoomControls?.resetNorth()}
+              className="flex h-8 w-8 select-none items-center justify-center rounded-full bg-sp-surface text-sp-text-secondary transition-colors hover:bg-sp-surface-muted hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus:bg-sp-surface focus-visible:bg-sp-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent/40 cursor-pointer"
+            >
+              <svg viewBox="0 0 24 24" className="pointer-events-none h-[18px] w-[18px]" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+                <path d="M12 2.75 15.25 12 12 10.25 8.75 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+                <path d="M12 21.25 8.75 12 12 13.75 15.25 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+                <circle cx="12" cy="12" r="1.4" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
+              </svg>
+            </button>
+          </div>
           <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
             <button
               type="button"
@@ -5734,26 +5731,72 @@ function WorkbenchMapComponent({
             {t("panels.map.mapLayers")}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
-          {globeMode && (
-            <div className="mb-2 flex items-center justify-between gap-3 border-b border-sp-line px-1.5 pb-2">
-              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sp-text">
-                <Mountain className="h-3.5 w-3.5 text-sp-text-secondary" />
-                {t("panels.map.terrain3d")}
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={terrainEnabled}
-                aria-label={t("panels.map.terrain3d")}
-                data-testid="toggle-3d-terrain"
-                data-state={terrainEnabled ? "checked" : "unchecked"}
-                onClick={() => setTerrainEnabled((value) => !value)}
-                className="eo-settings-switch shrink-0 cursor-pointer"
+          {(() => {
+            const lockedByLabels = effectiveLayerKey === "googleHybrid";
+            const locked = !hasTiandituToken || lockedByLabels;
+            const statusReason = !hasTiandituToken
+              ? t("panels.map.tokenRequired")
+              : lockedByLabels
+                ? t("panels.map.annotationSuppressed")
+                : "";
+            return (
+              <div
+                data-testid="map-place-labels-control"
+                className="mb-2.5 border-b border-sp-line px-1 pb-2.5"
               >
-                <span className="eo-settings-switch-thumb" />
-              </button>
-            </div>
-          )}
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-xs font-semibold text-sp-text-muted">
+                    {t("panels.map.placeLabels")}
+                  </span>
+                  {statusReason && (
+                    <span className="truncate text-[10px] text-sp-text-muted" title={statusReason}>
+                      {statusReason}
+                    </span>
+                  )}
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label={t("panels.map.placeLabels")}
+                  className={cn(
+                    "eo-segmented-track grid w-full grid-cols-4 gap-0.5",
+                    locked && "opacity-60",
+                  )}
+                >
+                  {PLACE_LABEL_OPTIONS.map(({ mode, labelKey }) => {
+                    const selected = placeLabelMode === mode;
+                    const active = !locked && effectivePlaceLabelMode === mode;
+                    const label = t(labelKey);
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        data-testid={`place-labels-option-${mode}`}
+                        data-active={active ? "true" : "false"}
+                        disabled={locked}
+                        title={statusReason ? `${label} · ${statusReason}` : label}
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onPointerUp={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (locked) return;
+                          setPlaceLabelMode(mode);
+                        }}
+                        className={cn(
+                          "eo-segmented-pill !h-6 !px-1 text-[11px] disabled:cursor-default",
+                          active && "eo-segmented-pill-active",
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
           <div className="px-1.5 pb-1 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.basemap")}</span></div>
           <div className="space-y-1">
             {MAP_PROVIDERS.map((provider) => {
@@ -5817,63 +5860,6 @@ function WorkbenchMapComponent({
                     >
                       {description}
                     </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-3 border-t border-sp-line px-1.5 pb-1 pt-2 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.annotation")}</span></div>
-          <div className="space-y-1">
-            {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-              const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
-              const preferred = annotationPreference[preferenceKey];
-              const effective = effectiveAnnotations[preferenceKey];
-              const lockedByLabels = effectiveLayerKey === "googleHybrid";
-              const locked = !hasTiandituToken || lockedByLabels;
-              const description = !hasTiandituToken
-                ? t("panels.map.tokenRequired")
-                : lockedByLabels
-                  ? t("panels.map.annotationSuppressed")
-                  : effective ? t("panels.map.annotationShown") : t("panels.map.annotationHidden");
-              const annotationLabel = ANNOTATION_LABEL_KEYS[annotation.key]
-                ? t(ANNOTATION_LABEL_KEYS[annotation.key])
-                : annotation.display_name;
-              return (
-                <button
-                  key={annotation.key}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={preferred}
-                  title={`${annotationLabel} · ${description}`}
-                  disabled={locked}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onPointerUp={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (locked) return;
-                    setAnnotationPreference((value) => ({
-                      ...value,
-                      [preferenceKey]: !value[preferenceKey],
-                    }));
-                  }}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-sp-sm border px-2 py-1.5 text-left text-xs transition-colors disabled:cursor-default",
-                    effective
-                      ? "border-sp-accent/30 bg-sp-selected text-sp-text"
-                      : "border-transparent hover:bg-sp-hover",
-                    locked && "opacity-50",
-                  )}
-                >
-                  <span className={cn(
-                    "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                    preferred ? "border-sp-accent bg-sp-accent-fill text-sp-accent-ink" : "border-sp-line",
-                  )}>
-                    {preferred && <Check className="h-3 w-3" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{annotationLabel}</span>
-                    <span className="block truncate text-[11px] text-sp-text-muted">{description}</span>
                   </span>
                 </button>
               );
