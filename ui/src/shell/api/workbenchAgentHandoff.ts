@@ -515,6 +515,21 @@ export function clearScopedWorkbenchHandoffForSession(
   return scoped.scopeSessionId === sessionId ? null : scoped;
 }
 
+/**
+ * Restores a failed queued/steering handoff snapshot for `activeSessionId` ONLY if
+ * no newer handoff is currently pending for that session.
+ */
+export function restoreScopedWorkbenchHandoffIfEmpty(
+  current: ScopedWorkbenchHandoff | null,
+  snapshot: WorkbenchHandoffSnapshot,
+  activeSessionId: string | null
+): ScopedWorkbenchHandoff {
+  if (current && current.scopeSessionId === activeSessionId) {
+    return current;
+  }
+  return { scopeSessionId: activeSessionId, snapshot };
+}
+
 export interface AgentDraftWorkspaceLike {
   workingAoi: Bbox | null;
   workingGeometry: Record<string, unknown> | null;

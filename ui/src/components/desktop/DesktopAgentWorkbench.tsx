@@ -395,6 +395,7 @@ export interface DesktopAgentWorkbenchProps {
   onSyncWorkingAoi?: () => void | Promise<void>;
   pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
   onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
+  onRestoreWorkbenchHandoff?: (snapshot: WorkbenchHandoffSnapshot) => void;
   manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
   onPullFromManualWorkbench?: () => void;
   drawMode?: WorkbenchDrawMode;
@@ -640,6 +641,7 @@ export function DesktopAgentWorkbench({
   onSyncWorkingAoi,
   pendingWorkbenchHandoff = null,
   onDismissWorkbenchHandoff,
+  onRestoreWorkbenchHandoff,
   manualWorkbenchHandoffAvailability = null,
   onPullFromManualWorkbench,
   drawMode = "rect",
@@ -2217,12 +2219,18 @@ function saveStoredSessionDraft(key: string, value: string): void {
     });
   }, []);
   const [queuedMessages, setQueuedMessages] = useState<
-    Array<QueuedComposerMessage & { attachments?: ComposerAttachment[] }>
+    Array<
+      QueuedComposerMessage & {
+        attachments?: ComposerAttachment[];
+        workbenchHandoff?: WorkbenchHandoffSnapshot;
+      }
+    >
   >([]);
   const [isSteering, setIsSteering] = useState(false);
   const pendingSteerPayloadRef = useRef<{
     text: string;
     attachments?: ComposerAttachment[];
+    workbenchHandoff?: WorkbenchHandoffSnapshot;
   } | null>(null);
   useEffect(() => {
     setQueuedMessages([]);
@@ -3612,6 +3620,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       clearComposerOnSuccess?: boolean;
       clearAttachmentsOnSuccess?: boolean;
       clearWorkbenchHandoffSnapshotId?: string;
+      restoreWorkbenchHandoffOnError?: WorkbenchHandoffSnapshot;
+      restoreComposerOnError?: {
+        text: string;
+        attachments?: readonly ComposerAttachment[];
+      };
       attachments?: readonly ComposerAttachment[];
       targetSessionOverride?: string | null;
       retryOnBusy?: boolean;
@@ -3876,6 +3889,22 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     } catch (err: any) {
       if (!isSendStillCurrent()) return;
+      if (options?.restoreWorkbenchHandoffOnError) {
+        onRestoreWorkbenchHandoff?.(options.restoreWorkbenchHandoffOnError);
+      }
+      if (options?.restoreComposerOnError) {
+        const { text: failedText, attachments: failedAttachments } = options.restoreComposerOnError;
+        if (failedText) {
+          setInputText((cur) => (cur.trim().length === 0 ? failedText : cur));
+        }
+        const handoffAttId = options.restoreWorkbenchHandoffOnError
+          ? `att-handoff-${options.restoreWorkbenchHandoffOnError.id}`
+          : null;
+        const userAttachments = (failedAttachments ?? []).filter((a) => a.id !== handoffAttId);
+        if (userAttachments.length > 0) {
+          setComposerAttachments((cur) => (cur.length === 0 ? [...userAttachments] : cur));
+        }
+      }
       const code = typeof err?.code === "string" ? err.code : "";
       setActionErrorNeedsSignIn(
         code === "login_required_for_paid_model" || code === "guest_rate_limited"
@@ -3937,6 +3966,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: trimmed,
         ...(effectiveSendAttachments.length > 0 ? { attachments: effectiveSendAttachments } : {}),
+        ...(handoffComposerAtt && pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
       };
       setInputText("");
       setComposerAttachments([]);
@@ -3962,6 +3992,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ...(effectiveSendAttachments.length > 0
           ? { attachments: effectiveSendAttachments, attachmentCount: effectiveSendAttachments.length }
           : {}),
+        ...(handoffComposerAtt && pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
       },
     ]);
     setInputText("");
@@ -3979,6 +4010,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: target.text,
         ...(target.attachments?.length ? { attachments: target.attachments } : {}),
+        ...(target.workbenchHandoff ? { workbenchHandoff: target.workbenchHandoff } : {}),
       };
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
@@ -3995,6 +4027,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
           void handleSendText(nextSteer.text, {
             retryOnBusy: true,
             attachments: nextSteer.attachments,
+            restoreWorkbenchHandoffOnError: nextSteer.workbenchHandoff,
+            restoreComposerOnError: {
+              text: nextSteer.text,
+              attachments: nextSteer.attachments,
+            },
           });
         }
       }
@@ -4007,16 +4044,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const target = prev.find((m) => m.id === id);
       if (target) {
         setInputText((cur) => (cur.trim().length > 0 ? `${cur}\n${target.text}` : target.text));
-        if (target.attachments?.length) {
+        if (target.workbenchHandoff) {
+          onRestoreWorkbenchHandoff?.(target.workbenchHandoff);
+        }
+        const handoffAttId = target.workbenchHandoff
+          ? `att-handoff-${target.workbenchHandoff.id}`
+          : null;
+        const userAtts = (target.attachments ?? []).filter((a) => a.id !== handoffAttId);
+        if (userAtts.length > 0) {
           setComposerAttachments((cur) => [
             ...cur,
-            ...target.attachments!.slice(0, MAX_COMPOSER_ATTACHMENTS - cur.length),
+            ...userAtts.slice(0, MAX_COMPOSER_ATTACHMENTS - cur.length),
           ]);
         }
       }
       return prev.filter((m) => m.id !== id);
     });
-  }, []);
+  }, [onRestoreWorkbenchHandoff]);
 
   const handleRemoveQueued = useCallback((id: string) => {
     setQueuedMessages((prev) => prev.filter((m) => m.id !== id));
@@ -4032,6 +4076,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(steerPayload.text, {
         retryOnBusy: true,
         attachments: steerPayload.attachments,
+        restoreWorkbenchHandoffOnError: steerPayload.workbenchHandoff,
+        restoreComposerOnError: {
+          text: steerPayload.text,
+          attachments: steerPayload.attachments,
+        },
       });
       return;
     }
@@ -4041,6 +4090,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void handleSendText(first.text, {
         retryOnBusy: true,
         attachments: first.attachments,
+        restoreWorkbenchHandoffOnError: first.workbenchHandoff,
+        restoreComposerOnError: {
+          text: first.text,
+          attachments: first.attachments,
+        },
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

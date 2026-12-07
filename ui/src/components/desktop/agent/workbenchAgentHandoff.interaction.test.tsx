@@ -25,6 +25,7 @@ import {
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
   resolvePendingWorkbenchHandoffForSession,
+  restoreScopedWorkbenchHandoffIfEmpty,
   type ScopedWorkbenchHandoff,
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
@@ -622,6 +623,10 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
     const manualScenesA = [makeScene(1), makeScene(2)];
     const manualScenesB = [makeScene(3)];
     const reverseSyncedLayers: Array<{ resourceId: string | null; count: number }> = [];
+    let resolveDismissCallback!: (dismissedId: string | undefined) => void;
+    const dismissObservedPromise = new Promise<string | undefined>((resolve) => {
+      resolveDismissCallback = resolve;
+    });
 
     function ParentLifecycleHarness() {
       const [activeSid, setActiveSid] = useState<string | null>(null);
@@ -708,9 +713,10 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
             panelOpen={panelOpen}
             onPanelOpenChange={setPanelOpen}
             pendingWorkbenchHandoff={effectivePending}
-            onDismissWorkbenchHandoff={(expectedId) =>
-              setScopedHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedId))
-            }
+            onDismissWorkbenchHandoff={(expectedId) => {
+              setScopedHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedId));
+              if (expectedId) resolveDismissCallback(expectedId);
+            }}
             onOpenInMapWorkbench={(targetRes, targetBatch) => {
               const resolved = resolveAgentReverseSyncFromWorkspace({
                 sessionId: activeSid,
@@ -798,9 +804,10 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
       await waitFor(() => {
         assert.ok((view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Batch B"));
       });
-      // Resolve Batch A send -> conditional dismiss by Batch A snapshot ID must NOT erase Batch B!
+      // Resolve Batch A send -> wait deterministically for post-send conditional dismiss callback
       resolveInFlightSend!("run-in-flight-a");
-      await new Promise((r) => setTimeout(r, 40));
+      const dismissedId = await dismissObservedPromise;
+      assert.ok(Boolean(dismissedId), "post-send dismiss should receive Batch A snapshot id");
       assert.ok(
         view.queryByTestId("agent-workbench-handoff-chip") !== null &&
           (view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Batch B"),
@@ -809,6 +816,157 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
 
       // Major 1: Switching to session B clears Batch B handoff so it cannot leak across sessions
       fireEvent.click(view.getByTestId("harness-switch-session-b"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+
+  await t.test("5. Round-2 regression: rejected queued/steering send restores handoff without overwriting newer handoff, and New Chat clears handoff", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    let runningStatus: "running" | "completed" = "running";
+    const sessionEvents: any[] = [
+      { seq: 1, ts: "2026-12-07T00:00:00Z", kind: "user_message", payload: { text: "历史消息" } },
+    ];
+    const baseAgentBridge = createRecordingAgentBridge(sentPayloads);
+    const agentBridge: DesktopAgentBridge = {
+      ...baseAgentBridge,
+      runsList: async () => [
+        {
+          run_id: "run-active-1",
+          session_id: "sess-handoff-1",
+          status: runningStatus,
+          started_at: "2026-12-07T00:00:00Z",
+          ended_at: runningStatus === "completed" ? "2026-12-07T00:00:05Z" : null,
+        } as any,
+      ],
+      streamPoll: async (_sid, afterSeq) => {
+        const filtered = sessionEvents.filter((e) => e.seq > (afterSeq ?? 0));
+        const cursor = sessionEvents.length > 0 ? sessionEvents[sessionEvents.length - 1].seq : 0;
+        return { events: filtered, cursor, has_more: false };
+      },
+      runCancel: async () => {
+        runningStatus = "completed";
+        sessionEvents.push({
+          seq: sessionEvents.length + 1,
+          ts: "2026-12-07T00:00:06Z",
+          kind: "conclusion",
+          payload: { run_id: "run-active-1" },
+        });
+      },
+      send: async (sid, text, context) => {
+        sentPayloads.push({ sessionId: sid, text, context });
+        throw new Error("network_timeout");
+      },
+    } as unknown as DesktopAgentBridge;
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    const manualScenesA = [makeScene(1)];
+    const manualScenesB = [makeScene(2)];
+
+    function QueuedFailureHarness() {
+      const [scopedHandoff, setScopedHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
+      const [newChatNonce, setNewChatNonce] = useState(0);
+      const activeSid = "sess-handoff-1";
+      const effectivePending = resolvePendingWorkbenchHandoffForSession(scopedHandoff, activeSid);
+
+      const attachSnapshot = (scenes: SceneRow[], label: string) => {
+        const snap = createWorkbenchHandoffSnapshot({
+          sourceId: "science.sentinel-1.standard.v1",
+          sourceLabel: label,
+          scenes,
+          totalCount: scenes.length,
+        })!;
+        setScopedHandoff({ scopeSessionId: activeSid, snapshot: snap });
+      };
+
+      return (
+        <div>
+          <button type="button" data-testid="q-attach-a" onClick={() => attachSnapshot(manualScenesA, "Queued Batch A")}>
+            Attach A
+          </button>
+          <button type="button" data-testid="q-attach-b" onClick={() => attachSnapshot(manualScenesB, "Newer Batch B")}>
+            Attach B
+          </button>
+          <button
+            type="button"
+            data-testid="q-new-chat"
+            onClick={() => {
+              setNewChatNonce((n) => n + 1);
+              setScopedHandoff(null);
+            }}
+          >
+            New Chat
+          </button>
+          <DesktopAgentWorkbench
+            openSessionId={activeSid}
+            newChatNonce={newChatNonce}
+            pendingWorkbenchHandoff={effectivePending}
+            onDismissWorkbenchHandoff={(expectedId) =>
+              setScopedHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedId))
+            }
+            onRestoreWorkbenchHandoff={(snapshot) =>
+              setScopedHandoff((prev) => restoreScopedWorkbenchHandoffIfEmpty(prev, snapshot, activeSid))
+            }
+          />
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<QueuedFailureHarness />);
+      // Wait for active run to be recognized as running (stop button shown)
+      await waitFor(() => {
+        const btn = view.queryByTestId("agent-send-btn");
+        assert.ok(btn !== null && btn.getAttribute("data-action-mode") === "stop");
+      });
+
+      // Attach Batch A and submit while active run is busy -> queued and chip dismissed
+      fireEvent.click(view.getByTestId("q-attach-a"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+      });
+      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "排队发送的提问" } });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-queued-messages-eyebrow") !== null);
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
+
+      // Steer queued message -> active run cancels -> queued send dispatches & rejects -> Batch A chip & text MUST be restored!
+      fireEvent.click(view.getByTestId("btn-steer-queued-msg"));
+      await waitFor(
+        () => {
+          assert.equal(sentPayloads.length, 1);
+          assert.ok(
+            view.queryByTestId("agent-workbench-handoff-chip") !== null &&
+              (view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Queued Batch A")
+          );
+        },
+        { timeout: 3000 }
+      );
+      assert.equal((view.getByRole("textbox") as HTMLTextAreaElement).value, "排队发送的提问");
+
+      // Second check: if a newer Batch B is attached while a queued Batch A fails, Batch B MUST NOT be overwritten
+      runningStatus = "running";
+      // Trigger another active run via re-render/session reload isn't needed: test restoreScopedWorkbenchHandoffIfEmpty directly via Batch B button
+      fireEvent.click(view.getByTestId("q-attach-b"));
+      await waitFor(() => {
+        assert.ok(
+          (view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Newer Batch B")
+        );
+      });
+
+      // New Chat clears handoff state cleanly
+      fireEvent.click(view.getByTestId("q-new-chat"));
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
       });

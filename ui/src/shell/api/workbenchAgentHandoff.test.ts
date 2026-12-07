@@ -16,6 +16,7 @@ import {
   resolveAgentComposerTotalSceneCount,
   resolveAgentReverseSyncFromWorkspace,
   resolvePendingWorkbenchHandoffForSession,
+  restoreScopedWorkbenchHandoffIfEmpty,
 } from "./workbenchAgentHandoff.ts";
 
 const HEFEI_BBOX: Bbox = {
@@ -288,6 +289,13 @@ test("Major 1 & 4: session-scoped handoff isolation, clear layers, and snapshot-
   const scopedNewer = { scopeSessionId: "sess-A", snapshot: snap2 };
   assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap1.id)?.snapshot.id, snap2.id);
   assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap2.id), null);
+
+  // Failed queued/steering restore: restores when empty, never overwrites newer handoff in same session
+  const restored = restoreScopedWorkbenchHandoffIfEmpty(null, snap1, "sess-A");
+  assert.equal(restored.scopeSessionId, "sess-A");
+  assert.equal(restored.snapshot.id, snap1.id);
+  const preservedNewer = restoreScopedWorkbenchHandoffIfEmpty(scopedNewer, snap1, "sess-A");
+  assert.equal(preservedNewer.snapshot.id, snap2.id);
 });
 
 test("Major 3: reverse sync from draft handoff exports draft scenes and resourceId", () => {

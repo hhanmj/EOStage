@@ -154,7 +154,9 @@ import {
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentReverseSyncFromWorkspace,
   resolvePendingWorkbenchHandoffForSession,
+  restoreScopedWorkbenchHandoffIfEmpty,
   type ScopedWorkbenchHandoff,
+  type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
 import {
   isSentinel1OrbitApplicable,
@@ -10673,6 +10675,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setScopedPendingHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedSnapshotId));
   }, []);
 
+  const handleRestoreWorkbenchHandoff = useCallback((snapshot: WorkbenchHandoffSnapshot) => {
+    const sid = activeAgentSessionIdRef.current;
+    setScopedPendingHandoff((prev) =>
+      restoreScopedWorkbenchHandoffIfEmpty(prev, snapshot, sid)
+    );
+  }, []);
+
   const effectivePendingWorkbenchHandoff = useMemo(
     () => resolvePendingWorkbenchHandoffForSession(scopedPendingHandoff, activeAgentSessionId),
     [scopedPendingHandoff, activeAgentSessionId]
@@ -11719,6 +11728,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 onSyncWorkingAoi={handleAgentSyncWorkingAoi}
                 pendingWorkbenchHandoff={effectivePendingWorkbenchHandoff}
                 onDismissWorkbenchHandoff={handleDismissWorkbenchHandoff}
+                onRestoreWorkbenchHandoff={handleRestoreWorkbenchHandoff}
                 manualWorkbenchHandoffAvailability={manualWorkbenchHandoffAvailability}
                 onPullFromManualWorkbench={handlePullManualWorkbenchIntoAgent}
                 drawMode={drawMode}
