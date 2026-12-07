@@ -854,12 +854,35 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   const selectedOutline = globe.layers.get("globe-selected-fill-outline");
   const selectedHalo = globe.layers.get("globe-selected-halo");
   assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
-  assert.deepEqual(sceneFill.paint["fill-opacity"], [
+  const baseFillOpacityExpr = [
     "case",
+    ["boolean", ["get", "selected"], false],
+    0,
     ["boolean", ["get", "isGeneral"], false],
     ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
     0,
-  ]);
+  ];
+  assert.deepEqual(sceneFill.paint["fill-opacity"], baseFillOpacityExpr);
+  const evalExpr = (expr: unknown, props: Record<string, unknown>): unknown => {
+    if (!Array.isArray(expr)) return expr;
+    const [op, ...args] = expr;
+    if (op === "get") return props[String(args[0])];
+    if (op === "boolean") return typeof evalExpr(args[0], props) === "boolean" ? evalExpr(args[0], props) : evalExpr(args[1], props);
+    if (op === "case") {
+      for (let i = 0; i < args.length - 1; i += 2) {
+        if (evalExpr(args[i], props)) return evalExpr(args[i + 1], props);
+      }
+      return evalExpr(args[args.length - 1], props);
+    }
+    return expr;
+  };
+  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: false }), 0);
+  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: true }), 0);
+  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: false }), 0.08);
+  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: true }), 0.14);
+  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: false, selected: false, hovered: false }), 0);
+  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: true, selected: true }), 0.14);
+  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: false, selected: true }), 0);
   assert.deepEqual(selectedFill.paint["fill-opacity"], [
     "case",
     ["boolean", ["get", "isGeneral"], false],

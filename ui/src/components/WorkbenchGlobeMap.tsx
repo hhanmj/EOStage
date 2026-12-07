@@ -665,6 +665,8 @@ function syncSceneCollection(
         "fill-color": colorExpr as never,
         "fill-opacity": [
           "case",
+          ["boolean", ["get", "selected"], false],
+          0,
           ["boolean", ["get", "isGeneral"], false],
           ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
           0,
