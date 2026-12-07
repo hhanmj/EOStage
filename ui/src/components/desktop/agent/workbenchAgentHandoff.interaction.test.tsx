@@ -21,6 +21,7 @@ import {
 import {
   clearScopedWorkbenchHandoffForSession,
   computeManualWorkbenchHandoffAvailability,
+  createWorkbenchHandoffImportController,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
   reconcileScopedWorkbenchHandoffOnSessionChange,
@@ -229,6 +230,14 @@ function createRecordingAgentBridge(
   } as unknown as DesktopAgentBridge;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, map isolation, reverse sync, and full counts", async (t) => {
   await t.test("1. Explicit handoff invokes the full backend batch clone without scene payloads", async () => {
     const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -267,8 +276,14 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
     assert.equal(calls[0].command, "agent_import_workbench_batch");
     assert.equal(calls[0].args.sessionId, "sess-A");
     const request = calls[0].args.request as Record<string, unknown>;
-    assert.equal(request.sourceBatchId, "manual-250");
-    assert.deepEqual(request.selectedItemIds, ["SCENE-000", "SCENE-249"]);
+    assert.deepEqual(request, {
+      source_batch_id: "manual-250",
+      source_resource_id: "science.sentinel-1.standard.v1",
+      selected_item_ids: ["SCENE-000", "SCENE-249"],
+      aoi_geojson: null,
+      aoi_bbox: [117.0, 31.5, 117.6, 32.1],
+      aoi_label: "合肥市",
+    });
     assert.equal("scenes" in request, false);
     assert.equal("attachments" in request, false);
     assert.equal(result.batchId, "agent-batch-1");
@@ -949,7 +964,7 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
     }
   });
 
-  await t.test("6. Round-2 regression: rejected queued/steering send restores handoff without overwriting newer handoff, and New Chat clears handoff", async () => {
+  await t.test("8. Round-2 regression: rejected queued/steering send restores handoff without overwriting newer handoff, and New Chat clears handoff", async () => {
     clearAgentSessionWorkspaceCache();
     const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
     let runningStatus: "running" | "completed" = "running";
@@ -1098,5 +1113,72 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       cleanup();
       clearTestDesktopShellBridge();
     }
+  });
+});
+
+test("Deferred import races ignore stale New Chat work, serialize Clear, and preserve only the newest import", async (t) => {
+  await t.test("New Chat invalidates an in-flight draft import", async () => {
+    const controller = createWorkbenchHandoffImportController();
+    const gate = deferred<string>();
+    const started = deferred<void>();
+    const installed: string[] = [];
+    const generation = controller.begin();
+    const pending = controller.run(generation, async () => {
+      started.resolve();
+      return gate.promise;
+    });
+    await started.promise;
+    controller.invalidate();
+    gate.resolve("stale-draft");
+    const imported = await pending;
+    if (imported !== undefined) installed.push(imported);
+    assert.deepEqual(installed, []);
+  });
+
+  await t.test("Clear Agent Layers runs after a late import and wins the backend race", async () => {
+    const controller = createWorkbenchHandoffImportController();
+    const gate = deferred<string>();
+    const started = deferred<void>();
+    const events: string[] = [];
+    const generation = controller.begin();
+    const pending = controller.run(generation, async () => {
+      events.push("import:start");
+      started.resolve();
+      const value = await gate.promise;
+      events.push("import:end");
+      return value;
+    });
+    await started.promise;
+    controller.invalidate();
+    const cleared = controller.enqueue(async () => {
+      events.push("clear");
+    });
+    gate.resolve("stale-import");
+    assert.equal(await pending, undefined);
+    await cleared;
+    assert.deepEqual(events, ["import:start", "import:end", "clear"]);
+  });
+
+  await t.test("A newer import supersedes an older deferred import", async () => {
+    const controller = createWorkbenchHandoffImportController();
+    const firstGate = deferred<string>();
+    const secondGate = deferred<string>();
+    const firstStarted = deferred<void>();
+    const installed: string[] = [];
+    const firstGeneration = controller.begin();
+    const first = controller.run(firstGeneration, async () => {
+      firstStarted.resolve();
+      return firstGate.promise;
+    });
+    await firstStarted.promise;
+    const secondGeneration = controller.begin();
+    const second = controller.run(secondGeneration, () => secondGate.promise);
+    firstGate.resolve("old");
+    const oldImport = await first;
+    if (oldImport !== undefined) installed.push(oldImport);
+    secondGate.resolve("new");
+    const newImport = await second;
+    if (newImport !== undefined) installed.push(newImport);
+    assert.deepEqual(installed, ["new"]);
   });
 });

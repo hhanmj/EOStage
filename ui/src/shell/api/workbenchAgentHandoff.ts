@@ -242,6 +242,48 @@ export function restoreScopedWorkbenchHandoffIfEmpty(
   return { scopeSessionId: activeSessionId, snapshot };
 }
 
+/**
+ * Monotonic generation plus a serialized mutation queue for explicit handoffs.
+ * New Chat, session switches, clears, and newer imports invalidate older work;
+ * queued clears/imports still execute in order so an older backend write cannot
+ * resurrect state after a newer same-session mutation.
+ */
+export interface WorkbenchHandoffImportController {
+  begin(): number;
+  invalidate(): number;
+  isCurrent(generation: number): boolean;
+  run<T>(generation: number, task: () => Promise<T>): Promise<T | undefined>;
+  enqueue<T>(task: () => Promise<T>): Promise<T>;
+}
+
+export function createWorkbenchHandoffImportController(): WorkbenchHandoffImportController {
+  let generation = 0;
+  let queue: Promise<unknown> = Promise.resolve();
+  const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
+    const next = queue.then(task, task);
+    queue = next.catch(() => {});
+    return next;
+  };
+  return {
+    begin: () => {
+      generation += 1;
+      return generation;
+    },
+    invalidate: () => {
+      generation += 1;
+      return generation;
+    },
+    isCurrent: (expected) => generation === expected,
+    run: <T>(expected: number, task: () => Promise<T>) =>
+      enqueue(async () => {
+        if (generation !== expected) return undefined;
+        const value = await task();
+        return generation === expected ? value : undefined;
+      }),
+    enqueue,
+  };
+}
+
 export interface AgentDraftWorkspaceLike {
   workingAoi: Bbox | null;
   workingGeometry: Record<string, unknown> | null;

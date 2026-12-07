@@ -139,16 +139,19 @@ import {
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
   resolveAgentSessionSourceLabel,
+  setAgentSessionWorkspaceCacheState,
   sceneIntersectsAoiBbox,
   setAgentSessionBatchFilter,
   setAgentSessionWorkspaceState,
   upsertAgentSessionBatch,
   type AgentSessionBatchEntry,
+  type AgentSessionWorkspacePatch,
   type AgentSessionWorkspaceState,
 } from "@/shell/api/agentSessionWorkspace";
 import {
   clearScopedWorkbenchHandoffForSession,
   computeManualWorkbenchHandoffAvailability,
+  createWorkbenchHandoffImportController,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
   rebindScopedWorkbenchHandoffOnSessionCreated,
@@ -1844,12 +1847,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const agentDraftWorkspaceRef = useRef(agentDraftWorkspace);
   agentDraftWorkspaceRef.current = agentDraftWorkspace;
   const [scopedPendingHandoff, setScopedPendingHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
+  const handoffImportController = useMemo(() => createWorkbenchHandoffImportController(), []);
   useLayoutEffect(() => {
     if (newChatNonce > 0) {
+      handoffImportController.invalidate();
       setScopedPendingHandoff(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
     }
-  }, [newChatNonce]);
+  }, [handoffImportController, newChatNonce]);
   const [syncedAgentLayers, setSyncedAgentLayers] = useState<SyncedAgentMapLayer[]>([]);
   const [agentFocusBoundsRequest, setAgentFocusBoundsRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const agentFocusNonceRef = useRef(0);
@@ -3184,6 +3189,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleAgentActiveSessionChangeIsolated = useCallback(
     (sessionId: string | null) => {
+      handoffImportController.invalidate();
       const prevSessionId = activeAgentSessionIdRef.current;
       handleAgentActiveSessionChange(sessionId);
       agentCheckedScenesRef.current.clear();
@@ -3213,7 +3219,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         })
         .catch(() => {});
     },
-    [handleAgentActiveSessionChange, hydrateAgentSessionBatch]
+    [handleAgentActiveSessionChange, handoffImportController, hydrateAgentSessionBatch]
   );
 
   const handleAgentSessionTruncated = useCallback(
@@ -3270,20 +3276,24 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handleAgentSessionCreatedSnapshot = useCallback(
     async (newSessionId: string) => {
+      const generation = handoffImportController.begin();
       const draft = agentDraftWorkspaceRef.current;
       const hasDraftAoi = Boolean(draft.workingAoi || draft.workingGeometry);
       const hasDraftScenes = Boolean(draft.scenes && draft.scenes.length > 0);
       const imported = draft.sourceBatchId
-        ? await importAgentWorkbenchBatch({
-            sessionId: newSessionId,
-            sourceBatchId: draft.sourceBatchId,
-            sourceResourceId: draft.resourceId ?? null,
-            selectedSceneIds: draft.selectedSceneIds ?? [],
-            workingAoi: draft.workingAoi,
-            workingGeometry: draft.workingGeometry,
-            aoiLabel: draft.aoiLabel,
-          })
+        ? await handoffImportController.run(generation, () =>
+            importAgentWorkbenchBatch({
+              sessionId: newSessionId,
+              sourceBatchId: draft.sourceBatchId!,
+              sourceResourceId: draft.resourceId ?? null,
+              selectedSceneIds: draft.selectedSceneIds ?? [],
+              workingAoi: draft.workingAoi,
+              workingGeometry: draft.workingGeometry,
+              aoiLabel: draft.aoiLabel,
+            })
+          )
         : null;
+      if (imported === undefined || !handoffImportController.isCurrent(generation)) return;
       if (activeAgentSessionIdRef.current && activeAgentSessionIdRef.current !== newSessionId) return;
       const handoffBatch: AgentSessionBatchEntry | null = imported
         ? {
@@ -3296,7 +3306,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             updatedAtMs: Date.now(),
           }
         : null;
-      const saved = await setAgentSessionWorkspaceState(newSessionId, {
+      const workspacePatch: AgentSessionWorkspacePatch = {
         workingAoi: imported?.state.workingAoi ?? (hasDraftAoi ? draft.workingAoi : null),
         workingGeometry: imported?.state.workingGeometry ?? (hasDraftAoi ? draft.workingGeometry : null),
         aoiLabel: imported?.state.aoiLabel ?? (hasDraftAoi ? draft.aoiLabel : ""),
@@ -3308,7 +3318,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selectedSceneId: null,
         batches: handoffBatch ? [handoffBatch] : [],
         activeBatchFilter: "all",
-      });
+      };
+      const saved = imported
+        ? setAgentSessionWorkspaceCacheState(newSessionId, workspacePatch)
+        : await setAgentSessionWorkspaceState(newSessionId, workspacePatch);
+      if (!handoffImportController.isCurrent(generation)) return;
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
       setScopedPendingHandoff((prev) =>
         imported && prev?.scopeSessionId === null
@@ -3326,7 +3340,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setActiveAgentSessionId(newSessionId);
       setAgentSessionWorkspace(saved);
     },
-    []
+    [handoffImportController]
   );
 
   const handleAgentSearchSettled = useCallback(
@@ -9622,6 +9636,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [handleAoiChange]);
 
   const handleAgentClearAoi = useCallback(async () => {
+    handoffImportController.invalidate();
     setDrawActive(false);
     agentCheckedScenesRef.current.clear();
     setAgentCheckedSceneIds(new Set());
@@ -9629,7 +9644,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const sid = activeAgentSessionIdRef.current;
     setScopedPendingHandoff((prev) => clearScopedWorkbenchHandoffForSession(prev, sid));
     if (sid) {
-      const saved = await setAgentSessionWorkspaceState(sid, {
+      const emptyPatch: AgentSessionWorkspacePatch = {
         workingAoi: null,
         workingGeometry: null,
         aoiLabel: translate("mapWorkbench.desktop.globalView"),
@@ -9641,12 +9656,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         selectedSceneId: null,
         batches: [],
         activeBatchFilter: "all",
-      });
-      if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(saved);
+      };
+      // Clear visually immediately, then serialize the backend clear behind any
+      // older import so a late import cannot resurrect the cleared batch.
+      const cleared = setAgentSessionWorkspaceCacheState(sid, emptyPatch);
+      if (activeAgentSessionIdRef.current === sid) setAgentSessionWorkspace(cleared);
+      void handoffImportController
+        .enqueue(() => setAgentSessionWorkspaceState(sid, emptyPatch))
+        .catch((error) => console.warn("Clear Agent workspace failed:", error));
       return;
     }
     setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
-  }, []);
+  }, [handoffImportController]);
 
   const handleAgentRectDraw = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
@@ -10634,23 +10655,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       });
       if (!snapshot) return;
 
+      const generation = handoffImportController.begin();
       const sid = activeAgentSessionIdRef.current;
       if (sid) {
         let imported;
         try {
-          imported = await importAgentWorkbenchBatch({
-            sessionId: sid,
-            sourceBatchId,
-            sourceResourceId: snapshot.sourceId || null,
-            selectedSceneIds: snapshot.selectedSceneIds,
-            workingAoi: snapshot.workingAoi,
-            workingGeometry: snapshot.workingGeometry,
-            aoiLabel: snapshot.aoiLabel,
-          });
+          imported = await handoffImportController.run(generation, () =>
+            importAgentWorkbenchBatch({
+              sessionId: sid,
+              sourceBatchId,
+              sourceResourceId: snapshot.sourceId || null,
+              selectedSceneIds: snapshot.selectedSceneIds,
+              workingAoi: snapshot.workingAoi,
+              workingGeometry: snapshot.workingGeometry,
+              aoiLabel: snapshot.aoiLabel,
+            })
+          );
         } catch (error) {
           console.warn("Import manual workbench batch into Agent failed:", error);
           return;
         }
+        if (imported === undefined || !handoffImportController.isCurrent(generation)) return;
         if (activeAgentSessionIdRef.current !== sid) return;
         const effectiveSnapshot = imported.totalCount > 0
           ? { ...snapshot, totalCount: imported.totalCount }
@@ -10665,7 +10690,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           totalCount: imported.totalCount,
           updatedAtMs: snapshot.capturedAtMs,
         };
-        const saved = await setAgentSessionWorkspaceState(sid, {
+        const saved = setAgentSessionWorkspaceCacheState(sid, {
           workingAoi: imported.state.workingAoi,
           workingGeometry: imported.state.workingGeometry,
           aoiLabel: imported.state.aoiLabel,
@@ -10721,6 +10746,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       workingAoi,
       workingGeometry,
       aoiLabel,
+      handoffImportController,
       navigate,
     ]
   );

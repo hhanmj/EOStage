@@ -56,8 +56,10 @@ test("production handoff wires the backend import for existing and newly created
     new URL("../../components/desktop/DesktopAgentWorkbench.tsx", import.meta.url),
     "utf8"
   );
-  assert.equal((source.match(/await importAgentWorkbenchBatch\(/g) ?? []).length, 2);
-  assert.ok(source.includes("sourceBatchId,"));
+  assert.equal((source.match(/importAgentWorkbenchBatch\(/g) ?? []).length, 2);
+  assert.ok(source.includes("handoffImportController.run(generation"));
+  assert.ok(source.includes("handoffImportController.invalidate()"));
+  assert.ok(source.includes("setAgentSessionWorkspaceCacheState"));
   assert.ok(source.includes("if (activeAgentSessionIdRef.current !== sid) return;"));
   assert.ok(!agentSource.includes("buildWorkbenchHandoffWireAttachment"));
   assert.ok(!agentSource.includes("combineAttachmentsWithHandoff"));

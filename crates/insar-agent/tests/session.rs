@@ -15005,6 +15005,38 @@ fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
 }
 
 #[test]
+fn workbench_import_wire_request_uses_exact_rust_serde_field_names() {
+    let request = serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+        "source_batch_id": "manual-250",
+        "source_resource_id": "science.sentinel-1.standard.v1",
+        "selected_item_ids": ["SCENE-000", "SCENE-249"],
+        "aoi_geojson": {
+            "type": "Polygon",
+            "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+        },
+        "aoi_bbox": [117.0, 31.5, 117.6, 32.1],
+        "aoi_label": "合肥市"
+    }))
+    .expect("the exact frontend nested request shape must deserialize");
+    assert_eq!(request.source_batch_id, "manual-250");
+    assert_eq!(request.selected_item_ids, vec!["SCENE-000", "SCENE-249"]);
+    assert_eq!(request.aoi_bbox, Some(vec![117.0, 31.5, 117.6, 32.1]));
+
+    assert!(
+        serde_json::from_value::<AgentImportWorkbenchBatchRequest>(json!({
+            "sourceBatchId": "manual-250",
+            "source_resource_id": "science.sentinel-1.standard.v1",
+            "selected_item_ids": [],
+            "aoi_geojson": null,
+            "aoi_bbox": null,
+            "aoi_label": null
+        }))
+        .is_err(),
+        "deny_unknown_fields must reject camelCase nested fields"
+    );
+}
+
+#[test]
 fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
     let f = fixture("explicit-workbench-import-250", vec![]);
     let mut items = Vec::new();

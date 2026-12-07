@@ -628,15 +628,17 @@ export async function importAgentWorkbenchBatch(
   });
   const raw = await run("agent_import_workbench_batch", {
     sessionId,
+    // Nested request fields are Rust serde names (`deny_unknown_fields`);
+    // only the Tauri command argument `sessionId` uses IPC camelCase.
     request: {
-      sourceBatchId,
-      sourceResourceId: input.sourceResourceId,
-      selectedItemIds: [...input.selectedSceneIds],
-      aoiGeojson: input.workingGeometry,
-      aoiBbox: input.workingAoi
+      source_batch_id: sourceBatchId,
+      source_resource_id: input.sourceResourceId,
+      selected_item_ids: [...input.selectedSceneIds],
+      aoi_geojson: input.workingGeometry,
+      aoi_bbox: input.workingAoi
         ? [input.workingAoi.west, input.workingAoi.south, input.workingAoi.east, input.workingAoi.north]
         : null,
-      aoiLabel: input.aoiLabel || null,
+      aoi_label: input.aoiLabel || null,
     },
   }) as { workspace?: unknown; total_count?: unknown; selected_count?: unknown } | null;
   const state = normalizeRemoteState(sessionId, raw?.workspace);
@@ -816,13 +818,14 @@ export async function getAgentSessionWorkspaceState(
 }
 
 /**
- * Updates cached & backend-persisted isolated workspace state for `sessionId`.
- * Never mutates Manual Workbench state or other sessions.
+ * Updates only the per-session UI cache. Used after `agent_import_workbench_batch`
+ * has already persisted the authoritative backend workspace, avoiding a second
+ * racing backend write.
  */
-export async function setAgentSessionWorkspaceState(
+export function setAgentSessionWorkspaceCacheState(
   sessionId: string,
   patch: AgentSessionWorkspacePatch
-): Promise<AgentSessionWorkspaceState> {
+): AgentSessionWorkspaceState {
   const sid = sessionId.trim();
   const prev = memoryWorkspaceBySession.get(sid) ?? {
     sessionId: sid,
@@ -853,6 +856,19 @@ export async function setAgentSessionWorkspaceState(
       patch.clearedEventSeq !== undefined ? patch.clearedEventSeq : prev.clearedEventSeq,
   };
   memoryWorkspaceBySession.set(sid, next);
+  return next;
+}
+
+/**
+ * Updates cached & backend-persisted isolated workspace state for `sessionId`.
+ * Never mutates Manual Workbench state or other sessions.
+ */
+export async function setAgentSessionWorkspaceState(
+  sessionId: string,
+  patch: AgentSessionWorkspacePatch
+): Promise<AgentSessionWorkspaceState> {
+  const sid = sessionId.trim();
+  const next = setAgentSessionWorkspaceCacheState(sid, patch);
 
   if (
     patch.workingAoi !== undefined ||
