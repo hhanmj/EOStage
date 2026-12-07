@@ -1584,3 +1584,44 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   assert.ok(singleGroupView.queryByTestId("toggle-all-stack-groups-btn") === null);
   singleGroupView.unmount();
 });
+
+test("splitter drag cleans up body cursor, userSelect, and listeners on blur, lostpointercapture, pointercancel, and unmount", async () => {
+  const view = render(<Harness />);
+  const splitter = view.getByRole("separator", { name: "调整检索与地图宽度" });
+  const initialValue = Number(splitter.getAttribute("aria-valuenow"));
+
+  const beginDrag = () => {
+    fireEvent.pointerDown(splitter, { button: 0, clientX: 320, pointerId: 1 });
+    assert.equal(document.body.style.cursor, "col-resize");
+    assert.equal(document.body.style.userSelect, "none");
+  };
+
+  // 1. window blur aborts drag cleanly and detaches pointermove
+  beginDrag();
+  act(() => { window.dispatchEvent(new Event("blur")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+  act(() => { window.dispatchEvent(new window.MouseEvent("pointermove", { clientX: 400 })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  assert.equal(Number(splitter.getAttribute("aria-valuenow")), initialValue);
+
+  // 2. lostpointercapture on handle aborts drag cleanly
+  beginDrag();
+  act(() => { splitter.dispatchEvent(new Event("lostpointercapture")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+
+  // 3. pointercancel on window aborts drag cleanly
+  beginDrag();
+  act(() => { window.dispatchEvent(new Event("pointercancel")); });
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+
+  // 4. component unmount mid-drag restores body styles and detaches window listeners
+  beginDrag();
+  view.unmount();
+  assert.equal(document.body.style.cursor, "");
+  assert.equal(document.body.style.userSelect, "");
+  act(() => { window.dispatchEvent(new window.MouseEvent("pointermove", { clientX: 440 })); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+});

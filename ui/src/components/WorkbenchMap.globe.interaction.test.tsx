@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
+import L from "leaflet";
 import { WorkbenchMap, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
 import type { GlobeRuntime } from "./WorkbenchGlobeMap";
 import { GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
+import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
 import { sceneProductKey } from "../lib/sarProduct";
 
@@ -49,11 +51,12 @@ function fakeRuntime(styleLoaded = true) {
       return true;
     },
   };
-  const state = { removed: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any };
+  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
   class FakeMap {
     _camera: any = null;
     constructor(options: any) {
       state.map = this;
+      state.container = options.container ?? null;
       state.maps += 1;
       state.options.push(options);
       sources.clear();
@@ -137,8 +140,12 @@ function fakeRuntime(styleLoaded = true) {
     getStyle() { return { layers: [...layers.values()] }; }
     queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
     getCanvas() { return state.canvas; }
-    resize() {}
-    unproject(point: [number, number]) { return { lng: point[0], lat: point[1] }; }
+    getContainer() { return state.container; }
+    resize() { state.resizes += 1; }
+    unproject(point: [number, number]) {
+      if (state.unprojectOverride) return state.unprojectOverride(point);
+      return { lng: point[0], lat: point[1] };
+    }
     remove() { state.removed += 1; }
   }
   const runtime = {
@@ -153,7 +160,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -175,6 +182,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
       globeRuntimeLoader={async () => globe.runtime}
       globeImageLoader={imageLoader}
       globeToggleEnabled
+      resizeSuspended={resizeSuspended}
     />
     <output data-testid="drawn-aoi" data-draw-active={drawActive}>{JSON.stringify(drawnAoi)}</output>
   </div>;
@@ -795,4 +803,132 @@ test("annotation controls are enabled on OSM and locked only for Google Hybrid",
   view.rerender(<Harness globe={globe} layerKey="googleHybrid" />);
   const hybridLabels = within(view.getByTestId("map-layers-popover")).getByRole("checkbox", { name: /天地图影像注记/ });
   assert.equal((hybridLabels as HTMLButtonElement).disabled, true);
+});
+
+test("engine auto-resize is disabled for both 2D Leaflet and 3D MapLibre and only fires via deferred controller after settle", async () => {
+  const originalResizeObserver = globalThis.ResizeObserver;
+  const observers: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+  class MockResizeObserver {
+    private entry: { callback: ResizeObserverCallback; targets: Set<Element> };
+    constructor(callback: ResizeObserverCallback) {
+      this.entry = { callback, targets: new Set() };
+      observers.push(this.entry);
+    }
+    observe(target: Element) { this.entry.targets.add(target); }
+    unobserve(target: Element) { this.entry.targets.delete(target); }
+    disconnect() { this.entry.targets.clear(); }
+  }
+  globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+  const originalInvalidateSize = L.Map.prototype.invalidateSize;
+  const capturedMaps: L.Map[] = [];
+  let leafletInvalidates = 0;
+  L.Map.prototype.invalidateSize = function (this: L.Map, ...args: any[]) {
+    if (!capturedMaps.includes(this)) capturedMaps.push(this);
+    leafletInvalidates += 1;
+    return originalInvalidateSize.apply(this, args as any);
+  };
+
+  try {
+    // 1. 2D Leaflet: trackResize=false, no resize while suspended, flushes once on resume
+    const globe = fakeRuntime();
+    const view = render(<Harness globe={globe} resizeSuspended />);
+    const leafletContainer = view.container.querySelector(".leaflet-container");
+    assert.ok(leafletContainer);
+
+    // Trigger resize events while suspended
+    leafletInvalidates = 0;
+    act(() => {
+      for (const observer of observers) {
+        if (observer.targets.has(leafletContainer)) {
+          observer.callback([], {} as ResizeObserver);
+        }
+      }
+      window.dispatchEvent(new Event("resize"));
+      window.dispatchEvent(new Event(MAP_RESIZE_SETTLE_EVENT));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+    assert.equal(leafletInvalidates, 0, "Leaflet must not resize via engine listener or deferred controller while suspended");
+
+    // Unsuspend -> single deferred invalidateSize flush
+    view.rerender(<Harness globe={globe} resizeSuspended={false} />);
+    await waitFor(() => assert.equal(leafletInvalidates, 1));
+    assert.ok(capturedMaps.length > 0);
+    assert.equal(capturedMaps[0]!.options.trackResize, false, "Leaflet map must disable engine trackResize");
+
+    // 2. 3D MapLibre: trackResize=false, no resize while suspended, flushes once on resume
+    view.rerender(<Harness globe={globe} resizeSuspended />);
+    fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+    assert.equal(globe.state.options[0].trackResize, false, "MapLibre map must disable engine trackResize");
+
+    globe.state.resizes = 0;
+    act(() => {
+      for (const observer of observers) {
+        if (globe.state.container && observer.targets.has(globe.state.container)) {
+          observer.callback([], {} as ResizeObserver);
+        }
+      }
+      window.dispatchEvent(new Event("resize"));
+      window.dispatchEvent(new Event(MAP_RESIZE_SETTLE_EVENT));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
+    assert.equal(globe.state.resizes, 0, "MapLibre must not resize while suspended");
+
+    view.rerender(<Harness globe={globe} resizeSuspended={false} />);
+    await waitFor(() => assert.equal(globe.state.resizes, 1));
+  } finally {
+    globalThis.ResizeObserver = originalResizeObserver;
+    L.Map.prototype.invalidateSize = originalInvalidateSize;
+  }
+});
+
+test("3D scale bar samples ground meters-per-pixel via MapLibre unproject and updates on pitch", async () => {
+  const globe = fakeRuntime();
+  const worldPxZ5 = 512 * 2 ** 5;
+  const degPerPxZ5 = 360 / worldPxZ5;
+  let pitchFactor = 1;
+  globe.state.unprojectOverride = ([x]) => ({
+    lng: (x - 500) * degPerPxZ5 * pitchFactor,
+    lat: 0,
+  });
+
+  const view = render(<Harness globe={globe} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  assert.ok(globe.state.container);
+  Object.defineProperty(globe.state.container!, "clientWidth", { configurable: true, value: 1000 });
+  Object.defineProperty(globe.state.container!, "clientHeight", { configurable: true, value: 600 });
+  globe.state.center = { lng: 0, lat: 0 };
+  globe.state.zoom = 5;
+
+  // Unpitched MapLibre z5 at equator: ~2443.24 m/px -> 200 km (width ~82 px), NOT Leaflet's 256px ~4892 m/px
+  act(() => globe.handlers.get("move")?.());
+  assert.equal(view.getByTestId("map-scale-bar").textContent, "200 km");
+  assert.equal(
+    (view.getByTestId("map-scale-bar").querySelector("span:last-child") as HTMLElement).style.width,
+    "82px",
+  );
+
+  // Pitched camera spreading 2.5x ground meters per screen pixel (~6108 m/px, 88px = 537.5 km) -> 500 km
+  pitchFactor = 2.5;
+  globe.state.pitch = 60;
+  act(() => globe.handlers.get("pitch")?.());
+  assert.equal(view.getByTestId("map-scale-bar").textContent, "500 km");
+  assert.equal(
+    (view.getByTestId("map-scale-bar").querySelector("span:last-child") as HTMLElement).style.width,
+    "82px",
+  );
+});
+
+test("expanded attribution links retain active annotation and terrain providers even when declutter is false", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} declutter={false} layerKey="gaodeMap" />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  fireEvent.click(view.getByRole("button", { name: "地图来源" }));
+  assert.ok(view.getByRole("link", { name: "MapLibre" }));
+  assert.ok(view.getByRole("link", { name: "© Esri" }));
+  assert.ok(view.getByRole("link", { name: "© 天地图" }));
+  assert.ok(view.getByRole("link", { name: "© AWS Terrain" }));
 });

@@ -56,3 +56,58 @@ test("splitter drag suspends resizing and release flushes the final container si
   clock.advance(500);
   assert.equal(resizes, 1);
 });
+
+test("entering suspension cancels an already-armed debounce timer and defers resize until resume", () => {
+  const clock = fakeClock();
+  let resizes = 0;
+  const scheduler = createDeferredMapResizeScheduler(() => { resizes += 1; }, clock);
+  scheduler.request();
+  clock.advance(100);
+  assert.equal(resizes, 0);
+  scheduler.setSuspended(true);
+  clock.advance(500);
+  assert.equal(resizes, 0, "armed timer must not fire while suspended");
+  scheduler.setSuspended(false);
+  assert.equal(resizes, 1, "deferred resize flushes once suspension ends");
+  clock.advance(500);
+  assert.equal(resizes, 1);
+});
+
+test("flush respects active suspension and defers until suspension ends", () => {
+  const clock = fakeClock();
+  let resizes = 0;
+  const scheduler = createDeferredMapResizeScheduler(() => { resizes += 1; }, clock);
+  scheduler.setSuspended(true);
+  scheduler.request();
+  scheduler.flush();
+  assert.equal(resizes, 0, "flush must not fire while suspended");
+  clock.advance(500);
+  assert.equal(resizes, 0);
+  scheduler.setSuspended(false);
+  assert.equal(resizes, 1, "pending resize flushes when suspension lifts");
+});
+
+test("rapid suspend/resume transitions avoid duplicate or spurious resizes", () => {
+  const clock = fakeClock();
+  let resizes = 0;
+  const scheduler = createDeferredMapResizeScheduler(() => { resizes += 1; }, clock);
+
+  // Suspend/resume with no pending resize must not fire
+  scheduler.setSuspended(true);
+  scheduler.setSuspended(false);
+  assert.equal(resizes, 0);
+
+  // Armed request -> suspend -> flush -> request -> resume -> rapid toggle
+  scheduler.request();
+  scheduler.setSuspended(true);
+  scheduler.flush();
+  scheduler.request();
+  clock.advance(300);
+  assert.equal(resizes, 0);
+  scheduler.setSuspended(false);
+  assert.equal(resizes, 1);
+  scheduler.setSuspended(true);
+  scheduler.setSuspended(false);
+  clock.advance(300);
+  assert.equal(resizes, 1);
+});

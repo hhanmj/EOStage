@@ -725,10 +725,21 @@ export function ManualWorkbench({
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [panelMode]);
 
+  const cleanupSplitterDragRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      cleanupSplitterDragRef.current?.();
+    };
+  }, []);
+
   const startSplitterDrag = useCallback((event: React.PointerEvent<HTMLDivElement>, splitter: ManualColumnSplitter) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    cleanupSplitterDragRef.current?.();
+
     const handle = event.currentTarget;
+    const pointerId = event.pointerId;
     const prevBodyCursor = typeof document !== "undefined" ? document.body.style.cursor : "";
     const prevBodyUserSelect = typeof document !== "undefined" ? document.body.style.userSelect : "";
     if (typeof document !== "undefined") {
@@ -736,7 +747,7 @@ export function ManualWorkbench({
       document.body.style.userSelect = "none";
     }
     try {
-      handle.setPointerCapture(event.pointerId);
+      handle.setPointerCapture(pointerId);
     } catch {
       // Pointer capture is an enhancement; window listeners still track the drag.
     }
@@ -745,35 +756,60 @@ export function ManualWorkbench({
     const initialState = columns;
     let latestState = initialState;
     let rafId: number | null = null;
+    let cleanedUp = false;
+
     const onPointerMove = (nextEvent: PointerEvent) => {
       const deltaX = nextEvent.clientX - startX;
       if (rafId !== null) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
+        rafId = null;
         const next = resizeManualColumns(initialState, splitter, deltaX, containerWidth);
         latestState = next;
         setColumns(next);
       });
     };
-    const onPointerUp = (nextEvent: PointerEvent) => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+
+    const finishDrag = (updateState: boolean) => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      if (cleanupSplitterDragRef.current === teardownOnUnmount) {
+        cleanupSplitterDragRef.current = null;
+      }
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointerup", onDragEnd);
+      window.removeEventListener("pointercancel", onDragEnd);
+      window.removeEventListener("blur", onDragEnd);
+      handle.removeEventListener("lostpointercapture", onDragEnd);
       if (typeof document !== "undefined") {
         document.body.style.cursor = prevBodyCursor;
         document.body.style.userSelect = prevBodyUserSelect;
       }
       try {
-        handle.releasePointerCapture(nextEvent.pointerId);
+        if (typeof handle.hasPointerCapture !== "function" || handle.hasPointerCapture(pointerId)) {
+          handle.releasePointerCapture(pointerId);
+        }
       } catch {
         // The pointer may already have been released.
       }
-      setDraggingSplitter(null);
-      writeManualColumnState(latestState);
+      if (updateState) {
+        setDraggingSplitter(null);
+        writeManualColumnState(latestState);
+      }
     };
+
+    const onDragEnd = () => finishDrag(true);
+    const teardownOnUnmount = () => finishDrag(false);
+    cleanupSplitterDragRef.current = teardownOnUnmount;
+
     window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointerup", onDragEnd);
+    window.addEventListener("pointercancel", onDragEnd);
+    window.addEventListener("blur", onDragEnd);
+    handle.addEventListener("lostpointercapture", onDragEnd);
   }, [columns, containerWidth]);
 
   const resizeSplitterWithKeyboard = useCallback((event: React.KeyboardEvent<HTMLDivElement>, splitter: ManualColumnSplitter) => {

@@ -2642,8 +2642,11 @@ function LeafletMetricScaleBar({ onResolutionChange }: { onResolutionChange?: (r
   return null;
 }
 
-function GlobeMetricScaleBar({ latitude, zoom }: { latitude: number; zoom: number }) {
-  return <MetricScaleBar resolution={metersPerPixel(latitude, zoom)} />;
+function GlobeMetricScaleBar({ status }: { status: GlobeMapStatus }) {
+  const resolution = typeof status.resolution === "number" && Number.isFinite(status.resolution) && status.resolution > 0
+    ? status.resolution
+    : metersPerPixel(status.center[1], status.zoom, 512);
+  return <MetricScaleBar resolution={resolution} />;
 }
 
 function UiSmokeMapChecks({ aoiOverlayRendered }: { aoiOverlayRendered: boolean }) {
@@ -3932,7 +3935,6 @@ function WorkbenchMapComponent({
       : layer.attributionFull || effectiveBaseAttribution;
 
   const attributionLayerCredits = useMemo(() => {
-    if (!declutter) return [];
     const credits: string[] = [];
     const clean = (text: string) =>
       text
@@ -3974,7 +3976,6 @@ function WorkbenchMapComponent({
     }
     return credits;
   }, [
-    declutter,
     effectiveBaseAttribution,
     globeMode,
     globeAttributionLayer,
@@ -3991,7 +3992,6 @@ function WorkbenchMapComponent({
   ]);
 
   const attributionCreditsText = useMemo(() => {
-    if (!declutter) return "";
     const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
@@ -4001,13 +4001,13 @@ function WorkbenchMapComponent({
     const extraCredits = attributionLayerCredits.slice(1);
     const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [declutter, globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
 
   const attributionLinks = useMemo(() => uniqueAttributionLinks([
     globeMode
       ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution
       : effectiveBaseAttributionFull,
-    ...attributionLayerCredits.slice(1),
+    ...attributionLayerCredits,
   ]), [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits]);
 
   useEffect(() => {
@@ -4288,6 +4288,7 @@ function WorkbenchMapComponent({
         scrollWheelZoom
         zoomControl={false}
         attributionControl={false}
+        trackResize={false}
         className={cn("relative z-0 isolate h-full w-full", drawActive && "cursor-crosshair")}
       >
         {!declutter && <AttributionControl />}
@@ -5589,7 +5590,7 @@ function WorkbenchMapComponent({
         </div>
       )}
 
-      {declutter && (
+      {(declutter || globeMode) && (
         <div
           ref={attributionRef}
           onMouseEnter={() => setAttributionHovered(true)}
@@ -5598,7 +5599,7 @@ function WorkbenchMapComponent({
         >
           <div className="pointer-events-auto flex min-w-0 items-center gap-2">
             {globeMode && globeStatus ? (
-              <GlobeMetricScaleBar latitude={globeStatus.center[1]} zoom={globeStatus.zoom} />
+              <GlobeMetricScaleBar status={globeStatus} />
             ) : !globeMode && leafletScaleResolution > 0 ? (
               <MetricScaleBar resolution={leafletScaleResolution} />
             ) : null}

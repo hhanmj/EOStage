@@ -61,19 +61,58 @@ function collection(features: Feature[]): FeatureCollection {
 
 type Ring = Position[];
 
+const RING_EPSILON = 1e-12;
+
+function samePosition2D(a: Position, b: Position): boolean {
+  return Math.abs(Number(a[0]) - Number(b[0])) <= RING_EPSILON
+    && Math.abs(Number(a[1]) - Number(b[1])) <= RING_EPSILON;
+}
+
+function openRing(ring: Ring): Ring {
+  if (ring.length >= 2 && samePosition2D(ring[0]!, ring[ring.length - 1]!)) {
+    return ring.slice(0, -1);
+  }
+  return ring;
+}
+
+function dedupeOpenRing(ring: Ring): Ring {
+  const result: Ring = [];
+  for (const point of ring) {
+    if (result.length === 0 || !samePosition2D(result[result.length - 1]!, point)) {
+      result.push(point);
+    }
+  }
+  if (result.length > 1 && samePosition2D(result[0]!, result[result.length - 1]!)) {
+    result.pop();
+  }
+  return result;
+}
+
+function ringAreaAbs(open: Ring): number {
+  if (open.length < 3) return 0;
+  let area2 = 0;
+  for (let index = 0; index < open.length; index += 1) {
+    const a = open[index]!;
+    const b = open[(index + 1) % open.length]!;
+    area2 += Number(a[0]) * Number(b[1]) - Number(b[0]) * Number(a[1]);
+  }
+  return Math.abs(area2) * 0.5;
+}
+
 function closeRing(ring: Ring): Ring {
   if (ring.length < 3) return ring;
   const first = ring[0]!;
   const last = ring[ring.length - 1]!;
-  return first[0] === last[0] && first[1] === last[1] ? ring : [...ring, [...first]];
+  return samePosition2D(first, last) ? ring : [...ring, [...first]];
 }
 
 function unwrapRing(ring: Ring, shouldClose = true): Ring {
-  if (ring.length === 0) return ring;
-  const result: Ring = [[...ring[0]!]];
-  for (let index = 1; index < ring.length; index += 1) {
+  const source = shouldClose ? openRing(ring) : ring;
+  if (source.length === 0) return [];
+  const result: Ring = [[...source[0]!]];
+  for (let index = 1; index < source.length; index += 1) {
     const previous = result[index - 1]!;
-    const point = ring[index]!;
+    const point = source[index]!;
     let longitude = Number(point[0]);
     while (longitude - Number(previous[0]) > 180) longitude -= 360;
     while (longitude - Number(previous[0]) < -180) longitude += 360;
@@ -82,38 +121,81 @@ function unwrapRing(ring: Ring, shouldClose = true): Ring {
   return shouldClose ? closeRing(result) : result;
 }
 
-function clipRingVertical(ring: Ring, west: number, east: number): Ring {
-  if (ring.length === 0) return ring;
+function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false): Ring {
+  return ring.map((point) => {
+    let longitude = Number(point[0]) + deltaLon;
+    if (clampToWorld) {
+      longitude = Math.max(-180, Math.min(180, longitude));
+    }
+    return [longitude, ...point.slice(1)];
+  });
+}
+
+function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: number): Position {
+  const ax = Number(a[0]);
+  const bx = Number(b[0]);
+  const ay = Number(a[1]);
+  const by = Number(b[1]);
+  const ratio = bx === ax ? 0 : (boundaryX - ax) / (bx - ax);
+  const y = ay + (by - ay) * ratio;
+  if (a.length > 2 && b.length > 2 && Number.isFinite(Number(a[2])) && Number.isFinite(Number(b[2]))) {
+    const az = Number(a[2]);
+    const bz = Number(b[2]);
+    return [boundaryX, y, az + (bz - az) * ratio];
+  }
+  return [boundaryX, y];
+}
+
+function clipOpenRingHalfPlane(open: Ring, boundaryX: number, keepSide: "gte" | "lte"): Ring {
+  if (open.length === 0) return [];
+  const isInside = (point: Position) =>
+    keepSide === "gte" ? Number(point[0]) >= boundaryX : Number(point[0]) <= boundaryX;
   const output: Ring = [];
-  let previous = ring[ring.length - 1]!;
-  let previousInside = Number(previous[0]) >= west && Number(previous[0]) <= east;
-  for (const current of ring) {
-    const currentInside = Number(current[0]) >= west && Number(current[0]) <= east;
+  let previous = open[open.length - 1]!;
+  let previousInside = isInside(previous);
+  for (const current of open) {
+    const currentInside = isInside(current);
     if (currentInside !== previousInside) {
-      const boundary = currentInside ? west : east;
-      const previousX = Number(previous[0]);
-      const currentX = Number(current[0]);
-      const ratio = currentX === previousX ? 0 : (boundary - previousX) / (currentX - previousX);
-      output.push([
-        boundary,
-        Number(previous[1]) + (Number(current[1]) - Number(previous[1])) * ratio,
-        ...current.slice(2),
-      ]);
+      output.push(interpolateLongitudeBoundary(previous, current, boundaryX));
     }
     if (currentInside) output.push([...current]);
     previous = current;
     previousInside = currentInside;
   }
-  return closeRing(output);
+  return dedupeOpenRing(output);
+}
+
+function clipRingVertical(ring: Ring, west: number, east: number): Ring | null {
+  const open = dedupeOpenRing(openRing(ring));
+  if (open.length < 3) return null;
+  const clippedWest = clipOpenRingHalfPlane(open, west, "gte");
+  if (clippedWest.length < 3) return null;
+  const clippedEast = clipOpenRingHalfPlane(clippedWest, east, "lte");
+  if (clippedEast.length < 3 || ringAreaAbs(clippedEast) <= RING_EPSILON) return null;
+  return closeRing(clippedEast);
 }
 
 function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | null {
   if (!coordinates[0] || coordinates[0]!.length < 3) return null;
-  const rings = coordinates.map((ring) => unwrapRing(ring));
+  const outer = unwrapRing(coordinates[0]!);
+  if (outer.length < 4) return null;
+  const outerLongitudes = outer.map((point) => Number(point[0]));
+  const outerCenter = (Math.min(...outerLongitudes) + Math.max(...outerLongitudes)) / 2;
+
+  const holes = coordinates.slice(1).flatMap((rawHole) => {
+    if (rawHole.length < 3) return [];
+    const unwrappedHole = unwrapRing(rawHole);
+    if (unwrappedHole.length < 4) return [];
+    const holeLongitudes = unwrappedHole.map((point) => Number(point[0]));
+    const holeCenter = (Math.min(...holeLongitudes) + Math.max(...holeLongitudes)) / 2;
+    const shiftCycles = Math.round((outerCenter - holeCenter) / 360);
+    return [shiftCycles === 0 ? unwrappedHole : closeRing(shiftRingLongitude(openRing(unwrappedHole), shiftCycles * 360))];
+  });
+  const rings = [outer, ...holes];
   const longitudes = rings.flatMap((ring) => ring.map((point) => Number(point[0])));
   const west = Math.min(...longitudes);
   const east = Math.max(...longitudes);
-  if (east - west <= 180 && west >= -180 && east <= 180) return [rings];
+  if (west >= -180 && east <= 180) return [rings];
 
   const polygons: Position[][][] = [];
   const firstWindow = Math.floor((west + 180) / 360);
@@ -121,14 +203,15 @@ function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | nul
   for (let windowIndex = firstWindow; windowIndex <= lastWindow; windowIndex += 1) {
     const windowWest = windowIndex * 360 - 180;
     const windowEast = windowWest + 360;
-    const clipped = rings.map((ring) => clipRingVertical(ring, windowWest, windowEast));
-    if (clipped[0]!.length < 4) continue;
-    const shift = windowIndex * 360;
-    const normalized = clipped.map((ring) => closeRing(ring.map((point) => [
-      Number(point[0]) - shift,
-      ...point.slice(1),
-    ])));
-    polygons.push(normalized);
+    const clippedOuter = clipRingVertical(outer, windowWest, windowEast);
+    if (!clippedOuter) continue;
+    const shift = -windowIndex * 360;
+    const normalizedOuter = closeRing(shiftRingLongitude(openRing(clippedOuter), shift, true));
+    const normalizedHoles = holes.flatMap((hole) => {
+      const clippedHole = clipRingVertical(hole, windowWest, windowEast);
+      return clippedHole ? [closeRing(shiftRingLongitude(openRing(clippedHole), shift, true))] : [];
+    });
+    polygons.push([normalizedOuter, ...normalizedHoles]);
   }
   return polygons.length > 0 ? polygons : null;
 }

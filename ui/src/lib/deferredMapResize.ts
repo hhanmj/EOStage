@@ -29,7 +29,7 @@ export function createDeferredMapResizeScheduler(
     timer = null;
   };
   const flush = () => {
-    if (!pending) return;
+    if (!pending || suspended) return;
     clear();
     pending = false;
     onResize();
@@ -46,7 +46,14 @@ export function createDeferredMapResizeScheduler(
     setSuspended(next) {
       if (suspended === next) return;
       suspended = next;
-      if (!suspended && pending) flush();
+      if (suspended) {
+        if (timer !== null) {
+          clear();
+          pending = true;
+        }
+        return;
+      }
+      if (pending) flush();
     },
     cancel() {
       pending = false;

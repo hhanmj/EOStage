@@ -6,6 +6,7 @@ import type { Bbox } from "@/lib/bridge";
 import { buildGlobeMapStyle, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
 import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
+import { sampleMapLibreMetersPerPixel } from "@/lib/mapScale";
 
 export const GLOBE_DRAG_PAN_OPTIONS = { linearity: 0.35, maxSpeed: 900, deceleration: 3600 };
 
@@ -129,6 +130,7 @@ export type GlobeMapStatus = {
   zoom: number;
   pitch: number;
   bearing: number;
+  resolution?: number;
   pointer?: [number, number] | null;
 };
 
@@ -217,16 +219,47 @@ export function WorkbenchGlobeMap({
           dragPan: GLOBE_DRAG_PAN_OPTIONS,
           attributionControl: false,
           refreshExpiredTiles: false,
+          trackResize: false,
           canvasContextAttributes: { antialias: true },
         });
         mapRef.current = map;
         appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}`;
         setMapApi(map);
+        const sampleResolution = (centerLat: number, zoom: number): number => {
+          const width = containerRef.current?.clientWidth ?? 0;
+          const height = containerRef.current?.clientHeight ?? 0;
+          const camera = (map as unknown as {
+            _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] };
+          })._camera?.projectedCamera;
+          const checkGlobeRay = Boolean(
+            camera && (
+              camera.projection === "vertical-perspective"
+              || (camera.projection === "globe" && (camera.globeness ?? 0) > 0)
+            ),
+          );
+          return sampleMapLibreMetersPerPixel({
+            width,
+            height,
+            unproject: (point) => {
+              if (checkGlobeRay && !globePointerLonLat(camera, { x: point[0], y: point[1] })) {
+                return null;
+              }
+              return map.unproject(point);
+            },
+            fallbackLatitude: centerLat,
+            fallbackZoom: zoom,
+          });
+        };
         const reportStatus = (pointer?: [number, number] | null) => {
           const center = map.getCenter();
+          const zoom = map.getZoom();
           statusCallbackRef.current?.({
-            center: [center.lng, center.lat], zoom: map.getZoom(),
-            pitch: map.getPitch(), bearing: map.getBearing(), pointer,
+            center: [center.lng, center.lat],
+            zoom,
+            pitch: map.getPitch(),
+            bearing: map.getBearing(),
+            resolution: sampleResolution(center.lat, zoom),
+            pointer,
           });
         };
         zoomControlsCallbackRef.current?.({
@@ -249,6 +282,7 @@ export function WorkbenchGlobeMap({
         });
         map.on("rotate", () => { if (!disposed) reportStatus(); });
         map.on("pitch", () => { if (!disposed) reportStatus(); });
+        map.on("resize", () => { if (!disposed) reportStatus(); });
         map.on("load", () => { if (!disposed) reportStatus(); });
         map.on("style.load", () => {
           if (disposed) return;
