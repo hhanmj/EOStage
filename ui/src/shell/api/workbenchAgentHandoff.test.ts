@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
   clearScopedWorkbenchHandoffForSession,
@@ -46,24 +45,6 @@ function makeScene(index: number, overrides: Partial<SceneRow> = {}): SceneRow {
     ...overrides,
   };
 }
-
-test("production handoff wires the backend import for existing and newly created sessions", () => {
-  const source = readFileSync(
-    new URL("../../components/desktop/DesktopWorkbench.tsx", import.meta.url),
-    "utf8"
-  );
-  const agentSource = readFileSync(
-    new URL("../../components/desktop/DesktopAgentWorkbench.tsx", import.meta.url),
-    "utf8"
-  );
-  assert.equal((source.match(/importAgentWorkbenchBatch\(/g) ?? []).length, 2);
-  assert.ok(source.includes("handoffImportController.run(generation"));
-  assert.ok(source.includes("handoffImportController.invalidate()"));
-  assert.ok(source.includes("setAgentSessionWorkspaceCacheState"));
-  assert.ok(source.includes("if (activeAgentSessionIdRef.current !== sid) return;"));
-  assert.ok(!agentSource.includes("buildWorkbenchHandoffWireAttachment"));
-  assert.ok(!agentSource.includes("combineAttachmentsWithHandoff"));
-});
 
 test("createWorkbenchHandoffSnapshot returns null for empty results and clones scenes/AOI immutably", () => {
   assert.equal(

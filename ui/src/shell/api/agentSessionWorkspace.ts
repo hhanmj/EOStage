@@ -652,6 +652,47 @@ export async function importAgentWorkbenchBatch(
   };
 }
 
+export interface CacheImportedAgentWorkbenchBatchOptions {
+  scenes?: SceneRow[];
+  rowStates?: Map<string, RowTaskState>;
+  selectedSceneId?: string | null;
+  batches?: AgentSessionBatchEntry[];
+  activeBatchFilter?: "all" | string;
+}
+
+/**
+ * Cache-only commit for a successful backend import. The import command already
+ * persisted AOI/batch/resource identity, so this must never issue a second
+ * `agent_session_set_working_aoi` write.
+ */
+export function cacheImportedAgentWorkbenchBatch(
+  imported: ImportedAgentWorkbenchBatch,
+  options: CacheImportedAgentWorkbenchBatchOptions = {}
+): AgentSessionWorkspaceState {
+  const importedBatch: AgentSessionBatchEntry = {
+    batchId: imported.batchId,
+    resourceId: imported.state.resourceId,
+    revision: 0,
+    scenes: options.scenes ?? [],
+    rowStates: options.rowStates ?? new Map<string, RowTaskState>(),
+    totalCount: imported.totalCount,
+    updatedAtMs: Date.now(),
+  };
+  return setAgentSessionWorkspaceCacheState(imported.state.sessionId, {
+    workingAoi: imported.state.workingAoi,
+    workingGeometry: imported.state.workingGeometry,
+    aoiLabel: imported.state.aoiLabel,
+    batchId: imported.batchId,
+    resourceId: imported.state.resourceId,
+    scenes: options.scenes,
+    rowStates: options.rowStates,
+    batchTotalCount: imported.totalCount,
+    selectedSceneId: options.selectedSceneId,
+    batches: options.batches ?? [importedBatch],
+    activeBatchFilter: options.activeBatchFilter,
+  });
+}
+
 function parseBbox(raw: unknown): Bbox | null {
   if (!raw) return null;
   if (Array.isArray(raw) && raw.length >= 4) {

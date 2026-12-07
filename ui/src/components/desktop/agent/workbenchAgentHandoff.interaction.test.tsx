@@ -14,14 +14,18 @@ import {
 } from "@/lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
 import {
+  cacheImportedAgentWorkbenchBatch,
   clearAgentSessionWorkspaceCache,
   importAgentWorkbenchBatch,
+  peekAgentSessionWorkspaceState,
+  setAgentSessionWorkspaceCacheState,
+  setAgentSessionWorkspaceState,
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
 import {
   clearScopedWorkbenchHandoffForSession,
   computeManualWorkbenchHandoffAvailability,
-  createWorkbenchHandoffImportController,
+  createWorkbenchHandoffOrchestrator,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
   reconcileScopedWorkbenchHandoffOnSessionChange,
@@ -1116,69 +1120,158 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
   });
 });
 
-test("Deferred import races ignore stale New Chat work, serialize Clear, and preserve only the newest import", async (t) => {
-  await t.test("New Chat invalidates an in-flight draft import", async () => {
-    const controller = createWorkbenchHandoffImportController();
-    const gate = deferred<string>();
-    const started = deferred<void>();
-    const installed: string[] = [];
-    const generation = controller.begin();
-    const pending = controller.run(generation, async () => {
-      started.resolve();
-      return gate.promise;
-    });
-    await started.promise;
-    controller.invalidate();
-    gate.resolve("stale-draft");
-    const imported = await pending;
-    if (imported !== undefined) installed.push(imported);
-    assert.deepEqual(installed, []);
+test("Production handoff orchestration prevents stale installs and serializes backend mutations", async (t) => {
+  const response = (batchId: string) => ({
+    workspace: {
+      session_id: "sess-A",
+      initialized: true,
+      working_aoi: {
+        state: "active",
+        bbox: [117.0, 31.5, 117.6, 32.1],
+        display_name: "合肥市",
+      },
+      active_batch_id: batchId,
+      active_resource_id: "science.sentinel-1.standard.v1",
+      active_batch_revision: 0,
+      selected_item_ids: [],
+    },
+    total_count: 250,
+    selected_count: 0,
+  });
+  const input = (sourceBatchId: string) => ({
+    sessionId: "sess-A",
+    sourceBatchId,
+    sourceResourceId: "science.sentinel-1.standard.v1",
+    selectedSceneIds: [],
+    workingAoi: HEFEI_BBOX,
+    workingGeometry: null,
+    aoiLabel: "合肥市",
   });
 
-  await t.test("Clear Agent Layers runs after a late import and wins the backend race", async () => {
-    const controller = createWorkbenchHandoffImportController();
-    const gate = deferred<string>();
+  await t.test("New Chat during an awaited production draft import cannot install stale workspace", async () => {
+    clearAgentSessionWorkspaceCache();
+    const orchestrator = createWorkbenchHandoffOrchestrator();
+    const gate = deferred<unknown>();
+    const started = deferred<void>();
+    const pending = orchestrator.importBatch(
+      () => importAgentWorkbenchBatch(input("draft-stale"), async () => {
+        started.resolve();
+        return gate.promise;
+      }),
+      (imported) => cacheImportedAgentWorkbenchBatch(imported)
+    );
+    await started.promise;
+    orchestrator.newChat();
+    gate.resolve(response("stale-draft-batch"));
+    assert.equal(await pending, undefined);
+    assert.equal(peekAgentSessionWorkspaceState("sess-A"), null);
+  });
+
+  await t.test("Session switch A -> B during an awaited import cannot install stale workspace into B", async () => {
+    clearAgentSessionWorkspaceCache();
+    setAgentSessionWorkspaceCacheState("sess-B", {
+      workingAoi: { west: 120.0, south: 30.0, east: 120.6, north: 30.6 },
+      aoiLabel: "会话 B",
+      batchId: "batch-b",
+    });
+    const orchestrator = createWorkbenchHandoffOrchestrator();
+    const gate = deferred<unknown>();
+    const started = deferred<void>();
+    const pending = orchestrator.importBatch(
+      () => importAgentWorkbenchBatch(input("switch-stale"), async () => {
+        started.resolve();
+        return gate.promise;
+      }),
+      (imported) => cacheImportedAgentWorkbenchBatch(imported)
+    );
+    await started.promise;
+    orchestrator.switchSession();
+    gate.resolve(response("stale-switch-batch"));
+    assert.equal(await pending, undefined);
+    assert.equal(peekAgentSessionWorkspaceState("sess-A"), null);
+    assert.equal(peekAgentSessionWorkspaceState("sess-B")?.batchId, "batch-b");
+    assert.equal(peekAgentSessionWorkspaceState("sess-B")?.aoiLabel, "会话 B");
+  });
+
+  await t.test("Clear Agent Layers persists after a late import resolves", async () => {
+    clearAgentSessionWorkspaceCache();
+    const orchestrator = createWorkbenchHandoffOrchestrator();
+    const gate = deferred<unknown>();
     const started = deferred<void>();
     const events: string[] = [];
-    const generation = controller.begin();
-    const pending = controller.run(generation, async () => {
-      events.push("import:start");
-      started.resolve();
-      const value = await gate.promise;
-      events.push("import:end");
-      return value;
-    });
+    const pending = orchestrator.importBatch(
+      () => importAgentWorkbenchBatch(input("clear-stale"), async () => {
+        events.push("import:start");
+        started.resolve();
+        const value = await gate.promise;
+        events.push("import:end");
+        return value;
+      }),
+      (imported) => cacheImportedAgentWorkbenchBatch(imported)
+    );
     await started.promise;
-    controller.invalidate();
-    const cleared = controller.enqueue(async () => {
-      events.push("clear");
+    const cleared = orchestrator.clear(async () => {
+      events.push("clear:persist");
+      return setAgentSessionWorkspaceState("sess-A", {
+        workingAoi: null,
+        workingGeometry: null,
+        aoiLabel: "全球视图",
+        batchId: null,
+        resourceId: null,
+        scenes: [],
+        rowStates: new Map(),
+        batchTotalCount: 0,
+        selectedSceneId: null,
+        batches: [],
+        activeBatchFilter: "all",
+      });
     });
-    gate.resolve("stale-import");
+    gate.resolve(response("stale-clear-batch"));
     assert.equal(await pending, undefined);
     await cleared;
-    assert.deepEqual(events, ["import:start", "import:end", "clear"]);
+    assert.deepEqual(events, ["import:start", "import:end", "clear:persist"]);
+    assert.equal(peekAgentSessionWorkspaceState("sess-A")?.batchId, null);
+    assert.deepEqual(peekAgentSessionWorkspaceState("sess-A")?.scenes, []);
   });
 
-  await t.test("A newer import supersedes an older deferred import", async () => {
-    const controller = createWorkbenchHandoffImportController();
-    const firstGate = deferred<string>();
-    const secondGate = deferred<string>();
+  await t.test("Replacement import wins with one backend write per import and no workspace rewrite", async () => {
+    clearAgentSessionWorkspaceCache();
+    const orchestrator = createWorkbenchHandoffOrchestrator();
+    const firstGate = deferred<unknown>();
+    const secondGate = deferred<unknown>();
     const firstStarted = deferred<void>();
-    const installed: string[] = [];
-    const firstGeneration = controller.begin();
-    const first = controller.run(firstGeneration, async () => {
-      firstStarted.resolve();
-      return firstGate.promise;
-    });
+    const secondStarted = deferred<void>();
+    const commands: string[] = [];
+    const invoke = async (command: string, args: Record<string, unknown>) => {
+      commands.push(command);
+      const request = args.request as Record<string, unknown>;
+      if (request.source_batch_id === "old") {
+        firstStarted.resolve();
+        return firstGate.promise;
+      }
+      secondStarted.resolve();
+      return secondGate.promise;
+    };
+    const first = orchestrator.importBatch(
+      () => importAgentWorkbenchBatch(input("old"), invoke),
+      (imported) => cacheImportedAgentWorkbenchBatch(imported)
+    );
     await firstStarted.promise;
-    const secondGeneration = controller.begin();
-    const second = controller.run(secondGeneration, () => secondGate.promise);
-    firstGate.resolve("old");
-    const oldImport = await first;
-    if (oldImport !== undefined) installed.push(oldImport);
-    secondGate.resolve("new");
-    const newImport = await second;
-    if (newImport !== undefined) installed.push(newImport);
-    assert.deepEqual(installed, ["new"]);
+    const second = orchestrator.importBatch(
+      () => importAgentWorkbenchBatch(input("new"), invoke),
+      (imported) => cacheImportedAgentWorkbenchBatch(imported)
+    );
+    firstGate.resolve(response("old-batch"));
+    assert.equal(await first, undefined);
+    await secondStarted.promise;
+    secondGate.resolve(response("new-batch"));
+    const winner = await second;
+    assert.equal(winner?.batchId, "new-batch");
+    assert.equal(peekAgentSessionWorkspaceState("sess-A")?.batchId, "new-batch");
+    assert.deepEqual(commands, [
+      "agent_import_workbench_batch",
+      "agent_import_workbench_batch",
+    ]);
+    assert.equal(commands.includes("agent_session_set_working_aoi"), false);
   });
 });

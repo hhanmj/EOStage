@@ -243,44 +243,58 @@ export function restoreScopedWorkbenchHandoffIfEmpty(
 }
 
 /**
- * Monotonic generation plus a serialized mutation queue for explicit handoffs.
- * New Chat, session switches, clears, and newer imports invalidate older work;
- * queued clears/imports still execute in order so an older backend write cannot
- * resurrect state after a newer same-session mutation.
+ * Production-owned lifecycle orchestration for explicit handoffs. All callers
+ * use the same semantic operations so generation invalidation and backend
+ * mutation ordering cannot drift between New Chat, session switches, clears,
+ * and imports.
  */
-export interface WorkbenchHandoffImportController {
-  begin(): number;
-  invalidate(): number;
-  isCurrent(generation: number): boolean;
-  run<T>(generation: number, task: () => Promise<T>): Promise<T | undefined>;
-  enqueue<T>(task: () => Promise<T>): Promise<T>;
+export interface WorkbenchHandoffOrchestrator {
+  newChat(): void;
+  switchSession(): void;
+  clear<T>(persist: () => Promise<T>): Promise<T>;
+  initializeSession<T>(initialize: () => Promise<T>): Promise<T | undefined>;
+  importBatch<T, R>(
+    execute: () => Promise<T>,
+    commit: (value: T) => R
+  ): Promise<R | undefined>;
 }
 
-export function createWorkbenchHandoffImportController(): WorkbenchHandoffImportController {
+export function createWorkbenchHandoffOrchestrator(): WorkbenchHandoffOrchestrator {
   let generation = 0;
   let queue: Promise<unknown> = Promise.resolve();
+  const invalidate = () => {
+    generation += 1;
+  };
   const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
     const next = queue.then(task, task);
     queue = next.catch(() => {});
     return next;
   };
+  const runCurrent = <T>(execute: () => Promise<T>): Promise<T | undefined> => {
+    const operationGeneration = ++generation;
+    return enqueue(async () => {
+      if (generation !== operationGeneration) return undefined;
+      const value = await execute();
+      return generation === operationGeneration ? value : undefined;
+    });
+  };
   return {
-    begin: () => {
-      generation += 1;
-      return generation;
+    newChat: invalidate,
+    switchSession: invalidate,
+    clear: (persist) => {
+      invalidate();
+      return enqueue(persist);
     },
-    invalidate: () => {
-      generation += 1;
-      return generation;
+    initializeSession: runCurrent,
+    importBatch: (execute, commit) => {
+      const importGeneration = ++generation;
+      return enqueue(async () => {
+        if (generation !== importGeneration) return undefined;
+        const value = await execute();
+        if (generation !== importGeneration) return undefined;
+        return commit(value);
+      });
     },
-    isCurrent: (expected) => generation === expected,
-    run: <T>(expected: number, task: () => Promise<T>) =>
-      enqueue(async () => {
-        if (generation !== expected) return undefined;
-        const value = await task();
-        return generation === expected ? value : undefined;
-      }),
-    enqueue,
   };
 }
 
