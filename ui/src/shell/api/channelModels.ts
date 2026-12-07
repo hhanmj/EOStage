@@ -217,11 +217,67 @@ export function buildModelSelection(
   });
 }
 
+export interface EffectiveModelSelectionOptions {
+  /** Guest image turns must use a vision-capable free model when one exists. */
+  preferVision?: boolean;
+}
+
+/**
+ * Resolve the model that will actually be sent. Unlike the strict selector
+ * above this coerces stale/paid persisted choices to an available model,
+ * mirroring the Rust guest-token allowlist fallback.
+ */
+export function resolveEffectiveModelSelection(
+  channels: readonly AgentChannelView[],
+  selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
+): AgentModelSelection | null {
+  if (!selection) return null;
+  const resolved = resolveModelSelection(channels, selection);
+  const groups = groupChannelModels(channels);
+  const requestedGroup = selection
+    ? groups.find((group) => group.channel.id === selection.channel_id)
+    : undefined;
+  const targetGroup = resolved
+    ? groups.find((group) => group.channel.id === resolved.channel_id)
+    : requestedGroup ??
+      groups.find((group) => group.channel.is_default && channelHasUsableModel(group.channel)) ??
+      groups.find((group) => channelHasUsableModel(group.channel)) ??
+      groups[0];
+  if (!targetGroup) return null;
+
+  if (isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready) {
+    const freeModels = targetGroup.models.filter((model) => model.is_free === true);
+    const selected = resolved
+      ? freeModels.find((model) =>
+          model.id === resolved.model_id &&
+          (!options.preferVision || model.input_types?.includes("image"))
+        )
+      : undefined;
+    const fallback = options.preferVision
+      ? freeModels.find((model) => model.input_types?.includes("image")) ?? freeModels[0]
+      : freeModels[0];
+    const model = selected ?? fallback;
+    if (!model) return null;
+    const level = resolved?.model_id === model.id
+      ? resolved.reasoning_level
+      : null;
+    return {
+      channel_id: targetGroup.channel.id,
+      model_id: model.id,
+      ...(level ? { reasoning_level: level } : {}),
+    };
+  }
+
+  return resolved;
+}
+
 export function modelSelectionLabel(
   channels: readonly AgentChannelView[],
   selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
 ): string {
-  const resolved = resolveModelSelection(channels, selection);
+  const resolved = resolveEffectiveModelSelection(channels, selection, options);
   if (!resolved) {
     const activeMeta = resolveActiveModelMeta(channels, null);
     return activeMeta.modelLabel || t("shared.channelModels.selectModel");
@@ -234,10 +290,11 @@ export function modelSelectionLabel(
 export function resolveActiveModelMeta(
   channels: readonly AgentChannelView[],
   selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
 ): { modelLabel?: string; contextWindow?: number; isFree?: boolean; model?: AgentChannelModel } {
   const groups = groupChannelModels(channels);
   if (groups.length === 0) return {};
-  const resolved = resolveModelSelection(channels, selection);
+  const resolved = resolveEffectiveModelSelection(channels, selection, options);
   const targetGroup = resolved
     ? groups.find((g) => g.channel.id === resolved.channel_id)
     : groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??

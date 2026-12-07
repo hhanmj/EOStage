@@ -37,13 +37,27 @@ pub(crate) const GUEST_TOKEN_REFRESH_SKEW_SECS: i64 = 30;
 pub(crate) struct GuestToken {
     token: Zeroizing<String>,
     expires_at: i64,
+    /// Server-authoritative allowlist returned with this token. Cached catalog
+    /// `is_free` flags are display metadata and must never widen this list.
+    free_models: Vec<String>,
 }
 
 impl GuestToken {
-    pub(crate) fn new(token: impl Into<String>, expires_at: i64) -> Self {
+    pub(crate) fn with_free_models(
+        token: impl Into<String>,
+        expires_at: i64,
+        free_models: Vec<String>,
+    ) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let free_models = free_models
+            .into_iter()
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty() && model.len() <= 256 && seen.insert(model.clone()))
+            .collect();
         Self {
             token: Zeroizing::new(token.into()),
             expires_at,
+            free_models,
         }
     }
 
@@ -53,6 +67,14 @@ impl GuestToken {
 
     pub(crate) fn expires_at(&self) -> i64 {
         self.expires_at
+    }
+
+    pub(crate) fn free_models(&self) -> &[String] {
+        &self.free_models
+    }
+
+    pub(crate) fn allows_model(&self, model_id: &str) -> bool {
+        self.free_models.iter().any(|model| model == model_id)
     }
 }
 
@@ -409,8 +431,11 @@ pub(crate) fn acquire_guest_token_with(
     if !token.starts_with("eos_guest_") || token.len() <= "eos_guest_".len() {
         return Err(HostError::ModelUnavailable);
     }
-    let _free_models = payload.free_models;
-    Ok(GuestToken::new(token.to_owned(), payload.expires_at))
+    Ok(GuestToken::with_free_models(
+        token.to_owned(),
+        payload.expires_at,
+        payload.free_models,
+    ))
 }
 
 pub(crate) fn acquire_guest_token(
@@ -732,11 +757,11 @@ fn upsert_official_channel_with_keys(
             .map(|model| model.id.clone())
             .or(existing_model)
             .or_else(|| merged_models.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+            .unwrap_or_default()
     } else {
         existing_model
             .or_else(|| merged_models.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+            .unwrap_or_default()
     };
 
     let channel = ChannelConfig {
@@ -1180,7 +1205,22 @@ pub fn sync_official_models(
             host.channels_get()
                 .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
         },
-    )
+    )?;
+    // Read the freshly merged catalog, not a channel view that may still carry
+    // the previous in-memory guest allowlist override.
+    let official = ChannelStore::new(data_root.join("agent"))
+        .saved(OFFICIAL_CHANNEL_ID)
+        .map_err(|_| "读取官方模型目录失败".to_owned())?
+        .ok_or_else(|| "官方模型目录缺失".to_owned())?;
+    let free_models = official
+        .models
+        .iter()
+        .filter(|model| model.is_free == Some(true))
+        .map(|model| model.id.clone())
+        .collect();
+    host.set_guest_free_models(free_models);
+    host.channels_get()
+        .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
 }
 
 pub fn billing_config(application: &AgentApplication) -> Result<EOStageBillingConfig, String> {
@@ -1827,6 +1867,9 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(token.token(), "eos_guest_test");
         assert_eq!(token.expires_at(), expires_at);
+        assert_eq!(token.free_models(), &["free-model".to_owned()]);
+        assert!(token.allows_model("free-model"));
+        assert!(!token.allows_model("paid-model"));
         let requests = requests.lock().unwrap();
         assert!(requests[0].starts_with("GET /eostage/v1/auth/challenge "));
         assert!(requests[1].starts_with("POST /eostage/v1/guest/token "));

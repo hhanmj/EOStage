@@ -1,7 +1,7 @@
 import "../../test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
-import React from "react";
+import React, { act } from "react";
 import { cleanup, fireEvent, render } from "../../test-utils/render-harness";
 import { waitFor } from "@testing-library/react";
 import { registerHooks } from "node:module";
@@ -444,6 +444,52 @@ test("composer sends picked model and level without pseudo default-model row", a
   fireEvent.click(view.getByRole("button", { name: "发送" }));
   await waitFor(() => assert.equal(contexts.length, 3));
   assert.deepEqual(contexts[2]?.model, { channel_id: "main", model_id: "gpt-default" });
+});
+
+test("logged-out persisted paid model sends a live vision free model with an image", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  window.localStorage.setItem(
+    "eostage.agent.modelSelection",
+    JSON.stringify({ channel_id: "eostage-official", model_id: "paid-model" }),
+  );
+  const contexts: Array<AgentSendContext | null | undefined> = [];
+  installBridge({
+    channelsGet: async () => [guest],
+    send: async (_sessionId, _text, context) => { contexts.push(context); return "guest-run"; },
+    runsList: async () => [{ run_id: "guest-run", session_id: "session-1", status: "completed", started_at: "2026-10-30T00:00:00Z", ended_at: "2026-10-30T00:00:01Z" }],
+  });
+  const view = render(<DesktopAgentWorkbench openSessionId="session-1" />);
+  const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
+  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-text"));
+  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "guest-image.png", { type: "image/png" });
+  await act(async () => {
+    fireEvent.paste(input, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => pngFile }],
+        files: [pngFile],
+      },
+    });
+  });
+  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision"));
+  fireEvent.change(input, { target: { value: "你好，你能看见图片吗" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+  await waitFor(() => assert.equal(contexts.length, 1));
+  assert.deepEqual(contexts[0]?.model, { channel_id: "eostage-official", model_id: "free-vision" });
+  assert.equal(contexts[0]?.attachments?.[0]?.kind, "image");
 });
 
 test("deleting the last channel clears initialDraftRef so next click does not trigger unsaved-changes dialog", async () => {

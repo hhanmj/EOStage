@@ -28,6 +28,58 @@ test.afterEach(() => {
   window.localStorage.clear();
 });
 
+test("logged-out persisted paid selection is coerced to the displayed free model", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  window.localStorage.setItem(
+    "eostage.agent.modelSelection",
+    JSON.stringify({ channel_id: "eostage-official", model_id: "paid-model" }),
+  );
+
+  render(
+    <AgentModelPicker
+      channels={[officialLoggedOut]}
+      sessionId="guest-free-session"
+      ready={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+
+  await waitFor(() => assert.deepEqual(selections, [{
+    channel_id: "eostage-official",
+    model_id: "free-model",
+  }]));
+});
+
+test("logged-out image attachment switches a text-only free badge to a vision free model", async () => {
+  const selections: Array<AgentModelSelection | null> = [];
+  window.localStorage.setItem(
+    "eostage.agent.modelSelection",
+    JSON.stringify({ channel_id: "eostage-official", model_id: "free-text" }),
+  );
+  const view = render(
+    <AgentModelPicker
+      channels={[{
+        ...officialLoggedOut,
+        models: [
+          { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+          { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+          { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+        ],
+      }]}
+      sessionId="guest-image-session"
+      ready={true}
+      preferVision={true}
+      onChange={(selection) => selections.push(selection)}
+    />,
+  );
+
+  await waitFor(() => assert.deepEqual(selections, [{
+    channel_id: "eostage-official",
+    model_id: "free-vision",
+  }]));
+  assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision");
+});
+
 test("logged-out picker hides paid models, defaults to free, and shows all models after login", async () => {
   let syncRequests = 0;
   const selections: Array<AgentModelSelection | null> = [];

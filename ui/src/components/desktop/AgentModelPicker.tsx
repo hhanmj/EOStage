@@ -31,7 +31,7 @@ import {
   modelSelectionLabel,
   parseStoredModelSelection,
   resolveActiveModelMeta,
-  resolveModelSelection,
+  resolveEffectiveModelSelection,
 } from "@/shell/api/channelModels";
 import {
   eostageAccountSyncModels,
@@ -84,6 +84,8 @@ export interface AgentModelPickerProps {
   closeNonce?: number;
   onGoSettings?: () => void;
   onChange?: (selection: AgentModelSelection | null) => void;
+  /** Keep the badge on the same vision-capable guest model Rust will send. */
+  preferVision?: boolean;
 }
 
 export function AgentModelPicker({
@@ -94,6 +96,7 @@ export function AgentModelPicker({
   closeNonce = 0,
   onGoSettings,
   onChange,
+  preferVision = false,
 }: AgentModelPickerProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -363,7 +366,7 @@ export function AgentModelPicker({
     return { groups: filteredGroups, enabledChannels: activeChannels };
   }, [channels, prefRevision, open]);
 
-  const selection = resolveModelSelection(enabledChannels, requested);
+  const selection = resolveEffectiveModelSelection(enabledChannels, requested, { preferVision });
   const effectiveDefaultGroup = useMemo(
     () =>
       groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??
@@ -456,6 +459,16 @@ export function AgentModelPicker({
     },
     [onChange, sessionKey]
   );
+
+  // Persisted paid/removed choices (and text-only guest choices after an image
+  // is attached) must be replaced, not merely hidden behind a fallback label.
+  useEffect(() => {
+    if (!requested || !selection) return;
+    const changed = requested.channel_id !== selection.channel_id
+      || requested.model_id !== selection.model_id
+      || (requested.reasoning_level ?? null) !== (selection.reasoning_level ?? null);
+    if (changed) choose(selection, false);
+  }, [choose, requested, selection]);
 
   // Keep parent dispatch routing synchronized with the displayed pill whenever switching sessions or clicking "New Chat".
   useEffect(() => {

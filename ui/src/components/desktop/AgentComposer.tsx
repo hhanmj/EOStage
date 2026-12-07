@@ -236,9 +236,12 @@ export function AgentComposer({
       return null;
     }
   });
+  const hasImageAttachments = effectiveAttachments.some(
+    (attachment) => attachment.kind === "image"
+  );
   const activeModelMeta = useMemo(
-    () => resolveActiveModelMeta(channels, selectedModel),
-    [channels, selectedModel]
+    () => resolveActiveModelMeta(channels, selectedModel, { preferVision: hasImageAttachments }),
+    [channels, selectedModel, hasImageAttachments]
   );
   const skillPickerRef = useRef<HTMLDivElement | null>(null);
   const skillSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1319,6 +1322,7 @@ export function AgentComposer({
                   setSelectedModel(sel);
                   onModelChange?.(sel);
                 }}
+                preferVision={hasImageAttachments}
               />
 
               {/* Single Morphing Action Button: Send (↑) -> Dark Rounded-Square Stop (■) while running */}

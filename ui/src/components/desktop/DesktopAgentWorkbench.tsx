@@ -214,7 +214,7 @@ import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import {
   parseStoredModelSelection,
-  resolveModelSelection,
+  resolveEffectiveModelSelection,
 } from "@/shell/api/channelModels";
 import { setChannelHealth } from "@/shell/api/channelHealth";
 import { AgentComposer } from "./AgentComposer";
@@ -2770,7 +2770,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           );
           if (terminalEvent) {
             const sessionKey = activeSessionId || "__global__";
-            const currentSel = resolveModelSelection(
+            const currentSel = resolveEffectiveModelSelection(
               channels,
               Object.prototype.hasOwnProperty.call(sessionModelSelections, sessionKey)
                 ? sessionModelSelections[sessionKey]
@@ -3639,11 +3639,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
         createdHere = true;
         createdSessionPendingSendRef.current = created.session_id;
         lastProcessedWorkspaceSeqRef.current = 0;
-        const draftSelection = resolveModelSelection(
+        const draftSelection = resolveEffectiveModelSelection(
           channels,
           Object.prototype.hasOwnProperty.call(sessionModelSelections, "__global__")
             ? sessionModelSelections["__global__"]
-            : (modelSelectionRef.current ?? readStoredModelSelection())
+            : (modelSelectionRef.current ?? readStoredModelSelection()),
+          { preferVision: wireAttachments.some((attachment) => attachment.kind === "image") }
         );
         sessionModelSelections[created.session_id] = draftSelection;
         modelSelectionRef.current = draftSelection;
@@ -3731,7 +3732,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : null,
         null,
         null,
-        resolveModelSelection(channels, activeModelSelection)
+        resolveEffectiveModelSelection(channels, activeModelSelection, {
+          preferVision: wireAttachments.some((attachment) => attachment.kind === "image"),
+        })
       );
       const sendContext =
         wireAttachments.length > 0

@@ -247,6 +247,18 @@ pub trait ModelSource: Send + Sync {
     ) -> Result<OpenedModel, HostError> {
         self.open_for_session(session_id, selection)
     }
+    /// Opens a turn with attachment capability information. Desktop sources
+    /// use this to keep guest traffic on a vision-capable live free model;
+    /// sources without capability-aware routing retain the default behavior.
+    fn open_for_turn_with_attachments(
+        &self,
+        session_id: &str,
+        selection: Option<&ModelSelection>,
+        prefer_reasoning_off: bool,
+        _has_images: bool,
+    ) -> Result<OpenedModel, HostError> {
+        self.open_for_turn(session_id, selection, prefer_reasoning_off)
+    }
 }
 
 /// The channel, model and thinking level the user picked in the composer.
@@ -10142,9 +10154,16 @@ where
             && resumed_from.is_none()
             && !outbound_text.trim().is_empty()
             && is_pure_casual_greeting(&outbound_text);
-        let opened =
-            self.models
-                .open_for_turn(&session_id, context.model.as_ref(), casual_fast_path)?;
+        let has_images = context
+            .attachments
+            .iter()
+            .any(|attachment| attachment.kind.trim() == "image");
+        let opened = self.models.open_for_turn_with_attachments(
+            &session_id,
+            context.model.as_ref(),
+            casual_fast_path,
+            has_images,
+        )?;
         if self.is_run_stale(&session_id, run_epoch, &truncated) {
             return Err(HostError::NotFound);
         }
