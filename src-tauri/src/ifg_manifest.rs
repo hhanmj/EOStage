@@ -858,11 +858,17 @@ impl IfgManifestRuntimeState {
         } else {
             String::new()
         };
+        let prep_tropo_arg = format!(" --tropo-method {}", tropo_method.as_str());
+        let prep_target_srs_arg = if tropo_method == Hyp3MintpyTropoMethod::Gacos {
+            " --target-srs EPSG:4326"
+        } else {
+            ""
+        };
         let run_sh_text = format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 prepare_hyp3_for_mintpy.py{prep_input_sh_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython3 plot_baseline_network.py --input ./bperp_file.txt --color-by coherence --coh-file ./coherenceSpatialAvg.txt -o ./out_baseline_network\n"
+            "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\npython3 prepare_hyp3_for_mintpy.py{prep_input_sh_arg}{prep_tropo_arg}{prep_target_srs_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython3 plot_baseline_network.py --input ./bperp_file.txt --color-by coherence --coh-file ./coherenceSpatialAvg.txt -o ./out_baseline_network\n"
         );
         let run_ps1_text = format!(
-            "$ErrorActionPreference = 'Stop'\nSet-Location -Path $PSScriptRoot\npython prepare_hyp3_for_mintpy.py{prep_input_ps1_arg}\nsmallbaselineApp.py smallbaselineApp.cfg\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\n"
+            "$ErrorActionPreference = 'Stop'\nSet-Location -LiteralPath $PSScriptRoot\npython prepare_hyp3_for_mintpy.py{prep_input_ps1_arg}{prep_tropo_arg}{prep_target_srs_arg}\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nsmallbaselineApp.py smallbaselineApp.cfg\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\npython plot_baseline_network.py --input .\\bperp_file.txt --color-by coherence --coh-file .\\coherenceSpatialAvg.txt -o .\\out_baseline_network\nif ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
         );
 
         let cfg_path = canon_ws.join("smallbaselineApp.cfg");
@@ -3520,6 +3526,17 @@ mod tests {
             .unwrap();
         assert_eq!(prep.unpacked_pair_count, 1);
         assert!(Path::new(&prep.cfg_path).is_file());
+        let run_sh = fs::read_to_string(&prep.run_script_sh_path).unwrap();
+        assert!(run_sh.contains("--tropo-method gacos --target-srs EPSG:4326"));
+        let run_ps1 = fs::read_to_string(&prep.run_script_ps1_path).unwrap();
+        assert!(run_ps1.contains("--tropo-method gacos --target-srs EPSG:4326"));
+        assert!(run_ps1.contains("Set-Location -LiteralPath $PSScriptRoot"));
+        assert_eq!(
+            run_ps1
+                .matches("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }")
+                .count(),
+            3
+        );
         assert_eq!(fs::read(&insar_zip).unwrap(), original_zip_bytes);
 
         let removed = state.remove_stack(&data_dir, &stack.stack_id).unwrap();
@@ -3682,6 +3699,9 @@ mod tests {
         // Flat dir gets staged cleanly under workspace/interferograms
         assert_eq!(flat_prep.effective_input_dir, flat_prep.workspace_dir);
         assert_eq!(flat_prep.unpacked_pair_count, 1);
+        let flat_run_sh = fs::read_to_string(&flat_prep.run_script_sh_path).unwrap();
+        assert!(flat_run_sh.contains("--tropo-method pyaps"));
+        assert!(!flat_run_sh.contains("--target-srs"));
 
         // (b) & (c) Nested <project>_<id>/*.zip + duplicate (date1, date2) warning
         let nested_root = dir.path().join("nested_zips");

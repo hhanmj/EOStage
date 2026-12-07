@@ -739,6 +739,7 @@ export const panels: Messages["panels"] = {
     inversionFitSeasonal: "線形 + 年周項",
     inversionCorrectionsTitle: "可逆後処理補正",
     inversionDerampLabel: "軌道ランプ除去",
+    inversionTropoLockedHint: "このモードは MintPy 反演段階で適用済みです。変更するにはステップ 4 に戻って再実行してください。",
     inversionTropoLabel: "対流圏遅延補正",
     inversionTropoNo: "無効 (no)",
     inversionTropoHeight: "標高相関 (height_correlation)",

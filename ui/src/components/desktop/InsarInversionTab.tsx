@@ -252,7 +252,6 @@ export function InsarInversionTab({
   const [weatherReport, setWeatherReport] = useState<InsarTransitWeatherReport | null>(null);
 
   const [corrDeramp, setCorrDeramp] = useState<"no" | "linear" | "quadratic">("linear");
-  const [corrTropo, setCorrTropo] = useState<"no" | "height_correlation">("no");
   const [corrTopoRes, setCorrTopoRes] = useState<boolean>(true);
   const [tempCohText, setTempCohText] = useState<string>("0.60");
   const [corrRefLalo, setCorrRefLalo] = useState<string>("auto");
@@ -770,7 +769,7 @@ export function InsarInversionTab({
       if (!mountedRef.current) return;
       setPipelineStatus(runStatus);
 
-      // Pipeline stops after invert_network + timeseries_base.h5; chain apply_corrections before querying results.
+      // Pipeline finalizes the selected tropospheric correction into timeseries_base.h5; chain reversible corrections before querying results.
       const tempCohNum = Number.parseFloat(tempCohText.trim());
       const corrRes = (await insarMintpyApplyCorrections({
         workspace_dir: targetWsDir,
@@ -778,7 +777,7 @@ export function InsarInversionTab({
         reference_lalo: corrRefLalo.trim() || referenceLalo.trim() || "auto",
         reference_date: corrRefDate.trim() || "auto",
         deramp: corrDeramp,
-        troposphere: corrTropo,
+        troposphere: tropoMethod,
         topographic_residual: corrTopoRes,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
@@ -851,7 +850,7 @@ export function InsarInversionTab({
         reference_lalo: corrRefLalo.trim() || "auto",
         reference_date: corrRefDate.trim() || "auto",
         deramp: corrDeramp,
-        troposphere: corrTropo,
+        troposphere: tropoMethod,
         topographic_residual: corrTopoRes,
         temporal_coherence_threshold:
           Number.isFinite(tempCohNum) && tempCohNum >= 0 && tempCohNum <= 1 ? tempCohNum : 0.6,
@@ -2026,14 +2025,15 @@ export function InsarInversionTab({
               checkingWeather={checkingWeather}
               exportingFormat={exportingFormat}
               deramp={corrDeramp}
-              troposphere={corrTropo}
+              troposphere={tropoMethod}
+              troposphereLocked={Boolean(pipelineStatus)}
               topographicResidual={corrTopoRes}
               tempCohThreshold={tempCohText}
               referenceLalo={corrRefLalo}
               referenceDate={corrRefDate}
               fitModel={fitModel}
               onChangeDeramp={setCorrDeramp}
-              onChangeTroposphere={setCorrTropo}
+              onChangeTroposphere={(value) => setTropoMethod(value as Hyp3MintpyTropoMethod)}
               onChangeTopographicResidual={setCorrTopoRes}
               onChangeTempCohThreshold={setTempCohText}
               onChangeReferenceLalo={setCorrRefLalo}
@@ -2070,7 +2070,7 @@ export function InsarInversionTab({
                         sourceKind: activeStack?.source_kind ?? "hyp3",
                         pipelineStatus,
                         deramp: corrDeramp,
-                        troposphere: corrTropo,
+                        troposphere: tropoMethod,
                         topographicResidual: corrTopoRes,
                       });
                       if (layer) {

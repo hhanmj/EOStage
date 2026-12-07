@@ -2939,6 +2939,77 @@ mod tests {
     }
 
     #[test]
+    fn worker_runs_selected_tropo_before_freezing_base() {
+        let ws = temp_test_dir("worker_tropo");
+        let worker_path = ws.join("insar_mintpy_worker.py");
+        let runner_path = ws.join("worker_tropo_test.py");
+        fs::write(&worker_path, WORKER_PY).unwrap();
+        fs::write(
+            &runner_path,
+            r#"import importlib.util
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+calls: list[str] = []
+corrected_files = {
+    "pyaps": "timeseries_ERA5.h5",
+    "opera": "timeseries_OPERA.h5",
+    "gacos": "timeseries_GACOS.h5",
+    "height_correlation": "timeseries_tropHgt.h5",
+}
+
+def fake_main(args):
+    step = args[-1]
+    calls.append(step)
+    mintpy_dir = Path.cwd()
+    if step == "invert_network":
+        (mintpy_dir / "timeseries.h5").write_bytes(b"raw")
+    elif step == "correct_troposphere":
+        method = (mintpy_dir / "smallbaselineApp.cfg").read_text().split("=", 1)[1].strip()
+        (mintpy_dir / corrected_files[method]).write_bytes(("corrected:" + method).encode())
+
+mintpy = types.ModuleType("mintpy")
+cli = types.ModuleType("mintpy.cli")
+cli.smallbaselineApp = types.SimpleNamespace(main=fake_main)
+mintpy.cli = cli
+sys.modules["mintpy"] = mintpy
+sys.modules["mintpy.cli"] = cli
+
+spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
+    with tempfile.TemporaryDirectory() as temp_dir:
+        mintpy_dir = Path(temp_dir)
+        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+        cfg_path.write_text(f"mintpy.troposphericDelay.method = {method}\n", encoding="utf-8")
+        calls.clear()
+        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+        expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
+        assert calls == expected_calls, (method, calls)
+        expected = b"raw" if method == "no" else ("corrected:" + method).encode()
+        assert (mintpy_dir / "timeseries_base.h5").read_bytes() == expected
+        assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
+"#,
+        )
+        .unwrap();
+        let output = Command::new("python3")
+            .arg(&runner_path)
+            .arg(&worker_path)
+            .output()
+            .expect("python3 must be available to validate the MintPy worker");
+        assert!(
+            output.status.success(),
+            "MintPy worker tropo test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn diagnose_insar_error_prioritizes_specific_mintpy_signatures() {
         // Must NOT be shadowed by INSAR_NO_COMMON_OVERLAP or generic INSAR_UNWRAP_ERROR
         let rx_region = diagnose_insar_error(

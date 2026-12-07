@@ -422,6 +422,14 @@ UNWRAP_DATASET_MAP: dict[str, str] = {
     "bridging_phase_closure": "unwrapPhase_bridging_phaseClosure",
 }
 
+TROPO_TIMESERIES_FILES = {
+    "pyaps": "timeseries_ERA5.h5",
+    "opera": "timeseries_OPERA.h5",
+    "gacos": "timeseries_GACOS.h5",
+    "height_correlation": "timeseries_tropHgt.h5",
+}
+PIPELINE_TROPO_MARKER = ".eostage_pipeline_tropo"
+
 
 def expected_unwrap_dataset_name(method: str | None) -> str | None:
     if not method:
@@ -441,6 +449,22 @@ def read_unwrap_method_from_cfg(cfg_path: Path) -> str | None:
             key, val = line.split("=", 1)
             if key.strip() == "mintpy.unwrapError.method":
                 return val.strip()
+    except Exception:
+        return "no"
+    return "no"
+
+
+def read_tropo_method_from_cfg(cfg_path: Path) -> str:
+    if not cfg_path.is_file():
+        return "no"
+    try:
+        for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == "mintpy.troposphericDelay.method":
+                return val.strip().lower()
     except Exception:
         return "no"
     return "no"
@@ -490,12 +514,25 @@ def mode_run_stage(cfg: dict[str, Any]) -> dict[str, Any]:
                 "MINTPY_OUTPUT_MISSING",
                 "invert_network 执行完毕但未生成 timeseries.h5",
             )
+        tropo_method = read_tropo_method_from_cfg(cfg_path)
+        corrected_path = None
+        if tropo_method != "no":
+            smallbaselineApp.main([str(cfg_path), "--dostep", "correct_troposphere"])
+            corrected_name = TROPO_TIMESERIES_FILES.get(tropo_method)
+            corrected_path = mintpy_dir / corrected_name if corrected_name else None
+            if corrected_path is None or not corrected_path.is_file():
+                raise WorkerError(
+                    "MINTPY_TROPO_OUTPUT_MISSING",
+                    f"MintPy correct_troposphere ({tropo_method}) 执行完毕但未生成预期的改正时间序列文件。",
+                    {"troposphere": tropo_method, "expected_file": corrected_name},
+                )
         base_path = mintpy_dir / "timeseries_base.h5"
         tmp_base = mintpy_dir / ".timeseries_base.h5.tmp"
         import shutil
 
-        shutil.copy2(ts_path, tmp_base)
+        shutil.copy2(corrected_path or ts_path, tmp_base)
         os.replace(tmp_base, base_path)
+        (mintpy_dir / PIPELINE_TROPO_MARKER).write_text(tropo_method, encoding="utf-8")
         base_sha256 = sha256_file(base_path)
 
     return {
@@ -630,6 +667,15 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
 
     deramp_mode = str(cfg.get("deramp") or "linear").lower()
     tropo_mode = str(cfg.get("troposphere") or "no").lower()
+    marker_path = mintpy_dir / PIPELINE_TROPO_MARKER
+    pipeline_tropo = marker_path.read_text(encoding="utf-8").strip().lower() if marker_path.is_file() else "no"
+    if pipeline_tropo != tropo_mode and tropo_mode != "height_correlation":
+        raise WorkerError(
+            "INSAR_TROPO_MODE_MISMATCH",
+            f"当前反演基底已应用 {pipeline_tropo} 对流层改正，不能直接切换为 {tropo_mode}；请重新运行 MintPy 反演。",
+            {"pipeline_troposphere": pipeline_tropo, "requested_troposphere": tropo_mode},
+        )
+    tropo_already_applied = pipeline_tropo == tropo_mode
     topo_res_enabled = bool(cfg.get("topographic_residual", True))
     temp_coh_thresh = float(cfg.get("temporal_coherence_threshold", 0.7))
     memory_budget_mb = float(cfg.get("memory_budget_mb", 3072.0))
@@ -663,7 +709,7 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
             with h5py.File(geom_path, "r") as f_geom:
                 if "height" in f_geom:
                     dem_arr = np.array(f_geom["height"][:], dtype=np.float32)
-        if tropo_mode == "height_correlation" and dem_arr is None:
+        if tropo_mode == "height_correlation" and not tropo_already_applied and dem_arr is None:
             raise WorkerError("MISSING_DEM_GEOMETRY", "开启高程相关大气改正需要 geometryGeo.h5 中的 height 图层")
 
         valid_mask = np.isfinite(temp_coh) & (temp_coh >= temp_coh_thresh)
@@ -748,7 +794,7 @@ def mode_apply_corrections(cfg: dict[str, Any]) -> dict[str, Any]:
                 rms_before_list.append(compute_spatial_rms_mm(epoch, epoch_valid))
 
                 if ti != ref_date_idx:
-                    if tropo_mode == "height_correlation" and dem_arr is not None:
+                    if tropo_mode == "height_correlation" and not tropo_already_applied and dem_arr is not None:
                         tropo_mask = epoch_valid & np.isfinite(dem_arr)
                         if np.sum(tropo_mask) >= 16:
                             hv = dem_arr[tropo_mask].astype(np.float64)

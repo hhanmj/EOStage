@@ -31,6 +31,7 @@ import {
 } from "@/lib/insarMintpyPlot";
 import { SpSelect } from "@/components/ui/SpSelect";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
+import type { Hyp3MintpyTropoMethod } from "@/shell/api/hyp3";
 
 export interface MintpyOverviewData {
   preview_png_path?: string;
@@ -130,14 +131,15 @@ export interface InsarMintpyResultPanelProps {
   checkingWeather: boolean;
   exportingFormat: string | null;
   deramp: "no" | "linear" | "quadratic";
-  troposphere: "no" | "height_correlation";
+  troposphere: Hyp3MintpyTropoMethod;
+  troposphereLocked?: boolean;
   topographicResidual: boolean;
   tempCohThreshold: string;
   referenceLalo: string;
   referenceDate: string;
   fitModel: "linear" | "linear_seasonal";
   onChangeDeramp: (val: "no" | "linear" | "quadratic") => void;
-  onChangeTroposphere: (val: "no" | "height_correlation") => void;
+  onChangeTroposphere: (val: Hyp3MintpyTropoMethod) => void;
   onChangeTopographicResidual: (val: boolean) => void;
   onChangeTempCohThreshold: (val: string) => void;
   onChangeReferenceLalo: (val: string) => void;
@@ -164,6 +166,7 @@ export function InsarMintpyResultPanel({
   exportingFormat,
   deramp,
   troposphere,
+  troposphereLocked = false,
   topographicResidual,
   tempCohThreshold,
   referenceLalo,
@@ -1263,12 +1266,19 @@ export function InsarMintpyResultPanel({
             <SpSelect
               data-testid="insar-tropo-select"
               value={troposphere}
-              onChange={(v) => onChangeTroposphere(v as "no" | "height_correlation")}
+              onChange={(v) => onChangeTroposphere(v as Hyp3MintpyTropoMethod)}
+              disabled={troposphereLocked}
               options={[
+                { value: "pyaps", label: t("panels.hyp3.inversionTropoPyaps") },
+                { value: "opera", label: t("panels.hyp3.inversionTropoOpera") },
+                { value: "gacos", label: t("panels.hyp3.inversionTropoGacos") },
+                { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeightCorrelation") },
                 { value: "no", label: t("panels.hyp3.inversionTropoNo") },
-                { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeight") },
               ]}
             />
+            {troposphereLocked && (
+              <p className="text-xs text-sp-text-muted">{t("panels.hyp3.inversionTropoLockedHint")}</p>
+            )}
           </div>
 
           <div className="space-y-1">

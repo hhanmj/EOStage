@@ -737,6 +737,7 @@ export const panels = {
     inversionFitSeasonal: "线性 + 周期项",
     inversionCorrectionsTitle: "无损可逆后处理改正",
     inversionDerampLabel: "轨道去斜坡",
+    inversionTropoLockedHint: "该模式已在 MintPy 反演阶段应用；如需更换，请返回第 4 步重新运行。",
     inversionTropoLabel: "对流层大气改正",
     inversionTropoNo: "关闭 (no)",
     inversionTropoHeight: "高程相关 (height_correlation)",

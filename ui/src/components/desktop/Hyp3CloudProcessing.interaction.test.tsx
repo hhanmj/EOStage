@@ -12,7 +12,10 @@ import {
   type Hyp3StateSnapshot,
   type Hyp3TrackedJob,
 } from "@/shell/api/hyp3";
-import { setInsarMintpyTestAdapterForTests } from "@/shell/api/insarMintpy";
+import {
+  setInsarMintpyTestAdapterForTests,
+  type InsarPipelineRunRequest,
+} from "@/shell/api/insarMintpy";
 import { emitLocalDesktopHostEvent } from "@/lib/desktopHostEvents";
 import {
   setIfgManifestTestAdapterForTests,
@@ -1261,6 +1264,8 @@ test("InsarInversionTab orchestrates full MintPy pipeline, renders pixel time-se
       assert.ok(view.getByTestId("insar-run-mintpy-pipeline-btn") !== null);
     });
 
+    fireEvent.click(view.getByTestId("insar-tropo-method-select"));
+    fireEvent.click(view.getByRole("option", { name: "高程相关经验法" }));
     fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
     await waitFor(() => {
       assert.equal(runPipelineCalls, 1);
@@ -1273,12 +1278,9 @@ test("InsarInversionTab orchestrates full MintPy pipeline, renders pixel time-se
       assert.ok(view.getByTestId("insar-rms-summary-badge").textContent?.includes("8.40 → 3.10 mm"));
     });
 
-    // Switch troposphere to height_correlation, reapply corrections -> warning banner appears, then export GeoPackage
-    fireEvent.click(view.getByTestId("insar-tropo-select"));
-    await waitFor(() => {
-      assert.ok(view.getByText(/height_correlation/) !== null);
-    });
-    fireEvent.click(view.getByText(/height_correlation/));
+    // The pipeline-selected troposphere mode is locked in results; reapplying corrections keeps it.
+    assert.equal((view.getByTestId("insar-tropo-select") as HTMLButtonElement).disabled, true);
+    assert.ok(view.getByTestId("insar-tropo-select").textContent?.includes("高程相关经验法"));
     fireEvent.click(view.getByTestId("insar-apply-corrections-btn"));
     await waitFor(() => {
       assert.equal(corrCalls, 2);
@@ -2370,6 +2372,7 @@ test("InsarProcessingPage v2 renders insar-env-status-panel, greys out prerequis
 test("Step 4 sends all five tropo modes with default unwrap no and keeps the GACOS shortcut", async () => {
   const { InsarInversionTab } = await import("./InsarInversionTab.tsx");
   const prepared: IfgPrepareWorkspaceRequest[] = [];
+  const pipelineRequests: InsarPipelineRunRequest[] = [];
   const stack: IfgStackSummary = {
     stack_id: "stack-tropo",
     name: "batch-tropo",
@@ -2425,33 +2428,60 @@ test("Step 4 sends all five tropo modes with default unwrap no and keeps the GAC
       };
     },
   });
+  setInsarMintpyTestAdapterForTests({
+    runPipeline: async (request) => {
+      pipelineRequests.push(request);
+      return {
+        run_id: `run-${pipelineRequests.length}`,
+        workspace_dir: request.workspace_dir,
+        mintpy_dir: `${request.workspace_dir}/mintpy`,
+        state: "completed",
+        stages: [],
+        cfg_path: `${request.workspace_dir}/mintpy/smallbaselineApp.cfg`,
+        updated_at: "2024-01-01T00:00:00Z",
+        logs_tail: [],
+      };
+    },
+    applyCorrections: async (request) => ({
+      ok: true,
+      deramp: request.deramp ?? "linear",
+      troposphere: request.troposphere ?? "no",
+      warnings: [],
+    }),
+    queryResult: async () => ({
+      ok: true,
+      shape: [2, 2],
+      crs_epsg: 32611,
+      bounds_latlon: [38.0, -123.0, 38.1, -122.9],
+      dates: ["20240101", "20240113"],
+      stats: { min_mm_yr: -1, max_mm_yr: 1, mean_mm_yr: 0, p98_abs_mm_yr: 1 },
+    }),
+  });
   let gacosOpens = 0;
+  const renderTab = () => (
+    <InsarInversionTab
+      active
+      controlledByParent
+      activeSubStep="04"
+      deployment="basic"
+      jobs={[]}
+      selectedBatchName={null}
+      onSelectBatchName={() => {}}
+      inspectExternalGisOverride={async () => ({
+        installed: true,
+        conda_environments: [
+          { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
+        ],
+      })}
+      onOpenGacosRequest={() => {
+        gacosOpens += 1;
+      }}
+    />
+  );
   try {
-    const renderTab = (activeSubStep: "03" | "04") => (
-      <InsarInversionTab
-        active
-        controlledByParent
-        activeSubStep={activeSubStep}
-        deployment="basic"
-        jobs={[]}
-        selectedBatchName={null}
-        onSelectBatchName={() => {}}
-        inspectExternalGisOverride={async () => ({
-          installed: true,
-          conda_environments: [
-            { id: "mintpy", name: "mintpy", env_prefix: "/opt/conda/envs/mintpy", geo_packages: ["mintpy"] },
-          ],
-        })}
-        onOpenGacosRequest={() => {
-          gacosOpens += 1;
-        }}
-      />
-    );
-    const view = render(renderTab("03"));
-    await waitFor(() => assert.ok(view.getByTestId("insar-prepare-mintpy-workspace-btn")));
-    fireEvent.change(view.getByTestId("insar-workspace-dir-input"), {
-      target: { value: "/workspace/batch-tropo" },
-    });
+    const view = render(renderTab());
+    await waitFor(() => assert.ok(view.getByTestId("insar-tropo-method-select")));
+    assert.ok(view.getByTestId("insar-unwrap-method-select").textContent?.includes("关闭"));
     const modes = [
       ["pyaps", "PyAPS · ERA5"],
       ["opera", "OPERA"],
@@ -2460,25 +2490,26 @@ test("Step 4 sends all five tropo modes with default unwrap no and keeps the GAC
       ["no", "关闭 (no)"],
     ] as const;
     for (const [index, [method, label]] of modes.entries()) {
-      view.rerender(renderTab("04"));
+      if (index > 0) view.rerender(renderTab());
       await waitFor(() => assert.ok(view.getByTestId("insar-tropo-method-select")));
-      assert.ok(view.getByTestId("insar-unwrap-method-select").textContent?.includes("关闭"));
       fireEvent.click(view.getByTestId("insar-tropo-method-select"));
       fireEvent.click(view.getByRole("option", { name: label }));
       if (method === "gacos") {
         assert.ok(view.getByText(/WGS84/));
         fireEvent.click(view.getByTestId("insar-open-gacos-request-btn"));
       }
-      view.rerender(renderTab("03"));
-      await waitFor(() => assert.ok(view.getByTestId("insar-prepare-mintpy-workspace-btn")));
-      fireEvent.click(view.getByTestId("insar-prepare-mintpy-workspace-btn"));
-      await waitFor(() => assert.equal(prepared.length, index + 1));
-      assert.equal(prepared[index].tropo_method, method);
-      assert.equal(prepared[index].use_gacos, method === "gacos");
-      assert.equal(prepared[index].unwrap_error_method, "no");
+      fireEvent.click(view.getByTestId("insar-run-mintpy-pipeline-btn"));
+      await waitFor(() => assert.equal(pipelineRequests.length, index + 1));
+      if (index === 0) await waitFor(() => assert.equal(prepared.length, 1));
+      assert.equal(pipelineRequests[index].params?.tropo_method, method);
+      assert.equal(pipelineRequests[index].params?.troposphere, method);
     }
+    assert.equal(prepared[0].tropo_method, "pyaps");
+    assert.equal(prepared[0].use_gacos, false);
+    assert.equal(prepared[0].unwrap_error_method, "no");
     assert.equal(gacosOpens, 1);
   } finally {
+    setInsarMintpyTestAdapterForTests(null);
     setIfgManifestTestAdapterForTests(null);
     cleanup();
   }

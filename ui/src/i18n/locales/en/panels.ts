@@ -742,6 +742,7 @@ export const panels: Messages["panels"] = {
     inversionFitSeasonal: "Linear + Seasonal",
     inversionCorrectionsTitle: "Reversible Post-Processing",
     inversionDerampLabel: "Deramp",
+    inversionTropoLockedHint: "This mode was applied during the MintPy pipeline; return to step 4 and rerun to change it.",
     inversionTropoLabel: "Troposphere Correction",
     inversionTropoNo: "Off (no)",
     inversionTropoHeight: "Elevation-correlated (height_correlation)",
