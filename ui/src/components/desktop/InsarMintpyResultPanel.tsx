@@ -511,7 +511,7 @@ export function InsarMintpyResultPanel({
               type="button"
               data-testid="insar-push-to-map-btn"
               onClick={onPushToMap}
-              className="dv-settings-btn-primary h-7 px-3 whitespace-nowrap"
+              className="eo-settings-btn-primary h-7 px-3 whitespace-nowrap"
             >
               <MapPin className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("panels.hyp3.pushToMapBtn")}</span>
@@ -530,7 +530,7 @@ export function InsarMintpyResultPanel({
               <div
                 role="tablist"
                 aria-label={t("panels.hyp3.inversionZoomLabel")}
-                className="dv-segmented-track"
+                className="eo-segmented-track"
               >
                 {([1, 2, 4] as const).map((z) => (
                   <button
@@ -541,7 +541,7 @@ export function InsarMintpyResultPanel({
                     data-active={zoom === z}
                     data-testid={`insar-velocity-zoom-${z}x`}
                     onClick={() => handleZoomChange(z)}
-                    className="dv-segmented-pill whitespace-nowrap tabular-nums"
+                    className="eo-segmented-pill whitespace-nowrap tabular-nums"
                   >
                     {z}×
                   </button>
@@ -552,7 +552,7 @@ export function InsarMintpyResultPanel({
                   type="button"
                   data-testid="insar-velocity-zoom-reset-btn"
                   onClick={() => handleZoomChange(1)}
-                  className="dv-settings-btn-secondary px-2"
+                  className="eo-settings-btn-secondary px-2"
                   title={t("panels.hyp3.inversionZoomResetBtn")}
                   aria-label={t("panels.hyp3.inversionZoomResetBtn")}
                 >
@@ -570,12 +570,12 @@ export function InsarMintpyResultPanel({
                 onChange={(e) => setCoordJumpText(e.target.value)}
                 placeholder={t("panels.hyp3.inversionCoordJumpPlaceholder")}
                 aria-label={t("panels.hyp3.inversionCoordJumpPlaceholder")}
-                className="dv-settings-input h-8 w-40 px-2 font-mono text-[13px] tabular-nums"
+                className="eo-settings-input h-8 w-40 px-2 font-mono text-[13px] tabular-nums"
               />
               <button
                 type="submit"
                 data-testid="insar-coord-jump-btn"
-                className="dv-settings-btn-secondary px-3"
+                className="eo-settings-btn-secondary px-3"
               >
                 {t("panels.hyp3.inversionCoordJumpBtn")}
               </button>
@@ -759,7 +759,7 @@ export function InsarMintpyResultPanel({
               <div
                 role="tablist"
                 aria-label={t("panels.hyp3.inversionPixelTitle")}
-                className="dv-segmented-track"
+                className="eo-segmented-track"
               >
                 <button
                   type="button"
@@ -768,7 +768,7 @@ export function InsarMintpyResultPanel({
                   data-active={fitModel === "linear"}
                   data-testid="insar-fit-linear-btn"
                   onClick={() => onChangeFitModel("linear")}
-                  className="dv-segmented-pill whitespace-nowrap"
+                  className="eo-segmented-pill whitespace-nowrap"
                 >
                   {t("panels.hyp3.inversionFitLinear")}
                 </button>
@@ -779,7 +779,7 @@ export function InsarMintpyResultPanel({
                   data-active={fitModel === "linear_seasonal"}
                   data-testid="insar-fit-seasonal-btn"
                   onClick={() => onChangeFitModel("linear_seasonal")}
-                  className="dv-segmented-pill whitespace-nowrap"
+                  className="eo-segmented-pill whitespace-nowrap"
                 >
                   {t("panels.hyp3.inversionFitSeasonal")}
                 </button>
@@ -792,7 +792,7 @@ export function InsarMintpyResultPanel({
                 onClick={handlePinCurrentPixel}
                 title={t("panels.hyp3.inversionPinPixelBtn")}
                 className={cn(
-                  "dv-settings-btn-secondary px-2 disabled:opacity-45",
+                  "eo-settings-btn-secondary px-2 disabled:opacity-45",
                   isAlreadyPinned && "border-sp-accent text-sp-accent"
                 )}
               >
@@ -811,7 +811,7 @@ export function InsarMintpyResultPanel({
                 onClick={() => void handleCopyTsv()}
                 title={t("panels.hyp3.inversionCopySeriesBtn")}
                 aria-label={t("panels.hyp3.inversionCopySeriesBtn")}
-                className="dv-settings-btn-secondary px-2 disabled:opacity-45"
+                className="eo-settings-btn-secondary px-2 disabled:opacity-45"
               >
                 <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
@@ -825,7 +825,7 @@ export function InsarMintpyResultPanel({
                 title={t("panels.hyp3.inversionToggleDataTableBtn")}
                 aria-label={t("panels.hyp3.inversionToggleDataTableBtn")}
                 className={cn(
-                  "dv-settings-btn-secondary px-2 disabled:opacity-45",
+                  "eo-settings-btn-secondary px-2 disabled:opacity-45",
                   showDataTable && "bg-sp-selected"
                 )}
               >
@@ -1294,7 +1294,7 @@ export function InsarMintpyResultPanel({
               type="text"
               value={tempCohThreshold}
               onChange={(e) => onChangeTempCohThreshold(e.target.value)}
-              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+              className="eo-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
             />
           </div>
 
@@ -1311,7 +1311,7 @@ export function InsarMintpyResultPanel({
               value={referenceLalo}
               onChange={(e) => onChangeReferenceLalo(e.target.value)}
               placeholder="auto"
-              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+              className="eo-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
             />
           </div>
 
@@ -1328,7 +1328,7 @@ export function InsarMintpyResultPanel({
               value={referenceDate}
               onChange={(e) => onChangeReferenceDate(e.target.value)}
               placeholder="YYYYMMDD / auto"
-              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+              className="eo-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
             />
           </div>
         </div>
@@ -1349,7 +1349,7 @@ export function InsarMintpyResultPanel({
               data-testid="insar-check-weather-btn"
               disabled={checkingWeather || epochCount === 0}
               onClick={onCheckWeather}
-              className="dv-settings-btn-secondary text-[13px] disabled:opacity-45"
+              className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
             >
               <CloudRain className="h-4 w-4" strokeWidth={1.75} />
               <span>
@@ -1364,7 +1364,7 @@ export function InsarMintpyResultPanel({
               data-testid="insar-apply-corrections-btn"
               disabled={applyingCorrections}
               onClick={onApplyCorrections}
-              className="dv-settings-btn-primary text-[13px] disabled:opacity-45"
+              className="eo-settings-btn-primary text-[13px] disabled:opacity-45"
             >
               <RefreshCw
                 className={cn("h-4 w-4", applyingCorrections && "animate-spin")}
@@ -1451,7 +1451,7 @@ export function InsarMintpyResultPanel({
                 onClick={() => void handleCopyExportPath()}
                 title={t("panels.hyp3.inversionCopyPathBtn")}
                 aria-label={t("panels.hyp3.inversionCopyPathBtn")}
-                className="dv-settings-btn-secondary px-2"
+                className="eo-settings-btn-secondary px-2"
               >
                 <Copy className="h-3 w-3" strokeWidth={1.75} />
               </button>
@@ -1479,7 +1479,7 @@ export function InsarMintpyResultPanel({
                 data-testid={`insar-export-${fmt}-btn`}
                 disabled={disabled}
                 onClick={() => onExportFormat(fmt)}
-                className="dv-settings-btn-secondary text-[13px] disabled:opacity-45"
+                className="eo-settings-btn-secondary text-[13px] disabled:opacity-45"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{labelMap[fmt]}</span>

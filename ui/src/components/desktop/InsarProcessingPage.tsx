@@ -1423,7 +1423,7 @@ export function InsarProcessingPage({
               onClick={() => setWorkflowSidebarOpen((prev) => !prev)}
               title={t("panels.hyp3.toggleWorkflowRailLabel")}
               aria-label={t("panels.hyp3.toggleWorkflowRailLabel")}
-              className="dv-settings-btn-secondary h-7 w-7 !px-0 shrink-0"
+              className="eo-settings-btn-secondary h-7 w-7 !px-0 shrink-0"
             >
               {workflowSidebarOpen ? (
                 <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -1475,7 +1475,7 @@ export function InsarProcessingPage({
                   disabled={loadingAccount || readiness !== "ready"}
                   aria-label={t("panels.hyp3.refreshCredits")}
                   title={t("panels.hyp3.refreshCredits")}
-                  className="dv-settings-btn-secondary h-7 w-7 !px-0"
+                  className="eo-settings-btn-secondary h-7 w-7 !px-0"
                 >
                   <RefreshCw
                     className={cn("h-3.5 w-3.5", loadingAccount && "animate-spin")}
@@ -1489,7 +1489,7 @@ export function InsarProcessingPage({
                     onClick={() => setComposeRightPaneOpen((prev) => !prev)}
                     title={t("panels.hyp3.toggleRightPaneLabel")}
                     aria-label={t("panels.hyp3.toggleRightPaneLabel")}
-                    className="dv-settings-btn-secondary h-7 w-7 !px-0"
+                    className="eo-settings-btn-secondary h-7 w-7 !px-0"
                   >
                     {composeRightPaneOpen ? (
                       <PanelRightClose className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -1503,7 +1503,7 @@ export function InsarProcessingPage({
               <button
                 type="button"
                 onClick={() => setActiveModule("02")}
-                className="dv-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
+                className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0"
               >
                 <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
@@ -1573,7 +1573,7 @@ export function InsarProcessingPage({
                     type="button"
                     data-testid="hyp3-open-account-settings-btn"
                     onClick={onOpenAccountSettings}
-                    className="dv-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
+                    className="eo-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
                   >
                     {t("panels.hyp3.openAccountSettings")}
                   </button>
@@ -1634,7 +1634,7 @@ export function InsarProcessingPage({
                     type="button"
                     data-testid="hyp3-go-agent-select-btn"
                     onClick={onGoToAgent}
-                    className="dv-settings-btn-secondary h-8"
+                    className="eo-settings-btn-secondary h-8"
                   >
                     <Bot className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t("panels.hyp3.goToAgentSelectBtn")}</span>
@@ -1645,7 +1645,7 @@ export function InsarProcessingPage({
                     type="button"
                     data-testid="hyp3-sync-workbench-btn"
                     onClick={onSyncWorkbenchChecked}
-                    className="dv-settings-btn-secondary h-8"
+                    className="eo-settings-btn-secondary h-8"
                   >
                     <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>
@@ -1659,7 +1659,7 @@ export function InsarProcessingPage({
                   type="button"
                   data-testid="hyp3-switch-to-jobs-btn"
                   onClick={() => setActiveModule("02")}
-                  className="dv-settings-btn-secondary h-8"
+                  className="eo-settings-btn-secondary h-8"
                 >
                   <Cloud className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("panels.hyp3.composeSubviewJobs")}</span>
@@ -1700,7 +1700,7 @@ export function InsarProcessingPage({
                           type="button"
                           data-testid="hyp3-toggle-staged-scenes-btn"
                           onClick={() => setScenesExpanded((v) => !v)}
-                          className="dv-settings-btn-secondary h-7 px-2 text-xs"
+                          className="eo-settings-btn-secondary h-7 px-2 text-xs"
                         >
                           {scenesExpanded ? (
                             <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -1722,7 +1722,7 @@ export function InsarProcessingPage({
                           type="button"
                           data-testid="hyp3-back-to-workbench-btn"
                           onClick={() => onGoToWorkbench()}
-                          className="dv-settings-btn-secondary h-7 px-2 text-xs"
+                          className="eo-settings-btn-secondary h-7 px-2 text-xs"
                         >
                           <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
                           <span>{t("panels.hyp3.backToWorkbenchAdjustBtn")}</span>
@@ -1733,7 +1733,7 @@ export function InsarProcessingPage({
                           type="button"
                           data-testid="hyp3-sync-workbench-btn"
                           onClick={onSyncWorkbenchChecked}
-                          className="dv-settings-btn-secondary h-7 px-2 text-xs"
+                          className="eo-settings-btn-secondary h-7 px-2 text-xs"
                         >
                           <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                           <span>
@@ -1748,7 +1748,7 @@ export function InsarProcessingPage({
                           type="button"
                           data-testid="hyp3-clear-staged-btn"
                           onClick={onClearStagedScenes}
-                          className="dv-settings-btn-secondary h-7 px-2 text-xs text-sp-text-muted hover:text-sp-danger-text"
+                          className="eo-settings-btn-secondary h-7 px-2 text-xs text-sp-text-muted hover:text-sp-danger-text"
                         >
                           <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                           <span>{t("panels.hyp3.clearStagedBtn")}</span>
@@ -1900,7 +1900,7 @@ export function InsarProcessingPage({
                                 value={maxTemporalDaysText}
                                 onChange={(e) => setMaxTemporalDaysText(e.target.value)}
                                 title={t("panels.hyp3.maxTemporalBaselineUnlimitedHint")}
-                                className="dv-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
+                                className="eo-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
                               />
                             </div>
 
@@ -1923,7 +1923,7 @@ export function InsarProcessingPage({
                                 value={maxPerpBaselineText}
                                 onChange={(e) => setMaxPerpBaselineText(e.target.value)}
                                 title={t("panels.hyp3.maxPerpBaselineUnlimitedHint")}
-                                className="dv-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
+                                className="eo-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
                               />
                             </div>
                           </>
@@ -2006,7 +2006,7 @@ export function InsarProcessingPage({
                             type="button"
                             data-testid="hyp3-add-pair-btn"
                             onClick={handleAddManualPair}
-                            className="dv-settings-btn-secondary h-8"
+                            className="eo-settings-btn-secondary h-8"
                           >
                             <Plus className="h-3.5 w-3.5" />
                             <span>{t("panels.hyp3.addPairBtn")}</span>
@@ -2201,7 +2201,7 @@ export function InsarProcessingPage({
                           autoCapitalize="none"
                           autoCorrect="off"
                           spellCheck={false}
-                          className="dv-settings-input h-8 w-full font-mono text-[12px]"
+                          className="eo-settings-input h-8 w-full font-mono text-[12px]"
                         />
                         {(accountCosts?.user.job_names?.length ?? 0) > 0 && (
                           <datalist id="hyp3-compose-project-suggestions">
@@ -2397,7 +2397,7 @@ export function InsarProcessingPage({
                                 step={0.1}
                                 value={insarPhaseFilter}
                                 onChange={(e) => setInsarPhaseFilter(e.target.value)}
-                                className="dv-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
+                                className="eo-settings-input h-8 w-full font-mono text-[12px] tabular-nums"
                               />
                             </div>
                           </div>
@@ -2406,7 +2406,7 @@ export function InsarProcessingPage({
                             type="button"
                             data-testid="hyp3-mintpy-preset-btn"
                             onClick={handleApplyMintpyPreset}
-                            className="dv-settings-btn-secondary h-7 w-full text-xs"
+                            className="eo-settings-btn-secondary h-7 w-full text-xs"
                           >
                             <span>{t("panels.hyp3.mintpyPresetBtn")}</span>
                           </button>
@@ -2619,7 +2619,7 @@ export function InsarProcessingPage({
                         data-testid="hyp3-validate-only-btn"
                         disabled={!canRunActions}
                         onClick={() => void handleValidateOnly()}
-                        className="dv-settings-btn-secondary h-8 text-[12px] disabled:opacity-45"
+                        className="eo-settings-btn-secondary h-8 text-[12px] disabled:opacity-45"
                       >
                         {validating
                           ? t("panels.hyp3.validatingBtn")
@@ -2630,7 +2630,7 @@ export function InsarProcessingPage({
                         data-testid="hyp3-submit-jobs-btn"
                         disabled={!canRunActions || insufficientCredits}
                         onClick={() => void handleSubmit()}
-                        className="dv-settings-btn-primary h-8 text-[12px] disabled:opacity-45"
+                        className="eo-settings-btn-primary h-8 text-[12px] disabled:opacity-45"
                       >
                         {submitting
                           ? t("panels.hyp3.submittingBtn")

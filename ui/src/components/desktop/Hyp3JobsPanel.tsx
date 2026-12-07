@@ -571,7 +571,7 @@ export function Hyp3JobsPanel({
               data-testid="hyp3-sync-jobs-btn"
               disabled={readiness !== "ready" || syncing}
               onClick={() => void handleSync(prefs.deployment, remoteNameFilter)}
-              className="dv-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RefreshCw className={cn("w-3.5 h-3.5", showSyncSpinner && "animate-spin")} strokeWidth={1.75} />
               <span>{syncing ? t("panels.hyp3.syncingBtn") : t("panels.hyp3.syncNowBtn")}</span>
@@ -588,7 +588,7 @@ export function Hyp3JobsPanel({
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                className="dv-settings-input h-7 flex-1 min-w-0 text-[12px]"
+                className="eo-settings-input h-7 flex-1 min-w-0 text-[12px]"
               />
               <datalist id="hyp3-project-name-suggestions">
                 {projectNameSuggestions.map((name) => (
@@ -600,7 +600,7 @@ export function Hyp3JobsPanel({
                 data-testid="hyp3-sync-project-btn"
                 disabled={readiness !== "ready" || syncing}
                 onClick={() => void handleSync(prefs.deployment, remoteNameFilter)}
-                className="dv-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {t("panels.hyp3.syncByProjectBtn")}
               </button>
@@ -612,7 +612,7 @@ export function Hyp3JobsPanel({
               type="button"
               data-testid="hyp3-stop-batch-download-btn"
               onClick={() => setBatchQueue([])}
-              className="dv-settings-btn-secondary h-7 px-2.5 text-[12px] text-sp-danger-text shrink-0"
+              className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] text-sp-danger-text shrink-0"
             >
               <XCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
               <span>
@@ -629,7 +629,7 @@ export function Hyp3JobsPanel({
                 type="button"
                 data-testid="hyp3-download-all-btn"
                 onClick={() => void handleStartBatchDownload()}
-                className="dv-settings-btn-primary h-7 px-3 text-[12px] shrink-0"
+                className="eo-settings-btn-primary h-7 px-3 text-[12px] shrink-0"
               >
                 <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
                 <span>
@@ -644,7 +644,7 @@ export function Hyp3JobsPanel({
 
         {/* Filter, Search & Default Output Directory Row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="dv-segmented-track">
+          <div className="eo-segmented-track">
             {(
               [
                 ["all", t("panels.hyp3.filterAll")],
@@ -658,7 +658,7 @@ export function Hyp3JobsPanel({
                 type="button"
                 data-active={filter === key}
                 onClick={() => setFilter(key)}
-                className="dv-segmented-pill text-[12px]"
+                className="eo-segmented-pill text-[12px]"
               >
                 <span>{label}</span>
                 {key === "active" && filterCounts[key] > 0 && (
@@ -686,7 +686,7 @@ export function Hyp3JobsPanel({
                 type="button"
                 data-testid="hyp3-browse-default-dir-btn"
                 onClick={() => void handleBrowseOutputDir()}
-                className="dv-settings-btn-secondary h-7 px-2 text-xs shrink-0"
+                className="eo-settings-btn-secondary h-7 px-2 text-xs shrink-0"
               >
                 <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
                 <span>{t("panels.hyp3.changeDirBtn")}</span>
@@ -701,7 +701,7 @@ export function Hyp3JobsPanel({
                 onChange={(e) => setSearchText(e.target.value)}
                 placeholder={t("panels.hyp3.searchNamePlaceholder")}
                 style={{ paddingLeft: 28 }}
-                className="dv-settings-input h-7 w-full pr-2.5 text-[12px]"
+                className="eo-settings-input h-7 w-full pr-2.5 text-[12px]"
               />
             </div>
           </div>
@@ -724,7 +724,7 @@ export function Hyp3JobsPanel({
               <button
                 type="button"
                 onClick={onOpenAccountSettings}
-                className="dv-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
+                className="eo-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
               >
                 {t("panels.hyp3.openAccountSettings")}
               </button>
@@ -794,7 +794,7 @@ export function Hyp3JobsPanel({
                     type="button"
                     data-testid={`hyp3-ready-batch-send-${batch.name}`}
                     onClick={() => onSendToInversion(batch.name, jobs)}
-                    className="dv-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
+                    className="eo-settings-btn-primary h-7 px-2.5 text-[12px] shrink-0"
                   >
                     <span>{t("panels.hyp3.sendToInversionBtn")}</span>
                     <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -881,7 +881,7 @@ export function Hyp3JobsPanel({
                           type="button"
                           data-testid={`hyp3-group-send-${group.name}`}
                           onClick={() => onSendToInversion(group.name, jobs)}
-                          className="dv-settings-btn-secondary h-6 px-2 font-sans text-xs font-medium"
+                          className="eo-settings-btn-secondary h-6 px-2 font-sans text-xs font-medium"
                         >
                           <span>{t("panels.hyp3.sendToInversionBtn")}</span>
                           <ArrowRight className="w-3 h-3" strokeWidth={1.75} />
@@ -1063,7 +1063,7 @@ export function Hyp3JobsPanel({
                                               onClick={() =>
                                                 void handleCancelDownload(job.job_id, file.filename)
                                               }
-                                              className="dv-settings-btn-secondary h-7 px-2 text-xs text-sp-danger-text"
+                                              className="eo-settings-btn-secondary h-7 px-2 text-xs text-sp-danger-text"
                                             >
                                               <XCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
                                               <span>{t("panels.hyp3.cancelDownloadBtn")}</span>
@@ -1098,7 +1098,7 @@ export function Hyp3JobsPanel({
                                                         file.filename
                                                       )
                                                     }
-                                                    className="dv-settings-btn-secondary h-7 px-2 text-xs"
+                                                    className="eo-settings-btn-secondary h-7 px-2 text-xs"
                                                   >
                                                     <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
                                                     <span>
@@ -1111,7 +1111,7 @@ export function Hyp3JobsPanel({
                                                     type="button"
                                                     data-testid={`hyp3-open-dir-${job.job_id}`}
                                                     onClick={() => void handleOpenFolder(job.job_id)}
-                                                    className="dv-settings-btn-secondary h-7 px-2 text-xs"
+                                                    className="eo-settings-btn-secondary h-7 px-2 text-xs"
                                                   >
                                                     <FolderOpen
                                                       className="w-3.5 h-3.5"
@@ -1132,7 +1132,7 @@ export function Hyp3JobsPanel({
                                                       file.filename
                                                     )
                                                   }
-                                                  className="dv-settings-btn-primary h-7 px-2.5 text-xs disabled:opacity-45 disabled:cursor-not-allowed"
+                                                  className="eo-settings-btn-primary h-7 px-2.5 text-xs disabled:opacity-45 disabled:cursor-not-allowed"
                                                 >
                                                   <Download
                                                     className="w-3.5 h-3.5"

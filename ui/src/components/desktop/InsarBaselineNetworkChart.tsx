@@ -552,7 +552,7 @@ export function InsarBaselineNetworkChart({
               type="button"
               data-testid="baseline-retry-bperp-btn"
               onClick={onRetryBaselines}
-              className="dv-settings-btn-secondary"
+              className="eo-settings-btn-secondary"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("panels.hyp3.baselineBperpRetryBtn")}</span>
@@ -562,7 +562,7 @@ export function InsarBaselineNetworkChart({
             type="button"
             data-testid="insar-export-baseline-bperp-btn"
             onClick={handleExportBperp}
-            className="dv-settings-btn-secondary"
+            className="eo-settings-btn-secondary"
           >
             <FileText className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("panels.hyp3.baselineExportBperpBtn")}</span>
@@ -571,7 +571,7 @@ export function InsarBaselineNetworkChart({
             type="button"
             data-testid="insar-export-baseline-svg-btn"
             onClick={handleExportSvg}
-            className="dv-settings-btn-secondary"
+            className="eo-settings-btn-secondary"
           >
             <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("panels.hyp3.baselineExportSvgBtn")}</span>
@@ -580,7 +580,7 @@ export function InsarBaselineNetworkChart({
             type="button"
             data-testid="insar-export-baseline-py-btn"
             onClick={handleExportPy}
-            className="dv-settings-btn-secondary"
+            className="eo-settings-btn-secondary"
           >
             <FileCode2 className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("panels.hyp3.baselineExportPyBtn")}</span>
@@ -595,7 +595,7 @@ export function InsarBaselineNetworkChart({
             data-testid="insar-baseline-stack-switcher"
             className="flex flex-wrap items-center gap-2"
           >
-            <div className="dv-segmented-track">
+            <div className="eo-segmented-track">
               {stacks.map((s) => {
                 const isSelected = s.stackKey === (activeStack?.stackKey ?? "");
                 return (
@@ -608,7 +608,7 @@ export function InsarBaselineNetworkChart({
                       onViewModeChange?.("single");
                       onSelectStack(s.stackKey);
                     }}
-                    className="dv-segmented-pill whitespace-nowrap"
+                    className="eo-segmented-pill whitespace-nowrap"
                   >
                     <span>{s.label}</span>
                     <span className="ml-1 text-xs text-sp-text-muted tabular-nums">
@@ -623,13 +623,13 @@ export function InsarBaselineNetworkChart({
             </div>
 
             {onViewModeChange && (
-              <div className="dv-segmented-track">
+              <div className="eo-segmented-track">
                 <button
                   type="button"
                   data-testid="baseline-view-single"
                   data-active={!isDualActive}
                   onClick={() => onViewModeChange("single")}
-                  className="dv-segmented-pill whitespace-nowrap"
+                  className="eo-segmented-pill whitespace-nowrap"
                 >
                   {t("panels.hyp3.baselineSingleTrackMode")}
                 </button>
@@ -638,7 +638,7 @@ export function InsarBaselineNetworkChart({
                   data-testid="baseline-view-dual"
                   data-active={isDualActive}
                   onClick={() => onViewModeChange("dual")}
-                  className="dv-segmented-pill whitespace-nowrap"
+                  className="eo-segmented-pill whitespace-nowrap"
                 >
                   {t("panels.hyp3.baselineDualOrbitMode")}
                 </button>
@@ -685,7 +685,7 @@ export function InsarBaselineNetworkChart({
                 type="button"
                 data-testid="baseline-import-coherence-btn"
                 onClick={() => fileInputRef.current?.click()}
-                className="dv-settings-btn-secondary"
+                className="eo-settings-btn-secondary"
               >
                 <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{t("panels.hyp3.baselineImportCoherenceBtn")}</span>
@@ -709,7 +709,7 @@ export function InsarBaselineNetworkChart({
                 step={0.05}
                 value={coherenceThresholdText}
                 onChange={(e) => onCoherenceThresholdChange(e.target.value)}
-                className="dv-settings-input h-8 w-20 text-[13px] tabular-nums"
+                className="eo-settings-input h-8 w-20 text-[13px] tabular-nums"
               />
               {onClearCoherence && (
                 <button
@@ -717,7 +717,7 @@ export function InsarBaselineNetworkChart({
                   data-testid="baseline-clear-coherence-btn"
                   aria-label={t("panels.hyp3.baselineClearCoherenceBtn")}
                   onClick={onClearCoherence}
-                  className="dv-settings-btn-secondary px-2"
+                  className="eo-settings-btn-secondary px-2"
                 >
                   <X className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>

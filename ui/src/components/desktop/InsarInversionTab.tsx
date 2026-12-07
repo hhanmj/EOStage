@@ -1062,7 +1062,7 @@ export function InsarInversionTab({
             <button
               type="button"
               onClick={onGoToJobs}
-              className="dv-settings-btn-secondary h-7 px-2.5 text-xs"
+              className="eo-settings-btn-secondary h-7 px-2.5 text-xs"
             >
               <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
@@ -1092,7 +1092,7 @@ export function InsarInversionTab({
                 type="button"
                 data-testid="insar-manifest-import-btn"
                 onClick={() => setImportPanelOpen((prev) => !prev)}
-                className="dv-settings-btn-secondary h-7 px-2.5 text-[12px] whitespace-nowrap shrink-0"
+                className="eo-settings-btn-secondary h-7 px-2.5 text-[12px] whitespace-nowrap shrink-0"
               >
                 <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{t("panels.hyp3.manifestImportBtn")}</span>
@@ -1111,7 +1111,7 @@ export function InsarInversionTab({
                     value={importDirText}
                     onChange={(e) => setImportDirText(e.target.value)}
                     placeholder={t("panels.hyp3.manifestImportPathPlaceholder")}
-                    className="dv-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
+                    className="eo-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
                   />
                   <button
                     type="button"
@@ -1119,7 +1119,7 @@ export function InsarInversionTab({
                     disabled={importingLocal}
                     onClick={() => void handleBrowseLocalManifestDir()}
                     aria-label={t("panels.hyp3.changeDirBtn")}
-                    className="dv-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
+                    className="eo-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
                   >
                     <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </button>
@@ -1128,7 +1128,7 @@ export function InsarInversionTab({
                     data-testid="insar-manifest-import-submit-btn"
                     disabled={importingLocal || !importDirText.trim()}
                     onClick={() => void importFolderPath(importDirText)}
-                    className="dv-settings-btn-primary h-8 px-3 text-[12px] whitespace-nowrap disabled:opacity-45"
+                    className="eo-settings-btn-primary h-8 px-3 text-[12px] whitespace-nowrap disabled:opacity-45"
                   >
                     {importingLocal
                       ? t("panels.hyp3.manifestImportingBtn")
@@ -1138,7 +1138,7 @@ export function InsarInversionTab({
                     type="button"
                     data-testid="insar-manifest-import-cancel-btn"
                     onClick={() => setImportPanelOpen(false)}
-                    className="dv-settings-btn-secondary h-8 px-2.5 text-[12px] whitespace-nowrap"
+                    className="eo-settings-btn-secondary h-8 px-2.5 text-[12px] whitespace-nowrap"
                   >
                     {t("panels.hyp3.manifestImportCancelBtn")}
                   </button>
@@ -1303,7 +1303,7 @@ export function InsarInversionTab({
                         data-testid="insar-manifest-verify-btn"
                         disabled={verifyingStackId === activeStack.stack_id}
                         onClick={() => void handleVerifyStack(activeStack)}
-                        className="dv-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
+                        className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap"
                       >
                         <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
                         <span>
@@ -1318,7 +1318,7 @@ export function InsarInversionTab({
                         disabled={removingStackId === activeStack.stack_id}
                         title={t("panels.hyp3.manifestRemoveTitle")}
                         onClick={() => void handleRemoveStack(activeStack)}
-                        className="dv-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap text-sp-danger-text"
+                        className="eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap text-sp-danger-text"
                       >
                         <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                         <span>{t("panels.hyp3.manifestRemoveBtn")}</span>
@@ -1430,13 +1430,13 @@ export function InsarInversionTab({
                       defaultOutputDir ||
                       t("panels.hyp3.inversionWorkspaceDirPlaceholder")
                     }
-                    className="dv-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
+                    className="eo-settings-input h-8 flex-1 min-w-0 px-2.5 font-mono text-[12px]"
                   />
                   <button
                     type="button"
                     onClick={() => void handleBrowseWorkspaceDir()}
                     aria-label={t("panels.hyp3.changeDirBtn")}
-                    className="dv-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
+                    className="eo-settings-btn-secondary h-8 w-8 !px-0 shrink-0"
                   >
                     <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </button>
@@ -1460,7 +1460,7 @@ export function InsarInversionTab({
                       !activeStack || !activeStack.mintpy_ready || preparingWorkspace || runningPipeline
                     }
                     onClick={() => void handlePrepareWorkspace()}
-                    className="dv-settings-btn-secondary h-8 w-full text-[12px] disabled:opacity-45"
+                    className="eo-settings-btn-secondary h-8 w-full text-[12px] disabled:opacity-45"
                   >
                     <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>
@@ -1475,7 +1475,7 @@ export function InsarInversionTab({
                       data-testid="insar-export-mintpy-cfg-btn"
                       disabled={!activeStack}
                       onClick={handleExportCfg}
-                      className="dv-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
+                      className="eo-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
                     >
                       <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
                       <span>smallbaseline.cfg</span>
@@ -1485,7 +1485,7 @@ export function InsarInversionTab({
                       data-testid="insar-export-mintpy-prep-btn"
                       disabled={!activeStack}
                       onClick={handleExportPrepScript}
-                      className="dv-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
+                      className="eo-settings-btn-secondary h-7 w-full text-xs disabled:opacity-45"
                     >
                       <FileCode2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                       <span>prepare (.py)</span>
@@ -1541,7 +1541,7 @@ export function InsarInversionTab({
                     type="button"
                     data-testid="insar-open-workspace-dir-btn"
                     onClick={() => void handleOpenWorkspaceDir()}
-                    className="dv-settings-btn-secondary h-7 w-full text-xs"
+                    className="eo-settings-btn-secondary h-7 w-full text-xs"
                   >
                     <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t("panels.hyp3.inversionOpenWorkspaceDirBtn")}</span>
@@ -1555,7 +1555,7 @@ export function InsarInversionTab({
                   data-testid="insar-step03-next-btn"
                   disabled={!activeStack}
                   onClick={() => selectSubStep("04")}
-                  className="dv-settings-btn-primary h-8 w-full text-[12px] disabled:opacity-45"
+                  className="eo-settings-btn-primary h-8 w-full text-[12px] disabled:opacity-45"
                 >
                   <span>{t("panels.hyp3.step03NextToPipelineBtn")}</span>
                   <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -1607,7 +1607,7 @@ export function InsarInversionTab({
                         onClick={onOpenRuntimeSettings}
                         title={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
                         aria-label={t("panels.hyp3.inversionOpenRuntimeSettingsBtn")}
-                        className="dv-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
+                        className="eo-settings-btn-secondary h-7 px-2 text-xs whitespace-nowrap"
                       >
                         <Settings className="h-3.5 w-3.5" strokeWidth={1.75} />
                         <span>{t("panels.hyp3.inversionRuntimeManageBtn")}</span>
@@ -1620,7 +1620,7 @@ export function InsarInversionTab({
                       onClick={() => void runProbe()}
                       aria-label={t("panels.hyp3.inversionRefreshEnvBtn")}
                       title={t("panels.hyp3.inversionRefreshEnvBtn")}
-                      className="dv-settings-btn-secondary h-7 w-7 !px-0"
+                      className="eo-settings-btn-secondary h-7 w-7 !px-0"
                     >
                       <RefreshCw
                         className={cn("h-3.5 w-3.5", probingEnv && "animate-spin")}
@@ -1672,7 +1672,7 @@ export function InsarInversionTab({
                   value={coherenceThresholdText}
                   onChange={(e) => setCoherenceThresholdText(e.target.value)}
                   placeholder="0.4"
-                  className="dv-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
                 />
               </div>
 
@@ -1693,7 +1693,7 @@ export function InsarInversionTab({
                   value={referenceLalo}
                   onChange={(e) => setReferenceLalo(e.target.value)}
                   placeholder="auto"
-                  className="dv-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
+                  className="eo-settings-input h-8 w-full px-2.5 font-mono text-[12px] tabular-nums"
                 />
               </div>
 
@@ -1728,7 +1728,7 @@ export function InsarInversionTab({
                     type="button"
                     data-testid="insar-open-gacos-request-btn"
                     onClick={onOpenGacosRequest}
-                    className="dv-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
+                    className="eo-settings-btn-secondary h-7 w-full px-2.5 text-xs whitespace-nowrap"
                   >
                     <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
                     {t("panels.hyp3.inversionOpenGacosRequest")}
@@ -1770,7 +1770,7 @@ export function InsarInversionTab({
                   data-testid="insar-run-mintpy-pipeline-btn"
                   disabled={!canRunMintpy}
                   onClick={() => void handleRunMintpyPipeline()}
-                  className="dv-settings-btn-primary flex-1 h-9 text-[12.5px] disabled:opacity-45"
+                  className="eo-settings-btn-primary flex-1 h-9 text-[12.5px] disabled:opacity-45"
                 >
                   {runningPipeline ? (
                     <RefreshCw className="h-3.5 w-3.5 animate-spin" strokeWidth={1.75} />
@@ -1789,7 +1789,7 @@ export function InsarInversionTab({
                     type="button"
                     data-testid="insar-cancel-mintpy-btn"
                     onClick={() => void handleCancelMintpy()}
-                    className="dv-settings-btn-secondary h-9 px-3 text-[12px] text-sp-danger-text shrink-0"
+                    className="eo-settings-btn-secondary h-9 px-3 text-[12px] text-sp-danger-text shrink-0"
                   >
                     <Square className="h-3.5 w-3.5" strokeWidth={1.75} />
                     <span>{t("panels.hyp3.inversionCancelRunBtn")}</span>
@@ -1995,7 +1995,7 @@ export function InsarInversionTab({
                     type="button"
                     data-testid="insar-step04-next-btn"
                     onClick={() => selectSubStep("05")}
-                    className="dv-settings-btn-primary h-8 px-3.5 text-[12px]"
+                    className="eo-settings-btn-primary h-8 px-3.5 text-[12px]"
                   >
                     <span>{t("panels.hyp3.step04NextToResultsBtn")}</span>
                     <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
