@@ -82,8 +82,65 @@ export function parseBoundsLatLonToBbox(raw: readonly number[] | null | undefine
   const north = Number(raw[2]);
   const east = Number(raw[3]);
   if (![south, west, north, east].every(Number.isFinite)) return null;
+  if (south < -90 || north > 90 || west < -180 || east > 180) return null;
   if (!(west < east && south < north)) return null;
   return { west, south, east, north };
+}
+
+export interface InsarPixelQueryToken {
+  overlayEpoch: number;
+  pixelQueryGen: number;
+}
+
+export interface InsarRefApplyToken {
+  overlayEpoch: number;
+  refApplyGen: number;
+}
+
+/**
+ * Separates overlay lifecycle epoch, pixel query generation, and full-reference
+ * correction generation so pixel refreshes never invalidate an active reference
+ * apply (or lock `applyingFullRef`), while clearing/replacing the overlay
+ * invalidates all in-flight async work immediately.
+ */
+export interface InsarMapGenerationTracker {
+  resetOverlay(): number;
+  beginPixelQuery(): InsarPixelQueryToken;
+  cancelPixelQuery(): void;
+  isPixelQueryCurrent(token: InsarPixelQueryToken): boolean;
+  beginRefApply(): InsarRefApplyToken;
+  isRefApplyCurrent(token: InsarRefApplyToken): boolean;
+}
+
+export function createInsarMapGenerationTracker(): InsarMapGenerationTracker {
+  let overlayEpoch = 0;
+  let pixelQueryGen = 0;
+  let refApplyGen = 0;
+  return {
+    resetOverlay() {
+      overlayEpoch += 1;
+      pixelQueryGen += 1;
+      refApplyGen += 1;
+      return overlayEpoch;
+    },
+    beginPixelQuery() {
+      pixelQueryGen += 1;
+      return { overlayEpoch, pixelQueryGen };
+    },
+    cancelPixelQuery() {
+      pixelQueryGen += 1;
+    },
+    isPixelQueryCurrent(token) {
+      return token.overlayEpoch === overlayEpoch && token.pixelQueryGen === pixelQueryGen;
+    },
+    beginRefApply() {
+      refApplyGen += 1;
+      return { overlayEpoch, refApplyGen };
+    },
+    isRefApplyCurrent(token) {
+      return token.overlayEpoch === overlayEpoch && token.refApplyGen === refApplyGen;
+    },
+  };
 }
 
 export interface BuildInsarMapOverlayParams {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -53,6 +53,7 @@ export interface FloatingAgentDialogProps {
   onOpenChange?: (open: boolean) => void;
   hideTrigger?: boolean;
   anchor?: "bottom-right" | "top-right";
+  triggerRef?: RefObject<HTMLElement | null>;
 }
 
 interface CompanionMessage {
@@ -84,6 +85,7 @@ export function FloatingAgentDialog({
   onOpenChange,
   hideTrigger = false,
   anchor = "top-right",
+  triggerRef,
 }: FloatingAgentDialogProps) {
   const { t } = useI18n();
   const [internalOpen, setInternalOpen] = useState(false);
@@ -115,16 +117,26 @@ export function FloatingAgentDialog({
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [streamingAssistantText, setStreamingAssistantText] = useState<string>("");
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
 
   const mountedRef = useRef(true);
   const sessionGenRef = useRef(0);
+  const sessionIdRef = useRef<string | null>(null);
+  sessionIdRef.current = sessionId;
   const channelProbeGenRef = useRef(0);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cursorRef = useRef<number>(0);
   const rawEventsRef = useRef<AgentStreamEvent[]>([]);
   const optimisticUsersRef = useRef<Array<{ runId?: string; text: string }>>([]);
   const lastSubmittedTextRef = useRef<string>("");
+  const sendAttemptSeqRef = useRef(0);
+  const inFlightSendTokenRef = useRef<number | null>(null);
+  const abortedSendTokensRef = useRef<Set<number>>(new Set());
+  const pendingSessionBootPromiseRef = useRef<Promise<string | null> | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const internalTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const shouldRestoreTriggerFocusRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -138,30 +150,84 @@ export function FloatingAgentDialog({
     }
   }, []);
 
+  const closeAndRestoreFocus = useCallback(() => {
+    shouldRestoreTriggerFocusRef.current = true;
+    setOpen(false);
+    const externalTrigger = triggerRef?.current;
+    if (externalTrigger && typeof externalTrigger.focus === "function") {
+      externalTrigger.focus({ preventScroll: true });
+      shouldRestoreTriggerFocusRef.current = false;
+    }
+  }, [setOpen, triggerRef]);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       sessionGenRef.current += 1;
       channelProbeGenRef.current += 1;
+      if (inFlightSendTokenRef.current !== null) {
+        abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
+      }
       stopPolling();
     };
   }, [stopPolling]);
 
-  // Close on Escape unless an IME composition is active
+  // Focus composer textarea on open without scrolling; restore trigger focus on close
+  useEffect(() => {
+    if (open) {
+      shouldRestoreTriggerFocusRef.current = false;
+      const el = textareaRef.current;
+      if (el && !el.disabled && typeof el.focus === "function") {
+        el.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (shouldRestoreTriggerFocusRef.current) {
+      shouldRestoreTriggerFocusRef.current = false;
+      const target = triggerRef?.current ?? internalTriggerRef.current;
+      if (target && typeof target.focus === "function") {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, [open, triggerRef]);
+
+  // Scoped Escape handling: ignore defaultPrevented, IME composition, and external modal dialogs
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       if (imeGuardRef.current.isComposing || e.isComposing || e.keyCode === 229) {
         return;
       }
+      const dialogEl = dialogRef.current;
+      if (!dialogEl) return;
+
+      // Do not intercept Escape when an external modal dialog is open on top
+      const externalModals = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      for (let i = 0; i < externalModals.length; i += 1) {
+        const modal = externalModals[i];
+        if (modal && modal !== dialogEl && !dialogEl.contains(modal)) {
+          return;
+        }
+      }
+
+      const active = document.activeElement;
+      const triggerEl = triggerRef?.current ?? internalTriggerRef.current;
+      const focusInsideCompanion =
+        (active && dialogEl.contains(active)) ||
+        (active && triggerEl && triggerEl.contains(active)) ||
+        active === document.body ||
+        active === null;
+      if (!focusInsideCompanion) return;
+
       e.preventDefault();
-      setOpen(false);
+      e.stopPropagation();
+      closeAndRestoreFocus();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, setOpen]);
+  }, [closeAndRestoreFocus, open, triggerRef]);
 
   // Auto-grow composer textarea smoothly between 1 and 5 rows
   useEffect(() => {
@@ -402,7 +468,14 @@ export function FloatingAgentDialog({
   );
 
   const handleResetChat = useCallback(() => {
+    const bridge = resolveBridge();
+    const runId = activeRunId;
+    if (inFlightSendTokenRef.current !== null) {
+      abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
+    }
     sessionGenRef.current += 1;
+    sessionIdRef.current = null;
+    pendingSessionBootPromiseRef.current = null;
     stopPolling();
     setSessionId(null);
     setMessages([]);
@@ -415,11 +488,17 @@ export function FloatingAgentDialog({
     rawEventsRef.current = [];
     optimisticUsersRef.current = [];
     lastSubmittedTextRef.current = "";
-  }, [stopPolling]);
+    if (bridge && runId) {
+      void bridge.runCancel(runId).catch(() => {});
+    }
+  }, [activeRunId, resolveBridge, stopPolling]);
 
   const handleStopRun = useCallback(async () => {
     const bridge = resolveBridge();
     const runId = activeRunId;
+    if (inFlightSendTokenRef.current !== null) {
+      abortedSendTokensRef.current.add(inFlightSendTokenRef.current);
+    }
     sessionGenRef.current += 1;
     stopPolling();
     setSending(false);
@@ -433,6 +512,25 @@ export function FloatingAgentDialog({
     }
   }, [activeRunId, resolveBridge, stopPolling]);
 
+  const handleOpenFullAgent = useCallback(async () => {
+    if (!onOpenFullAgent || handoffBusy) return;
+    const pendingBoot = pendingSessionBootPromiseRef.current;
+    if (!pendingBoot) {
+      onOpenFullAgent(sessionIdRef.current);
+      return;
+    }
+    setHandoffBusy(true);
+    try {
+      const resolvedSid = await pendingBoot;
+      if (!mountedRef.current) return;
+      onOpenFullAgent(resolvedSid ?? sessionIdRef.current);
+    } finally {
+      if (mountedRef.current) {
+        setHandoffBusy(false);
+      }
+    }
+  }, [handoffBusy, onOpenFullAgent]);
+
   const handleSendText = useCallback(
     async (rawInput: string) => {
       const trimmed = rawInput.trim();
@@ -443,6 +541,24 @@ export function FloatingAgentDialog({
       if (!bridge) return;
 
       const gen = sessionGenRef.current;
+      const attemptToken = (sendAttemptSeqRef.current += 1);
+      inFlightSendTokenRef.current = attemptToken;
+
+      let resolveBoot!: (sid: string | null) => void;
+      const bootPromise = new Promise<string | null>((resolve) => {
+        resolveBoot = resolve;
+      });
+      pendingSessionBootPromiseRef.current = bootPromise;
+      let bootSettled = false;
+      const finishBoot = (sid: string | null) => {
+        if (bootSettled) return;
+        bootSettled = true;
+        if (pendingSessionBootPromiseRef.current === bootPromise) {
+          pendingSessionBootPromiseRef.current = null;
+        }
+        resolveBoot(sid);
+      };
+
       lastSubmittedTextRef.current = trimmed;
       isNearBottomRef.current = true;
       setShowJumpToBottom(false);
@@ -457,12 +573,20 @@ export function FloatingAgentDialog({
         { id: `opt-local-${Date.now()}`, role: "user", text: trimmed },
       ]);
 
+      let targetSid = sessionIdRef.current;
       try {
-        let targetSid = sessionId;
         if (!targetSid) {
           const created = await bridge.sessionsCreate(`InSAR: ${contextBadge}`.slice(0, 60));
-          if (!mountedRef.current || gen !== sessionGenRef.current) return;
+          const abortedAfterCreate =
+            abortedSendTokensRef.current.has(attemptToken) ||
+            !mountedRef.current ||
+            gen !== sessionGenRef.current;
+          if (abortedAfterCreate) {
+            finishBoot(null);
+            return;
+          }
           targetSid = created.session_id;
+          sessionIdRef.current = created.session_id;
           setSessionId(created.session_id);
           cursorRef.current = 0;
           rawEventsRef.current = [];
@@ -478,12 +602,30 @@ export function FloatingAgentDialog({
           time_range: null,
           source: attachContext ? `insar:${contextBadge}` : null,
         });
-        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        const abortedAfterSend =
+          abortedSendTokensRef.current.has(attemptToken) ||
+          !mountedRef.current ||
+          gen !== sessionGenRef.current;
+        if (abortedAfterSend) {
+          if (runId) {
+            void bridge.runCancel(runId).catch(() => {});
+          }
+          finishBoot(null);
+          return;
+        }
+
+        finishBoot(targetSid);
         optEntry.runId = runId;
         setActiveRunId(runId);
 
         const firstPage = await bridge.streamPoll(targetSid, cursorRef.current);
-        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        if (
+          abortedSendTokensRef.current.has(attemptToken) ||
+          !mountedRef.current ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         if (typeof firstPage.cursor === "number" && firstPage.cursor > cursorRef.current) {
           cursorRef.current = firstPage.cursor;
         }
@@ -497,7 +639,14 @@ export function FloatingAgentDialog({
           schedulePoll(targetSid, runId, 120, gen);
         }
       } catch (err) {
-        if (!mountedRef.current || gen !== sessionGenRef.current) return;
+        finishBoot(targetSid);
+        if (
+          abortedSendTokensRef.current.has(attemptToken) ||
+          !mountedRef.current ||
+          gen !== sessionGenRef.current
+        ) {
+          return;
+        }
         stopPolling();
         setSending(false);
         setActiveRunId(null);
@@ -510,6 +659,12 @@ export function FloatingAgentDialog({
             retryText: trimmed,
           },
         ]);
+      } finally {
+        finishBoot(targetSid);
+        if (inFlightSendTokenRef.current === attemptToken) {
+          inFlightSendTokenRef.current = null;
+        }
+        abortedSendTokensRef.current.delete(attemptToken);
       }
     },
     [
@@ -520,7 +675,6 @@ export function FloatingAgentDialog({
       resolveBridge,
       schedulePoll,
       sending,
-      sessionId,
       stopPolling,
       syncFromEvents,
     ],
@@ -540,6 +694,7 @@ export function FloatingAgentDialog({
     return (
       <div className="pointer-events-none absolute right-4 bottom-8 z-30">
         <button
+          ref={internalTriggerRef}
           type="button"
           data-testid="floating-agent-trigger"
           onClick={() => setOpen(true)}
@@ -554,6 +709,7 @@ export function FloatingAgentDialog({
 
   return (
     <div
+      ref={dialogRef}
       data-testid="floating-agent-dialog"
       role="dialog"
       aria-label={moduleTitle || t("panels.hyp3.floatingAgentTitle")}
@@ -628,10 +784,11 @@ export function FloatingAgentDialog({
             <button
               type="button"
               data-testid="floating-agent-open-full-btn"
-              onClick={() => onOpenFullAgent(sessionId)}
+              disabled={handoffBusy}
+              onClick={() => void handleOpenFullAgent()}
               title={t("panels.hyp3.floatingAgentOpenFullBtn")}
               aria-label={t("panels.hyp3.floatingAgentOpenFullBtn")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer disabled:opacity-50 disabled:cursor-wait"
             >
               <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
@@ -639,7 +796,7 @@ export function FloatingAgentDialog({
           <button
             type="button"
             data-testid="floating-agent-close-btn"
-            onClick={() => setOpen(false)}
+            onClick={closeAndRestoreFocus}
             title={t("panels.map.close")}
             aria-label={t("panels.map.close")}
             className="inline-flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-muted transition-colors hover:bg-sp-hover hover:text-sp-text cursor-pointer"

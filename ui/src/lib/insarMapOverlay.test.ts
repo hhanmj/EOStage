@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
   formatInsarMetricNumber,
   parseBoundsLatLonToBbox,
 } from "./insarMapOverlay.ts";
@@ -78,4 +79,45 @@ test("buildInsarMapOverlayFromResult prefers EPSG:3857 warped overlay and attach
   assert.equal(parseBoundsLatLonToBbox([32, 117, 31, 118]), null);
 
   assert.ok(!JSON.stringify(layer.provenance).includes("/tmp/ws"));
+});
+
+test("parseBoundsLatLonToBbox rejects out-of-range WGS84 coordinates and degenerate boxes", () => {
+  assert.equal(parseBoundsLatLonToBbox([-91, 10, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 10, 90.1, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, -181, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 10, 20, 180.5]), null);
+  assert.equal(parseBoundsLatLonToBbox([20, 10, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([10, 30, 20, 30]), null);
+  assert.equal(parseBoundsLatLonToBbox([Number.NaN, 10, 20, 30]), null);
+  assert.deepEqual(parseBoundsLatLonToBbox([-90, -180, 90, 180]), {
+    south: -90,
+    west: -180,
+    north: 90,
+    east: 180,
+  });
+});
+
+test("createInsarMapGenerationTracker isolates pixel queries from full-reference apply while resetOverlay invalidates both", () => {
+  const tracker = createInsarMapGenerationTracker();
+  const refToken = tracker.beginRefApply();
+  const px1 = tracker.beginPixelQuery();
+
+  // Ordinary pixel click or follow-up pixel refresh must NOT invalidate active ref apply
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+  assert.equal(tracker.isPixelQueryCurrent(px1), true);
+
+  const px2 = tracker.beginPixelQuery();
+  assert.equal(tracker.isPixelQueryCurrent(px1), false);
+  assert.equal(tracker.isPixelQueryCurrent(px2), true);
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+
+  // Closing inspector cancels pixel query without invalidating ref apply
+  tracker.cancelPixelQuery();
+  assert.equal(tracker.isPixelQueryCurrent(px2), false);
+  assert.equal(tracker.isRefApplyCurrent(refToken), true);
+
+  // Clearing or replacing overlay invalidates both
+  tracker.resetOverlay();
+  assert.equal(tracker.isRefApplyCurrent(refToken), false);
+  assert.equal(tracker.isPixelQueryCurrent(px2), false);
 });

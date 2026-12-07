@@ -2,9 +2,12 @@ import "@/test-utils/setup-dom";
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { InsarMapHudAndInspector } from "./InsarMapOverlay";
-import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
+import {
+  createInsarMapGenerationTracker,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
 
 const SAMPLE_LAYER: InsarMapOverlayLayer = {
@@ -245,6 +248,118 @@ test("InsarMapHudAndInspector renders out_of_bounds, masked_nodata, loading, and
     assert.ok(
       view.getByTestId("insar-map-query-error").textContent?.includes("MintPy worker timeout"),
     );
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("Full-map reference apply clears applyingFullRef after follow-up pixel refresh and survives mid-flight pixel queries", async () => {
+  let resolveApply!: () => void;
+  let resolveOverview!: () => void;
+  let resolveMidPixel!: (px: MintpyPixelData) => void;
+  let resolveFinalPixel!: (px: MintpyPixelData) => void;
+  let pixelQueryCount = 0;
+
+  function Harness() {
+    const trackerRef = React.useRef(createInsarMapGenerationTracker());
+    const [layer, setLayer] = React.useState<InsarMapOverlayLayer | null>(SAMPLE_LAYER);
+    const [pixelData, setPixelData] = React.useState<MintpyPixelData | null>(ZERO_PIXEL);
+    const [applyingFullRef, setApplyingFullRef] = React.useState(false);
+
+    const runPixelQuery = React.useCallback(async () => {
+      const token = trackerRef.current.beginPixelQuery();
+      pixelQueryCount += 1;
+      const callNum = pixelQueryCount;
+      const px = await new Promise<MintpyPixelData>((resolve) => {
+        if (callNum === 1) resolveMidPixel = resolve;
+        else resolveFinalPixel = resolve;
+      });
+      if (!trackerRef.current.isPixelQueryCurrent(token)) return;
+      setPixelData(px);
+    }, []);
+
+    const handleApplyFullRef = React.useCallback(async () => {
+      const refToken = trackerRef.current.beginRefApply();
+      setApplyingFullRef(true);
+      try {
+        await new Promise<void>((resolve) => {
+          resolveApply = resolve;
+        });
+        if (!trackerRef.current.isRefApplyCurrent(refToken)) return;
+        await new Promise<void>((resolve) => {
+          resolveOverview = resolve;
+        });
+        if (!trackerRef.current.isRefApplyCurrent(refToken)) return;
+        setLayer((prev) => (prev ? { ...prev, id: "insar-vel:hefei:refreshed" } : null));
+        await runPixelQuery();
+      } finally {
+        if (trackerRef.current.isRefApplyCurrent(refToken)) {
+          setApplyingFullRef(false);
+        }
+      }
+    }, [runPixelQuery]);
+
+    return React.createElement(
+      "div",
+      null,
+      React.createElement("button", {
+        type: "button",
+        "data-testid": "trigger-mid-pixel-query",
+        onClick: () => void runPixelQuery(),
+      }),
+      React.createElement(InsarMapHudAndInspector, {
+        layer,
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData,
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef,
+        onApplyReferenceToFullMap: () => void handleApplyFullRef(),
+      }),
+    );
+  }
+
+  const view = render(React.createElement(Harness));
+  try {
+    const applyBtn = view.getByTestId("insar-map-apply-ref-full-btn") as HTMLButtonElement;
+    assert.equal(applyBtn.disabled, false);
+
+    // Start full-map reference apply
+    fireEvent.click(applyBtn);
+    assert.equal(applyBtn.disabled, true);
+
+    // Trigger an ordinary pixel query while applyCorrections is in-flight
+    fireEvent.click(view.getByTestId("trigger-mid-pixel-query"));
+
+    // Resolve applyCorrections + overview refresh
+    await act(async () => {
+      resolveApply();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveOverview();
+      await Promise.resolve();
+    });
+
+    // Stale mid-flight pixel query resolves late; follow-up pixel refresh resolves
+    await act(async () => {
+      resolveMidPixel({ ...ZERO_PIXEL, velocity_mm_yr: 99.9 });
+      resolveFinalPixel({ ...ZERO_PIXEL, velocity_mm_yr: -1.25 });
+      await Promise.resolve();
+    });
+
+    // Apply button MUST be re-enabled (applyingFullRef === false) and latest pixel velocity shown
+    await waitFor(() => {
+      assert.equal(
+        (view.getByTestId("insar-map-apply-ref-full-btn") as HTMLButtonElement).disabled,
+        false,
+      );
+    });
+    assert.ok(view.getByTestId("insar-map-pixel-velocity").textContent?.includes("-1.25"));
   } finally {
     view.unmount();
     cleanup();

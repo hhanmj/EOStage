@@ -317,3 +317,226 @@ test("FloatingAgentDialog supports stop button runCancel, New Chat generation is
     cleanup();
   }
 });
+
+test("FloatingAgentDialog cancels orphaned backend run if Stop is clicked before bridge.send resolves", async () => {
+  const cancelledRuns: string[] = [];
+  let resolveDeferredSend!: (runId: string) => void;
+
+  const bridge: FloatingAgentBridgeSlice = {
+    channelsGet: async () => [makeReadyCustomChannel()],
+    sessionsCreate: async () => ({ session_id: "sess-orphan-1" }),
+    send: async () =>
+      await new Promise<string>((resolve) => {
+        resolveDeferredSend = resolve;
+      }),
+    streamPoll: async () => ({ cursor: 0, events: [] }),
+    runCancel: async (runId) => {
+      cancelledRuns.push(runId);
+      return { cancelled: true };
+    },
+  };
+
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      moduleTitle: "InSAR Companion",
+      contextBadge: "04 · MintPy",
+      contextPayload: "Active Step: 04",
+      quickPrompts: ["Run diagnostics"],
+      open: true,
+      hideTrigger: true,
+      agentBridgeOverride: bridge,
+    }),
+  );
+
+  try {
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-model-pill") !== null);
+    });
+
+    // Submit prompt while send() remains pending (activeRunId is still null)
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
+    });
+
+    // Click Stop BEFORE bridge.send resolves
+    fireEvent.click(view.getByTestId("floating-agent-stop-btn"));
+    assert.deepEqual(cancelledRuns, []);
+    assert.ok(view.queryByTestId("floating-agent-send-btn") !== null);
+
+    // Once bridge.send finally resolves with a runId, runCancel MUST be invoked immediately
+    await act(async () => {
+      resolveDeferredSend("run-late-777");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      assert.deepEqual(cancelledRuns, ["run-late-777"]);
+    });
+    assert.ok(view.queryByTestId("floating-agent-stop-btn") === null);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("FloatingAgentDialog awaits in-flight first-turn sessionsCreate + send before handing off sessionId to full Agent", async () => {
+  let resolveCreate!: (val: { session_id: string }) => void;
+  let resolveSend!: (runId: string) => void;
+  const openedSessionIds: Array<string | null | undefined> = [];
+
+  const bridge: FloatingAgentBridgeSlice = {
+    channelsGet: async () => [makeReadyCustomChannel()],
+    sessionsCreate: async () =>
+      await new Promise((resolve) => {
+        resolveCreate = resolve;
+      }),
+    send: async () =>
+      await new Promise<string>((resolve) => {
+        resolveSend = resolve;
+      }),
+    streamPoll: async () => ({ cursor: 0, events: [] }),
+    runCancel: async () => ({ cancelled: true }),
+  };
+
+  const view = render(
+    React.createElement(FloatingAgentDialog, {
+      moduleTitle: "InSAR Companion",
+      contextBadge: "03 · Stack",
+      contextPayload: "Active Step: 03",
+      quickPrompts: ["Inspect stack"],
+      open: true,
+      hideTrigger: true,
+      agentBridgeOverride: bridge,
+      onOpenFullAgent: (sid) => {
+        openedSessionIds.push(sid);
+      },
+    }),
+  );
+
+  try {
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-model-pill") !== null);
+    });
+
+    // Start first turn (sessionsCreate is deferred)
+    fireEvent.click(view.getByTestId("floating-agent-quick-prompt-0"));
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-stop-btn") !== null);
+    });
+
+    // Immediately click "Open in Full Agent Workbench" while boot is in-flight
+    const handoffBtn = view.getByTestId("floating-agent-open-full-btn") as HTMLButtonElement;
+    fireEvent.click(handoffBtn);
+    assert.equal(openedSessionIds.length, 0);
+    assert.equal(handoffBtn.disabled, true);
+
+    // Resolve sessionsCreate -> still waits for send() so prompt isn't dropped
+    await act(async () => {
+      resolveCreate({ session_id: "sess-boot-99" });
+      await Promise.resolve();
+    });
+    assert.equal(openedSessionIds.length, 0);
+
+    // Resolve send() -> now handoff fires with the real sessionId
+    await act(async () => {
+      resolveSend("run-boot-1");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      assert.deepEqual(openedSessionIds, ["sess-boot-99"]);
+    });
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("FloatingAgentDialog scopes Escape away from external modals / defaultPrevented and restores focus to trigger", async () => {
+  const bridge: FloatingAgentBridgeSlice = {
+    channelsGet: async () => [makeReadyCustomChannel()],
+    sessionsCreate: async () => ({ session_id: "sess-esc-1" }),
+    send: async () => "run-esc-1",
+    streamPoll: async () => ({ cursor: 0, events: [] }),
+    runCancel: async () => ({ cancelled: true }),
+  };
+
+  function EscapeHarness() {
+    const [open, setOpen] = React.useState(true);
+    const [externalModalOpen, setExternalModalOpen] = React.useState(true);
+    const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+    return React.createElement(
+      "div",
+      null,
+      React.createElement(
+        "button",
+        {
+          ref: triggerRef,
+          type: "button",
+          "data-testid": "external-trigger-btn",
+          onClick: () => setOpen((v) => !v),
+        },
+        "Toggle",
+      ),
+      externalModalOpen
+        ? React.createElement(
+            "div",
+            { role: "dialog", "aria-modal": "true", "data-testid": "external-modal" },
+            React.createElement(
+              "button",
+              {
+                type: "button",
+                "data-testid": "close-external-modal",
+                onClick: () => setExternalModalOpen(false),
+              },
+              "Close modal",
+            ),
+          )
+        : null,
+      React.createElement(FloatingAgentDialog, {
+        moduleTitle: "InSAR Companion",
+        contextBadge: "01 · Pairing",
+        contextPayload: "Active Step: 01",
+        quickPrompts: ["Prompt"],
+        open,
+        onOpenChange: setOpen,
+        hideTrigger: true,
+        triggerRef,
+        agentBridgeOverride: bridge,
+      }),
+    );
+  }
+
+  const view = render(React.createElement(EscapeHarness));
+  try {
+    // 1. External aria-modal dialog is open -> Escape must NOT close FloatingAgentDialog
+    fireEvent.keyDown(window, { key: "Escape" });
+    assert.ok(view.queryByTestId("floating-agent-dialog") !== null);
+
+    // Close external modal
+    fireEvent.click(view.getByTestId("close-external-modal"));
+    assert.ok(view.queryByTestId("external-modal") === null);
+
+    // 2. defaultPrevented Escape must NOT close FloatingAgentDialog
+    const preventedEv = new window.KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    preventedEv.preventDefault();
+    window.dispatchEvent(preventedEv);
+    assert.ok(view.queryByTestId("floating-agent-dialog") !== null);
+
+    // 3. Focus inside FloatingAgentDialog + normal Escape closes it and restores trigger focus
+    const textarea = view.getByTestId("floating-agent-input") as HTMLTextAreaElement;
+    textarea.focus();
+    fireEvent.keyDown(textarea, { key: "Escape" });
+
+    await waitFor(() => {
+      assert.ok(view.queryByTestId("floating-agent-dialog") === null);
+    });
+    assert.ok(document.activeElement === view.getByTestId("external-trigger-btn"));
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});

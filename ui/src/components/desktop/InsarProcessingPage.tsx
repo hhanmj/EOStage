@@ -172,6 +172,7 @@ export function InsarProcessingPage({
     resolveModuleFromFocus(focusTabRequest)
   );
   const [floatingAgentOpen, setFloatingAgentOpen] = useState(false);
+  const floatingAgentTriggerRef = useRef<HTMLButtonElement | null>(null);
   const activeTab: InsarTabKey =
     activeModule === "01" || activeModule === "02" ? "compose" : "inversion";
   const composeView: "plan" | "jobs" = activeModule === "02" ? "jobs" : "plan";
@@ -1583,6 +1584,7 @@ export function InsarProcessingPage({
             ) : null}
 
             <button
+              ref={floatingAgentTriggerRef}
               type="button"
               data-testid="floating-agent-trigger"
               data-active={floatingAgentOpen ? "true" : undefined}
@@ -2781,6 +2783,7 @@ export function InsarProcessingPage({
           onOpenChange={setFloatingAgentOpen}
           hideTrigger={true}
           anchor="top-right"
+          triggerRef={floatingAgentTriggerRef}
         />
 
       </div>

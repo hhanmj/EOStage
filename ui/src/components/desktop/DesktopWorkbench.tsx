@@ -99,6 +99,7 @@ import { InsarProcessingPage } from "./InsarProcessingPage";
 import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
 import {
   buildInsarMapOverlayFromResult,
+  createInsarMapGenerationTracker,
   type InsarMapInspectMode,
   type InsarMapOverlayLayer,
 } from "@/lib/insarMapOverlay";
@@ -1457,7 +1458,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [insarMapApplyingRef, setInsarMapApplyingRef] = useState<boolean>(false);
   const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
-  const insarMapQueryGenRef = useRef(0);
+  const insarMapGenTrackerRef = useRef(createInsarMapGenerationTracker());
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
@@ -3248,7 +3249,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       fitOverride?: "linear" | "linear_seasonal",
       compareRefOverride?: string | null,
     ) => {
-      const gen = (insarMapQueryGenRef.current += 1);
+      const token = insarMapGenTrackerRef.current.beginPixelQuery();
       setInsarMapQueryingPixel(true);
       setInsarMapInspectError(null);
       const effectiveRef =
@@ -3262,15 +3263,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           fit_model: fitOverride ?? insarMapFitModel,
           compare_reference_lalo: effectiveRef,
         })) as unknown as MintpyPixelData;
-        if (gen !== insarMapQueryGenRef.current) return null;
+        if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
         setInsarMapPixelData(px);
         return px;
       } catch (err) {
-        if (gen !== insarMapQueryGenRef.current) return null;
+        if (!insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) return null;
         setInsarMapInspectError(extractHyp3ErrorMessage(err));
         return null;
       } finally {
-        if (gen === insarMapQueryGenRef.current) {
+        if (insarMapGenTrackerRef.current.isPixelQueryCurrent(token)) {
           setInsarMapQueryingPixel(false);
         }
       }
@@ -3280,13 +3281,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const handlePushInsarToMap = useCallback(
     (layer: InsarMapOverlayLayer) => {
-      insarMapQueryGenRef.current += 1;
+      insarMapGenTrackerRef.current.resetOverlay();
       setInsarMapOverlay(layer);
       setInsarMapInspectMode("query");
       setInsarMapPixelData(null);
       setInsarMapInspectError(null);
       setInsarMapCompareRefLalo(null);
       setInsarMapQueryingPixel(false);
+      setInsarMapApplyingRef(false);
       setInsarMapFocusRequest((prev) => ({
         bbox: layer.boundsWgs84,
         nonce: (prev?.nonce ?? 0) + 1,
@@ -3355,7 +3357,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleInsarMapApplyFullRef = useCallback(
     async (lat: number, lon: number) => {
       if (!insarMapOverlay) return;
-      const gen = (insarMapQueryGenRef.current += 1);
+      const refToken = insarMapGenTrackerRef.current.beginRefApply();
       const snapshotLayer = insarMapOverlay;
       const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;
       setInsarMapApplyingRef(true);
@@ -3370,12 +3372,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           topographic_residual:
             snapshotLayer.provenance.topographicResidual !== "false",
         });
-        if (gen !== insarMapQueryGenRef.current) return;
+        if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
         const ov = (await insarMintpyQueryResult({
           workspace_dir: snapshotLayer.workspaceDir,
           conda_env_path: snapshotLayer.condaEnvPath,
         })) as MintpyOverviewData;
-        if (gen !== insarMapQueryGenRef.current) return;
+        if (!insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) return;
         const rebuilt = buildInsarMapOverlayFromResult({
           overview: ov,
           workspaceDir: snapshotLayer.workspaceDir,
@@ -3389,11 +3391,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             snapshotLayer.provenance.topographicResidual !== "false",
         });
         if (rebuilt) {
-          setInsarMapOverlay({
-            ...rebuilt,
-            visible: snapshotLayer.visible,
-            opacity: snapshotLayer.opacity,
-          });
+          setInsarMapOverlay((prev) =>
+            prev
+              ? {
+                  ...rebuilt,
+                  visible: prev.visible,
+                  opacity: prev.opacity,
+                }
+              : null,
+          );
         }
         setInsarMapCompareRefLalo(null);
         await queryInsarMapPixel(
@@ -3404,11 +3410,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           null,
         );
       } catch (err) {
-        if (gen === insarMapQueryGenRef.current) {
+        if (insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) {
           setInsarMapInspectError(extractHyp3ErrorMessage(err));
         }
       } finally {
-        if (gen === insarMapQueryGenRef.current) {
+        if (insarMapGenTrackerRef.current.isRefApplyCurrent(refToken)) {
           setInsarMapApplyingRef(false);
         }
       }
@@ -3442,7 +3448,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }));
       },
       onRemoveLayer: () => {
-        insarMapQueryGenRef.current += 1;
+        insarMapGenTrackerRef.current.resetOverlay();
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
@@ -3469,7 +3475,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       onApplyReferenceToFullMap: (lat, lon) => void handleInsarMapApplyFullRef(lat, lon),
       onResetReference: handleInsarMapResetRef,
       onCloseInspector: () => {
-        insarMapQueryGenRef.current += 1;
+        insarMapGenTrackerRef.current.cancelPixelQuery();
         setInsarMapPixelData(null);
         setInsarMapInspectError(null);
         setInsarMapQueryingPixel(false);
@@ -9711,7 +9717,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
-        insarMapQueryGenRef.current += 1;
+        insarMapGenTrackerRef.current.resetOverlay();
         setInsarMapOverlay(null);
         setInsarMapInspectMode("off");
         setInsarMapPixelData(null);
