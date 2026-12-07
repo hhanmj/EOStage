@@ -209,7 +209,7 @@ import {
 import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
-import { subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
+import { notifyChannelsChanged, subscribeChannelsChanged } from "@/shell/api/agentChannelsEvents";
 import { subscribeSessionsChanged } from "./useSessionOrganizer";
 import { extractBase64FromDataUrl } from "@/shell/api/vectorAoiImport";
 import {
@@ -2265,6 +2265,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
       void checkChannels();
     });
   }, [checkChannels]);
+
+  useEffect(() => {
+    return subscribeDesktopHostEvent("agent:channels-updated", () => {
+      notifyChannelsChanged();
+    });
+  }, []);
 
   // 刷新会话列表
   const refreshSessions = useCallback(

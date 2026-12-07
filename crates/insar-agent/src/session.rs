@@ -426,6 +426,8 @@ pub enum AgentHostNotification {
         run_id: String,
         payload: Value,
     },
+    /// Official channel metadata changed after a guest allowlist refresh.
+    ChannelsUpdated,
 }
 
 pub type AgentHostNotifier = Arc<dyn Fn(AgentHostNotification) + Send + Sync>;

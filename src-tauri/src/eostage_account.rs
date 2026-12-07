@@ -1149,6 +1149,10 @@ pub fn account_logout(
         }
     }
     clear_logged_out_account_state(&data_root, host, &DesktopKeys);
+    if let Ok(client) = crate::oauth_login::build_http_client(application, Duration::from_secs(15))
+    {
+        refresh_guest_allowlist_best_effort(host, &data_root, &api_origin(), &client);
+    }
     Ok(EOStageAccountStatus {
         logged_in: false,
         session_expired: false,
@@ -1202,32 +1206,61 @@ where
     refresh_views()
 }
 
-pub fn sync_official_models(
+fn refresh_guest_allowlist_best_effort(
+    host: &AgentHostState,
+    data_root: &Path,
+    origin: &str,
+    client: &reqwest::blocking::Client,
+) {
+    if let Ok(token) = acquire_guest_token_with(data_root, origin, client) {
+        host.cache_guest_token(token);
+    }
+}
+
+pub(crate) fn sync_official_models_with_host<K: ChannelKeys>(
     application: &AgentApplication,
     host: &AgentHostState,
+    origin: &str,
+    client: &reqwest::blocking::Client,
+    session_token: Option<&str>,
+    keys: &K,
 ) -> Result<Vec<AgentChannelView>, String> {
     let data_root = application
         .data_root()
         .ok_or_else(|| "应用数据目录不可用".to_owned())?;
-    let token = read_session_token().ok().flatten();
-    let client = crate::oauth_login::build_http_client(application, Duration::from_secs(15))?;
-    sync_official_models_with(
-        &data_root,
-        token.as_deref(),
-        &api_origin(),
-        &client,
-        &DesktopKeys,
-        || {
-            host.channels_get()
-                .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
-        },
-    )?;
+    sync_official_models_with(&data_root, session_token, origin, client, keys, || {
+        host.channels_get()
+            .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
+    })?;
     // A public catalog refresh is not a guest-token allowlist. Drop both
-    // token-bound caches so the next guest turn fetches a matching authoritative
-    // token + allowlist instead of dispatching with the pre-refresh token.
+    // token-bound caches, then proactively fetch the authoritative guest
+    // allowlist before returning channel views to the picker.
     invalidate_guest_cache_after_catalog_refresh(host);
+    if session_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .is_none()
+    {
+        refresh_guest_allowlist_best_effort(host, &data_root, origin, client);
+    }
     host.channels_get()
         .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
+}
+
+pub fn sync_official_models(
+    application: &AgentApplication,
+    host: &AgentHostState,
+) -> Result<Vec<AgentChannelView>, String> {
+    let token = read_session_token().ok().flatten();
+    let client = crate::oauth_login::build_http_client(application, Duration::from_secs(15))?;
+    sync_official_models_with_host(
+        application,
+        host,
+        &api_origin(),
+        &client,
+        token.as_deref(),
+        &DesktopKeys,
+    )
 }
 
 pub fn billing_config(application: &AgentApplication) -> Result<EOStageBillingConfig, String> {
