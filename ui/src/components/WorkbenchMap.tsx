@@ -39,12 +39,14 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  Globe2,
   Info,
   Layers,
   ListTree,
   LocateFixed,
   MapPinned,
   Minus,
+  Mountain,
   Pentagon,
   Plus,
   Square,
@@ -132,6 +134,10 @@ import {
   GeeMapLeafletOverlays,
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
+
+import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
+import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
 
 export type { MapSwipeLayerSpec };
 
@@ -1794,11 +1800,16 @@ function MapToolbar({
   drawMode,
   drawActive,
   drawDisabled = false,
+  globeMode = false,
+  globeToggleEnabled = false,
+  onToggleGlobe,
   layersOpen,
   onDrawModeChange,
   onDrawActiveChange,
   onClearLayers,
   onToggleLayers,
+  onZoomIn,
+  onZoomOut,
   declutter = false,
 }: {
   declutter?: boolean;
@@ -1806,11 +1817,16 @@ function MapToolbar({
   drawMode: WorkbenchDrawMode;
   drawActive: boolean;
   drawDisabled?: boolean;
+  globeMode?: boolean;
+  globeToggleEnabled?: boolean;
+  onToggleGlobe?: () => void;
   layersOpen: boolean;
   onDrawModeChange: (mode: WorkbenchDrawMode) => void;
   onDrawActiveChange: (active: boolean) => void;
   onClearLayers: () => void;
   onToggleLayers: () => void;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
 }) {
   const { t } = useI18n();
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -1894,7 +1910,7 @@ function MapToolbar({
             onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
             onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomIn"), 0)}
             onBlurButton={hideFluidTooltip}
-            onClick={() => map?.zoomIn()}
+            onClick={onZoomIn}
           >
             <Plus className="h-4 w-4" />
           </MapToolButton>
@@ -1906,7 +1922,7 @@ function MapToolbar({
             onHover={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
             onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.zoomOut"), 1)}
             onBlurButton={hideFluidTooltip}
-            onClick={() => map?.zoomOut()}
+            onClick={onZoomOut}
           >
             <Minus className="h-4 w-4" />
           </MapToolButton>
@@ -1951,14 +1967,30 @@ function MapToolbar({
           >
             <Trash2 className="h-4 w-4" />
           </MapToolButton>
+          {globeToggleEnabled && (
+            <MapToolButton
+              declutter
+              dataTestId="btn-toggle-map-mode"
+              ariaPressed={globeMode}
+              title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+              active={globeMode}
+              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+              onHover={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
+              onFocusButton={(el) => updateTooltipForButton(el, t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d"), 5)}
+              onBlurButton={hideFluidTooltip}
+              onClick={onToggleGlobe}
+            >
+              <Globe2 className="h-4 w-4" />
+            </MapToolButton>
+          )}
           <MapToolButton
             declutter
             dataTestId="map-tool-btn-layers"
-            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 5 ? tooltipId : undefined}
+            ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 6 ? tooltipId : undefined}
             title={t("panels.map.switchBasemap")}
             active={layersOpen}
-            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 5)}
-            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 5)}
+            onHover={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
+            onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.switchBasemap"), 6)}
             onBlurButton={hideFluidTooltip}
             onClick={onToggleLayers}
           >
@@ -1983,13 +2015,13 @@ function MapToolbar({
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton
               title={t("panels.map.zoomIn")}
-              onClick={() => map?.zoomIn()}
+              onClick={onZoomIn}
             >
               <Plus className="h-4 w-4" />
             </MapToolButton>
             <MapToolButton
               title={t("panels.map.zoomOut")}
-              onClick={() => map?.zoomOut()}
+              onClick={onZoomOut}
             >
               <Minus className="h-4 w-4" />
             </MapToolButton>
@@ -2017,6 +2049,19 @@ function MapToolbar({
               <Trash2 className="h-4 w-4" />
             </MapToolButton>
           </div>
+          {globeToggleEnabled && (
+            <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
+              <MapToolButton
+                dataTestId="btn-toggle-map-mode"
+                ariaPressed={globeMode}
+                title={t(globeMode ? "panels.map.mapView2d" : "panels.map.mapView3d")}
+                active={globeMode}
+                onClick={onToggleGlobe}
+              >
+                <Globe2 className="h-4 w-4" />
+              </MapToolButton>
+            </div>
+          )}
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton title={t("panels.map.switchBasemap")} active={layersOpen} onClick={onToggleLayers}>
               <Layers className="h-4 w-4" />
@@ -2234,16 +2279,113 @@ function DrawLayer({
   );
 }
 
+type MapContextMenuState = { x: number; y: number; lat: number; lng: number };
+
+function MapContextMenuOverlay({
+  menu,
+  onClose,
+  onCenter,
+}: {
+  menu: MapContextMenuState;
+  onClose: () => void;
+  onCenter: (lat: number, lng: number) => void;
+}) {
+  const { t } = useI18n();
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent | TouchEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
+  return (
+    <div
+      ref={menuRef}
+      data-testid="map-context-menu"
+      style={{ left: menu.x, top: menu.y, zIndex: 760 }}
+      className="pointer-events-auto absolute w-[238px] rounded-sp-md border border-sp-line bg-sp-card/95 p-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl select-none"
+      onPointerDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
+      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-sp-line/70 whitespace-nowrap">
+        <span className="text-[11px] text-sp-text-secondary shrink-0">{t("panels.map.contextLonLat")}</span>
+        <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
+          {fmt(menu.lng)}, {fmt(menu.lat)}
+        </span>
+      </div>
+      <div className="mt-1 flex flex-col gap-0.5">
+        <button
+          type="button"
+          data-testid="map-context-copy-coords"
+          onClick={(event) => {
+            event.stopPropagation();
+            const text = `${fmt(menu.lng)}, ${fmt(menu.lat)}`;
+            try {
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(text);
+              } else {
+                const textarea = document.createElement("textarea");
+                textarea.value = text;
+                textarea.style.position = "fixed";
+                textarea.style.opacity = "0";
+                document.body.appendChild(textarea);
+                textarea.select();
+                document.execCommand("copy");
+                document.body.removeChild(textarea);
+              }
+            } catch {
+              // Clipboard access can be denied by the WebView.
+            }
+            emitTopToast({ text: t("panels.map.contextCopied", { text }), tone: "success" });
+            onClose();
+          }}
+          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+        >
+          {t("panels.map.contextCopyCoords")}
+        </button>
+        <button
+          type="button"
+          data-testid="map-context-center-here"
+          onClick={(event) => {
+            event.stopPropagation();
+            onCenter(menu.lat, menu.lng);
+            onClose();
+          }}
+          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+        >
+          {t("panels.map.contextCenterHere")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function MapStatusOverlay({
   chrome = "default",
   declutter = false,
   mapStatus = "external_tiles_ready",
   containerWidth = 1000,
+  onContextMenuChange,
 }: {
   chrome?: "default" | "panel";
   declutter?: boolean;
   mapStatus?: MapRuntimeStatus;
   containerWidth?: number;
+  onContextMenuChange: (menu: MapContextMenuState | null) => void;
 }) {
   const { t } = useI18n();
   if (chrome === "panel" && !declutter) return null;
@@ -2254,38 +2396,6 @@ function MapStatusOverlay({
     const center = map.getCenter();
     return { lat: center.lat, lng: center.lng, zoom: map.getZoom(), label: t("panels.map.coordinateCenter") };
   });
-  const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
-    lat: number;
-    lng: number;
-  } | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useLayoutEffect(() => {
-    const el = contextMenuRef.current;
-    if (!el) return;
-    DomEvent.disableClickPropagation(el);
-    DomEvent.disableScrollPropagation(el);
-  }, [contextMenu]);
-
-  useEffect(() => {
-    if (!contextMenu) return;
-    const onPointerDown = (e: MouseEvent | TouchEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [contextMenu]);
   const pointerFrameRef = useRef<number | null>(null);
   const pendingPointerStatusRef = useRef<{ lat: number; lng: number; zoom: number; label: string } | null>(null);
 
@@ -2353,10 +2463,10 @@ function MapStatusOverlay({
       updateFromCenter();
     },
     movestart() {
-      setContextMenu(null);
+      onContextMenuChange(null);
     },
     zoomstart() {
-      setContextMenu(null);
+      onContextMenuChange(null);
     },
     contextmenu(e) {
       e.originalEvent?.preventDefault?.();
@@ -2366,7 +2476,7 @@ function MapStatusOverlay({
       const menuH = 112;
       const x = Math.max(8, Math.min(e.containerPoint.x, Math.max(8, size.x - menuW - 8)));
       const y = Math.max(8, Math.min(e.containerPoint.y, Math.max(8, size.y - menuH - 8)));
-      setContextMenu({ x, y, lat: e.latlng.lat, lng });
+      onContextMenuChange({ x, y, lat: e.latlng.lat, lng });
     },
     moveend() {
       updateFromCenter(status.label === t("panels.map.coordinatePointer") ? t("panels.map.coordinateCenter") : status.label);
@@ -2394,83 +2504,6 @@ function MapStatusOverlay({
       ? "bg-sp-danger-text"
       : "bg-sp-accent animate-pulse";
 
-  const contextMenuOverlay = contextMenu ? (
-    <div
-      ref={contextMenuRef}
-      data-testid="map-context-menu"
-      style={{ left: contextMenu.x, top: contextMenu.y, zIndex: 760 }}
-      className="pointer-events-auto absolute w-[238px] rounded-sp-md border border-sp-line bg-sp-card/95 p-1.5 text-xs text-sp-text shadow-overlay backdrop-blur-xl select-none"
-      onPointerDown={(ev) => ev.stopPropagation()}
-      onMouseDown={(ev) => ev.stopPropagation()}
-      onClick={(ev) => ev.stopPropagation()}
-      onDoubleClick={(ev) => ev.stopPropagation()}
-      onContextMenu={(ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-      }}
-    >
-      <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-sp-line/70 whitespace-nowrap">
-        <span className="text-[11px] text-sp-text-secondary shrink-0">{t("panels.map.contextLonLat")}</span>
-        <span data-testid="map-context-coords" className="font-mono tabular-nums text-[11px] font-semibold text-sp-text">
-          {fmt(contextMenu.lng)}, {fmt(contextMenu.lat)}
-        </span>
-      </div>
-      <div className="mt-1 flex flex-col gap-0.5">
-        <button
-          type="button"
-          data-testid="map-context-copy-coords"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            const text = `${fmt(contextMenu.lng)}, ${fmt(contextMenu.lat)}`;
-            try {
-              if (navigator.clipboard?.writeText) {
-                void navigator.clipboard.writeText(text);
-              } else {
-                const ta = document.createElement("textarea");
-                ta.value = text;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                document.execCommand("copy");
-                document.body.removeChild(ta);
-              }
-            } catch {
-              // ignore clipboard error
-            }
-            emitTopToast({ text: t("panels.map.contextCopied", { text }), tone: "success" });
-            setContextMenu(null);
-          }}
-          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
-        >
-          {t("panels.map.contextCopyCoords")}
-        </button>
-        <button
-          type="button"
-          data-testid="map-context-center-here"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            const targetLat = contextMenu.lat;
-            const targetLng = contextMenu.lng;
-            setContextMenu(null);
-            const prefersReducedMotion =
-              typeof window !== "undefined"
-              && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-            map.setView([targetLat, targetLng], map.getZoom(), { animate: !prefersReducedMotion });
-            setStatus({
-              label: t("panels.map.coordinateCenter"),
-              lat: targetLat,
-              lng: targetLng,
-              zoom: map.getZoom(),
-            });
-          }}
-          className="w-full rounded-sp-sm px-2 py-1.5 text-left text-xs text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
-        >
-          {t("panels.map.contextCenterHere")}
-        </button>
-      </div>
-    </div>
-  ) : null;
 
   if (declutter) {
     return (
@@ -2492,7 +2525,6 @@ function MapStatusOverlay({
             {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
           </span>
         </div>
-        {contextMenuOverlay}
       </>
     );
   }
@@ -2511,8 +2543,32 @@ function MapStatusOverlay({
           {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
         </span>
       </div>
-      {contextMenuOverlay}
     </>
+  );
+}
+
+function GlobeStatusOverlay({ status }: { status: GlobeMapStatus }) {
+  const { t } = useI18n();
+  const pointer = status.pointer;
+  const coordinate = pointer === null
+    ? t("panels.map.offGlobeCoordinates")
+    : `${(pointer?.[0] ?? status.center[0]).toFixed(4)}, ${(pointer?.[1] ?? status.center[1]).toFixed(4)}`;
+  return (
+    <div
+      data-testid="map-coordinate-overlay"
+      data-map-status="external_tiles_ready"
+      data-on-globe={pointer === null ? "false" : "true"}
+      className={cn(
+        MAP_CHIP_BASE_CLASS,
+        "pointer-events-none absolute left-3 bottom-3 z-[520] flex max-w-[calc(100%-3rem)] items-center gap-2 select-none",
+      )}
+    >
+      <span className="w-[6px] h-[6px] rounded-full shrink-0 bg-sp-success-text" />
+      <span className="shrink-0 text-sp-text-secondary">{t(pointer !== undefined ? "panels.map.coordinatePointer" : "panels.map.coordinateCenter")}</span>
+      <span data-testid="map-context-coords" className="min-w-0 truncate font-mono tabular-nums text-sp-text">
+        {coordinate} · Z{Math.round(status.zoom)}
+      </span>
+    </div>
   );
 }
 
@@ -2697,6 +2753,11 @@ export interface WorkbenchMapProps {
   disableSceneHoverCard?: boolean;
   /** Optional callback invoked when a vector AOI file/bundle is dropped directly onto the map canvas. */
   onVectorAoiImported?: (geometry: Record<string, unknown>, bbox: Bbox, label: string) => void;
+  /** Runtime injection keeps the WebGL boundary replaceable in interaction tests. */
+  globeRuntimeLoader?: () => Promise<GlobeRuntime>;
+  globeImageLoader?: (url: string) => Promise<HTMLImageElement>;
+  /** Enable the pure basemap view switch only on the main manual map workbench. */
+  globeToggleEnabled?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
 }
@@ -2771,6 +2832,9 @@ function WorkbenchMapComponent({
   onClearSwipe,
   disableSceneHoverCard = false,
   onVectorAoiImported,
+  globeRuntimeLoader,
+  globeImageLoader,
+  globeToggleEnabled = false,
   extraFootprintLayers = [],
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
@@ -2978,7 +3042,7 @@ function WorkbenchMapComponent({
   );
   const effectiveAnnotations = effectiveAnnotationOverlays(
     annotationPreference,
-    layer.containsLabels,
+    effectiveLayerKey === "googleHybrid",
   );
   const aoiEnvelope = useMemo(
     () => aoiDisplayAuthority?.envelope ?? (aoiGeometry ? deriveWrappedAoiEnvelope(aoiGeometry) : null),
@@ -3130,6 +3194,18 @@ function WorkbenchMapComponent({
     [displayFitBbox, providerCrs],
   );
   const [mapStatus, setMapStatus] = useState<MapRuntimeStatus>("map_initializing");
+  const [globeMode, setGlobeMode] = useState(false);
+  const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
+  const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
+  const [terrainEnabled, setTerrainEnabled] = useState(true);
+  const [mapClearEpoch, setMapClearEpoch] = useState(0);
+  const clearMapLayers = useCallback(() => {
+    setMapClearEpoch((value) => value + 1);
+    onClearLayers();
+  }, [onClearLayers]);
+  const globeBasemapKey = effectiveLayerKey;
+  const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
@@ -3818,6 +3894,7 @@ function WorkbenchMapComponent({
       : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
     : tileUrlWithUserToken(layer.url, effectiveToken);
   const effectiveBaseSubdomains = isCartoLayer && cartoFallbackActive ? [] : layer.subdomains;
+  const globeAttributionLayer = MAP_LAYERS[resolveGlobeBasemap(effectiveLayerKey)];
   const effectiveBaseAttribution =
     isCartoLayer && cartoFallbackActive ? "&copy; Esri" : layer.attribution;
   const effectiveBaseAttributionFull =
@@ -3837,8 +3914,17 @@ function WorkbenchMapComponent({
         .trim();
 
     if (effectiveBaseAttribution) {
-      const cleaned = clean(effectiveBaseAttribution);
+      const cleaned = clean(globeMode ? globeAttributionLayer.attribution : effectiveBaseAttribution);
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+    }
+    if (globeMode) {
+      if (effectiveAnnotations.image) {
+        const imageLabels = MAP_ANNOTATION_PROVIDERS.find((annotation) => annotation.key === "tiandituImageLabels");
+        const cleaned = imageLabels ? clean(imageLabels.attribution) : "";
+        if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
+      }
+      if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
+      return credits;
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
       const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
@@ -3861,6 +3947,10 @@ function WorkbenchMapComponent({
   }, [
     declutter,
     effectiveBaseAttribution,
+    globeMode,
+    globeAttributionLayer,
+    terrainEnabled,
+    effectiveLayerKey,
     effectiveAnnotations,
     hasTiandituToken,
     previewTileLayerVisible,
@@ -3873,16 +3963,16 @@ function WorkbenchMapComponent({
 
   const attributionCreditsText = useMemo(() => {
     if (!declutter) return "";
-    const fullBase = effectiveBaseAttributionFull
+    const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
       .replaceAll("天地图", t("panels.mapAttribution.tianditu"))
       .replaceAll("高德地图", t("panels.mapAttribution.amap"))
       .trim();
     const extraCredits = attributionLayerCredits.slice(1);
-    const parts = ["Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
+    const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [declutter, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [declutter, globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
 
   useEffect(() => {
     if (baseTileRuntime.status === "loading") {
@@ -4013,16 +4103,16 @@ function WorkbenchMapComponent({
         ? "top-24"
         : "top-14";
   const declutterPopoverMaxHClass = !hasDeclutterTopRightDock
-    ? "max-h-[calc(100%-1.5rem)]"
+    ? "max-h-[calc(100%-4rem)]"
     : verticalTopRightControls
       ? isShortHeight
-        ? "max-h-[calc(100%-1rem)]"
+        ? "max-h-[calc(100%-4rem)]"
         : shiftedTopOverlay
-          ? "max-h-[calc(100%-13rem)]"
-          : "max-h-[calc(100%-10.25rem)]"
+          ? "max-h-[calc(100%-15.75rem)]"
+          : "max-h-[calc(100%-13rem)]"
       : shiftedTopOverlay
-        ? "max-h-[calc(100%-6.75rem)]"
-        : "max-h-[calc(100%-4.25rem)]";
+        ? "max-h-[calc(100%-9.5rem)]"
+        : "max-h-[calc(100%-7rem)]";
   const declutterStackWidthClass =
     hasDeclutterTopRightDock && verticalTopRightControls && isShortHeight
       ? isNarrowMap
@@ -4051,11 +4141,59 @@ function WorkbenchMapComponent({
   );
   suppressHorizontalDockForPopoverRef.current = suppressHorizontalDockForPopover;
   const wrappedDockTopPx = suppressHorizontalDockForPopover ? null : rawWrappedDockTopPx;
+  const globeLayers = useMemo(() => {
+    const images: GlobeRasterOverlay[] = [];
+    if (hasGeodataOverlayAvailable && geodataOverlayVisible && effectiveGeodataOverlay?.bbox) {
+      images.push({
+        id: effectiveGeodataOverlay.id,
+        bbox: effectiveGeodataOverlay.bbox,
+        url: effectiveGeodataOverlay.previewDataUrl,
+        tileUrlTemplate: effectiveGeodataOverlay.tileUrlTemplate,
+        maxZoom: effectiveGeodataOverlay.maxZoom,
+        attribution: effectiveGeodataOverlay.attribution,
+      });
+    }
+    if (pinnedPreviews !== undefined) {
+      for (const entry of pinnedPreviews) {
+        images.push({
+          id: `preview-${entry.identity}`,
+          bbox: entry.bbox,
+          url: entry.tileLayer ? null : entry.url,
+          tileUrlTemplate: entry.tileLayer?.urlTemplate,
+          maxZoom: 15,
+          attribution: entry.tileLayer?.attribution,
+        });
+      }
+    } else {
+      if (previewTileLayerVisible && previewTileLayer && isValidBbox(previewBbox)) {
+        images.push({
+          id: `catalog-${previewTileLayer.identity}`,
+          bbox: previewBbox,
+          tileUrlTemplate: previewTileLayer.urlTemplate,
+          maxZoom: 15,
+          attribution: previewTileLayer.attribution,
+        });
+      } else if (previewMapVisible && preview?.url && isValidBbox(previewBbox)) {
+        images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
+      }
+    }
+    return buildGlobeLayers({
+      aoiGeometry,
+      aoiBbox,
+      scenes,
+      selectedSceneId,
+      hoveredSceneId,
+      images,
+    });
+  }, [hasGeodataOverlayAvailable, geodataOverlayVisible, effectiveGeodataOverlay, pinnedPreviews,
+    previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
+    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId]);
 
   return (
     <div
       ref={containerRef}
       data-base-layer={effectiveLayerKey}
+      data-map-mode={globeMode ? "3d" : "2d"}
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
       className="relative h-full w-full overflow-hidden bg-[#d9e6e2]"
       onDragEnter={(e) => {
@@ -4100,6 +4238,28 @@ function WorkbenchMapComponent({
           .finally(() => setVectorImportBusy(false));
       }}
     >
+      {globeMode ? (
+        <WorkbenchGlobeMap
+          basemapKey={globeBasemapKey}
+          tiandituToken={effectiveToken}
+          fitBbox={displayFitBbox}
+          layers={globeLayers}
+          onSceneSelect={handleSceneSelect}
+          onZoomControlsChange={setGlobeZoomControls}
+          onStatusChange={setGlobeStatus}
+          onContextMenuChange={setMapContextMenu}
+          terrainEnabled={terrainEnabled}
+          placeLabelsEnabled={effectiveAnnotations.image}
+          drawMode={drawMode}
+          drawActive={drawDisabled ? false : drawActive}
+          clearEpoch={mapClearEpoch}
+          onRectDraw={onRectDraw}
+          onPolygonDraw={onPolygonDraw}
+          onDrawActiveChange={onDrawActiveChange}
+          loadRuntime={globeRuntimeLoader}
+          loadImage={globeImageLoader}
+        />
+      ) : (
       <MapContainer
         center={centerFromBbox(fitBbox)}
         zoom={10}
@@ -4891,8 +5051,27 @@ function WorkbenchMapComponent({
           swipePosition={swipePosition}
         />
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
-        <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} />
+        <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
       </MapContainer>
+      )}
+
+      {globeMode && globeStatus && <GlobeStatusOverlay status={globeStatus} />}
+      {mapContextMenu && (
+        <MapContextMenuOverlay
+          menu={mapContextMenu}
+          onClose={() => setMapContextMenu(null)}
+          onCenter={(lat, lng) => {
+            if (globeMode) globeZoomControls?.centerAt(lng, lat);
+            else mapApi?.setView([lat, lng], mapApi.getZoom(), { animate: true });
+          }}
+        />
+      )}
+
+      {globeToggleEnabled && globeMode && globeBasemapFallback && (
+        <div role="status" data-testid="globe-basemap-fallback-hint" className="pointer-events-none absolute left-14 top-2 z-[700] max-w-[min(26rem,calc(100%-1rem))] rounded-sp-md border border-sp-line bg-sp-surface/95 px-2.5 py-1.5 text-[11px] text-sp-text-secondary shadow-overlay">
+          {t("panels.map.globeGcj02FallbackHint")}
+        </div>
+      )}
 
       <GeeLayerStackHud
         swipeLeftLayer={swipeLeftLayer}
@@ -4923,7 +5102,7 @@ function WorkbenchMapComponent({
         areaKm2={aoiAreaKm2}
       />
 
-      <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />
+      {!globeMode && <MapProviderStatusOverlay status={mapStatus} chrome={chrome} declutter={declutter} />}
 
       {((chrome === "panel" && footprintCount > 0 && !declutter) || Boolean(activeStackScenes)) && (
         <div
@@ -5066,11 +5245,21 @@ function WorkbenchMapComponent({
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled}
+          globeMode={globeMode}
+          globeToggleEnabled={globeToggleEnabled}
+          onToggleGlobe={() => {
+            if (drawActive) onDrawActiveChange(false);
+            setMapContextMenu(null);
+            if (!globeMode) setGlobeStatus(null);
+            setGlobeMode((current) => !current);
+          }}
           layersOpen={layersOpen}
           onDrawModeChange={onDrawModeChange}
           onDrawActiveChange={onDrawActiveChange}
-          onClearLayers={onClearLayers}
+          onClearLayers={clearMapLayers}
           onToggleLayers={toggleLayers}
+          onZoomIn={() => globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn()}
+          onZoomOut={() => globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut()}
           declutter={declutter}
         />
       )}
@@ -5091,6 +5280,7 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomIn")}
             aria-label={t("panels.map.zoomIn")}
+            disabled={globeMode || !mapApi}
             onClick={() => mapApi?.zoomIn()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
@@ -5100,6 +5290,7 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomOut")}
             aria-label={t("panels.map.zoomOut")}
+            disabled={globeMode || !mapApi}
             onClick={() => mapApi?.zoomOut()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
@@ -5309,6 +5500,60 @@ function WorkbenchMapComponent({
         </div>
       ) : null}
 
+      {globeMode && (
+        <div data-testid="globe-camera-dock" className="pointer-events-auto absolute right-3 bottom-12 z-[530] flex flex-col items-center gap-2">
+          <button
+            type="button"
+            data-testid="camera-dock-compass"
+            title={t("panels.map.resetNorthPitch")}
+            aria-label={t("panels.map.resetNorthPitch")}
+            onClick={() => globeZoomControls?.resetNorth()}
+            className="flex h-9 w-9 select-none items-center justify-center rounded-full border border-sp-line bg-sp-surface text-sp-text-secondary shadow-overlay transition-colors hover:bg-sp-hover hover:text-sp-text active:bg-sp-surface active:text-sp-text-secondary focus-visible:bg-sp-surface cursor-pointer"
+          >
+            <svg viewBox="0 0 24 24" className="pointer-events-none h-5 w-5" style={{ transform: `rotate(${-(globeStatus?.bearing ?? 0)}deg)` }} aria-hidden="true">
+              <path d="M12 3 15 12 12 10 9 12Z" fill="#ef4444" style={{ fill: "#ef4444", fillOpacity: 1, stroke: "none" }} />
+              <path d="M12 21 9 12 12 14 15 12Z" fill="#94a3b8" style={{ fill: "#94a3b8", fillOpacity: 1, stroke: "none" }} />
+              <circle cx="12" cy="12" r="1.25" fill="#0f172a" style={{ fill: "#0f172a", fillOpacity: 1, stroke: "none" }} />
+            </svg>
+          </button>
+          <div className="flex flex-col items-center rounded-full border border-sp-line bg-sp-surface p-0.5 shadow-overlay">
+            <button
+              type="button"
+              data-testid="camera-dock-tilt"
+              title={t((globeStatus?.pitch ?? 0) > 5 ? "panels.map.topDownView" : "panels.map.toggle3dView")}
+              aria-label={t((globeStatus?.pitch ?? 0) > 5 ? "panels.map.topDownView" : "panels.map.toggle3dView")}
+              aria-pressed={(globeStatus?.pitch ?? 0) > 5}
+              onClick={() => globeZoomControls?.togglePitch()}
+              className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-full text-[11px] font-semibold transition-colors cursor-pointer",
+                (globeStatus?.pitch ?? 0) > 5 ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+              )}
+            >
+              <svg data-testid="tilt-perspective-icon" viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m3 9 9-5 9 5-9 5-9-5Z" />
+                <path d="m3 14 9 5 9-5" />
+                <path d="M12 14v5" />
+              </svg>
+            </button>
+            <div className="mx-1 h-px w-5 bg-sp-line" role="separator" />
+            <button
+              type="button"
+              data-testid="camera-dock-terrain"
+              title={t("panels.map.terrain3d")}
+              aria-label={t("panels.map.terrain3d")}
+              aria-pressed={terrainEnabled}
+              onClick={() => setTerrainEnabled((value) => !value)}
+              className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-full transition-colors cursor-pointer",
+                terrainEnabled ? "bg-sp-selected text-sp-text" : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text",
+              )}
+            >
+              <Mountain className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {declutter && (
         <div
           ref={attributionRef}
@@ -5325,13 +5570,13 @@ function WorkbenchMapComponent({
               title={attributionCreditsText}
             >
               <a
-                href="https://leafletjs.com"
+                href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="shrink-0 text-sp-text hover:underline cursor-pointer"
                 onClick={(e) => e.stopPropagation()}
               >
-                Leaflet
+                {globeMode ? "MapLibre" : "Leaflet"}
               </a>
               {attributionLayerCredits.length > 0 && (
                 <span className="min-w-0 truncate"> · {attributionLayerCredits.join(" · ")}</span>
@@ -5388,18 +5633,18 @@ function WorkbenchMapComponent({
           ref={layerPanelRef}
           data-testid="map-layers-popover"
           className={cn(
-            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
+            "sp-popover-blur-in pointer-events-auto absolute z-[790] flex max-h-[calc(100%-64px)] flex-col overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface p-2.5 text-sp-text shadow-modal",
             chrome === "panel" && !declutter
               ? isShortHeight
-                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-4.25rem)] origin-top-right"
-                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-9rem)] origin-top-right"
+                ? "right-16 top-14 w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7rem)] origin-top-right"
+                : "right-3 top-[8.25rem] w-[min(290px,calc(100%-1.5rem))] max-h-[calc(100%-11.75rem)] origin-top-right"
               : declutter
                 ? cn("left-14 origin-top-left", declutterLayersWidthClass, declutterPopoverTopClass, declutterPopoverMaxHClass)
-                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-5rem)] origin-top-left",
+                : "left-16 top-[4.25rem] w-[min(290px,calc(100%-4.75rem))] max-h-[calc(100%-7.75rem)] origin-top-left",
           )}
           style={
             wrappedDockTopPx !== null
-              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 12}px)` }
+              ? { zIndex: 790, top: `${wrappedDockTopPx}px`, maxHeight: `calc(100% - ${wrappedDockTopPx + 56}px)` }
               : { zIndex: 790 }
           }
           onPointerDown={(event) => event.stopPropagation()}
@@ -5417,6 +5662,26 @@ function WorkbenchMapComponent({
             {t("panels.map.mapLayers")}
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto pr-0.5">
+          {globeMode && (
+            <div className="mb-2 flex items-center justify-between gap-3 border-b border-sp-line px-1.5 pb-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sp-text">
+                <Mountain className="h-3.5 w-3.5 text-sp-text-secondary" />
+                {t("panels.map.terrain3d")}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={terrainEnabled}
+                aria-label={t("panels.map.terrain3d")}
+                data-testid="toggle-3d-terrain"
+                data-state={terrainEnabled ? "checked" : "unchecked"}
+                onClick={() => setTerrainEnabled((value) => !value)}
+                className="eo-settings-switch shrink-0 cursor-pointer"
+              >
+                <span className="eo-settings-switch-thumb" />
+              </button>
+            </div>
+          )}
           <div className="px-1.5 pb-1 text-xs font-semibold text-sp-text-muted"><span>{t("panels.map.basemap")}</span></div>
           <div className="space-y-1">
             {MAP_PROVIDERS.map((provider) => {
@@ -5491,7 +5756,7 @@ function WorkbenchMapComponent({
               const preferenceKey = ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role];
               const preferred = annotationPreference[preferenceKey];
               const effective = effectiveAnnotations[preferenceKey];
-              const lockedByLabels = layer.containsLabels;
+              const lockedByLabels = effectiveLayerKey === "googleHybrid";
               const locked = !hasTiandituToken || lockedByLabels;
               const description = !hasTiandituToken
                 ? t("panels.map.tokenRequired")

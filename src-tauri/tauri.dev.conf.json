@@ -55,13 +55,16 @@
           "https://t7.tianditu.gov.cn",
           "https://tiles.maps.eox.at",
           "https://gibs.earthdata.nasa.gov",
-          "https://earth.eostage.org"
+          "https://earth.eostage.org",
+          "https://s3.amazonaws.com"
         ],
+        "worker-src": ["'self'", "blob:"],
         "font-src": ["'self'", "data:"],
         "connect-src": [
           "'self'",
           "ipc:",
           "http://ipc.localhost",
+          "https://s3.amazonaws.com",
           "http://127.0.0.1:5173",
           "ws://127.0.0.1:5173"
         ],

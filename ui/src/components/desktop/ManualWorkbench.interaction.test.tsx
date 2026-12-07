@@ -1551,4 +1551,3 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   assert.ok(singleGroupView.queryByTestId("toggle-all-stack-groups-btn") === null);
   singleGroupView.unmount();
 });
-

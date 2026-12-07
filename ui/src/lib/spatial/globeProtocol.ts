@@ -1,0 +1,160 @@
+import type { SkySpecification, StyleSpecification } from "maplibre-gl";
+import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
+import { PLACE_NAME_LABELS_ATTRIBUTION, placeNameLabelTiles, placeNameLabelsEnabled } from "../mapPlaceLabels.ts";
+
+export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
+export const TERRAIN_SOURCE_ID = "globe-terrain";
+export const TERRAIN_TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
+export const TERRAIN_ATTRIBUTION = "AWS Terrain Tiles";
+export const GLOBE_SKY: SkySpecification = {
+  "sky-color": "#050b18",
+  "horizon-color": "#254b70",
+  "fog-color": "#0b1324",
+  "sky-horizon-blend": 0.5,
+  "horizon-fog-blend": 0.6,
+  "fog-ground-blend": 0.25,
+  "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 7, 0],
+};
+
+/** Scientific overlays are WGS84. Never put a shifted GCJ-02 raster under them. */
+export function isGlobeSafeBasemap(key: string): key is MapProviderKey {
+  return mapProvider(key as MapProviderKey).key === (key as MapProviderKey)
+    && mapProvider(key as MapProviderKey).crs === "EPSG:3857";
+}
+
+export function resolveGlobeBasemap(key: string): MapProviderKey {
+  return isGlobeSafeBasemap(key) ? key : GLOBE_SAFE_BASEMAP_FALLBACK;
+}
+
+export function buildGlobeMapStyle(opts: {
+  basemapKey: string;
+  tiandituToken?: string | null;
+  placeLabelsEnabled?: boolean;
+}): StyleSpecification {
+  const key = resolveGlobeBasemap(opts.basemapKey);
+  const provider = mapProvider(key);
+  const layer = mapTileLayer(key, opts.tiandituToken);
+  const template = layer.url.replaceAll("{r}", "{ratio}");
+  const tiles = layer.subdomains.length
+    ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
+    : [template];
+  return {
+    version: 8,
+    projection: { type: "globe" },
+    sources: {
+      basemap: {
+        type: "raster",
+        tiles,
+        tileSize: 256,
+        maxzoom: provider.max_zoom ?? 18,
+        attribution: provider.attribution,
+      },
+      "place-labels": {
+        type: "raster",
+        tiles: placeNameLabelTiles(opts.tiandituToken),
+        tileSize: 256,
+        maxzoom: 18,
+        attribution: PLACE_NAME_LABELS_ATTRIBUTION,
+      },
+      [TERRAIN_SOURCE_ID]: {
+        type: "raster-dem",
+        tiles: [TERRAIN_TILE_URL],
+        tileSize: 256,
+        maxzoom: 12,
+        encoding: "terrarium",
+        attribution: TERRAIN_ATTRIBUTION,
+      },
+    },
+    layers: [
+      { id: "background", type: "background", paint: { "background-color": "#0b1324" } },
+      {
+        id: "globe-basemap",
+        type: "raster",
+        source: "basemap",
+        paint: { "raster-fade-duration": 0, "raster-opacity": 1, "raster-resampling": "linear" },
+      },
+      {
+        id: "globe-hillshade",
+        type: "hillshade",
+        source: TERRAIN_SOURCE_ID,
+        layout: { visibility: "none" },
+        paint: {
+          "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 6, 0.22, 11, 0.16, 13, 0],
+          "hillshade-shadow-color": "#0f172a",
+          "hillshade-highlight-color": "#ffffff",
+        },
+      },
+      {
+        id: "globe-place-labels",
+        type: "raster",
+        source: "place-labels",
+        layout: { visibility: placeNameLabelsEnabled(key) && opts.placeLabelsEnabled !== false ? "visible" : "none" },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
+      },
+    ],
+    sky: GLOBE_SKY,
+  };
+}
+
+export type GlobeRayCamera = {
+  projection: "vertical-perspective";
+  cameraPosition: ArrayLike<number>;
+  inverseModelViewProjectionMatrix: ArrayLike<number>;
+  width: number;
+  height: number;
+};
+
+type ProjectedCamera = GlobeRayCamera | {
+  projection: "mercator" | "globe";
+  globeness?: number;
+  verticalPerspective?: GlobeRayCamera;
+};
+
+export type GlobePointer = readonly [number, number] | { x: number; y: number };
+
+/**
+ * MapLibre reports the horizon for pointer positions outside a globe. Intersect
+ * the actual camera ray with the unit sphere first; only then unproject to WGS84.
+ */
+export function globePointerLonLat(
+  camera: ProjectedCamera | null | undefined,
+  point: GlobePointer,
+): [number, number] | null {
+  if (!camera) return null;
+  if (camera.projection === "mercator" || (camera.projection === "globe" && (camera.globeness ?? 0) <= 0)) {
+    return null; // Mercator conversion belongs to the map API, not the globe ray helper.
+  }
+  const rayCamera: GlobeRayCamera | undefined = camera.projection === "vertical-perspective" ? camera : camera.verticalPerspective;
+  if (!rayCamera) return null;
+  const { width, height, cameraPosition: origin, inverseModelViewProjectionMatrix: m } = rayCamera;
+  if (![width, height].every(Number.isFinite) || width <= 0 || height <= 0 || m.length < 16) return null;
+  const x = "x" in point ? point.x : point[0];
+  const y = "x" in point ? point.y : point[1];
+  if (![x, y].every(Number.isFinite)) return null;
+  const cx = (x / width) * 2 - 1;
+  const cy = 1 - (y / height) * 2;
+  const unproject = (offset: number) => (
+    m[offset] * cx + m[offset + 4] * cy + m[offset + 8] + m[offset + 12]
+  ) / (m[3] * cx + m[7] * cy + m[11] + m[15]);
+  const tx = unproject(0);
+  const ty = unproject(1);
+  const tz = unproject(2);
+  const length = Math.hypot(tx - origin[0], ty - origin[1], tz - origin[2]);
+  if (!Number.isFinite(length) || length === 0) return null;
+  const dx = (tx - origin[0]) / length;
+  const dy = (ty - origin[1]) / length;
+  const dz = (tz - origin[2]) / length;
+  const b = origin[0] * dx + origin[1] * dy + origin[2] * dz;
+  const c = origin[0] ** 2 + origin[1] ** 2 + origin[2] ** 2 - 1;
+  const discriminant = b * b - c;
+  if (discriminant < 0) return null;
+  const distance = -b - Math.sqrt(discriminant);
+  if (distance < 0) return null;
+  const hx = origin[0] + distance * dx;
+  const hy = origin[1] + distance * dy;
+  const hz = origin[2] + distance * dz;
+  const horizontal = Math.hypot(hx, hz);
+  const lon = Math.atan2(hx, hz) * 180 / Math.PI;
+  const lat = Math.atan2(hy, horizontal) * 180 / Math.PI;
+  return Number.isFinite(lon) && Number.isFinite(lat) ? [lon, lat] : null;
+}
