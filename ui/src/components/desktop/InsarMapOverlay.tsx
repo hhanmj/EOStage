@@ -323,7 +323,7 @@ export function InsarMapHudAndInspector({
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-semibold uppercase tracking-wide text-sp-accent shrink-0">
+              <span className="text-xs font-semibold uppercase tracking-wide text-sp-accent shrink-0">
                 {t("panels.hyp3.mapLayerHeading")}
               </span>
               <span className="font-semibold text-sp-text truncate" title={layer.title}>
@@ -331,7 +331,7 @@ export function InsarMapHudAndInspector({
               </span>
             </div>
             {!cardCollapsed && (
-              <div className="flex flex-wrap items-center gap-1 mt-1 text-[11px] text-sp-text-secondary">
+              <div className="flex flex-wrap items-center gap-1 mt-1 text-xs text-sp-text-secondary">
                 <span className="rounded-sp-sm border border-sp-line bg-sp-card px-1.5 py-0.5">
                   {sourceDisplayLabel(prov.sourceKind, t)}
                 </span>
@@ -419,7 +419,7 @@ export function InsarMapHudAndInspector({
             {layer.alignmentError && (
               <div
                 data-testid="insar-map-alignment-badge"
-                className="text-[11px] font-mono tabular-nums text-sp-text-secondary"
+                className="text-xs font-mono tabular-nums text-sp-text-secondary"
               >
                 {t("panels.hyp3.mapAlignmentBadge", {
                   src: srcCrsLabel,
@@ -433,7 +433,7 @@ export function InsarMapHudAndInspector({
             {providerCrs === "GCJ-02" && (
               <div
                 data-testid="insar-map-gcj-notice"
-                className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1 text-[11px] text-sp-warning-text leading-snug"
+                className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text leading-snug"
               >
                 {t("panels.hyp3.mapGcjNotice")}
               </div>
@@ -441,7 +441,7 @@ export function InsarMapHudAndInspector({
 
             {/* Opacity Slider */}
             <div className="flex items-center gap-2">
-              <span className="text-[11px] text-sp-text-secondary shrink-0">
+              <span className="text-xs text-sp-text-secondary shrink-0">
                 {t("panels.hyp3.mapOpacityLabel")}
               </span>
               <input
@@ -454,7 +454,7 @@ export function InsarMapHudAndInspector({
                 aria-label={t("panels.hyp3.mapOpacityLabel")}
                 className="flex-1 h-1.5 accent-sp-accent cursor-pointer"
               />
-              <span className="w-9 text-right font-mono tabular-nums text-[11px] text-sp-text">
+              <span className="w-9 text-right font-mono tabular-nums text-xs text-sp-text">
                 {Math.round(layer.opacity * 100)}%
               </span>
             </div>
@@ -465,7 +465,7 @@ export function InsarMapHudAndInspector({
                 className="h-2 w-full rounded-sp-sm border border-sp-line"
                 style={{ background: RDBU_R_LEGEND_GRADIENT }}
               />
-              <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-sp-text-muted">
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums text-sp-text-muted">
                 <span>-{p98.toFixed(1)}</span>
                 <span>0 {layer.unit}</span>
                 <span>+{p98.toFixed(1)}</span>
@@ -488,7 +488,7 @@ export function InsarMapHudAndInspector({
                   onClick={() =>
                     onChangeInspectMode?.(inspectMode === "query" ? "off" : "query")
                   }
-                  className="eo-segmented-pill flex-1 text-[11px] whitespace-nowrap"
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
                 >
                   {t("panels.hyp3.mapInspectQueryBtn")}
                 </button>
@@ -503,7 +503,7 @@ export function InsarMapHudAndInspector({
                       inspectMode === "pick_reference" ? "query" : "pick_reference",
                     )
                   }
-                  className="eo-segmented-pill flex-1 text-[11px] whitespace-nowrap"
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
                 >
                   {t("panels.hyp3.mapPickRefBtn")}
                 </button>
@@ -514,7 +514,7 @@ export function InsarMapHudAndInspector({
                   data-active={inspectMode === "off"}
                   data-testid="insar-map-inspect-off-btn"
                   onClick={() => onChangeInspectMode?.("off")}
-                  className="eo-segmented-pill flex-1 text-[11px] whitespace-nowrap"
+                  className="eo-segmented-pill flex-1 text-xs whitespace-nowrap"
                 >
                   {t("panels.hyp3.mapInspectIdleBtn")}
                 </button>
@@ -522,7 +522,7 @@ export function InsarMapHudAndInspector({
             </div>
 
             {inspectMode !== "off" && (
-              <div className="text-[11px] text-sp-text-muted leading-snug">
+              <div className="text-xs text-sp-text-muted leading-snug">
                 {inspectMode === "pick_reference"
                   ? t("panels.hyp3.mapInspectHintPickRef")
                   : t("panels.hyp3.mapInspectHintQuery")}
@@ -558,7 +558,7 @@ export function InsarMapHudAndInspector({
                     data-active={fitModel === "linear"}
                     data-testid="insar-map-fit-linear-btn"
                     onClick={() => onChangeFitModel?.("linear")}
-                    className="eo-segmented-pill text-[11px] px-2 py-0.5 whitespace-nowrap"
+                    className="eo-segmented-pill text-xs px-2 py-0.5 whitespace-nowrap"
                   >
                     {t("panels.hyp3.inversionFitLinear")}
                   </button>
@@ -569,7 +569,7 @@ export function InsarMapHudAndInspector({
                     data-active={fitModel === "linear_seasonal"}
                     data-testid="insar-map-fit-seasonal-btn"
                     onClick={() => onChangeFitModel?.("linear_seasonal")}
-                    className="eo-segmented-pill text-[11px] px-2 py-0.5 whitespace-nowrap"
+                    className="eo-segmented-pill text-xs px-2 py-0.5 whitespace-nowrap"
                   >
                     {t("panels.hyp3.inversionFitSeasonal")}
                   </button>
@@ -636,7 +636,7 @@ export function InsarMapHudAndInspector({
               {pixelData.compare_reference_applied && (
                 <div
                   data-testid="insar-map-compare-ref-badge"
-                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-[11px] text-sp-text-secondary"
+                  className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 text-xs text-sp-text-secondary"
                 >
                   <span>{t("panels.hyp3.mapCompareRefBadge")}</span>
                   {onResetReference && (
@@ -655,7 +655,7 @@ export function InsarMapHudAndInspector({
 
               <div className="grid grid-cols-2 gap-1.5 tabular-nums">
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-[11px] text-sp-text-muted">LOS Velocity</div>
+                  <div className="text-xs text-sp-text-muted">LOS Velocity</div>
                   <div
                     data-testid="insar-map-pixel-velocity"
                     className="font-mono font-semibold text-sp-text"
@@ -669,7 +669,7 @@ export function InsarMapHudAndInspector({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-[11px] text-sp-text-muted">Lat / Lon · Pixel</div>
+                  <div className="text-xs text-sp-text-muted">Lat / Lon · Pixel</div>
                   <div className="font-mono font-semibold text-sp-text truncate">
                     {pixelData.lat != null && pixelData.lon != null
                       ? `${pixelData.lat.toFixed(4)}, ${pixelData.lon.toFixed(4)}`
@@ -677,14 +677,14 @@ export function InsarMapHudAndInspector({
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-[11px] text-sp-text-muted">Temp. Coh · RMS</div>
+                  <div className="text-xs text-sp-text-muted">Temp. Coh · RMS</div>
                   <div className="font-mono font-semibold text-sp-text">
                     {formatInsarMetricNumber(pixelData.temporal_coherence, 3)} ·{" "}
                     {formatInsarMetricNumber(pixelData.fit_rms_mm, 2)} mm
                   </div>
                 </div>
                 <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1.5">
-                  <div className="text-[11px] text-sp-text-muted">
+                  <div className="text-xs text-sp-text-muted">
                     {t("panels.hyp3.mapDemHeightLabel")} · row/col
                   </div>
                   <div className="font-mono font-semibold text-sp-text">

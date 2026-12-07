@@ -141,6 +141,7 @@ export function FloatingAgentDialog({
   const sessionIdRef = useRef<string | null>(null);
   sessionIdRef.current = sessionId;
   const channelProbeGenRef = useRef(0);
+  const channelReadyRef = useRef<boolean | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cursorRef = useRef<number>(0);
   const rawEventsRef = useRef<AgentStreamEvent[]>([]);
@@ -272,17 +273,23 @@ export function FloatingAgentDialog({
 
   const probeChannels = useCallback(async () => {
     const probeGen = (channelProbeGenRef.current += 1);
+    channelReadyRef.current = null;
+    setChannelReady(null);
+    setCheckingChannels(true);
+    setActiveChannelLabel(null);
+    setActiveModelIsFree(false);
     const bridge = resolveBridge();
     if (!bridge) {
       if (mountedRef.current && probeGen === channelProbeGenRef.current) {
+        channelReadyRef.current = false;
         setChannelReady(false);
         setChannelReason(t("panels.hyp3.floatingAgentNoModelTitle"));
         setActiveChannelLabel(null);
         setActiveModelIsFree(false);
+        setCheckingChannels(false);
       }
       return;
     }
-    setCheckingChannels(true);
     try {
       const [views, remoteDisabled] = await Promise.all([
         bridge.channelsGet(),
@@ -316,6 +323,7 @@ export function FloatingAgentDialog({
         models: group.models,
       }));
       const readiness = channelReadinessFromViews(enabledViews);
+      channelReadyRef.current = readiness.ready;
       setChannelReady(readiness.ready);
       setChannelReason(readiness.reason_zh || "");
       const meta = resolveActiveModelMeta(enabledViews, null);
@@ -323,6 +331,7 @@ export function FloatingAgentDialog({
       setActiveModelIsFree(Boolean(meta.isFree));
     } catch (err) {
       if (!mountedRef.current || probeGen !== channelProbeGenRef.current) return;
+      channelReadyRef.current = false;
       setChannelReady(false);
       setChannelReason(getReadableError(err));
       setActiveChannelLabel(null);
@@ -624,7 +633,7 @@ export function FloatingAgentDialog({
   const handleSendText = useCallback(
     async (rawInput: string) => {
       const trimmed = rawInput.trim();
-      if (!trimmed || sending || channelReady !== true) return;
+      if (!trimmed || sending || channelReadyRef.current !== true || channelReady !== true) return;
 
       const bridge = resolveBridge();
       if (!bridge) return;
@@ -819,11 +828,11 @@ export function FloatingAgentDialog({
               data-testid="floating-agent-model-pill"
               className={cn(
                 "inline-flex min-w-0 items-center gap-1 overflow-hidden rounded-full bg-sp-surface-muted px-2 py-0.5 font-mono text-xs text-sp-text-secondary",
-                expanded ? "max-w-none shrink-0" : "max-w-[160px]",
+                expanded ? "max-w-[220px]" : "max-w-[160px]",
               )}
               title={activeChannelLabel}
             >
-              <span className={expanded ? "shrink-0" : "truncate"}>{activeChannelLabel}</span>
+              <span className="truncate">{activeChannelLabel}</span>
               {activeModelIsFree && (
                 <span
                   data-testid="floating-agent-free-badge"
@@ -836,7 +845,7 @@ export function FloatingAgentDialog({
           )}
         </div>
 
-        <div className="flex items-center gap-0.5 shrink-0">
+        <div data-testid="floating-agent-header-actions" className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             data-testid="floating-agent-new-btn"

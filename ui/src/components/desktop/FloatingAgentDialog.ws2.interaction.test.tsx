@@ -130,7 +130,7 @@ test("compact header only truncates the model pill and expanded header keeps bot
     assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("min-w-0"));
     fireEvent.click(view.getByTestId("floating-agent-expand-btn"));
     assert.ok(view.getByTestId("floating-agent-dialog").className.includes("w-[520px]"));
-    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("max-w-none"));
+    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("max-w-[220px]"));
   } finally {
     view.unmount();
     cleanup();
@@ -139,12 +139,14 @@ test("compact header only truncates the model pill and expanded header keeps bot
 
 test("ResizeObserver hides jump button after expansion removes overflow", async () => {
   let resizeCallback: ResizeObserverCallback | null = null;
+  const observers: MockResizeObserver[] = [];
   const originalResizeObserver = globalThis.ResizeObserver;
   class MockResizeObserver {
-    constructor(cb: ResizeObserverCallback) { resizeCallback = cb; }
+    disconnectCalls = 0;
+    constructor(cb: ResizeObserverCallback) { resizeCallback = cb; observers.push(this); }
     observe() {}
     unobserve() {}
-    disconnect() {}
+    disconnect() { this.disconnectCalls += 1; }
   }
   globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
   const bridge = makeBridge({
@@ -167,6 +169,9 @@ test("ResizeObserver hides jump button after expansion removes overflow", async 
     Object.defineProperty(canvas, "scrollHeight", { configurable: true, value: 400 });
     await act(async () => { resizeCallback?.([], {} as ResizeObserver); });
     assert.equal(view.queryByTestId("floating-agent-scroll-bottom-btn"), null);
+    view.unmount();
+    assert.ok(observers.length > 0);
+    assert.ok(observers.every((observer) => observer.disconnectCalls >= 1), "every observer disconnects on rerender or unmount");
   } finally {
     view.unmount();
     cleanup();
