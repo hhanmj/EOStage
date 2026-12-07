@@ -11689,6 +11689,17 @@ where
                             obj.insert(k.clone(), v.clone());
                         }
                     }
+                    // HyP3 deployment is an execution input, not merely a
+                    // display annotation: freeze it in the persisted step as
+                    // well as the digest/card so later preference changes
+                    // cannot retarget an approved paid write.
+                    if matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+                        if let Some(obj) = input.as_object_mut() {
+                            for (k, v) in ann {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
                 }
                 step_host_annotations = host_annotations;
                 let sha = executor::extension_input_sha256(&host_ext_input)

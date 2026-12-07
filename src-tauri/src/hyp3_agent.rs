@@ -40,6 +40,8 @@ pub struct PlanJobsArgs {
 pub struct SubmitJobsArgs {
     pub jobs: Vec<Hyp3NewJobRequest>,
     pub confirm_credit_spend: bool,
+    #[serde(default)]
+    pub deployment: Option<Hyp3Deployment>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +66,8 @@ pub struct ListJobsArgs {
 pub struct DownloadJobArgs {
     pub job_id: String,
     pub filename: String,
+    #[serde(default)]
+    pub deployment: Option<Hyp3Deployment>,
 }
 
 fn invalid(message: impl std::fmt::Display) -> Value {
@@ -188,9 +192,9 @@ pub fn extension_tools() -> Vec<ToolDescription> {
     vec![
         ToolDescription { name: "hyp3_account_status".into(), description: "读取 HyP3 账号状态与处理额度，不创建或修改任务".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{}})).expect("static tool schema") },
         ToolDescription { name: "hyp3_plan_jobs".into(), description: "离线校验并估算 1..=50 个 HyP3 作业的额度，不提交、不扣费".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"jobs":{"type":"array","minItems":1,"maxItems":50,"items":{"$ref":"#/$defs/job"}},"validate_remote":{"type":"boolean","default":false,"description":"是否联网调用 HyP3 校验；默认 false，完全离线"}},"required":["jobs"],"$defs":{"rtc":{"type":"object","additionalProperties":false,"properties":{"granules":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"string"}},"resolution":{"type":"number","enum":[30,20,10]},"dem_name":{"type":"string"},"radiometry":{"type":"string"},"scale":{"type":"string"},"speckle_filter":{"type":"boolean"},"dem_matching":{"type":"boolean"},"include_dem":{"type":"boolean"},"include_inc_map":{"type":"boolean"},"include_scattering_area":{"type":"boolean"},"include_rgb":{"type":"boolean"}},"required":["granules"]},"gamma":{"type":"object","additionalProperties":false,"properties":{"granules":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}},"looks":{"type":"string"},"phase_filter_parameter":{"type":"number"},"include_dem":{"type":"boolean"},"include_inc_map":{"type":"boolean"},"include_look_vectors":{"type":"boolean"},"include_los_displacement":{"type":"boolean"},"include_displacement_maps":{"type":"boolean"},"include_wrapped_phase":{"type":"boolean"},"apply_water_mask":{"type":"boolean"}},"required":["granules"]},"burst":{"type":"object","additionalProperties":false,"properties":{"granules":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}},"looks":{"type":"string"},"apply_water_mask":{"type":"boolean"}},"required":["granules"]},"multi":{"type":"object","additionalProperties":false,"properties":{"reference":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string"}},"secondary":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string"}},"looks":{"type":"string"},"apply_water_mask":{"type":"boolean"}},"required":["reference","secondary"]},"job":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"job_type":{"const":"RTC_GAMMA"},"name":{"type":"string"},"job_parameters":{"$ref":"#/$defs/rtc"}},"required":["job_type","job_parameters"]},{"type":"object","additionalProperties":false,"properties":{"job_type":{"const":"INSAR_GAMMA"},"name":{"type":"string"},"job_parameters":{"$ref":"#/$defs/gamma"}},"required":["job_type","job_parameters"]},{"type":"object","additionalProperties":false,"properties":{"job_type":{"const":"INSAR_ISCE_BURST"},"name":{"type":"string"},"job_parameters":{"$ref":"#/$defs/burst"}},"required":["job_type","job_parameters"]},{"type":"object","additionalProperties":false,"properties":{"job_type":{"const":"INSAR_ISCE_MULTI_BURST"},"name":{"type":"string"},"job_parameters":{"$ref":"#/$defs/multi"}},"required":["job_type","job_parameters"]}]}}})).expect("static tool schema") },
-        ToolDescription { name: "hyp3_submit_jobs".into(), description: "提交 1..=50 个已审批的 HyP3 付费作业；必须确认花费，结果包含真实对账与本地持久化状态".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"jobs":{"type":"array","minItems":1,"maxItems":50,"items":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"job_type":{"enum":["RTC_GAMMA","INSAR_GAMMA","INSAR_ISCE_BURST","INSAR_ISCE_MULTI_BURST"]},"name":{"type":"string"},"job_parameters":{"type":"object"}},"required":["job_type","job_parameters"]}]}},"confirm_credit_spend":{"const":true}},"required":["jobs","confirm_credit_spend"]})).expect("static tool schema") },
+        ToolDescription { name: "hyp3_submit_jobs".into(), description: "提交 1..=50 个已审批的 HyP3 付费作业；必须确认花费，结果包含真实对账与本地持久化状态".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"deployment":{"type":"string","enum":["basic","plus"],"description":"可选；省略时宿主冻结当前偏好，批准后不再改变"},"jobs":{"type":"array","minItems":1,"maxItems":50,"items":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"job_type":{"enum":["RTC_GAMMA","INSAR_GAMMA","INSAR_ISCE_BURST","INSAR_ISCE_MULTI_BURST"]},"name":{"type":"string"},"job_parameters":{"type":"object"}},"required":["job_type","job_parameters"]}]}},"confirm_credit_spend":{"const":true}},"required":["jobs","confirm_credit_spend"]})).expect("static tool schema") },
         ToolDescription { name: "hyp3_list_jobs".into(), description: "只读查询云端 HyP3 作业状态，不触发对账写入或自动下载".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"status_code":{"type":"string","enum":["PENDING","RUNNING","SUCCEEDED","FAILED"]},"name":{"type":"string","maxLength":512},"job_type":{"type":"string","enum":["RTC_GAMMA","INSAR_GAMMA","INSAR_ISCE_BURST","INSAR_ISCE_MULTI_BURST"]},"start":{"type":"string","maxLength":64},"end":{"type":"string","maxLength":64},"limit":{"type":"integer","minimum":1,"maximum":50}}})).expect("static tool schema") },
-        ToolDescription { name: "hyp3_download_job".into(), description: "下载已同步且成功的 HyP3 产物到用户偏好目录；不接收自定义路径".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"job_id":{"type":"string","pattern":"^[A-Za-z0-9_.-]+$","maxLength":512},"filename":{"type":"string","pattern":"^[A-Za-z0-9_.-]+$","maxLength":512}},"required":["job_id","filename"]})).expect("static tool schema") },
+        ToolDescription { name: "hyp3_download_job".into(), description: "下载已同步且成功的 HyP3 产物到用户偏好目录；不接收自定义路径".into(), parameters: serde_json::from_value(json!({"type":"object","additionalProperties":false,"properties":{"deployment":{"type":"string","enum":["basic","plus"],"description":"可选；省略时宿主冻结当前偏好，批准后不再改变"},"job_id":{"type":"string","pattern":"^[A-Za-z0-9_.-]+$","maxLength":512},"filename":{"type":"string","pattern":"^[A-Za-z0-9_.-]+$","maxLength":512}},"required":["job_id","filename"]})).expect("static tool schema") },
     ]
 }
 
@@ -287,7 +291,11 @@ fn offload<T: Send + 'static>(
     };
     match received {
         Ok(Ok(result)) => Ok(result),
-        Ok(Err(err)) => Err(tool_error(tool_id, &err.context.unwrap_or(err.message_key))),
+        Ok(Err(err)) => Err(tool_error_with_code(
+            tool_id,
+            &err.code,
+            &err.context.unwrap_or(err.message_key),
+        )),
         Err("timeout") => Err(tool_error(
             tool_id,
             "operation timed out; no retry was performed",
@@ -297,7 +305,11 @@ fn offload<T: Send + 'static>(
 }
 
 fn tool_error(tool_id: &str, message: &str) -> Value {
-    sanitize(&json!({"ok":false,"tool_id":tool_id,"code":"HYP3_AGENT_ERROR","error":message}))
+    tool_error_with_code(tool_id, "HYP3_AGENT_ERROR", message)
+}
+
+fn tool_error_with_code(tool_id: &str, code: &str, message: &str) -> Value {
+    sanitize(&json!({"ok":false,"tool_id":tool_id,"code":code,"error":message}))
 }
 
 pub fn sanitize(value: &Value) -> Value {
@@ -379,6 +391,54 @@ fn deployment(data_dir: &Path, runtime: &Hyp3RuntimeState) -> Result<Hyp3Deploym
         .map(|state| state.prefs.deployment)
 }
 
+/// Resolve the deployment once while building the plan. The returned host
+/// annotation is frozen into the approved step and reused at execution.
+pub fn resolve_plan_deployment(
+    tool_id: &str,
+    input: &Value,
+    data_dir: &Path,
+    runtime: &Hyp3RuntimeState,
+) -> Result<Hyp3Deployment, ShellError> {
+    if let Some(error) = validate_input(tool_id, input) {
+        return Err(ShellError::application_service_with_context(
+            "TOOL_ARGS_INVALID",
+            error
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid arguments")
+                .to_owned(),
+        ));
+    }
+    if let Some(value) = input.get("deployment") {
+        return serde_json::from_value::<Hyp3Deployment>(value.clone()).map_err(|error| {
+            ShellError::application_service_with_context("TOOL_ARGS_INVALID", error.to_string())
+        });
+    }
+    deployment(data_dir, runtime)
+}
+
+pub fn validate_execution_input(tool_id: &str, input: &Value) -> Option<Value> {
+    if !matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+        return validate_input(tool_id, input);
+    }
+    if let Some(error) = validate_input(tool_id, input) {
+        return Some(error);
+    }
+    let deployment = match tool_id {
+        "hyp3_submit_jobs" => {
+            parse_args::<SubmitJobsArgs>(tool_id, input).map(|args| args.deployment)
+        }
+        _ => parse_args::<DownloadJobArgs>(tool_id, input).map(|args| args.deployment),
+    };
+    match deployment {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(invalid(
+            "approved write execution requires an explicit frozen deployment",
+        )),
+        Err(error) => Some(error),
+    }
+}
+
 /// Encode immutable approval details inside the existing snapshot product
 /// field, preserving v3 old-reader compatibility (no unknown JSON fields).
 pub fn plan_snapshot(
@@ -405,7 +465,7 @@ pub fn plan_snapshot(
         object.remove("event_id");
         object.remove("_eostage_approval_plan_id");
     }
-    let deployment = runtime.get_state(data_dir)?.prefs.deployment;
+    let deployment = resolve_plan_deployment(tool_id, &input, data_dir, runtime)?;
     let mut details = json!({
         "version": 1,
         "operation": tool_id,
@@ -501,7 +561,7 @@ pub fn execute(
     proxy_policy: insar_core::ProxyPolicy,
     recorder: Option<crate::hyp3::ExternalTaskRecorder>,
 ) -> Value {
-    if let Some(denied) = validate_input(tool_id, input) {
+    if let Some(denied) = validate_execution_input(tool_id, input) {
         return denied;
     }
     let mut input = input.clone();
@@ -567,8 +627,8 @@ pub fn execute(
                 let dir = data_dir.to_path_buf();
                 let rt = runtime.clone();
                 move || {
-                    deployment(&dir, &rt)
-                        .and_then(|d| rt.submit_jobs(&dir, d, &args.jobs, proxy_policy))
+                    let d = args.deployment.expect("validated frozen deployment");
+                    rt.submit_jobs(&dir, d, &args.jobs, proxy_policy)
                         .map(|v| submission_payload(&v))
                 }
             })
@@ -602,7 +662,7 @@ pub fn execute(
                 let dir = data_dir.to_path_buf();
                 let rt = runtime.clone();
                 move || {
-                    let d = deployment(&dir, &rt)?;
+                    let d = args.deployment.expect("validated frozen deployment");
                     let started = rt.start_file_download(
                         &dir,
                         d,
@@ -685,6 +745,306 @@ mod tests {
     use super::*;
 
     #[test]
+    fn real_host_hyp3_pending_approval_freezes_deployment_across_pref_switch() {
+        use crate::agent::DesktopGeeAgentService;
+        use insar_agent::session::HostError;
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use insar_application_service::AgentApplication;
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+
+        struct ScriptedModel {
+            turns: Arc<Mutex<VecDeque<Completion>>>,
+            schemas: Arc<Mutex<Vec<Value>>>,
+        }
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                if let Some(plan) = tools.iter().find(|tool| tool.name == "propose_plan") {
+                    self.schemas.lock().unwrap().push(plan.parameters.clone());
+                }
+                let next = self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Completion {
+                        text: r#"{"text":"done","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _: &[Message],
+                _: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>, Arc<Mutex<Vec<Value>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel {
+                        turns: self.0.clone(),
+                        schemas: self.1.clone(),
+                    }),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "hyp3-real-host-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        service.startup().unwrap();
+        let app = AgentApplication(Arc::new(service));
+        let runtime = crate::hyp3::Hyp3RuntimeState::new();
+        runtime
+            .save_prefs(
+                &root,
+                crate::hyp3::Hyp3Prefs {
+                    deployment: insar_provider::hyp3::Hyp3Deployment::Basic,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let runtime_for_switch = runtime.clone();
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: Some(runtime),
+        };
+        let turns = Arc::new(Mutex::new(VecDeque::new()));
+        let schemas = Arc::new(Mutex::new(Vec::new()));
+        let host = AgentHost::open(
+            root.clone(),
+            svc,
+            ScriptedSource(turns.clone(), schemas.clone()),
+        )
+        .unwrap();
+        let valid_job = json!({"job_type":"RTC_GAMMA","job_parameters":{"granules":["S1A_IW_GRDH_1SDV_20210214T154837_20210214T154901_036588_044C54_032E-GRD_HD"]}});
+        for (tool_id, tool_input) in [
+            (
+                "hyp3_submit_jobs",
+                json!({"jobs":[valid_job],"confirm_credit_spend":true}),
+            ),
+            (
+                "hyp3_download_job",
+                json!({"job_id":"cloud-job","filename":"product.zip"}),
+            ),
+        ] {
+            runtime_for_switch
+                .save_prefs(
+                    &root,
+                    crate::hyp3::Hyp3Prefs {
+                        deployment: insar_provider::hyp3::Hyp3Deployment::Basic,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if tool_id == "hyp3_download_job" {
+                let store = json!({
+                    "schema_version": 1,
+                    "jobs": [{
+                        "deployment": "basic",
+                        "last_synced_at": "2026-12-01T00:00:00Z",
+                        "local_project_name": null,
+                        "local_downloads": {},
+                        "job": {
+                            "job_id": "cloud-job",
+                            "job_type": "INSAR_ISCE_BURST",
+                            "status_code": "SUCCEEDED",
+                            "request_time": "2026-12-01T00:00:00Z",
+                            "expiration_time": "2099-01-01T00:00:00Z",
+                            "files": [{"filename":"product.zip","size":null,"url":"https://hyp3-contentbucket-demo.s3.us-west-2.amazonaws.com/cloud-job/product.zip"}],
+                            "browse_images": [], "thumbnail_images": [], "logs": []
+                        }
+                    }],
+                    "materialized_workspaces": [],
+                    "job_name_aliases": {}
+                });
+                std::fs::write(
+                    root.join(crate::hyp3::HYP3_JOBS_FILENAME),
+                    serde_json::to_vec(&store).unwrap(),
+                )
+                .unwrap();
+            }
+            let session = host
+                .session_create(Some(format!("hyp3-{tool_id}")))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&session, Some(PermissionMode::ConfirmChanges))
+                .unwrap();
+            turns.lock().unwrap().push_back(Completion {
+            tool_calls: vec![ToolCall {
+                id: format!("propose-{tool_id}"), name: "propose_plan".to_owned(),
+                arguments: json!({"steps":[{"tool_id":tool_id,"label_zh":"HyP3 已审批操作","input":tool_input}]}),
+            }],
+            ..Completion::default()
+        });
+            turns.lock().unwrap().push_back(Completion {
+                text: r#"{"text":"等待批准","claims":[]}"#.to_owned(),
+                ..Completion::default()
+            });
+            let run = host
+                .send(&session, "HyP3 提交处理或下载计划", SendContext::default())
+                .unwrap();
+            let mut parked = false;
+            for _ in 0..300 {
+                if host
+                    .sessions_list()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == session)
+                    .and_then(|s| s.last_run_status)
+                    .as_deref()
+                    == Some("awaiting_approval")
+                {
+                    parked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                parked,
+                "{tool_id} real proposal must produce a confirm card: {:?}",
+                host.run_open(&run)
+            );
+            let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+            let (plan_id, plan_json): (String, String) = conn.query_row(
+            "SELECT plan_id, plan_json FROM agent_plans WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [&session], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+            let intent: Value = serde_json::from_str(&plan_json).unwrap();
+            let snapshot = &intent["card_snapshot"];
+            let product = snapshot["range"]["product"].as_str().unwrap();
+            let details: Value =
+                serde_json::from_str(product.strip_prefix("hyp3:v1:").unwrap()).unwrap();
+            assert_eq!(details["deployment"], "basic");
+            assert_eq!(intent["steps"][0]["input"]["deployment"], "basic");
+            assert_eq!(details["operation"], tool_id);
+            assert_eq!(snapshot["result_count"], 1);
+            if tool_id == "hyp3_submit_jobs" {
+                assert_eq!(details["job_types"]["RTC_GAMMA"], 1);
+                assert_eq!(details["estimated_credits"], 5.0);
+                assert!(details["previews"][0]["scenes"]
+                    .as_str()
+                    .unwrap()
+                    .contains("S1A_IW_GRDH"));
+            } else {
+                assert_eq!(details["job_id"], "cloud-job");
+                assert_eq!(details["filename"], "product.zip");
+            }
+            assert!(
+                intent["steps"][0]["input"]["event_id"].as_str().is_some(),
+                "frozen idempotency key retained"
+            );
+            // Change the live preference only after the card is frozen. The
+            // approved step must keep targeting basic.
+            runtime_for_switch
+                .save_prefs(
+                    &root,
+                    crate::hyp3::Hyp3Prefs {
+                        deployment: insar_provider::hyp3::Hyp3Deployment::Plus,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if tool_id == "hyp3_submit_jobs" {
+                // Deterministic runtime I/O failure avoids a real paid call.
+                std::fs::create_dir_all(root.join("hyp3_jobs.v1.json")).unwrap();
+            }
+            host.plan_approve(&plan_id, snapshot.clone(), None).unwrap();
+            let mut terminal = None;
+            for _ in 0..300 {
+                let Ok(detail) = host.run_open(&run) else {
+                    continue;
+                };
+                if matches!(
+                    detail.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    terminal = Some(detail);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let detail = terminal.expect("approved run terminates");
+            let execution = detail
+                .events
+                .iter()
+                .find(|event| event.kind == "execution" && event.payload["tool_id"] == tool_id)
+                .expect("runtime dispatch recorded");
+            assert!(
+                !format!("{execution:?}").contains("unknown field `event_id`"),
+                "{execution:?}"
+            );
+            assert!(
+                !format!("{detail:?}").contains("TOOL_ARGS_INVALID"),
+                "{detail:?}"
+            );
+            if tool_id == "hyp3_download_job" {
+                // Only basic has this synced job; plus would fail earlier with
+                // job-not-found instead of reaching output-dir validation.
+                assert!(
+                    format!("{detail:?}").contains("HYP3_OUTPUT_DIR_REQUIRED"),
+                    "{detail:?}"
+                );
+            } else {
+                std::fs::remove_dir(root.join("hyp3_jobs.v1.json")).unwrap();
+            }
+        }
+        assert!(
+            schemas.lock().unwrap().iter().any(|schema| {
+                schema
+                    .pointer("/properties/steps/items/anyOf")
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| {
+                        ["hyp3_submit_jobs", "hyp3_download_job"]
+                            .iter()
+                            .all(|name| {
+                                steps.iter().any(|step| {
+                                    step.pointer("/properties/tool_id/enum/0")
+                                        .and_then(Value::as_str)
+                                        == Some(*name)
+                                })
+                            })
+                    })
+            }),
+            "propose_plan advertises strict HyP3 step schemas"
+        );
+        app.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn strict_arguments_reject_unknown_fields_limits_paths_and_types() {
         for (tool, args) in [
             ("hyp3_account_status", json!({"extra": true})),
@@ -717,6 +1077,28 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("/tmp/out"));
+        }
+    }
+
+    #[test]
+    fn approved_write_execution_requires_frozen_deployment() {
+        for (tool_id, input) in [
+            (
+                "hyp3_download_job",
+                json!({"job_id":"job","filename":"product.zip"}),
+            ),
+            (
+                "hyp3_submit_jobs",
+                json!({"jobs":[{"job_type":"RTC_GAMMA","job_parameters":{"granules":["S1A_IW_GRDH_1SDV_20210214T154837_20210214T154901_036588_044C54_032E-GRD_HD"]}}],"confirm_credit_spend":true}),
+            ),
+        ] {
+            assert!(
+                validate_execution_input(tool_id, &input).is_some(),
+                "missing deployment must fail closed"
+            );
+            let mut frozen = input.clone();
+            frozen["deployment"] = json!("basic");
+            assert!(validate_execution_input(tool_id, &frozen).is_none());
         }
     }
 

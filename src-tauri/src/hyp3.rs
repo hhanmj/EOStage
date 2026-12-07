@@ -5760,7 +5760,7 @@ mod tests {
             Arc::new(|_| Err(ApplicationServiceError::StoreNotReady));
         let agent_result = crate::hyp3_agent::execute(
             "hyp3_download_job",
-            &serde_json::json!({"job_id":"job-ledger","filename":"product.zip"}),
+            &serde_json::json!({"job_id":"job-ledger","filename":"product.zip","deployment":"basic"}),
             &dir.0,
             &state,
             ProxyPolicy::Direct,
