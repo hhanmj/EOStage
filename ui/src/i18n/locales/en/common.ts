@@ -11,4 +11,8 @@ export const common: Messages["common"] = {
     count_one: "{count} item",
     count_other: "{count} items",
   },
+  validation: {
+    pathRangeOrder: "Path start cannot be greater than end",
+    frameRangeOrder: "Frame start cannot be greater than end",
+  },
 };
