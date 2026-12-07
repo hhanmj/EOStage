@@ -4,6 +4,7 @@
 use crate::{
     catalog,
     executor::{ErrorClass, ToolPort, ToolResult},
+    session::HostError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -133,6 +134,17 @@ pub trait UnifiedApplication: Send {
     fn application_validate_extension_tool(&self, _tool_id: &str, _input: &Value) -> Option<Value> {
         None
     }
+    /// Optional immutable, host-derived details merged into the frozen plan
+    /// card snapshot. This runs before approval persistence and must not
+    /// perform the tool's side effects.
+    fn application_extension_plan_snapshot(
+        &self,
+        _tool_id: &str,
+        _input: &Value,
+    ) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
     /// Optionally compute host-only annotations (such as validated source digests)
     /// to bind into persisted extension approval plans and re-inject on approved execution.
     fn application_annotate_extension_plan_step(

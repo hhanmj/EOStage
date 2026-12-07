@@ -1575,6 +1575,45 @@ fn input_schema(tool_id: &str) -> Value {
     schema
 }
 
+/// Extension side-effect tools are not in the static catalog, but approved
+/// plans must advertise exactly the same strict input schema as direct calls.
+pub fn add_plannable_extension_plan_steps(
+    tools: &mut [ToolDescription],
+    extension_tools: &[ToolDescription],
+) {
+    let Some(plan) = tools.iter_mut().find(|tool| tool.name == "propose_plan") else {
+        return;
+    };
+    let Some(steps) = plan.parameters.pointer_mut("/properties/steps/items/anyOf") else {
+        return;
+    };
+    let Some(steps) = steps.as_array_mut() else {
+        return;
+    };
+    for extension in extension_tools
+        .iter()
+        .filter(|tool| permission::is_plannable_extension_side_effect_tool(&tool.name))
+    {
+        if steps.iter().any(|step| {
+            step.pointer("/properties/tool_id/enum/0")
+                .and_then(Value::as_str)
+                == Some(extension.name.as_str())
+        }) {
+            continue;
+        }
+        steps.push(json!({
+            "type": "object",
+            "required": ["tool_id", "input"],
+            "additionalProperties": false,
+            "properties": {
+                "tool_id": {"type": "string", "enum": [extension.name]},
+                "input": extension.parameters,
+                "label_zh": {"type": "string"},
+            },
+        }));
+    }
+}
+
 /// Tier-0 read tools run directly; everything else is reachable only as a
 /// step of `propose_plan`, which parks the run for the desktop card. Each
 /// step variant carries its tool's own input schema (`host::plan_input_schema`),
@@ -2722,7 +2761,6 @@ fn card_snapshot(
                 "estimated_bytes":null,
                 "output_dir":input.get("filename").cloned().unwrap_or(Value::Null),
                 "result_count":jobs,
-                "already_queued_count":0,
                 "orbit_directions":[],
                 "selected_items_preview":[],
             });
@@ -10805,8 +10843,10 @@ where
         let tools = if casual_fast_path {
             Vec::new()
         } else {
+            let extension_tools = self.service.application_extension_tools();
             let mut all_tools = model_tools();
-            all_tools.extend(self.service.application_extension_tools());
+            add_plannable_extension_plan_steps(&mut all_tools, &extension_tools);
+            all_tools.extend(extension_tools);
             all_tools
         };
         let refused = Mutex::new(None);
@@ -11724,6 +11764,16 @@ where
                 .with_store(|store| card_snapshot(store, &frozen[index], sources[index]))
             {
                 Ok(Ok((mut snapshot, provider, query))) => {
+                    if let Some(extra) = self
+                        .service
+                        .application_extension_plan_snapshot(&tool_id, &frozen[index]["input"])?
+                    {
+                        if let (Some(snapshot), Some(extra)) =
+                            (snapshot.as_object_mut(), extra.as_object())
+                        {
+                            snapshot.extend(extra.clone());
+                        }
+                    }
                     let resource = source_resource_id(&provider, &query);
                     // The source's name for the user, from the same source
                     // list the search plan card discloses (outside the Store

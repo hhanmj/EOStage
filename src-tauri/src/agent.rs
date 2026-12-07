@@ -1248,6 +1248,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
             _ => None,
         }
     }
+    fn application_extension_plan_snapshot(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Option<Value>, HostError> {
+        if !matches!(tool_id, "hyp3_submit_jobs" | "hyp3_download_job") {
+            return Ok(None);
+        }
+        let Some(data_dir) = self.inner.data_root() else {
+            return Err(HostError::StoreUnavailable);
+        };
+        let Some(runtime) = self.hyp3_runtime.as_ref() else {
+            return Err(HostError::StoreUnavailable);
+        };
+        crate::hyp3_agent::plan_snapshot(tool_id, input, &data_dir, runtime)
+            .map_err(|error| HostError::Io(std::io::Error::other(error.code)))
+    }
+
     fn application_annotate_extension_plan_step(
         &self,
         tool_id: &str,
@@ -6635,6 +6653,241 @@ mod tests {
         expired_svc.inner.0.shutdown().ok();
         std::fs::remove_dir_all(_expired_root).unwrap();
         svc.inner.0.shutdown().ok();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn real_host_hyp3_proposals_freeze_details_and_dispatch_after_approval() {
+        use insar_agent::{
+            permission::PermissionMode,
+            session::{AgentHost, ModelSource, OpenedModel, SendContext},
+        };
+        use insar_agent_model::{
+            agent::Model, CancellationToken, Completion, Message, ModelError, ModelEvent, ToolCall,
+            ToolDescription,
+        };
+        use std::collections::VecDeque;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct ScriptedModel {
+            turns: Arc<Mutex<VecDeque<Completion>>>,
+            schemas: Arc<Mutex<Vec<Value>>>,
+        }
+        impl Model for ScriptedModel {
+            fn complete<'a>(
+                &'a self,
+                _messages: &'a [Message],
+                tools: &'a [ToolDescription],
+                _cancel: &'a CancellationToken,
+                _emit: &'a mut (dyn FnMut(ModelEvent) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>
+            {
+                if let Some(plan) = tools.iter().find(|tool| tool.name == "propose_plan") {
+                    self.schemas.lock().unwrap().push(plan.parameters.clone());
+                }
+                let next = self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(Completion {
+                        text: r#"{"text":"done","claims":[]}"#.to_owned(),
+                        ..Completion::default()
+                    });
+                Box::pin(async move { Ok(next) })
+            }
+            fn request_body(
+                &self,
+                _: &[Message],
+                _: &[ToolDescription],
+            ) -> Option<Result<Value, ModelError>> {
+                None
+            }
+        }
+        struct ScriptedSource(Arc<Mutex<VecDeque<Completion>>>, Arc<Mutex<Vec<Value>>>);
+        impl ModelSource for ScriptedSource {
+            fn open(&self) -> Result<OpenedModel, HostError> {
+                Ok(OpenedModel {
+                    model: Box::new(ScriptedModel {
+                        turns: self.0.clone(),
+                        schemas: self.1.clone(),
+                    }),
+                    route: "test/scripted".to_owned(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "hyp3-real-host-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("store.sqlite"),
+            ),
+        );
+        service.startup().unwrap();
+        let app = AgentApplication(Arc::new(service));
+        let runtime = crate::hyp3::Hyp3RuntimeState::new();
+        runtime
+            .save_prefs(
+                &root,
+                crate::hyp3::Hyp3Prefs {
+                    deployment: insar_provider::hyp3::Hyp3Deployment::Plus,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let svc = DesktopGeeAgentService {
+            inner: app.clone(),
+            hyp3_runtime: Some(runtime),
+        };
+        let turns = Arc::new(Mutex::new(VecDeque::new()));
+        let schemas = Arc::new(Mutex::new(Vec::new()));
+        let host = AgentHost::open(
+            root.clone(),
+            svc,
+            ScriptedSource(turns.clone(), schemas.clone()),
+        )
+        .unwrap();
+        let valid_job = json!({"job_type":"RTC_GAMMA","job_parameters":{"granules":["S1A_IW_GRDH_1SDV_20210214T154837_20210214T154901_036588_044C54_032E-GRD_HD"]}});
+        for (tool_id, tool_input) in [
+            (
+                "hyp3_submit_jobs",
+                json!({"jobs":[valid_job],"confirm_credit_spend":true}),
+            ),
+            (
+                "hyp3_download_job",
+                json!({"job_id":"cloud-job","filename":"product.zip"}),
+            ),
+        ] {
+            let session = host
+                .session_create(Some(format!("hyp3-{tool_id}")))
+                .unwrap()
+                .session_id;
+            host.permission_mode_set_session(&session, Some(PermissionMode::ConfirmChanges))
+                .unwrap();
+            turns.lock().unwrap().push_back(Completion {
+                tool_calls: vec![ToolCall {
+                    id: format!("propose-{tool_id}"), name: "propose_plan".to_owned(),
+                    arguments: json!({"steps":[{"tool_id":tool_id,"label_zh":"HyP3 已审批操作","input":tool_input}]}),
+                }],
+                ..Completion::default()
+            });
+            turns.lock().unwrap().push_back(Completion {
+                text: r#"{"text":"等待批准","claims":[]}"#.to_owned(),
+                ..Completion::default()
+            });
+            let run = host
+                .send(&session, "HyP3 提交处理或下载计划", SendContext::default())
+                .unwrap();
+            let mut parked = false;
+            for _ in 0..300 {
+                if host
+                    .sessions_list()
+                    .unwrap()
+                    .into_iter()
+                    .find(|s| s.session_id == session)
+                    .and_then(|s| s.last_run_status)
+                    .as_deref()
+                    == Some("awaiting_approval")
+                {
+                    parked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                parked,
+                "{tool_id} real proposal must produce a confirm card: {:?}",
+                host.run_open(&run)
+            );
+            let conn = rusqlite::Connection::open(root.join("store.sqlite")).unwrap();
+            let (plan_id, plan_json): (String, String) = conn.query_row(
+                "SELECT plan_id, plan_json FROM agent_plans WHERE session_id=?1 ORDER BY rowid DESC LIMIT 1",
+                [&session], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let intent: Value = serde_json::from_str(&plan_json).unwrap();
+            let snapshot = &intent["card_snapshot"];
+            let product = snapshot["range"]["product"].as_str().unwrap();
+            let details: Value =
+                serde_json::from_str(product.strip_prefix("hyp3:v1:").unwrap()).unwrap();
+            assert_eq!(details["deployment"], "plus");
+            assert_eq!(details["operation"], tool_id);
+            assert_eq!(snapshot["result_count"], 1);
+            if tool_id == "hyp3_submit_jobs" {
+                assert_eq!(details["job_types"]["RTC_GAMMA"], 1);
+                assert_eq!(details["estimated_credits"], 5.0);
+                assert!(details["previews"][0]["scenes"]
+                    .as_str()
+                    .unwrap()
+                    .contains("S1A_IW_GRDH"));
+            } else {
+                assert_eq!(details["job_id"], "cloud-job");
+                assert_eq!(details["filename"], "product.zip");
+            }
+            assert!(
+                intent["steps"][0]["input"]["event_id"].as_str().is_some(),
+                "frozen idempotency key retained"
+            );
+            // Force a deterministic runtime I/O failure after approval so the
+            // test proves dispatch without attempting a real paid/network call.
+            std::fs::create_dir_all(root.join("hyp3_jobs.v1.json")).unwrap();
+            host.plan_approve(&plan_id, snapshot.clone(), None).unwrap();
+            let mut terminal = None;
+            for _ in 0..300 {
+                let detail = host.run_open(&run).unwrap();
+                if matches!(
+                    detail.run.status.as_str(),
+                    "completed" | "failed" | "cancelled" | "interrupted"
+                ) {
+                    terminal = Some(detail);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let detail = terminal.expect("approved run terminates");
+            let execution = detail
+                .events
+                .iter()
+                .find(|event| event.kind == "execution" && event.payload["tool_id"] == tool_id)
+                .expect("runtime dispatch recorded");
+            assert!(
+                !format!("{execution:?}").contains("unknown field `event_id`"),
+                "{execution:?}"
+            );
+            assert!(
+                !format!("{detail:?}").contains("TOOL_ARGS_INVALID"),
+                "{detail:?}"
+            );
+            std::fs::remove_dir(root.join("hyp3_jobs.v1.json")).unwrap();
+        }
+        assert!(
+            schemas.lock().unwrap().iter().any(|schema| {
+                schema
+                    .pointer("/properties/steps/items/anyOf")
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| {
+                        ["hyp3_submit_jobs", "hyp3_download_job"]
+                            .iter()
+                            .all(|name| {
+                                steps.iter().any(|step| {
+                                    step.pointer("/properties/tool_id/enum/0")
+                                        .and_then(Value::as_str)
+                                        == Some(*name)
+                                })
+                            })
+                    })
+            }),
+            "propose_plan advertises strict HyP3 step schemas"
+        );
+        app.0.shutdown().ok();
         std::fs::remove_dir_all(root).unwrap();
     }
 

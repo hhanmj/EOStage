@@ -266,8 +266,9 @@ export function AgentConfirmCard({
 
   const proj = projectConfirmCard(item, subsequentProgress);
   const trimmedSourceLabel = sourceLabel?.trim() || "";
-  const sourceText =
-    (trimmedSourceLabel && trimmedSourceLabel !== t("agent.unknown") ? trimmedSourceLabel : null) ??
+  const sourceText = proj.hyp3
+    ? proj.source
+    : (trimmedSourceLabel && trimmedSourceLabel !== t("agent.unknown") ? trimmedSourceLabel : null) ??
     snapshotDisplayName ??
     (snapshotResourceId ? mappedSourceName(snapshotResourceId, sourceNames) : null) ??
     (trimmedSourceLabel || t("agent.unknown"));
@@ -377,7 +378,7 @@ export function AgentConfirmCard({
       <div className="cds-decision-header flex items-center gap-2 px-3 py-1.5">
         <ShieldCheck className="h-3.5 w-3.5 text-sp-accent shrink-0" />
         <span className="text-xs font-semibold text-sp-text flex-1 tracking-tight">
-          {t("agent.confirm.title")}
+          {proj.hyp3 ? t("agent.confirm.hyp3Title") : t("agent.confirm.title")}
         </span>
 
         {/* 状态 / 模式徽章 */}
@@ -466,22 +467,53 @@ export function AgentConfirmCard({
           </>
         )}
 
-        {proj.resultLine && (
+        {proj.hyp3 && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.hyp3Deployment")}</dt>
+            <dd className="m-0 text-sp-text font-medium">{proj.hyp3.deployment}</dd>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.hyp3Jobs")}</dt>
+            <dd className="m-0 text-sp-text font-medium">{t("agent.confirm.hyp3JobCount", { count: proj.hyp3.jobCount })}</dd>
+            {proj.hyp3.estimatedCredits !== null && (
+              <>
+                <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.hyp3Credits")}</dt>
+                <dd className="m-0 text-sp-text font-medium tabular-nums">{t("agent.confirm.hyp3CreditCount", { count: proj.hyp3.estimatedCredits })}</dd>
+              </>
+            )}
+            {proj.hyp3.jobId && (
+              <>
+                <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.hyp3JobId")}</dt>
+                <dd className="m-0 text-sp-text break-all">{proj.hyp3.jobId}</dd>
+              </>
+            )}
+            {proj.hyp3.previews.length > 0 && (
+              <>
+                <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.hyp3Preview")}</dt>
+                <dd className="m-0 text-sp-text break-all whitespace-pre-wrap">{proj.hyp3.previews.join("\n")}</dd>
+              </>
+            )}
+          </>
+        )}
+
+        {!proj.hyp3 && proj.resultLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.resultCount")}</dt>
             <dd className="m-0 text-sp-text font-medium">{proj.resultLine}</dd>
           </>
         )}
 
-        {proj.aoiLine && (
+        {!proj.hyp3 && proj.aoiLine && (
           <>
             <dt className="text-sp-text-muted whitespace-nowrap">AOI</dt>
             <dd className="m-0 text-sp-text">{proj.aoiLine}</dd>
           </>
         )}
 
-        <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.estimatedSize")}</dt>
-        <dd className="m-0 text-sp-text font-medium">{effectiveEstimatedSizeZh}</dd>
+        {!proj.hyp3 && (
+          <>
+            <dt className="text-sp-text-muted whitespace-nowrap">{t("agent.confirm.estimatedSize")}</dt>
+            <dd className="m-0 text-sp-text font-medium">{effectiveEstimatedSizeZh}</dd>
+          </>
+        )}
 
         {isNisarProduct && (
           <>
@@ -772,7 +804,7 @@ export function AgentConfirmCard({
         <span className="text-xs text-sp-text-muted">
           {isAuto
             ? t("agent.confirm.autoNote")
-            : t("agent.confirm.manualNote")}
+            : proj.hyp3 ? t("agent.confirm.hyp3ManualNote") : t("agent.confirm.manualNote")}
         </span>
 
         <div className="flex items-center gap-2 ml-auto">
@@ -829,7 +861,7 @@ export function AgentConfirmCard({
                   className="cds-btn-squish h-8 px-3.5 gap-2 flex items-center rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold shadow-card enabled:hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-opacity duration-fast ease-sp"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>{t("agent.confirm.enqueue")}</span>
+                  <span>{proj.hyp3 ? t("agent.confirm.hyp3Approve") : t("agent.confirm.enqueue")}</span>
                 </button>
               </>
             )

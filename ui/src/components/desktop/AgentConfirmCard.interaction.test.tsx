@@ -1056,4 +1056,48 @@ test("AgentConfirmCard 交互测试套件", async (suite) => {
       unmount();
     }
   );
+
+  await suite.test("HyP3 approval card shows frozen deployment, jobs, pairs and estimated credits before approval", () => {
+    const details = {
+      version: 1,
+      operation: "hyp3_submit_jobs",
+      deployment: "plus",
+      job_count: 2,
+      job_types: { INSAR_GAMMA: 1, INSAR_ISCE_BURST: 1 },
+      estimated_credits: 11,
+      previews: [
+        { job_type: "INSAR_GAMMA", scenes: "S1A_PAIR + S1B_PAIR" },
+        { job_type: "INSAR_ISCE_BURST", scenes: "S1A_BURST + S1B_BURST" },
+      ],
+    };
+    const item: StreamConfirmCardItem = {
+      kind: "confirm_card",
+      seq: 90,
+      run_id: "run-hyp3",
+      plan_id: "plan-hyp3",
+      plan_hash: "hash-hyp3",
+      snapshot: {
+        source: "hyp3",
+        range: { aoi_name: "plus", product: `hyp3:v1:${JSON.stringify(details)}` },
+        estimated_bytes: null,
+        output_dir: null,
+        result_count: 2,
+        selected_items_preview: [],
+      },
+      approval: { decision: "manual", mode: "confirm_changes", card_reasons: ["tool_requires_confirm"] },
+      auto_executed: false,
+    };
+    let approved = false;
+    const view = render(<AgentConfirmCard item={item} onApprove={() => { approved = true; }} />);
+    assert.ok(view.getByText("HyP3 云端雷达处理"));
+    assert.ok(view.getByText("确认 HyP3 处理或下载"));
+    assert.ok(view.getByText("plus"));
+    assert.ok(view.getByText("2 个作业"));
+    assert.ok(view.getByText("11 额度"));
+    assert.ok(view.getByText(/S1A_PAIR \+ S1B_PAIR/));
+    assert.ok(view.getByText("INSAR_GAMMA ×1"));
+    assert.strictEqual(view.queryByText("加入下载队列"), null);
+    fireEvent.click(view.getByText("批准并继续"));
+    assert.strictEqual(approved, true);
+  });
 });
