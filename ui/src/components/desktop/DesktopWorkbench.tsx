@@ -93,6 +93,7 @@ import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWork
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
+import { hydrateAgentSessionBatchIfCurrent } from "@/shell/api/agentSessionHydration";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
@@ -1817,6 +1818,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   activeAgentSessionIdRef.current = activeAgentSessionId;
   const [agentSessionWorkspace, setAgentSessionWorkspace] = useState<AgentSessionWorkspaceState | null>(null);
   const [agentLayersClearNonce, setAgentLayersClearNonce] = useState(0);
+  const agentLayersClearNonceRef = useRef(0);
   const [agentDraftWorkspace, setAgentDraftWorkspace] = useState<{
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
@@ -3120,26 +3122,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       overrideTotalCount?: number | null,
       selectThisBatch?: boolean
     ) => {
+      const clearGeneration = agentLayersClearNonceRef.current;
+      const isCurrent = () =>
+        agentLayersClearNonceRef.current === clearGeneration
+        && activeAgentSessionIdRef.current === sessionId;
       try {
-        const page = await getBatchPage(batchId, revision, 0, 250);
-        const nextRows = new Map<string, RowTaskState>();
-        for (const row of page.rows) nextRows.set(row.item_id, row);
-        const resolvedTotal =
-          typeof overrideTotalCount === "number" && overrideTotalCount > page.total_count
-            ? overrideTotalCount
-            : page.total_count;
-        const saved = await upsertAgentSessionBatch(sessionId, {
+        await hydrateAgentSessionBatchIfCurrent({
+          sessionId,
           batchId,
-          resourceId,
           revision,
-          scenes: page.scenes,
-          rowStates: nextRows,
-          totalCount: resolvedTotal,
+          resourceId,
+          overrideTotalCount,
           selectThisBatch,
+          isCurrent,
+          getBatchPage,
+          upsertBatch: async (sid, entry) => {
+            const saved = await upsertAgentSessionBatch(sid, entry);
+            if (isCurrent()) setAgentSessionWorkspace(saved);
+            return saved;
+          },
         });
-        if (activeAgentSessionIdRef.current === sessionId) {
-          setAgentSessionWorkspace(saved);
-        }
       } catch (err) {
         console.warn("Hydrate agent session batch error:", err);
       }
@@ -9557,7 +9559,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setDrawActive(false);
     agentCheckedScenesRef.current.clear();
     setAgentCheckedSceneIds(new Set());
-    setAgentLayersClearNonce((n) => n + 1);
+    agentLayersClearNonceRef.current += 1;
+    setAgentLayersClearNonce(agentLayersClearNonceRef.current);
     const sid = activeAgentSessionIdRef.current;
     if (sid) {
       const saved = await setAgentSessionWorkspaceState(sid, {

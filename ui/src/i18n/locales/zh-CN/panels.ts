@@ -5,6 +5,7 @@ export const panels = {
     globeView: "3D 地球",
     offGlobeCoordinates: "球外 · 坐标不可用",
     globeGcj02FallbackHint: "当前 GCJ-02 底图不适用于三维地球，已切换为 WGS84 卫星影像底图以避免科学图层错位。",
+    globeGee2dOnlyHint: "GEE 栅格与滑动对比仅在二维地图中显示，请切回二维地图查看。",
     globeUnavailable: "无法初始化三维地球，请切回二维地图。",
     toggle3dView: "倾斜视图",
     topDownView: "垂直俯视",

@@ -153,7 +153,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement> }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -164,6 +164,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
       scenes={scenes} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={[]}
+      swipeLeftLayer={swipeLeftLayer}
       chrome={chrome} declutter={declutter}
       layerKey={layerKey} tiandituToken={token} onLayerChange={() => {}}
       drawMode={drawMode} drawActive={drawActive} onDrawModeChange={setDrawMode} onDrawActiveChange={setDrawActive}
@@ -384,8 +385,13 @@ test("3D keeps toolbar zoom working and unified bottom-right attribution without
   assert.ok(view.getByText("MapLibre"));
   assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("Esri"));
   assert.equal(view.queryByText("Leaflet"), null);
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("left-14"));
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint").className.includes("top-2"));
+  assert.ok(view.getByTestId("globe-basemap-fallback-hint").parentElement?.className.includes("bottom-11"));
+  assert.ok(view.getByTestId("map-bottom-left-dock").className.includes("left-3"));
+  assert.equal(view.getByTestId("map-bottom-left-dock").className.includes("right-3"), false);
+  const scale = view.getByTestId("map-scale-bar");
+  const attributionButton = view.getByRole("button", { name: "地图来源" });
+  assert.ok(scale.compareDocumentPosition(attributionButton) & Node.DOCUMENT_POSITION_FOLLOWING);
+  assert.equal(scale.textContent?.includes("km") || scale.textContent?.includes("m"), true);
 });
 
 
@@ -570,7 +576,7 @@ test("3D terrain source activates by default and toggles off from the layer swit
   assert.equal(globe.state.options[0].touchPitch, true);
   assert.equal(globe.state.options[0].maxPitch, 75);
   fireEvent.click(view.getByRole("button", { name: "地图来源" }));
-  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("AWS Terrain Tiles"));
+  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("© AWS Terrain"));
   fireEvent.click(view.getByRole("button", { name: "地图来源" }));
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const terrainSwitch = view.getByTestId("toggle-3d-terrain");
@@ -597,7 +603,7 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   const tilt = view.getByTestId("camera-dock-tilt");
   const compass = view.getByTestId("camera-dock-compass");
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("right-3"));
-  assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-12"));
+  assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-16"));
   assert.equal(view.getByTestId("map-toolbar").contains(tilt), false);
   assert.equal(view.getByTestId("map-toolbar").contains(compass), false);
   assert.ok(view.getByTestId("tilt-perspective-icon"));
@@ -739,6 +745,45 @@ test("Tianditu label visibility toggles in 3D without rebuilding the style", asy
   assert.equal(labels.getAttribute("aria-checked"), "true");
   assert.equal(globe.state.layouts["globe-place-labels:visibility"], "visible");
   assert.equal(globe.state.styles.length, stylesBefore);
+});
+
+test("3D shows a subtle 2D-only hint instead of swipe controls when comparison is active", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} swipeLeftLayer={{ id: "left", label: "Before", url: "data:image/png;base64,AA==", bbox }} />);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  assert.ok(view.getByTestId("globe-gee-2d-hint"));
+  assert.equal(view.queryByTestId("gee-layer-stack-hud"), null);
+});
+
+test("expanded attribution opens official engine and provider URLs through the safe external opener", async () => {
+  const globe = fakeRuntime();
+  const opened: string[] = [];
+  const originalOpen = window.open;
+  window.open = ((url?: string | URL) => {
+    opened.push(String(url));
+    return null;
+  }) as typeof window.open;
+  try {
+    const view = render(<Harness globe={globe} layerKey="gaodeMap" />);
+    fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+    await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+    const toggle = view.getByRole("button", { name: "地图来源" });
+    fireEvent.click(toggle);
+    fireEvent.click(view.getByRole("link", { name: "MapLibre" }));
+    fireEvent.click(view.getByRole("link", { name: "© Esri" }));
+    fireEvent.click(view.getByRole("link", { name: "© 天地图" }));
+    fireEvent.click(view.getByRole("link", { name: "© AWS Terrain" }));
+    assert.deepEqual(opened, [
+      "https://maplibre.org/",
+      "https://www.esri.com/",
+      "https://lbs.tianditu.gov.cn/",
+      "https://registry.opendata.aws/terrain-tiles/",
+    ]);
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  } finally {
+    window.open = originalOpen;
+  }
 });
 
 test("annotation controls are enabled on OSM and locked only for Google Hybrid", async () => {

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
@@ -150,6 +151,7 @@ export function WorkbenchGlobeMap({
   onDrawActiveChange,
   loadRuntime = loadGlobeRuntime,
   loadImage = loadGlobeImage,
+  resizeSuspended = false,
 }: {
   basemapKey: string;
   tiandituToken: string;
@@ -169,6 +171,7 @@ export function WorkbenchGlobeMap({
   onDrawActiveChange: (active: boolean) => void;
   loadRuntime?: () => Promise<GlobeRuntime>;
   loadImage?: (url: string) => Promise<HTMLImageElement>;
+  resizeSuspended?: boolean;
 }) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -195,7 +198,6 @@ export function WorkbenchGlobeMap({
 
   useEffect(() => {
     let disposed = false;
-    let observer: ResizeObserver | null = null;
     let removeDrawListeners = () => {};
     let removeOrbitListeners = () => {};
     void loadRuntime().then((runtime) => {
@@ -445,15 +447,12 @@ export function WorkbenchGlobeMap({
           event.preventDefault();
           finishPolygon();
         });
-        observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => map.resize());
-        if (observer && containerRef.current) observer.observe(containerRef.current);
       } catch {
         if (!disposed) setError(true);
       }
     }).catch(() => { if (!disposed) setError(true); });
     return () => {
       disposed = true;
-      observer?.disconnect();
       removeDrawListeners();
       removeOrbitListeners();
       mapRef.current?.remove();
@@ -541,6 +540,9 @@ export function WorkbenchGlobeMap({
     // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layers, styleVersion, mapApi, loadImage]);
+
+  const resizeGlobe = useCallback(() => { mapApi?.resize(); }, [mapApi]);
+  useDeferredMapResize(mapApi, resizeGlobe, resizeSuspended);
 
   return (
     <div className={`absolute inset-0 z-0 bg-[#0b1324] ${drawActive ? "cursor-crosshair" : ""}`} data-testid="workbench-globe-map" data-map-mode="3d">

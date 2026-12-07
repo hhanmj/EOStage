@@ -7,6 +7,7 @@ export const panels: Messages["panels"] = {
     globeView: "3D globe",
     offGlobeCoordinates: "Off globe · coordinates unavailable",
     globeGcj02FallbackHint: "The selected GCJ-02 basemap is not used on the 3D globe; a WGS84 satellite basemap is shown to keep scientific layers aligned.",
+    globeGee2dOnlyHint: "GEE rasters and swipe comparison are shown in 2D mode only. Switch back to the 2D map to view them.",
     globeUnavailable: "The 3D globe could not be initialized. Switch back to the 2D map.",
     toggle3dView: "Tilt view",
     topDownView: "Top-down view",

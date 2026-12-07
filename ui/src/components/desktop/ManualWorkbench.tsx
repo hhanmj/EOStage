@@ -43,6 +43,7 @@ import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGroupi
 import { GacosBatchPreviewPanel } from "./GacosBatchPreviewPanel";
 import type { GacosBatchSubmitState } from "@/lib/companionGacosFlow";
 import { cn } from "@/lib/utils";
+import { notifyMapResizeSettled } from "@/lib/deferredMapResize";
 import { useI18n } from "@/i18n";
 import type {
   RequiredRuntimeComponentId,
@@ -340,6 +341,8 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  /** True only while a splitter owns the pointer; map framebuffer resizing waits for release. */
+  resizeSuspended?: boolean;
 }
 
 export function ManualWorkbench({
@@ -489,6 +492,7 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  resizeSuspended = false,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -1283,6 +1287,7 @@ export function ManualWorkbench({
     <WorkbenchMap
       declutter
       chrome="panel"
+      resizeSuspended={resizeSuspended || Boolean(draggingSplitter)}
       disableSceneHoverCard
       fitScope="aoi"
       lockViewportOnSceneChange={true}
@@ -1442,6 +1447,9 @@ export function ManualWorkbench({
       data-results-collapsed={columnLayout.collapsed.results}
       className="relative flex h-full w-full overflow-hidden bg-sp-canvas"
       style={{ width: layoutWidth }}
+      onTransitionEnd={(event) => {
+        if (event.propertyName === "width") notifyMapResizeSettled();
+      }}
     >
       {/* 1. 检索栏（左）：默认 320px，可收起为 36px 竖条 */}
       <ManualConditionsPanel
@@ -1450,6 +1458,7 @@ export function ManualWorkbench({
         onCollapsedChange={(collapsed) => collapsed ? collapseColumn("search") : expandColumn("search")}
         expandedColumnCount={expandedColumnCount}
         width={columnLayout.widths.search}
+        widthTransition={!draggingSplitter}
         focusCondition={focusedCondition}
         conditionsChanged={conditionsChanged}
         scientificMode={scientificMode}
@@ -1611,7 +1620,10 @@ export function ManualWorkbench({
         aria-label={t("mapWorkbench.results.title")}
         data-column="results"
         data-collapsed="false"
-        className="min-w-0 shrink-0 h-full flex flex-col bg-sp-canvas overflow-hidden min-h-0"
+        className={cn(
+          "min-w-0 shrink-0 h-full flex flex-col bg-sp-canvas overflow-hidden min-h-0",
+          !draggingSplitter && "transition-[width] duration-[300ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        )}
         style={{ width: columnLayout.widths.results }}
       >
         {/* 顶部统计与操作条 (.sumbar — EOStage 42px 紧凑工具栏，窄屏允许温和换行不裁切核心操作) */}
@@ -2405,7 +2417,7 @@ export function ManualWorkbench({
                             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
                           )}
                           <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-                          <span className="font-semibold text-sp-text truncate">{stack.label}</span>
+                          <span className="whitespace-nowrap font-semibold text-sp-text" title={stack.label}>{stack.label}</span>
                           <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
                             {stack.confirmed
                               ? t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })

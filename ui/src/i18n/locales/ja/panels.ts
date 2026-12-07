@@ -7,6 +7,7 @@ export const panels: Messages["panels"] = {
     globeView: "3D 地球",
     offGlobeCoordinates: "地球外・座標を利用できません",
     globeGcj02FallbackHint: "選択した GCJ-02 背景図は 3D 地球では使用できないため、科学レイヤーのずれを防ぐ WGS84 衛星画像に切り替えました。",
+    globeGee2dOnlyHint: "GEE ラスターとスワイプ比較は 2D マップでのみ表示されます。2D マップに戻して確認してください。",
     globeUnavailable: "3D 地球を初期化できませんでした。2D マップに戻してください。",
     toggle3dView: "傾斜ビュー",
     topDownView: "真上から見る",
