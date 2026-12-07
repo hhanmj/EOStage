@@ -88,7 +88,7 @@ function dedupeOpenRing(ring: Ring): Ring {
   return result;
 }
 
-function ringAreaAbs(open: Ring): number {
+function ringSignedArea(open: Ring): number {
   if (open.length < 3) return 0;
   let area2 = 0;
   for (let index = 0; index < open.length; index += 1) {
@@ -96,7 +96,31 @@ function ringAreaAbs(open: Ring): number {
     const b = open[(index + 1) % open.length]!;
     area2 += Number(a[0]) * Number(b[1]) - Number(b[0]) * Number(a[1]);
   }
-  return Math.abs(area2) * 0.5;
+  return area2 * 0.5;
+}
+
+function orientOpenRing(open: Ring, orientation: "ccw" | "cw"): Ring {
+  const area = ringSignedArea(open);
+  if ((orientation === "ccw" && area < 0) || (orientation === "cw" && area > 0)) {
+    return [...open].reverse();
+  }
+  return open;
+}
+
+function pointInOpenRing(point: Position, ring: Ring): boolean {
+  const px = Number(point[0]);
+  const py = Number(point[1]);
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const xi = Number(ring[i]![0]);
+    const yi = Number(ring[i]![1]);
+    const xj = Number(ring[j]![0]);
+    const yj = Number(ring[j]![1]);
+    const intersects = ((yi > py) !== (yj > py))
+      && (px < ((xj - xi) * (py - yi)) / (yj - yi) + xi);
+    if (intersects) inside = !inside;
+  }
+  return inside;
 }
 
 function closeRing(ring: Ring): Ring {
@@ -131,6 +155,10 @@ function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false):
   });
 }
 
+function rotateRing180(ring: Ring): Ring {
+  return ring.map((point) => [-Number(point[0]), -Number(point[1]), ...point.slice(2)]);
+}
+
 function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: number): Position {
   const ax = Number(a[0]);
   const bx = Number(b[0]);
@@ -146,33 +174,186 @@ function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: numbe
   return [boundaryX, y];
 }
 
-function clipOpenRingHalfPlane(open: Ring, boundaryX: number, keepSide: "gte" | "lte"): Ring {
-  if (open.length === 0) return [];
-  const isInside = (point: Position) =>
-    keepSide === "gte" ? Number(point[0]) >= boundaryX : Number(point[0]) <= boundaryX;
-  const output: Ring = [];
-  let previous = open[open.length - 1]!;
-  let previousInside = isInside(previous);
-  for (const current of open) {
-    const currentInside = isInside(current);
-    if (currentInside !== previousInside) {
-      output.push(interpolateLongitudeBoundary(previous, current, boundaryX));
+type OpenPolygon = Ring[]; // [ccwOuter, ...cwHoles], each ring open (no duplicate closing point)
+
+type BoundaryChain = {
+  points: Ring;
+  entryY: number;
+  entryNegSlope: number;
+  exitY: number;
+  exitNegSlope: number;
+};
+
+type BoundaryEvent = {
+  y: number;
+  negSlope: number;
+  kind: "entry" | "exit";
+  chainIndex: number;
+};
+
+function clipSinglePolygonLeft(polygon: OpenPolygon, boundaryX: number): OpenPolygon[] {
+  const chains: BoundaryChain[] = [];
+  const untouchedOuters: Ring[] = [];
+  const untouchedHoles: Ring[] = [];
+
+  for (let ringIndex = 0; ringIndex < polygon.length; ringIndex += 1) {
+    const open = dedupeOpenRing(polygon[ringIndex]!);
+    if (open.length < 3) continue;
+    const isOuter = ringIndex === 0;
+    const oriented = orientOpenRing(open, isOuter ? "ccw" : "cw");
+
+    const strictlyInside = oriented.map((point) => Number(point[0]) < boundaryX - RING_EPSILON);
+    const hasInside = strictlyInside.some(Boolean);
+    if (!hasInside) continue;
+    const firstOutside = strictlyInside.findIndex((inside) => !inside);
+    if (firstOutside === -1) {
+      if (isOuter) untouchedOuters.push(oriented);
+      else untouchedHoles.push(oriented);
+      continue;
     }
-    if (currentInside) output.push([...current]);
-    previous = current;
-    previousInside = currentInside;
+
+    // Walk starting at a vertex on/outside the cut line so no inside chain wraps around index 0.
+    const count = oriented.length;
+    let currentPoints: Ring | null = null;
+    let entryY = 0;
+    let entryNegSlope = 0;
+    for (let step = 0; step < count; step += 1) {
+      const prevIdx = (firstOutside + step) % count;
+      const currIdx = (firstOutside + step + 1) % count;
+      const prev = oriented[prevIdx]!;
+      const curr = oriented[currIdx]!;
+      const prevIn = strictlyInside[prevIdx]!;
+      const currIn = strictlyInside[currIdx]!;
+
+      if (!prevIn && currIn) {
+        const entry = interpolateLongitudeBoundary(prev, curr, boundaryX);
+        const slope = (Number(curr[1]) - Number(prev[1])) / (Number(curr[0]) - Number(prev[0]));
+        entryY = Number(entry[1]);
+        entryNegSlope = -slope;
+        currentPoints = [entry, [...curr]];
+      } else if (prevIn && currIn) {
+        currentPoints?.push([...curr]);
+      } else if (prevIn && !currIn && currentPoints) {
+        const exit = interpolateLongitudeBoundary(prev, curr, boundaryX);
+        const slope = (Number(curr[1]) - Number(prev[1])) / (Number(curr[0]) - Number(prev[0]));
+        currentPoints.push(exit);
+        chains.push({
+          points: currentPoints,
+          entryY,
+          entryNegSlope,
+          exitY: Number(exit[1]),
+          exitNegSlope: -slope,
+        });
+        currentPoints = null;
+      }
+    }
   }
-  return dedupeOpenRing(output);
+
+  const outerRings: Ring[] = [...untouchedOuters];
+  const holeRings: Ring[] = [...untouchedHoles];
+
+  if (chains.length > 0) {
+    const events: BoundaryEvent[] = [];
+    for (let chainIndex = 0; chainIndex < chains.length; chainIndex += 1) {
+      const chain = chains[chainIndex]!;
+      events.push({
+        y: chain.entryY,
+        negSlope: chain.entryNegSlope,
+        kind: "entry",
+        chainIndex,
+      });
+      events.push({
+        y: chain.exitY,
+        negSlope: chain.exitNegSlope,
+        kind: "exit",
+        chainIndex,
+      });
+    }
+    // Order along x = boundaryX ascending in y; simulation of simplicity (L - eps) breaks y-ties via -slope.
+    events.sort((a, b) => {
+      if (Math.abs(a.y - b.y) > RING_EPSILON) return a.y - b.y;
+      if (Math.abs(a.negSlope - b.negSlope) > RING_EPSILON) return a.negSlope - b.negSlope;
+      if (a.kind !== b.kind) return a.kind === "exit" ? -1 : 1;
+      return a.chainIndex - b.chainIndex;
+    });
+
+    const nextChain = new Map<number, number>();
+    let parityValid = true;
+    for (let index = 0; index < events.length; index += 2) {
+      const first = events[index]!;
+      const second = events[index + 1]!;
+      if (first.kind !== "exit" || second.kind !== "entry") {
+        parityValid = false;
+        break;
+      }
+      nextChain.set(first.chainIndex, second.chainIndex);
+    }
+
+    if (parityValid) {
+      const visited = new Set<number>();
+      for (let start = 0; start < chains.length; start += 1) {
+        if (visited.has(start)) continue;
+        const traced: Ring = [];
+        let cursor: number | undefined = start;
+        while (cursor !== undefined && !visited.has(cursor)) {
+          visited.add(cursor);
+          for (const point of chains[cursor]!.points) {
+            traced.push(point);
+          }
+          cursor = nextChain.get(cursor);
+        }
+        const cleaned = dedupeOpenRing(traced);
+        const signedArea = ringSignedArea(cleaned);
+        if (cleaned.length >= 3 && Math.abs(signedArea) > RING_EPSILON) {
+          if (signedArea > 0) outerRings.push(cleaned);
+          else holeRings.push(cleaned);
+        }
+      }
+    }
+  }
+
+  if (outerRings.length === 0) return [];
+  const outerEntries = outerRings.map((ring) => ({
+    outer: ring,
+    area: Math.abs(ringSignedArea(ring)),
+    holes: [] as Ring[],
+  }));
+
+  for (const hole of holeRings) {
+    if (outerEntries.length === 1) {
+      outerEntries[0]!.holes.push(hole);
+      continue;
+    }
+    const sample = hole[0]!;
+    let bestIndex = -1;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < outerEntries.length; index += 1) {
+      const candidate = outerEntries[index]!;
+      if (candidate.area < bestArea && pointInOpenRing(sample, candidate.outer)) {
+        bestArea = candidate.area;
+        bestIndex = index;
+      }
+    }
+    if (bestIndex >= 0) {
+      outerEntries[bestIndex]!.holes.push(hole);
+    }
+  }
+
+  return outerEntries.map((entry) => [entry.outer, ...entry.holes]);
 }
 
-function clipRingVertical(ring: Ring, west: number, east: number): Ring | null {
-  const open = dedupeOpenRing(openRing(ring));
-  if (open.length < 3) return null;
-  const clippedWest = clipOpenRingHalfPlane(open, west, "gte");
-  if (clippedWest.length < 3) return null;
-  const clippedEast = clipOpenRingHalfPlane(clippedWest, east, "lte");
-  if (clippedEast.length < 3 || ringAreaAbs(clippedEast) <= RING_EPSILON) return null;
-  return closeRing(clippedEast);
+function clipPolygonsVerticalHalfPlane(
+  polygons: OpenPolygon[],
+  boundaryX: number,
+  keepSide: "lte" | "gte",
+): OpenPolygon[] {
+  if (keepSide === "lte") {
+    return polygons.flatMap((polygon) => clipSinglePolygonLeft(polygon, boundaryX));
+  }
+  // 180-degree rotation (x, y) -> (-x, -y) preserves ring orientation and maps x >= L to x' <= -L.
+  const rotated = polygons.map((polygon) => polygon.map(rotateRing180));
+  const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, -boundaryX));
+  return clipped.map((polygon) => polygon.map(rotateRing180));
 }
 
 function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | null {
@@ -197,21 +378,26 @@ function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | nul
   const east = Math.max(...longitudes);
   if (west >= -180 && east <= 180) return [rings];
 
+  const basePolygon: OpenPolygon = [
+    orientOpenRing(dedupeOpenRing(openRing(outer)), "ccw"),
+    ...holes.map((hole) => orientOpenRing(dedupeOpenRing(openRing(hole)), "cw")),
+  ];
+
   const polygons: Position[][][] = [];
   const firstWindow = Math.floor((west + 180) / 360);
   const lastWindow = Math.floor((east + 180) / 360);
   for (let windowIndex = firstWindow; windowIndex <= lastWindow; windowIndex += 1) {
     const windowWest = windowIndex * 360 - 180;
     const windowEast = windowWest + 360;
-    const clippedOuter = clipRingVertical(outer, windowWest, windowEast);
-    if (!clippedOuter) continue;
+    const afterWest = clipPolygonsVerticalHalfPlane([basePolygon], windowWest, "gte");
+    if (afterWest.length === 0) continue;
+    const clipped = clipPolygonsVerticalHalfPlane(afterWest, windowEast, "lte");
+    if (clipped.length === 0) continue;
     const shift = -windowIndex * 360;
-    const normalizedOuter = closeRing(shiftRingLongitude(openRing(clippedOuter), shift, true));
-    const normalizedHoles = holes.flatMap((hole) => {
-      const clippedHole = clipRingVertical(hole, windowWest, windowEast);
-      return clippedHole ? [closeRing(shiftRingLongitude(openRing(clippedHole), shift, true))] : [];
-    });
-    polygons.push([normalizedOuter, ...normalizedHoles]);
+    for (const component of clipped) {
+      const normalized = component.map((ring) => closeRing(shiftRingLongitude(ring, shift, true)));
+      polygons.push(normalized);
+    }
   }
   return polygons.length > 0 ? polygons : null;
 }
