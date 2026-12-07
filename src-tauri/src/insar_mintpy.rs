@@ -1194,6 +1194,16 @@ const UNW_PHASE_SUFFIXES: &[&str] = &[
     "_unw_phase.tif",
 ];
 
+fn resolve_tropo_method(params: &InsarPipelineConfigParams) -> String {
+    params
+        .tropo_method
+        .as_deref()
+        .or(params.troposphere.as_deref())
+        .unwrap_or("no")
+        .trim()
+        .to_ascii_lowercase()
+}
+
 pub fn resolve_unwrap_error_method(
     raw: Option<&str>,
     has_conncomp_all: bool,
@@ -1376,13 +1386,7 @@ pub fn generate_hyp3_mintpy_cfg(
         ));
         lines.push("mintpy.unwrapError.bridgePtsRadius = 5".to_owned());
     }
-    let tropo_method = params
-        .tropo_method
-        .as_deref()
-        .or(params.troposphere.as_deref())
-        .unwrap_or("no")
-        .trim()
-        .to_ascii_lowercase();
+    let tropo_method = resolve_tropo_method(params);
     let tropo_lines = match tropo_method.as_str() {
         "pyaps" => vec![
             "mintpy.troposphericDelay.method = pyaps".to_owned(),
@@ -1539,7 +1543,7 @@ pub fn compute_portable_stage_fingerprint(
     params: &InsarPipelineConfigParams,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"eostage-stage-v1:");
+    hasher.update(b"eostage-stage-v2:");
     hasher.update(step.as_bytes());
     hasher.update(b"|prev:");
     hasher.update(prev_fingerprint.as_bytes());
@@ -1572,7 +1576,7 @@ pub fn compute_portable_stage_fingerprint(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_ascii_lowercase().replace('-', "_"))
-                .unwrap_or_else(|| "auto".to_owned());
+                .unwrap_or_else(|| "no".to_owned());
             let min_area = params
                 .unwrap_conn_comp_min_area
                 .filter(|v| v.is_finite() && *v > 0.0)
@@ -1589,7 +1593,10 @@ pub fn compute_portable_stage_fingerprint(
             let mask_ds =
                 resolve_inversion_mask_dataset(params.inversion_mask_dataset.as_deref(), w);
             let mt = params.inversion_mask_threshold.unwrap_or(0.4);
-            hasher.update(format!("|w={w}|mask={mask_ds}|mt={mt:.4}").as_bytes());
+            let tropo_method = resolve_tropo_method(params);
+            hasher.update(
+                format!("|w={w}|mask={mask_ds}|mt={mt:.4}|tropo={tropo_method}").as_bytes(),
+            );
         }
         _ => {}
     }
@@ -1627,6 +1634,11 @@ fn stage_expected_outputs_exist(mintpy_dir: &Path, step: &str) -> bool {
         "invert_network" => mintpy_dir.join("timeseries_base.h5").is_file(),
         _ => true,
     }
+}
+
+fn stage_cache_is_valid(mintpy_dir: &Path, step: &str, fingerprint: &str) -> bool {
+    read_stage_marker(mintpy_dir, step).is_some_and(|marker| marker.fingerprint == fingerprint)
+        && stage_expected_outputs_exist(mintpy_dir, step)
 }
 
 fn persist_run_status(mintpy_dir: &Path, status: &InsarPipelineRunStatus) {
@@ -1976,7 +1988,7 @@ pub fn run_pipeline_with_events(
 
             if !invalidated_downstream {
                 if let Some(marker) = read_stage_marker(&mintpy_dir, step) {
-                    if marker.fingerprint == fp && stage_expected_outputs_exist(&mintpy_dir, step) {
+                    if stage_cache_is_valid(&mintpy_dir, step, &fp) {
                         prev_fp = fp.clone();
                         if marker.timeseries_base_sha256.is_some() {
                             base_sha = marker.timeseries_base_sha256.clone();
@@ -2748,6 +2760,73 @@ mod tests {
             compute_portable_stage_fingerprint("reference_point", &f_net2, &pairs, &params2);
         assert_eq!(f_net, f_net2);
         assert_ne!(f_ref, f_ref2);
+    }
+
+    #[test]
+    fn tropo_method_change_invalidates_invert_stage_cache() {
+        let ws = temp_test_dir("tropo_cache");
+        let stages_dir = ws.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::write(ws.join("timeseries_base.h5"), b"base").unwrap();
+        let params = InsarPipelineConfigParams::default();
+        let no_tropo_fp =
+            compute_portable_stage_fingerprint("invert_network", "root", &[], &params);
+        write_atomic_json(
+            &stage_marker_path(&ws, "invert_network"),
+            &StageDoneMarker {
+                schema_version: 1,
+                step: "invert_network".to_owned(),
+                fingerprint: no_tropo_fp.clone(),
+                prev_fingerprint: "root".to_owned(),
+                duration_ms: 1,
+                completed_at: "2024-01-01T00:00:00Z".to_owned(),
+                timeseries_base_sha256: None,
+            },
+        )
+        .unwrap();
+        assert!(stage_cache_is_valid(&ws, "invert_network", &no_tropo_fp));
+
+        for method in ["pyaps", "gacos"] {
+            let mut changed = params.clone();
+            changed.tropo_method = Some(method.to_owned());
+            let changed_fp =
+                compute_portable_stage_fingerprint("invert_network", "root", &[], &changed);
+            assert_ne!(changed_fp, no_tropo_fp);
+            assert!(!stage_cache_is_valid(&ws, "invert_network", &changed_fp));
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn legacy_stage_v1_marker_is_rejected() {
+        let ws = temp_test_dir("legacy_stage_cache");
+        let stages_dir = ws.join(EOSTAGE_META_DIR).join(STAGES_SUBDIR);
+        fs::create_dir_all(&stages_dir).unwrap();
+        fs::write(ws.join("timeseries_base.h5"), b"legacy-base").unwrap();
+        let params = InsarPipelineConfigParams::default();
+        let current_fp = compute_portable_stage_fingerprint("invert_network", "root", &[], &params);
+        let mut legacy_hasher = Sha256::new();
+        legacy_hasher.update(b"eostage-stage-v1:");
+        legacy_hasher.update(b"invert_network");
+        legacy_hasher.update(b"|prev:root");
+        legacy_hasher.update(b"|w=var|mask=no|mt=0.4000");
+        let legacy_fp = bytes_to_hex(&legacy_hasher.finalize())[..16].to_owned();
+        assert_ne!(legacy_fp, current_fp);
+        write_atomic_json(
+            &stage_marker_path(&ws, "invert_network"),
+            &StageDoneMarker {
+                schema_version: 1,
+                step: "invert_network".to_owned(),
+                fingerprint: legacy_fp,
+                prev_fingerprint: "root".to_owned(),
+                duration_ms: 1,
+                completed_at: "2024-01-01T00:00:00Z".to_owned(),
+                timeseries_base_sha256: None,
+            },
+        )
+        .unwrap();
+        assert!(!stage_cache_is_valid(&ws, "invert_network", &current_fp));
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]
