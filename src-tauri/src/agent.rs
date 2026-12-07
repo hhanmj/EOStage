@@ -9692,9 +9692,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 11 base non-plugin tools (no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 16 base non-plugin tools (including 5 HyP3 tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 11, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 16, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -9756,7 +9756,7 @@ data: [DONE]
             .expect("ok envelope");
         assert_eq!(call_gated_preflight["error"], "AGENT_PLUGIN_DISABLED");
 
-        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 19), and each functional module unlocks independently
+        // 2. Install eostage-gee-plugin -> exposes the 8 gee_* tools (total 24), and each functional module unlocks independently
         let plugin_dir = root.join("plugins").join("eostage-gee-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();
         std::fs::write(
