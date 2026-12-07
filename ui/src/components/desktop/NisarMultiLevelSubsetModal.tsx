@@ -892,7 +892,7 @@ export function NisarMultiLevelSubsetModal({
               data-testid="nisar-multilevel-submit-btn"
               onClick={() => void handleSubmitSubset()}
               disabled={submitBusy || scenes.length === 0}
-              className="h-8 px-3.5 rounded-sp-sm bg-sp-accent-fill text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5"
+              className="h-8 px-3.5 rounded-sp-sm bg-sp-accent-fill text-sp-accent-ink text-xs font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5"
             >
               {submitBusy ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />

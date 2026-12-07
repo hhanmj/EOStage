@@ -2274,7 +2274,7 @@ export function ManualConditionsPanel({
                                   className={cn(
                                     "h-[26px] px-2 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border whitespace-nowrap",
                                     isSelected
-                                      ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                      ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                       : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                                   )}
                                 >
@@ -2369,7 +2369,7 @@ export function ManualConditionsPanel({
                                     className={cn(
                                       "h-[26px] px-1.5 rounded-sp-sm border text-xs font-mono transition-colors cursor-pointer select-none inline-flex items-center justify-center whitespace-nowrap",
                                       isSelected
-                                        ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                        ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                         : isNisarSBand && !opt.sBandActive
                                           ? "border-sp-line bg-sp-surface-muted/70 text-sp-text-muted hover:text-sp-text hover:bg-sp-hover"
                                           : "border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
@@ -2409,7 +2409,7 @@ export function ManualConditionsPanel({
                                       className={cn(
                                         "h-[26px] px-1.5 rounded-sp-sm border text-xs font-mono transition-colors cursor-pointer select-none inline-flex items-center justify-center whitespace-nowrap",
                                         currentTiers.includes("validated")
-                                          ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                          ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                           : "border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
                                       )}
                                     >
@@ -2425,7 +2425,7 @@ export function ManualConditionsPanel({
                                       className={cn(
                                         "h-[26px] px-1.5 rounded-sp-sm border text-xs font-mono transition-colors cursor-pointer select-none inline-flex items-center justify-center whitespace-nowrap",
                                         currentTiers.includes("provisional")
-                                          ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                          ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                           : "border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
                                       )}
                                     >
@@ -2507,7 +2507,7 @@ export function ManualConditionsPanel({
                                         "h-[26px] rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border min-w-0",
                                         isPlatformFacet ? "px-0.5 tracking-[-0.02em] w-full truncate whitespace-nowrap" : "px-2.5",
                                         isSelected
-                                          ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                          ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                           : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                                       )}
                                     >
@@ -2867,7 +2867,7 @@ export function ManualConditionsPanel({
                                   unsupported
                                     ? "border-sp-line/60 bg-sp-surface-muted text-sp-text-disabled opacity-45 cursor-not-allowed"
                                     : active
-                                      ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold cursor-pointer"
+                                      ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold cursor-pointer"
                                       : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover cursor-pointer"
                                 )}
                               >
@@ -5274,7 +5274,7 @@ export function ManualConditionsPanel({
                             className={cn(
                               "h-[26px] px-2.5 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border",
                               selectedPols.length === 0
-                                ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                 : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                             )}
                           >
@@ -5299,7 +5299,7 @@ export function ManualConditionsPanel({
                                 className={cn(
                                   "h-[26px] px-2.5 rounded-sp-sm text-xs transition-colors cursor-pointer select-none inline-flex items-center justify-center border",
                                   isSelected
-                                    ? "border-sp-accent-fill bg-sp-accent-fill text-white font-semibold"
+                                    ? "border-sp-accent-fill bg-sp-accent-fill text-sp-accent-ink font-semibold"
                                     : "border-sp-line text-sp-text-secondary bg-sp-card hover:text-sp-text hover:bg-sp-hover"
                                 )}
                               >

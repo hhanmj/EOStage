@@ -7,7 +7,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Eye, Loader2, MapPin } from "lucide-react";
+import { ChevronRight, Loader2, MapPin } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import type { AgentToolRoundPayload } from "@/lib/generated/v3-contracts";
@@ -35,13 +35,6 @@ const LOCATABLE_TOOL_IDS = new Set([
   "working_aoi_set",
   "admin_boundary_search",
   "map_workspace_action",
-]);
-
-const VIEWABLE_SEARCH_TOOL_IDS = new Set([
-  "search_progress",
-  "search_start",
-  "workbench_page",
-  "batch_page",
 ]);
 
 const PILL_HIGHLIGHT_TOOL_IDS = new Set([
@@ -86,16 +79,20 @@ export function AgentToolGroupCard({
   collapseTiming: propCollapseTiming,
   hasSubsequentUserInput = false,
   onLocateOnMap,
-  onViewOnMap,
+  onViewOnMap: _onViewOnMap,
 }: AgentToolGroupCardProps) {
   const { t } = useI18n();
   const [workStepsPrefs, setWorkStepsPrefsState] = useState(() => getWorkStepsPrefs());
   const [userToggled, setUserToggled] = useState(false);
-  const [expandedRowIndices, setExpandedRowIndices] = useState<Set<number>>(new Set());
+  const [toggledRowIndices, setToggledRowIndices] = useState<Set<number>>(new Set());
 
   const effectiveStepMode = propStepMode ?? workStepsPrefs.stepDetailMode;
   const effectiveCollapseTiming = propCollapseTiming ?? workStepsPrefs.collapseTiming;
   const isDetailed = effectiveStepMode === "detailed";
+
+  useEffect(() => {
+    setToggledRowIndices(new Set());
+  }, [effectiveStepMode]);
 
   const autoExpanded = shouldExpandToolGroupByDefault({
     stepDetailMode: effectiveStepMode,
@@ -146,7 +143,7 @@ export function AgentToolGroupCard({
     });
 
   const toggleRowDetail = (idx: number) => {
-    setExpandedRowIndices((prev) => {
+    setToggledRowIndices((prev) => {
       const next = new Set(prev);
       if (next.has(idx)) next.delete(idx);
       else next.add(idx);
@@ -284,11 +281,6 @@ export function AgentToolGroupCard({
             const toolId = rawRound.tool_id;
             const meta = resolveToolSemanticMeta(toolId);
             const canLocate = Boolean(onLocateOnMap && LOCATABLE_TOOL_IDS.has(toolId));
-            const canView = Boolean(
-              onViewOnMap &&
-                VIEWABLE_SEARCH_TOOL_IDS.has(toolId) &&
-                (typeof rawRound.result_count !== "number" || rawRound.result_count > 0)
-            );
             return (
               <div
                 key={`${rawRound.call_id || rIdx}`}
@@ -319,18 +311,6 @@ export function AgentToolGroupCard({
                   >
                     <MapPin className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
                     <span>{t("agent.toolSteps.locateOnMap")}</span>
-                  </button>
-                )}
-                {canView && (
-                  <button
-                    type="button"
-                    data-testid="btn-tool-view-map"
-                    aria-label={t("agent.toolSteps.viewOnMap")}
-                    title={t("agent.toolSteps.viewOnMap")}
-                    onClick={() => onViewOnMap?.(rawRound)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-sp-surface-muted text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
-                  >
-                    <Eye className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} aria-hidden="true" />
                   </button>
                 )}
               </div>
@@ -370,7 +350,7 @@ export function AgentToolGroupCard({
               const rawRound = rawRounds[rIdx];
               const toolId = rawRound?.tool_id;
               const meta = resolveToolSemanticMeta(toolId);
-              const isRowDetailOpen = isDetailed || expandedRowIndices.has(rIdx);
+              const isRowDetailOpen = toggledRowIndices.has(rIdx) ? !isDetailed : isDetailed;
               const displayBrief = row.summaryZh || meta.defaultBriefZh;
               const rawRec = rawRound as Record<string, unknown> | undefined;
               const targetLabel =
@@ -397,13 +377,6 @@ export function AgentToolGroupCard({
 
               const canLocate = Boolean(
                 onLocateOnMap && rawRound && toolId && LOCATABLE_TOOL_IDS.has(toolId)
-              );
-              const canView = Boolean(
-                onViewOnMap &&
-                  rawRound &&
-                  toolId &&
-                  VIEWABLE_SEARCH_TOOL_IDS.has(toolId) &&
-                  (typeof rawRound.result_count !== "number" || rawRound.result_count > 0)
               );
 
               return (
@@ -559,37 +532,20 @@ export function AgentToolGroupCard({
                         );
                       })()}
 
-                      {(canLocate || canView) && rawRound && (
+                      {canLocate && rawRound && (
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {canLocate && (
-                            <button
-                              type="button"
-                              data-testid="btn-tool-locate-map"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onLocateOnMap?.(rawRound);
-                              }}
-                              className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
-                            >
-                              <MapPin className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
-                              <span>{t("agent.toolSteps.locateOnMap")}</span>
-                            </button>
-                          )}
-                          {canView && (
-                            <button
-                              type="button"
-                              data-testid="btn-tool-view-map"
-                              aria-label={t("agent.toolSteps.viewOnMap")}
-                              title={t("agent.toolSteps.viewOnMap")}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onViewOnMap?.(rawRound);
-                              }}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-sp-line bg-sp-card text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
-                            >
-                              <Eye className={cn("h-3.5 w-3.5 shrink-0", EO_MONOCHROME_ICON_CLASS)} aria-hidden="true" />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            data-testid="btn-tool-locate-map"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onLocateOnMap?.(rawRound);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-full border border-sp-line bg-sp-card px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer select-none"
+                          >
+                            <MapPin className={cn("h-3 w-3 shrink-0", EO_MONOCHROME_ICON_CLASS)} />
+                            <span>{t("agent.toolSteps.locateOnMap")}</span>
+                          </button>
                         </div>
                       )}
                     </div>

@@ -557,7 +557,7 @@ export const AdminBoundaryModal: React.FC<AdminBoundaryModalProps> = ({
             aria-busy={submitting}
             onClick={() => void handleConfirm()}
             disabled={!selectedCandidate || submitting}
-            className="rounded-[8px] bg-sp-accent-fill text-white h-8 min-w-[96px] px-4 text-xs font-medium transition-colors hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 cursor-pointer"
+            className="rounded-[8px] bg-sp-accent-fill text-sp-accent-ink h-8 min-w-[96px] px-4 text-xs font-medium transition-colors hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 cursor-pointer"
           >
             {showSubmittingSpinner && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
             <span>{t("mapWorkbench.admin.useAsAoi")}</span>

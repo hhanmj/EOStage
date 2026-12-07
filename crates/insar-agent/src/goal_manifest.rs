@@ -11,6 +11,9 @@ const MAX_GOAL_ITEMS: usize = 12;
 pub enum GoalItemStatus {
     Pending,
     Ready,
+    CandidatesReady,
+    TaskCreated,
+    Delivered,
     PendingUser,
     CapabilityMissing,
 }
@@ -20,6 +23,9 @@ impl GoalItemStatus {
         match raw.trim() {
             "pending" => Some(Self::Pending),
             "ready" => Some(Self::Ready),
+            "candidates_ready" => Some(Self::CandidatesReady),
+            "task_created" => Some(Self::TaskCreated),
+            "delivered" => Some(Self::Delivered),
             "pending_user" => Some(Self::PendingUser),
             "capability_missing" => Some(Self::CapabilityMissing),
             _ => None,
@@ -30,9 +36,23 @@ impl GoalItemStatus {
         match self {
             Self::Pending => "pending",
             Self::Ready => "ready",
+            Self::CandidatesReady => "candidates_ready",
+            Self::TaskCreated => "task_created",
+            Self::Delivered => "delivered",
             Self::PendingUser => "pending_user",
             Self::CapabilityMissing => "capability_missing",
         }
+    }
+
+    pub fn is_terminal_satisfied(self) -> bool {
+        matches!(self, Self::Ready | Self::CandidatesReady | Self::Delivered)
+    }
+
+    pub fn requires_bind_evidence(self) -> bool {
+        matches!(
+            self,
+            Self::Ready | Self::CandidatesReady | Self::TaskCreated | Self::Delivered
+        )
     }
 }
 
@@ -58,17 +78,23 @@ impl GoalManifest {
             && self
                 .items
                 .iter()
-                .all(|item| item.status == GoalItemStatus::Ready)
+                .all(|item| item.status.is_terminal_satisfied())
     }
 
     pub fn summary_json(&self) -> Value {
         let mut ready_count = 0usize;
+        let mut candidates_ready_count = 0usize;
+        let mut task_created_count = 0usize;
+        let mut delivered_count = 0usize;
         let mut unresolved_pending_count = 0usize;
         let mut pending_user_count = 0usize;
         let mut capability_missing_count = 0usize;
         for item in &self.items {
             match item.status {
                 GoalItemStatus::Ready => ready_count += 1,
+                GoalItemStatus::CandidatesReady => candidates_ready_count += 1,
+                GoalItemStatus::TaskCreated => task_created_count += 1,
+                GoalItemStatus::Delivered => delivered_count += 1,
                 GoalItemStatus::Pending => unresolved_pending_count += 1,
                 GoalItemStatus::PendingUser => pending_user_count += 1,
                 GoalItemStatus::CapabilityMissing => capability_missing_count += 1,
@@ -93,6 +119,9 @@ impl GoalManifest {
             "title_zh": self.title_zh,
             "all_ready": self.all_ready(),
             "ready_count": ready_count,
+            "candidates_ready_count": candidates_ready_count,
+            "task_created_count": task_created_count,
+            "delivered_count": delivered_count,
             "unresolved_pending_count": unresolved_pending_count,
             "pending_user_count": pending_user_count,
             "capability_missing_count": capability_missing_count,
@@ -108,6 +137,21 @@ impl GoalManifest {
         for item in &self.items {
             let line = match item.status {
                 GoalItemStatus::Ready => format!("- ✅ **{}**：已就绪", item.label_zh),
+                GoalItemStatus::CandidatesReady => {
+                    format!(
+                        "- ✅ **{}**：已找到候选数据（检索批次已锁定）",
+                        item.label_zh
+                    )
+                }
+                GoalItemStatus::TaskCreated => {
+                    format!(
+                        "- ⏳ **{}**：已创建下载/处理任务（文件尚未完成落盘验证）",
+                        item.label_zh
+                    )
+                }
+                GoalItemStatus::Delivered => {
+                    format!("- ✅ **{}**：文件已落盘交付", item.label_zh)
+                }
                 GoalItemStatus::Pending => {
                     format!(
                         "- ⏳ **{}**：待补齐（尚未绑定真实检索批次或任务）",
@@ -145,7 +189,7 @@ impl GoalManifest {
         }
         self.items
             .iter()
-            .filter(|item| item.status != GoalItemStatus::Ready)
+            .filter(|item| !item.status.is_terminal_satisfied())
             .any(|item| !text.contains(&item.label_zh))
     }
 }
@@ -194,8 +238,16 @@ pub fn schema() -> Value {
             },
             "status": {
                 "type": "string",
-                "enum": ["pending", "ready", "pending_user", "capability_missing"],
-                "description": "bind 时更新的目标状态；设为 ready 时必须同时提供真实存在的 batch_id 或 task_id"
+                "enum": [
+                    "pending",
+                    "candidates_ready",
+                    "task_created",
+                    "delivered",
+                    "ready",
+                    "pending_user",
+                    "capability_missing"
+                ],
+                "description": "bind 时更新的目标状态：candidates_ready（已找到候选数据，需传真实 batch_id）；task_created（已建任务但未验证落盘，需传真实 task_id，不计入最终完成）；delivered（已确认任务完成/文件落盘，需传真实 task_id）；ready（兼容旧状态，需传 batch_id 或 task_id）"
             },
             "batch_id": {
                 "type": "string",
@@ -242,13 +294,20 @@ pub enum ApplyOutcome {
     Refused(Value),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreEvidenceStatus {
+    Missing,
+    Found,
+    TaskNotCompleted,
+}
+
 pub fn apply_with_store<F>(
     slot: &mut Option<GoalManifest>,
     arguments: &Value,
     verify_store: F,
 ) -> Result<ApplyOutcome, String>
 where
-    F: FnOnce(Option<&str>, Option<&str>) -> Result<bool, String>,
+    F: FnOnce(Option<&str>, Option<&str>, bool) -> Result<StoreEvidenceStatus, String>,
 {
     let map = arguments
         .as_object()
@@ -306,12 +365,12 @@ where
                 let status = match obj.get("status") {
                     None | Some(Value::Null) => GoalItemStatus::Pending,
                     Some(Value::String(raw_s)) => match GoalItemStatus::from_str(raw_s) {
-                        Some(GoalItemStatus::Ready) => {
+                        Some(st) if st.requires_bind_evidence() => {
                             return Ok(ApplyOutcome::Refused(json!({
                                 "status": "refused",
                                 "code": "goal_evidence_not_found",
                                 "item_id": item_id,
-                                "detail": "初始化清单不能直接标记 ready，请通过 action=bind 绑定真实存在的 batch_id 或 task_id"
+                                "detail": "初始化清单不能直接标记完成阶段，请通过 action=bind 绑定真实存在的 batch_id 或 task_id"
                             })));
                         }
                         Some(st) => st,
@@ -371,23 +430,56 @@ where
                 return Err("capability_missing requires non-empty note_zh".to_owned());
             }
 
-            if status == GoalItemStatus::Ready {
-                if batch_id.is_none() && task_id.is_none() {
+            if status.requires_bind_evidence() {
+                let missing_required_id = match status {
+                    GoalItemStatus::CandidatesReady => batch_id.is_none(),
+                    GoalItemStatus::TaskCreated | GoalItemStatus::Delivered => task_id.is_none(),
+                    GoalItemStatus::Ready => batch_id.is_none() && task_id.is_none(),
+                    _ => false,
+                };
+                if missing_required_id {
+                    let detail = match status {
+                        GoalItemStatus::CandidatesReady => {
+                            "标记为 candidates_ready 必须绑定真实存在的 search_batch_id"
+                        }
+                        GoalItemStatus::TaskCreated | GoalItemStatus::Delivered => {
+                            "标记为 task_created 或 delivered 必须绑定真实存在的 task_id"
+                        }
+                        _ => "标记为 ready 的配数项必须绑定真实存在的 search_batch_id 或 task_id",
+                    };
                     return Ok(ApplyOutcome::Refused(json!({
                         "status": "refused",
                         "code": "goal_evidence_not_found",
                         "item_id": item_id,
-                        "detail": "标记为 ready 的配数项必须绑定真实存在的 search_batch_id 或 task_id"
+                        "detail": detail,
                     })));
                 }
-                let exists = verify_store(batch_id.as_deref(), task_id.as_deref())?;
-                if !exists {
-                    return Ok(ApplyOutcome::Refused(json!({
-                        "status": "refused",
-                        "code": "goal_evidence_not_found",
-                        "item_id": item_id,
-                        "detail": "标记为 ready 的配数项必须绑定真实存在的 search_batch_id 或 task_id"
-                    })));
+                let evidence = match status {
+                    GoalItemStatus::CandidatesReady => {
+                        verify_store(batch_id.as_deref(), None, false)?
+                    }
+                    GoalItemStatus::TaskCreated => verify_store(None, task_id.as_deref(), false)?,
+                    GoalItemStatus::Delivered => verify_store(None, task_id.as_deref(), true)?,
+                    _ => verify_store(batch_id.as_deref(), task_id.as_deref(), false)?,
+                };
+                match evidence {
+                    StoreEvidenceStatus::Found => {}
+                    StoreEvidenceStatus::Missing => {
+                        return Ok(ApplyOutcome::Refused(json!({
+                            "status": "refused",
+                            "code": "goal_evidence_not_found",
+                            "item_id": item_id,
+                            "detail": "未在数据库查到对应的真实 search_batch_id 或 task_id"
+                        })));
+                    }
+                    StoreEvidenceStatus::TaskNotCompleted => {
+                        return Ok(ApplyOutcome::Refused(json!({
+                            "status": "refused",
+                            "code": "goal_task_not_completed",
+                            "item_id": item_id,
+                            "detail": "该下载任务尚未完成或文件尚未全部落盘，不能标记为 delivered；请先标记为 task_created 并绑定 task_id，待任务真正完成后再标为 delivered"
+                        })));
+                    }
                 }
             }
 
@@ -416,6 +508,9 @@ where
                     "all_ready": false,
                     "unresolved_pending_count": 0,
                     "ready_count": 0,
+                    "candidates_ready_count": 0,
+                    "task_created_count": 0,
+                    "delivered_count": 0,
                     "pending_user_count": 0,
                     "capability_missing_count": 0,
                     "items": []
@@ -427,27 +522,44 @@ where
     }
 }
 
-pub fn store_has_evidence(
+pub fn store_check_evidence(
     store: &TaskStore,
     batch_id: Option<&str>,
     task_id: Option<&str>,
-) -> Result<bool, String> {
+    require_task_completed: bool,
+) -> Result<StoreEvidenceStatus, String> {
     if let Some(bid) = batch_id {
         let ok = store
             .search_batch_exists(bid)
             .map_err(|err| format!("store search_batch check failed: {err}"))?;
         if !ok {
-            return Ok(false);
+            return Ok(StoreEvidenceStatus::Missing);
         }
     }
     if let Some(tid) = task_id {
-        let ok = store
+        let Some(record) = store
             .load_task_record(tid)
             .map_err(|err| format!("store load_task_record failed: {err}"))?
-            .is_some();
-        if !ok {
-            return Ok(false);
+        else {
+            return Ok(StoreEvidenceStatus::Missing);
+        };
+        if require_task_completed
+            && record.runtime.status != insar_core::TaskLifecycleStatus::Completed
+        {
+            return Ok(StoreEvidenceStatus::TaskNotCompleted);
         }
     }
-    Ok(batch_id.is_some() || task_id.is_some())
+    if batch_id.is_some() || task_id.is_some() {
+        Ok(StoreEvidenceStatus::Found)
+    } else {
+        Ok(StoreEvidenceStatus::Missing)
+    }
+}
+
+pub fn store_has_evidence(
+    store: &TaskStore,
+    batch_id: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<bool, String> {
+    Ok(store_check_evidence(store, batch_id, task_id, false)? == StoreEvidenceStatus::Found)
 }

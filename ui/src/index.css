@@ -613,6 +613,21 @@ body,
 }
 
 /* 全局字号即时缩放：让固定像素工具类在外观“字号（小/标准/大/特大）”切换时在设置、对话与工作台同步生效，且不破坏 Leaflet 鼠标坐标 */
+.sp-modern .text-\[9px\] {
+  font-size: calc(9px * var(--sp-font-scale, 1));
+}
+.sp-modern .text-\[10px\] {
+  font-size: calc(10px * var(--sp-font-scale, 1));
+}
+.sp-modern .text-\[10\.5px\] {
+  font-size: calc(10.5px * var(--sp-font-scale, 1));
+}
+.sp-modern .text-\[11px\] {
+  font-size: calc(11px * var(--sp-font-scale, 1));
+}
+.sp-modern .text-\[11\.5px\] {
+  font-size: calc(11.5px * var(--sp-font-scale, 1));
+}
 .sp-modern .text-\[12px\] {
   font-size: calc(12px * var(--sp-font-scale, 1));
 }
@@ -648,6 +663,23 @@ body,
 }
 .sp-modern .text-\[24px\] {
   font-size: calc(24px * var(--sp-font-scale, 1));
+}
+/* 侧边栏图标与行高随全局字号同步温和缩放（高于单类 Tailwind 工具类权重，确保真实字体放大生效） */
+.sp-modern svg.sp-rail-icon,
+.sp-modern .sp-rail-icon {
+  width: calc(15px * var(--sp-font-scale, 1));
+  height: calc(15px * var(--sp-font-scale, 1));
+}
+.sp-modern .sp-rail-row {
+  height: calc(30px * var(--sp-font-scale, 1));
+}
+.sp-modern .sp-rail-icon-btn {
+  width: calc(30px * var(--sp-font-scale, 1));
+  height: calc(30px * var(--sp-font-scale, 1));
+}
+.sp-modern .sp-rail-header-icon-btn {
+  width: calc(27px * var(--sp-font-scale, 1));
+  height: calc(27px * var(--sp-font-scale, 1));
 }
 
 body {
@@ -692,7 +724,7 @@ input[type="password"]::-ms-clear {
   padding: 2px 8px;
   background: var(--sp-success-bg);
   color: var(--sp-success-text);
-  font-size: 12px;
+  font-size: calc(12px * var(--sp-font-scale, 1));
   font-weight: 600;
   border-radius: 9999px;
 }
@@ -708,7 +740,7 @@ input[type="password"]::-ms-clear {
   padding: 2px 8px;
   background: var(--sp-badge-neutral-bg);
   color: var(--sp-badge-neutral-text);
-  font-size: 12px;
+  font-size: calc(12px * var(--sp-font-scale, 1));
   font-weight: 500;
   border-radius: 9999px;
 }
@@ -737,6 +769,9 @@ input[type="password"]::-ms-clear {
     border-color var(--sp-duration-fast) var(--sp-ease);
   white-space: nowrap;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), var(--sp-shadow-card);
+}
+.sp-modern .cred-action-btn {
+  font-size: calc(13px * var(--sp-font-scale, 1));
 }
 .cred-action-btn:hover:not(:disabled) {
   background: var(--sp-btn-hover-bg);
@@ -1832,7 +1867,7 @@ select optgroup {
   gap: 5px;
   min-width: 0;
   padding: 3px 6px;
-  font-size: 12px;
+  font-size: calc(12px * var(--sp-font-scale, 1));
   border-radius: 7px;
   transition: color 160ms var(--sp-ease);
 }
@@ -1892,7 +1927,7 @@ select optgroup {
   justify-content: center;
   height: 24px;
   padding: 0 9px;
-  font-size: 12px;
+  font-size: calc(12px * var(--sp-font-scale, 1));
   border-radius: 9999px;
   cursor: pointer;
   user-select: none;
@@ -2060,7 +2095,7 @@ select optgroup {
   border: 1px solid var(--sp-line);
   box-shadow: var(--sp-shadow-overlay);
   color: var(--sp-text);
-  font-size: 12px;
+  font-size: calc(12px * var(--sp-font-scale, 1));
   font-weight: 500;
   white-space: nowrap;
   opacity: 0;
@@ -2715,6 +2750,57 @@ select optgroup {
   height: 13px;
 }
 
+.cds-split-pill-horizontal {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.94);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 28px;
+  height: 12px;
+  border-radius: 9999px;
+  background-color: var(--sp-surface);
+  border: 1px solid var(--sp-line);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 220ms var(--sp-spring-pill),
+    opacity 180ms var(--sp-ease),
+    border-color 180ms var(--sp-ease),
+    box-shadow 220ms var(--sp-ease);
+}
+
+.cds-split-pill-horizontal > span {
+  width: 11px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background-color: var(--sp-text-muted);
+  transition:
+    background-color 180ms var(--sp-ease),
+    width 220ms var(--sp-spring-pill);
+}
+
+[role="separator"]:hover .cds-split-pill-horizontal,
+[role="separator"]:focus-visible .cds-split-pill-horizontal,
+.cds-split-pill-horizontal.is-dragging {
+  transform: translate(-50%, -50%) scale(1.04);
+  opacity: 1;
+  border-color: color-mix(in srgb, var(--sp-accent) 45%, var(--sp-line));
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.14);
+}
+
+[role="separator"]:hover .cds-split-pill-horizontal > span,
+[role="separator"]:focus-visible .cds-split-pill-horizontal > span,
+.cds-split-pill-horizontal.is-dragging > span {
+  background-color: var(--sp-accent);
+  width: 13px;
+}
+
 /* loading-states 动效原语（零文本 blur，仅位移与透明度变换） */
 @keyframes spRefreshTurn {
   from {
@@ -2994,6 +3080,7 @@ select optgroup {
   .cds-secondary-pill,
   .cds-decision-card,
   .cds-split-pill > span,
+  .cds-split-pill-horizontal > span,
   .sp-chat-token-chip,
   .eo-settings-btn-primary,
   .eo-settings-btn-secondary,
@@ -3016,7 +3103,8 @@ select optgroup {
     filter: none !important;
   }
 
-  .cds-split-pill {
+  .cds-split-pill,
+  .cds-split-pill-horizontal {
     transition: none !important;
     transform: translate(-50%, -50%) !important;
   }

@@ -16,6 +16,7 @@ export const CSP_ALLOWED_IMAGE_HOSTS = new Set<string>([
   "cumulus.asf.earthdatacloud.nasa.gov",
   "data.lpdaac.earthdatacloud.nasa.gov",
   "sentinel-cogs.s3.us-west-2.amazonaws.com",
+  "s3.amazonaws.com",
   "earthengine.googleapis.com",
   "bhoonidhi.nrsc.gov.in",
   "tile.openstreetmap.org",

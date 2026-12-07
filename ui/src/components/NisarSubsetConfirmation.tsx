@@ -238,7 +238,7 @@ export function NisarSubsetConfirmation({
             type="button"
             onClick={() => void confirm()}
             disabled={busy || outputRoot.trim().length === 0}
-            className="eo-settings-btn-primary h-8 rounded-sp-sm bg-sp-accent-fill px-4 text-xs font-semibold text-[var(--sp-on-accent-fill,#fff)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            className="eo-settings-btn-primary h-8 rounded-sp-sm bg-sp-accent-fill px-4 text-xs font-semibold text-sp-accent-ink hover:opacity-90 disabled:opacity-50 cursor-pointer"
           >
             {busy ? "创建中…" : "确认创建裁剪任务"}
           </button>

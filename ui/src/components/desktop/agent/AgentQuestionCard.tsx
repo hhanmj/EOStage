@@ -506,7 +506,7 @@ export function AgentQuestionCard({
                       data-testid="agent-question-submit-multi"
                       disabled={interactionDisabled || effectiveMulti.length === 0}
                       onClick={handleConfirmLegacyMulti}
-                      className="ml-auto inline-flex items-center gap-1 rounded-lg bg-sp-accent-fill px-3 py-1.5 text-xs font-medium text-white hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+                      className="ml-auto inline-flex items-center gap-1 rounded-lg bg-sp-accent-fill px-3 py-1.5 text-xs font-medium text-sp-accent-ink hover:opacity-95 disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
                     >
                       {t("agent.question.submitButton")}（{effectiveMulti.length}）
                     </button>

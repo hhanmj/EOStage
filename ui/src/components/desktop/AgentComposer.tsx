@@ -38,9 +38,11 @@ import {
   MAX_COMPOSER_ATTACHMENTS,
   extractClipboardFiles,
   formatAttachmentSize,
+  mergeUniqueComposerAttachments,
   readFileAsComposerAttachment,
   type ComposerAttachment,
 } from "./agent/composerAttachments";
+import { ImageLightboxModal, type LightboxImageItem } from "@/components/ui/ImageLightboxModal";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { isMacPlatform } from "@/lib/platformShortcuts";
@@ -361,6 +363,7 @@ export function AgentComposer({
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imeGuardRef = useRef(createImeEnterGuardState());
+  const [composerLightboxIndex, setComposerLightboxIndex] = useState<number | null>(null);
 
   useEffect(() => {
     if (!focusNonce) return;
@@ -548,7 +551,7 @@ export function AgentComposer({
         }
       }
       if (nextItems.length > 0) {
-        setLocalAttachments((prev) => [...prev, ...nextItems].slice(0, MAX_COMPOSER_ATTACHMENTS));
+        setLocalAttachments((prev) => mergeUniqueComposerAttachments(prev, nextItems));
       }
       if (firstError) {
         setLocalAttachmentError(firstError);
@@ -824,8 +827,16 @@ export function AgentComposer({
               data-testid="composer-attachments-strip"
               className="mb-2 flex flex-wrap items-center gap-2 px-1"
             >
-              {effectiveAttachments.map((att) =>
-                att.kind === "image" && att.previewUrl ? (
+              {effectiveAttachments.map((att) => {
+                const imageAttachments = effectiveAttachments.filter(
+                  (item): item is ComposerAttachment & { previewUrl: string } =>
+                    item.kind === "image" && Boolean(item.previewUrl)
+                );
+                const imgIdx =
+                  att.kind === "image" && att.previewUrl
+                    ? imageAttachments.findIndex((item) => item.id === att.id)
+                    : -1;
+                return att.kind === "image" && att.previewUrl ? (
                   <div
                     key={att.id}
                     data-testid={`composer-attachment-item-${att.id}`}
@@ -833,16 +844,27 @@ export function AgentComposer({
                     title={`${att.name} (${formatAttachmentSize(att.sizeBytes)})`}
                     className="group/att relative h-12 w-12 shrink-0 overflow-hidden rounded-[8px] border border-sp-line bg-sp-surface-muted"
                   >
-                    <img
-                      src={att.previewUrl}
-                      alt={att.name}
-                      className="h-full w-full object-cover"
-                    />
+                    <button
+                      type="button"
+                      data-testid={`composer-attachment-preview-${att.id}`}
+                      aria-label={`预览 ${att.name}`}
+                      onClick={() => setComposerLightboxIndex(Math.max(0, imgIdx))}
+                      className="block h-full w-full cursor-zoom-in border-0 bg-transparent p-0"
+                    >
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        className="h-full w-full object-cover"
+                      />
+                    </button>
                     <button
                       type="button"
                       data-testid={`composer-attachment-remove-${att.id}`}
                       aria-label={t("agent.composer.removeAttachmentAria", { name: att.name })}
-                      onClick={() => handleRemoveAttachmentItem(att.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveAttachmentItem(att.id);
+                      }}
                       className="absolute top-0.5 right-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full bg-black/70 text-white hover:bg-black cursor-pointer transition-opacity"
                     >
                       <X className="h-2.5 w-2.5" />
@@ -873,8 +895,8 @@ export function AgentComposer({
                       <X className="h-3 w-3" />
                     </button>
                   </div>
-                )
-              )}
+                );
+              })}
             </div>
           )}
 
@@ -1337,6 +1359,20 @@ export function AgentComposer({
           </div>
         </div>
       </div>
+      <ImageLightboxModal
+        open={composerLightboxIndex !== null}
+        initialIndex={composerLightboxIndex ?? 0}
+        onClose={() => setComposerLightboxIndex(null)}
+        images={effectiveAttachments
+          .filter((item): item is ComposerAttachment & { previewUrl: string } =>
+            item.kind === "image" && Boolean(item.previewUrl)
+          )
+          .map<LightboxImageItem>((item) => ({
+            src: item.previewUrl,
+            alt: item.name,
+            name: item.name,
+          }))}
+      />
     </div>
   );
 }

@@ -80,6 +80,8 @@ impl RmcpStdioClient {
             return Err(ModelError::new(ErrorKind::Parameter, None));
         }
         let mut command = tokio::process::Command::new(executable);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
         command.args(args);
         // Dropping the client, or giving up on the handshake, ends the server.
         command.kill_on_drop(true);

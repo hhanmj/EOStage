@@ -824,6 +824,7 @@ fn sha256_file(path: &Path) -> Result<String, &'static str> {
 /// protocol state is involved.
 fn compat_worker_command(component_path: &std::path::Path) -> Command {
     let mut command = Command::new(component_path);
+    insar_gis::apply_no_window(&mut command);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

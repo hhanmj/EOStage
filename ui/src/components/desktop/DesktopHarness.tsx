@@ -912,7 +912,7 @@ export function DesktopHarness({
                     className={cn(
                       "px-2.5 py-1 rounded-sm text-xs font-medium transition-colors duration-fast ease-sp cursor-pointer",
                       agentSubscene === sub.id
-                        ? "bg-sp-accent-fill text-white shadow-card"
+                        ? "bg-sp-accent-fill text-sp-accent-ink shadow-card"
                         : "bg-sp-surface text-sp-text-secondary border border-sp-line hover:bg-sp-hover"
                     )}
                   >

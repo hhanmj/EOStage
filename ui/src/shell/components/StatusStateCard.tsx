@@ -129,7 +129,7 @@ export const StatusStateCard: React.FC<StatusStateCardProps> = ({
               type="button"
               onClick={action.onClick}
               disabled={action.disabled}
-              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-white shadow-card enabled:hover:opacity-90 disabled:opacity-50 transition-colors duration-fast ease-sp cursor-pointer"
+              className="inline-flex h-sp-control items-center gap-2 rounded-sp-sm bg-sp-accent-fill px-4 text-[13px] font-semibold text-sp-accent-ink shadow-card enabled:hover:opacity-90 disabled:opacity-50 transition-colors duration-fast ease-sp cursor-pointer"
             >
               {action.icon && React.createElement(action.icon, { className: "h-3.5 w-3.5" })}
               <span>{action.label}</span>

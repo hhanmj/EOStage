@@ -17,6 +17,8 @@ const EARTHENGINE_TILE_ORIGIN: &str = "https://earthengine.googleapis.com";
 const PLANETARY_COMPUTER_PREVIEW_ORIGIN: &str = "https://planetarycomputer.microsoft.com";
 const WAYBACK_TILE_ORIGIN: &str = "https://wayback-a.maptiles.arcgis.com";
 const ONBOARDING_ATLAS_CDN_ORIGIN: &str = "https://earth.eostage.org";
+// Public zero-key DEM tiles used only by the 3D globe terrain source.
+const TERRAIN_DEM_ORIGIN: &str = "https://s3.amazonaws.com";
 // Result-row Browse/Thumbnail hosts emitted by the provider mappers (including
 // PR #32 ECOSTRESS/EMIT LPDAAC public browse PNGs and Earth Search S2 COG
 // thumbnails); the insar-provider browse_image_policy test keeps this aligned.
@@ -283,10 +285,15 @@ fn assert_reviewed_image_policy(
         PLANETARY_COMPUTER_PREVIEW_ORIGIN,
         WAYBACK_TILE_ORIGIN,
         ONBOARDING_ATLAS_CDN_ORIGIN,
+        TERRAIN_DEM_ORIGIN,
     ]);
     expected_image_sources.extend(expected_strings(&RESULT_BROWSE_ORIGINS));
     expected_image_sources.extend(enabled_map_external_origins());
     assert_eq!(sources.get("img-src"), Some(&expected_image_sources));
+    assert_eq!(
+        sources.get("worker-src"),
+        Some(&expected_strings(&["'self'", "blob:"]))
+    );
     assert_eq!(
         sources.get("connect-src"),
         Some(&expected_strings(expected_connect_sources))
@@ -299,13 +306,17 @@ fn profiles_allow_only_reviewed_preview_and_basemap_image_origins() {
     let production = csp(&read_json("tauri.conf.json"), "csp");
     let development = csp(&read_json("tauri.dev.conf.json"), "devCsp");
 
-    assert_reviewed_image_policy(&production, &["'self'", "ipc:", "http://ipc.localhost"]);
+    assert_reviewed_image_policy(
+        &production,
+        &["'self'", "ipc:", "http://ipc.localhost", TERRAIN_DEM_ORIGIN],
+    );
     assert_reviewed_image_policy(
         &development,
         &[
             "'self'",
             "ipc:",
             "http://ipc.localhost",
+            TERRAIN_DEM_ORIGIN,
             "http://127.0.0.1:5173",
             "ws://127.0.0.1:5173",
         ],
@@ -332,6 +343,7 @@ fn ordinary_development_and_capability_boundaries_remain_closed() {
             "'self'",
             "ipc:",
             "http://ipc.localhost",
+            TERRAIN_DEM_ORIGIN,
             "http://127.0.0.1:5173",
             "ws://127.0.0.1:5173",
         ])

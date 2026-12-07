@@ -307,24 +307,18 @@ test.afterEach(() => {
   window.location.hash = "";
 });
 
-test("the provider total leads, a page that has not arrived shows loading and fills in", async () => {
-  const script = installBridge(300, 600);
+test("the provider total leads, a partial first prefix shows loading and completes, and remaining pages stay accumulated", async () => {
+  const script = installBridge(120, 600);
   const view = await startLoadingSearch();
 
-  assert.ok(view.getByText("600 景", { exact: true }));
-  assert.equal(view.getByTestId("result-loaded-count").textContent, "已载入 300 / 600");
-  assert.ok(view.getByText("第 1 / 3 页", { exact: true }));
-
-  fireEvent.click(view.getByRole("button", { name: "下一页", exact: true }));
-  fireEvent.click(view.getByRole("button", { name: "下一页", exact: true }));
-  await waitFor(() => assert.ok(view.getByText("第 3 / 3 页", { exact: true })));
+  assert.ok(view.getByText("120 / 600 景", { exact: true }));
+  assert.equal(view.getByTestId("result-loaded-count").textContent, "已载入 120 / 600");
   await waitFor(() => assert.ok(view.getByTestId("result-page-loading")));
-  assert.equal(view.container.querySelector("[data-scene-id]"), null, "a page that has not arrived is never an empty list");
 
   script.arrived = 600;
-  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-501"]')), { timeout: 4000 });
-  assert.ok(view.container.querySelector('[data-scene-id="s1-item-600"]'));
-  await waitFor(() => assert.equal(view.getByTestId("result-loaded-count").textContent, "已载入 600 / 600"));
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-250"]')), { timeout: 4000 });
+  await waitFor(() => assert.ok(view.getByText("250 / 600 景", { exact: true })));
+  assert.equal(view.getByTestId("result-loaded-count").textContent, "已载入 600 / 600");
 });
 
 test("select-all over every match hides below 250 scenes and waits when >= 250 while rows can still be checked and downloaded one by one", async () => {
@@ -372,7 +366,7 @@ test("cancel keeps the arrived rows and marks them possibly incomplete", async (
   await waitFor(() => assert.deepEqual(script.cancels, [REQUEST]));
   await waitFor(() => assert.ok(view.getByTestId("result-possibly-incomplete")), { timeout: 3000 });
   assert.equal(view.getByTestId("result-possibly-incomplete").textContent, "未能完整载入");
-  assert.ok(view.getByText("60 景", { exact: true }));
+  assert.ok(view.getByText("60 / 60 景", { exact: true }));
   assert.equal(view.queryByTestId("result-loaded-count"), null);
   assert.equal(view.queryByRole("button", { name: "全选全部", exact: true }), null);
   assert.equal(view.queryByRole("button", { name: "取消检索", exact: true }), null);
@@ -383,7 +377,7 @@ test("a total above 10,000 asks to narrow the search, in English too", async () 
   installBridge(60, 25_000);
   const view = await startLoadingSearch("en");
 
-  assert.ok(view.getByText("25000 scenes", { exact: true }));
+  assert.ok(view.getByText("60 / 25000 scenes", { exact: true }));
   assert.equal(view.getByTestId("result-loaded-count").textContent, "Loaded 60 / 25000");
   assert.equal(
     view.getByTestId("result-over-ceiling").textContent,
