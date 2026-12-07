@@ -167,6 +167,42 @@ test("effective guest selection coerces persisted paid ids and prefers vision fo
   assert.equal(modelSelectionLabel([official], paid, { preferVision: true }), "free-vision");
 });
 
+test("guest image resolution handles null selection and fails closed without vision", () => {
+  const official: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  assert.equal(resolveEffectiveModelSelection([official], null), null);
+  assert.deepEqual(resolveEffectiveModelSelection([official], null, { preferVision: true }), {
+    channel_id: "eostage-official",
+    model_id: "free-vision",
+  });
+  assert.equal(modelSelectionLabel([official], null, { preferVision: true }), "free-vision");
+
+  const textOnly: AgentChannelView = {
+    ...official,
+    models: official.models.filter((model) => model.id !== "free-vision"),
+  };
+  assert.equal(resolveEffectiveModelSelection([textOnly], null, { preferVision: true }), null);
+  assert.equal(resolveActiveModelMeta([textOnly], null, { preferVision: true }).modelLabel, undefined);
+
+  const noFree: AgentChannelView = {
+    ...official,
+    models: official.models.filter((model) => model.is_free !== true),
+  };
+  assert.equal(resolveEffectiveModelSelection([noFree], null, { preferVision: true }), null);
+  assert.equal(resolveEffectiveModelSelection([noFree], null), null);
+});
+
 test("normalization trims ids, keeps default selectable, and forces off to null", () => {
   const normalized = normalizeChannelModels(" gpt-default ", [
     { ...channel.models![0], id: " gpt-default ", reasoning_levels: [{ level: "off", value: "off" }, { level: "high", value: " high " }] },

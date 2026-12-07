@@ -1116,7 +1116,23 @@ pub fn login_complete_code(
     exchange_ticket_and_activate(application, &data_root, &ticket, &device_hash)
 }
 
-pub fn account_logout(application: &AgentApplication) -> Result<EOStageAccountStatus, String> {
+pub(crate) fn clear_logged_out_account_state<K: ChannelKeys>(
+    data_root: &Path,
+    host: &AgentHostState,
+    keys: &K,
+) {
+    clear_local_official_account_state_with(data_root, keys);
+    host.invalidate_guest_cache();
+}
+
+pub(crate) fn invalidate_guest_cache_after_catalog_refresh(host: &AgentHostState) {
+    host.invalidate_guest_cache();
+}
+
+pub fn account_logout(
+    application: &AgentApplication,
+    host: &AgentHostState,
+) -> Result<EOStageAccountStatus, String> {
     let data_root = application
         .data_root()
         .ok_or_else(|| "应用数据目录不可用".to_owned())?;
@@ -1132,7 +1148,7 @@ pub fn account_logout(application: &AgentApplication) -> Result<EOStageAccountSt
                 .send();
         }
     }
-    clear_local_official_account_state(&data_root);
+    clear_logged_out_account_state(&data_root, host, &DesktopKeys);
     Ok(EOStageAccountStatus {
         logged_in: false,
         session_expired: false,
@@ -1206,19 +1222,10 @@ pub fn sync_official_models(
                 .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
         },
     )?;
-    // Read the freshly merged catalog, not a channel view that may still carry
-    // the previous in-memory guest allowlist override.
-    let official = ChannelStore::new(data_root.join("agent"))
-        .saved(OFFICIAL_CHANNEL_ID)
-        .map_err(|_| "读取官方模型目录失败".to_owned())?
-        .ok_or_else(|| "官方模型目录缺失".to_owned())?;
-    let free_models = official
-        .models
-        .iter()
-        .filter(|model| model.is_free == Some(true))
-        .map(|model| model.id.clone())
-        .collect();
-    host.set_guest_free_models(free_models);
+    // A public catalog refresh is not a guest-token allowlist. Drop both
+    // token-bound caches so the next guest turn fetches a matching authoritative
+    // token + allowlist instead of dispatching with the pre-refresh token.
+    invalidate_guest_cache_after_catalog_refresh(host);
     host.channels_get()
         .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
 }

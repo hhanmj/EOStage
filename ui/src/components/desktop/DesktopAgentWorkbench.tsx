@@ -1116,6 +1116,21 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   // 4. 事件流与游标
   const [events, setEvents] = useState<AgentStreamEvent[]>([]);
+  const sessionHasImages = useMemo(() => events.some((event) => {
+    if (event.kind !== "message") return false;
+    const payload = event.payload as {
+      role?: unknown;
+      text?: unknown;
+      context?: { attachments?: Array<{ kind?: unknown }> };
+    };
+    if (payload.role !== "user") return false;
+    if (payload.context?.attachments?.some((attachment) => attachment.kind === "image") === true) {
+      return true;
+    }
+    return typeof payload.text === "string"
+      && payload.text.includes("[附带 ")
+      && payload.text.includes(" 张图片，历史轮次仅保留文字]");
+  }), [events]);
   const cursorRef = useRef<number>(0);
   const seenSearchCallIdsRef = useRef<Set<string>>(new Set());
 
@@ -3644,7 +3659,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           Object.prototype.hasOwnProperty.call(sessionModelSelections, "__global__")
             ? sessionModelSelections["__global__"]
             : (modelSelectionRef.current ?? readStoredModelSelection()),
-          { preferVision: wireAttachments.some((attachment) => attachment.kind === "image") }
+          { preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image") }
         );
         sessionModelSelections[created.session_id] = draftSelection;
         modelSelectionRef.current = draftSelection;
@@ -3733,7 +3748,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         null,
         null,
         resolveEffectiveModelSelection(channels, activeModelSelection, {
-          preferVision: wireAttachments.some((attachment) => attachment.kind === "image"),
+          preferVision: sessionHasImages || wireAttachments.some((attachment) => attachment.kind === "image"),
         })
       );
       const sendContext =
@@ -5264,6 +5279,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     isRunning={Boolean(activeRunId)}
                     onStop={handleCancelRun}
                     attachments={composerAttachments}
+                    sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}
@@ -6467,6 +6483,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     onStop={handleCancelRun}
                     allowSendWhileBusy
                     attachments={composerAttachments}
+                    sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
                     attachmentError={attachmentError}

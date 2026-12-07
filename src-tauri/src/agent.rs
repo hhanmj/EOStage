@@ -4390,8 +4390,9 @@ pub struct AgentHostState {
     root: Option<PathBuf>,
     host: Mutex<Option<Arc<DesktopAgentHost>>>,
     notifier: Mutex<Option<AgentHostNotifier>>,
-    /// Latest server-authoritative guest allowlist, shared with channel views
-    /// so the UI never advertises a model that Rust will reject.
+    /// Guest credentials and the latest server-authoritative allowlist are
+    /// shared with model routing so logout/catalog refresh can invalidate both.
+    guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
     search_sync_registered: std::sync::atomic::AtomicBool,
 }
@@ -4404,6 +4405,7 @@ impl AgentHostState {
             root,
             host: Mutex::new(None),
             notifier: Mutex::new(None),
+            guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         }
@@ -4461,7 +4463,7 @@ impl AgentHostState {
                 root,
                 application: self.application.clone(),
                 client_cache: std::sync::Mutex::new(None),
-                guest_token: std::sync::Mutex::new(None),
+                guest_token: std::sync::Arc::clone(&self.guest_token),
                 guest_free_models: std::sync::Arc::clone(&self.guest_free_models),
             },
         )
@@ -4547,9 +4549,15 @@ impl AgentHostState {
             .collect())
     }
 
-    pub(crate) fn set_guest_free_models(&self, models: Vec<String>) {
-        if let Ok(mut slot) = self.guest_free_models.lock() {
-            *slot = Some(models);
+    /// Drop token-bound guest state together. Callers must never clear only
+    /// the token or only the allowlist: either half alone can make the UI and
+    /// the next request disagree about which models are usable.
+    pub(crate) fn invalidate_guest_cache(&self) {
+        if let Ok(mut token) = self.guest_token.lock() {
+            *token = None;
+        }
+        if let Ok(mut models) = self.guest_free_models.lock() {
+            *models = None;
         }
     }
 
@@ -5475,7 +5483,7 @@ pub struct DesktopModels {
     client_cache: std::sync::Mutex<Option<(String, String, u64, ModelClient)>>,
     /// Guest bearer tokens never touch the keyring or channel metadata. They
     /// are scoped to this desktop model source and refreshed near expiry.
-    guest_token: std::sync::Mutex<Option<crate::eostage_account::GuestToken>>,
+    guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 fn session_prompt_cache_key(session_id: &str) -> String {
@@ -5597,7 +5605,10 @@ impl DesktopModels {
                 if disabled.is_provider_disabled(&selection.channel_id) {
                     return Err(HostError::ModelUnavailable);
                 }
-                if !crate::eostage_account::is_official_channel_id(&selection.channel_id)
+                let official_guest_coercion =
+                    crate::eostage_account::is_official_channel_id(&selection.channel_id)
+                        && load_session_token(&selection.channel_id)?.is_none();
+                if !official_guest_coercion
                     && disabled.is_model_disabled(&selection.channel_id, &selection.model_id)
                 {
                     return Err(HostError::ModelUnavailable);
@@ -5719,18 +5730,19 @@ impl DesktopModels {
                     model.id == requested_model_id
                         && (!has_images || model.input_types.iter().any(|kind| kind == "image"))
                 });
-                let chosen = selected
-                    .or_else(|| {
-                        if has_images {
+                let chosen = if has_images {
+                    selected
+                        .or_else(|| {
                             eligible
                                 .iter()
                                 .find(|model| model.input_types.iter().any(|kind| kind == "image"))
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| eligible.first())
-                    .ok_or(HostError::GuestFreeUnconfigured)?;
+                        })
+                        .ok_or(HostError::GuestVisionUnavailable)?
+                } else {
+                    selected
+                        .or_else(|| eligible.first())
+                        .ok_or(HostError::GuestFreeUnconfigured)?
+                };
                 let requested_level = selection
                     .and_then(|selection| selection.reasoning_level.as_deref())
                     .filter(|level| {
@@ -6085,7 +6097,7 @@ mod tests {
             root: root.to_path_buf(),
             application,
             client_cache: std::sync::Mutex::new(None),
-            guest_token: std::sync::Mutex::new(None),
+            guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
@@ -6776,6 +6788,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn logged_out_image_turn_without_vision_free_model_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-no-vision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
+        let models = test_desktop_models(&root);
+        let error = models
+            .open_internal_with_auth_and_attachments(
+                None,
+                None,
+                |_| Ok(None),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        vec!["free-model".into()],
+                    ))
+                },
+                Arc::new(|| {}),
+                true,
+            )
+            .err()
+            .expect("guest request must fail closed");
+        assert_eq!(error.code(), "guest_vision_unavailable");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logged_out_empty_live_allowlist_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-empty-allowlist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
+        let models = test_desktop_models(&root);
+        let error = models
+            .open_internal_with_auth(
+                None,
+                None,
+                |_| Ok(None),
+                || {
+                    Ok(crate::eostage_account::GuestToken::with_free_models(
+                        "eos_guest_test",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs() as i64
+                            + 3600,
+                        Vec::new(),
+                    ))
+                },
+                Arc::new(|| {}),
+            )
+            .err()
+            .expect("guest request must fail closed");
+        assert_eq!(error.code(), "guest_free_unconfigured");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logged_in_disabled_official_model_is_still_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-disabled-logged-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        seed_official_channel(&root, "http://127.0.0.1:9/v1".into(), "paid-model");
+        save_disabled_items_at(
+            &root,
+            &AgentDisabledItems {
+                disabled_models: vec!["eostage-official::paid-model".into()],
+                ..AgentDisabledItems::default()
+            },
+        )
+        .unwrap();
+        let models = test_desktop_models(&root);
+        let error = models
+            .open_internal_with_auth(
+                None,
+                Some(&ModelSelection {
+                    channel_id: crate::eostage_account::OFFICIAL_CHANNEL_ID.into(),
+                    model_id: "paid-model".into(),
+                    reasoning_level: None,
+                }),
+                |_| Ok(Some(Zeroizing::new("eos_sess_test".to_owned()))),
+                || panic!("logged-in requests must not mint a guest token"),
+                Arc::new(|| {}),
+            )
+            .err()
+            .expect("guest request must fail closed");
+        assert_eq!(error.code(), "AGENT_MODEL_UNAVAILABLE");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn test_host_state(root: &Path) -> AgentHostState {
+        AgentHostState::new(AgentApplication(Arc::new(
+            insar_application_service::ApplicationService::new(
+                insar_application_service::ApplicationServiceConfig::store(
+                    root.join("fixture.sqlite"),
+                ),
+            ),
+        )))
+    }
+
+    fn seed_host_guest_cache(state: &AgentHostState) {
+        *state.guest_token.lock().unwrap() =
+            Some(crate::eostage_account::GuestToken::with_free_models(
+                "eos_guest_test",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    + 3600,
+                vec!["free-model".into()],
+            ));
+        *state.guest_free_models.lock().unwrap() = Some(vec!["free-model".into()]);
+    }
+
+    #[test]
+    fn logout_cache_invalidation_clears_token_and_live_allowlist() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-logout-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = test_host_state(&root);
+        seed_host_guest_cache(&state);
+        crate::eostage_account::clear_logged_out_account_state(
+            &root,
+            &state,
+            &SessionKeys::default(),
+        );
+        assert!(state.guest_token.lock().unwrap().is_none());
+        assert!(state.guest_free_models.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_refresh_invalidation_clears_token_authoritative_guest_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "sceneport-guest-refresh-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let state = test_host_state(&root);
+        seed_host_guest_cache(&state);
+        crate::eostage_account::invalidate_guest_cache_after_catalog_refresh(&state);
+        assert!(state.guest_token.lock().unwrap().is_none());
+        assert!(state.guest_free_models.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn approve_test_extension_call_with_expiry(
         svc: &DesktopGeeAgentService,
         tool_id: &str,
@@ -7132,6 +7327,7 @@ data: [DONE]
             root: Some(root.clone()),
             host: Mutex::new(None),
             notifier: Mutex::new(None),
+            guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7203,6 +7399,7 @@ data: [DONE]
             root: Some(root.clone()),
             host: Mutex::new(None),
             notifier: Mutex::new(None),
+            guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7252,6 +7449,7 @@ data: [DONE]
             root: Some(root.clone()),
             host: Mutex::new(None),
             notifier: Mutex::new(None),
+            guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };

@@ -168,6 +168,8 @@ pub enum HostError {
     GuestFreeDisabled,
     #[error("guest free-model access is not configured")]
     GuestFreeUnconfigured,
+    #[error("no vision-capable guest free model is available")]
+    GuestVisionUnavailable,
     #[error("plan expired or Store revision changed")]
     Expired,
     #[error("the plan names a tool outside the catalog")]
@@ -195,6 +197,7 @@ impl HostError {
             Self::GuestRateLimited => "guest_rate_limited",
             Self::GuestFreeDisabled => "guest_free_disabled",
             Self::GuestFreeUnconfigured => "guest_free_unconfigured",
+            Self::GuestVisionUnavailable => "guest_vision_unavailable",
             Self::Expired | Self::Plan(PlanError::Expired) => "AGENT_PLAN_EXPIRED",
             Self::Forbidden => "AGENT_TOOL_FORBIDDEN",
             Self::Plan(_) => "AGENT_PLAN_INVALID",
@@ -10157,7 +10160,10 @@ where
         let has_images = context
             .attachments
             .iter()
-            .any(|attachment| attachment.kind.trim() == "image");
+            .any(|attachment| attachment.kind.trim() == "image")
+            || earlier
+                .iter()
+                .any(|message| insar_agent_model::message_has_images(&message.content));
         let opened = self.models.open_for_turn_with_attachments(
             &session_id,
             context.model.as_ref(),

@@ -128,6 +128,8 @@ export interface AgentComposerProps {
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
+  /** Earlier user turns in this session already contain image attachments. */
+  sessionHasImages?: boolean;
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
   attachmentError?: string | null;
@@ -195,6 +197,7 @@ export function AgentComposer({
   onOpenAdminRegion,
   onVectorFile,
   attachments: controlledAttachments,
+  sessionHasImages = false,
   onAddAttachments,
   onRemoveAttachment,
   attachmentError: controlledAttachmentError = null,
@@ -236,7 +239,7 @@ export function AgentComposer({
       return null;
     }
   });
-  const hasImageAttachments = effectiveAttachments.some(
+  const hasImageAttachments = sessionHasImages || effectiveAttachments.some(
     (attachment) => attachment.kind === "image"
   );
   const activeModelMeta = useMemo(

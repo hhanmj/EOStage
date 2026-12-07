@@ -232,8 +232,7 @@ export function resolveEffectiveModelSelection(
   selection: AgentModelSelection | null | undefined,
   options: EffectiveModelSelectionOptions = {},
 ): AgentModelSelection | null {
-  if (!selection) return null;
-  const resolved = resolveModelSelection(channels, selection);
+  const resolved = selection ? resolveModelSelection(channels, selection) : null;
   const groups = groupChannelModels(channels);
   const requestedGroup = selection
     ? groups.find((group) => group.channel.id === selection.channel_id)
@@ -247,6 +246,9 @@ export function resolveEffectiveModelSelection(
   if (!targetGroup) return null;
 
   if (isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready) {
+    // A null selection normally means "use the backend default". Image turns
+    // are the exception: the UI must name the same vision model Rust will use.
+    if (!selection && !options.preferVision) return null;
     const freeModels = targetGroup.models.filter((model) => model.is_free === true);
     const selected = resolved
       ? freeModels.find((model) =>
@@ -254,10 +256,9 @@ export function resolveEffectiveModelSelection(
           (!options.preferVision || model.input_types?.includes("image"))
         )
       : undefined;
-    const fallback = options.preferVision
-      ? freeModels.find((model) => model.input_types?.includes("image")) ?? freeModels[0]
-      : freeModels[0];
-    const model = selected ?? fallback;
+    const model = options.preferVision
+      ? selected ?? freeModels.find((candidate) => candidate.input_types?.includes("image"))
+      : selected ?? freeModels[0];
     if (!model) return null;
     const level = resolved?.model_id === model.id
       ? resolved.reasoning_level
@@ -269,6 +270,7 @@ export function resolveEffectiveModelSelection(
     };
   }
 
+  // Preserve custom-channel semantics: no selection remains no selection.
   return resolved;
 }
 
@@ -279,7 +281,7 @@ export function modelSelectionLabel(
 ): string {
   const resolved = resolveEffectiveModelSelection(channels, selection, options);
   if (!resolved) {
-    const activeMeta = resolveActiveModelMeta(channels, null);
+    const activeMeta = resolveActiveModelMeta(channels, selection, options);
     return activeMeta.modelLabel || t("shared.channelModels.selectModel");
   }
   const group = groupChannelModels(channels).find((item) => item.channel.id === resolved.channel_id);
@@ -305,8 +307,18 @@ export function resolveActiveModelMeta(
   const targetModelId = resolved
     ? resolved.model_id
     : isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready
-      ? targetGroup.models.find((model) => model.is_free === true)?.id ?? targetGroup.channel.model
+      ? options.preferVision
+        ? targetGroup.models.find((model) => model.is_free === true && model.input_types?.includes("image"))?.id
+        : targetGroup.models.find((model) => model.is_free === true)?.id ?? targetGroup.channel.model
       : targetGroup.channel.model;
+  if (
+    isOfficialChannelId(targetGroup.channel.id) &&
+    !targetGroup.channel.key_ready &&
+    options.preferVision &&
+    !targetModelId
+  ) {
+    return {};
+  }
   const modelObj =
     targetGroup.models.find((m) => m.id === targetModelId) ?? targetGroup.models[0];
   const modelLabel = (modelObj?.id || targetModelId || "").trim() || undefined;

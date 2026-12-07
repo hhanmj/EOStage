@@ -382,7 +382,9 @@ export function AgentModelPicker({
       isOfficialChannelId(effectiveDefaultGroup.channel.id) &&
       !effectiveDefaultGroup.channel.key_ready
     ) {
-      const freeModel = effectiveDefaultGroup.models.find((model) => model.is_free === true);
+      const freeModel = preferVision
+        ? effectiveDefaultGroup.models.find((model) => model.is_free === true && model.input_types?.includes("image"))
+        : effectiveDefaultGroup.models.find((model) => model.is_free === true);
       if (freeModel) return freeModel.id;
     }
     const chModel = effectiveDefaultGroup.channel.model?.trim();
@@ -390,12 +392,14 @@ export function AgentModelPicker({
       return chModel;
     }
     return effectiveDefaultGroup.models[0]?.id ?? null;
-  }, [effectiveDefaultGroup]);
-  const fullLabel = ready ? modelSelectionLabel(enabledChannels, selection) : t("shared.channelModels.selectModel");
+  }, [effectiveDefaultGroup, preferVision]);
+  const fullLabel = ready
+    ? modelSelectionLabel(enabledChannels, selection, { preferVision })
+    : t("shared.channelModels.selectModel");
   const displayLabel = fullLabel || t("shared.channelModels.selectModel");
   const activeModelMeta = useMemo(
-    () => (ready ? resolveActiveModelMeta(enabledChannels, selection) : {}),
-    [enabledChannels, ready, selection],
+    () => (ready ? resolveActiveModelMeta(enabledChannels, selection, { preferVision }) : {}),
+    [enabledChannels, ready, selection, preferVision],
   );
 
   const activeGroup = useMemo(() => {
@@ -429,14 +433,16 @@ export function AgentModelPicker({
       if (matched) return matched;
     }
     if (isOfficialChannelId(activeGroup.channel.id) && !activeGroup.channel.key_ready) {
-      const freeModel = activeGroup.models.find((model) => model.is_free === true);
+      const freeModel = preferVision
+        ? activeGroup.models.find((model) => model.is_free === true && model.input_types?.includes("image"))
+        : activeGroup.models.find((model) => model.is_free === true);
       if (freeModel) return freeModel;
     }
     return (
       activeGroup.models.find((m) => m.id === activeGroup.channel.model) ??
       activeGroup.models[0]
     );
-  }, [activeGroup, selection]);
+  }, [activeGroup, selection, preferVision]);
 
   const choose = useCallback(
     (next: AgentModelSelection | null, shouldClose: boolean = true) => {
@@ -463,12 +469,13 @@ export function AgentModelPicker({
   // Persisted paid/removed choices (and text-only guest choices after an image
   // is attached) must be replaced, not merely hidden behind a fallback label.
   useEffect(() => {
-    if (!requested || !selection) return;
-    const changed = requested.channel_id !== selection.channel_id
+    if (!selection || (!requested && !preferVision)) return;
+    const changed = !requested
+      || requested.channel_id !== selection.channel_id
       || requested.model_id !== selection.model_id
       || (requested.reasoning_level ?? null) !== (selection.reasoning_level ?? null);
     if (changed) choose(selection, false);
-  }, [choose, requested, selection]);
+  }, [choose, preferVision, requested, selection]);
 
   // Keep parent dispatch routing synchronized with the displayed pill whenever switching sessions or clicking "New Chat".
   useEffect(() => {

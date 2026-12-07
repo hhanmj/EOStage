@@ -492,6 +492,136 @@ test("logged-out persisted paid model sends a live vision free model with an ima
   assert.equal(contexts[0]?.attachments?.[0]?.kind, "image");
 });
 
+test("fresh logged-out image chat displays and sends the vision free model with null initial selection", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  window.localStorage.removeItem("eostage.agent.modelSelection");
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  const contexts: Array<AgentSendContext | null | undefined> = [];
+  installBridge({
+    channelsGet: async () => [guest],
+    sessionsList: async () => [{ session_id: "fresh-guest-session", title: "新对话", created_at: "2026-10-30T00:00:00Z", updated_at: "2026-10-30T00:00:00Z", run_ids: [] }],
+    send: async (_sessionId, _text, context) => { contexts.push(context); return "fresh-guest-run"; },
+    runsList: async () => [{ run_id: "fresh-guest-run", session_id: "fresh-guest-session", status: "completed", started_at: "2026-10-30T00:00:00Z", ended_at: "2026-10-30T00:00:01Z" }],
+  });
+  const view = render(<DesktopAgentWorkbench openSessionId="fresh-guest-session" />);
+  const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
+  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "fresh-guest.png", { type: "image/png" });
+  await act(async () => {
+    fireEvent.paste(input, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => pngFile }],
+        files: [pngFile],
+      },
+    });
+  });
+  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision"));
+  fireEvent.change(input, { target: { value: "你好，你能看见图片吗" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+  await waitFor(() => assert.equal(contexts.length, 1));
+  assert.deepEqual(contexts[0]?.model, { channel_id: "eostage-official", model_id: "free-vision" });
+});
+
+test("historical session image keeps the guest badge and send on a vision free model", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  window.localStorage.removeItem("eostage.agent.modelSelection");
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  const contexts: Array<AgentSendContext | null | undefined> = [];
+  installBridge({
+    channelsGet: async () => [guest],
+    sessionsList: async () => [{ session_id: "history-vision-session", title: "历史图片", created_at: "2026-10-30T00:00:00Z", updated_at: "2026-10-30T00:00:00Z", run_ids: ["old-run"] }],
+    streamPoll: async () => ({
+      cursor: 1,
+      events: [{
+        seq: 1,
+        kind: "message",
+        payload: {
+          role: "user",
+          run_id: "old-run",
+          text: "看这张图片",
+          context: { attachments: [{ kind: "image", name: "history.png", mime_type: "image/png" }] },
+        },
+      }],
+    }),
+    send: async (_sessionId, _text, context) => { contexts.push(context); return "history-vision-run"; },
+    runsList: async () => [{ run_id: "history-vision-run", session_id: "history-vision-session", status: "completed", started_at: "2026-10-30T00:00:00Z", ended_at: "2026-10-30T00:00:01Z" }],
+  });
+  const view = render(<DesktopAgentWorkbench openSessionId="history-vision-session" />);
+  const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
+  await waitFor(() => assert.equal(view.getByTestId("agent-model-picker-label").textContent, "free-vision"));
+  fireEvent.change(input, { target: { value: "继续描述" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+  await waitFor(() => assert.equal(contexts.length, 1));
+  assert.deepEqual(contexts[0]?.model, { channel_id: "eostage-official", model_id: "free-vision" });
+});
+
+test("logged-out image chat never advertises or dispatches a text-only free fallback", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  window.localStorage.removeItem("eostage.agent.modelSelection");
+  const guest: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    reasoning_mode: "default",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  const contexts: Array<AgentSendContext | null | undefined> = [];
+  installBridge({
+    channelsGet: async () => [guest],
+    sessionsList: async () => [{ session_id: "no-vision-session", title: "新对话", created_at: "2026-10-30T00:00:00Z", updated_at: "2026-10-30T00:00:00Z", run_ids: [] }],
+    send: async (_sessionId, _text, context) => { contexts.push(context); return "no-vision-run"; },
+    runsList: async () => [{ run_id: "no-vision-run", session_id: "no-vision-session", status: "completed", started_at: "2026-10-30T00:00:00Z", ended_at: "2026-10-30T00:00:01Z" }],
+  });
+  const view = render(<DesktopAgentWorkbench openSessionId="no-vision-session" />);
+  const input = await waitFor(() => view.getByRole("textbox", { name: "科学需求输入框" }));
+  const pngFile = new File([new Uint8Array([137, 80, 78, 71])], "no-vision.png", { type: "image/png" });
+  await act(async () => {
+    fireEvent.paste(input, {
+      clipboardData: {
+        items: [{ kind: "file", getAsFile: () => pngFile }],
+        files: [pngFile],
+      },
+    });
+  });
+  await waitFor(() => assert.notEqual(view.getByTestId("agent-model-picker-label").textContent, "free-text"));
+  fireEvent.change(input, { target: { value: "你好，你能看见图片吗" } });
+  fireEvent.click(view.getByRole("button", { name: "发送" }));
+  await waitFor(() => assert.equal(contexts.length, 1));
+  assert.equal(contexts[0]?.model ?? null, null);
+  assert.equal(contexts[0]?.attachments?.[0]?.kind, "image");
+});
+
 test("deleting the last channel clears initialDraftRef so next click does not trigger unsaved-changes dialog", async () => {
   installBridge(
     {
