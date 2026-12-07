@@ -126,3 +126,58 @@ test("globe ray hit-testing rejects outer-space rays instead of reporting horizo
   assert.equal(globePointerLonLat(null, { x: 50, y: 50 }), null);
   assert.equal(globePointerLonLat({ projection: "globe", globeness: 0 }, { x: 50, y: 50 }), null);
 });
+
+test("globe style configures all three Tianditu annotation layers (cia, cva, cta) and honors placeLabelMode", () => {
+  const token = "my-tdt-token";
+  const vectorStyle = buildGlobeMapStyle({
+    basemapKey: "arcgisSatellite",
+    tiandituToken: token,
+    placeLabelMode: "vector",
+  });
+  const cia = vectorStyle.sources?.["place-labels"];
+  const cva = vectorStyle.sources?.["place-labels-vector"];
+  const cta = vectorStyle.sources?.["place-labels-terrain"];
+  assert.equal(cia?.type, "raster");
+  assert.equal(cva?.type, "raster");
+  assert.equal(cta?.type, "raster");
+  if (cia?.type === "raster" && cva?.type === "raster" && cta?.type === "raster") {
+    assert.ok(cia.tiles?.every((u) => u.includes("cia_w") && u.includes(`tk=${token}`)));
+    assert.ok(cva.tiles?.every((u) => u.includes("cva_w") && u.includes(`tk=${token}`)));
+    assert.ok(cta.tiles?.every((u) => u.includes("cta_w") && u.includes(`tk=${token}`)));
+    assert.equal(cia.maxzoom, 18);
+    assert.equal(cva.maxzoom, 18);
+    assert.equal(cta.maxzoom, 14);
+  }
+  const visOf = (style: ReturnType<typeof buildGlobeMapStyle>, id: string) =>
+    style.layers.find((layer) => layer.id === id)?.layout?.visibility;
+  assert.equal(visOf(vectorStyle, "globe-place-labels"), "none");
+  assert.equal(visOf(vectorStyle, "globe-place-labels-vector"), "visible");
+  assert.equal(visOf(vectorStyle, "globe-place-labels-terrain"), "none");
+
+  const terrainStyle = buildGlobeMapStyle({
+    basemapKey: "arcgisSatellite",
+    tiandituToken: token,
+    placeLabelMode: "terrain",
+  });
+  assert.equal(visOf(terrainStyle, "globe-place-labels"), "none");
+  assert.equal(visOf(terrainStyle, "globe-place-labels-vector"), "none");
+  assert.equal(visOf(terrainStyle, "globe-place-labels-terrain"), "visible");
+
+  const offStyle = buildGlobeMapStyle({
+    basemapKey: "arcgisSatellite",
+    tiandituToken: token,
+    placeLabelMode: "off",
+  });
+  assert.equal(visOf(offStyle, "globe-place-labels"), "none");
+  assert.equal(visOf(offStyle, "globe-place-labels-vector"), "none");
+  assert.equal(visOf(offStyle, "globe-place-labels-terrain"), "none");
+
+  const hybridStyle = buildGlobeMapStyle({
+    basemapKey: "googleHybrid",
+    tiandituToken: token,
+    placeLabelMode: "terrain",
+  });
+  assert.equal(visOf(hybridStyle, "globe-place-labels"), "none");
+  assert.equal(visOf(hybridStyle, "globe-place-labels-vector"), "none");
+  assert.equal(visOf(hybridStyle, "globe-place-labels-terrain"), "none");
+});

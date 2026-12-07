@@ -1,6 +1,18 @@
 import type { SkySpecification, StyleSpecification } from "maplibre-gl";
 import { mapProvider, mapTileLayer, type MapProviderKey } from "../mapProviders.ts";
-import { PLACE_NAME_LABELS_ATTRIBUTION, placeNameLabelTiles, placeNameLabelsEnabled } from "../mapPlaceLabels.ts";
+import {
+  placeNameLabelProvider,
+  placeNameLabelTiles,
+  placeNameLabelsEnabled,
+  type ActivePlaceLabelMode,
+  type PlaceLabelMode,
+} from "../mapPlaceLabels.ts";
+
+export const GLOBE_PLACE_LABEL_LAYER_IDS: Record<ActivePlaceLabelMode, string> = {
+  image: "globe-place-labels",
+  vector: "globe-place-labels-vector",
+  terrain: "globe-place-labels-terrain",
+};
 
 export const GLOBE_SAFE_BASEMAP_FALLBACK = "arcgisSatellite" as const;
 export const TERRAIN_SOURCE_ID = "globe-terrain";
@@ -30,6 +42,7 @@ export function buildGlobeMapStyle(opts: {
   basemapKey: string;
   tiandituToken?: string | null;
   placeLabelsEnabled?: boolean;
+  placeLabelMode?: PlaceLabelMode;
 }): StyleSpecification {
   const key = resolveGlobeBasemap(opts.basemapKey);
   const provider = mapProvider(key);
@@ -38,6 +51,12 @@ export function buildGlobeMapStyle(opts: {
   const tiles = layer.subdomains.length
     ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
     : [template];
+  const activeLabelMode: PlaceLabelMode =
+    opts.placeLabelMode ?? (opts.placeLabelsEnabled === false ? "off" : "image");
+  const labelsAllowed = placeNameLabelsEnabled(key);
+  const imageLabels = placeNameLabelProvider("image");
+  const vectorLabels = placeNameLabelProvider("vector");
+  const terrainLabels = placeNameLabelProvider("terrain");
   return {
     version: 8,
     projection: { type: "globe" },
@@ -51,10 +70,24 @@ export function buildGlobeMapStyle(opts: {
       },
       "place-labels": {
         type: "raster",
-        tiles: placeNameLabelTiles(opts.tiandituToken),
+        tiles: placeNameLabelTiles(opts.tiandituToken, "image"),
         tileSize: 256,
-        maxzoom: 18,
-        attribution: PLACE_NAME_LABELS_ATTRIBUTION,
+        maxzoom: imageLabels.max_zoom ?? 18,
+        attribution: imageLabels.attribution,
+      },
+      "place-labels-vector": {
+        type: "raster",
+        tiles: placeNameLabelTiles(opts.tiandituToken, "vector"),
+        tileSize: 256,
+        maxzoom: vectorLabels.max_zoom ?? 18,
+        attribution: vectorLabels.attribution,
+      },
+      "place-labels-terrain": {
+        type: "raster",
+        tiles: placeNameLabelTiles(opts.tiandituToken, "terrain"),
+        tileSize: 256,
+        maxzoom: terrainLabels.max_zoom ?? 14,
+        attribution: terrainLabels.attribution,
       },
       [TERRAIN_SOURCE_ID]: {
         type: "raster-dem",
@@ -85,10 +118,24 @@ export function buildGlobeMapStyle(opts: {
         },
       },
       {
-        id: "globe-place-labels",
+        id: GLOBE_PLACE_LABEL_LAYER_IDS.image,
         type: "raster",
         source: "place-labels",
-        layout: { visibility: placeNameLabelsEnabled(key) && opts.placeLabelsEnabled !== false ? "visible" : "none" },
+        layout: { visibility: labelsAllowed && activeLabelMode === "image" ? "visible" : "none" },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
+      },
+      {
+        id: GLOBE_PLACE_LABEL_LAYER_IDS.vector,
+        type: "raster",
+        source: "place-labels-vector",
+        layout: { visibility: labelsAllowed && activeLabelMode === "vector" ? "visible" : "none" },
+        paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
+      },
+      {
+        id: GLOBE_PLACE_LABEL_LAYER_IDS.terrain,
+        type: "raster",
+        source: "place-labels-terrain",
+        layout: { visibility: labelsAllowed && activeLabelMode === "terrain" ? "visible" : "none" },
         paint: { "raster-fade-duration": 0, "raster-opacity": 0.9 },
       },
     ],

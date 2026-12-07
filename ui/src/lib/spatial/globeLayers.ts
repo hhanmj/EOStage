@@ -2,6 +2,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import type { Bbox, Json, SceneRow } from "../bridge.ts";
 import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
+import { isOpticalScene, MAP_GENERAL_FOOTPRINT_COLOR, sceneFootprintColor } from "../sceneFootprintColor.ts";
 
 export type GlobeRasterOverlay = {
   id: string;
@@ -59,9 +60,383 @@ function collection(features: Feature[]): FeatureCollection {
   return { type: "FeatureCollection", features };
 }
 
+type Ring = Position[];
+
+const RING_EPSILON = 1e-12;
+
+function samePosition2D(a: Position, b: Position): boolean {
+  return Math.abs(Number(a[0]) - Number(b[0])) <= RING_EPSILON
+    && Math.abs(Number(a[1]) - Number(b[1])) <= RING_EPSILON;
+}
+
+function openRing(ring: Ring): Ring {
+  if (ring.length >= 2 && samePosition2D(ring[0]!, ring[ring.length - 1]!)) {
+    return ring.slice(0, -1);
+  }
+  return ring;
+}
+
+function dedupeOpenRing(ring: Ring): Ring {
+  const result: Ring = [];
+  for (const point of ring) {
+    if (result.length === 0 || !samePosition2D(result[result.length - 1]!, point)) {
+      result.push(point);
+    }
+  }
+  if (result.length > 1 && samePosition2D(result[0]!, result[result.length - 1]!)) {
+    result.pop();
+  }
+  return result;
+}
+
+function ringSignedArea(open: Ring): number {
+  if (open.length < 3) return 0;
+  let area2 = 0;
+  for (let index = 0; index < open.length; index += 1) {
+    const a = open[index]!;
+    const b = open[(index + 1) % open.length]!;
+    area2 += Number(a[0]) * Number(b[1]) - Number(b[0]) * Number(a[1]);
+  }
+  return area2 * 0.5;
+}
+
+function orientOpenRing(open: Ring, orientation: "ccw" | "cw"): Ring {
+  const area = ringSignedArea(open);
+  if ((orientation === "ccw" && area < 0) || (orientation === "cw" && area > 0)) {
+    return [...open].reverse();
+  }
+  return open;
+}
+
+function pointInOpenRing(point: Position, ring: Ring): boolean {
+  const px = Number(point[0]);
+  const py = Number(point[1]);
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const xi = Number(ring[i]![0]);
+    const yi = Number(ring[i]![1]);
+    const xj = Number(ring[j]![0]);
+    const yj = Number(ring[j]![1]);
+    const intersects = ((yi > py) !== (yj > py))
+      && (px < ((xj - xi) * (py - yi)) / (yj - yi) + xi);
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function closeRing(ring: Ring): Ring {
+  if (ring.length < 3) return ring;
+  const first = ring[0]!;
+  const last = ring[ring.length - 1]!;
+  return samePosition2D(first, last) ? ring : [...ring, [...first]];
+}
+
+function unwrapRing(ring: Ring, shouldClose = true): Ring {
+  const source = shouldClose ? openRing(ring) : ring;
+  if (source.length === 0) return [];
+  const result: Ring = [[...source[0]!]];
+  for (let index = 1; index < source.length; index += 1) {
+    const previous = result[index - 1]!;
+    const previousRaw = source[index - 1]!;
+    const point = source[index]!;
+    const rawDelta = Number(point[0]) - Number(previousRaw[0]);
+    let longitude: number;
+    if (Math.abs(Math.abs(rawDelta) - 360) <= RING_EPSILON) {
+      longitude = Number(previous[0]) + rawDelta;
+    } else {
+      longitude = Number(point[0]);
+      while (longitude - Number(previous[0]) > 180) longitude -= 360;
+      while (longitude - Number(previous[0]) < -180) longitude += 360;
+    }
+    result.push([longitude, ...point.slice(1)]);
+  }
+  return shouldClose ? closeRing(result) : result;
+}
+
+function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false): Ring {
+  return ring.map((point) => {
+    let longitude = Number(point[0]) + deltaLon;
+    if (clampToWorld) {
+      longitude = Math.max(-180, Math.min(180, longitude));
+    }
+    return [longitude, ...point.slice(1)];
+  });
+}
+
+function rotateRing180(ring: Ring): Ring {
+  return ring.map((point) => [-Number(point[0]), -Number(point[1]), ...point.slice(2)]);
+}
+
+function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: number): Position {
+  const ax = Number(a[0]);
+  const bx = Number(b[0]);
+  const ay = Number(a[1]);
+  const by = Number(b[1]);
+  const ratio = bx === ax ? 0 : (boundaryX - ax) / (bx - ax);
+  const y = ay + (by - ay) * ratio;
+  if (a.length > 2 && b.length > 2 && Number.isFinite(Number(a[2])) && Number.isFinite(Number(b[2]))) {
+    const az = Number(a[2]);
+    const bz = Number(b[2]);
+    return [boundaryX, y, az + (bz - az) * ratio];
+  }
+  return [boundaryX, y];
+}
+
+type OpenPolygon = Ring[]; // [ccwOuter, ...cwHoles], each ring open (no duplicate closing point)
+
+type BoundaryChain = {
+  points: Ring;
+  entryY: number;
+  entryNegSlope: number;
+  exitY: number;
+  exitNegSlope: number;
+};
+
+type BoundaryEvent = {
+  y: number;
+  negSlope: number;
+  kind: "entry" | "exit";
+  chainIndex: number;
+};
+
+function clipSinglePolygonLeft(polygon: OpenPolygon, boundaryX: number): OpenPolygon[] {
+  const chains: BoundaryChain[] = [];
+  const untouchedOuters: Ring[] = [];
+  const untouchedHoles: Ring[] = [];
+
+  for (let ringIndex = 0; ringIndex < polygon.length; ringIndex += 1) {
+    const open = dedupeOpenRing(polygon[ringIndex]!);
+    if (open.length < 3) continue;
+    const isOuter = ringIndex === 0;
+    const oriented = orientOpenRing(open, isOuter ? "ccw" : "cw");
+
+    const strictlyInside = oriented.map((point) => Number(point[0]) < boundaryX - RING_EPSILON);
+    const hasInside = strictlyInside.some(Boolean);
+    if (!hasInside) continue;
+    const firstOutside = strictlyInside.findIndex((inside) => !inside);
+    if (firstOutside === -1) {
+      if (isOuter) untouchedOuters.push(oriented);
+      else untouchedHoles.push(oriented);
+      continue;
+    }
+
+    // Walk starting at a vertex on/outside the cut line so no inside chain wraps around index 0.
+    const count = oriented.length;
+    let currentPoints: Ring | null = null;
+    let entryY = 0;
+    let entryNegSlope = 0;
+    for (let step = 0; step < count; step += 1) {
+      const prevIdx = (firstOutside + step) % count;
+      const currIdx = (firstOutside + step + 1) % count;
+      const prev = oriented[prevIdx]!;
+      const curr = oriented[currIdx]!;
+      const prevIn = strictlyInside[prevIdx]!;
+      const currIn = strictlyInside[currIdx]!;
+
+      if (!prevIn && currIn) {
+        const entry = interpolateLongitudeBoundary(prev, curr, boundaryX);
+        const slope = (Number(curr[1]) - Number(prev[1])) / (Number(curr[0]) - Number(prev[0]));
+        entryY = Number(entry[1]);
+        entryNegSlope = -slope;
+        currentPoints = [entry, [...curr]];
+      } else if (prevIn && currIn) {
+        currentPoints?.push([...curr]);
+      } else if (prevIn && !currIn && currentPoints) {
+        const exit = interpolateLongitudeBoundary(prev, curr, boundaryX);
+        const slope = (Number(curr[1]) - Number(prev[1])) / (Number(curr[0]) - Number(prev[0]));
+        currentPoints.push(exit);
+        chains.push({
+          points: currentPoints,
+          entryY,
+          entryNegSlope,
+          exitY: Number(exit[1]),
+          exitNegSlope: -slope,
+        });
+        currentPoints = null;
+      }
+    }
+  }
+
+  const outerRings: Ring[] = [...untouchedOuters];
+  const holeRings: Ring[] = [...untouchedHoles];
+
+  if (chains.length > 0) {
+    const events: BoundaryEvent[] = [];
+    for (let chainIndex = 0; chainIndex < chains.length; chainIndex += 1) {
+      const chain = chains[chainIndex]!;
+      events.push({
+        y: chain.entryY,
+        negSlope: chain.entryNegSlope,
+        kind: "entry",
+        chainIndex,
+      });
+      events.push({
+        y: chain.exitY,
+        negSlope: chain.exitNegSlope,
+        kind: "exit",
+        chainIndex,
+      });
+    }
+    // Order along x = boundaryX ascending in y; simulation of simplicity (L - eps) breaks y-ties via -slope.
+    events.sort((a, b) => {
+      if (Math.abs(a.y - b.y) > RING_EPSILON) return a.y - b.y;
+      if (Math.abs(a.negSlope - b.negSlope) > RING_EPSILON) return a.negSlope - b.negSlope;
+      if (a.kind !== b.kind) return a.kind === "exit" ? -1 : 1;
+      return a.chainIndex - b.chainIndex;
+    });
+
+    const nextChain = new Map<number, number>();
+    let parityValid = true;
+    for (let index = 0; index < events.length; index += 2) {
+      const first = events[index]!;
+      const second = events[index + 1]!;
+      if (first.kind !== "exit" || second.kind !== "entry") {
+        parityValid = false;
+        break;
+      }
+      nextChain.set(first.chainIndex, second.chainIndex);
+    }
+
+    if (parityValid) {
+      const visited = new Set<number>();
+      for (let start = 0; start < chains.length; start += 1) {
+        if (visited.has(start)) continue;
+        const traced: Ring = [];
+        let cursor: number | undefined = start;
+        while (cursor !== undefined && !visited.has(cursor)) {
+          visited.add(cursor);
+          for (const point of chains[cursor]!.points) {
+            traced.push(point);
+          }
+          cursor = nextChain.get(cursor);
+        }
+        const cleaned = dedupeOpenRing(traced);
+        const signedArea = ringSignedArea(cleaned);
+        if (cleaned.length >= 3 && Math.abs(signedArea) > RING_EPSILON) {
+          if (signedArea > 0) outerRings.push(cleaned);
+          else holeRings.push(cleaned);
+        }
+      }
+    }
+  }
+
+  if (outerRings.length === 0) return [];
+  const outerEntries = outerRings.map((ring) => ({
+    outer: ring,
+    area: Math.abs(ringSignedArea(ring)),
+    holes: [] as Ring[],
+  }));
+
+  for (const hole of holeRings) {
+    if (outerEntries.length === 1) {
+      outerEntries[0]!.holes.push(hole);
+      continue;
+    }
+    const sample = hole[0]!;
+    let bestIndex = -1;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (let index = 0; index < outerEntries.length; index += 1) {
+      const candidate = outerEntries[index]!;
+      if (candidate.area < bestArea && pointInOpenRing(sample, candidate.outer)) {
+        bestArea = candidate.area;
+        bestIndex = index;
+      }
+    }
+    if (bestIndex >= 0) {
+      outerEntries[bestIndex]!.holes.push(hole);
+    }
+  }
+
+  return outerEntries.map((entry) => [entry.outer, ...entry.holes]);
+}
+
+function clipPolygonsVerticalHalfPlane(
+  polygons: OpenPolygon[],
+  boundaryX: number,
+  keepSide: "lte" | "gte",
+): OpenPolygon[] {
+  if (keepSide === "lte") {
+    return polygons.flatMap((polygon) => clipSinglePolygonLeft(polygon, boundaryX));
+  }
+  // 180-degree rotation (x, y) -> (-x, -y) preserves ring orientation and maps x >= L to x' <= -L.
+  const rotated = polygons.map((polygon) => polygon.map(rotateRing180));
+  const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, -boundaryX));
+  return clipped.map((polygon) => polygon.map(rotateRing180));
+}
+
+function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | null {
+  if (!coordinates[0] || coordinates[0]!.length < 3) return null;
+  const outer = unwrapRing(coordinates[0]!);
+  if (outer.length < 4) return null;
+  const outerLongitudes = outer.map((point) => Number(point[0]));
+  const outerCenter = (Math.min(...outerLongitudes) + Math.max(...outerLongitudes)) / 2;
+
+  const holes = coordinates.slice(1).flatMap((rawHole) => {
+    if (rawHole.length < 3) return [];
+    const unwrappedHole = unwrapRing(rawHole);
+    if (unwrappedHole.length < 4) return [];
+    const holeLongitudes = unwrappedHole.map((point) => Number(point[0]));
+    const holeCenter = (Math.min(...holeLongitudes) + Math.max(...holeLongitudes)) / 2;
+    const shiftCycles = Math.round((outerCenter - holeCenter) / 360);
+    return [shiftCycles === 0 ? unwrappedHole : closeRing(shiftRingLongitude(openRing(unwrappedHole), shiftCycles * 360))];
+  });
+  const rings = [outer, ...holes];
+  const longitudes = rings.flatMap((ring) => ring.map((point) => Number(point[0])));
+  const west = Math.min(...longitudes);
+  const east = Math.max(...longitudes);
+  if (west >= -180 && east <= 180) return [rings];
+
+  const basePolygon: OpenPolygon = [
+    orientOpenRing(dedupeOpenRing(openRing(outer)), "ccw"),
+    ...holes.map((hole) => orientOpenRing(dedupeOpenRing(openRing(hole)), "cw")),
+  ];
+
+  const polygons: Position[][][] = [];
+  const firstWindow = Math.floor((west + 180) / 360);
+  const lastWindow = Math.floor((east + 180) / 360);
+  for (let windowIndex = firstWindow; windowIndex <= lastWindow; windowIndex += 1) {
+    const windowWest = windowIndex * 360 - 180;
+    const windowEast = windowWest + 360;
+    const afterWest = clipPolygonsVerticalHalfPlane([basePolygon], windowWest, "gte");
+    if (afterWest.length === 0) continue;
+    const clipped = clipPolygonsVerticalHalfPlane(afterWest, windowEast, "lte");
+    if (clipped.length === 0) continue;
+    const shift = -windowIndex * 360;
+    for (const component of clipped) {
+      const normalized = component.map((ring) => closeRing(shiftRingLongitude(ring, shift, true)));
+      polygons.push(normalized);
+    }
+  }
+  return polygons.length > 0 ? polygons : null;
+}
+
+/** Splits ±180° polygons into world-local pieces before MapLibre sees them. */
+export function unwrapDatelineGeometry(geometry: Geometry): Geometry {
+  switch (geometry.type) {
+    case "Polygon": {
+      const polygons = splitPolygonAtDateline(geometry.coordinates);
+      if (!polygons) return geometry;
+      return polygons.length === 1 ? { type: "Polygon", coordinates: polygons[0]! } : { type: "MultiPolygon", coordinates: polygons };
+    }
+    case "MultiPolygon": {
+      const polygons = geometry.coordinates.flatMap((polygon) => splitPolygonAtDateline(polygon) ?? []);
+      return { type: "MultiPolygon", coordinates: polygons };
+    }
+    case "GeometryCollection":
+      return { type: "GeometryCollection", geometries: geometry.geometries.map(unwrapDatelineGeometry) };
+    case "LineString":
+      return { type: "LineString", coordinates: unwrapRing(geometry.coordinates, false) };
+    case "MultiLineString":
+      return { type: "MultiLineString", coordinates: geometry.coordinates.map((ring) => unwrapRing(ring, false)) };
+    default:
+      return geometry;
+  }
+}
+
 function footprintFor(scene: SceneRow): Geometry | null {
-  return sceneFootprintRenderModel(scene.footprint_geojson)?.geojson as Geometry | undefined
+  const geometry = sceneFootprintRenderModel(scene.footprint_geojson)?.geojson as Geometry | undefined
     ?? geometryOf(scene.footprint_geojson, scene.footprint_bbox);
+  return geometry ? unwrapDatelineGeometry(geometry) : null;
 }
 
 /** Canonical WGS84 layer projection shared by both map renderers. */
@@ -74,10 +449,13 @@ export function buildGlobeLayers(input: {
   images?: readonly GlobeRasterOverlay[];
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
+  const displayAoiGeometry = aoiGeometry ? unwrapDatelineGeometry(aoiGeometry) : null;
   const sceneFeatures = input.scenes.flatMap((scene) => {
     const geometry = footprintFor(scene);
     if (!geometry) return [];
     const id = sceneProductKey(scene);
+    const color = sceneFootprintColor(scene);
+    const isGeneral = !isOpticalScene(scene) && color === MAP_GENERAL_FOOTPRINT_COLOR;
     return [{
       type: "Feature" as const,
       id,
@@ -87,12 +465,14 @@ export function buildGlobeLayers(input: {
         sceneLabel: scene.scene_id,
         selected: id === input.selectedSceneId,
         hovered: id === input.hoveredSceneId,
+        color,
+        isGeneral,
       },
     }];
   });
   return {
-    aoi: collection(aoiGeometry ? [{
-      type: "Feature", geometry: aoiGeometry, properties: { kind: "aoi" },
+    aoi: collection(displayAoiGeometry ? [{
+      type: "Feature", geometry: displayAoiGeometry, properties: { kind: "aoi" },
     }] : []),
     scenes: collection(sceneFeatures),
     selectedScenes: collection(sceneFeatures.filter((feature) => feature.properties.selected)),

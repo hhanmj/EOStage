@@ -1,4 +1,4 @@
-import { formatByteSize } from "./formatByteSize.ts";
+import { formatBinaryByteSize, formatByteSize } from "./formatByteSize.ts";
 import { formatSignedLat, formatSignedLon } from "./geoCoords.ts";
 import { getCurrentLocale, t } from "../i18n/index.ts";
 import type { Locale } from "../i18n/types.ts";
@@ -410,7 +410,7 @@ function resolveSceneSizeLabel(scene: SceneRow): string | null {
       ? scene.file_size_remote
       : scene.sar_product?.file_size_remote;
   if (typeof bytes === "number" && bytes > 0) {
-    return formatByteSize(bytes, "") || null;
+    return formatBinaryByteSize(bytes, "") || null;
   }
   const mb = (scene as unknown as Record<string, unknown>).size_mb;
   if (typeof mb === "number" && mb > 0) {
