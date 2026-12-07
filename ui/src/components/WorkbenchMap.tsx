@@ -132,8 +132,13 @@ import {
   GeeMapLeafletOverlays,
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
+import {
+  InsarMapHudAndInspector,
+  InsarMapLeafletOverlays,
+  type InsarMapOverlayBinding,
+} from "./desktop/InsarMapOverlay";
 
-export type { MapSwipeLayerSpec };
+export type { MapSwipeLayerSpec, InsarMapOverlayBinding };
 
 export type WorkbenchDrawMode = "rect" | "polygon" | "point";
 export type MapLayerKey = MapProviderKey;
@@ -2699,6 +2704,8 @@ export interface WorkbenchMapProps {
   onVectorAoiImported?: (geometry: Record<string, unknown>, bbox: Bbox, label: string) => void;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
+  /** Declarative InSAR velocity raster overlay & interactive pixel/reference binding. */
+  insarMapBinding?: InsarMapOverlayBinding | null;
 }
 
 function WorkbenchMapComponent({
@@ -2772,6 +2779,7 @@ function WorkbenchMapComponent({
   disableSceneHoverCard = false,
   onVectorAoiImported,
   extraFootprintLayers = [],
+  insarMapBinding = null,
 }: WorkbenchMapProps) {
   const { t, locale } = useI18n();
   const smokeMode = isUiSmokeMode();
@@ -4890,6 +4898,16 @@ function WorkbenchMapComponent({
           swipeRightLayer={swipeRightLayer}
           swipePosition={swipePosition}
         />
+        {insarMapBinding && (
+          <InsarMapLeafletOverlays
+            layer={insarMapBinding.layer}
+            pixelData={insarMapBinding.pixelData}
+            inspectMode={insarMapBinding.inspectMode}
+            drawActive={drawActive}
+            providerCrs={providerCrs}
+            onMapInspectClick={insarMapBinding.onMapInspectClick}
+          />
+        )}
         <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
         <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} />
       </MapContainer>
@@ -4901,6 +4919,30 @@ function WorkbenchMapComponent({
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
       />
+
+      {insarMapBinding && (
+        <InsarMapHudAndInspector
+          layer={insarMapBinding.layer}
+          providerCrs={providerCrs}
+          inspectMode={insarMapBinding.inspectMode}
+          pixelData={insarMapBinding.pixelData}
+          queryingPixel={insarMapBinding.queryingPixel}
+          inspectError={insarMapBinding.inspectError}
+          compareReferenceLalo={insarMapBinding.compareReferenceLalo}
+          fitModel={insarMapBinding.fitModel}
+          applyingFullRef={insarMapBinding.applyingFullRef}
+          onLocateLayer={insarMapBinding.onLocateLayer}
+          onToggleVisibility={insarMapBinding.onToggleVisibility}
+          onChangeOpacity={insarMapBinding.onChangeOpacity}
+          onChangeInspectMode={insarMapBinding.onChangeInspectMode}
+          onRemoveLayer={insarMapBinding.onRemoveLayer}
+          onChangeFitModel={insarMapBinding.onChangeFitModel}
+          onSetCompareReference={insarMapBinding.onSetCompareReference}
+          onApplyReferenceToFullMap={insarMapBinding.onApplyReferenceToFullMap}
+          onResetReference={insarMapBinding.onResetReference}
+          onCloseInspector={insarMapBinding.onCloseInspector}
+        />
+      )}
 
       <BoundedSceneTooltip
         map={mapApi}

@@ -38,6 +38,7 @@ import {
   buildWaybackTimelineItems,
 } from "@/lib/mapTimelineLogic";
 import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./WaybackPanel";
+import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
 import { MapTimelineBar } from "./MapTimelineBar";
 import { buildIdentityIndex } from "@/shell/api/mapLinkLogic";
 import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
@@ -343,6 +344,9 @@ export interface ManualWorkbenchProps {
   syncedAgentLayers?: readonly SyncedAgentMapLayer[];
   onToggleSyncedAgentLayer?: (layerId: string) => void;
   onRemoveSyncedAgentLayer?: (layerId: string) => void;
+  focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
+  insarMapStageNonce?: number;
+  insarMapBinding?: InsarMapOverlayBinding | null;
 }
 
 export function ManualWorkbench({
@@ -494,6 +498,9 @@ export function ManualWorkbench({
   syncedAgentLayers = [],
   onToggleSyncedAgentLayer,
   onRemoveSyncedAgentLayer,
+  focusBoundsRequest = null,
+  insarMapStageNonce = 0,
+  insarMapBinding = null,
 }: ManualWorkbenchProps) {
   const { t, locale } = useI18n();
   const L = WORKBENCH_LOCALE_TEXT[locale];
@@ -578,6 +585,49 @@ export function ManualWorkbench({
   const autoCollapsedResultsForXyzRef = React.useRef(false);
   const autoCollapsedNarrowSearchRef = React.useRef(false);
   const autoCollapsedNarrowResultsRef = React.useRef(false);
+  const autoCollapsedForInsarRef = React.useRef<{ search: boolean; results: boolean } | null>(null);
+  const handledInsarStageKeyRef = React.useRef<string | null>(null);
+
+  React.useLayoutEffect(() => {
+    const insarLayer = insarMapBinding?.layer ?? null;
+    if (insarLayer) {
+      const stageKey = `${insarLayer.id}:${insarMapStageNonce}`;
+      if (handledInsarStageKeyRef.current === stageKey) return;
+      handledInsarStageKeyRef.current = stageKey;
+      setColumns((current) => {
+        const prevAuto = autoCollapsedForInsarRef.current;
+        autoCollapsedForInsarRef.current = {
+          search: Boolean(prevAuto?.search) || !current.collapsed.search,
+          results: Boolean(prevAuto?.results) || !current.collapsed.results,
+        };
+        if (current.collapsed.search && current.collapsed.results) {
+          return current;
+        }
+        return {
+          ...current,
+          collapsed: {
+            ...current.collapsed,
+            search: true,
+            map: false,
+            results: true,
+          },
+        };
+      });
+      return;
+    }
+    handledInsarStageKeyRef.current = null;
+    const prevAuto = autoCollapsedForInsarRef.current;
+    if (!prevAuto) return;
+    autoCollapsedForInsarRef.current = null;
+    setColumns((current) => ({
+      ...current,
+      collapsed: {
+        ...current.collapsed,
+        search: prevAuto.search ? false : current.collapsed.search,
+        results: prevAuto.results ? false : current.collapsed.results,
+      },
+    }));
+  }, [insarMapBinding?.layer?.id, insarMapStageNonce]);
 
   const collapseColumn = useCallback((column: ManualColumn) => {
     if (column === "results") {
@@ -1343,6 +1393,8 @@ export function ManualWorkbench({
       onLayerChange={onLayerChange}
       tiandituToken={tiandituToken}
       onOpenTileDownloadWorkbench={onOpenTileDownloadWorkbench}
+      focusBoundsRequest={focusBoundsRequest}
+      insarMapBinding={insarMapBinding}
       extraFootprintLayers={syncedAgentLayers}
       topControls={
         <>

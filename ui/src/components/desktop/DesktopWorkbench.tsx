@@ -96,6 +96,22 @@ import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import { InsarProcessingPage } from "./InsarProcessingPage";
+import type { InsarMapOverlayBinding } from "./InsarMapOverlay";
+import {
+  buildInsarMapOverlayFromResult,
+  type InsarMapInspectMode,
+  type InsarMapOverlayLayer,
+} from "@/lib/insarMapOverlay";
+import {
+  insarMintpyApplyCorrections,
+  insarMintpyQueryPixel,
+  insarMintpyQueryResult,
+} from "@/shell/api/insarMintpy";
+import { extractHyp3ErrorMessage } from "@/shell/api/hyp3";
+import type {
+  MintpyOverviewData,
+  MintpyPixelData,
+} from "./InsarMintpyResultPanel";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import {
   getWorkbenchToolOptions,
@@ -1431,6 +1447,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     localPmTilesGenRef.current += 1;
     setActiveLocalPmTiles(next);
   }, []);
+  const [insarMapOverlay, setInsarMapOverlay] = useState<InsarMapOverlayLayer | null>(null);
+  const [insarMapInspectMode, setInsarMapInspectMode] = useState<InsarMapInspectMode>("off");
+  const [insarMapPixelData, setInsarMapPixelData] = useState<MintpyPixelData | null>(null);
+  const [insarMapQueryingPixel, setInsarMapQueryingPixel] = useState<boolean>(false);
+  const [insarMapInspectError, setInsarMapInspectError] = useState<string | null>(null);
+  const [insarMapCompareRefLalo, setInsarMapCompareRefLalo] = useState<string | null>(null);
+  const [insarMapFitModel, setInsarMapFitModel] = useState<"linear" | "linear_seasonal">("linear");
+  const [insarMapApplyingRef, setInsarMapApplyingRef] = useState<boolean>(false);
+  const [insarMapFocusRequest, setInsarMapFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const [insarMapStageNonce, setInsarMapStageNonce] = useState(0);
+  const insarMapQueryGenRef = useRef(0);
   const [toolOptionsNonce, setToolOptionsNonce] = useState(0);
   useEffect(() => {
     let prevSource = getWorkbenchToolOptions().xyzTileSource;
@@ -3212,6 +3239,257 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     },
     [handleSelectSource, navigate],
   );
+
+  const queryInsarMapPixel = useCallback(
+    async (
+      layer: InsarMapOverlayLayer,
+      lat: number,
+      lon: number,
+      fitOverride?: "linear" | "linear_seasonal",
+      compareRefOverride?: string | null,
+    ) => {
+      const gen = (insarMapQueryGenRef.current += 1);
+      setInsarMapQueryingPixel(true);
+      setInsarMapInspectError(null);
+      const effectiveRef =
+        compareRefOverride !== undefined ? compareRefOverride : insarMapCompareRefLalo;
+      try {
+        const px = (await insarMintpyQueryPixel({
+          workspace_dir: layer.workspaceDir,
+          conda_env_path: layer.condaEnvPath,
+          lat,
+          lon,
+          fit_model: fitOverride ?? insarMapFitModel,
+          compare_reference_lalo: effectiveRef,
+        })) as unknown as MintpyPixelData;
+        if (gen !== insarMapQueryGenRef.current) return null;
+        setInsarMapPixelData(px);
+        return px;
+      } catch (err) {
+        if (gen !== insarMapQueryGenRef.current) return null;
+        setInsarMapInspectError(extractHyp3ErrorMessage(err));
+        return null;
+      } finally {
+        if (gen === insarMapQueryGenRef.current) {
+          setInsarMapQueryingPixel(false);
+        }
+      }
+    },
+    [insarMapCompareRefLalo, insarMapFitModel],
+  );
+
+  const handlePushInsarToMap = useCallback(
+    (layer: InsarMapOverlayLayer) => {
+      insarMapQueryGenRef.current += 1;
+      setInsarMapOverlay(layer);
+      setInsarMapInspectMode("query");
+      setInsarMapPixelData(null);
+      setInsarMapInspectError(null);
+      setInsarMapCompareRefLalo(null);
+      setInsarMapQueryingPixel(false);
+      setInsarMapFocusRequest((prev) => ({
+        bbox: layer.boundsWgs84,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      setInsarMapStageNonce((n) => n + 1);
+      setDownloadDrawerOpen(false);
+      navigate("workbench");
+      emitTopToast({
+        tone: "success",
+        text: translate("panels.hyp3.pushToMapDoneToast", { name: layer.title }),
+      });
+    },
+    [navigate, translate],
+  );
+
+  const handleInsarMapInspectClick = useCallback(
+    async (wgsLat: number, wgsLon: number) => {
+      if (!insarMapOverlay) return;
+      if (insarMapInspectMode === "pick_reference") {
+        const candRef = `${wgsLat.toFixed(6)},${wgsLon.toFixed(6)}`;
+        const px = await queryInsarMapPixel(
+          insarMapOverlay,
+          wgsLat,
+          wgsLon,
+          insarMapFitModel,
+          candRef,
+        );
+        if (px && px.status === "ok") {
+          setInsarMapCompareRefLalo(candRef);
+          setInsarMapInspectMode("query");
+        }
+        return;
+      }
+      await queryInsarMapPixel(insarMapOverlay, wgsLat, wgsLon);
+    },
+    [insarMapFitModel, insarMapInspectMode, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapSetCompareRef = useCallback(
+    (lat: number, lon: number) => {
+      if (!insarMapOverlay) return;
+      const nextRef = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      setInsarMapCompareRefLalo(nextRef);
+      void queryInsarMapPixel(insarMapOverlay, lat, lon, insarMapFitModel, nextRef);
+    },
+    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const handleInsarMapResetRef = useCallback(() => {
+    setInsarMapCompareRefLalo(null);
+    if (
+      insarMapOverlay &&
+      insarMapPixelData?.lat != null &&
+      insarMapPixelData?.lon != null
+    ) {
+      void queryInsarMapPixel(
+        insarMapOverlay,
+        insarMapPixelData.lat,
+        insarMapPixelData.lon,
+        insarMapFitModel,
+        null,
+      );
+    }
+  }, [insarMapFitModel, insarMapOverlay, insarMapPixelData, queryInsarMapPixel]);
+
+  const handleInsarMapApplyFullRef = useCallback(
+    async (lat: number, lon: number) => {
+      if (!insarMapOverlay) return;
+      const gen = (insarMapQueryGenRef.current += 1);
+      const snapshotLayer = insarMapOverlay;
+      const refStr = `${lat.toFixed(6)},${lon.toFixed(6)}`;
+      setInsarMapApplyingRef(true);
+      setInsarMapInspectError(null);
+      try {
+        await insarMintpyApplyCorrections({
+          workspace_dir: snapshotLayer.workspaceDir,
+          conda_env_path: snapshotLayer.condaEnvPath,
+          reference_lalo: refStr,
+          deramp: snapshotLayer.provenance.deramp || "linear",
+          troposphere: snapshotLayer.provenance.troposphere || "no",
+          topographic_residual:
+            snapshotLayer.provenance.topographicResidual !== "false",
+        });
+        if (gen !== insarMapQueryGenRef.current) return;
+        const ov = (await insarMintpyQueryResult({
+          workspace_dir: snapshotLayer.workspaceDir,
+          conda_env_path: snapshotLayer.condaEnvPath,
+        })) as MintpyOverviewData;
+        if (gen !== insarMapQueryGenRef.current) return;
+        const rebuilt = buildInsarMapOverlayFromResult({
+          overview: ov,
+          workspaceDir: snapshotLayer.workspaceDir,
+          condaEnvPath: snapshotLayer.condaEnvPath,
+          stackId: snapshotLayer.stackId,
+          stackName: snapshotLayer.title,
+          sourceKind: snapshotLayer.provenance.sourceKind,
+          deramp: snapshotLayer.provenance.deramp,
+          troposphere: snapshotLayer.provenance.troposphere,
+          topographicResidual:
+            snapshotLayer.provenance.topographicResidual !== "false",
+        });
+        if (rebuilt) {
+          setInsarMapOverlay({
+            ...rebuilt,
+            visible: snapshotLayer.visible,
+            opacity: snapshotLayer.opacity,
+          });
+        }
+        setInsarMapCompareRefLalo(null);
+        await queryInsarMapPixel(
+          rebuilt ?? snapshotLayer,
+          lat,
+          lon,
+          insarMapFitModel,
+          null,
+        );
+      } catch (err) {
+        if (gen === insarMapQueryGenRef.current) {
+          setInsarMapInspectError(extractHyp3ErrorMessage(err));
+        }
+      } finally {
+        if (gen === insarMapQueryGenRef.current) {
+          setInsarMapApplyingRef(false);
+        }
+      }
+    },
+    [insarMapFitModel, insarMapOverlay, queryInsarMapPixel],
+  );
+
+  const insarMapBinding = useMemo<InsarMapOverlayBinding | null>(() => {
+    if (!insarMapOverlay) return null;
+    return {
+      layer: insarMapOverlay,
+      inspectMode: insarMapInspectMode,
+      pixelData: insarMapPixelData,
+      queryingPixel: insarMapQueryingPixel,
+      inspectError: insarMapInspectError,
+      compareReferenceLalo: insarMapCompareRefLalo,
+      fitModel: insarMapFitModel,
+      applyingFullRef: insarMapApplyingRef,
+      onMapInspectClick: (lat, lon) => void handleInsarMapInspectClick(lat, lon),
+      onToggleVisibility: () =>
+        setInsarMapOverlay((prev) =>
+          prev ? { ...prev, visible: !prev.visible } : null,
+        ),
+      onChangeOpacity: (opacity) =>
+        setInsarMapOverlay((prev) => (prev ? { ...prev, opacity } : null)),
+      onChangeInspectMode: setInsarMapInspectMode,
+      onLocateLayer: () => {
+        setInsarMapFocusRequest((prev) => ({
+          bbox: insarMapOverlay.boundsWgs84,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      },
+      onRemoveLayer: () => {
+        insarMapQueryGenRef.current += 1;
+        setInsarMapOverlay(null);
+        setInsarMapInspectMode("off");
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapCompareRefLalo(null);
+        setInsarMapQueryingPixel(false);
+        setInsarMapApplyingRef(false);
+      },
+      onChangeFitModel: (m) => {
+        setInsarMapFitModel(m);
+        if (
+          insarMapPixelData?.lat != null &&
+          insarMapPixelData?.lon != null
+        ) {
+          void queryInsarMapPixel(
+            insarMapOverlay,
+            insarMapPixelData.lat,
+            insarMapPixelData.lon,
+            m,
+          );
+        }
+      },
+      onSetCompareReference: handleInsarMapSetCompareRef,
+      onApplyReferenceToFullMap: (lat, lon) => void handleInsarMapApplyFullRef(lat, lon),
+      onResetReference: handleInsarMapResetRef,
+      onCloseInspector: () => {
+        insarMapQueryGenRef.current += 1;
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapQueryingPixel(false);
+      },
+    };
+  }, [
+    handleInsarMapApplyFullRef,
+    handleInsarMapInspectClick,
+    handleInsarMapResetRef,
+    handleInsarMapSetCompareRef,
+    insarMapApplyingRef,
+    insarMapCompareRefLalo,
+    insarMapFitModel,
+    insarMapInspectError,
+    insarMapInspectMode,
+    insarMapOverlay,
+    insarMapPixelData,
+    insarMapQueryingPixel,
+    queryInsarMapPixel,
+  ]);
 
   const handleSelectAgentBatchFilter = useCallback((filter: "all" | string) => {
     const sid = activeAgentSessionIdRef.current;
@@ -9433,6 +9711,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
+        insarMapQueryGenRef.current += 1;
+        setInsarMapOverlay(null);
+        setInsarMapInspectMode("off");
+        setInsarMapPixelData(null);
+        setInsarMapInspectError(null);
+        setInsarMapCompareRefLalo(null);
+        setInsarMapQueryingPixel(false);
+        setInsarMapApplyingRef(false);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
       }
@@ -11966,6 +12252,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onRemoveSyncedAgentLayer={handleRemoveSyncedAgentLayer}
               geodataRasterOverlay={waybackPreviewOverlay ?? geodataRasterOverlay}
               onPreviewWaybackOverlay={setWaybackPreviewOverlay}
+              focusBoundsRequest={insarMapFocusRequest}
+              insarMapStageNonce={insarMapStageNonce}
+              insarMapBinding={insarMapBinding}
               localPmTiles={activeLocalPmTiles}
               onLocalPmTilesChange={applyActiveLocalPmTiles}
               inlineLoginError={inlineLoginError}
@@ -12043,10 +12332,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setSettingsCategory("runtime_tools");
                   navigate("settings");
                 }}
+                onOpenModelSettings={() => {
+                  setSettingsCategory("models");
+                  navigate("settings");
+                }}
+                onOpenFullAgent={(sid) => {
+                  if (sid) {
+                    setAgentOpenSessionId(sid);
+                  }
+                  navigate("agent");
+                }}
                 onOpenGacosRequest={() => {
                   navigate("workbench");
                   void handleSelectSource("atmospheric.gacos.ztd.v1").catch(() => {});
                 }}
+                onPushToMap={handlePushInsarToMap}
                 onSubmitted={() => void taskOverviewSource.refreshNow()}
                 onDownloadCompleted={() => void taskOverviewSource.refreshNow()}
               />

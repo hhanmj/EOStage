@@ -1,0 +1,252 @@
+import "@/test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
+import { InsarMapHudAndInspector } from "./InsarMapOverlay";
+import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
+import type { MintpyPixelData } from "./InsarMintpyResultPanel";
+
+const SAMPLE_LAYER: InsarMapOverlayLayer = {
+  id: "insar-vel:hefei:3d4a1f74",
+  stackId: "hyp3:basic:eostage-sbas-hefei",
+  title: "eostage-sbas-hefei",
+  workspaceDir: "/tmp/mintpy_hefei",
+  condaEnvPath: null,
+  pngDataUrl: "data:image/png;base64,AAAA",
+  boundsWgs84: { south: 31.6, west: 117.0, north: 32.0, east: 117.5 },
+  nativeCrsEpsg: 32650,
+  overlayCrs: "EPSG:3857",
+  alignmentMode: "gdal_warp_epsg3857",
+  alignmentError: {
+    rms_m: 14.2,
+    max_m: 29.8,
+    pixel_size_m: 80,
+    control_point_count: 25,
+    roundtrip_exact_count: 25,
+  },
+  visible: true,
+  opacity: 0.85,
+  unit: "mm/yr",
+  p98AbsMmYr: 45.0,
+  minMmYr: -42.0,
+  maxMmYr: 39.0,
+  meanMmYr: 0.0,
+  validPixelCount: 50000,
+  referenceLat: 31.82,
+  referenceLon: 117.22,
+  referenceDate: "20260913",
+  dates: ["20260913", "20260925", "20261007", "20261031"],
+  provenance: {
+    stackName: "eostage-sbas-hefei",
+    sourceKind: "hyp3",
+    engine: "MintPy",
+    engineVersion: "1.6.1",
+    gdalVersion: "3.9.2",
+    algorithm: "SBAS",
+    deramp: "linear",
+    troposphere: "no",
+    topographicResidual: "true",
+    activeVelocityFile: "velocity_corrected.h5",
+    timeseriesBaseSha8: "3d4a1f74",
+    createdAt: "2026-11-28T00:00:00Z",
+  },
+};
+
+const ZERO_PIXEL: MintpyPixelData = {
+  status: "ok",
+  row: 120,
+  col: 240,
+  lat: 31.82,
+  lon: 117.22,
+  reference_date: "20260913",
+  reference_lat: 31.82,
+  reference_lon: 117.22,
+  compare_reference_applied: true,
+  velocity_mm_yr: 0.0,
+  velocity_std_mm_yr: 1.2,
+  fitted_velocity_mm_yr: 0.0,
+  temporal_coherence: 0.96,
+  dem_height_m: 42.5,
+  fit_model: "linear",
+  fit_rms_mm: 0.0,
+  dates: ["20260913", "20260925", "20261007", "20261031"],
+  raw_mm: [0, 1.2, -0.5, 0.3],
+  corrected_mm: [0, 0, 0, 0],
+  fitted_mm: [0, 0, 0, 0],
+  residual_mm: [0, 0, 0, 0],
+};
+
+test("InsarMapHudAndInspector anchors at top-center away from 4 corners, collapses to slim pill, and renders provenance & controls", () => {
+  let opacityVal = 0.85;
+  let toggledVis = 0;
+  let located = 0;
+  let removed = 0;
+  let refSetCalls = 0;
+  let refApplyCalls = 0;
+  let refResetCalls = 0;
+  let inspectMode: "off" | "query" | "pick_reference" = "query";
+  let fitModel: "linear" | "linear_seasonal" = "linear";
+
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "GCJ-02",
+      inspectMode,
+      pixelData: ZERO_PIXEL,
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: "31.820000,117.220000",
+      fitModel,
+      applyingFullRef: false,
+      onLocateLayer: () => {
+        located += 1;
+      },
+      onToggleVisibility: () => {
+        toggledVis += 1;
+      },
+      onChangeOpacity: (v) => {
+        opacityVal = v;
+      },
+      onChangeInspectMode: (m) => {
+        inspectMode = m;
+      },
+      onChangeFitModel: (m) => {
+        fitModel = m;
+      },
+      onRemoveLayer: () => {
+        removed += 1;
+      },
+      onSetCompareReference: () => {
+        refSetCalls += 1;
+      },
+      onApplyReferenceToFullMap: () => {
+        refApplyCalls += 1;
+      },
+      onResetReference: () => {
+        refResetCalls += 1;
+      },
+    }),
+  );
+
+  try {
+    // Anchored at top-center, clear of all 4 reserved corners
+    const dock = view.getByTestId("insar-map-hud-dock");
+    assert.ok(dock.className.includes("top-2.5"));
+    assert.ok(dock.className.includes("left-1/2"));
+    assert.ok(!dock.className.includes("right-"));
+    assert.ok(!dock.className.includes("bottom-"));
+
+    // Alignment badge & GCJ-02 notice
+    assert.ok(view.queryByTestId("insar-map-alignment-badge") !== null);
+    assert.ok(view.queryByTestId("insar-map-gcj-notice") !== null);
+
+    // Exact 0.00 mm/yr velocity readout and SVG curve
+    const vel = view.getByTestId("insar-map-pixel-velocity");
+    assert.ok(vel.textContent?.includes("0.00"));
+    assert.ok(view.queryByTestId("insar-map-pixel-timeseries-svg") !== null);
+    assert.ok(view.queryByTestId("insar-map-compare-ref-badge") !== null);
+
+    // Controls trigger callbacks
+    fireEvent.click(view.getByTestId("insar-map-locate-btn"));
+    assert.equal(located, 1);
+
+    fireEvent.click(view.getByTestId("insar-map-visibility-btn"));
+    assert.equal(toggledVis, 1);
+
+    fireEvent.change(view.getByTestId("insar-map-opacity-slider"), {
+      target: { value: "60" },
+    });
+    assert.equal(opacityVal, 0.6);
+
+    fireEvent.click(view.getByTestId("insar-map-pick-ref-btn"));
+    assert.equal(inspectMode, "pick_reference");
+
+    fireEvent.click(view.getByTestId("insar-map-fit-seasonal-btn"));
+    assert.equal(fitModel, "linear_seasonal");
+
+    fireEvent.click(view.getByTestId("insar-map-set-ref-btn"));
+    assert.equal(refSetCalls, 1);
+
+    fireEvent.click(view.getByTestId("insar-map-apply-ref-full-btn"));
+    assert.equal(refApplyCalls, 1);
+
+    fireEvent.click(view.getByTestId("insar-map-reset-ref-btn"));
+    assert.equal(refResetCalls, 1);
+
+    // Collapsing switches card to compact slim pill and hides slider
+    fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
+    assert.ok(view.getByTestId("insar-map-layer-card").className.includes("rounded-full"));
+    assert.ok(view.queryByTestId("insar-map-opacity-slider") === null);
+
+    // Expanding restores slider
+    fireEvent.click(view.getByTestId("insar-map-collapse-btn"));
+    assert.ok(view.queryByTestId("insar-map-opacity-slider") !== null);
+
+    fireEvent.click(view.getByTestId("insar-map-remove-btn"));
+    assert.equal(removed, 1);
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});
+
+test("InsarMapHudAndInspector renders out_of_bounds, masked_nodata, loading, and error states distinctly", () => {
+  const view = render(
+    React.createElement(InsarMapHudAndInspector, {
+      layer: SAMPLE_LAYER,
+      providerCrs: "WGS84",
+      inspectMode: "query",
+      pixelData: { status: "out_of_bounds" },
+      queryingPixel: false,
+      inspectError: null,
+      compareReferenceLalo: null,
+      fitModel: "linear",
+      applyingFullRef: false,
+    }),
+  );
+
+  try {
+    assert.ok(view.queryByTestId("insar-map-gcj-notice") === null);
+    assert.ok(view.queryByTestId("insar-map-query-oob") !== null);
+    assert.ok(view.queryByTestId("insar-map-query-masked") === null);
+
+    view.rerender(
+      React.createElement(InsarMapHudAndInspector, {
+        layer: SAMPLE_LAYER,
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: { status: "masked_nodata", row: 12, col: 34 },
+        queryingPixel: false,
+        inspectError: null,
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
+      }),
+    );
+    assert.ok(view.queryByTestId("insar-map-query-masked") !== null);
+    assert.ok(view.getByTestId("insar-map-query-masked").textContent?.includes("(12, 34)"));
+
+    view.rerender(
+      React.createElement(InsarMapHudAndInspector, {
+        layer: SAMPLE_LAYER,
+        providerCrs: "WGS84",
+        inspectMode: "query",
+        pixelData: null,
+        queryingPixel: true,
+        inspectError: "MintPy worker timeout",
+        compareReferenceLalo: null,
+        fitModel: "linear",
+        applyingFullRef: false,
+      }),
+    );
+    assert.ok(view.queryByTestId("insar-map-query-loading") !== null);
+    assert.ok(view.queryByTestId("insar-map-query-error") !== null);
+    assert.ok(
+      view.getByTestId("insar-map-query-error").textContent?.includes("MintPy worker timeout"),
+    );
+  } finally {
+    view.unmount();
+    cleanup();
+  }
+});

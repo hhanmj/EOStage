@@ -83,6 +83,10 @@ import {
   InsarWorkflowPhase1Rail,
   type InsarModuleKey,
 } from "./InsarWorkflowPhase1Rail";
+import {
+  FloatingAgentDialog,
+  type FloatingAgentBridgeSlice,
+} from "./FloatingAgentDialog";
 import type { InsarMapOverlayLayer } from "@/lib/insarMapOverlay";
 
 export type InsarTabKey = "compose" | "inversion";
@@ -113,11 +117,14 @@ export interface InsarProcessingPageProps {
   onClearStagedScenes?: () => void;
   onOpenAccountSettings: () => void;
   onOpenRuntimeSettings?: () => void;
+  onOpenModelSettings?: () => void;
+  onOpenFullAgent?: (sessionId?: string | null) => void;
   onOpenGacosRequest?: () => void;
   onPushToMap?: (layer: InsarMapOverlayLayer) => void;
   onSubmitted?: () => void;
   onDownloadCompleted?: () => void;
   inspectExternalGisOverride?: () => Promise<ExternalGisInspectReport | null>;
+  floatingAgentBridgeOverride?: FloatingAgentBridgeSlice | null;
 }
 
 type JobTypeOption =
@@ -151,16 +158,20 @@ export function InsarProcessingPage({
   onClearStagedScenes,
   onOpenAccountSettings,
   onOpenRuntimeSettings,
+  onOpenModelSettings,
+  onOpenFullAgent,
   onOpenGacosRequest,
   onPushToMap,
   onSubmitted,
   onDownloadCompleted,
   inspectExternalGisOverride,
+  floatingAgentBridgeOverride,
 }: InsarProcessingPageProps) {
   const { t } = useI18n();
   const [activeModule, setActiveModule] = useState<InsarModuleKey>(() =>
     resolveModuleFromFocus(focusTabRequest)
   );
+  const [floatingAgentOpen, setFloatingAgentOpen] = useState(false);
   const activeTab: InsarTabKey =
     activeModule === "01" || activeModule === "02" ? "compose" : "inversion";
   const composeView: "plan" | "jobs" = activeModule === "02" ? "jobs" : "plan";
@@ -1377,6 +1388,67 @@ export function InsarProcessingPage({
     }
   })();
 
+  const floatingQuickPrompts = useMemo(() => {
+    switch (activeModule) {
+      case "01":
+        return [
+          t("panels.hyp3.floatingAgentPrompt01A"),
+          t("panels.hyp3.floatingAgentPrompt01B"),
+          t("panels.hyp3.floatingAgentPrompt01C"),
+        ];
+      case "02":
+        return [
+          t("panels.hyp3.floatingAgentPrompt02A"),
+          t("panels.hyp3.floatingAgentPrompt02B"),
+          t("panels.hyp3.floatingAgentPrompt03A"),
+        ];
+      case "03":
+        return [
+          t("panels.hyp3.floatingAgentPrompt03A"),
+          t("panels.hyp3.floatingAgentPrompt03B"),
+          t("panels.hyp3.floatingAgentPrompt04A"),
+        ];
+      case "04":
+        return [
+          t("panels.hyp3.floatingAgentPrompt04A"),
+          t("panels.hyp3.floatingAgentPrompt04B"),
+          t("panels.hyp3.floatingAgentPrompt04C"),
+        ];
+      case "05":
+        return [
+          t("panels.hyp3.floatingAgentPrompt05A"),
+          t("panels.hyp3.floatingAgentPrompt05B"),
+          t("panels.hyp3.floatingAgentPrompt04B"),
+        ];
+    }
+  }, [activeModule, t]);
+
+  const floatingContextBadge = `${activeModule} · ${stepHeaderTitle}${
+    inversionRuntime?.activeStackName
+      ? ` · ${inversionRuntime.activeStackName}`
+      : selectedInversionBatch
+        ? ` · ${selectedInversionBatch}`
+        : scenes.length > 0
+          ? ` · ${scenes.length} scenes`
+          : ""
+  }`;
+
+  const floatingContextPayload = [
+    `Active Step: ${activeModule} ${stepHeaderTitle}`,
+    `Earthdata Ready: ${earthdataReady ? "yes" : "no"} (${creditsSummary})`,
+    `MintPy Ready: ${effectiveMintpyReady ? "yes" : "no"} (${effectiveMintpyLabel || "n/a"})`,
+    `Staged Scenes: ${scenes.length}, Active Pairs: ${activePairCount}, Est Credits: ${estimatedCredits}`,
+    `Cloud Jobs: ${localJobs.length} total, ${succeededJobCount} succeeded, ${activeCloudJobCount} active`,
+    inversionRuntime?.activeStackName
+      ? `Active Stack: ${inversionRuntime.activeStackName}, Pipeline: ${inversionRuntime.pipelineState ?? "idle"}, Results: ${inversionRuntime.resultMeta ?? "pending"}`
+      : null,
+    inversionRuntime?.activeError
+      ? `Latest Diagnostic: ${inversionRuntime.activeError}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   return (
     <div
       data-testid="insar-processing-page"
@@ -1509,6 +1581,22 @@ export function InsarProcessingPage({
                 <span>{t("panels.hyp3.inversionManageJobsBtn")}</span>
               </button>
             ) : null}
+
+            <button
+              type="button"
+              data-testid="floating-agent-trigger"
+              data-active={floatingAgentOpen ? "true" : undefined}
+              aria-expanded={floatingAgentOpen}
+              aria-label={t("panels.hyp3.floatingAgentTriggerLabel")}
+              onClick={() => setFloatingAgentOpen((prev) => !prev)}
+              className={cn(
+                "eo-settings-btn-secondary h-7 px-2.5 text-xs whitespace-nowrap shrink-0",
+                floatingAgentOpen && "border-sp-accent-fill bg-sp-selected text-sp-text",
+              )}
+            >
+              <Bot className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              <span>{t("panels.hyp3.floatingAgentTriggerLabel")}</span>
+            </button>
 
           </div>
         </header>
@@ -2680,6 +2768,20 @@ export function InsarProcessingPage({
           </footer>
           </div>
         )}
+
+        <FloatingAgentDialog
+          moduleTitle={t("panels.hyp3.floatingAgentTitle")}
+          contextBadge={floatingContextBadge}
+          contextPayload={floatingContextPayload}
+          quickPrompts={floatingQuickPrompts}
+          onOpenModelSettings={onOpenModelSettings}
+          onOpenFullAgent={onOpenFullAgent}
+          agentBridgeOverride={floatingAgentBridgeOverride}
+          open={floatingAgentOpen}
+          onOpenChange={setFloatingAgentOpen}
+          hideTrigger={true}
+          anchor="top-right"
+        />
 
       </div>
     </div>
