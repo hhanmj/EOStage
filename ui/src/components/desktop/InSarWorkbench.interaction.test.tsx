@@ -116,6 +116,8 @@ test("single-track stepper navigates from scenes through results without native 
   const view = render(<InSarWorkbench api={api} searchScenes={[scene(reference), scene(secondary)]} />);
 
   assert.ok(view.getByRole("heading", { name: "Sentinel-1 SLC / Burst 影像" }));
+  assert.ok(view.getByTestId("insar-workbench").classList.contains("w-full"));
+  assert.equal(view.getByTestId("insar-step-1").querySelector("svg"), null);
   fireEvent.click(view.getByTestId("insar-step-2"));
   assert.ok(view.getByRole("heading", { name: "干涉配对与 HyP3 提交" }));
   fireEvent.click(view.getByTestId("insar-step-3"));
@@ -128,6 +130,9 @@ test("single-track stepper navigates from scenes through results without native 
   assert.ok(view.getByText("尚未生成 MintPy 工作区，请先完成第 4 步。"));
   assert.equal(view.container.querySelectorAll("select").length, 0);
   assert.equal(view.queryByRole("tab"), null);
+  for (const step of [1, 2, 3, 4]) {
+    assert.equal(view.getByTestId(`insar-step-${step}`).querySelector("svg"), null);
+  }
 });
 
 test("quick and standard presets update parameters and submit the validated real batch payload", async () => {
@@ -142,6 +147,12 @@ test("quick and standard presets update parameters and submit the validated real
   assert.equal((view.getByLabelText("应用水体掩膜") as HTMLInputElement).checked, false);
 
   fireEvent.click(view.getByRole("button", { name: "标准 MintPy 时序" }));
+  const advancedToggle = view.getByRole("button", { name: "高级参数" });
+  fireEvent.click(advancedToggle);
+  assert.equal(advancedToggle.getAttribute("aria-expanded"), "true");
+  assert.ok(advancedToggle.querySelector("svg")?.classList.contains("rotate-180"));
+  fireEvent.click(advancedToggle);
+  assert.equal(advancedToggle.getAttribute("aria-expanded"), "false");
   assert.equal((view.getByLabelText("Looks（距离 × 方位）") as HTMLInputElement).value, "20x4");
   assert.equal((view.getByLabelText("应用水体掩膜") as HTMLInputElement).checked, true);
 
@@ -215,6 +226,7 @@ test("directory picker and GACOS request entry are wired to real callbacks", asy
     />
   );
   fireEvent.click(view.getByTestId("insar-step-4"));
+  assert.ok(view.getByLabelText("MintPy 工作区目录").closest(".grid")?.classList.contains("md:items-end"));
   fireEvent.click(view.getByRole("button", { name: "选择目录" }));
   await waitFor(() => assert.equal((view.getByLabelText("MintPy 工作区目录") as HTMLInputElement).value, "/picked/workspace"));
   assert.equal(picks, 1);

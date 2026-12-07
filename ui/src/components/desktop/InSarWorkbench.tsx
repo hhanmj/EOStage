@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
   Copy,
   Download,
   ExternalLink,
@@ -813,6 +814,13 @@ export function InSarWorkbench({
         <div>
           <Button type="button" size="sm" variant="ghost" aria-expanded={advancedOpen} onClick={() => setAdvancedOpen((previous) => !previous)}>
             {t("insar.pairs.advanced")}
+            <ChevronDown
+              className={cn(
+                "h-3.5 w-3.5 transition-transform duration-fast motion-reduce:transition-none",
+                advancedOpen && "rotate-180 motion-reduce:rotate-0",
+              )}
+              aria-hidden="true"
+            />
           </Button>
           {advancedOpen && (
             <div className="mt-2 grid gap-3 rounded-sp-sm border border-sp-line p-3 md:grid-cols-2">
@@ -1081,7 +1089,7 @@ export function InSarWorkbench({
         <h2 id="insar-mintpy-title" className="text-base font-semibold text-sp-text">{t("insar.mintpy.title")}</h2>
       </div>
 
-      <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto]">
+      <div className="grid gap-2 md:grid-cols-[minmax(0,1fr)_auto] md:items-end">
         <div>
           <FieldLabel htmlFor="insar-workspace-dir">{t("insar.mintpy.workspaceDir")}</FieldLabel>
           <Input id="insar-workspace-dir" value={workspaceDir} onChange={(event) => setWorkspaceDir(event.target.value)} />
@@ -1291,8 +1299,30 @@ export function InSarWorkbench({
     );
   };
 
+  const completedSteps = new Set<number>();
+  if (granules.length >= 2) completedSteps.add(1);
+  if (
+    submittedJobIds.length > 0 ||
+    submissions.some(
+      (entry) =>
+        entry.batchName === batchName.trim() &&
+        entry.deployment === deployment &&
+        entry.response.confirmed_job_ids.length > 0,
+    )
+  ) {
+    completedSteps.add(2);
+  }
+  if (
+    jobsForBatch.some((tracked) =>
+      Object.values(tracked.local_downloads).some((record) => record.exists_on_disk),
+    )
+  ) {
+    completedSteps.add(3);
+  }
+  if (mintpyResult) completedSteps.add(4);
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-sp-canvas text-sp-text" data-testid="insar-workbench">
+    <div className="flex h-full min-h-0 w-full flex-1 flex-col bg-sp-canvas text-sp-text" data-testid="insar-workbench">
       <header className="shrink-0 border-b border-sp-line bg-sp-surface px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
           <Radar className="h-4 w-4 text-sp-accent" aria-hidden="true" />
@@ -1305,7 +1335,7 @@ export function InSarWorkbench({
             {STEP_KEYS.map((key, index) => {
               const stepNumber = index + 1;
               const active = step === stepNumber;
-              const completed = stepNumber < step || (stepNumber === 5 && Boolean(mintpyResult));
+              const completed = completedSteps.has(stepNumber);
               return (
                 <li key={key} className="flex items-center gap-1">
                   <button
