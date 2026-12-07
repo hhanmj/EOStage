@@ -93,7 +93,10 @@ import { DesktopAgentWorkbench, stopAllFixtureFactory } from "./DesktopAgentWork
 import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
-import { hydrateAgentSessionBatchIfCurrent } from "@/shell/api/agentSessionHydration";
+import {
+  createSessionClearGenerations,
+  hydrateAgentSessionBatchIfCurrent,
+} from "@/shell/api/agentSessionHydration";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
@@ -1823,6 +1826,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [agentSessionWorkspace, setAgentSessionWorkspace] = useState<AgentSessionWorkspaceState | null>(null);
   const [agentLayersClearNonce, setAgentLayersClearNonce] = useState(0);
   const agentLayersClearNonceRef = useRef(0);
+  const agentSessionClearGenerationsRef = useRef(createSessionClearGenerations());
   const [agentDraftWorkspace, setAgentDraftWorkspace] = useState<{
     workingAoi: Bbox | null;
     workingGeometry: Record<string, unknown> | null;
@@ -3126,10 +3130,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       overrideTotalCount?: number | null,
       selectThisBatch?: boolean
     ) => {
-      const clearGeneration = agentLayersClearNonceRef.current;
+      const clearGeneration = agentSessionClearGenerationsRef.current.current(sessionId);
       const isCurrent = () =>
-        agentLayersClearNonceRef.current === clearGeneration
-        && activeAgentSessionIdRef.current === sessionId;
+        agentSessionClearGenerationsRef.current.current(sessionId) === clearGeneration;
       try {
         await hydrateAgentSessionBatchIfCurrent({
           sessionId,
@@ -3139,11 +3142,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           overrideTotalCount,
           selectThisBatch,
           isCurrent,
+          isActiveSession: () => activeAgentSessionIdRef.current === sessionId,
           getBatchPage,
-          upsertBatch: async (sid, entry) => {
-            const saved = await upsertAgentSessionBatch(sid, entry);
-            if (isCurrent()) setAgentSessionWorkspace(saved);
-            return saved;
+          upsertBatch: upsertAgentSessionBatch,
+          onActiveSessionHydrated: (saved) => {
+            setAgentSessionWorkspace(saved);
           },
         });
       } catch (err) {
@@ -3201,6 +3204,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }) => {
       const sid = info.sessionId;
       if (info.restoreWorkspace) {
+        agentSessionClearGenerationsRef.current.bump(sid);
         const remote = await getAgentSessionWorkspaceState(sid).catch(() => null);
         const reconciled = reconcileAgentSessionWorkspaceAfterTruncate(sid, {
           keptBatchIds: info.keptBatchIds,
@@ -9567,6 +9571,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setAgentLayersClearNonce(agentLayersClearNonceRef.current);
     const sid = activeAgentSessionIdRef.current;
     if (sid) {
+      agentSessionClearGenerationsRef.current.bump(sid);
       const saved = await setAgentSessionWorkspaceState(sid, {
         workingAoi: null,
         workingGeometry: null,

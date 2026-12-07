@@ -137,10 +137,17 @@ function unwrapRing(ring: Ring, shouldClose = true): Ring {
   const result: Ring = [[...source[0]!]];
   for (let index = 1; index < source.length; index += 1) {
     const previous = result[index - 1]!;
+    const previousRaw = source[index - 1]!;
     const point = source[index]!;
-    let longitude = Number(point[0]);
-    while (longitude - Number(previous[0]) > 180) longitude -= 360;
-    while (longitude - Number(previous[0]) < -180) longitude += 360;
+    const rawDelta = Number(point[0]) - Number(previousRaw[0]);
+    let longitude: number;
+    if (Math.abs(Math.abs(rawDelta) - 360) <= RING_EPSILON) {
+      longitude = Number(previous[0]) + rawDelta;
+    } else {
+      longitude = Number(point[0]);
+      while (longitude - Number(previous[0]) > 180) longitude -= 360;
+      while (longitude - Number(previous[0]) < -180) longitude += 360;
+    }
     result.push([longitude, ...point.slice(1)]);
   }
   return shouldClose ? closeRing(result) : result;

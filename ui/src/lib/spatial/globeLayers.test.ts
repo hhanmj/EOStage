@@ -422,6 +422,41 @@ test("ordinary polygons remain unchanged and open lines are not closed by unwrap
   });
 });
 
+test("explicit full-world AOI polygon preserves non-zero area and valid closed rings in [-180, 180]", () => {
+  const fullWorld = {
+    type: "Polygon" as const,
+    coordinates: [[[-180, -20], [180, -20], [180, 20], [-180, 20], [-180, -20]]],
+  };
+  const unwrapped = unwrapDatelineGeometry(fullWorld);
+  const polygons = unwrapped.type === "Polygon"
+    ? [unwrapped.coordinates]
+    : unwrapped.type === "MultiPolygon"
+      ? unwrapped.coordinates
+      : [];
+  assert.ok(polygons.length >= 1, `expected Polygon or MultiPolygon, got ${unwrapped.type}`);
+  let totalArea = 0;
+  for (const poly of polygons) {
+    assertValidSimpleClosedRing(poly[0]!);
+    totalArea += polygonNetArea(poly);
+  }
+  assert.ok(Math.abs(totalArea - 360 * 40) < 1e-9, `expected preserved area 14400, got ${totalArea}`);
+
+  const layers = buildGlobeLayers({ aoiGeometry: fullWorld as any, scenes: [] });
+  assert.equal(layers.aoi.features.length, 1);
+  const aoiGeom = layers.aoi.features[0]!.geometry;
+  const aoiPolys = aoiGeom.type === "Polygon"
+    ? [aoiGeom.coordinates]
+    : aoiGeom.type === "MultiPolygon"
+      ? aoiGeom.coordinates
+      : [];
+  assert.ok(aoiPolys.length >= 1);
+  const aoiArea = aoiPolys.reduce((sum, poly) => {
+    assertValidSimpleClosedRing(poly[0]!);
+    return sum + polygonNetArea(poly);
+  }, 0);
+  assert.ok(Math.abs(aoiArea - 14400) < 1e-9);
+});
+
 test("buildGlobeLayers attaches 2D-parity footprint colors for ascending, descending, optical, unknown, and selected scenes", () => {
   const footprint = {
     type: "Polygon",

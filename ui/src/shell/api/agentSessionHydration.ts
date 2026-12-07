@@ -7,8 +7,22 @@ export type AgentBatchPage = {
   total_count: number;
 };
 
-/** Runs one hydration attempt and discards it after an Agent-layer clear. */
-export async function hydrateAgentSessionBatchIfCurrent(input: {
+export function createSessionClearGenerations() {
+  const generations = new Map<string, number>();
+  return {
+    current(sessionId: string): number {
+      return generations.get(sessionId) ?? 0;
+    },
+    bump(sessionId: string): number {
+      const next = (generations.get(sessionId) ?? 0) + 1;
+      generations.set(sessionId, next);
+      return next;
+    },
+  };
+}
+
+/** Runs one hydration attempt and discards it if that session was explicitly cleared. */
+export async function hydrateAgentSessionBatchIfCurrent<T = unknown>(input: {
   sessionId: string;
   batchId: string;
   revision: number;
@@ -16,6 +30,7 @@ export async function hydrateAgentSessionBatchIfCurrent(input: {
   overrideTotalCount?: number | null;
   selectThisBatch?: boolean;
   isCurrent: () => boolean;
+  isActiveSession?: () => boolean;
   getBatchPage: (batchId: string, revision: number, offset: number, limit: number) => Promise<AgentBatchPage>;
   upsertBatch: (sessionId: string, entry: {
     batchId: string;
@@ -25,7 +40,8 @@ export async function hydrateAgentSessionBatchIfCurrent(input: {
     rowStates: Map<string, RowTaskState>;
     totalCount: number;
     selectThisBatch?: boolean;
-  }) => Promise<unknown>;
+  }) => Promise<T>;
+  onActiveSessionHydrated?: (saved: T) => void;
 }): Promise<"hydrated" | "stale"> {
   const page = await input.getBatchPage(input.batchId, input.revision, 0, 250);
   if (!input.isCurrent()) return "stale";
@@ -35,7 +51,7 @@ export async function hydrateAgentSessionBatchIfCurrent(input: {
     typeof input.overrideTotalCount === "number" && input.overrideTotalCount > page.total_count
       ? input.overrideTotalCount
       : page.total_count;
-  await input.upsertBatch(input.sessionId, {
+  const saved = await input.upsertBatch(input.sessionId, {
     batchId: input.batchId,
     resourceId: input.resourceId,
     revision: input.revision,
@@ -44,5 +60,9 @@ export async function hydrateAgentSessionBatchIfCurrent(input: {
     totalCount: resolvedTotal,
     selectThisBatch: input.selectThisBatch,
   });
-  return input.isCurrent() ? "hydrated" : "stale";
+  if (!input.isCurrent()) return "stale";
+  if (input.onActiveSessionHydrated && (input.isActiveSession ? input.isActiveSession() : true)) {
+    input.onActiveSessionHydrated(saved);
+  }
+  return "hydrated";
 }
