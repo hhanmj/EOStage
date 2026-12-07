@@ -842,9 +842,20 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
         let compressed = &bytes[data_start..data_end];
         let mut output = Vec::with_capacity(uncompressed_size);
         match method {
-            0 => output.extend_from_slice(compressed),
+            0 => {
+                if compressed.len() != uncompressed_size || compressed.len() > MAX_AOI_BYTES {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际大小与声明不符或超过上限"),
+                    ));
+                }
+                output.extend_from_slice(compressed);
+            }
             8 => {
+                // The central directory is untrusted input. Bound the actual
+                // decompressor output, not merely its declared size.
                 DeflateDecoder::new(compressed)
+                    .take(MAX_AOI_BYTES as u64 + 1)
                     .read_to_end(&mut output)
                     .map_err(|_| {
                         error(
@@ -852,6 +863,12 @@ fn read_zip_entries(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>,
                             format!("{label} 解压失败"),
                         )
                     })?;
+                if output.len() > MAX_AOI_BYTES || output.len() != uncompressed_size {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        format!("{label} 条目实际解压大小与声明不符或超过上限"),
+                    ));
+                }
             }
             _ => {
                 return Err(error(
@@ -1020,59 +1037,68 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
         }
         rings.push(ring);
     }
-    // Shapefile stores all parts flat. Rings contained by another ring are
-    // holes, not independent polygons; keep disjoint outers in a MultiPolygon.
-    let mut outers: Vec<(usize, Vec<Vec<Value>>)> = Vec::new();
+    // Shapefile stores all parts flat. Nesting depth across every containing
+    // ring distinguishes exteriors (even) from holes (odd), including islands
+    // inside holes. A hole belongs only to its immediate enclosing exterior.
+    let depths = rings
+        .iter()
+        .enumerate()
+        .map(|(index, ring)| {
+            let point = &ring[0];
+            rings
+                .iter()
+                .enumerate()
+                .filter(|(other_index, other)| {
+                    *other_index != index
+                        && point_in_ring(
+                            point[0].as_f64().unwrap_or(f64::NAN),
+                            point[1].as_f64().unwrap_or(f64::NAN),
+                            other,
+                        )
+                })
+                .count()
+        })
+        .collect::<Vec<_>>();
+    let mut polygons: Vec<(usize, Vec<Vec<Value>>)> = depths
+        .iter()
+        .enumerate()
+        .filter(|(_, depth)| *depth % 2 == 0)
+        .map(|(index, _)| (index, vec![rings[index].clone()]))
+        .collect();
     for (index, ring) in rings.iter().enumerate() {
-        let point = &ring[0];
-        let container_count = rings
-            .iter()
-            .enumerate()
-            .filter(|(other_index, other)| {
-                *other_index != index
-                    && signed_ring_area(other).abs() > signed_ring_area(ring).abs()
-                    && point_in_ring(
-                        point[0].as_f64().unwrap_or(f64::NAN),
-                        point[1].as_f64().unwrap_or(f64::NAN),
-                        other,
-                    )
-            })
-            .count();
-        if container_count % 2 == 0 {
-            outers.push((index, vec![ring.clone()]));
+        if depths[index] % 2 == 0 {
+            continue;
         }
-    }
-    for (index, ring) in rings.iter().enumerate() {
         let point = &ring[0];
-        let containers = outers
+        let parent = polygons
             .iter()
             .enumerate()
             .filter(|(_, (outer, polygon))| {
-                *outer != index
+                depths[*outer] < depths[index]
                     && point_in_ring(
                         point[0].as_f64().unwrap_or(f64::NAN),
                         point[1].as_f64().unwrap_or(f64::NAN),
                         &polygon[0],
                     )
             })
-            .collect::<Vec<_>>();
-        if containers.len() % 2 == 1 {
-            let (position, _) = containers
-                .into_iter()
-                .min_by(|a, b| {
-                    signed_ring_area(&a.1 .1[0])
-                        .abs()
-                        .total_cmp(&signed_ring_area(&b.1 .1[0]).abs())
-                })
-                .expect("odd container count has a minimum");
-            outers[position].1.push(ring.clone());
-        }
+            .max_by(|(_, (left_outer, left)), (_, (right_outer, right))| {
+                depths[*left_outer]
+                    .cmp(&depths[*right_outer])
+                    .then_with(|| {
+                        signed_ring_area(&left[0])
+                            .abs()
+                            .total_cmp(&signed_ring_area(&right[0]).abs())
+                    })
+            })
+            .map(|(position, _)| position)
+            .expect("odd-depth ring has an enclosing exterior");
+        polygons[parent].1.push(ring.clone());
     }
-    if outers.len() == 1 {
-        Ok(json!({ "type": "Polygon", "coordinates": outers[0].1 }))
+    if polygons.len() == 1 {
+        Ok(json!({ "type": "Polygon", "coordinates": polygons[0].1 }))
     } else {
         Ok(
-            json!({ "type": "MultiPolygon", "coordinates": outers.into_iter().map(|(_, polygon)| polygon).collect::<Vec<_>>() }),
+            json!({ "type": "MultiPolygon", "coordinates": polygons.into_iter().map(|(_, polygon)| polygon).collect::<Vec<_>>() }),
         )
     }
 }

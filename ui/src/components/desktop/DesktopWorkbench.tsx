@@ -3387,15 +3387,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const handleAgentUpdateAoi = useCallback(
-    (newAoi: Bbox | null, aoiName?: string) => {
+    (
+      newAoi: Bbox | null,
+      aoiName?: string,
+      geometry?: Record<string, unknown> | null,
+      originatingSessionId?: string | null,
+    ) => {
       const sid = activeAgentSessionIdRef.current;
+      if (originatingSessionId !== undefined && originatingSessionId !== sid) return;
       const nextLabel = aoiName
         ? translate("mapWorkbench.desktop.updatedSuffix", { name: aoiName })
         : newAoi
           ? translate("mapWorkbench.desktop.updatedAoi")
           : translate("mapWorkbench.desktop.globalView");
       const nextGeo = newAoi
-        ? {
+        ? geometry ?? {
             type: "Polygon",
             coordinates: [[
               [newAoi.west, newAoi.south],

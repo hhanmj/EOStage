@@ -169,7 +169,9 @@ async function normalizeOrPersistPreview(
             context: typeof rec.context === "string" ? rec.context : undefined,
           };
         }
-        if (rec.geojson && typeof rec.geojson === "object") {
+        if (rec.geometry && typeof rec.geometry === "object") {
+          normalizedGeom = rec.geometry as Json;
+        } else if (rec.geojson && typeof rec.geojson === "object") {
           normalizedGeom = rec.geojson as Json;
         } else if (rec.aoi_geojson && typeof rec.aoi_geojson === "object") {
           normalizedGeom = rec.aoi_geojson as Json;

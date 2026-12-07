@@ -71,6 +71,67 @@ fn shapefile_xy(records: usize, origin_x: f64, origin_y: f64) -> Vec<u8> {
     bytes
 }
 
+fn shapefile_with_rings(records: &[Vec<Vec<[f64; 2]>>]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut extent = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (record_index, rings) in records.iter().enumerate() {
+        let point_count = rings.iter().map(Vec::len).sum::<usize>();
+        let content_len = 44 + rings.len() * 4 + point_count * 16;
+        body.extend_from_slice(&((record_index + 1) as i32).to_be_bytes());
+        body.extend_from_slice(&((content_len / 2) as u32).to_be_bytes());
+        body.extend_from_slice(&5i32.to_le_bytes());
+        for ring in rings {
+            for point in ring {
+                extent[0] = extent[0].min(point[0]);
+                extent[1] = extent[1].min(point[1]);
+                extent[2] = extent[2].max(point[0]);
+                extent[3] = extent[3].max(point[1]);
+            }
+        }
+        for value in extent {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&(rings.len() as i32).to_le_bytes());
+        body.extend_from_slice(&(point_count as i32).to_le_bytes());
+        let mut start = 0i32;
+        for ring in rings {
+            body.extend_from_slice(&start.to_le_bytes());
+            start += ring.len() as i32;
+        }
+        for point in rings.iter().flatten() {
+            body.extend_from_slice(&point[0].to_le_bytes());
+            body.extend_from_slice(&point[1].to_le_bytes());
+        }
+    }
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&9994i32.to_be_bytes());
+    bytes.extend_from_slice(&[0; 20]);
+    bytes.extend_from_slice(&(((100 + body.len()) / 2) as u32).to_be_bytes());
+    bytes.extend_from_slice(&1000i32.to_le_bytes());
+    bytes.extend_from_slice(&5i32.to_le_bytes());
+    for value in extent {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0; 32]);
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+fn square(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<[f64; 2]> {
+    vec![
+        [min_x, min_y],
+        [max_x, min_y],
+        [max_x, max_y],
+        [min_x, max_y],
+        [min_x, min_y],
+    ]
+}
+
 fn kml() -> &'static [u8] {
     br#"<kml><Document><Placemark><name>A</name><MultiGeometry><Polygon><outerBoundaryIs><LinearRing><coordinates>110,30 111,30 111,31 110,31 110,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates>110.2,30.2 110.4,30.2 110.4,30.4 110.2,30.4 110.2,30.2</coordinates></LinearRing></innerBoundaryIs></Polygon><Polygon><outerBoundaryIs><LinearRing><coordinates>112,30 113,30 113,31 112,31 112,30</coordinates></LinearRing></outerBoundaryIs></Polygon></MultiGeometry></Placemark></Document></kml>"#
 }
@@ -138,6 +199,58 @@ fn shapefile_single_multi_and_zip_bundles_preserve_features() {
             .unwrap_or_else(|e| panic!("zip shp bytes {} err {e}", shp.len()));
         assert_eq!(zipped["total_features"], count);
     }
+}
+
+#[test]
+fn shapefile_island_inside_hole_keeps_exact_nesting() {
+    let shp = shapefile_with_rings(&[vec![
+        square(0.0, 0.0, 10.0, 10.0),
+        square(1.0, 1.0, 9.0, 9.0),
+        square(2.0, 2.0, 8.0, 8.0),
+        square(3.0, 3.0, 7.0, 7.0),
+    ]]);
+    let preview = import_vector("nested.shp", &shp, &[]).unwrap();
+    let polygons = preview["geojson"]["features"][0]["geometry"]["coordinates"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        preview["geojson"]["features"][0]["geometry"]["type"],
+        "MultiPolygon"
+    );
+    assert_eq!(polygons.len(), 2);
+    assert_eq!(polygons[0].as_array().unwrap().len(), 2, "outer plus hole");
+    assert_eq!(
+        polygons[1].as_array().unwrap().len(),
+        2,
+        "island plus nested hole"
+    );
+    assert_eq!(polygons[0][0][0], json!([0.0, 0.0]));
+    assert_eq!(polygons[0][1][0], json!([1.0, 1.0]));
+    assert_eq!(polygons[1][0][0], json!([2.0, 2.0]));
+    assert_eq!(polygons[1][1][0], json!([3.0, 3.0]));
+    let assigned = polygons
+        .iter()
+        .flat_map(|polygon| polygon.as_array().unwrap())
+        .count();
+    assert_eq!(assigned, 4, "every ring assigned exactly once");
+}
+
+#[test]
+fn zip_declared_size_cannot_bypass_actual_decompression_cap() {
+    let payload = vec![0u8; 64 * 1024 * 1024];
+    let mut archive = zip(&[("doc.kml", &payload)]);
+    let central = archive
+        .windows(4)
+        .position(|value| value == [0x50, 0x4b, 0x01, 0x02])
+        .unwrap();
+    let local = archive
+        .windows(4)
+        .position(|value| value == [0x50, 0x4b, 0x03, 0x04])
+        .unwrap();
+    archive[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+    archive[local + 22..local + 26].copy_from_slice(&1u32.to_le_bytes());
+    let err = import_vector("bomb.kmz", &archive, &[]).unwrap_err();
+    assert!(err.to_string().contains("实际解压"), "{err}");
 }
 
 #[test]
