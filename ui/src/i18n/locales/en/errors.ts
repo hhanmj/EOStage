@@ -9,6 +9,7 @@ export const errors: Messages["errors"] = {
     guest_rate_limited: "Free-model requests are limited to 15 per minute and 600 per day. Try again later or sign in",
     guest_free_disabled: "Free-model access is temporarily disabled by the administrator",
     guest_free_unconfigured: "Free-model access is not configured on the server yet",
+    guest_vision_unavailable: "No vision-capable free model is currently available. Sign in to EOStage or remove the images and try again",
     model_parameter: "The model service rejected the request parameters",
     model_capability: "The model service refused the request",
     model_unknown: "The model service returned an unknown error",

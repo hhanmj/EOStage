@@ -9,6 +9,7 @@ export const errors: Messages["errors"] = {
     guest_rate_limited: "無料モデルのリクエストは毎分 15 回、毎日 600 回までです。しばらくしてから再試行するか、ログインしてください",
     guest_free_disabled: "管理者によって無料モデルへのアクセスが一時的に無効化されています",
     guest_free_unconfigured: "無料モデルへのアクセスはサーバー側で未設定です",
+    guest_vision_unavailable: "現在、画像に対応する無料モデルがありません。EOStage にログインするか、画像を削除してから再試行してください",
     model_parameter: "モデルサービスがリクエストパラメーターを受け付けませんでした",
     model_capability: "モデルサービスがリクエストを拒否しました",
     model_unknown: "モデルサービスが不明なエラーを返しました",

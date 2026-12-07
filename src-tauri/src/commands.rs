@@ -4869,8 +4869,9 @@ pub async fn eostage_account_logout(
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let application = app.state::<AgentHostState>().application().clone();
-        crate::eostage_account::account_logout(&application).map_err(|msg| {
+        let host_state = app.state::<AgentHostState>();
+        let application = host_state.application().clone();
+        crate::eostage_account::account_logout(&application, &host_state).map_err(|msg| {
             ShellError::application_service_with_context("EOSTAGE_LOGOUT_FAILED", msg)
         })
     })

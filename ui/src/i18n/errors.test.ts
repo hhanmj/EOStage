@@ -37,6 +37,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     guest_rate_limited,
     guest_free_disabled,
     guest_free_unconfigured,
+    guest_vision_unavailable,
     ...legacyExplanations
   } = zh.explanations;
   assert.deepEqual(legacyExplanations, fixture.explanations);
@@ -45,6 +46,7 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
     guest_rate_limited: _guestRateLimited,
     guest_free_disabled: _guestFreeDisabled,
     guest_free_unconfigured: _guestFreeUnconfigured,
+    guest_vision_unavailable: _guestVisionUnavailable,
     ...legacyErrorCodeMap
   } = ERROR_CODE_MAP;
   assert.deepEqual(legacyErrorCodeMap, fixture.explanations);
@@ -52,10 +54,11 @@ test("zh-CN error tables preserve the previous literal tables and add guest-acce
   assert.equal(guest_rate_limited, "免费模型请求过于频繁（每分钟 15 次、每天 600 次），请稍后重试或登录账号");
   assert.equal(guest_free_disabled, "管理员暂时关闭了免费模型访问");
   assert.equal(guest_free_unconfigured, "免费模型访问尚未完成服务端配置");
+  assert.equal(guest_vision_unavailable, "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试");
   const { ASF_QUERY_INVALID, ...bridge } = zh.bridge;
   assert.deepEqual(bridge, fixture.bridge);
   assert.equal(ASF_QUERY_INVALID, "当前 SAR 检索条件无效，请检查当前数据集的筛选条件。");
-  assert.equal(Object.keys(zh.explanations).length, 34);
+  assert.equal(Object.keys(zh.explanations).length, 35);
   assert.equal(Object.keys(zh.bridge).length, 258);
 });
 

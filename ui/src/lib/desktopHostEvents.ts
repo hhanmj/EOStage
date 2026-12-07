@@ -10,6 +10,7 @@ export type DesktopHostEventName =
   | "agent:stream-event"
   | "agent:live-delta"
   | "agent:workspace-sync"
+  | "agent:channels-updated"
   | "workbench:aoi-changed"
   | "workbench:search-updated"
   | "workbench:file-drop";
