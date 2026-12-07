@@ -37,13 +37,27 @@ pub(crate) const GUEST_TOKEN_REFRESH_SKEW_SECS: i64 = 30;
 pub(crate) struct GuestToken {
     token: Zeroizing<String>,
     expires_at: i64,
+    /// Server-authoritative allowlist returned with this token. Cached catalog
+    /// `is_free` flags are display metadata and must never widen this list.
+    free_models: Vec<String>,
 }
 
 impl GuestToken {
-    pub(crate) fn new(token: impl Into<String>, expires_at: i64) -> Self {
+    pub(crate) fn with_free_models(
+        token: impl Into<String>,
+        expires_at: i64,
+        free_models: Vec<String>,
+    ) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let free_models = free_models
+            .into_iter()
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty() && model.len() <= 256 && seen.insert(model.clone()))
+            .collect();
         Self {
             token: Zeroizing::new(token.into()),
             expires_at,
+            free_models,
         }
     }
 
@@ -53,6 +67,14 @@ impl GuestToken {
 
     pub(crate) fn expires_at(&self) -> i64 {
         self.expires_at
+    }
+
+    pub(crate) fn free_models(&self) -> &[String] {
+        &self.free_models
+    }
+
+    pub(crate) fn allows_model(&self, model_id: &str) -> bool {
+        self.free_models.iter().any(|model| model == model_id)
     }
 }
 
@@ -409,8 +431,11 @@ pub(crate) fn acquire_guest_token_with(
     if !token.starts_with("eos_guest_") || token.len() <= "eos_guest_".len() {
         return Err(HostError::ModelUnavailable);
     }
-    let _free_models = payload.free_models;
-    Ok(GuestToken::new(token.to_owned(), payload.expires_at))
+    Ok(GuestToken::with_free_models(
+        token.to_owned(),
+        payload.expires_at,
+        payload.free_models,
+    ))
 }
 
 pub(crate) fn acquire_guest_token(
@@ -732,11 +757,11 @@ fn upsert_official_channel_with_keys(
             .map(|model| model.id.clone())
             .or(existing_model)
             .or_else(|| merged_models.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+            .unwrap_or_default()
     } else {
         existing_model
             .or_else(|| merged_models.first().map(|m| m.id.clone()))
-            .unwrap_or_else(|| "glm-5.3-flash".to_owned())
+            .unwrap_or_default()
     };
 
     let channel = ChannelConfig {
@@ -1091,7 +1116,23 @@ pub fn login_complete_code(
     exchange_ticket_and_activate(application, &data_root, &ticket, &device_hash)
 }
 
-pub fn account_logout(application: &AgentApplication) -> Result<EOStageAccountStatus, String> {
+pub(crate) fn clear_logged_out_account_state<K: ChannelKeys>(
+    data_root: &Path,
+    host: &AgentHostState,
+    keys: &K,
+) {
+    clear_local_official_account_state_with(data_root, keys);
+    host.invalidate_guest_cache();
+}
+
+pub(crate) fn invalidate_guest_cache_after_catalog_refresh(host: &AgentHostState) {
+    host.invalidate_guest_cache();
+}
+
+pub fn account_logout(
+    application: &AgentApplication,
+    host: &AgentHostState,
+) -> Result<EOStageAccountStatus, String> {
     let data_root = application
         .data_root()
         .ok_or_else(|| "应用数据目录不可用".to_owned())?;
@@ -1107,7 +1148,11 @@ pub fn account_logout(application: &AgentApplication) -> Result<EOStageAccountSt
                 .send();
         }
     }
-    clear_local_official_account_state(&data_root);
+    clear_logged_out_account_state(&data_root, host, &DesktopKeys);
+    if let Ok(client) = crate::oauth_login::build_http_client(application, Duration::from_secs(15))
+    {
+        refresh_guest_allowlist_best_effort(host, &data_root, &api_origin(), &client);
+    }
     Ok(EOStageAccountStatus {
         logged_in: false,
         session_expired: false,
@@ -1161,25 +1206,60 @@ where
     refresh_views()
 }
 
-pub fn sync_official_models(
+fn refresh_guest_allowlist_best_effort(
+    host: &AgentHostState,
+    data_root: &Path,
+    origin: &str,
+    client: &reqwest::blocking::Client,
+) {
+    if let Ok(token) = acquire_guest_token_with(data_root, origin, client) {
+        host.cache_guest_token(token);
+    }
+}
+
+pub(crate) fn sync_official_models_with_host<K: ChannelKeys>(
     application: &AgentApplication,
     host: &AgentHostState,
+    origin: &str,
+    client: &reqwest::blocking::Client,
+    session_token: Option<&str>,
+    keys: &K,
 ) -> Result<Vec<AgentChannelView>, String> {
     let data_root = application
         .data_root()
         .ok_or_else(|| "应用数据目录不可用".to_owned())?;
+    sync_official_models_with(&data_root, session_token, origin, client, keys, || {
+        host.channels_get()
+            .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
+    })?;
+    // A public catalog refresh is not a guest-token allowlist. Drop both
+    // token-bound caches, then proactively fetch the authoritative guest
+    // allowlist before returning channel views to the picker.
+    invalidate_guest_cache_after_catalog_refresh(host);
+    if session_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .is_none()
+    {
+        refresh_guest_allowlist_best_effort(host, &data_root, origin, client);
+    }
+    host.channels_get()
+        .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
+}
+
+pub fn sync_official_models(
+    application: &AgentApplication,
+    host: &AgentHostState,
+) -> Result<Vec<AgentChannelView>, String> {
     let token = read_session_token().ok().flatten();
     let client = crate::oauth_login::build_http_client(application, Duration::from_secs(15))?;
-    sync_official_models_with(
-        &data_root,
-        token.as_deref(),
+    sync_official_models_with_host(
+        application,
+        host,
         &api_origin(),
         &client,
+        token.as_deref(),
         &DesktopKeys,
-        || {
-            host.channels_get()
-                .map_err(|e| format!("刷新本地模型列表失败: {e:?}"))
-        },
     )
 }
 
@@ -1827,6 +1907,9 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(token.token(), "eos_guest_test");
         assert_eq!(token.expires_at(), expires_at);
+        assert_eq!(token.free_models(), &["free-model".to_owned()]);
+        assert!(token.allows_model("free-model"));
+        assert!(!token.allows_model("paid-model"));
         let requests = requests.lock().unwrap();
         assert!(requests[0].starts_with("GET /eostage/v1/auth/challenge "));
         assert!(requests[1].starts_with("POST /eostage/v1/guest/token "));
@@ -1842,6 +1925,24 @@ mod tests {
             solve_guest_pow("guest-nonce", 8).unwrap().to_string()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn guest_token_normalizes_and_deduplicates_free_models() {
+        let token = GuestToken::with_free_models(
+            "eos_guest_test",
+            123,
+            vec![
+                " free-model ".into(),
+                "free-model".into(),
+                " ".into(),
+                "x".repeat(257),
+                "vision-model".into(),
+            ],
+        );
+        assert_eq!(token.free_models(), &["free-model", "vision-model"]);
+        assert!(token.allows_model("free-model"));
+        assert!(!token.allows_model(" free-model "));
     }
 
     #[test]

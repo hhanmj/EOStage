@@ -6,8 +6,8 @@ use insar_agent::{
     host::UnifiedApplication,
     permission::{PermissionMode, StopAllResult},
     session::{
-        AgentHost, HostError, ModelSource, OpenedModel, SendAttachment, SendContext, StoreAccess,
-        StreamEvent,
+        AgentHost, HostError, ModelSelection, ModelSource, OpenedModel, SendAttachment,
+        SendContext, StoreAccess, StreamEvent,
     },
 };
 use insar_agent_model::{
@@ -743,6 +743,8 @@ struct Replay {
     /// The request body carries an envelope field the outbound check refuses
     /// (a body the host cannot repair).
     unsafe_envelope: std::sync::atomic::AtomicBool,
+    /// Vision requirement passed by the host for each opened turn.
+    vision_requirements: Mutex<Vec<bool>>,
 }
 /// The first bool is true for the resend model, whose switch was removed;
 /// the second is the channel's remembered refusal as read when the run
@@ -840,6 +842,17 @@ impl Model for ReplayModel {
 }
 struct Source(Arc<Replay>);
 impl ModelSource for Source {
+    fn open_for_turn_with_attachments(
+        &self,
+        session_id: &str,
+        selection: Option<&ModelSelection>,
+        prefer_reasoning_off: bool,
+        has_images: bool,
+    ) -> Result<OpenedModel, HostError> {
+        self.0.vision_requirements.lock().unwrap().push(has_images);
+        self.open_for_turn(session_id, selection, prefer_reasoning_off)
+    }
+
     fn open(&self) -> Result<OpenedModel, HostError> {
         std::thread::sleep(Duration::from_millis(
             self.0.open_delay_ms.load(Ordering::SeqCst),
@@ -931,6 +944,7 @@ fn fixture(label: &str, turns: Vec<String>) -> Fixture {
         refuse_switch_always: std::sync::atomic::AtomicBool::new(false),
         remembered: AtomicUsize::new(0),
         unsafe_envelope: std::sync::atomic::AtomicBool::new(false),
+        vision_requirements: Mutex::new(Vec::new()),
     });
     let host = AgentHost::open(root.clone(), fake.clone(), Source(Arc::clone(&replay))).unwrap();
     let session = host
@@ -10776,6 +10790,50 @@ fn auto_mode_extension_downloads_persist_store_approvals_and_fail_closed_on_stor
             "{label}: unsupported dataset verb / malformed date / daily_summary+hour MUST persist zero approval events"
         );
     }
+}
+
+#[test]
+fn follow_up_text_turn_keeps_vision_requirement_from_historical_image() {
+    let f = fixture("historical-vision", vec![]);
+    let valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(text_turn(json!({"text": "已看到图片。", "claims": []})));
+    f.host
+        .send(
+            &f.session,
+            "看这张图片",
+            SendContext {
+                attachments: vec![SendAttachment {
+                    kind: "image".into(),
+                    name: "history.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: Some(valid_png_b64.into()),
+                    text_content: None,
+                    size_bytes: Some(68),
+                    attachment_id: None,
+                }],
+                ..SendContext::default()
+            },
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    f.replay
+        .turns
+        .lock()
+        .unwrap()
+        .push_back(text_turn(json!({"text": "继续描述图片。", "claims": []})));
+    f.host
+        .send(&f.session, "继续", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+    assert_eq!(
+        *f.replay.vision_requirements.lock().unwrap(),
+        vec![true, true]
+    );
 }
 
 #[test]
