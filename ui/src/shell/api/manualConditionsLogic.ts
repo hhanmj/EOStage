@@ -1,8 +1,9 @@
 import type { BuildSearchRequestParams } from "./searchRequest";
-import { t } from "../../i18n/index.ts";
+import { t, type MessageKey } from "../../i18n/index.ts";
 import type { SourceDescriptor } from "./types";
 import type { Bbox } from "../../lib/bridge";
 import { explainActionError, explainErrorCode, lookupErrorText } from "./errorExplanations.ts";
+import { parseSarFilterNumberOrRange } from "./sarFilterProfile.ts";
 
 export type ManualConditionsGroup = "source" | "aoi" | "time" | "orbit";
 
@@ -23,13 +24,14 @@ export interface ManualConditionsState {
   relativeOrbit?: number | string | null;
   path?: number | string | null;
   frame?: number | string | null;
-  relativeOrbitProfile?: { min?: number | null; max?: number | null } | null;
-  pathProfile?: { min?: number | null; max?: number | null } | null;
+  relativeOrbitProfile?: { min?: number | null; max?: number | null; supportsRange?: boolean } | null;
+  pathProfile?: { min?: number | null; max?: number | null; supportsRange?: boolean } | null;
   frameProfile?: {
     valueType: string;
     exactWidth?: number | null;
     min?: number | null;
     max?: number | null;
+    supportsRange?: boolean;
   } | null;
 }
 
@@ -54,32 +56,39 @@ export function conditionsToSearchParams(state: ManualConditionsState): BuildSea
     orbitDirection = state.orbitDirection;
   }
 
-  let relativeOrbit: number | null = null;
-  if (state.relativeOrbit !== undefined && state.relativeOrbit !== null) {
-    if (typeof state.relativeOrbit === "number") {
-      if (Number.isInteger(state.relativeOrbit)) {
-        relativeOrbit = state.relativeOrbit;
-      }
-    } else {
-      const trimmed = String(state.relativeOrbit).trim();
-      if (trimmed !== "" && /^-?\d+$/.test(trimmed)) {
-        relativeOrbit = parseInt(trimmed, 10);
-      }
+  const parsedRelativeOrbit = parseSarFilterNumberOrRange(state.relativeOrbit, {
+    allowRange: state.relativeOrbitProfile?.supportsRange !== false,
+  });
+  let relativeOrbit: number | string | null = null;
+  if (parsedRelativeOrbit.kind === "single") {
+    relativeOrbit = parsedRelativeOrbit.numeric;
+  } else if (
+    parsedRelativeOrbit.kind === "range" &&
+    parsedRelativeOrbit.startNum <= parsedRelativeOrbit.endNum
+  ) {
+    relativeOrbit = `${parsedRelativeOrbit.startRaw}-${parsedRelativeOrbit.endRaw}`;
+  }
+
+  let pathValue: number | string | null | undefined = state.path;
+  if (typeof state.path === "string") {
+    const parsedPath = parseSarFilterNumberOrRange(state.path, {
+      allowRange: state.pathProfile?.supportsRange !== false,
+    });
+    if (parsedPath.kind === "single") {
+      pathValue = parsedPath.numeric;
+    } else if (parsedPath.kind === "range" && parsedPath.startNum <= parsedPath.endNum) {
+      pathValue = `${parsedPath.startRaw}-${parsedPath.endRaw}`;
     }
   }
 
-  let frame: number | null = null;
-  if (state.frame !== undefined && state.frame !== null) {
-    if (typeof state.frame === "number") {
-      if (Number.isInteger(state.frame)) {
-        frame = state.frame;
-      }
-    } else {
-      const trimmed = String(state.frame).trim();
-      if (trimmed !== "" && /^-?\d+$/.test(trimmed)) {
-        frame = parseInt(trimmed, 10);
-      }
-    }
+  const parsedFrame = parseSarFilterNumberOrRange(state.frame, {
+    allowRange: state.frameProfile?.supportsRange !== false,
+  });
+  let frame: number | string | null = null;
+  if (parsedFrame.kind === "single") {
+    frame = state.frameProfile?.exactWidth ? parsedFrame.raw : parsedFrame.numeric;
+  } else if (parsedFrame.kind === "range" && parsedFrame.startNum <= parsedFrame.endNum) {
+    frame = `${parsedFrame.startRaw}-${parsedFrame.endRaw}`;
   }
 
   return {
@@ -102,7 +111,7 @@ export function conditionsToSearchParams(state: ManualConditionsState): BuildSea
       : {}),
     orbitDirection,
     relativeOrbit,
-    path: state.path,
+    path: pathValue,
     frame,
     ...(state.burstStrategy !== undefined ? { burstStrategy: state.burstStrategy } : {}),
   };
@@ -227,104 +236,113 @@ export function restoreConditionsFromBatchQuery(
 /**
  * 校验输入有效性，返回以字段为键的中文错误列表
  */
+function validateNumericOrRangeField(
+  errors: ConditionValidationError[],
+  opts: {
+    field: "relativeOrbit" | "path" | "frame";
+    value: number | string | null | undefined;
+    min: number | null;
+    max: number | null;
+    exactWidth?: number | null;
+    supportsRange?: boolean;
+    integerKey: MessageKey;
+    outOfRangeKey: MessageKey;
+    rangeOrderKey: MessageKey;
+    digitsKey?: MessageKey;
+  },
+): void {
+  if (opts.value === undefined || opts.value === null) return;
+  const parsed = parseSarFilterNumberOrRange(opts.value, {
+    allowRange: opts.supportsRange !== false,
+  });
+  if (parsed.kind === "empty") return;
+  if (parsed.kind === "invalid") {
+    if (opts.exactWidth && opts.digitsKey) {
+      errors.push({ field: opts.field, message: t(opts.digitsKey, { width: opts.exactWidth }) });
+    } else {
+      errors.push({ field: opts.field, message: t(opts.integerKey) });
+    }
+    return;
+  }
+
+  if (parsed.kind === "single") {
+    if (opts.exactWidth && opts.digitsKey) {
+      if (!/^\d+$/.test(parsed.raw) || parsed.raw.length !== opts.exactWidth) {
+        errors.push({ field: opts.field, message: t(opts.digitsKey, { width: opts.exactWidth }) });
+        return;
+      }
+    }
+    if ((opts.min !== null && parsed.numeric < opts.min) || (opts.max !== null && parsed.numeric > opts.max)) {
+      if (opts.min !== null && opts.max !== null) {
+        errors.push({
+          field: opts.field,
+          message: t(opts.outOfRangeKey, { min: opts.min, max: opts.max }),
+        });
+      }
+    }
+    return;
+  }
+
+  if (opts.exactWidth && opts.digitsKey) {
+    if (parsed.startRaw.length !== opts.exactWidth || parsed.endRaw.length !== opts.exactWidth) {
+      errors.push({ field: opts.field, message: t(opts.digitsKey, { width: opts.exactWidth }) });
+      return;
+    }
+  }
+  if (parsed.startNum > parsed.endNum) {
+    errors.push({ field: opts.field, message: t(opts.rangeOrderKey) });
+    return;
+  }
+  if (
+    (opts.min !== null && (parsed.startNum < opts.min || parsed.endNum < opts.min)) ||
+    (opts.max !== null && (parsed.startNum > opts.max || parsed.endNum > opts.max))
+  ) {
+    if (opts.min !== null && opts.max !== null) {
+      errors.push({
+        field: opts.field,
+        message: t(opts.outOfRangeKey, { min: opts.min, max: opts.max }),
+      });
+    }
+  }
+}
+
 export function validateConditions(state: ManualConditionsState): ConditionValidationError[] {
   const errors: ConditionValidationError[] = [];
 
-  if (state.relativeOrbit !== undefined && state.relativeOrbit !== null) {
-    const min = state.relativeOrbitProfile?.min ?? null;
-    const max = state.relativeOrbitProfile?.max ?? null;
-    if (typeof state.relativeOrbit === "number") {
-      if (!Number.isInteger(state.relativeOrbit)) {
-        errors.push({ field: "relativeOrbit", message: t("mapWorkbench.helpers.relativeOrbitInteger") });
-      } else if ((min !== null && state.relativeOrbit < min) || (max !== null && state.relativeOrbit > max)) {
-        if (min !== null && max !== null) {
-          errors.push({
-            field: "relativeOrbit",
-            message: t("mapWorkbench.helpers.relativeOrbitOutOfRange", { min, max }),
-          });
-        }
-      }
-    } else {
-      const trimmed = String(state.relativeOrbit).trim();
-      if (trimmed !== "") {
-        if (!/^-?\d+$/.test(trimmed)) {
-          errors.push({ field: "relativeOrbit", message: t("mapWorkbench.helpers.relativeOrbitInteger") });
-        } else {
-          const num = parseInt(trimmed, 10);
-          if ((min !== null && num < min) || (max !== null && num > max)) {
-            if (min !== null && max !== null) {
-              errors.push({
-                field: "relativeOrbit",
-                message: t("mapWorkbench.helpers.relativeOrbitOutOfRange", { min, max }),
-              });
-            }
-          }
-        }
-      }
-    }
-  }
+  validateNumericOrRangeField(errors, {
+    field: "relativeOrbit",
+    value: state.relativeOrbit,
+    min: state.relativeOrbitProfile?.min ?? null,
+    max: state.relativeOrbitProfile?.max ?? null,
+    supportsRange: state.relativeOrbitProfile?.supportsRange,
+    integerKey: "mapWorkbench.helpers.relativeOrbitInteger",
+    outOfRangeKey: "mapWorkbench.helpers.relativeOrbitOutOfRange",
+    rangeOrderKey: "common.validation.pathRangeOrder",
+  });
 
-  if (state.path !== undefined && state.path !== null) {
-    const min = state.pathProfile?.min ?? null;
-    const max = state.pathProfile?.max ?? null;
-    if (typeof state.path === "number") {
-      if (!Number.isInteger(state.path)) {
-        errors.push({ field: "path", message: t("mapWorkbench.helpers.pathInteger") });
-      } else if ((min !== null && state.path < min) || (max !== null && state.path > max)) {
-        if (min !== null && max !== null) {
-          errors.push({
-            field: "path",
-            message: t("mapWorkbench.helpers.pathOutOfRange", { min, max }),
-          });
-        }
-      }
-    } else {
-      const trimmed = String(state.path).trim();
-      if (trimmed !== "") {
-        if (!/^-?\d+$/.test(trimmed)) {
-          errors.push({ field: "path", message: t("mapWorkbench.helpers.pathInteger") });
-        } else {
-          const num = parseInt(trimmed, 10);
-          if ((min !== null && num < min) || (max !== null && num > max)) {
-            if (min !== null && max !== null) {
-              errors.push({
-                field: "path",
-                message: t("mapWorkbench.helpers.pathOutOfRange", { min, max }),
-              });
-            }
-          }
-        }
-      }
-    }
-  }
+  validateNumericOrRangeField(errors, {
+    field: "path",
+    value: state.path,
+    min: state.pathProfile?.min ?? null,
+    max: state.pathProfile?.max ?? null,
+    supportsRange: state.pathProfile?.supportsRange,
+    integerKey: "mapWorkbench.helpers.pathInteger",
+    outOfRangeKey: "mapWorkbench.helpers.pathOutOfRange",
+    rangeOrderKey: "common.validation.pathRangeOrder",
+  });
 
-  if (state.frame !== undefined && state.frame !== null) {
-    const trimmed = String(state.frame).trim();
-    if (trimmed !== "") {
-      if (state.frameProfile?.exactWidth) {
-        const width = state.frameProfile.exactWidth;
-        if (!/^\d+$/.test(trimmed) || trimmed.length !== width) {
-          errors.push({ field: "frame", message: t("mapWorkbench.helpers.frameDigits", { width }) });
-        }
-      } else {
-        if (!/^-?\d+$/.test(trimmed)) {
-          errors.push({ field: "frame", message: t("mapWorkbench.helpers.frameInteger") });
-        } else {
-          const num = parseInt(trimmed, 10);
-          const min = state.frameProfile?.min ?? null;
-          const max = state.frameProfile?.max ?? null;
-          if ((min !== null && num < min) || (max !== null && num > max)) {
-            if (min !== null && max !== null) {
-              errors.push({
-                field: "frame",
-                message: t("mapWorkbench.helpers.frameOutOfRange", { min, max }),
-              });
-            }
-          }
-        }
-      }
-    }
-  }
+  validateNumericOrRangeField(errors, {
+    field: "frame",
+    value: state.frame,
+    min: state.frameProfile?.min ?? null,
+    max: state.frameProfile?.max ?? null,
+    exactWidth: state.frameProfile?.exactWidth ?? null,
+    supportsRange: state.frameProfile?.supportsRange,
+    integerKey: "mapWorkbench.helpers.frameInteger",
+    outOfRangeKey: "mapWorkbench.helpers.frameOutOfRange",
+    rangeOrderKey: "common.validation.frameRangeOrder",
+    digitsKey: "mapWorkbench.helpers.frameDigits",
+  });
 
   return errors;
 }
