@@ -479,6 +479,7 @@ export const agent = {
     pullWorkbenchResults: "引用工作台最近检索",
     pullWorkbenchResultsTooltip: "导入工作台：{name} · {count} 景",
     pullWorkbenchResultsTooltipSelected: "导入工作台：{name} · {count} 景（已选 {selected} 景）",
+    handoffAttachmentLimitError: "已附加的附件与工作台检索引用合计超过 {max} 项上限，请先移除 1 个附件或关闭工作台引用后再发送",
   },
   conversation: {
     milliseconds: "{count} 毫秒",

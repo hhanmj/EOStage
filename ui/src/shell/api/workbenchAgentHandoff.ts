@@ -459,15 +459,160 @@ export function buildWorkbenchHandoffWireAttachment(
 }
 
 /**
- * Merges a handoff wire attachment with any existing composer attachments while respecting
- * `MAX_COMPOSER_ATTACHMENTS` (6) so the backend never rejects the send request.
+ * Session-scoped pending handoff state so a handoff attached in session A can never
+ * leak into session B or an unrelated draft, and conditional dismissal by snapshot ID
+ * prevents an in-flight send from erasing a newer handoff.
  */
-export function mergeHandoffIntoWireAttachments(
-  existing: readonly WireAgentAttachment[],
-  handoffAttachment: WireAgentAttachment | null | undefined,
+export interface ScopedWorkbenchHandoff {
+  /** `null` for a brand-new draft, or the bound Agent session ID. */
+  scopeSessionId: string | null;
+  snapshot: WorkbenchHandoffSnapshot;
+}
+
+export function resolvePendingWorkbenchHandoffForSession(
+  scoped: ScopedWorkbenchHandoff | null,
+  activeSessionId: string | null
+): WorkbenchHandoffSnapshot | null {
+  if (!scoped) return null;
+  return scoped.scopeSessionId === activeSessionId ? scoped.snapshot : null;
+}
+
+export function dismissScopedWorkbenchHandoff(
+  scoped: ScopedWorkbenchHandoff | null,
+  expectedSnapshotId?: string
+): ScopedWorkbenchHandoff | null {
+  if (!scoped) return null;
+  if (expectedSnapshotId && scoped.snapshot.id !== expectedSnapshotId) {
+    return scoped;
+  }
+  return null;
+}
+
+export function reconcileScopedWorkbenchHandoffOnSessionChange(
+  scoped: ScopedWorkbenchHandoff | null,
+  nextSessionId: string | null
+): ScopedWorkbenchHandoff | null {
+  if (!scoped) return null;
+  return scoped.scopeSessionId === nextSessionId ? scoped : null;
+}
+
+export function rebindScopedWorkbenchHandoffOnSessionCreated(
+  scoped: ScopedWorkbenchHandoff | null,
+  newSessionId: string
+): ScopedWorkbenchHandoff | null {
+  if (!scoped) return null;
+  if (scoped.scopeSessionId === null) {
+    return { scopeSessionId: newSessionId, snapshot: scoped.snapshot };
+  }
+  return scoped;
+}
+
+export function clearScopedWorkbenchHandoffForSession(
+  scoped: ScopedWorkbenchHandoff | null,
+  sessionId: string | null
+): ScopedWorkbenchHandoff | null {
+  if (!scoped) return null;
+  return scoped.scopeSessionId === sessionId ? null : scoped;
+}
+
+export interface AgentDraftWorkspaceLike {
+  workingAoi: Bbox | null;
+  workingGeometry: Record<string, unknown> | null;
+  aoiLabel: string;
+  scenes?: SceneRow[];
+  batchTotalCount?: number;
+  resourceId?: string | null;
+}
+
+/**
+ * Resolves AOI, scenes, and resourceId for reverse sync ("同步到地图工作台") from either
+ * an active Agent session or a brand-new draft that received a handoff.
+ */
+export function resolveAgentReverseSyncFromWorkspace(input: {
+  sessionId: string | null;
+  sessionWorkspace: {
+    workingAoi: Bbox | null;
+    workingGeometry: Record<string, unknown> | null;
+    aoiLabel: string;
+    resourceId: string | null;
+    batchId: string | null;
+    scenes?: SceneRow[];
+    batches?: Array<{
+      batchId: string;
+      resourceId: string | null;
+      revision: number;
+      scenes: SceneRow[];
+    }>;
+  } | null;
+  draftWorkspace: AgentDraftWorkspaceLike;
+  targetResourceId?: string | null;
+  targetBatchId?: string | null;
+}): {
+  targetAoi: Bbox | null;
+  targetGeo: Record<string, unknown> | null;
+  targetLabel: string;
+  resolvedBatchEntry: {
+    batchId: string;
+    resourceId: string | null;
+    revision: number;
+    scenes: SceneRow[];
+  } | null;
+  resolvedResourceId: string | null;
+  resolvedBatchId: string | null;
+  syncedScenes: SceneRow[];
+} {
+  const { sessionId: sid, sessionWorkspace: ws, draftWorkspace: draft, targetResourceId, targetBatchId } = input;
+  const targetAoi = sid ? (ws?.workingAoi ?? null) : draft.workingAoi;
+  const targetGeo = sid ? (ws?.workingGeometry ?? null) : draft.workingGeometry;
+  const targetLabel = sid ? (ws?.aoiLabel ?? "") : draft.aoiLabel;
+  const resolvedBatchEntry = targetBatchId
+    ? ws?.batches?.find((b) => b.batchId === targetBatchId) ?? null
+    : (ws?.batches?.find((b) => b.batchId === ws?.batchId) ?? null);
+  const resolvedResourceId =
+    targetResourceId ??
+    resolvedBatchEntry?.resourceId ??
+    (sid ? ws?.resourceId : draft.resourceId) ??
+    null;
+  const resolvedBatchId =
+    targetBatchId ??
+    resolvedBatchEntry?.batchId ??
+    ws?.batchId ??
+    null;
+  const syncedScenes =
+    resolvedBatchEntry?.scenes ?? (sid ? (ws?.scenes ?? []) : (draft.scenes ?? []));
+  return {
+    targetAoi,
+    targetGeo,
+    targetLabel,
+    resolvedBatchEntry,
+    resolvedResourceId,
+    resolvedBatchId,
+    syncedScenes,
+  };
+}
+
+export type CombineAttachmentsResult<T> =
+  | { ok: true; attachments: T[] }
+  | { ok: false; reason: "attachment_limit_exceeded"; maxCount: number };
+
+/**
+ * Combines user-selected attachments with an optional handoff attachment WITHOUT ever
+ * silently dropping or evicting any user attachment. Fails closed when the combined
+ * count exceeds the backend hard limit (`MAX_COMPOSER_ATTACHMENTS` = 6).
+ */
+export function combineAttachmentsWithHandoff<T>(
+  existing: readonly T[],
+  handoffAttachment: T | null | undefined,
   maxCount: number = MAX_COMPOSER_ATTACHMENTS
-): WireAgentAttachment[] {
-  if (!handoffAttachment) return existing.slice(0, maxCount);
-  const roomForExisting = Math.max(0, maxCount - 1);
-  return [...existing.slice(0, roomForExisting), handoffAttachment];
+): CombineAttachmentsResult<T> {
+  if (!handoffAttachment) {
+    if (existing.length > maxCount) {
+      return { ok: false, reason: "attachment_limit_exceeded", maxCount };
+    }
+    return { ok: true, attachments: [...existing] };
+  }
+  if (existing.length + 1 > maxCount) {
+    return { ok: false, reason: "attachment_limit_exceeded", maxCount };
+  }
+  return { ok: true, attachments: [...existing, handoffAttachment] };
 }

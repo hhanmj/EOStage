@@ -92,6 +92,7 @@ import {
 } from "@/shell/api/agentLogic";
 import {
   buildWorkbenchHandoffWireAttachment,
+  combineAttachmentsWithHandoff,
   resolveAgentComposerTotalSceneCount,
   type ManualWorkbenchHandoffAvailability,
   type WorkbenchHandoffSnapshot,
@@ -393,7 +394,7 @@ export interface DesktopAgentWorkbenchProps {
   ) => void | Promise<void>;
   onSyncWorkingAoi?: () => void | Promise<void>;
   pendingWorkbenchHandoff?: WorkbenchHandoffSnapshot | null;
-  onDismissWorkbenchHandoff?: () => void;
+  onDismissWorkbenchHandoff?: (expectedSnapshotId?: string) => void;
   manualWorkbenchHandoffAvailability?: ManualWorkbenchHandoffAvailability | null;
   onPullFromManualWorkbench?: () => void;
   drawMode?: WorkbenchDrawMode;
@@ -2167,10 +2168,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (files.length === 0) return;
     setAttachmentError(null);
     const currentCount = composerAttachmentsRef.current.length;
-    const remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
+    const reservedForHandoff = pendingWorkbenchHandoffRef.current ? 1 : 0;
+    const maxUserSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - reservedForHandoff);
+    const remainingSlots = Math.max(0, maxUserSlots - currentCount);
     if (remainingSlots <= 0) {
       setAttachmentError(
-        t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
+        reservedForHandoff > 0
+          ? t("agent.liveContext.handoffAttachmentLimitError", { max: MAX_COMPOSER_ATTACHMENTS })
+          : t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
       );
       return;
     }
@@ -2191,7 +2196,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
     if (added.length > 0) {
-      setComposerAttachments((prev) => mergeUniqueComposerAttachments(prev, added));
+      setComposerAttachments((prev) => mergeUniqueComposerAttachments(prev, added, maxUserSlots));
     }
     if (firstError) {
       setAttachmentError(firstError);
@@ -3606,7 +3611,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     options?: {
       clearComposerOnSuccess?: boolean;
       clearAttachmentsOnSuccess?: boolean;
-      clearWorkbenchHandoffOnSuccess?: boolean;
+      clearWorkbenchHandoffSnapshotId?: string;
       attachments?: readonly ComposerAttachment[];
       targetSessionOverride?: string | null;
       retryOnBusy?: boolean;
@@ -3670,8 +3675,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setComposerAttachments([]);
         setAttachmentError(null);
       }
-      if (options?.clearWorkbenchHandoffOnSuccess) {
-        onDismissWorkbenchHandoff?.();
+      if (options?.clearWorkbenchHandoffSnapshotId) {
+        onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
       }
       setDemoNotice(t("agent.workbench.demoMessageSent"));
       return;
@@ -3843,8 +3848,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
         setComposerAttachments([]);
         setAttachmentError(null);
       }
-      if (options?.clearWorkbenchHandoffOnSuccess) {
-        onDismissWorkbenchHandoff?.();
+      if (options?.clearWorkbenchHandoffSnapshotId) {
+        onDismissWorkbenchHandoff?.(options.clearWorkbenchHandoffSnapshotId);
       }
       setLiveDelta(null);
       ensureCachedRunStartedAt(runId, Date.now());
@@ -3903,33 +3908,40 @@ function saveStoredSessionDraft(key: string, value: string): void {
             };
           })()
         : null;
-    const effectiveSendAttachments = handoffComposerAtt
-      ? [
-          ...pendingAttachments.slice(0, Math.max(0, MAX_COMPOSER_ATTACHMENTS - 1)),
-          handoffComposerAtt,
-        ]
-      : pendingAttachments;
+    const combined = combineAttachmentsWithHandoff(
+      pendingAttachments,
+      handoffComposerAtt,
+      MAX_COMPOSER_ATTACHMENTS
+    );
+    if (!combined.ok) {
+      setAttachmentError(
+        t("agent.liveContext.handoffAttachmentLimitError", { max: combined.maxCount })
+      );
+      return;
+    }
+    const effectiveSendAttachments = combined.attachments;
+    const sentHandoffSnapshotId = handoffComposerAtt && pendingHandoff ? pendingHandoff.id : undefined;
     if ((!trimmed && effectiveSendAttachments.length === 0) || channelReadiness.disabled) return;
 
     if ((!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) && !isSteering) {
       await handleSendText(trimmed, {
         clearComposerOnSuccess: true,
         clearAttachmentsOnSuccess: true,
-        clearWorkbenchHandoffOnSuccess: Boolean(handoffComposerAtt),
+        clearWorkbenchHandoffSnapshotId: sentHandoffSnapshotId,
         attachments: effectiveSendAttachments,
       });
       return;
     }
 
     if (busySendMode === "steer") {
-      setInputText("");
-      setComposerAttachments([]);
-      setAttachmentError(null);
-      if (handoffComposerAtt) onDismissWorkbenchHandoff?.();
       pendingSteerPayloadRef.current = {
         text: trimmed,
         ...(effectiveSendAttachments.length > 0 ? { attachments: effectiveSendAttachments } : {}),
       };
+      setInputText("");
+      setComposerAttachments([]);
+      setAttachmentError(null);
+      if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
       setIsSteering(true);
       if (activeRunId && bridge?.agent && !isFixtureMode) {
         try {
@@ -3942,10 +3954,6 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     // 默认：加入待发队列，输入框立即清空以便继续输入或一键点击「立即引导」
-    setInputText("");
-    setComposerAttachments([]);
-    setAttachmentError(null);
-    if (handoffComposerAtt) onDismissWorkbenchHandoff?.();
     setQueuedMessages((prev) => [
       ...prev,
       {
@@ -3956,6 +3964,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           : {}),
       },
     ]);
+    setInputText("");
+    setComposerAttachments([]);
+    setAttachmentError(null);
+    if (sentHandoffSnapshotId) onDismissWorkbenchHandoff?.(sentHandoffSnapshotId);
   };
 
   // 在待发队列中对某条消息点「立即引导」：中止当前生成并优先按该新消息转向
@@ -5321,7 +5333,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           onRemoveQueued={handleRemoveQueued}
                           workbenchHandoff={{
                             label: workbenchHandoffLabel,
-                            onDismiss: () => onDismissWorkbenchHandoff?.(),
+                            onDismiss: () => {
+                              setAttachmentError(null);
+                              onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                            },
                             onOpenMap: () => openSplitPanel("map"),
                           }}
                         />
@@ -6582,7 +6597,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           pendingWorkbenchHandoff && workbenchHandoffLabel
                             ? {
                                 label: workbenchHandoffLabel,
-                                onDismiss: () => onDismissWorkbenchHandoff?.(),
+                                onDismiss: () => {
+                                  setAttachmentError(null);
+                                  onDismissWorkbenchHandoff?.(pendingWorkbenchHandoff.id);
+                                },
                                 onOpenMap: () => openSplitPanel("map"),
                               }
                             : null

@@ -482,6 +482,7 @@ export const agent: Messages["agent"] = {
     pullWorkbenchResults: "Use workbench search",
     pullWorkbenchResultsTooltip: "Import from workbench: {name} · {count} scenes",
     pullWorkbenchResultsTooltipSelected: "Import from workbench: {name} · {count} scenes ({selected} selected)",
+    handoffAttachmentLimitError: "Attached files plus workbench search context exceed the {max}-attachment limit. Remove 1 attachment or dismiss the workbench chip before sending.",
   },
   conversation: {
     milliseconds: "{count} ms",

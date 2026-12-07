@@ -18,8 +18,14 @@ import {
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
 import {
+  clearScopedWorkbenchHandoffForSession,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffSnapshot,
+  dismissScopedWorkbenchHandoff,
+  reconcileScopedWorkbenchHandoffOnSessionChange,
+  resolveAgentReverseSyncFromWorkspace,
+  resolvePendingWorkbenchHandoffForSession,
+  type ScopedWorkbenchHandoff,
   type WorkbenchHandoffSnapshot,
 } from "@/shell/api/workbenchAgentHandoff";
 import type { DesktopAgentBridge } from "@/shell/api/agentBridgeTypes";
@@ -585,6 +591,227 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
         mapDockText.includes("265"),
         `map bottom dock must also show 265, got: ${mapDockText}`
       );
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+
+  await t.test("4. Major 1, 2, 3, 4: session switch & clear layers clear handoff, 6-attachment zero-loss guard, draft reverse sync, and snapshot-ID conditional dismiss", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    let resolveInFlightSend: ((runId: string) => void) | null = null;
+    const baseAgentBridge = createRecordingAgentBridge(sentPayloads);
+    const agentBridge: DesktopAgentBridge = {
+      ...baseAgentBridge,
+      send: async (sid, text, context) => {
+        sentPayloads.push({ sessionId: sid, text, context });
+        if (resolveInFlightSend === null && text === "慢速发送") {
+          return await new Promise<string>((resolve) => {
+            resolveInFlightSend = resolve;
+          });
+        }
+        return `run-${sentPayloads.length}`;
+      },
+    } as unknown as DesktopAgentBridge;
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+
+    const manualScenesA = [makeScene(1), makeScene(2)];
+    const manualScenesB = [makeScene(3)];
+    const reverseSyncedLayers: Array<{ resourceId: string | null; count: number }> = [];
+
+    function ParentLifecycleHarness() {
+      const [activeSid, setActiveSid] = useState<string | null>(null);
+      const [scopedHandoff, setScopedHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
+      const [draftWs, setDraftWs] = useState<{
+        workingAoi: Bbox | null;
+        workingGeometry: Record<string, unknown> | null;
+        aoiLabel: string;
+        scenes?: SceneRow[];
+        batchTotalCount?: number;
+        resourceId?: string | null;
+      }>({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+      const [panelOpen, setPanelOpen] = useState(true);
+
+      const effectivePending = resolvePendingWorkbenchHandoffForSession(scopedHandoff, activeSid);
+      const effectiveScenes = activeSid === null ? (draftWs.scenes ?? []) : [];
+
+      const importSnapshot = (scenes: SceneRow[], sourceLabel: string) => {
+        const snap = createWorkbenchHandoffSnapshot({
+          sourceId: "science.sentinel-1.standard.v1",
+          sourceLabel,
+          scenes,
+          totalCount: scenes.length,
+          workingAoi: HEFEI_BBOX,
+          aoiLabel: "合肥市",
+        });
+        if (!snap) return;
+        setScopedHandoff({ scopeSessionId: activeSid, snapshot: snap });
+        if (activeSid === null) {
+          setDraftWs({
+            workingAoi: snap.workingAoi,
+            workingGeometry: snap.workingGeometry,
+            aoiLabel: snap.aoiLabel,
+            scenes: snap.scenes,
+            batchTotalCount: snap.totalCount,
+            resourceId: snap.sourceId,
+          });
+        }
+      };
+
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="harness-import-s1"
+            onClick={() => importSnapshot(manualScenesA, "Sentinel-1 Batch A")}
+          >
+            Import A
+          </button>
+          <button
+            type="button"
+            data-testid="harness-import-s2"
+            onClick={() => importSnapshot(manualScenesB, "Sentinel-1 Batch B")}
+          >
+            Import B
+          </button>
+          <button
+            type="button"
+            data-testid="harness-switch-session-b"
+            onClick={() => {
+              setActiveSid("sess-B");
+              setScopedHandoff((prev) => reconcileScopedWorkbenchHandoffOnSessionChange(prev, "sess-B"));
+            }}
+          >
+            Switch B
+          </button>
+          <button
+            type="button"
+            data-testid="harness-clear-layers"
+            onClick={() => {
+              setScopedHandoff((prev) => clearScopedWorkbenchHandoffForSession(prev, activeSid));
+              setDraftWs({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
+            }}
+          >
+            Clear Layers
+          </button>
+          <DesktopAgentWorkbench
+            openSessionId={activeSid}
+            workbenchAoi={draftWs.workingAoi}
+            aoiLabel={draftWs.aoiLabel}
+            scenes={effectiveScenes}
+            batchTotalCount={draftWs.batchTotalCount ?? effectiveScenes.length}
+            sourceId={draftWs.resourceId ?? null}
+            panelOpen={panelOpen}
+            onPanelOpenChange={setPanelOpen}
+            pendingWorkbenchHandoff={effectivePending}
+            onDismissWorkbenchHandoff={(expectedId) =>
+              setScopedHandoff((prev) => dismissScopedWorkbenchHandoff(prev, expectedId))
+            }
+            onOpenInMapWorkbench={(targetRes, targetBatch) => {
+              const resolved = resolveAgentReverseSyncFromWorkspace({
+                sessionId: activeSid,
+                sessionWorkspace: null,
+                draftWorkspace: draftWs,
+                targetResourceId: targetRes,
+                targetBatchId: targetBatch,
+              });
+              reverseSyncedLayers.push({
+                resourceId: resolved.resolvedResourceId,
+                count: resolved.syncedScenes.length,
+              });
+            }}
+          />
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<ParentLifecycleHarness />);
+
+      // Major 3: Draft handoff -> reverse sync exports draft scenes + resourceId
+      fireEvent.click(view.getByTestId("harness-import-s1"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+        assert.ok(view.queryByTestId("btn-sync-agent-to-workbench") !== null);
+      });
+      fireEvent.click(view.getByTestId("btn-sync-agent-to-workbench"));
+      assert.equal(reverseSyncedLayers.length, 1);
+      assert.equal(reverseSyncedLayers[0].resourceId, "science.sentinel-1.standard.v1");
+      assert.equal(reverseSyncedLayers[0].count, 2);
+
+      // Major 1: Clear layers clears pending handoff chip too
+      fireEvent.click(view.getByTestId("harness-clear-layers"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
+
+      // Major 2: 6 user attachments + handoff MUST NOT silently drop any user attachment
+      const fileInput = view.getByTestId("composer-attachment-file-input") as HTMLInputElement;
+      const sixFiles = Array.from(
+        { length: 6 },
+        (_, i) => new File([`content-${i}`], `user-note-${i}.txt`, { type: "text/plain" })
+      );
+      fireEvent.change(fileInput, { target: { files: sixFiles } });
+      await waitFor(() => {
+        const strip = view.queryByTestId("composer-attachments-strip");
+        assert.ok(strip !== null && (strip.textContent || "").includes("user-note-5.txt"));
+      });
+      // Now attach handoff on top of 6 user attachments and click Send
+      fireEvent.click(view.getByTestId("harness-import-s1"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+      });
+      const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
+      fireEvent.change(textarea, { target: { value: "请分析全部附件" } });
+      fireEvent.click(view.getByTestId("agent-send-btn"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("composer-attachment-error") !== null);
+      });
+      // Zero silent eviction: send was NOT invoked, all 6 user files and handoff chip remain intact
+      assert.equal(sentPayloads.length, 0);
+      assert.ok((view.getByTestId("composer-attachments-strip").textContent || "").includes("user-note-5.txt"));
+      assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+
+      // Remove 1 user attachment (down to 5) -> now send succeeds with 5 user files + 1 handoff = 6 total
+      const removeBtns = view.getAllByRole("button", { name: /移除附件/ });
+      fireEvent.click(removeBtns[0]);
+      await waitFor(() => {
+        assert.ok(!(view.getByTestId("composer-attachments-strip").textContent || "").includes("user-note-0.txt"));
+      });
+
+      // Major 4: Start in-flight send for Batch A, import Batch B mid-flight -> resolving A must preserve Batch B!
+      fireEvent.change(textarea, { target: { value: "慢速发送" } });
+      fireEvent.click(view.getByTestId("agent-send-btn"));
+      await waitFor(() => {
+        assert.equal(sentPayloads.length, 1);
+        assert.ok(resolveInFlightSend !== null);
+      });
+      const sentAtts = (sentPayloads[0].context as unknown as { attachments?: Array<{ name: string }> })?.attachments ?? [];
+      assert.equal(sentAtts.length, 6, "5 user files + 1 handoff attachment must all be sent without loss");
+
+      // Import newer Batch B while Batch A send is still in flight
+      fireEvent.click(view.getByTestId("harness-import-s2"));
+      await waitFor(() => {
+        assert.ok((view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Batch B"));
+      });
+      // Resolve Batch A send -> conditional dismiss by Batch A snapshot ID must NOT erase Batch B!
+      resolveInFlightSend!("run-in-flight-a");
+      await new Promise((r) => setTimeout(r, 40));
+      assert.ok(
+        view.queryByTestId("agent-workbench-handoff-chip") !== null &&
+          (view.getByTestId("agent-workbench-handoff-chip").textContent || "").includes("Batch B"),
+        "newer Batch B handoff chip must survive earlier Batch A send completion"
+      );
+
+      // Major 1: Switching to session B clears Batch B handoff so it cannot leak across sessions
+      fireEvent.click(view.getByTestId("harness-switch-session-b"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+      });
     } finally {
       cleanup();
       clearTestDesktopShellBridge();

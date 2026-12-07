@@ -5,11 +5,17 @@ import {
   MAX_HANDOFF_CONTEXT_CHARS,
   MAX_HANDOFF_LISTED_SCENES,
   buildWorkbenchHandoffWireAttachment,
+  clearScopedWorkbenchHandoffForSession,
+  combineAttachmentsWithHandoff,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffSnapshot,
+  dismissScopedWorkbenchHandoff,
   formatWorkbenchHandoffContextText,
-  mergeHandoffIntoWireAttachments,
+  rebindScopedWorkbenchHandoffOnSessionCreated,
+  reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
+  resolveAgentReverseSyncFromWorkspace,
+  resolvePendingWorkbenchHandoffForSession,
 } from "./workbenchAgentHandoff.ts";
 
 const HEFEI_BBOX: Bbox = {
@@ -215,14 +221,91 @@ test("buildWorkbenchHandoffWireAttachment strictly matches Rust SendAttachment d
   assert.ok(typeof wire.text_content === "string" && wire.text_content.includes("total_matched=265"));
   assert.ok(typeof wire.size_bytes === "number" && wire.size_bytes > 0);
 
-  // Merging with 6 existing attachments must stay <= 6 and include the handoff attachment
+  // Combining 5 existing attachments + handoff succeeds with all 6 preserved
+  const fiveExisting = Array.from({ length: 5 }, (_, i) => ({
+    kind: "text" as const,
+    name: `file-${i}.txt`,
+    mime_type: "text/plain",
+    text_content: "hello",
+  }));
+  const okMerged = combineAttachmentsWithHandoff(fiveExisting, wire);
+  assert.equal(okMerged.ok, true);
+  if (okMerged.ok) {
+    assert.equal(okMerged.attachments.length, 6);
+    assert.equal(okMerged.attachments[5].name, wire.name);
+  }
+
+  // Major 2: Combining 6 existing attachments + handoff fails closed — NEVER silently drops a user file
   const sixExisting = Array.from({ length: 6 }, (_, i) => ({
     kind: "text" as const,
     name: `file-${i}.txt`,
     mime_type: "text/plain",
     text_content: "hello",
   }));
-  const merged = mergeHandoffIntoWireAttachments(sixExisting, wire);
-  assert.equal(merged.length, 6);
-  assert.equal(merged[merged.length - 1].name, wire.name);
+  const rejected = combineAttachmentsWithHandoff(sixExisting, wire);
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.equal(rejected.reason, "attachment_limit_exceeded");
+    assert.equal(rejected.maxCount, 6);
+  }
+});
+
+test("Major 1 & 4: session-scoped handoff isolation, clear layers, and snapshot-ID conditional dismiss", () => {
+  const snap1 = createWorkbenchHandoffSnapshot({
+    sourceId: "science.sentinel-1.standard.v1",
+    sourceLabel: "Sentinel-1",
+    scenes: [makeScene(1)],
+    totalCount: 10,
+  })!;
+  const snap2 = createWorkbenchHandoffSnapshot({
+    sourceId: "science.sentinel-2.l2a.v1",
+    sourceLabel: "Sentinel-2 L2A",
+    scenes: [makeScene(2)],
+    totalCount: 20,
+  })!;
+
+  const scopedA = { scopeSessionId: "sess-A", snapshot: snap1 };
+  assert.equal(resolvePendingWorkbenchHandoffForSession(scopedA, "sess-A")?.id, snap1.id);
+  assert.equal(resolvePendingWorkbenchHandoffForSession(scopedA, "sess-B"), null);
+  assert.equal(resolvePendingWorkbenchHandoffForSession(scopedA, null), null);
+
+  // Switching session A -> B clears session A's handoff; staying on A preserves it
+  assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, "sess-A")?.snapshot.id, snap1.id);
+  assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, "sess-B"), null);
+  assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, null), null);
+
+  // Clear Agent layers clears pending handoff for that session only
+  assert.equal(clearScopedWorkbenchHandoffForSession(scopedA, "sess-A"), null);
+  assert.equal(clearScopedWorkbenchHandoffForSession(scopedA, "sess-B")?.snapshot.id, snap1.id);
+
+  // Draft -> newly created session rebinds scope cleanly
+  const draftScoped = { scopeSessionId: null, snapshot: snap1 };
+  const rebound = rebindScopedWorkbenchHandoffOnSessionCreated(draftScoped, "sess-new");
+  assert.equal(rebound?.scopeSessionId, "sess-new");
+  assert.equal(rebound?.snapshot.id, snap1.id);
+
+  // Major 4: conditional dismiss by snapshot ID preserves newer snapshot imported during in-flight send
+  const scopedNewer = { scopeSessionId: "sess-A", snapshot: snap2 };
+  assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap1.id)?.snapshot.id, snap2.id);
+  assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap2.id), null);
+});
+
+test("Major 3: reverse sync from draft handoff exports draft scenes and resourceId", () => {
+  const draftScenes = [makeScene(1), makeScene(2)];
+  const resolved = resolveAgentReverseSyncFromWorkspace({
+    sessionId: null,
+    sessionWorkspace: null,
+    draftWorkspace: {
+      workingAoi: HEFEI_BBOX,
+      workingGeometry: null,
+      aoiLabel: "合肥市",
+      scenes: draftScenes,
+      batchTotalCount: 30,
+      resourceId: "science.sentinel-1.standard.v1",
+    },
+  });
+  assert.equal(resolved.resolvedResourceId, "science.sentinel-1.standard.v1");
+  assert.equal(resolved.syncedScenes.length, 2);
+  assert.deepEqual(resolved.targetAoi, HEFEI_BBOX);
+  assert.equal(resolved.targetLabel, "合肥市");
 });

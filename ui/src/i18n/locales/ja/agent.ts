@@ -481,6 +481,7 @@ export const agent: Messages["agent"] = {
     pullWorkbenchResults: "ワークベンチ検索を引用",
     pullWorkbenchResultsTooltip: "ワークベンチから取り込み：{name} · {count} シーン",
     pullWorkbenchResultsTooltipSelected: "ワークベンチから取り込み：{name} · {count} シーン（{selected} 件選択）",
+    handoffAttachmentLimitError: "添付ファイルとワークベンチ検索引用の合計が上限（{max} 件）を超えています。送信前に添付を 1 件削除するか引用を閉じてください。",
   },
   conversation: {
     milliseconds: "{count} ミリ秒",
