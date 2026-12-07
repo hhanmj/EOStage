@@ -247,6 +247,16 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.geeScriptInspect");
     case "gee_quota_status":
       return t("agent.tools.geeQuotaStatus");
+    case "hyp3_account_status":
+      return t("agent.tools.hyp3AccountStatus");
+    case "hyp3_plan_jobs":
+      return t("agent.tools.hyp3PlanJobs");
+    case "hyp3_submit_jobs":
+      return t("agent.tools.hyp3SubmitJobs");
+    case "hyp3_list_jobs":
+      return t("agent.tools.hyp3ListJobs");
+    case "hyp3_download_job":
+      return t("agent.tools.hyp3DownloadJob");
     case "gis_toolchains_status":
       return t("agent.tools.gisToolchainsStatus");
     case "gis_local_process":

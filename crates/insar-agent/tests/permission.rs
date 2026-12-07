@@ -399,6 +399,32 @@ fn modes_are_three_plain_names_and_stored_w3e_modes_read_under_the_new_names() {
     }
 }
 
+#[test]
+fn hyp3_paid_submission_and_download_require_confirmation_in_every_mode() {
+    use insar_agent::permission::{is_plannable_extension_side_effect_tool, Tier};
+    for tool in ["hyp3_submit_jobs", "hyp3_download_job"] {
+        assert!(is_plannable_extension_side_effect_tool(tool));
+        assert_eq!(Tier::of_tool(tool), Tier::Confirm);
+        for mode in MODES {
+            assert_eq!(
+                decide(mode, Tier::Confirm, &[Step::Unmapped]),
+                Verdict::Card {
+                    reasons: vec![CardReason::ToolRequiresConfirm]
+                },
+                "{mode:?} must not bypass {tool} approval"
+            );
+        }
+    }
+    for mode in MODES {
+        assert_eq!(
+            decide(mode, Tier::Confirm, &[Step::Unmapped]),
+            Verdict::Card {
+                reasons: vec![CardReason::ToolRequiresConfirm]
+            }
+        );
+    }
+}
+
 /// Review ruling 2026-10-26: only local drive-letter paths on Windows.
 #[cfg(windows)]
 #[test]

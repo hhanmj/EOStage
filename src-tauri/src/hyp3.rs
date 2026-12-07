@@ -30,8 +30,8 @@ use insar_provider::hyp3::{
     fetch_cmr_orbit_state_vectors, sanitize_hyp3_segment, validate_and_estimate_jobs,
     validate_hyp3_download_url, Hyp3BaselineStackResult, Hyp3BatchValidation, Hyp3Client,
     Hyp3CostTable, Hyp3Deployment, Hyp3Error, Hyp3JobRecord, Hyp3JobType, Hyp3ListJobsQuery,
-    Hyp3NewJobRequest, Hyp3ProductManifest, Hyp3StatusCode, Hyp3SubmitReconciliation,
-    Hyp3UserProfile, OrbitStateVectorSample, MAX_CMR_BASELINE_GRANULES,
+    Hyp3ListJobsResult, Hyp3NewJobRequest, Hyp3ProductManifest, Hyp3StatusCode,
+    Hyp3SubmitReconciliation, Hyp3UserProfile, OrbitStateVectorSample, MAX_CMR_BASELINE_GRANULES,
 };
 use insar_provider::network_proxy::blocking_builder_with_proxy;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, USER_AGENT};
@@ -745,6 +745,35 @@ impl Hyp3RuntimeState {
             reconciliation_required,
             reconciliation_chunks,
         })
+    }
+
+    /// Read-only cloud listing for Agent calls: no Store reconciliation or
+    /// automatic downloads are performed.
+    pub fn list_jobs_for_agent(
+        &self,
+        data_dir: &Path,
+        deployment: Hyp3Deployment,
+        query: &Hyp3ListJobsQuery,
+        proxy_policy: ProxyPolicy,
+    ) -> Result<Hyp3ListJobsResult, ShellError> {
+        let resolved_name = {
+            let _io = self
+                .io_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let store = load_store_unlocked(data_dir)?;
+            query.name.as_deref().and_then(|name| {
+                resolve_remote_name_filters(name, deployment, &store.job_name_aliases, &store.jobs)
+                    .into_iter()
+                    .next()
+            })
+        };
+        let query = Hyp3ListJobsQuery {
+            name: resolved_name.or_else(|| query.name.clone()),
+            ..query.clone()
+        };
+        let client = Hyp3Client::new(deployment, proxy_policy).map_err(hyp3_err_to_shell)?;
+        self.with_bearer_retry(proxy_policy, |token| client.list_jobs(token, &query))
     }
 
     pub fn sync_jobs(
@@ -5718,6 +5747,36 @@ mod tests {
         assert!(!reused.task_recorded);
         assert!(reused.task_id.is_none());
         assert!(reused.task_record_error.is_some());
+        state
+            .save_prefs(
+                &dir.0,
+                Hyp3Prefs {
+                    default_output_dir: Some(out_dir.to_string_lossy().into_owned()),
+                    ..Hyp3Prefs::default()
+                },
+            )
+            .unwrap();
+        let failing: ExternalTaskRecorder =
+            Arc::new(|_| Err(ApplicationServiceError::StoreNotReady));
+        let agent_result = crate::hyp3_agent::execute(
+            "hyp3_download_job",
+            &serde_json::json!({"job_id":"job-ledger","filename":"product.zip"}),
+            &dir.0,
+            &state,
+            ProxyPolicy::Direct,
+            Some(failing),
+        );
+        assert_eq!(
+            agent_result["status"], "completed_with_task_error",
+            "{agent_result}"
+        );
+        assert_eq!(agent_result["file_saved"], true);
+        assert_eq!(agent_result["task_recorded"], false);
+        assert!(agent_result["task_id"].is_null());
+        assert!(!agent_result
+            .to_string()
+            .contains(out_dir.to_string_lossy().as_ref()));
+
         let store = load_store_unlocked(&dir.0).unwrap();
         let record = &store.jobs[0].local_downloads["product.zip"];
         assert_eq!(

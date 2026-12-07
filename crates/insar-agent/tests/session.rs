@@ -14194,6 +14194,106 @@ fn session_truncate_restores_large_image_and_text_attachments_and_session_delete
 }
 
 #[test]
+fn hyp3_write_tools_require_persisted_approval_in_all_modes_and_only_plan_before_approval() {
+    let f = fixture("hyp3-write-tools-all-modes", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = ["hyp3_submit_jobs", "hyp3_download_job"]
+        .into_iter()
+        .map(|name| insar_agent_model::ToolDescription {
+            name: name.into(),
+            description: "hyp3 fixture".into(),
+            parameters: json!({"type":"object"}),
+        })
+        .collect();
+    for (idx, mode) in [
+        PermissionMode::ConfirmChanges,
+        PermissionMode::AutoApprove,
+        PermissionMode::FullAccess,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.host
+            .permission_mode_set_session(&f.session, Some(mode))
+            .unwrap();
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &format!("hyp3-submit-{idx}"),
+                "hyp3_submit_jobs",
+                json!({"jobs":[],"confirm_credit_spend":true}),
+            ),
+            tool_turn(
+                &format!("hyp3-download-{idx}"),
+                "hyp3_download_job",
+                json!({"job_id":"job","filename":"product.zip"}),
+            ),
+            text_turn(json!({"text":"未批准，未执行。","claims":[]})),
+        ]);
+        f.host
+            .send(&f.session, "提交并下载", SendContext::default())
+            .unwrap();
+        events_of(&f, "conclusion", idx + 1);
+        assert!(
+            f.fake.extension_calls.lock().unwrap().is_empty(),
+            "{mode:?} bypassed approval: {:?}",
+            f.fake.extension_calls.lock().unwrap()
+        );
+        let rounds = tool_rounds(&f);
+        for cid in [format!("hyp3-submit-{idx}"), format!("hyp3-download-{idx}")] {
+            assert!(rounds
+                .iter()
+                .any(|r| r["call_id"] == cid && r["status"] == "failed"));
+        }
+    }
+    let f = fixture("hyp3-plan-approval", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = ["hyp3_submit_jobs", "hyp3_download_job"]
+        .into_iter()
+        .map(|name| insar_agent_model::ToolDescription {
+            name: name.into(),
+            description: "hyp3 fixture".into(),
+            parameters: json!({"type":"object"}),
+        })
+        .collect();
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::FullAccess))
+        .unwrap();
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn("hyp3-propose", "propose_plan", json!({"steps":[
+            {"tool_id":"hyp3_submit_jobs","label_zh":"提交","input":{"jobs":[],"confirm_credit_spend":true}},
+            {"tool_id":"hyp3_download_job","label_zh":"下载","input":{"job_id":"job","filename":"product.zip"}}
+        ]})),
+        text_turn(json!({"text":"计划待批准。","claims":[]})),
+    ]);
+    f.host
+        .send(
+            &f.session,
+            "帮我先提交处理再下载产物",
+            SendContext::default(),
+        )
+        .unwrap();
+    let confirm = events_of(&f, "confirm_card", 1).pop().unwrap();
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "plan mode executed paid tools"
+    );
+    f.host
+        .plan_approve(
+            confirm["plan_id"].as_str().unwrap(),
+            confirm["snapshot"].clone(),
+            None,
+        )
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let calls = f.fake.extension_calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        ["hyp3_submit_jobs", "hyp3_download_job"]
+    );
+    assert!(calls
+        .iter()
+        .all(|c| c.1.get("_eostage_approval_plan_id").is_some()));
+}
+
+#[test]
 fn gis_local_process_and_external_execute_require_approval_in_all_modes() {
     let f = fixture("gis-tools-all-modes-gate", vec![]);
     *f.fake.extension_tools.lock().unwrap() = vec![

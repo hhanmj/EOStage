@@ -150,6 +150,20 @@ pub trait UnifiedApplication: Send {
     ) -> Option<Result<Value, ErrorClass>> {
         None
     }
+
+    /// Session-bound dispatch for persisted extension approvals. Desktop
+    /// hosts can bind the plan row to the active session and run before any
+    /// side-effecting extension call; other hosts retain the legacy seam.
+    fn application_call_extension_tool_for_session(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        session_id: &str,
+        run_id: &str,
+    ) -> Option<Result<Value, ErrorClass>> {
+        let _ = (session_id, run_id);
+        self.application_call_extension_tool(tool_id, input)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

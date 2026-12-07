@@ -307,6 +307,7 @@ export const shared: Messages["shared"] = {
     replyLine: "Reply #{index}: {parts}",
   },
   agentWork: {
+    hyp3Toolset: "HyP3 on-demand radar processing",
     durationSeconds: "{total}s",
     durationMinutesSeconds: "{minutes}m {seconds}s",
     durationHoursMinutes: "{hours}h {minutes}m",

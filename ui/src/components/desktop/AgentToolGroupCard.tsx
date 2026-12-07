@@ -47,6 +47,8 @@ const PILL_HIGHLIGHT_TOOL_IDS = new Set([
   "nisar_create_subset_task",
   "gee_cloud_analyze",
   "gee_chunked_download",
+  "hyp3_submit_jobs",
+  "hyp3_download_job",
   "gis_local_process",
 ]);
 

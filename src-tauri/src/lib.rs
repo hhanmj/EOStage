@@ -15,6 +15,7 @@ mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
 mod hyp3;
+mod hyp3_agent;
 mod ifg_manifest;
 mod insar_mintpy;
 pub mod log_dehydrator;
@@ -2084,9 +2085,9 @@ fn run_desktop_with_application_service(
     compat_worker: Option<std::sync::Arc<compat_worker::CompatWorkerState>>,
     ui_smoke_state: ui_smoke::UiSmokeState,
 ) -> tauri::Result<()> {
-    let agent_state = agent::AgentHostState::new(state.agent_application());
     let ifg_manifest_state = ifg_manifest::IfgManifestRuntimeState::new();
     let hyp3_state = hyp3::Hyp3RuntimeState::new_with_manifest(ifg_manifest_state.clone());
+    let agent_state = agent::AgentHostState::new(state.agent_application(), hyp3_state.clone());
     let insar_mintpy_runtime = insar_mintpy::InsarMintpyRuntimeState::new();
     let mut builder = tauri::Builder::default()
         .manage(state)

@@ -300,6 +300,7 @@ export const shared = {
     replyLine: "第 {index} 次回复：{parts}",
   },
   agentWork: {
+    hyp3Toolset: "HyP3 按需雷达处理",
     durationSeconds: "{total} 秒",
     durationMinutesSeconds: "{minutes} 分 {seconds} 秒",
     durationHoursMinutes: "{hours} 时 {minutes} 分",

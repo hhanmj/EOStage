@@ -2708,6 +2708,26 @@ fn card_snapshot(
             });
             Ok((snapshot, task.snapshot.provider_id, task.snapshot.query))
         }
+        Some(tool @ ("hyp3_submit_jobs" | "hyp3_download_job")) => {
+            let jobs = input
+                .get("jobs")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let snapshot = json!({
+                "kind": "extension_hyp3",
+                "tool_id": tool,
+                "source": "hyp3",
+                "range": {"aoi_name":null,"area_km2":null,"time_range":null,"product":format!("{tool}: {jobs}")},
+                "estimated_bytes":null,
+                "output_dir":input.get("filename").cloned().unwrap_or(Value::Null),
+                "result_count":jobs,
+                "already_queued_count":0,
+                "orbit_directions":[],
+                "selected_items_preview":[],
+            });
+            Ok((snapshot, "hyp3".to_owned(), serde_json::Map::new()))
+        }
         Some(
             tool @ ("gis_local_process"
             | "gis_external_execute"
@@ -4938,6 +4958,8 @@ fn host_error_zh(code: &str) -> Option<&'static str> {
 fn tool_required_toolset(tool_id: &str) -> Option<&'static str> {
     if tool_id.starts_with("gee_") {
         Some("gee")
+    } else if tool_id.starts_with("hyp3_") {
+        Some("hyp3")
     } else if tool_id.starts_with("nisar_") {
         Some("nisar")
     } else if tool_id.starts_with("gis_") || tool_id.starts_with("geo_vector_") {
@@ -4968,6 +4990,12 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
     .any(|kw| lower.contains(kw))
     {
         active.insert("gee".to_owned());
+    }
+    if ["hyp3", "insar", "雷达处理", "沉降", "干涉处理"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        active.insert("hyp3".to_owned());
     }
     if [
         "nisar",
@@ -6358,7 +6386,7 @@ where
             if let Some(arr) = call.arguments.get("toolsets").and_then(Value::as_array) {
                 for item in arr {
                     if let Some(s) = item.as_str().map(str::trim) {
-                        if matches!(s, "gee" | "nisar" | "local_gis" | "mcp")
+                        if matches!(s, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3")
                             && !requested.iter().any(|existing| existing == s)
                         {
                             requested.push(s.to_owned());
@@ -6372,7 +6400,7 @@ where
                 .and_then(Value::as_str)
                 .map(str::trim)
             {
-                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp") {
+                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3") {
                     requested.push(single.to_owned());
                 }
             }
@@ -6843,6 +6871,7 @@ where
         // closed if approval persistence fails).
         if is_side_effect_download_extension_tool(&call.name, &call.arguments)
             || is_side_effect_geo_vector_tool(&call.name)
+            || matches!(call.name.as_str(), "hyp3_submit_jobs" | "hyp3_download_job")
         {
             let mode = self.host.effective_mode(&self.session_id);
             let is_geo_vector_write = is_side_effect_geo_vector_tool(&call.name);
@@ -6876,7 +6905,16 @@ where
                             !s.is_empty()
                                 && (s.contains('/') || s.contains('\\') || s.contains(':'))
                         }));
-            let block_reason = if mode == PermissionMode::ConfirmChanges {
+            let block_reason = if matches!(
+                call.name.as_str(),
+                "hyp3_submit_jobs" | "hyp3_download_job"
+            ) {
+                Some((
+                    "requires_user_confirmation",
+                    "HyP3 付费提交与产物下载必须先通过桌面计划确认卡批准，任何权限模式都不允许直接执行。",
+                    "请说明作业参数与额度或下载产物，并通过 propose_plan 提交步骤等待用户批准；不要重复直接调用。",
+                ))
+            } else if mode == PermissionMode::ConfirmChanges {
                 if is_geo_vector_write {
                     Some((
                         "requires_user_confirmation",
@@ -6951,7 +6989,12 @@ where
         if let Some(ext_outcome) = self
             .host
             .service
-            .application_call_extension_tool(&call.name, &host_ext_args)
+            .application_call_extension_tool_for_session(
+                &call.name,
+                &host_ext_args,
+                &self.session_id,
+                &self.run_id,
+            )
         {
             return match ext_outcome {
                 Ok(mut summary) => {
@@ -7532,7 +7575,10 @@ fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
                             if let Some(arr) = args.get("toolsets").and_then(Value::as_array) {
                                 for item in arr {
                                     if let Some(s) = item.as_str().map(str::trim) {
-                                        if matches!(s, "gee" | "nisar" | "local_gis" | "mcp") {
+                                        if matches!(
+                                            s,
+                                            "gee" | "nisar" | "local_gis" | "mcp" | "hyp3"
+                                        ) {
                                             found.insert(s.to_owned());
                                         }
                                     }
@@ -7543,7 +7589,8 @@ fn collect_toolsets_from_messages(messages: &[Message]) -> BTreeSet<String> {
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                             {
-                                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp") {
+                                if matches!(single, "gee" | "nisar" | "local_gis" | "mcp" | "hyp3")
+                                {
                                     found.insert(single.to_owned());
                                 }
                             }
@@ -12886,10 +12933,12 @@ where
                                 Value::String(plan_id.clone()),
                             );
                         }
-                        match self
-                            .service
-                            .application_call_extension_tool(tool_id, &exec_input)
-                        {
+                        match self.service.application_call_extension_tool_for_session(
+                            tool_id,
+                            &exec_input,
+                            &session_id,
+                            &run_id,
+                        ) {
                             Some(Ok(mut val)) => {
                                 let vision_msg =
                                     take_validated_tool_vision_message(&mut val, tool_id);

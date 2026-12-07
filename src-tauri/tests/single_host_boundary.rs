@@ -1072,3 +1072,30 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "a model key is never read back to the UI"
     );
 }
+
+#[test]
+fn desktop_constructs_one_shared_hyp3_runtime_for_commands_and_agent() {
+    let lib = include_str!("../src/lib.rs");
+    let agent = include_str!("../src/agent.rs");
+    let runtime = lib
+        .find("fn run_desktop_with_application_service(")
+        .unwrap();
+    let block = &lib[runtime..];
+    let manifest = block.find("IfgManifestRuntimeState::new()").unwrap();
+    let hyp3 = block.find("Hyp3RuntimeState::new_with_manifest").unwrap();
+    let host = block.find("AgentHostState::new").unwrap();
+    assert!(
+        manifest < hyp3 && hyp3 < host,
+        "runtime ownership must be initialized before the Agent host"
+    );
+    assert_eq!(
+        block.matches("Hyp3RuntimeState::new_with_manifest").count(),
+        1
+    );
+    assert!(
+        block[host..].find("hyp3_state.clone()").unwrap()
+            < block[host..].find(".manage(hyp3_state)").unwrap()
+    );
+    assert!(agent.contains("hyp3_runtime: crate::hyp3::Hyp3RuntimeState,"));
+    assert!(agent.contains("hyp3_runtime: Some(self.hyp3_runtime.clone())"));
+}
