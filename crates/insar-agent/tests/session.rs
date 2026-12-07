@@ -6,8 +6,8 @@ use insar_agent::{
     host::UnifiedApplication,
     permission::{PermissionMode, StopAllResult},
     session::{
-        AgentHost, HostError, ModelSelection, ModelSource, OpenedModel, SendAttachment,
-        SendContext, StoreAccess, StreamEvent,
+        AgentHost, AgentImportWorkbenchBatchRequest, HostError, ModelSelection, ModelSource,
+        OpenedModel, SendAttachment, SendContext, StoreAccess, StreamEvent,
     },
 };
 use insar_agent_model::{
@@ -21,7 +21,7 @@ use insar_core::{
 use insar_store::{StoreBatchPageRequest, TaskStore};
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -15002,6 +15002,146 @@ fn host_enforces_strict_workbench_and_cross_session_batch_isolation() {
     .unwrap();
     assert_eq!(port_wb.summary["total_count"], 0);
     assert_eq!(port_wb.summary["items"], json!([]));
+}
+
+#[test]
+fn explicit_workbench_import_clones_all_250_scenes_and_is_session_isolated() {
+    let f = fixture("explicit-workbench-import-250", vec![]);
+    let mut items = Vec::new();
+    for index in 0..250 {
+        let mut item = product(&format!("SCENE-{index:03}"), json!({}));
+        item.display_name = format!("Sentinel-1 scene {index:03}.zip");
+        items.push(item);
+    }
+    seed_batch(&f, "manual-250", json!({}), items, &[]);
+    let session_b = f
+        .host
+        .session_create(Some("empty-session-b".into()))
+        .unwrap()
+        .session_id;
+    let imported = f
+        .host
+        .session_import_workbench_batch(
+            &f.session,
+            AgentImportWorkbenchBatchRequest {
+                source_batch_id: "manual-250".into(),
+                source_resource_id: Some("science.sentinel-1.standard.v1".into()),
+                selected_item_ids: vec!["SCENE-000".into(), "SCENE-249".into()],
+                aoi_geojson: Some(
+                    json!({
+                        "type": "Polygon",
+                        "coordinates": [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]]
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                aoi_bbox: Some(vec![117.0, 31.5, 117.6, 32.1]),
+                aoi_label: Some("合肥市".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(imported.total_count, 250);
+    assert_eq!(imported.selected_count, 2);
+    assert_ne!(
+        imported.workspace.active_batch_id.as_deref(),
+        Some("manual-250")
+    );
+    assert_eq!(imported.workspace.working_aoi["display_name"], "合肥市");
+    assert_eq!(imported.workspace.selected_item_ids.len(), 2);
+    assert_eq!(
+        f.fake
+            .store
+            .lock()
+            .unwrap()
+            .load_workbench()
+            .unwrap()
+            .unwrap()
+            .batch
+            .batch_id,
+        "manual-250",
+        "explicit import must not activate the detached Agent batch globally"
+    );
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "import-page-0",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-1",
+            "workbench_page",
+            json!({"page_index": 1, "page_size": 100}),
+        ),
+        tool_turn(
+            "import-page-2",
+            "workbench_page",
+            json!({"page_index": 2, "page_size": 100}),
+        ),
+        raw_turn("已读取全部 250 景。"),
+    ]);
+    let run_a = f
+        .host
+        .send(&f.session, "列出所有影像名称", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    assert_eq!(f.run_status(&run_a), "completed");
+    let detail_a = f.host.run_open(&run_a).unwrap();
+    let pages = detail_a
+        .events
+        .iter()
+        .filter(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .map(|event| event.payload["summary"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["total_count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![250, 250, 250]
+    );
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page["items"].as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        vec![100, 100, 50]
+    );
+    assert_eq!(
+        pages[0]["selected_item_ids"],
+        json!(["SCENE-000", "SCENE-249"])
+    );
+    let ids = pages
+        .iter()
+        .flat_map(|page| page["items"].as_array().unwrap().iter())
+        .map(|item| item["item_id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 250);
+    assert_eq!(ids.into_iter().collect::<HashSet<_>>().len(), 250);
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "empty-b-page",
+            "workbench_page",
+            json!({"page_index": 0, "page_size": 100}),
+        ),
+        raw_turn("会话 B 为空。"),
+    ]);
+    let run_b = f
+        .host
+        .send(&session_b, "读取工作台结果", SendContext::default())
+        .unwrap();
+    events_via(&f.host, &session_b, "conclusion", 1);
+    let detail_b = f.host.run_open(&run_b).unwrap();
+    let page_b = detail_b
+        .events
+        .iter()
+        .find(|event| event.kind == "tool_result" && event.payload["tool_id"] == "workbench_page")
+        .unwrap();
+    assert_eq!(page_b.payload["summary"]["total_count"], 0);
+    assert!(page_b.payload["summary"]["batch_id"].is_null());
 }
 
 #[test]

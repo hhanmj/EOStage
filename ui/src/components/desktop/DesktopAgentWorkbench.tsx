@@ -91,8 +91,6 @@ import {
   resolveAoiSync,
 } from "@/shell/api/agentLogic";
 import {
-  buildWorkbenchHandoffWireAttachment,
-  combineAttachmentsWithHandoff,
   resolveAgentComposerTotalSceneCount,
   type ManualWorkbenchHandoffAvailability,
   type WorkbenchHandoffSnapshot,
@@ -916,8 +914,6 @@ export function DesktopAgentWorkbench({
   }, [pendingWorkbenchHandoff, t]);
   const pendingWorkbenchHandoffRef = useRef(pendingWorkbenchHandoff);
   pendingWorkbenchHandoffRef.current = pendingWorkbenchHandoff;
-  const workbenchHandoffLabelRef = useRef(workbenchHandoffLabel);
-  workbenchHandoffLabelRef.current = workbenchHandoffLabel;
   const effectiveRowStates =
     effectiveBatchCollection.batches.length > 0 ? effectiveBatchCollection.rowStates : rowStates;
   const effectiveActiveBatchId = effectiveBatchCollection.activeBatchId ?? batchId;
@@ -2170,15 +2166,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (files.length === 0) return;
     setAttachmentError(null);
     const currentCount = composerAttachmentsRef.current.length;
-    const reservedForHandoff = pendingWorkbenchHandoffRef.current ? 1 : 0;
-    const maxUserSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - reservedForHandoff);
-    const remainingSlots = Math.max(0, maxUserSlots - currentCount);
+    const remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
     if (remainingSlots <= 0) {
-      setAttachmentError(
-        reservedForHandoff > 0
-          ? t("agent.liveContext.handoffAttachmentLimitError", { max: MAX_COMPOSER_ATTACHMENTS })
-          : t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
-      );
+      setAttachmentError(t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS }));
       return;
     }
     let firstError: string | null =
@@ -2198,7 +2188,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
       }
     }
     if (added.length > 0) {
-      setComposerAttachments((prev) => mergeUniqueComposerAttachments(prev, added, maxUserSlots));
+      setComposerAttachments((prev) =>
+        mergeUniqueComposerAttachments(prev, added, MAX_COMPOSER_ATTACHMENTS)
+      );
     }
     if (firstError) {
       setAttachmentError(firstError);
@@ -3922,34 +3914,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const trimmed = inputText.trim();
     const pendingAttachments = composerAttachmentsRef.current;
     const pendingHandoff = pendingWorkbenchHandoffRef.current;
-    const handoffLabel = workbenchHandoffLabelRef.current;
-    const handoffComposerAtt: ComposerAttachment | null =
-      pendingHandoff && handoffLabel
-        ? (() => {
-            const wire = buildWorkbenchHandoffWireAttachment(pendingHandoff, handoffLabel);
-            return {
-              id: `att-handoff-${pendingHandoff.id}`,
-              kind: wire.kind,
-              name: wire.name,
-              mimeType: wire.mime_type,
-              sizeBytes: wire.size_bytes ?? 0,
-              textContent: wire.text_content,
-            };
-          })()
-        : null;
-    const combined = combineAttachmentsWithHandoff(
-      pendingAttachments,
-      handoffComposerAtt,
-      MAX_COMPOSER_ATTACHMENTS
-    );
-    if (!combined.ok) {
-      setAttachmentError(
-        t("agent.liveContext.handoffAttachmentLimitError", { max: combined.maxCount })
-      );
+    if (pendingAttachments.length > MAX_COMPOSER_ATTACHMENTS) {
+      setAttachmentError(t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS }));
       return;
     }
-    const effectiveSendAttachments = combined.attachments;
-    const sentHandoffSnapshotId = handoffComposerAtt && pendingHandoff ? pendingHandoff.id : undefined;
+    const effectiveSendAttachments = pendingAttachments;
+    const sentHandoffSnapshotId = pendingHandoff?.id;
     if ((!trimmed && effectiveSendAttachments.length === 0) || channelReadiness.disabled) return;
 
     if ((!activeRunId || activeRunParkedForConfirm || activeRunParkedForQuestion) && !isSteering) {
@@ -3966,7 +3936,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       pendingSteerPayloadRef.current = {
         text: trimmed,
         ...(effectiveSendAttachments.length > 0 ? { attachments: effectiveSendAttachments } : {}),
-        ...(handoffComposerAtt && pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
+        ...(pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
       };
       setInputText("");
       setComposerAttachments([]);
@@ -3992,7 +3962,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         ...(effectiveSendAttachments.length > 0
           ? { attachments: effectiveSendAttachments, attachmentCount: effectiveSendAttachments.length }
           : {}),
-        ...(handoffComposerAtt && pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
+        ...(pendingHandoff ? { workbenchHandoff: pendingHandoff } : {}),
       },
     ]);
     setInputText("");
@@ -4710,6 +4680,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
               >
                 <WorkbenchMap
+                  key={`agent-map:${activeSessionId || "draft"}:${newChatNonce}`}
                   declutter
                   chrome="panel"
                   disableSceneHoverCard

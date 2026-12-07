@@ -571,6 +571,25 @@ export interface AgentSessionWorkspacePatch {
   clearedEventSeq?: number | null;
 }
 
+export interface ImportAgentWorkbenchBatchInput {
+  sessionId: string;
+  sourceBatchId: string;
+  sourceResourceId: string | null;
+  selectedSceneIds: readonly string[];
+  workingAoi: Bbox | null;
+  workingGeometry: Record<string, unknown> | null;
+  aoiLabel: string;
+}
+
+export interface ImportedAgentWorkbenchBatch {
+  state: AgentSessionWorkspaceState;
+  batchId: string;
+  totalCount: number;
+  selectedCount: number;
+}
+
+type AgentWorkspaceInvoker = (command: string, args: Record<string, unknown>) => Promise<unknown>;
+
 const memoryWorkspaceBySession = new Map<string, AgentSessionWorkspaceState>();
 
 function isTauriRuntime(): boolean {
@@ -587,6 +606,48 @@ async function invokeTauri<T>(command: string, args: Record<string, unknown>): P
   } catch {
     return null;
   }
+}
+
+/**
+ * Explicit backend handoff. The command clones the full frozen source batch;
+ * no scene list is sent through the model composer or truncated into Markdown.
+ */
+export async function importAgentWorkbenchBatch(
+  input: ImportAgentWorkbenchBatchInput,
+  invoke?: AgentWorkspaceInvoker
+): Promise<ImportedAgentWorkbenchBatch> {
+  const sessionId = input.sessionId.trim();
+  const sourceBatchId = input.sourceBatchId.trim();
+  if (!sessionId || !sourceBatchId) {
+    throw new Error("AGENT_IMPORT_INVALID_REQUEST");
+  }
+  const run = invoke ?? (async (command: string, args: Record<string, unknown>) => {
+    if (!isTauriRuntime()) throw new Error("AGENT_IMPORT_TAURI_UNAVAILABLE");
+    const mod = await import("@tauri-apps/api/core");
+    return mod.invoke(command, args);
+  });
+  const raw = await run("agent_import_workbench_batch", {
+    sessionId,
+    request: {
+      sourceBatchId,
+      sourceResourceId: input.sourceResourceId,
+      selectedItemIds: [...input.selectedSceneIds],
+      aoiGeojson: input.workingGeometry,
+      aoiBbox: input.workingAoi
+        ? [input.workingAoi.west, input.workingAoi.south, input.workingAoi.east, input.workingAoi.north]
+        : null,
+      aoiLabel: input.aoiLabel || null,
+    },
+  }) as { workspace?: unknown; total_count?: unknown; selected_count?: unknown } | null;
+  const state = normalizeRemoteState(sessionId, raw?.workspace);
+  const batchId = state?.batchId;
+  if (!state || !batchId) throw new Error("AGENT_IMPORT_INVALID_RESPONSE");
+  return {
+    state,
+    batchId,
+    totalCount: typeof raw?.total_count === "number" ? raw.total_count : 0,
+    selectedCount: typeof raw?.selected_count === "number" ? raw.selected_count : 0,
+  };
 }
 
 function parseBbox(raw: unknown): Bbox | null {

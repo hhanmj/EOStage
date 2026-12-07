@@ -15,6 +15,7 @@ import {
 import { createWorkbenchTestDesktopShellBridge } from "../../../test-utils/workbenchDesktopBridge";
 import {
   clearAgentSessionWorkspaceCache,
+  importAgentWorkbenchBatch,
   type AgentSessionBatchEntry,
 } from "@/shell/api/agentSessionWorkspace";
 import {
@@ -228,8 +229,54 @@ function createRecordingAgentBridge(
   } as unknown as DesktopAgentBridge;
 }
 
-test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B, dismiss, send payload, reverse sync, and 265 vs 253 total count alignment", async (t) => {
-  await t.test("1. Entry A + strict default isolation + structured SendContext delivery + clean user bubble", async () => {
+test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, map isolation, reverse sync, and full counts", async (t) => {
+  await t.test("1. Explicit handoff invokes the full backend batch clone without scene payloads", async () => {
+    const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const result = await importAgentWorkbenchBatch(
+      {
+        sessionId: "sess-A",
+        sourceBatchId: "manual-250",
+        sourceResourceId: "science.sentinel-1.standard.v1",
+        selectedSceneIds: ["SCENE-000", "SCENE-249"],
+        workingAoi: HEFEI_BBOX,
+        workingGeometry: null,
+        aoiLabel: "合肥市",
+      },
+      async (command, args) => {
+        calls.push({ command, args });
+        return {
+          workspace: {
+            session_id: "sess-A",
+            initialized: true,
+            working_aoi: {
+              state: "active",
+              bbox: [117.0, 31.5, 117.6, 32.1],
+              display_name: "合肥市",
+            },
+            active_batch_id: "agent-batch-1",
+            active_resource_id: "science.sentinel-1.standard.v1",
+            active_batch_revision: 0,
+            selected_item_ids: ["SCENE-000", "SCENE-249"],
+          },
+          total_count: 250,
+          selected_count: 2,
+        };
+      }
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].command, "agent_import_workbench_batch");
+    assert.equal(calls[0].args.sessionId, "sess-A");
+    const request = calls[0].args.request as Record<string, unknown>;
+    assert.equal(request.sourceBatchId, "manual-250");
+    assert.deepEqual(request.selectedItemIds, ["SCENE-000", "SCENE-249"]);
+    assert.equal("scenes" in request, false);
+    assert.equal("attachments" in request, false);
+    assert.equal(result.batchId, "agent-batch-1");
+    assert.equal(result.totalCount, 250);
+    assert.equal(result.selectedCount, 2);
+  });
+
+  await t.test("2. Entry A + strict default isolation + backend-owned batch + clean user bubble", async () => {
     clearAgentSessionWorkspaceCache();
     const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
     const agentBridge = createRecordingAgentBridge(sentPayloads);
@@ -397,7 +444,8 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
       // Reuses existing eyebrow chip slot — no duplicate batch pill alongside handoff chip
       assert.ok(view.queryByTestId("agent-context-batch-pill") === null);
 
-      // Type a question and send -> structured metadata delivered in SendContext.attachments
+      // Type a question and send -> no truncated Markdown attachment; the
+      // backend session batch is authoritative for workbench_page reads.
       const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
       fireEvent.change(textarea, { target: { value: "挑云量最低的 3 景" } });
       await waitFor(() => {
@@ -413,14 +461,8 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
       const sent = sentPayloads[0];
       assert.equal(sent.text, "挑云量最低的 3 景");
       const rawAtts = (sent.context as unknown as { attachments?: Array<Record<string, unknown>> })?.attachments ?? [];
-      assert.equal(rawAtts.length, 1);
-      assert.equal(rawAtts[0].kind, "text");
-      assert.equal(rawAtts[0].mime_type, "text/markdown");
-      const textContent = String(rawAtts[0].text_content || "");
-      assert.ok(textContent.includes("Sentinel-2 L2A"));
-      assert.ok(textContent.includes("total_matched=30"));
-      assert.ok(textContent.includes("[SELECTED] S2B_CLEAR"));
-      assert.ok(textContent.includes("cloud=1.8%"));
+      assert.equal(rawAtts.length, 0, "handoff must never become a truncated text attachment");
+      assert.equal(sent.text, "挑云量最低的 3 景", "user bubble stays clean");
 
       // After send: pending composer chip clears while synced scenes remain visible on Agent map
       await waitFor(() => {
@@ -598,7 +640,7 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
     }
   });
 
-  await t.test("4. Major 1, 2, 3, 4: session switch & clear layers clear handoff, 6-attachment zero-loss guard, draft reverse sync, and snapshot-ID conditional dismiss", async () => {
+  await t.test("4. Session switch, clear layers, six full user attachment slots, draft reverse sync, and conditional dismiss", async () => {
     clearAgentSessionWorkspaceCache();
     const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
     let resolveInFlightSend: ((runId: string) => void) | null = null;
@@ -755,7 +797,7 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
       });
 
-      // Major 2: 6 user attachments + handoff MUST NOT silently drop any user attachment
+      // A backend handoff consumes no attachment slot: all six user files remain.
       const fileInput = view.getByTestId("composer-attachment-file-input") as HTMLInputElement;
       const sixFiles = Array.from(
         { length: 6 },
@@ -766,30 +808,12 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
         const strip = view.queryByTestId("composer-attachments-strip");
         assert.ok(strip !== null && (strip.textContent || "").includes("user-note-5.txt"));
       });
-      // Now attach handoff on top of 6 user attachments and click Send
+      // Attach handoff alongside all six user files and send without eviction.
       fireEvent.click(view.getByTestId("harness-import-s1"));
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
       });
       const textarea = view.getByRole("textbox") as HTMLTextAreaElement;
-      fireEvent.change(textarea, { target: { value: "请分析全部附件" } });
-      fireEvent.click(view.getByTestId("agent-send-btn"));
-      await waitFor(() => {
-        assert.ok(view.queryByTestId("composer-attachment-error") !== null);
-      });
-      // Zero silent eviction: send was NOT invoked, all 6 user files and handoff chip remain intact
-      assert.equal(sentPayloads.length, 0);
-      assert.ok((view.getByTestId("composer-attachments-strip").textContent || "").includes("user-note-5.txt"));
-      assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
-
-      // Remove 1 user attachment (down to 5) -> now send succeeds with 5 user files + 1 handoff = 6 total
-      const removeBtns = view.getAllByRole("button", { name: /移除附件/ });
-      fireEvent.click(removeBtns[0]);
-      await waitFor(() => {
-        assert.ok(!(view.getByTestId("composer-attachments-strip").textContent || "").includes("user-note-0.txt"));
-      });
-
-      // Major 4: Start in-flight send for Batch A, import Batch B mid-flight -> resolving A must preserve Batch B!
       fireEvent.change(textarea, { target: { value: "慢速发送" } });
       fireEvent.click(view.getByTestId("agent-send-btn"));
       await waitFor(() => {
@@ -797,7 +821,8 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
         assert.ok(resolveInFlightSend !== null);
       });
       const sentAtts = (sentPayloads[0].context as unknown as { attachments?: Array<{ name: string }> })?.attachments ?? [];
-      assert.equal(sentAtts.length, 6, "5 user files + 1 handoff attachment must all be sent without loss");
+      assert.equal(sentAtts.length, 6, "all six user files must be sent without loss");
+      assert.ok(sentAtts.every((attachment) => attachment.name.startsWith("user-note-")), "no synthetic handoff attachment is sent");
 
       // Import newer Batch B while Batch A send is still in flight
       fireEvent.click(view.getByTestId("harness-import-s2"));
@@ -825,7 +850,106 @@ test("Workbench <-> Agent explicit handoff: default isolation, Entry A, Entry B,
     }
   });
 
-  await t.test("5. Round-2 regression: rejected queued/steering send restores handoff without overwriting newer handoff, and New Chat clears handoff", async () => {
+  await t.test("5. Strict per-conversation map isolation across A, different B, and New Chat", async () => {
+    clearAgentSessionWorkspaceCache();
+    const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
+    const agentBridge = createRecordingAgentBridge(sentPayloads);
+    registerTestDesktopShellBridge({
+      ...createWorkbenchTestDesktopShellBridge(),
+      agent: agentBridge,
+    });
+    const geometryA: Record<string, unknown> = {
+      type: "Polygon",
+      coordinates: [[[117.0, 31.5], [117.6, 31.5], [117.6, 32.1], [117.0, 32.1], [117.0, 31.5]]],
+    };
+    const geometryB: Record<string, unknown> = {
+      type: "Polygon",
+      coordinates: [[[120.0, 30.0], [120.6, 30.0], [120.6, 30.6], [120.0, 30.6], [120.0, 30.0]]],
+    };
+    const scenesA = [makeScene(1), makeScene(2)];
+    const scenesB = [makeScene(3, { footprint_bbox: { west: 120.0, south: 30.0, east: 120.6, north: 30.6 } })];
+    const handoffA = createWorkbenchHandoffSnapshot({
+      sourceBatchId: "manual-a",
+      sourceId: "science.sentinel-1.standard.v1",
+      sourceLabel: "Sentinel-1 A",
+      scenes: scenesA,
+      totalCount: 250,
+      workingAoi: HEFEI_BBOX,
+      workingGeometry: geometryA,
+      aoiLabel: "会话 A 区域",
+    })!;
+
+    function MapIsolationHarness() {
+      const [sessionId, setSessionId] = useState<string | null>("sess-handoff-1");
+      const [newChatNonce, setNewChatNonce] = useState(0);
+      const isA = sessionId === "sess-handoff-1";
+      const isB = sessionId === "sess-B";
+      return (
+        <div>
+          <button type="button" data-testid="map-switch-a" onClick={() => setSessionId("sess-handoff-1")}>A</button>
+          <button type="button" data-testid="map-switch-b" onClick={() => setSessionId("sess-B")}>B</button>
+          <button
+            type="button"
+            data-testid="map-new-chat"
+            onClick={() => {
+              setSessionId(null);
+              setNewChatNonce((value) => value + 1);
+            }}
+          >
+            New Chat
+          </button>
+          <DesktopAgentWorkbench
+            openSessionId={sessionId}
+            newChatNonce={newChatNonce}
+            workbenchAoi={isA ? HEFEI_BBOX : isB ? { west: 120.0, south: 30.0, east: 120.6, north: 30.6 } : null}
+            workingGeometry={isA ? geometryA : isB ? geometryB : null}
+            aoiLabel={isA ? "会话 A 区域" : isB ? "会话 B 区域" : ""}
+            scenes={isA ? scenesA : isB ? scenesB : []}
+            batchTotalCount={isA ? 250 : isB ? 1 : 0}
+            selectedSceneId={isA ? scenesA[0].scene_id : isB ? scenesB[0].scene_id : null}
+            panelOpen={true}
+            pendingWorkbenchHandoff={isA ? handoffA : null}
+          />
+        </div>
+      );
+    }
+
+    try {
+      const view = render(<MapIsolationHarness />);
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-map-bottom-dock") !== null);
+        assert.ok((view.getByTestId("agent-map-bottom-dock").textContent || "").includes("250"));
+        assert.ok(view.container.querySelectorAll('[data-map-primitive="polygon"]').length > 0);
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+      });
+
+      fireEvent.click(view.getByTestId("map-switch-b"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+        assert.ok(!(view.getByTestId("agent-map-bottom-dock").textContent || "").includes("250"));
+        assert.ok(view.container.querySelectorAll('[data-map-primitive="polygon"]').length > 0);
+      });
+
+      fireEvent.click(view.getByTestId("map-new-chat"));
+      await waitFor(() => {
+        assert.ok(view.queryByTestId("agent-map-bottom-dock") === null);
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
+        assert.equal(view.container.querySelectorAll('[data-map-primitive="polygon"]').length, 0);
+        assert.equal(view.container.querySelectorAll('[data-map-primitive="rectangle"]').length, 0);
+      });
+
+      fireEvent.click(view.getByTestId("map-switch-a"));
+      await waitFor(() => {
+        assert.ok((view.getByTestId("agent-map-bottom-dock").textContent || "").includes("250"));
+        assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
+      });
+    } finally {
+      cleanup();
+      clearTestDesktopShellBridge();
+    }
+  });
+
+  await t.test("6. Round-2 regression: rejected queued/steering send restores handoff without overwriting newer handoff, and New Chat clears handoff", async () => {
     clearAgentSessionWorkspaceCache();
     const sentPayloads: Array<{ sessionId: string; text: string; context?: AgentSendContext | null }> = [];
     let runningStatus: "running" | "completed" = "running";

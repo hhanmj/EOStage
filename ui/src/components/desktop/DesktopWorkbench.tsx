@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { cn } from "@/lib/utils";
 import {
   getCurrentLocale,
@@ -134,6 +134,7 @@ import {
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
   getAgentSessionWorkspaceState,
+  importAgentWorkbenchBatch,
   peekAgentSessionWorkspaceState,
   projectAgentSessionBatchCollection,
   reconcileAgentSessionWorkspaceAfterTruncate,
@@ -1837,11 +1838,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     scenes?: SceneRow[];
     batchTotalCount?: number;
     resourceId?: string | null;
+    sourceBatchId?: string;
+    selectedSceneIds?: string[];
   }>({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
   const agentDraftWorkspaceRef = useRef(agentDraftWorkspace);
   agentDraftWorkspaceRef.current = agentDraftWorkspace;
   const [scopedPendingHandoff, setScopedPendingHandoff] = useState<ScopedWorkbenchHandoff | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (newChatNonce > 0) {
       setScopedPendingHandoff(null);
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
@@ -3270,22 +3273,54 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const draft = agentDraftWorkspaceRef.current;
       const hasDraftAoi = Boolean(draft.workingAoi || draft.workingGeometry);
       const hasDraftScenes = Boolean(draft.scenes && draft.scenes.length > 0);
+      const imported = draft.sourceBatchId
+        ? await importAgentWorkbenchBatch({
+            sessionId: newSessionId,
+            sourceBatchId: draft.sourceBatchId,
+            sourceResourceId: draft.resourceId ?? null,
+            selectedSceneIds: draft.selectedSceneIds ?? [],
+            workingAoi: draft.workingAoi,
+            workingGeometry: draft.workingGeometry,
+            aoiLabel: draft.aoiLabel,
+          })
+        : null;
+      if (activeAgentSessionIdRef.current && activeAgentSessionIdRef.current !== newSessionId) return;
+      const handoffBatch: AgentSessionBatchEntry | null = imported
+        ? {
+            batchId: imported.batchId,
+            resourceId: imported.state.resourceId,
+            revision: 0,
+            scenes: hasDraftScenes ? [...draft.scenes!] : [],
+            rowStates: new Map<string, RowTaskState>(),
+            totalCount: imported.totalCount,
+            updatedAtMs: Date.now(),
+          }
+        : null;
       const saved = await setAgentSessionWorkspaceState(newSessionId, {
-        workingAoi: hasDraftAoi ? draft.workingAoi : null,
-        workingGeometry: hasDraftAoi ? draft.workingGeometry : null,
-        aoiLabel: hasDraftAoi ? draft.aoiLabel : "",
-        batchId: null,
-        resourceId: hasDraftScenes ? (draft.resourceId ?? null) : null,
+        workingAoi: imported?.state.workingAoi ?? (hasDraftAoi ? draft.workingAoi : null),
+        workingGeometry: imported?.state.workingGeometry ?? (hasDraftAoi ? draft.workingGeometry : null),
+        aoiLabel: imported?.state.aoiLabel ?? (hasDraftAoi ? draft.aoiLabel : ""),
+        batchId: imported?.batchId ?? null,
+        resourceId: imported?.state.resourceId ?? (hasDraftScenes ? (draft.resourceId ?? null) : null),
         scenes: hasDraftScenes ? [...draft.scenes!] : [],
         rowStates: new Map<string, RowTaskState>(),
-        batchTotalCount: hasDraftScenes ? (draft.batchTotalCount ?? draft.scenes!.length) : 0,
+        batchTotalCount: imported?.totalCount ?? (hasDraftScenes ? (draft.batchTotalCount ?? draft.scenes!.length) : 0),
         selectedSceneId: null,
-        batches: [],
+        batches: handoffBatch ? [handoffBatch] : [],
         activeBatchFilter: "all",
       });
       setAgentDraftWorkspace({ workingAoi: null, workingGeometry: null, aoiLabel: "" });
       setScopedPendingHandoff((prev) =>
-        rebindScopedWorkbenchHandoffOnSessionCreated(prev, newSessionId)
+        imported && prev?.scopeSessionId === null
+          ? {
+              scopeSessionId: newSessionId,
+              snapshot: {
+                ...prev.snapshot,
+                totalCount: imported.totalCount,
+                selectedSceneIds: draft.selectedSceneIds ?? prev.snapshot.selectedSceneIds,
+              },
+            }
+          : rebindScopedWorkbenchHandoffOnSessionCreated(prev, newSessionId)
       );
       activeAgentSessionIdRef.current = newSessionId;
       setActiveAgentSessionId(newSessionId);
@@ -10382,34 +10417,40 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [effectivePageRoute, batchFor, applyFirstBatchPage]);
 
-  // 彻底隔离对话（草稿与已有会话）与地图工作台：仅允许通过单向上图显式同步
-  const agentIsIsolated = activeAgentSessionId !== null;
+  // 彻底隔离对话（草稿与已有会话）与地图工作台：仅允许通过单向上图显式同步。
+  // `hasActiveAgentSession` 在新对话点击的同一渲染立即为 false；工作区还按
+  // sessionId 二次核对，避免会话切换异步水合返回前短暂显示上一会话图层。
+  const agentIsIsolated = hasActiveAgentSession && activeAgentSessionId !== null;
+  const agentWorkspaceForActiveSession =
+    agentIsIsolated && agentSessionWorkspace?.sessionId === activeAgentSessionId
+      ? agentSessionWorkspace
+      : null;
   const agentEffectiveAoi = agentIsIsolated
-    ? (agentSessionWorkspace?.workingAoi ?? null)
+    ? (agentWorkspaceForActiveSession?.workingAoi ?? null)
     : agentDraftWorkspace.workingAoi;
   const agentEffectiveGeometry = agentIsIsolated
-    ? (agentSessionWorkspace?.workingGeometry ?? null)
+    ? (agentWorkspaceForActiveSession?.workingGeometry ?? null)
     : agentDraftWorkspace.workingGeometry;
   const agentEffectiveAoiLabel = agentIsIsolated
-    ? (agentSessionWorkspace?.aoiLabel ?? "")
+    ? (agentWorkspaceForActiveSession?.aoiLabel ?? "")
     : agentDraftWorkspace.aoiLabel;
   const agentEffectiveScenes = agentIsIsolated
-    ? (agentSessionWorkspace?.scenes ?? [])
+    ? (agentWorkspaceForActiveSession?.scenes ?? [])
     : (agentDraftWorkspace.scenes ?? []);
   const agentEffectiveRowStates = agentIsIsolated
-    ? (agentSessionWorkspace?.rowStates ?? new Map<string, RowTaskState>())
+    ? (agentWorkspaceForActiveSession?.rowStates ?? new Map<string, RowTaskState>())
     : new Map<string, RowTaskState>();
   const agentEffectiveBatchId = agentIsIsolated
-    ? (agentSessionWorkspace?.batchId ?? null)
+    ? (agentWorkspaceForActiveSession?.batchId ?? null)
     : null;
   const agentEffectiveSourceId = agentIsIsolated
-    ? (agentSessionWorkspace?.resourceId ?? null)
+    ? (agentWorkspaceForActiveSession?.resourceId ?? null)
     : (agentDraftWorkspace.resourceId ?? null);
   const agentEffectiveBatchTotalCount = agentIsIsolated
-    ? (agentSessionWorkspace?.batchTotalCount ?? agentEffectiveScenes.length)
+    ? (agentWorkspaceForActiveSession?.batchTotalCount ?? agentEffectiveScenes.length)
     : (agentDraftWorkspace.batchTotalCount ?? agentEffectiveScenes.length);
   const agentEffectiveSelectedSceneId = agentIsIsolated
-    ? (agentSessionWorkspace?.selectedSceneId ?? null)
+    ? (agentWorkspaceForActiveSession?.selectedSceneId ?? null)
     : null;
 
   const displayedWorkbenchScenes = useMemo(() => {
@@ -10578,7 +10619,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   const applyManualWorkbenchHandoff = useCallback(
     async (options?: { switchToAgent?: boolean }) => {
+      const sourceBatchId = displayedBatchRef.current;
+      if (!sourceBatchId) return;
       const snapshot = createWorkbenchHandoffSnapshot({
+        sourceBatchId,
         sourceId: activeResourceId,
         sourceLabel: activeWorkbenchSourceLabel,
         scenes: displayedWorkbenchScenes,
@@ -10591,30 +10635,45 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       if (!snapshot) return;
 
       const sid = activeAgentSessionIdRef.current;
-      setScopedPendingHandoff({ scopeSessionId: sid, snapshot });
       if (sid) {
-        const existing = peekAgentSessionWorkspaceState(sid);
-        const nextAoi = snapshot.workingAoi ?? existing?.workingAoi ?? null;
-        const nextGeo = snapshot.workingGeometry ?? existing?.workingGeometry ?? null;
-        const nextLabel = snapshot.aoiLabel || existing?.aoiLabel || "";
+        let imported;
+        try {
+          imported = await importAgentWorkbenchBatch({
+            sessionId: sid,
+            sourceBatchId,
+            sourceResourceId: snapshot.sourceId || null,
+            selectedSceneIds: snapshot.selectedSceneIds,
+            workingAoi: snapshot.workingAoi,
+            workingGeometry: snapshot.workingGeometry,
+            aoiLabel: snapshot.aoiLabel,
+          });
+        } catch (error) {
+          console.warn("Import manual workbench batch into Agent failed:", error);
+          return;
+        }
+        if (activeAgentSessionIdRef.current !== sid) return;
+        const effectiveSnapshot = imported.totalCount > 0
+          ? { ...snapshot, totalCount: imported.totalCount }
+          : snapshot;
+        setScopedPendingHandoff({ scopeSessionId: sid, snapshot: effectiveSnapshot });
         const handoffBatch: AgentSessionBatchEntry = {
-          batchId: snapshot.id,
-          resourceId: snapshot.sourceId || null,
+          batchId: imported.batchId,
+          resourceId: imported.state.resourceId,
           revision: 0,
           scenes: snapshot.scenes,
           rowStates: new Map<string, RowTaskState>(),
-          totalCount: snapshot.totalCount,
+          totalCount: imported.totalCount,
           updatedAtMs: snapshot.capturedAtMs,
         };
         const saved = await setAgentSessionWorkspaceState(sid, {
-          workingAoi: nextAoi,
-          workingGeometry: nextGeo,
-          aoiLabel: nextLabel,
-          batchId: snapshot.id,
-          resourceId: snapshot.sourceId || null,
+          workingAoi: imported.state.workingAoi,
+          workingGeometry: imported.state.workingGeometry,
+          aoiLabel: imported.state.aoiLabel,
+          batchId: imported.batchId,
+          resourceId: imported.state.resourceId,
           scenes: snapshot.scenes,
           rowStates: new Map<string, RowTaskState>(),
-          batchTotalCount: snapshot.totalCount,
+          batchTotalCount: imported.totalCount,
           selectedSceneId: null,
           batches: [handoffBatch],
           activeBatchFilter: "all",
@@ -10623,6 +10682,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setAgentSessionWorkspace(saved);
         }
       } else {
+        setScopedPendingHandoff({ scopeSessionId: null, snapshot });
         setAgentDraftWorkspace((prev) => ({
           workingAoi: snapshot.workingAoi ?? prev.workingAoi,
           workingGeometry: snapshot.workingGeometry ?? prev.workingGeometry,
@@ -10630,6 +10690,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           scenes: snapshot.scenes,
           batchTotalCount: snapshot.totalCount,
           resourceId: snapshot.sourceId || null,
+          sourceBatchId,
+          selectedSceneIds: snapshot.selectedSceneIds,
         }));
       }
 
@@ -10683,8 +10745,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const effectivePendingWorkbenchHandoff = useMemo(
-    () => resolvePendingWorkbenchHandoffForSession(scopedPendingHandoff, activeAgentSessionId),
-    [scopedPendingHandoff, activeAgentSessionId]
+    () => resolvePendingWorkbenchHandoffForSession(
+      scopedPendingHandoff,
+      hasActiveAgentSession ? activeAgentSessionId : null
+    ),
+    [scopedPendingHandoff, activeAgentSessionId, hasActiveAgentSession]
   );
 
   const handleOpenAgentInMapWorkbench = useCallback(
@@ -11719,9 +11784,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 workingGeometry={agentEffectiveGeometry}
                 geodataRasterOverlay={null}
                 batchId={agentEffectiveBatchId}
-                sessionBatches={agentIsIsolated ? (agentSessionWorkspace?.batches ?? []) : []}
-                activeBatchFilter={agentIsIsolated ? (agentSessionWorkspace?.activeBatchFilter ?? "all") : "all"}
-                clearedEventSeq={agentIsIsolated ? (agentSessionWorkspace?.clearedEventSeq ?? null) : null}
+                sessionBatches={agentIsIsolated ? (agentWorkspaceForActiveSession?.batches ?? []) : []}
+                activeBatchFilter={agentIsIsolated ? (agentWorkspaceForActiveSession?.activeBatchFilter ?? "all") : "all"}
+                clearedEventSeq={agentIsIsolated ? (agentWorkspaceForActiveSession?.clearedEventSeq ?? null) : null}
                 layersClearNonce={agentLayersClearNonce}
                 onSelectBatchFilter={agentIsIsolated ? handleSelectAgentBatchFilter : undefined}
                 onOpenInMapWorkbench={handleOpenAgentInMapWorkbench}

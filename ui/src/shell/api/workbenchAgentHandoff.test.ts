@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import type { Bbox, SceneRow } from "../../lib/bridge.ts";
 import {
-  MAX_HANDOFF_CONTEXT_CHARS,
-  MAX_HANDOFF_LISTED_SCENES,
-  buildWorkbenchHandoffWireAttachment,
   clearScopedWorkbenchHandoffForSession,
-  combineAttachmentsWithHandoff,
   computeManualWorkbenchHandoffAvailability,
   createWorkbenchHandoffSnapshot,
   dismissScopedWorkbenchHandoff,
-  formatWorkbenchHandoffContextText,
   rebindScopedWorkbenchHandoffOnSessionCreated,
   reconcileScopedWorkbenchHandoffOnSessionChange,
   resolveAgentComposerTotalSceneCount,
@@ -51,6 +47,22 @@ function makeScene(index: number, overrides: Partial<SceneRow> = {}): SceneRow {
   };
 }
 
+test("production handoff wires the backend import for existing and newly created sessions", () => {
+  const source = readFileSync(
+    new URL("../../components/desktop/DesktopWorkbench.tsx", import.meta.url),
+    "utf8"
+  );
+  const agentSource = readFileSync(
+    new URL("../../components/desktop/DesktopAgentWorkbench.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.equal((source.match(/await importAgentWorkbenchBatch\(/g) ?? []).length, 2);
+  assert.ok(source.includes("sourceBatchId,"));
+  assert.ok(source.includes("if (activeAgentSessionIdRef.current !== sid) return;"));
+  assert.ok(!agentSource.includes("buildWorkbenchHandoffWireAttachment"));
+  assert.ok(!agentSource.includes("combineAttachmentsWithHandoff"));
+});
+
 test("createWorkbenchHandoffSnapshot returns null for empty results and clones scenes/AOI immutably", () => {
   assert.equal(
     createWorkbenchHandoffSnapshot({
@@ -66,6 +78,7 @@ test("createWorkbenchHandoffSnapshot returns null for empty results and clones s
   const originalGeo = { type: "Polygon", coordinates: [[[117, 31.5], [117.6, 31.5], [117.6, 32.1], [117, 32.1], [117, 31.5]]] };
 
   const snap = createWorkbenchHandoffSnapshot({
+    sourceBatchId: "manual-265",
     sourceId: "science.sentinel-1.standard.v1",
     sourceLabel: "Sentinel-1 SLC",
     scenes: originalScenes,
@@ -78,12 +91,12 @@ test("createWorkbenchHandoffSnapshot returns null for empty results and clones s
   });
 
   assert.ok(snap !== null);
+  assert.equal(snap.sourceBatchId, "manual-265");
   assert.equal(snap.totalCount, 265);
   assert.equal(snap.scenes.length, 2);
   assert.deepEqual(snap.selectedSceneIds, [originalScenes[1].scene_id]);
   assert.equal(snap.aoiLabel, "合肥市");
 
-  // Mutating originals must NOT mutate the detached snapshot
   originalScenes[0].scene_id = "MUTATED_ID";
   originalScenes[0].footprint_bbox!.west = 0;
   originalAoi.west = 0;
@@ -143,115 +156,7 @@ test("computeManualWorkbenchHandoffAvailability reflects empty vs populated resu
   assert.equal(populated.selectedCount, 4);
 });
 
-test("formatWorkbenchHandoffContextText prioritizes selected scenes and includes optical/SAR metadata", () => {
-  const scenes = [
-    makeScene(1, { scene_id: "S2A_CLOUDY", product_type: "L2A", platform: "Sentinel-2A", native_metadata: { "eo:cloud_cover": 48.5 } }),
-    makeScene(2, { scene_id: "S2B_CLEAR", product_type: "L2A", platform: "Sentinel-2B", native_metadata: { properties: { "eo:cloud_cover": 2.3 } } }),
-    makeScene(3, { scene_id: "S2A_MEDIUM", product_type: "L2A", platform: "Sentinel-2A", native_metadata: { cloud_cover: 15.0 } }),
-  ];
-  const snap = createWorkbenchHandoffSnapshot({
-    sourceId: "science.sentinel-2.l2a.v1",
-    sourceLabel: "Sentinel-2 L2A",
-    scenes,
-    totalCount: 30,
-    checkedSceneIds: ["S2B_CLEAR"],
-    workingAoi: HEFEI_BBOX,
-    aoiLabel: "合肥市",
-  });
-  assert.ok(snap !== null);
-
-  const summary = formatWorkbenchHandoffContextText(snap);
-  assert.ok(summary.includes("Sentinel-2 L2A"));
-  assert.ok(summary.includes("total_matched=30"));
-  assert.ok(summary.includes("selected=1"));
-  assert.ok(summary.includes("cloud=2.3%"));
-  assert.ok(summary.includes("min=2.3%"));
-  assert.ok(summary.includes("117.0000"));
-  // Selected scene appears before non-selected scenes
-  const selPos = summary.indexOf("[SELECTED] S2B_CLEAR");
-  const otherPos = summary.indexOf("S2A_CLOUDY");
-  assert.ok(selPos >= 0 && otherPos > selPos, "selected scene must be prioritized first");
-});
-
-test("formatWorkbenchHandoffContextText strictly bounds large result sets within token/char limits", () => {
-  const largeScenes = Array.from({ length: 400 }, (_, i) =>
-    makeScene(i + 1, {
-      scene_id: `S1A_IW_SLC__1SDV_20261001T100000_LONG_GRANULE_IDENTIFIER_SEQUENCE_${String(i + 1).padStart(4, "0")}`,
-    })
-  );
-  const snap = createWorkbenchHandoffSnapshot({
-    sourceId: "science.sentinel-1.standard.v1",
-    sourceLabel: "Sentinel-1",
-    scenes: largeScenes,
-    totalCount: 1200,
-    checkedSceneIds: [largeScenes[399].scene_id],
-    workingAoi: HEFEI_BBOX,
-  });
-  assert.ok(snap !== null);
-
-  const text = formatWorkbenchHandoffContextText(snap);
-  assert.ok(text.length <= MAX_HANDOFF_CONTEXT_CHARS, `expected <= ${MAX_HANDOFF_CONTEXT_CHARS}, got ${text.length}`);
-  assert.ok(text.includes("[SELECTED]"), "selected scene #400 should still be prioritized first");
-  assert.ok(text.includes("Truncated"), "must include explicit truncation notice");
-
-  const bulletRows = text.split("\n").filter((l) => l.startsWith("- [SELECTED]") || l.startsWith("- S1A_"));
-  assert.ok(bulletRows.length <= MAX_HANDOFF_LISTED_SCENES);
-
-  // Strict tight char cap test
-  const tightText = formatWorkbenchHandoffContextText(snap, { maxChars: 1000 });
-  assert.ok(tightText.length <= 1000, `tight cap violated: ${tightText.length}`);
-});
-
-test("buildWorkbenchHandoffWireAttachment strictly matches Rust SendAttachment deny_unknown_fields contract", () => {
-  const snap = createWorkbenchHandoffSnapshot({
-    sourceId: "science.sentinel-1.standard.v1",
-    sourceLabel: "Sentinel-1",
-    scenes: [makeScene(1)],
-    totalCount: 265,
-    checkedSceneIds: [makeScene(1).scene_id],
-  });
-  assert.ok(snap !== null);
-
-  const wire = buildWorkbenchHandoffWireAttachment(snap, "工作台检索 · Sentinel-1 · 265 景（已选 1 景）");
-  const allowedKeys = new Set(["kind", "name", "mime_type", "data_base64", "text_content", "size_bytes"]);
-  for (const key of Object.keys(wire)) {
-    assert.ok(allowedKeys.has(key), `unexpected SendAttachment key: ${key}`);
-  }
-  assert.equal(wire.kind, "text");
-  assert.equal(wire.mime_type, "text/markdown");
-  assert.ok(typeof wire.text_content === "string" && wire.text_content.includes("total_matched=265"));
-  assert.ok(typeof wire.size_bytes === "number" && wire.size_bytes > 0);
-
-  // Combining 5 existing attachments + handoff succeeds with all 6 preserved
-  const fiveExisting = Array.from({ length: 5 }, (_, i) => ({
-    kind: "text" as const,
-    name: `file-${i}.txt`,
-    mime_type: "text/plain",
-    text_content: "hello",
-  }));
-  const okMerged = combineAttachmentsWithHandoff(fiveExisting, wire);
-  assert.equal(okMerged.ok, true);
-  if (okMerged.ok) {
-    assert.equal(okMerged.attachments.length, 6);
-    assert.equal(okMerged.attachments[5].name, wire.name);
-  }
-
-  // Major 2: Combining 6 existing attachments + handoff fails closed — NEVER silently drops a user file
-  const sixExisting = Array.from({ length: 6 }, (_, i) => ({
-    kind: "text" as const,
-    name: `file-${i}.txt`,
-    mime_type: "text/plain",
-    text_content: "hello",
-  }));
-  const rejected = combineAttachmentsWithHandoff(sixExisting, wire);
-  assert.equal(rejected.ok, false);
-  if (!rejected.ok) {
-    assert.equal(rejected.reason, "attachment_limit_exceeded");
-    assert.equal(rejected.maxCount, 6);
-  }
-});
-
-test("Major 1 & 4: session-scoped handoff isolation, clear layers, and snapshot-ID conditional dismiss", () => {
+test("session-scoped handoff isolation, clear layers, draft rebind, and conditional dismiss", () => {
   const snap1 = createWorkbenchHandoffSnapshot({
     sourceId: "science.sentinel-1.standard.v1",
     sourceLabel: "Sentinel-1",
@@ -270,27 +175,22 @@ test("Major 1 & 4: session-scoped handoff isolation, clear layers, and snapshot-
   assert.equal(resolvePendingWorkbenchHandoffForSession(scopedA, "sess-B"), null);
   assert.equal(resolvePendingWorkbenchHandoffForSession(scopedA, null), null);
 
-  // Switching session A -> B clears session A's handoff; staying on A preserves it
   assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, "sess-A")?.snapshot.id, snap1.id);
   assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, "sess-B"), null);
   assert.equal(reconcileScopedWorkbenchHandoffOnSessionChange(scopedA, null), null);
 
-  // Clear Agent layers clears pending handoff for that session only
   assert.equal(clearScopedWorkbenchHandoffForSession(scopedA, "sess-A"), null);
   assert.equal(clearScopedWorkbenchHandoffForSession(scopedA, "sess-B")?.snapshot.id, snap1.id);
 
-  // Draft -> newly created session rebinds scope cleanly
   const draftScoped = { scopeSessionId: null, snapshot: snap1 };
   const rebound = rebindScopedWorkbenchHandoffOnSessionCreated(draftScoped, "sess-new");
   assert.equal(rebound?.scopeSessionId, "sess-new");
   assert.equal(rebound?.snapshot.id, snap1.id);
 
-  // Major 4: conditional dismiss by snapshot ID preserves newer snapshot imported during in-flight send
   const scopedNewer = { scopeSessionId: "sess-A", snapshot: snap2 };
   assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap1.id)?.snapshot.id, snap2.id);
   assert.equal(dismissScopedWorkbenchHandoff(scopedNewer, snap2.id), null);
 
-  // Failed queued/steering restore: restores when empty, never overwrites newer handoff in same session
   const restored = restoreScopedWorkbenchHandoffIfEmpty(null, snap1, "sess-A");
   assert.equal(restored.scopeSessionId, "sess-A");
   assert.equal(restored.snapshot.id, snap1.id);
@@ -298,7 +198,7 @@ test("Major 1 & 4: session-scoped handoff isolation, clear layers, and snapshot-
   assert.equal(preservedNewer.snapshot.id, snap2.id);
 });
 
-test("Major 3: reverse sync from draft handoff exports draft scenes and resourceId", () => {
+test("reverse sync from draft handoff exports draft scenes and resourceId", () => {
   const draftScenes = [makeScene(1), makeScene(2)];
   const resolved = resolveAgentReverseSyncFromWorkspace({
     sessionId: null,

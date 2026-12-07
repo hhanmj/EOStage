@@ -537,9 +537,7 @@ export function AgentComposer({
       channelReady: channelReadiness.ready,
       busy: effectiveBusyLock,
     }) ||
-    ((effectiveAttachments.length > 0 || hasWorkbenchHandoff) &&
-      channelReadiness.ready &&
-      !effectiveBusyLock);
+    (effectiveAttachments.length > 0 && channelReadiness.ready && !effectiveBusyLock);
 
   const handleAddFiles = useCallback(
     async (files: File[]) => {
