@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { Suspense, lazy, useState, useMemo, useCallback, useEffect } from "react";
 import {
   Download,
   AlertTriangle,
@@ -179,10 +179,20 @@ export function formatSourceSearchFailureReason(
   return null;
 }
 
+const DevGisLayerPrototypePanel = import.meta.env.DEV
+  ? lazy(() =>
+      import("@/prototype/gisLayers/GisLayerPrototypePanel").then((module) => ({
+        default: module.GisLayerPrototypePanel,
+      })),
+    )
+  : null;
+
 export interface ManualWorkbenchProps {
   layoutWidth?: number;
   onContainerRef?: (node: HTMLDivElement | null) => void;
   mapFootprintControls?: (selectScene: (sceneId: string) => void) => React.ReactNode;
+  /** Disposable prototype-only layer panel; absent in every production caller. */
+  mapLayerPanel?: (controls: { focusBounds: (bbox: Bbox) => void }) => React.ReactNode;
   // 条件栏相关
   scientificMode: any;
   onScientificModeChange: (mode: any) => void;
@@ -346,6 +356,7 @@ export function ManualWorkbench({
   layoutWidth,
   onContainerRef,
   mapFootprintControls,
+  mapLayerPanel,
   scientificMode,
   onScientificModeChange,
   onResetParams,
@@ -540,6 +551,14 @@ export function ManualWorkbench({
   );
   const [columns, setColumns] = useState(readManualColumnState);
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [prototypeMapFocus, setPrototypeMapFocus] = useState<{ bbox: Bbox; nonce: number } | null>(null);
+  const [livePrototypeVariant, setLivePrototypeVariant] = useState<"off" | "popover" | "dock">(() => {
+    if (!import.meta.env.DEV || typeof window === "undefined") return "off";
+    const param = new URLSearchParams(window.location.search).get("gisLayerVariant")?.toLowerCase();
+    if (param === "popover" || param === "a" || param === "compact") return "popover";
+    if (param === "dock" || param === "b" || param === "drawer") return "dock";
+    return "off";
+  });
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1920
   );
@@ -1285,6 +1304,7 @@ export function ManualWorkbench({
       chrome="panel"
       disableSceneHoverCard
       fitScope="aoi"
+      focusBoundsRequest={mapLayerPanel || livePrototypeVariant !== "off" ? prototypeMapFocus : null}
       lockViewportOnSceneChange={true}
       popupTitleMode="display_name"
       hideDownloadEntry
@@ -1425,10 +1445,79 @@ export function ManualWorkbench({
             </div>
           )}
           {mapFootprintControls?.(handleSceneSelectFromMap)}
+          {DevGisLayerPrototypePanel && !mapLayerPanel && (
+            <div
+              data-testid="dev-gis-layer-variant-switcher"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="pointer-events-auto inline-flex h-7 items-center gap-0.5 rounded-full border border-sp-line bg-sp-surface/95 px-1 text-xs text-sp-text-secondary shadow-overlay"
+            >
+              <span className="px-1.5 font-medium text-sp-text-muted">图层原型</span>
+              {(
+                [
+                  { id: "off", label: "关" },
+                  { id: "popover", label: "变体 A" },
+                  { id: "dock", label: "变体 B" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={livePrototypeVariant === item.id}
+                  onClick={() => setLivePrototypeVariant(item.id)}
+                  className={cn(
+                    "h-5 rounded-full px-2 transition-colors cursor-pointer",
+                    livePrototypeVariant === item.id
+                      ? "bg-sp-accent-fill font-medium text-sp-accent-ink"
+                      : "hover:bg-sp-hover hover:text-sp-text",
+                  )}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
         </>
       }
     />
   );
+
+  const handlePrototypeFocusBounds = useCallback((bbox: Bbox) => {
+    setPrototypeMapFocus((current) => ({ bbox, nonce: (current?.nonce ?? 0) + 1 }));
+  }, []);
+
+  const renderPrototypeMapOverlay = () => {
+    if (mapLayerPanel) {
+      return mapLayerPanel({ focusBounds: handlePrototypeFocusBounds });
+    }
+    if (!DevGisLayerPrototypePanel || livePrototypeVariant === "off") {
+      return null;
+    }
+    return (
+      <Suspense fallback={null}>
+        <DevGisLayerPrototypePanel
+          variant={livePrototypeVariant}
+          scenes={filteredScenes}
+          aoiBbox={workingAoi}
+          aoiLabel={aoiLabel}
+          agentLayers={syncedAgentLayers}
+          pinnedPreviews={pinnedPreviews}
+          mapPreviewEnabled={mapPreviewEnabled}
+          geodataRasterOverlay={geodataRasterOverlay}
+          localPmTiles={localPmTiles}
+          basemapKey={mapLayerKey}
+          onBasemapChange={onLayerChange}
+          tiandituToken={tiandituToken}
+          onToggleAgentLayer={onToggleSyncedAgentLayer}
+          onRemoveAgentLayer={onRemoveSyncedAgentLayer}
+          onToggleMapPreview={() => setMapPreviewEnabled((prev) => !prev)}
+          onClearPinnedPreviews={clearPinnedPreviews}
+          onFocusBounds={handlePrototypeFocusBounds}
+          onVariantChange={(next) => setLivePrototypeVariant(next)}
+        />
+      </Suspense>
+    );
+  };
 
   return (
     <div
@@ -1569,6 +1658,7 @@ export function ManualWorkbench({
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="flex-1 min-h-0 relative overflow-hidden">
               {renderWorkbenchMap()}
+              {renderPrototypeMapOverlay()}
             </div>
             {renderTimelineBar()}
           </div>
@@ -1599,6 +1689,7 @@ export function ManualWorkbench({
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="flex-1 min-h-0 relative overflow-hidden">
               {renderWorkbenchMap()}
+              {renderPrototypeMapOverlay()}
             </div>
             {renderTimelineBar()}
           </div>

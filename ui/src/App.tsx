@@ -62,6 +62,14 @@ const DesktopHarness = import.meta.env.DEV
     )
   : null;
 
+const GisLayerPrototypeHarness = import.meta.env.DEV
+  ? lazy(() =>
+      import("@/prototype/gisLayers/GisLayerPrototypeHarness").then((module) => ({
+        default: module.GisLayerPrototypeHarness,
+      })),
+    )
+  : null;
+
 export default function App() {
   const [dark, setDark] = useState(() => {
     if (typeof window === "undefined") return false;
@@ -98,6 +106,18 @@ export default function App() {
       window.localStorage.setItem("eostage-theme", dark ? "dark" : "light");
     }
   }, [dark]);
+
+  if (
+    GisLayerPrototypeHarness &&
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).has("gisPrototype")
+  ) {
+    return (
+      <Suspense fallback={<div className="p-6 text-sm text-sp-text-secondary">正在加载 GIS 图层原型…</div>}>
+        <GisLayerPrototypeHarness dark={dark} onToggleDark={() => setDark((v) => !v)} />
+      </Suspense>
+    );
+  }
 
   if (
     DesktopHarness &&
