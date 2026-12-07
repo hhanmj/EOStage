@@ -118,7 +118,7 @@ test("backend disabled items are read in parallel and all channel events refresh
   }
 });
 
-test("compact header only truncates the model pill and expanded header keeps both", async () => {
+test("compact header only truncates the model pill and expanded header wraps it below the title", async () => {
   const view = render(React.createElement(FloatingAgentDialog, {
     ...baseProps, moduleTitle: "InSAR Processing Companion", agentBridgeOverride: makeBridge(),
   }));
@@ -130,7 +130,8 @@ test("compact header only truncates the model pill and expanded header keeps bot
     assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("min-w-0"));
     fireEvent.click(view.getByTestId("floating-agent-expand-btn"));
     assert.ok(view.getByTestId("floating-agent-dialog").className.includes("w-[520px]"));
-    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("max-w-[220px]"));
+    assert.ok(view.getByTestId("floating-agent-model-pill").className.includes("basis-[calc(100%-1.5rem)]"));
+    assert.ok(view.getByTestId("floating-agent-title").className.includes("whitespace-normal"));
   } finally {
     view.unmount();
     cleanup();

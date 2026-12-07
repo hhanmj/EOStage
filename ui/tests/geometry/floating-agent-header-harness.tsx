@@ -17,6 +17,7 @@ createRoot(document.getElementById("root")!).render(
         quickPrompts={["Check"]}
         open
         hideTrigger
+        onOpenFullAgent={() => {}}
         agentBridgeOverride={{
           channelsGet: async () => [{
             id: "geometry-channel",

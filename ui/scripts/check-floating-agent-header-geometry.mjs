@@ -60,27 +60,30 @@ try {
         const element = document.querySelector(`[data-testid="${testId}"]`);
         if (!element) throw new Error(`Missing ${testId}`);
         const box = element.getBoundingClientRect();
-        return { left: box.left, right: box.right, width: box.width, clientWidth: element.clientWidth, scrollWidth: element.scrollWidth };
+        return { left: box.left, right: box.right, top: box.top, bottom: box.bottom, width: box.width, clientWidth: element.clientWidth, scrollWidth: element.scrollWidth };
       };
-      const title = document.querySelector('[data-testid="floating-agent-dialog"] h1, [data-testid="floating-agent-dialog"] span.shrink-0.whitespace-nowrap');
+      const title = document.querySelector('[data-testid="floating-agent-title"]');
       if (!title) throw new Error("Missing header title");
       const titleBox = title.getBoundingClientRect();
       const pill = document.querySelector('[data-testid="floating-agent-model-pill"]');
       const pillLabel = pill?.querySelector("span");
       return {
         dialog: rect("floating-agent-dialog"),
-        title: { left: titleBox.left, right: titleBox.right, width: titleBox.width, clientWidth: title.clientWidth, scrollWidth: title.scrollWidth },
+        title: { left: titleBox.left, right: titleBox.right, top: titleBox.top, bottom: titleBox.bottom, width: titleBox.width, clientWidth: title.clientWidth, scrollWidth: title.scrollWidth },
         pill: rect("floating-agent-model-pill"),
         pillLabel: pillLabel ? { clientWidth: pillLabel.clientWidth, scrollWidth: pillLabel.scrollWidth, textOverflow: getComputedStyle(pillLabel).textOverflow } : null,
         actions: rect("floating-agent-header-actions"),
+        headerButtonCount: document.querySelectorAll('[data-testid="floating-agent-header-actions"] button').length,
         pageWidth: document.documentElement.scrollWidth,
         viewportWidth: window.innerWidth,
       };
     });
     assert.equal(Math.round(geometry.dialog.width), scenario.width);
     assert.ok(geometry.title.scrollWidth <= geometry.title.clientWidth + 1, "title must remain complete");
-    assert.ok(geometry.title.right <= geometry.pill.left + 0.5, "title must not overlap model pill");
+    assert.equal(geometry.headerButtonCount, 4, "geometry must cover the four-button header");
+    assert.ok(geometry.title.bottom <= geometry.pill.top + 0.5 || geometry.title.right <= geometry.pill.left + 0.5, "title must not overlap model pill");
     assert.ok(geometry.pill.right <= geometry.actions.left + 0.5, "model pill must reserve header action space");
+    assert.ok((geometry.pillLabel?.clientWidth ?? 0) > 0, "model label must retain positive width");
     assert.ok(geometry.pillLabel?.textOverflow === "ellipsis", "long model id must ellipsize inside the pill");
     assert.ok((geometry.pillLabel?.scrollWidth ?? 0) > (geometry.pillLabel?.clientWidth ?? 0), "long model id exercises ellipsis");
     assert.ok(geometry.pageWidth <= geometry.viewportWidth, "page must not overflow horizontally");

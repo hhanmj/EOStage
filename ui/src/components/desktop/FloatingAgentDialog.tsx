@@ -816,11 +816,22 @@ export function FloatingAgentDialog({
           : "w-[400px] max-w-[calc(100%-2rem)] h-[520px] max-h-[calc(100%-4rem)]",
       )}
     >
-      {/* Minimalist Single-Row Header */}
-      <div className="h-11 shrink-0 border-b border-sp-line/70 px-3.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Compact single-row header; expanded titles may wrap above a second-row model pill. */}
+      <div
+        className={cn(
+          "shrink-0 border-b border-sp-line/70 px-3.5 flex justify-between gap-2",
+          expanded ? "min-h-11 items-start py-1.5" : "h-11 items-center",
+        )}
+      >
+        <div className={cn("flex min-w-0 flex-1", expanded ? "flex-wrap gap-x-2 gap-y-1" : "items-center gap-2")}>
           <Bot className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
-          <span className="shrink-0 whitespace-nowrap text-[13px] font-semibold text-sp-text">
+          <span
+            data-testid="floating-agent-title"
+            className={cn(
+              "text-[13px] font-semibold text-sp-text",
+              expanded ? "min-w-0 flex-1 whitespace-normal [overflow-wrap:anywhere]" : "shrink-0 whitespace-nowrap",
+            )}
+          >
             {moduleTitle || t("panels.hyp3.floatingAgentTitle")}
           </span>
           {activeChannelLabel && (
@@ -828,11 +839,11 @@ export function FloatingAgentDialog({
               data-testid="floating-agent-model-pill"
               className={cn(
                 "inline-flex min-w-0 items-center gap-1 overflow-hidden rounded-full bg-sp-surface-muted px-2 py-0.5 font-mono text-xs text-sp-text-secondary",
-                expanded ? "max-w-[220px]" : "max-w-[160px]",
+                expanded ? "ml-6 basis-[calc(100%-1.5rem)] max-w-none" : "max-w-[160px]",
               )}
               title={activeChannelLabel}
             >
-              <span className="truncate">{activeChannelLabel}</span>
+              <span className="min-w-0 truncate">{activeChannelLabel}</span>
               {activeModelIsFree && (
                 <span
                   data-testid="floating-agent-free-badge"
