@@ -2609,10 +2609,13 @@ function MetricScaleBar({ resolution }: { resolution: number }) {
     <div
       data-testid="map-scale-bar"
       aria-label={`比例尺 ${scale.label}`}
-      className="pointer-events-none flex select-none flex-col items-start gap-0.5 text-[10px] font-medium tabular-nums text-sp-text"
+      className={cn(
+        MAP_CHIP_BASE_CLASS,
+        "pointer-events-none flex shrink-0 select-none flex-col items-center justify-center gap-0.5 px-2 text-[10px] leading-none font-medium tabular-nums text-sp-text backdrop-blur-md",
+      )}
     >
-      <span className="whitespace-nowrap drop-shadow-[0_1px_1px_rgba(255,255,255,0.9)] dark:drop-shadow-[0_1px_1px_rgba(0,0,0,0.9)]">{scale.label}</span>
-      <span className="block border-x border-b border-sp-text" style={{ width: `${scale.widthPx}px`, height: 5 }} />
+      <span className="whitespace-nowrap text-sp-text">{scale.label}</span>
+      <span className="block border-x border-b border-sp-text" style={{ width: `${scale.widthPx}px`, height: 4 }} />
     </div>
   );
 }
@@ -3656,14 +3659,20 @@ function WorkbenchMapComponent({
       const maxDockW = narrowShortVerticalDockActive
         ? 116
         : containerWidth > 0
-          ? Math.max(88, containerWidth - 68)
+          ? Math.min(448, Math.max(88, containerWidth - 68))
           : 320;
       const leftW = leftEl && leftEl.scrollWidth > 0
         ? Math.ceil(leftEl.scrollWidth)
         : 44 + declutterLegendItems.length * 12;
       const closedW = Math.min(maxDockW, Math.max(88, leftW + 38));
-      const gridW = gridEl && gridEl.scrollWidth > 0 ? Math.ceil(gridEl.scrollWidth) + 2 : 176;
-      const gridH = gridEl && gridEl.scrollHeight > 0 ? Math.ceil(gridEl.scrollHeight) : 52;
+      const measuredGridW = gridEl
+        ? Math.max(gridEl.scrollWidth, Math.ceil(gridEl.getBoundingClientRect().width))
+        : 0;
+      const measuredGridH = gridEl
+        ? Math.max(gridEl.scrollHeight, Math.ceil(gridEl.getBoundingClientRect().height))
+        : 0;
+      const gridW = measuredGridW > 0 ? Math.ceil(measuredGridW) + 4 : 176;
+      const gridH = measuredGridH > 0 ? Math.ceil(measuredGridH) : 52;
       const openW = Math.min(maxDockW, Math.max(closedW + 12, gridW));
       const openH = 28 + gridH + 2;
       setDockMetrics((prev) =>
@@ -5432,10 +5441,11 @@ function WorkbenchMapComponent({
                   <div className="sp-dock-grid-inner">
                     <div
                       ref={legendGridContentRef}
+                      data-testid="map-dock-legend-grid"
                       className={cn(
-                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max max-w-[min(20rem,100%)] overflow-x-auto border-t border-sp-divider",
+                        "grid gap-x-2 gap-y-0.5 px-2 pb-1.5 pt-1 text-xs w-max min-w-full border-t border-sp-divider",
                         declutterLegendItems.length === 1
-                          ? "grid-cols-1"
+                          ? "grid-cols-[max-content]"
                           : "grid-cols-[max-content_max-content]"
                       )}
                     >
@@ -5449,7 +5459,7 @@ function WorkbenchMapComponent({
                           <span className="sp-dock-item-bg" />
                           <span className="relative z-10 flex items-center gap-2 min-w-0">
                             {item.dot}
-                            <span className="truncate text-sp-text">{item.label}</span>
+                            <span className="whitespace-nowrap text-sp-text">{item.label}</span>
                           </span>
                         </div>
                       ))}

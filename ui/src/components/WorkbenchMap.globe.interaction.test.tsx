@@ -160,7 +160,7 @@ const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,AA==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[] }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -168,7 +168,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
   return <div style={{ width: 1000, height: 600 }}>
     <WorkbenchMap
       bbox={currentBbox} aoiBbox={currentBbox} aoiGeometry={aoi as any} aoiName="Test AOI"
-      scenes={scenes} selectedSceneId={selected}
+      scenes={sceneList} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={[]}
       swipeLeftLayer={swipeLeftLayer}
@@ -931,4 +931,54 @@ test("expanded attribution links retain active annotation and terrain providers 
   assert.ok(view.getByRole("link", { name: "© Esri" }));
   assert.ok(view.getByRole("link", { name: "© 天地图" }));
   assert.ok(view.getByRole("link", { name: "© AWS Terrain" }));
+});
+
+test("single-item bottom-left legend expands to full label width without truncation and uses max-content tracks", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} sceneList={[]} />);
+  const dock = view.getByTestId("map-dock-legend");
+  const grid = view.getByTestId("map-dock-legend-grid");
+  const items = dock.querySelectorAll(".sp-dock-item");
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.textContent?.trim(), "AOI 真实边界");
+
+  // Single-item legend must use max-content track (never grid-cols-1 shrinking to closedW) and never truncate
+  assert.ok(grid.className.includes("grid-cols-[max-content]"));
+  assert.equal(grid.className.includes("grid-cols-1"), false);
+  assert.equal(grid.className.includes("max-w-[min(20rem,100%)]"), false);
+  const labelSpan = items[0]!.querySelector("span.whitespace-nowrap");
+  assert.ok(labelSpan, "legend label renders with whitespace-nowrap so full label measures untruncated");
+  assert.equal(labelSpan!.className.includes("truncate"), false);
+
+  // Simulate realistic DOM measurement (closed trigger ~58px -> closedW=96px, full label grid ~136px -> openW=140px)
+  const triggerLeft = view.getByTestId("map-dock-legend-toggle").firstElementChild as HTMLElement;
+  Object.defineProperty(triggerLeft, "scrollWidth", { configurable: true, value: 58 });
+  Object.defineProperty(grid, "scrollWidth", { configurable: true, value: 136 });
+  Object.defineProperty(grid, "scrollHeight", { configurable: true, value: 30 });
+  grid.getBoundingClientRect = () => ({ width: 136, height: 30, top: 0, left: 0, bottom: 30, right: 136, x: 0, y: 0, toJSON() {} } as DOMRect);
+
+  fireEvent.click(view.getByTestId("map-dock-legend-toggle"));
+  await waitFor(() => {
+    assert.equal(dock.getAttribute("data-legend-state"), "open");
+    assert.equal(dock.style.getPropertyValue("--sp-dock-closed-w"), "96px");
+    assert.equal(dock.style.getPropertyValue("--sp-dock-open-w"), "140px");
+  });
+});
+
+test("MetricScaleBar renders inside a high-contrast frosted pill matching sibling map chrome in both 2D and 3D", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  const scale2d = view.getByTestId("map-scale-bar");
+  for (const token of ["h-7", "rounded-sp-sm", "border", "border-sp-line", "bg-sp-surface/95", "shadow-overlay", "backdrop-blur-md", "text-sp-text", "shrink-0"]) {
+    assert.ok(scale2d.className.includes(token), `2D MetricScaleBar missing token ${token}`);
+  }
+  const attributionBtn = view.getByRole("button", { name: "地图来源" });
+  assert.ok(scale2d.compareDocumentPosition(attributionBtn) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-aoi-fill"), true));
+  const scale3d = view.getByTestId("map-scale-bar");
+  for (const token of ["h-7", "rounded-sp-sm", "border", "border-sp-line", "bg-sp-surface/95", "shadow-overlay", "backdrop-blur-md", "text-sp-text", "shrink-0"]) {
+    assert.ok(scale3d.className.includes(token), `3D MetricScaleBar missing token ${token}`);
+  }
 });
