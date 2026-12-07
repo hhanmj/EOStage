@@ -114,7 +114,20 @@ test("W5-6 R1 渠道保存与设默认后即时刷新（发布订阅与源码接
     );
   });
 
-  await t.test("6. DesktopWorkbench.tsx 订阅 subscribeChannelsChanged 刷新助手栏渠道就绪状态", () => {
+  await t.test("6. DesktopAgentWorkbench.tsx 将宿主渠道更新事件转成本地渠道刷新通知", () => {
+    const workbenchPath = path.resolve(
+      here,
+      "../../components/desktop/DesktopAgentWorkbench.tsx",
+    );
+    const src = fs.readFileSync(workbenchPath, "utf-8");
+    assert.match(
+      src,
+      /subscribeDesktopHostEvent\("agent:channels-updated",[\s\S]*?notifyChannelsChanged\(\)/,
+      "DesktopAgentWorkbench.tsx 缺少 agent:channels-updated 到 notifyChannelsChanged 的接线",
+    );
+  });
+
+  await t.test("7. DesktopWorkbench.tsx 订阅 subscribeChannelsChanged 刷新助手栏渠道就绪状态", () => {
     const desktopPath = path.resolve(
       here,
       "../../components/desktop/DesktopWorkbench.tsx",

@@ -4530,6 +4530,7 @@ pub struct AgentHostState {
     /// shared with model routing so logout/catalog refresh can invalidate both.
     guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    guest_allowlist_invalidated: std::sync::Arc<std::sync::Mutex<bool>>,
     guest_cache_callbacks: std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
     search_sync_registered: std::sync::atomic::AtomicBool,
 }
@@ -4545,6 +4546,7 @@ impl AgentHostState {
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         }
@@ -4611,6 +4613,9 @@ impl AgentHostState {
                 client_cache: std::sync::Mutex::new(None),
                 guest_token: std::sync::Arc::clone(&self.guest_token),
                 guest_free_models: std::sync::Arc::clone(&self.guest_free_models),
+                guest_allowlist_invalidated: std::sync::Arc::clone(
+                    &self.guest_allowlist_invalidated,
+                ),
                 guest_cache_callbacks: std::sync::Arc::clone(&self.guest_cache_callbacks),
             },
         )
@@ -4647,11 +4652,19 @@ impl AgentHostState {
     pub fn channels_get(&self) -> Result<Vec<AgentChannelView>, HostError> {
         let channels = self.channels()?;
         let default = channels.default_id().map_err(channel_error)?;
-        let live_guest_models = self
-            .guest_free_models
+        let guest_allowlist_invalidated = self
+            .guest_allowlist_invalidated
             .lock()
-            .ok()
-            .and_then(|models| models.clone());
+            .map(|invalidated| *invalidated)
+            .unwrap_or(true);
+        let live_guest_models = if guest_allowlist_invalidated {
+            None
+        } else {
+            self.guest_free_models
+                .lock()
+                .ok()
+                .and_then(|models| models.clone())
+        };
         Ok(channels
             .list(&DesktopKeys)
             .map_err(channel_error)?
@@ -4705,6 +4718,7 @@ impl AgentHostState {
         }
         publish_guest_free_models(
             &self.guest_free_models,
+            &self.guest_allowlist_invalidated,
             &self.guest_cache_callbacks,
             free_models,
         );
@@ -4717,8 +4731,8 @@ impl AgentHostState {
         if let Ok(mut token) = self.guest_token.lock() {
             *token = None;
         }
-        if let Ok(mut models) = self.guest_free_models.lock() {
-            *models = None;
+        if let Ok(mut invalidated) = self.guest_allowlist_invalidated.lock() {
+            *invalidated = true;
         }
     }
 
@@ -5646,25 +5660,37 @@ pub struct DesktopModels {
     /// are scoped to this desktop model source and refreshed near expiry.
     guest_token: std::sync::Arc<std::sync::Mutex<Option<crate::eostage_account::GuestToken>>>,
     guest_free_models: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    guest_allowlist_invalidated: std::sync::Arc<std::sync::Mutex<bool>>,
     guest_cache_callbacks: std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
 }
 
 fn publish_guest_free_models(
     cache: &std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    invalidated: &std::sync::Arc<std::sync::Mutex<bool>>,
     callbacks: &std::sync::Arc<std::sync::Mutex<Vec<GuestCacheCallback>>>,
     free_models: Vec<String>,
 ) {
     let changed = match cache.lock() {
         Ok(mut slot) => {
-            if slot.as_ref() == Some(&free_models) {
+            let same_models = slot.as_ref().is_some_and(|published| {
+                let published_set: std::collections::HashSet<&str> =
+                    published.iter().map(String::as_str).collect();
+                let next_set: std::collections::HashSet<&str> =
+                    free_models.iter().map(String::as_str).collect();
+                published.len() == free_models.len() && published_set == next_set
+            });
+            if same_models {
                 false
             } else {
                 *slot = Some(free_models);
                 true
             }
         }
-        Err(_) => false,
+        Err(_) => return,
     };
+    if let Ok(mut slot) = invalidated.lock() {
+        *slot = false;
+    }
     if !changed {
         return;
     }
@@ -5889,6 +5915,7 @@ impl DesktopModels {
                 };
                 publish_guest_free_models(
                     &self.guest_free_models,
+                    &self.guest_allowlist_invalidated,
                     &self.guest_cache_callbacks,
                     token.free_models().to_vec(),
                 );
@@ -6302,6 +6329,7 @@ mod tests {
             client_cache: std::sync::Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks,
         }
     }
@@ -6962,10 +6990,11 @@ mod tests {
     fn seed_host_guest_cache(state: &AgentHostState) {
         *state.guest_token.lock().unwrap() = Some(test_guest_token(&["free-model"]));
         *state.guest_free_models.lock().unwrap() = Some(vec!["free-model".into()]);
+        *state.guest_allowlist_invalidated.lock().unwrap() = false;
     }
 
     #[test]
-    fn logout_cache_invalidation_clears_token_and_live_allowlist() {
+    fn logout_cache_invalidation_clears_token_and_marks_allowlist_invalid() {
         let root = test_root("guest-logout-cache");
         let state = test_host_state(&root);
         seed_host_guest_cache(&state);
@@ -6975,18 +7004,58 @@ mod tests {
             &SessionKeys::default(),
         );
         assert!(state.guest_token.lock().unwrap().is_none());
-        assert!(state.guest_free_models.lock().unwrap().is_none());
+        assert_eq!(
+            state.guest_free_models.lock().unwrap().as_deref(),
+            Some(&["free-model".to_owned()][..])
+        );
+        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn catalog_refresh_invalidation_clears_token_authoritative_guest_cache() {
+    fn catalog_refresh_invalidation_marks_authoritative_guest_cache_invalid() {
         let root = test_root("guest-refresh-cache");
         let state = test_host_state(&root);
         seed_host_guest_cache(&state);
         crate::eostage_account::invalidate_guest_cache_after_catalog_refresh(&state);
         assert!(state.guest_token.lock().unwrap().is_none());
-        assert!(state.guest_free_models.lock().unwrap().is_none());
+        assert_eq!(
+            state.guest_free_models.lock().unwrap().as_deref(),
+            Some(&["free-model".to_owned()][..])
+        );
+        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guest_allowlist_same_refresh_and_reorder_do_not_notify() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = test_root("guest-allowlist-set-notify");
+        let state = test_host_state(&root);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let callback_notifications = Arc::clone(&notifications);
+        state
+            .guest_cache_callbacks
+            .lock()
+            .unwrap()
+            .push(Arc::new(move || {
+                callback_notifications.fetch_add(1, Ordering::SeqCst);
+            }));
+
+        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        state.invalidate_guest_cache();
+        assert!(*state.guest_allowlist_invalidated.lock().unwrap());
+        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert!(!*state.guest_allowlist_invalidated.lock().unwrap());
+
+        state.cache_guest_token(test_guest_token(&["free-b", "free-a"]));
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        state.invalidate_guest_cache();
+        state.cache_guest_token(test_guest_token(&["free-a", "free-b"]));
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7732,6 +7801,7 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7806,6 +7876,7 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
@@ -7858,6 +7929,7 @@ data: [DONE]
             notifier: Mutex::new(None),
             guest_token: std::sync::Arc::new(std::sync::Mutex::new(None)),
             guest_free_models: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            guest_allowlist_invalidated: std::sync::Arc::new(std::sync::Mutex::new(false)),
             guest_cache_callbacks: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             search_sync_registered: std::sync::atomic::AtomicBool::new(false),
         };
