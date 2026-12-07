@@ -2,7 +2,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from "geojson";
 import type { Bbox, Json, SceneRow } from "../bridge.ts";
 import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
-import { sceneFootprintColor } from "../sceneFootprintColor.ts";
+import { isOpticalScene, MAP_GENERAL_FOOTPRINT_COLOR, sceneFootprintColor } from "../sceneFootprintColor.ts";
 
 export type GlobeRasterOverlay = {
   id: string;
@@ -448,6 +448,7 @@ export function buildGlobeLayers(input: {
     if (!geometry) return [];
     const id = sceneProductKey(scene);
     const color = sceneFootprintColor(scene);
+    const isGeneral = !isOpticalScene(scene) && color === MAP_GENERAL_FOOTPRINT_COLOR;
     return [{
       type: "Feature" as const,
       id,
@@ -458,6 +459,7 @@ export function buildGlobeLayers(input: {
         selected: id === input.selectedSceneId,
         hovered: id === input.hoveredSceneId,
         color,
+        isGeneral,
       },
     }];
   });

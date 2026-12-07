@@ -759,6 +759,13 @@ test("Tianditu 4-mode place-labels control switches off/cia/cva/cta in both 2D a
   fireEvent.click(view.getByTestId("map-tool-btn-layers"));
   const popover2d = within(view.getByTestId("map-layers-popover"));
   assert.equal(popover2d.queryByRole("checkbox") === null, true, "duplicate annotation checkboxes must be removed");
+  const radioGroup = popover2d.getByRole("radiogroup", { name: "地名注记" });
+  assert.ok(radioGroup.className.includes("!flex"));
+  assert.ok(radioGroup.className.includes("w-full"));
+  for (const mode of ["off", "image", "vector", "terrain"] as const) {
+    const pill = popover2d.getByTestId(`place-labels-option-${mode}`);
+    assert.ok(pill.className.includes("flex-1"), `place-labels pill ${mode} must flex evenly across full width`);
+  }
   assert.equal(popover2d.getByTestId("place-labels-option-image").getAttribute("aria-checked"), "true");
   const hasLeafletTile = (needle: string) =>
     [...view.container.querySelectorAll("img.leaflet-tile")].some((img) => img.getAttribute("src")?.includes(needle));
@@ -843,12 +850,27 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
   const sceneFill = globe.layers.get("globe-scene-fill");
   const sceneOutline = globe.layers.get("globe-scene-fill-outline");
+  const selectedFill = globe.layers.get("globe-selected-fill");
   const selectedOutline = globe.layers.get("globe-selected-fill-outline");
   const selectedHalo = globe.layers.get("globe-selected-halo");
   assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.deepEqual(sceneFill.paint["fill-opacity"], [
+    "case",
+    ["boolean", ["get", "isGeneral"], false],
+    ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
+    0,
+  ]);
+  assert.deepEqual(selectedFill.paint["fill-opacity"], [
+    "case",
+    ["boolean", ["get", "isGeneral"], false],
+    0.14,
+    0,
+  ]);
   assert.deepEqual(sceneOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
   assert.deepEqual(selectedOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
+  assert.equal(selectedOutline.paint["line-width"], 4.8);
   assert.equal(selectedHalo.paint["line-color"], "#ffffff");
+  assert.equal(selectedHalo.paint["line-width"], 9);
   const sceneFeatures = globe.sources.get("globe-scenes").data.features as Array<{ properties: Record<string, unknown> }>;
   const byId = new Map(sceneFeatures.map((f) => [f.properties.sceneId, f.properties]));
   assert.equal(byId.get("S1A_ASC")?.color, "#2563eb");
@@ -1227,6 +1249,7 @@ test("DesktopWorkbench and DesktopAgentWorkbench wire shared map display prefere
   assert.ok(agentMapStart >= 0, "DesktopAgentWorkbench must render WorkbenchMap");
   const agentMapBlock = agentSrc.slice(agentMapStart, agentMapStart + 5000);
   assert.ok(/\bglobeToggleEnabled\b/.test(agentMapBlock), "Agent WorkbenchMap must enable 3D globe toggle");
+  assert.ok(/stackPopoverTopClass="top-14"/.test(agentMapBlock), "Agent WorkbenchMap must offset stack popover below top toggle bar");
   assert.ok(/resizeSuspended=\{resizeSuspended \|\| isDraggingSeparator \|\| isDraggingDockSeparator\}/.test(agentMapBlock), "Agent WorkbenchMap must suspend resize while splitters drag");
   assert.ok(/globeMode=\{mapGlobeMode\}/.test(agentMapBlock));
   assert.ok(/terrainEnabled=\{mapTerrainEnabled\}/.test(agentMapBlock));

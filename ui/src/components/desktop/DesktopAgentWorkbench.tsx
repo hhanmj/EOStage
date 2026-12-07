@@ -4593,6 +4593,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   disableSceneHoverCard
                   verticalTopRightControls
                   topOverlayOffsetClass="top-3"
+                  stackPopoverTopClass="top-14"
                   fitScope="aoi-and-results"
                   lockViewportOnSceneChange={true}
                   popupTitleMode="display_name"

@@ -2775,6 +2775,8 @@ export interface WorkbenchMapProps {
   /** Controlled Tianditu place-label mode (falls back to internal state when omitted). */
   placeLabelMode?: PlaceLabelMode;
   onPlaceLabelModeChange?: (mode: PlaceLabelMode) => void;
+  /** Override top offset class for the declutter same-frame stack popover (e.g. top-14 to clear Agent top toggle bar). */
+  stackPopoverTopClass?: string;
   /** Suppresses framebuffer resizing while a splitter or sidebar is moving. */
   resizeSuspended?: boolean;
   /** Read-only extra layers synced one-way from Agent conversations, rendered with provenance tags. */
@@ -2860,6 +2862,7 @@ function WorkbenchMapComponent({
   onTerrainEnabledChange,
   placeLabelMode: placeLabelModeProp,
   onPlaceLabelModeChange,
+  stackPopoverTopClass = "top-2",
   resizeSuspended = false,
   extraFootprintLayers = [],
 }: WorkbenchMapProps) {
@@ -3449,12 +3452,26 @@ function WorkbenchMapComponent({
     if (!activeStackScenes) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setMapHoveredSceneId(null);
         setActiveStackScenes(null);
       }
     };
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as (Node & { closest?: (selector: string) => Element | null }) | null;
+      if (target && stackPopoverRef.current?.contains(target)) {
+        return;
+      }
+      if (typeof target?.closest === "function" && target.closest(".scene-footprint")) {
+        return;
+      }
+      setMapHoveredSceneId(null);
+      setActiveStackScenes(null);
+    };
     window.addEventListener("keydown", handleKeyDown);
+    document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
     };
   }, [activeStackScenes]);
 
@@ -5186,7 +5203,7 @@ function WorkbenchMapComponent({
           className={cn(
             "pointer-events-none absolute bottom-3 overflow-hidden z-[550] flex flex-col items-start gap-2",
             declutter
-              ? cn("left-14 top-2", declutterStackWidthClass)
+              ? cn("left-14", stackPopoverTopClass, declutterStackWidthClass)
               : chrome === "panel"
                 ? cn(
                     "left-3 w-[min(360px,calc(100%-4.75rem))]",
@@ -5799,7 +5816,7 @@ function WorkbenchMapComponent({
                   role="radiogroup"
                   aria-label={t("panels.map.placeLabels")}
                   className={cn(
-                    "eo-segmented-track grid w-full grid-cols-4 gap-0.5",
+                    "eo-segmented-track !flex w-full gap-0.5",
                     locked && "opacity-60",
                   )}
                 >
@@ -5826,7 +5843,7 @@ function WorkbenchMapComponent({
                           setPlaceLabelMode(mode);
                         }}
                         className={cn(
-                          "eo-segmented-pill !h-6 !px-1 text-[11px] disabled:cursor-default",
+                          "eo-segmented-pill flex-1 min-w-0 justify-center !h-6 !px-1 text-[11px] disabled:cursor-default",
                           active && "eo-segmented-pill-active",
                         )}
                       >

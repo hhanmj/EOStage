@@ -469,11 +469,15 @@ test("buildGlobeLayers attaches 2D-parity footprint colors for ascending, descen
   });
   const byId = new Map(layers.scenes.features.map((f) => [f.properties?.sceneId, f.properties]));
   assert.equal(byId.get("s1-asc")?.color, "#2563eb");
+  assert.equal(byId.get("s1-asc")?.isGeneral, false);
   assert.equal(byId.get("s1-asc")?.selected, true);
   assert.equal(byId.get("s1-desc")?.color, "#f97316");
+  assert.equal(byId.get("s1-desc")?.isGeneral, false);
   assert.equal(byId.get("s1-desc")?.hovered, true);
   assert.equal(byId.get("s2-opt")?.color, "#8b5cf6");
+  assert.equal(byId.get("s2-opt")?.isGeneral, false);
   assert.equal(byId.get("general-scene")?.color, "#22d3ee");
+  assert.equal(byId.get("general-scene")?.isGeneral, true);
   assert.equal(layers.selectedScenes.features.length, 1);
   assert.equal(layers.selectedScenes.features[0]?.properties?.color, "#2563eb");
 });

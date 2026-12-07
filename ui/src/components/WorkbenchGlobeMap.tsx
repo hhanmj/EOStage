@@ -663,7 +663,12 @@ function syncSceneCollection(
       source: sourceId,
       paint: {
         "fill-color": colorExpr as never,
-        "fill-opacity": ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08] as never,
+        "fill-opacity": [
+          "case",
+          ["boolean", ["get", "isGeneral"], false],
+          ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
+          0,
+        ] as never,
       },
     });
   }
@@ -689,8 +694,22 @@ function syncSceneCollection(
       source: sourceId,
       paint: {
         "line-color": colorExpr as never,
-        "line-width": ["case", ["boolean", ["get", "hovered"], false], 3.2, 2] as never,
-        "line-opacity": ["case", ["boolean", ["get", "hovered"], false], 0.95, 0.85] as never,
+        "line-width": [
+          "case",
+          ["boolean", ["get", "hovered"], false],
+          3.2,
+          ["boolean", ["get", "isGeneral"], false],
+          2.2,
+          1.8,
+        ] as never,
+        "line-opacity": [
+          "case",
+          ["boolean", ["get", "hovered"], false],
+          0.95,
+          ["boolean", ["get", "isGeneral"], false],
+          0.92,
+          0.82,
+        ] as never,
       },
     });
   }
@@ -713,7 +732,12 @@ function syncSelectedSceneCollection(
       source: sourceId,
       paint: {
         "fill-color": colorExpr as never,
-        "fill-opacity": 0.16,
+        "fill-opacity": [
+          "case",
+          ["boolean", ["get", "isGeneral"], false],
+          0.14,
+          0,
+        ] as never,
       },
     });
   }
@@ -725,7 +749,7 @@ function syncSelectedSceneCollection(
       source: sourceId,
       paint: {
         "line-color": "#ffffff",
-        "line-width": 8,
+        "line-width": 9,
         "line-opacity": 0.92,
       },
     });
@@ -738,7 +762,7 @@ function syncSelectedSceneCollection(
       source: sourceId,
       paint: {
         "line-color": colorExpr as never,
-        "line-width": 4.5,
+        "line-width": 4.8,
         "line-opacity": 1,
       },
     });

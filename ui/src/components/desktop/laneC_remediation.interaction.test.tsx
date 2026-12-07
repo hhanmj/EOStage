@@ -745,16 +745,18 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
     );
     assert.equal(rowBtns.length, 2);
 
-    // Click inside stack list AND fire mousedown outside -> must remain open
+    // Click inside stack list keeps it open; pointerdown outside closes it cleanly (modeless)
     fireEvent.click(rowBtns[0]!);
     assert.equal(selectedIds[0], "S1A-STACK-01");
     assert.ok(view.queryByRole("dialog", { name: "同幅影像清单" }), "clicking item inside 同幅影像清单 must keep it open");
-    fireEvent.mouseDown(document.body);
-    assert.ok(view.queryByRole("dialog", { name: "同幅影像清单" }), "outside mousedown must NOT close 同幅影像清单");
+    fireEvent.pointerDown(document.body);
+    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true, "outside pointerdown must close 同幅影像清单");
 
-    // Explicit Close button closes it
+    // Reopen and verify explicit Close button closes it
+    fireEvent.click(footprintPath!);
+    await view.findByRole("dialog", { name: "同幅影像清单" });
     fireEvent.click(view.getByRole("button", { name: "关闭" }));
-    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }), null);
+    assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
 
     // Reopen and verify Escape closes it
     fireEvent.click(footprintPath!);
@@ -1160,13 +1162,23 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     cleanup();
   }
 
-  // Case 2: declutter=true + topOverlayOffsetClass="top-14" + verticalTopRightControls=false -> top-24
+  // Case 2: declutter=true + topOverlayOffsetClass="top-14" + stackPopoverTopClass="top-14" (Agent offset)
   const declutterShiftedView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" />
+      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" stackPopoverTopClass="top-14" />
     </div>,
   );
   try {
+    const footprint = declutterShiftedView.container.querySelector("path.scene-footprint");
+    assert.ok(footprint !== null);
+    fireEvent.click(footprint!);
+    await declutterShiftedView.findByRole("dialog", { name: "同幅影像清单" });
+    const stackWrap = declutterShiftedView.getByTestId("map-stack-overlay-container");
+    assert.ok(stackWrap.className.includes("left-14"));
+    assert.ok(stackWrap.className.includes("top-14"));
+    fireEvent.pointerDown(document.body);
+    assert.equal(declutterShiftedView.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
+
     fireEvent.click(declutterShiftedView.getByTestId("map-tool-btn-layers"));
     const layersPopover = await declutterShiftedView.findByTestId("map-layers-popover");
     assert.ok(layersPopover.className.includes("left-14"));
