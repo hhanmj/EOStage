@@ -516,6 +516,7 @@ export const shell: Messages["shell"] = {
     routes: {
       agent: "Smart Search",
       workbench: "Map Workbench",
+      insar: "InSAR Cloud",
       downloads: "Downloads & Tasks",
       history: "All chats",
       plugins: "Plugins & Skills",
@@ -534,6 +535,7 @@ export const shell: Messages["shell"] = {
   nav: {
     main: "Main navigation",
     mapWorkbench: "Map workbench",
+    insar: "InSAR Cloud",
     downloads: "Downloads",
     plugins: "Plugins & Skills",
     settings: "Preferences",

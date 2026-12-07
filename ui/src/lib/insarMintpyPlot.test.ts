@@ -1,0 +1,92 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  PINNED_SERIES_COLORS,
+  buildMintpyTimeSeriesGeometry,
+  extractPairDatesFromFilename,
+  formatPixelSeriesTsv,
+  normalizeDateKey,
+} from "./insarMintpyPlot.ts";
+
+test("normalizeDateKey handles ISO and compact MintPy dates", () => {
+  assert.equal(normalizeDateKey("2026-09-25"), "20260925");
+  assert.equal(normalizeDateKey("20260925"), "20260925");
+  assert.equal(normalizeDateKey("2026-09-25T10:11:21Z"), "20260925");
+});
+
+test("buildMintpyTimeSeriesGeometry preserves right margin, weather risk flags, and unified pinned scale", () => {
+  const geo = buildMintpyTimeSeriesGeometry(
+    {
+      dates: ["20260913", "20260925", "20261007", "20261031"],
+      raw_mm: [0, 1.5, -5.2, -1.0],
+      corrected_mm: [0, -11.6, -14.8, -15.4],
+      fitted_mm: [-3.0, -7.8, -12.6, -17.4],
+      residual_mm: [3.0, -3.8, -2.2, 2.0],
+    },
+    520,
+    220,
+    {
+      flaggedDates: ["2026-09-25"],
+      pinnedSeries: [
+        {
+          id: "100:200",
+          label: "P1 (100, 200)",
+          color: PINNED_SERIES_COLORS[0],
+          row: 100,
+          col: 200,
+          dates: ["20260913", "20260925", "20261007", "20261031"],
+          correctedMm: [0, 8.2, 18.4, 24.0],
+        },
+      ],
+    }
+  );
+
+  assert.ok(geo !== null);
+  assert.ok(geo.plotBox.x1 <= geo.width - 28, "Right plot margin leaves room for terminal date tick");
+  assert.equal(geo.points[1].weatherRisk, true);
+  assert.equal(geo.points[0].weatherRisk, false);
+  assert.equal(geo.points[1].residualMm, -3.8);
+  assert.ok(geo.yMaxMm >= 24.0, "Y domain expands to encompass pinned comparison series");
+  assert.ok(geo.yMinMm <= -17.4);
+  assert.equal(geo.pinnedPolylines.length, 1);
+  assert.equal(geo.pinnedPolylines[0].points.length, 4);
+  assert.equal(geo.pinnedPolylines[0].points[3].x, geo.points[3].x);
+});
+
+test("formatPixelSeriesTsv formats full metadata header and weather flag column", () => {
+  const tsv = formatPixelSeriesTsv({
+    row: 245,
+    col: 663,
+    lat: 32.65789,
+    lon: 117.42143,
+    dates: ["20260913", "20260925"],
+    rawMm: [0, 1.5],
+    correctedMm: [0, -11.6],
+    fittedMm: [-3.0, -7.8],
+    flaggedDates: ["2026-09-25"],
+  });
+  const lines = tsv.split("\n");
+  assert.equal(lines.length, 4);
+  assert.ok(lines[0].includes("32.65789"));
+  assert.ok(lines[1].startsWith("date\traw_mm\tcorrected_mm"));
+  assert.ok(lines[2].endsWith("\tnormal"));
+  assert.ok(lines[3].endsWith("\thigh_rain_or_wind"));
+});
+
+test("extractPairDatesFromFilename parses HyP3 interferogram pair dates cleanly", () => {
+  const parsed = extractPairDatesFromFilename("S1_303048_IW2_20260913_20260925_VV_INT80_A36F.zip");
+  assert.deepEqual(parsed, {
+    refDate: "2026-09-13",
+    secDate: "2026-09-25",
+    temporalDays: 12,
+  });
+  const gamma = extractPairDatesFromFilename(
+    "S1AA_20250318T103610_20250517T103610_VVR060_INT40_G_weF_FB7D.zip"
+  );
+  assert.deepEqual(gamma, {
+    refDate: "2025-03-18",
+    secDate: "2025-05-17",
+    temporalDays: 60,
+  });
+  assert.equal(extractPairDatesFromFilename("S1A_IW_SLC_single_20260913.zip"), null);
+});

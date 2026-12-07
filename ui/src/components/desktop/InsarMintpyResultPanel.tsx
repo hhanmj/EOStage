@@ -1,0 +1,1490 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CloudRain,
+  Copy,
+  Crosshair,
+  Download,
+  MapPin,
+  Pin,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Table2,
+  X,
+} from "lucide-react";
+import { useI18n } from "@/i18n";
+import { cn } from "@/lib/utils";
+import { formatBytes } from "@/shell/api/rowProjection";
+import {
+  willShapefileExceedDbfLimit,
+  type InsarTransitWeatherReport,
+} from "@/shell/api/insarMintpy";
+import {
+  PINNED_SERIES_COLORS,
+  buildMintpyTimeSeriesGeometry,
+  formatPixelSeriesTsv,
+  MINTPY_PLOT_COLORS,
+  RDBU_R_LEGEND_GRADIENT,
+  type PinnedPixelSeriesInput,
+} from "@/lib/insarMintpyPlot";
+import { SpSelect } from "@/components/ui/SpSelect";
+import { emitTopToast } from "@/components/ui/TopCenterToast";
+
+export interface MintpyOverviewData {
+  preview_png_path?: string;
+  preview_png_data_url?: string;
+  map_overlay_png_path?: string;
+  map_overlay_png_data_url?: string;
+  map_overlay_bounds_latlon?: number[];
+  map_overlay_crs?: string | null;
+  map_overlay_shape?: [number, number] | number[];
+  map_overlay_alignment_mode?: string | null;
+  map_overlay_alignment_error_m?: {
+    rms_m: number;
+    max_m: number;
+    pixel_size_m: number;
+    control_point_count: number;
+    roundtrip_exact_count: number;
+  } | null;
+  provenance?: {
+    engine?: string;
+    engine_version?: string | null;
+    gdal_version?: string | null;
+    algorithm?: string;
+    deramp?: string | null;
+    troposphere?: string | null;
+    topographic_residual?: string | null;
+    active_velocity_file?: string | null;
+    timeseries_base_sha256?: string | null;
+  } | null;
+  shape?: [number, number] | number[];
+  unit?: string;
+  crs_epsg?: number | null;
+  utm_zone?: string | null;
+  bounds_latlon?: number[];
+  reference_y?: number | null;
+  reference_x?: number | null;
+  reference_lat?: number | null;
+  reference_lon?: number | null;
+  reference_date?: string | null;
+  dates?: string[];
+  bperp_m?: number[];
+  stats?: {
+    min_mm_yr?: number | null;
+    max_mm_yr?: number | null;
+    mean_mm_yr?: number | null;
+    p98_abs_mm_yr?: number | null;
+    valid_sampled_pixels?: number;
+  };
+}
+
+export interface MintpyPixelData {
+  status: "ok" | "out_of_bounds" | "masked_nodata" | string;
+  row?: number;
+  col?: number;
+  lat?: number;
+  lon?: number;
+  reference_date?: string | null;
+  reference_y?: number | null;
+  reference_x?: number | null;
+  reference_lat?: number | null;
+  reference_lon?: number | null;
+  compare_reference_applied?: boolean;
+  velocity_mm_yr?: number | null;
+  velocity_std_mm_yr?: number | null;
+  fitted_velocity_mm_yr?: number | null;
+  temporal_coherence?: number | null;
+  dem_height_m?: number | null;
+  fit_model?: "linear" | "linear_seasonal" | string;
+  fit_rms_mm?: number | null;
+  dates?: string[];
+  raw_mm?: number[];
+  corrected_mm?: number[];
+  fitted_mm?: number[];
+  residual_mm?: number[];
+}
+
+export interface MintpyCorrectionsSummary {
+  deramp?: string;
+  troposphere?: string;
+  topographic_residual?: boolean;
+  streaming_mode?: string;
+  rms_before_mean_mm?: number;
+  rms_after_mean_mm?: number;
+  valid_pixel_count?: number;
+  velocity_min_mm_yr?: number | null;
+  velocity_max_mm_yr?: number | null;
+  warnings?: string[];
+}
+
+export interface InsarMintpyResultPanelProps {
+  workspaceDir: string;
+  overview: MintpyOverviewData;
+  pixelData: MintpyPixelData | null;
+  correctionsReport: MintpyCorrectionsSummary | null;
+  weatherReport: InsarTransitWeatherReport | null;
+  queryingPixel: boolean;
+  applyingCorrections: boolean;
+  checkingWeather: boolean;
+  exportingFormat: string | null;
+  deramp: "no" | "linear" | "quadratic";
+  troposphere: "no" | "height_correlation";
+  topographicResidual: boolean;
+  tempCohThreshold: string;
+  referenceLalo: string;
+  referenceDate: string;
+  fitModel: "linear" | "linear_seasonal";
+  onChangeDeramp: (val: "no" | "linear" | "quadratic") => void;
+  onChangeTroposphere: (val: "no" | "height_correlation") => void;
+  onChangeTopographicResidual: (val: boolean) => void;
+  onChangeTempCohThreshold: (val: string) => void;
+  onChangeReferenceLalo: (val: string) => void;
+  onChangeReferenceDate: (val: string) => void;
+  onChangeFitModel: (val: "linear" | "linear_seasonal") => void;
+  onPickPixel: (row: number, col: number) => void;
+  onPickLatLon?: (lat: number, lon: number) => void;
+  onApplyCorrections: () => void;
+  onCheckWeather: () => void;
+  onExportFormat: (fmt: "geotiff" | "gpkg" | "shp" | "csv" | "qc_brief") => void;
+  lastExportInfo?: { format: string; output_path: string; size_bytes: number } | null;
+  onPushToMap?: () => void;
+}
+
+export function InsarMintpyResultPanel({
+  workspaceDir,
+  overview,
+  pixelData,
+  correctionsReport,
+  weatherReport,
+  queryingPixel,
+  applyingCorrections,
+  checkingWeather,
+  exportingFormat,
+  deramp,
+  troposphere,
+  topographicResidual,
+  tempCohThreshold,
+  referenceLalo,
+  referenceDate,
+  fitModel,
+  onChangeDeramp,
+  onChangeTroposphere,
+  onChangeTopographicResidual,
+  onChangeTempCohThreshold,
+  onChangeReferenceLalo,
+  onChangeReferenceDate,
+  onChangeFitModel,
+  onPickPixel,
+  onPickLatLon,
+  onApplyCorrections,
+  onCheckWeather,
+  onExportFormat,
+  lastExportInfo,
+  onPushToMap,
+}: InsarMintpyResultPanelProps) {
+  const { t } = useI18n();
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const dragOriginRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null);
+  const suppressClickRef = useRef(false);
+
+  const [clickedFrac, setClickedFrac] = useState<{ fx: number; fy: number } | null>(null);
+  const [hoverCoords, setHoverCoords] = useState<{ row: number; col: number } | null>(null);
+  const [zoom, setZoom] = useState<1 | 2 | 4>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [coordJumpText, setCoordJumpText] = useState("");
+  const [coordJumpError, setCoordJumpError] = useState<string | null>(null);
+  const [pinnedPoints, setPinnedPoints] = useState<PinnedPixelSeriesInput[]>([]);
+  const [hoveredEpochIdx, setHoveredEpochIdx] = useState<number | null>(null);
+  const [showDataTable, setShowDataTable] = useState(false);
+
+  const nRows = overview.shape?.[0] ?? 0;
+  const nCols = overview.shape?.[1] ?? 0;
+  const epochCount = overview.dates?.length ?? pixelData?.dates?.length ?? 0;
+  const p98Abs = overview.stats?.p98_abs_mm_yr ?? 20;
+  const shpDisabled = willShapefileExceedDbfLimit(epochCount);
+  const csvDisabled = !pixelData || pixelData.status !== "ok";
+  const validPixelCount = correctionsReport?.valid_pixel_count ?? overview.stats?.valid_sampled_pixels ?? null;
+
+  // Reset stale overlays/pins whenever workspace changes or derived corrections change
+  useEffect(() => {
+    setPinnedPoints([]);
+    setHoveredEpochIdx(null);
+  }, [workspaceDir, correctionsReport?.rms_after_mean_mm, correctionsReport?.troposphere, correctionsReport?.deramp]);
+
+  useEffect(() => {
+    setClickedFrac(null);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setHoverCoords(null);
+    setCoordJumpError(null);
+  }, [workspaceDir]);
+
+  const seriesGeo = useMemo(() => {
+    if (!pixelData || pixelData.status !== "ok" || !pixelData.dates || !pixelData.corrected_mm) {
+      return null;
+    }
+    return buildMintpyTimeSeriesGeometry(
+      {
+        dates: pixelData.dates,
+        raw_mm: pixelData.raw_mm ?? pixelData.corrected_mm,
+        corrected_mm: pixelData.corrected_mm,
+        fitted_mm: pixelData.fitted_mm ?? pixelData.corrected_mm,
+        residual_mm: pixelData.residual_mm,
+      },
+      520,
+      220,
+      {
+        flaggedDates: weatherReport?.flagged_dates,
+        pinnedSeries: pinnedPoints,
+      }
+    );
+  }, [pixelData, weatherReport?.flagged_dates, pinnedPoints]);
+
+  const activeCrosshairFrac = useMemo(() => {
+    if (pixelData?.status === "ok" && pixelData.row != null && pixelData.col != null && nRows > 0 && nCols > 0) {
+      return {
+        fx: Math.min(1, Math.max(0, (pixelData.col + 0.5) / nCols)),
+        fy: Math.min(1, Math.max(0, (pixelData.row + 0.5) / nRows)),
+      };
+    }
+    return clickedFrac;
+  }, [clickedFrac, nCols, nRows, pixelData]);
+
+  const referenceFrac = useMemo(() => {
+    if (
+      overview.reference_y != null &&
+      overview.reference_x != null &&
+      nRows > 0 &&
+      nCols > 0
+    ) {
+      return {
+        fx: Math.min(1, Math.max(0, (overview.reference_x + 0.5) / nCols)),
+        fy: Math.min(1, Math.max(0, (overview.reference_y + 0.5) / nRows)),
+      };
+    }
+    return null;
+  }, [nCols, nRows, overview.reference_x, overview.reference_y]);
+
+  const resolveCoordsFromPointer = (clientX: number, clientY: number) => {
+    const el = imgRef.current;
+    if (!el || nRows <= 0 || nCols <= 0) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const fx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const fy = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const row = Math.min(nRows - 1, Math.max(0, Math.floor(fy * nRows)));
+    const col = Math.min(nCols - 1, Math.max(0, Math.floor(fx * nCols)));
+    return { fx, fy, row, col };
+  };
+
+  const handleImageClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    const resolved = resolveCoordsFromPointer(e.clientX, e.clientY);
+    if (!resolved) return;
+    setClickedFrac({ fx: resolved.fx, fy: resolved.fy });
+    setCoordJumpError(null);
+    onPickPixel(resolved.row, resolved.col);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (zoom === 1 || e.button !== 0) return;
+    dragOriginRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+    suppressClickRef.current = false;
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const resolved = resolveCoordsFromPointer(e.clientX, e.clientY);
+    if (resolved) {
+      setHoverCoords({ row: resolved.row, col: resolved.col });
+    }
+    if (dragOriginRef.current && zoom > 1) {
+      const dx = e.clientX - dragOriginRef.current.x;
+      const dy = e.clientY - dragOriginRef.current.y;
+      if (Math.hypot(dx, dy) > 4) {
+        suppressClickRef.current = true;
+      }
+      setPan({ x: dragOriginRef.current.panX + dx, y: dragOriginRef.current.panY + dy });
+    }
+  };
+
+  const handlePointerUp = () => {
+    dragOriginRef.current = null;
+  };
+
+  const handleZoomChange = (nextZoom: 1 | 2 | 4) => {
+    setZoom(nextZoom);
+    if (nextZoom === 1) {
+      setPan({ x: 0, y: 0 });
+    }
+  };
+
+  const handleCoordJumpSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = coordJumpText.trim();
+    if (!cleaned) return;
+    const parts = cleaned.split(/[,\s/]+/).map((p) => Number.parseFloat(p));
+    if (parts.length < 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+      setCoordJumpError(t("panels.hyp3.inversionCoordJumpInvalid"));
+      return;
+    }
+    const [a, b] = parts;
+    const looksLikeLatLon =
+      cleaned.includes(".") || (Math.abs(a) <= 90 && Math.abs(b) <= 180 && (a < 0 || b < 0 || a < 100));
+    if (looksLikeLatLon && onPickLatLon && Math.abs(a) <= 90 && Math.abs(b) <= 180 && (nRows === 0 || a < 90)) {
+      if (a >= 0 && b >= 0 && Number.isInteger(a) && Number.isInteger(b) && a < nRows && b < nCols && !cleaned.includes(".")) {
+        setCoordJumpError(null);
+        onPickPixel(a, b);
+        return;
+      }
+      setCoordJumpError(null);
+      onPickLatLon(a, b);
+      return;
+    }
+    if (a >= 0 && b >= 0 && a < nRows && b < nCols) {
+      setCoordJumpError(null);
+      onPickPixel(Math.round(a), Math.round(b));
+      return;
+    }
+    if (onPickLatLon && Math.abs(a) <= 90 && Math.abs(b) <= 180) {
+      setCoordJumpError(null);
+      onPickLatLon(a, b);
+      return;
+    }
+    setCoordJumpError(t("panels.hyp3.inversionCoordJumpInvalid"));
+  };
+
+  const activePinId =
+    pixelData?.status === "ok" && pixelData.row != null && pixelData.col != null
+      ? `${pixelData.row}:${pixelData.col}`
+      : null;
+  const isAlreadyPinned = Boolean(activePinId && pinnedPoints.some((p) => p.id === activePinId));
+
+  const handlePinCurrentPixel = () => {
+    if (
+      !pixelData ||
+      pixelData.status !== "ok" ||
+      pixelData.row == null ||
+      pixelData.col == null ||
+      !pixelData.dates ||
+      !pixelData.corrected_mm
+    ) {
+      return;
+    }
+    const pinId = `${pixelData.row}:${pixelData.col}`;
+    if (pinnedPoints.some((p) => p.id === pinId)) {
+      setPinnedPoints((prev) => prev.filter((p) => p.id !== pinId));
+      return;
+    }
+    if (pinnedPoints.length >= PINNED_SERIES_COLORS.length) {
+      emitTopToast({
+        tone: "neutral",
+        text: t("panels.hyp3.inversionPinLimitNotice"),
+      });
+      return;
+    }
+    const usedColors = new Set(pinnedPoints.map((p) => p.color));
+    const nextColor =
+      PINNED_SERIES_COLORS.find((c) => !usedColors.has(c)) ??
+      PINNED_SERIES_COLORS[pinnedPoints.length % PINNED_SERIES_COLORS.length];
+    const indexTag = `P${pinnedPoints.length + 1}`;
+    setPinnedPoints((prev) => [
+      ...prev,
+      {
+        id: pinId,
+        label: `${indexTag} (${pixelData.row}, ${pixelData.col})`,
+        color: nextColor,
+        row: pixelData.row!,
+        col: pixelData.col!,
+        lat: pixelData.lat ?? null,
+        lon: pixelData.lon ?? null,
+        velocityMmYr: pixelData.velocity_mm_yr ?? null,
+        velocityStdMmYr: pixelData.velocity_std_mm_yr ?? null,
+        temporalCoherence: pixelData.temporal_coherence ?? null,
+        demHeightM: pixelData.dem_height_m ?? null,
+        dates: pixelData.dates!,
+        correctedMm: pixelData.corrected_mm!,
+      },
+    ]);
+  };
+
+  const handleCopyTsv = async () => {
+    if (
+      !pixelData ||
+      pixelData.status !== "ok" ||
+      pixelData.row == null ||
+      pixelData.col == null ||
+      !pixelData.dates ||
+      !pixelData.corrected_mm
+    ) {
+      return;
+    }
+    const tsv = formatPixelSeriesTsv({
+      row: pixelData.row,
+      col: pixelData.col,
+      lat: pixelData.lat,
+      lon: pixelData.lon,
+      dates: pixelData.dates,
+      rawMm: pixelData.raw_mm ?? pixelData.corrected_mm,
+      correctedMm: pixelData.corrected_mm,
+      fittedMm: pixelData.fitted_mm ?? pixelData.corrected_mm,
+      residualMm: pixelData.residual_mm,
+      flaggedDates: weatherReport?.flagged_dates,
+    });
+    try {
+      await navigator.clipboard?.writeText(tsv);
+      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionCopySeriesSuccess") });
+    } catch {
+      // Clipboard blocked in non-secure context
+    }
+  };
+
+  const handleCopyExportPath = async () => {
+    if (!lastExportInfo?.output_path) return;
+    try {
+      await navigator.clipboard?.writeText(lastExportInfo.output_path);
+      emitTopToast({ tone: "success", text: t("panels.hyp3.inversionCopyPathSuccess") });
+    } catch {
+      // Clipboard blocked in non-secure context
+    }
+  };
+
+  const activePoint =
+    seriesGeo && seriesGeo.points.length > 0
+      ? seriesGeo.points[
+          hoveredEpochIdx !== null && hoveredEpochIdx < seriesGeo.points.length
+            ? hoveredEpochIdx
+            : seriesGeo.points.length - 1
+        ]
+      : null;
+
+  const rmsImproved =
+    correctionsReport?.rms_before_mean_mm != null &&
+    correctionsReport?.rms_after_mean_mm != null &&
+    correctionsReport.rms_after_mean_mm <= correctionsReport.rms_before_mean_mm;
+
+  const flaggedSet = new Set(
+    (weatherReport?.flagged_dates ?? []).map((d) => d.replace(/[^0-9]/g, "").slice(0, 8))
+  );
+
+  return (
+    <section
+      data-testid="insar-mintpy-result-panel"
+      className="rounded-sp-md border border-sp-line bg-sp-surface p-3 space-y-3"
+    >
+      {/* Header Bar with CRS / Grid / Epochs Telemetry */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sp-line pb-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Crosshair className="h-4 w-4 text-sp-text-secondary shrink-0" strokeWidth={1.75} />
+          <h3 className="text-[14px] font-bold text-sp-text truncate">
+            {t("panels.hyp3.inversionResultTitle")}
+          </h3>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-sp-text-secondary tabular-nums">
+          {overview.crs_epsg && (
+            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
+              EPSG:{overview.crs_epsg}
+            </span>
+          )}
+          {nRows > 0 && nCols > 0 && (
+            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
+              {nCols}×{nRows}
+            </span>
+          )}
+          <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
+            {epochCount} epochs
+          </span>
+          {overview.reference_date && (
+            <span className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-1 font-mono">
+              Ref {overview.reference_date}
+            </span>
+          )}
+          {onPushToMap && (
+            <button
+              type="button"
+              data-testid="insar-push-to-map-btn"
+              onClick={onPushToMap}
+              className="dv-settings-btn-primary h-7 px-3 whitespace-nowrap"
+            >
+              <MapPin className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{t("panels.hyp3.pushToMapBtn")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Split Analytical Surface */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.08fr)]">
+        {/* Left: Spatial Velocity Field + Zoom/Pan + Coord Jump */}
+        <div className="space-y-3 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Zoom Segmented Control */}
+            <div className="flex items-center gap-2">
+              <div
+                role="tablist"
+                aria-label={t("panels.hyp3.inversionZoomLabel")}
+                className="dv-segmented-track"
+              >
+                {([1, 2, 4] as const).map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    role="tab"
+                    aria-selected={zoom === z}
+                    data-active={zoom === z}
+                    data-testid={`insar-velocity-zoom-${z}x`}
+                    onClick={() => handleZoomChange(z)}
+                    className="dv-segmented-pill whitespace-nowrap tabular-nums"
+                  >
+                    {z}×
+                  </button>
+                ))}
+              </div>
+              {zoom > 1 && (
+                <button
+                  type="button"
+                  data-testid="insar-velocity-zoom-reset-btn"
+                  onClick={() => handleZoomChange(1)}
+                  className="dv-settings-btn-secondary px-2"
+                  title={t("panels.hyp3.inversionZoomResetBtn")}
+                  aria-label={t("panels.hyp3.inversionZoomResetBtn")}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+            </div>
+
+            {/* Coordinate Jump Form */}
+            <form onSubmit={handleCoordJumpSubmit} className="flex items-center gap-1 min-w-0">
+              <input
+                type="text"
+                data-testid="insar-coord-jump-input"
+                value={coordJumpText}
+                onChange={(e) => setCoordJumpText(e.target.value)}
+                placeholder={t("panels.hyp3.inversionCoordJumpPlaceholder")}
+                aria-label={t("panels.hyp3.inversionCoordJumpPlaceholder")}
+                className="dv-settings-input h-8 w-40 px-2 font-mono text-[13px] tabular-nums"
+              />
+              <button
+                type="submit"
+                data-testid="insar-coord-jump-btn"
+                className="dv-settings-btn-secondary px-3"
+              >
+                {t("panels.hyp3.inversionCoordJumpBtn")}
+              </button>
+            </form>
+          </div>
+
+          {coordJumpError && (
+            <div role="alert" className="text-xs text-sp-danger-text">
+              {coordJumpError}
+            </div>
+          )}
+
+          {/* Velocity Viewport Container */}
+          <div
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerLeave={() => {
+              handlePointerUp();
+              setHoverCoords(null);
+            }}
+            className="relative overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface"
+          >
+            <div
+              className="relative origin-center transition-transform duration-150 ease-out"
+              style={{
+                transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+              }}
+            >
+              {overview.preview_png_data_url ? (
+                <img
+                  ref={imgRef}
+                  src={overview.preview_png_data_url}
+                  alt="MintPy LOS Velocity"
+                  data-testid="insar-velocity-preview-img"
+                  draggable={false}
+                  onClick={handleImageClick}
+                  className={cn(
+                    "w-full h-auto block select-none",
+                    zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-crosshair"
+                  )}
+                />
+              ) : (
+                <div className="p-6 text-center text-xs text-sp-text-muted">
+                  {overview.preview_png_path || "Velocity PNG"}
+                </div>
+              )}
+
+              {/* MintPy Reference Point Star Marker */}
+              {referenceFrac && overview.preview_png_data_url && (
+                <div
+                  data-testid="insar-velocity-ref-marker"
+                  title={
+                    overview.reference_lat != null && overview.reference_lon != null
+                      ? `Ref ★ (${overview.reference_lat.toFixed(4)}, ${overview.reference_lon.toFixed(4)})`
+                      : "Ref ★"
+                  }
+                  style={{
+                    left: `${(referenceFrac.fx * 100).toFixed(2)}%`,
+                    top: `${(referenceFrac.fy * 100).toFixed(2)}%`,
+                  }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                    <polygon
+                      points="8,1 10.1,5.6 15,6.2 11.4,9.6 12.3,14.5 8,12 3.7,14.5 4.6,9.6 1,6.2 5.9,5.6"
+                      fill={MINTPY_PLOT_COLORS.referenceStar}
+                      stroke={MINTPY_PLOT_COLORS.referenceStarStroke}
+                      strokeWidth="1.2"
+                    />
+                  </svg>
+                </div>
+              )}
+
+              {/* Pinned Comparison Pixel Markers */}
+              {overview.preview_png_data_url &&
+                nRows > 0 &&
+                nCols > 0 &&
+                pinnedPoints.map((pin) => {
+                  const pFx = Math.min(1, Math.max(0, (pin.col + 0.5) / nCols));
+                  const pFy = Math.min(1, Math.max(0, (pin.row + 0.5) / nRows));
+                  return (
+                    <div
+                      key={pin.id}
+                      aria-hidden="true"
+                      style={{
+                        left: `${(pFx * 100).toFixed(2)}%`,
+                        top: `${(pFy * 100).toFixed(2)}%`,
+                        backgroundColor: pin.color,
+                      }}
+                      className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-3 w-3 rounded-full border-2 border-sp-surface shadow-card"
+                    />
+                  );
+                })}
+
+              {/* Active Picked Pixel Crosshair */}
+              {activeCrosshairFrac && overview.preview_png_data_url && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    left: `${(activeCrosshairFrac.fx * 100).toFixed(2)}%`,
+                    top: `${(activeCrosshairFrac.fy * 100).toFixed(2)}%`,
+                  }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-3 w-3 rounded-full border-2 border-sp-text bg-sp-surface shadow-card"
+                />
+              )}
+            </div>
+
+            {/* Live Hover Coordinate HUD */}
+            {hoverCoords && (
+              <div className="pointer-events-none absolute bottom-2 left-2 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1 font-mono text-xs text-sp-text tabular-nums">
+                r {hoverCoords.row}, c {hoverCoords.col}
+              </div>
+            )}
+          </div>
+
+          {/* RdBu_r Legend + Sign Convention + Spatial Stats */}
+          <div className="space-y-2">
+            <div className="space-y-1">
+              <div
+                className="h-2 w-full rounded-sp-sm border border-sp-line"
+                style={{ background: RDBU_R_LEGEND_GRADIENT }}
+              />
+              <div className="flex items-center justify-between gap-2 text-xs text-sp-text-muted tabular-nums font-mono whitespace-nowrap">
+                <span>-{p98Abs.toFixed(1)} mm/yr</span>
+                <span>0</span>
+                <span>+{p98Abs.toFixed(1)} mm/yr</span>
+              </div>
+              <div className="text-xs text-sp-text-muted leading-snug">
+                {t("panels.hyp3.inversionLosSignNote")}
+              </div>
+            </div>
+
+            {overview.stats && (
+              <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
+                  <div className="text-sp-text-muted">Min LOS</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {overview.stats.min_mm_yr != null
+                      ? `${overview.stats.min_mm_yr.toFixed(2)}`
+                      : "--"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
+                  <div className="text-sp-text-muted">Mean LOS</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {overview.stats.mean_mm_yr != null
+                      ? `${overview.stats.mean_mm_yr.toFixed(2)}`
+                      : "--"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
+                  <div className="text-sp-text-muted">Max LOS</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {overview.stats.max_mm_yr != null
+                      ? `${overview.stats.max_mm_yr.toFixed(2)}`
+                      : "--"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-2">
+                  <div className="text-sp-text-muted">{t("panels.hyp3.inversionValidPixelsLabel")}</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {validPixelCount != null ? validPixelCount.toLocaleString() : "--"}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Single-Pixel & Multi-Point Time-Series Inspector */}
+        <div
+          data-testid="insar-pixel-timeseries-card"
+          className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-3 min-w-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[13px] font-bold text-sp-text">
+              {t("panels.hyp3.inversionPixelTitle")}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="tablist"
+                aria-label={t("panels.hyp3.inversionPixelTitle")}
+                className="dv-segmented-track"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={fitModel === "linear"}
+                  data-active={fitModel === "linear"}
+                  data-testid="insar-fit-linear-btn"
+                  onClick={() => onChangeFitModel("linear")}
+                  className="dv-segmented-pill whitespace-nowrap"
+                >
+                  {t("panels.hyp3.inversionFitLinear")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={fitModel === "linear_seasonal"}
+                  data-active={fitModel === "linear_seasonal"}
+                  data-testid="insar-fit-seasonal-btn"
+                  onClick={() => onChangeFitModel("linear_seasonal")}
+                  className="dv-segmented-pill whitespace-nowrap"
+                >
+                  {t("panels.hyp3.inversionFitSeasonal")}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                data-testid="insar-pin-pixel-btn"
+                disabled={csvDisabled}
+                onClick={handlePinCurrentPixel}
+                title={t("panels.hyp3.inversionPinPixelBtn")}
+                className={cn(
+                  "dv-settings-btn-secondary px-2 disabled:opacity-45",
+                  isAlreadyPinned && "border-sp-accent text-sp-accent"
+                )}
+              >
+                <Pin className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>
+                  {isAlreadyPinned
+                    ? t("panels.hyp3.inversionUnpinPixelBtn")
+                    : t("panels.hyp3.inversionPinPixelBtn")}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="insar-copy-ts-btn"
+                disabled={csvDisabled}
+                onClick={() => void handleCopyTsv()}
+                title={t("panels.hyp3.inversionCopySeriesBtn")}
+                aria-label={t("panels.hyp3.inversionCopySeriesBtn")}
+                className="dv-settings-btn-secondary px-2 disabled:opacity-45"
+              >
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+
+              <button
+                type="button"
+                data-testid="insar-toggle-ts-table-btn"
+                disabled={csvDisabled}
+                aria-expanded={showDataTable}
+                onClick={() => setShowDataTable((prev) => !prev)}
+                title={t("panels.hyp3.inversionToggleDataTableBtn")}
+                aria-label={t("panels.hyp3.inversionToggleDataTableBtn")}
+                className={cn(
+                  "dv-settings-btn-secondary px-2 disabled:opacity-45",
+                  showDataTable && "bg-sp-selected"
+                )}
+              >
+                <Table2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          {queryingPixel && (
+            <div className="flex items-center gap-2 text-xs text-sp-text-secondary">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              <span>{t("panels.hyp3.inversionQueryingPixel")}</span>
+            </div>
+          )}
+
+          {!pixelData && !queryingPixel && (
+            <div className="py-10 text-center text-xs text-sp-text-muted">
+              {t("panels.hyp3.inversionPixelSelectPrompt")}
+            </div>
+          )}
+
+          {pixelData && pixelData.status === "out_of_bounds" && (
+            <div
+              data-testid="insar-pixel-oob-alert"
+              className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+            >
+              {t("panels.hyp3.inversionPixelOobNotice")}
+            </div>
+          )}
+
+          {pixelData && pixelData.status === "masked_nodata" && (
+            <div
+              data-testid="insar-pixel-masked-alert"
+              className="rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+            >
+              {t("panels.hyp3.inversionPixelMaskedNotice")}
+            </div>
+          )}
+
+          {pixelData && pixelData.status === "ok" && seriesGeo && (
+            <div className="space-y-3">
+              {/* 4-Metric KPI Strip */}
+              <div className="grid grid-cols-2 gap-2 text-xs tabular-nums">
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
+                  <div className="text-sp-text-muted">row / col</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {pixelData.row}, {pixelData.col}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
+                  <div className="text-sp-text-muted">LOS Velocity</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {pixelData.velocity_mm_yr != null
+                      ? `${pixelData.velocity_mm_yr.toFixed(2)}${
+                          pixelData.velocity_std_mm_yr != null
+                            ? ` ± ${pixelData.velocity_std_mm_yr.toFixed(1)}`
+                            : ""
+                        } mm/yr`
+                      : "--"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
+                  <div className="text-sp-text-muted">Temp. Coh</div>
+                  <div
+                    className={cn(
+                      "font-mono font-semibold",
+                      (pixelData.temporal_coherence ?? 0) >= 0.7
+                        ? "text-sp-success-text"
+                        : "text-sp-warning-text"
+                    )}
+                  >
+                    {pixelData.temporal_coherence != null
+                      ? pixelData.temporal_coherence.toFixed(3)
+                      : "--"}
+                  </div>
+                </div>
+                <div className="rounded-sp-sm border border-sp-line bg-sp-card px-2 py-2">
+                  <div className="text-sp-text-muted">Fit RMS</div>
+                  <div className="font-mono font-semibold text-sp-text">
+                    {pixelData.fit_rms_mm != null
+                      ? `${pixelData.fit_rms_mm.toFixed(2)} mm`
+                      : "--"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Inline Legend + Pinned Comparison Chips */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sp-text-secondary">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="inline-block h-1 w-3 rounded-full"
+                      style={{ backgroundColor: MINTPY_PLOT_COLORS.correctedStroke }}
+                    />
+                    <span>{t("panels.hyp3.inversionLegendCorrected")}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="inline-block h-1 w-3 rounded-full"
+                      style={{ backgroundColor: MINTPY_PLOT_COLORS.rawStroke }}
+                    />
+                    <span>{t("panels.hyp3.inversionLegendRaw")}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="inline-block h-1 w-3 rounded-full"
+                      style={{ backgroundColor: MINTPY_PLOT_COLORS.fittedStroke }}
+                    />
+                    <span>{t("panels.hyp3.inversionLegendFitted")}</span>
+                  </span>
+                </div>
+
+                {pinnedPoints.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {pinnedPoints.map((pin, idx) => (
+                      <span
+                        key={pin.id}
+                        data-testid={`insar-pinned-chip-${idx + 1}`}
+                        className="inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-card px-2 py-1 font-mono text-xs text-sp-text"
+                      >
+                        <span
+                          className="inline-block h-2 w-2 rounded-full"
+                          style={{ backgroundColor: pin.color }}
+                        />
+                        <span>{pin.label}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPinnedPoints((prev) => prev.filter((p) => p.id !== pin.id))
+                          }
+                          aria-label={pin.label}
+                          className="text-sp-text-muted hover:text-sp-danger-text cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Time-Series SVG Chart with Hover Crosshair & Weather Risk Highlight */}
+              <svg
+                data-testid="insar-pixel-timeseries-svg"
+                viewBox={`0 0 ${seriesGeo.width} ${seriesGeo.height}`}
+                onMouseLeave={() => setHoveredEpochIdx(null)}
+                className="w-full h-auto rounded-sp-sm border border-sp-line bg-sp-card"
+              >
+                <text
+                  x={seriesGeo.plotBox.x0 - 6}
+                  y={12}
+                  textAnchor="end"
+                  fontSize={10}
+                  fill={MINTPY_PLOT_COLORS.axis}
+                >
+                  mm
+                </text>
+
+                {/* Weather Risk Epoch Bands */}
+                {seriesGeo.points.map((pt) =>
+                  pt.weatherRisk ? (
+                    <rect
+                      key={`risk-${pt.date}`}
+                      x={pt.x - 10}
+                      y={seriesGeo.plotBox.y0}
+                      width={20}
+                      height={seriesGeo.plotBox.y1 - seriesGeo.plotBox.y0}
+                      fill={MINTPY_PLOT_COLORS.weatherRiskBand}
+                    />
+                  ) : null
+                )}
+
+                {seriesGeo.yTicks.map((tick, idx) => (
+                  <g key={idx}>
+                    <line
+                      x1={seriesGeo.plotBox.x0}
+                      y1={tick.y}
+                      x2={seriesGeo.plotBox.x1}
+                      y2={tick.y}
+                      stroke={MINTPY_PLOT_COLORS.grid}
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={seriesGeo.plotBox.x0 - 8}
+                      y={tick.y + 3}
+                      textAnchor="end"
+                      fontSize={10}
+                      fill={MINTPY_PLOT_COLORS.axis}
+                    >
+                      {tick.label}
+                    </text>
+                  </g>
+                ))}
+
+                {seriesGeo.yZeroY !== null && (
+                  <line
+                    x1={seriesGeo.plotBox.x0}
+                    y1={seriesGeo.yZeroY}
+                    x2={seriesGeo.plotBox.x1}
+                    y2={seriesGeo.yZeroY}
+                    stroke={MINTPY_PLOT_COLORS.zeroLine}
+                    strokeDasharray="3 3"
+                    strokeWidth={1}
+                  />
+                )}
+
+                {/* Hover Vertical Crosshair Line */}
+                {hoveredEpochIdx !== null && seriesGeo.points[hoveredEpochIdx] && (
+                  <line
+                    x1={seriesGeo.points[hoveredEpochIdx].x}
+                    y1={seriesGeo.plotBox.y0}
+                    x2={seriesGeo.points[hoveredEpochIdx].x}
+                    y2={seriesGeo.plotBox.y1}
+                    stroke={MINTPY_PLOT_COLORS.hoverLine}
+                    strokeDasharray="2 2"
+                    strokeWidth={1}
+                  />
+                )}
+
+                {/* Pinned Comparison Polylines */}
+                {seriesGeo.pinnedPolylines.map((pin) => (
+                  <g key={pin.id}>
+                    <polyline
+                      fill="none"
+                      stroke={pin.color}
+                      strokeWidth={1.6}
+                      points={pin.polyline}
+                    />
+                    {pin.points.map((pt) => (
+                      <circle
+                        key={`${pin.id}-${pt.date}`}
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={2.5}
+                        fill={pin.color}
+                        stroke={MINTPY_PLOT_COLORS.crosshairRing}
+                        strokeWidth={0.8}
+                      />
+                    ))}
+                  </g>
+                ))}
+
+                <polyline
+                  fill="none"
+                  stroke={MINTPY_PLOT_COLORS.rawStroke}
+                  strokeWidth={1.2}
+                  strokeDasharray="4 3"
+                  points={seriesGeo.rawPolyline}
+                />
+                <polyline
+                  fill="none"
+                  stroke={MINTPY_PLOT_COLORS.fittedStroke}
+                  strokeWidth={1.5}
+                  points={seriesGeo.fittedPolyline}
+                />
+                <polyline
+                  fill="none"
+                  stroke={MINTPY_PLOT_COLORS.correctedStroke}
+                  strokeWidth={2}
+                  points={seriesGeo.correctedPolyline}
+                />
+
+                {seriesGeo.points.map((pt, idx) => {
+                  const isHovered = hoveredEpochIdx === idx;
+                  const sliceWidth =
+                    seriesGeo.points.length <= 1
+                      ? seriesGeo.plotBox.x1 - seriesGeo.plotBox.x0
+                      : (seriesGeo.plotBox.x1 - seriesGeo.plotBox.x0) /
+                        Math.max(1, seriesGeo.points.length - 1);
+                  return (
+                    <g key={pt.date}>
+                      <circle
+                        cx={pt.x}
+                        cy={pt.yCorrected}
+                        r={isHovered ? 5 : 3.5}
+                        fill={
+                          pt.weatherRisk
+                            ? MINTPY_PLOT_COLORS.weatherRiskStroke
+                            : MINTPY_PLOT_COLORS.correctedFill
+                        }
+                        stroke={MINTPY_PLOT_COLORS.crosshairRing}
+                        strokeWidth={isHovered ? 1.5 : 1}
+                      />
+                      {(seriesGeo.points.length <= 8 ||
+                        idx === 0 ||
+                        idx === seriesGeo.points.length - 1 ||
+                        idx % Math.ceil(seriesGeo.points.length / 5) === 0) && (
+                        <text
+                          x={pt.x}
+                          y={seriesGeo.height - 10}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fill={MINTPY_PLOT_COLORS.axis}
+                        >
+                          {pt.label}
+                        </text>
+                      )}
+                      <rect
+                        x={Math.max(seriesGeo.plotBox.x0, pt.x - sliceWidth * 0.5)}
+                        y={seriesGeo.plotBox.y0}
+                        width={sliceWidth}
+                        height={seriesGeo.plotBox.y1 - seriesGeo.plotBox.y0}
+                        fill="transparent"
+                        className="cursor-crosshair"
+                        onMouseEnter={() => setHoveredEpochIdx(idx)}
+                      />
+                    </g>
+                  );
+                })}
+              </svg>
+
+              {/* Live Epoch Readout Strip */}
+              {activePoint && (
+                <div
+                  data-testid="insar-epoch-readout-bar"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 text-xs tabular-nums"
+                >
+                  <div className="flex flex-wrap items-center gap-2 font-mono">
+                    <span className="font-bold text-sp-text">{activePoint.date}</span>
+                    <span className="text-sp-text-secondary">
+                      {t("panels.hyp3.inversionLegendCorrected")}: {activePoint.correctedMm.toFixed(2)} mm
+                    </span>
+                    <span className="text-sp-text-muted">
+                      {t("panels.hyp3.inversionLegendRaw")}: {activePoint.rawMm.toFixed(2)} mm
+                    </span>
+                    <span className="text-sp-text-muted">
+                      res {activePoint.residualMm.toFixed(2)} mm
+                    </span>
+                  </div>
+                  {activePoint.weatherRisk && (
+                    <span className="rounded-sp-sm bg-sp-warning-bg px-2 py-1 font-semibold text-sp-warning-text">
+                      {t("panels.hyp3.inversionWeatherRiskTag")}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Coordinates & DEM Footer */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-sp-text-muted tabular-nums">
+                <span>
+                  Lat {pixelData.lat?.toFixed(5)} · Lon {pixelData.lon?.toFixed(5)}
+                  {pixelData.dem_height_m != null ? ` · DEM ${pixelData.dem_height_m} m` : ""}
+                </span>
+                <span>
+                  Ref Date: {pixelData.reference_date || "--"} · mm
+                </span>
+              </div>
+
+              {/* Collapsible Epoch Data Table */}
+              {showDataTable && (
+                <div
+                  data-testid="insar-pixel-data-table"
+                  className="max-h-40 overflow-y-auto rounded-sp-sm border border-sp-line bg-sp-card"
+                >
+                  <table className="w-full text-left font-mono text-xs tabular-nums">
+                    <thead className="border-b border-sp-line bg-sp-surface text-sp-text-secondary">
+                      <tr>
+                        <th className="px-3 py-2">Date</th>
+                        <th className="px-3 py-2 text-right">Raw</th>
+                        <th className="px-3 py-2 text-right">Corr</th>
+                        <th className="px-3 py-2 text-right">Fit</th>
+                        <th className="px-3 py-2 text-right">Res</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-sp-line">
+                      {seriesGeo.points.map((pt) => (
+                        <tr key={pt.date} className="hover:bg-sp-hover">
+                          <td className="px-3 py-1 text-sp-text">{pt.date}</td>
+                          <td className="px-3 py-1 text-right text-sp-text-muted">
+                            {pt.rawMm.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-1 text-right font-semibold text-sp-text">
+                            {pt.correctedMm.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-1 text-right text-sp-text-muted">
+                            {pt.fittedMm.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-1 text-right text-sp-text-secondary">
+                            {pt.residualMm.toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Reversible Post-Processing Bar + Transit Weather */}
+      <div className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 text-sp-text-secondary" strokeWidth={1.75} />
+            <span className="text-[13px] font-bold text-sp-text">
+              {t("panels.hyp3.inversionCorrectionsTitle")}
+            </span>
+          </div>
+          {correctionsReport && (
+            <span
+              data-testid="insar-rms-summary-badge"
+              className={cn(
+                "rounded-sp-sm border border-sp-line px-2 py-1 text-xs font-mono font-semibold tabular-nums",
+                rmsImproved
+                  ? "bg-sp-success-bg text-sp-success-text"
+                  : "bg-sp-card text-sp-text"
+              )}
+            >
+              RMS: {(correctionsReport.rms_before_mean_mm ?? 0).toFixed(2)} →{" "}
+              {(correctionsReport.rms_after_mean_mm ?? 0).toFixed(2)} mm
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="space-y-1">
+            <label className="block text-[13px] text-sp-text-secondary">
+              {t("panels.hyp3.inversionDerampLabel")}
+            </label>
+            <SpSelect
+              data-testid="insar-deramp-select"
+              value={deramp}
+              onChange={(v) => onChangeDeramp(v as "no" | "linear" | "quadratic")}
+              options={[
+                { value: "linear", label: "linear" },
+                { value: "no", label: "no" },
+                { value: "quadratic", label: "quadratic" },
+              ]}
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[13px] text-sp-text-secondary">
+              {t("panels.hyp3.inversionTropoLabel")}
+            </label>
+            <SpSelect
+              data-testid="insar-tropo-select"
+              value={troposphere}
+              onChange={(v) => onChangeTroposphere(v as "no" | "height_correlation")}
+              options={[
+                { value: "no", label: t("panels.hyp3.inversionTropoNo") },
+                { value: "height_correlation", label: t("panels.hyp3.inversionTropoHeight") },
+              ]}
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label
+              htmlFor="insar-temp-coh-input"
+              className="block text-[13px] text-sp-text-secondary"
+            >
+              {t("panels.hyp3.inversionTempCohLabel")}
+            </label>
+            <input
+              id="insar-temp-coh-input"
+              data-testid="insar-temp-coh-input"
+              type="text"
+              value={tempCohThreshold}
+              onChange={(e) => onChangeTempCohThreshold(e.target.value)}
+              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label
+              htmlFor="insar-corr-ref-lalo-input"
+              className="block text-[13px] text-sp-text-secondary"
+            >
+              {t("panels.hyp3.inversionRefLaloLabel")}
+            </label>
+            <input
+              id="insar-corr-ref-lalo-input"
+              type="text"
+              value={referenceLalo}
+              onChange={(e) => onChangeReferenceLalo(e.target.value)}
+              placeholder="auto"
+              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label
+              htmlFor="insar-corr-ref-date-input"
+              className="block text-[13px] text-sp-text-secondary whitespace-nowrap truncate"
+            >
+              {t("panels.hyp3.inversionRefDateLabel")}
+            </label>
+            <input
+              id="insar-corr-ref-date-input"
+              type="text"
+              value={referenceDate}
+              onChange={(e) => onChangeReferenceDate(e.target.value)}
+              placeholder="YYYYMMDD / auto"
+              className="dv-settings-input h-8 w-full px-3 text-[13px] tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <label className="inline-flex items-center gap-2 text-[13px] text-sp-text-secondary cursor-pointer">
+            <input
+              type="checkbox"
+              checked={topographicResidual}
+              onChange={(e) => onChangeTopographicResidual(e.target.checked)}
+            />
+            <span>{t("panels.hyp3.inversionTopoResidualLabel")}</span>
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="insar-check-weather-btn"
+              disabled={checkingWeather || epochCount === 0}
+              onClick={onCheckWeather}
+              className="dv-settings-btn-secondary text-[13px] disabled:opacity-45"
+            >
+              <CloudRain className="h-4 w-4" strokeWidth={1.75} />
+              <span>
+                {checkingWeather
+                  ? t("panels.hyp3.inversionCheckingWeatherBtn")
+                  : t("panels.hyp3.inversionCheckWeatherBtn")}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="insar-apply-corrections-btn"
+              disabled={applyingCorrections}
+              onClick={onApplyCorrections}
+              className="dv-settings-btn-primary text-[13px] disabled:opacity-45"
+            >
+              <RefreshCw
+                className={cn("h-4 w-4", applyingCorrections && "animate-spin")}
+                strokeWidth={1.75}
+              />
+              <span>
+                {applyingCorrections
+                  ? t("panels.hyp3.inversionApplyingCorrectionsBtn")
+                  : t("panels.hyp3.inversionApplyCorrectionsBtn")}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {correctionsReport?.warnings && correctionsReport.warnings.length > 0 && (
+          <div
+            data-testid="insar-corrections-warning-banner"
+            className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-warning-bg px-3 py-2 text-xs text-sp-warning-text"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <div className="space-y-1">
+              {correctionsReport.warnings.map((w, idx) => (
+                <div key={idx}>{w}</div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {weatherReport && (
+          <div
+            data-testid="insar-weather-report-card"
+            className="rounded-sp-sm border border-sp-line bg-sp-card px-3 py-2 text-xs space-y-2"
+          >
+            <div className="font-semibold text-sp-text">{weatherReport.summary_note}</div>
+            <div className="flex flex-wrap gap-2 text-sp-text-secondary tabular-nums">
+              {weatherReport.samples.slice(0, 12).map((s) => {
+                const dateDigits = s.date.replace(/[^0-9]/g, "").slice(0, 8);
+                const isRisk =
+                  flaggedSet.has(dateDigits) ||
+                  (s.atmospheric_risk && s.atmospheric_risk !== "clear_or_low_risk");
+                return (
+                  <span
+                    key={s.date}
+                    className={cn(
+                      "rounded-sp-sm border border-sp-line px-2 py-1 font-mono",
+                      isRisk
+                        ? "bg-sp-warning-bg text-sp-warning-text font-semibold"
+                        : "bg-sp-surface text-sp-text-secondary"
+                    )}
+                  >
+                    {s.date}: {s.precipitation_mm ?? 0} mm / {s.wind_speed_max_kmh ?? 0} km/h
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Exports Bar */}
+      <div className="rounded-sp-sm border border-sp-line bg-sp-surface p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[13px] font-bold text-sp-text">
+            {t("panels.hyp3.inversionExportTitleBar")}
+          </span>
+          {lastExportInfo && (
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                data-testid="insar-last-export-badge"
+                title={lastExportInfo.output_path}
+                className="inline-flex items-center gap-1 text-xs text-sp-success-text font-mono truncate max-w-[420px]"
+              >
+                <Check className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {t("panels.hyp3.inversionExportSuccess", {
+                    format: lastExportInfo.format,
+                    path: lastExportInfo.output_path,
+                    size: formatBytes(lastExportInfo.size_bytes),
+                  })}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyExportPath()}
+                title={t("panels.hyp3.inversionCopyPathBtn")}
+                aria-label={t("panels.hyp3.inversionCopyPathBtn")}
+                className="dv-settings-btn-secondary px-2"
+              >
+                <Copy className="h-3 w-3" strokeWidth={1.75} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {(["gpkg", "geotiff", "shp", "csv", "qc_brief"] as const).map((fmt) => {
+            const disabled =
+              Boolean(exportingFormat) ||
+              (fmt === "shp" && shpDisabled) ||
+              (fmt === "csv" && csvDisabled);
+            const labelMap = {
+              gpkg: "GeoPackage (.gpkg)",
+              geotiff: "GeoTIFF (.tif)",
+              shp: "Shapefile (.shp)",
+              csv: "Pixel CSV (.csv)",
+              qc_brief: "QC Brief (.md)",
+            };
+            return (
+              <button
+                key={fmt}
+                type="button"
+                data-testid={`insar-export-${fmt}-btn`}
+                disabled={disabled}
+                onClick={() => onExportFormat(fmt)}
+                className="dv-settings-btn-secondary text-[13px] disabled:opacity-45"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{labelMap[fmt]}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {(csvDisabled || shpDisabled) && (
+          <div className="text-xs text-sp-text-muted space-y-1">
+            {csvDisabled && <div>· {t("panels.hyp3.inversionExportCsvDisabledHint")}</div>}
+            {shpDisabled && <div>· {t("panels.hyp3.inversionExportShpLimitHint")}</div>}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

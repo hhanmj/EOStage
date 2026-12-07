@@ -22,7 +22,8 @@ use crate::hyp3::{
     load_store_unlocked, now_rfc3339, open_dir_with_os, parse_hyp3_metadata_txt,
     read_bounded_zip_entry, safe_enclosed_zip_relpath, sanitize_reference_lalo, sha256_hex8,
     shell_err, strip_single_root_component, validate_output_dir, write_atomic_json,
-    write_text_file_checked, Hyp3OpenDirResult, ParsedHyp3TxtMetadata, HYP3_JOBS_FILENAME,
+    write_text_file_checked, Hyp3MintpyTropoMethod, Hyp3MintpyUnwrapErrorMethod, Hyp3OpenDirResult,
+    ParsedHyp3TxtMetadata, HYP3_JOBS_FILENAME,
 };
 use crate::insar_mintpy::{probe_workspace, InsarProbeRequest};
 
@@ -805,9 +806,30 @@ impl IfgManifestRuntimeState {
             .as_deref()
             .and_then(sanitize_reference_lalo);
 
+        let tropo_method = req.tropo_method.unwrap_or(if req.use_gacos {
+            Hyp3MintpyTropoMethod::Gacos
+        } else {
+            Hyp3MintpyTropoMethod::Pyaps
+        });
+        let requested_unwrap = req.unwrap_error_method.unwrap_or_default();
+        let unwrap_method = if matches!(
+            requested_unwrap,
+            Hyp3MintpyUnwrapErrorMethod::Bridging
+                | Hyp3MintpyUnwrapErrorMethod::BridgingPhaseClosure
+        ) && !has_conncomp_all
+        {
+            warnings.push(
+                "请求的 bridging 解缠误差校正缺少完整 connected-components 栅格，已自动降级为 no。"
+                    .to_owned(),
+            );
+            Hyp3MintpyUnwrapErrorMethod::No
+        } else {
+            requested_unwrap
+        };
         let cfg_text = build_manifest_mintpy_cfg_text(
             &batch_slug,
-            req.use_gacos,
+            tropo_method,
+            unwrap_method,
             coh_thresh,
             safe_ref_lalo.as_deref(),
             has_conncomp_all,
@@ -1228,6 +1250,10 @@ pub struct IfgPrepareWorkspaceRequest {
     pub workspace_dir: Option<String>,
     #[serde(default)]
     pub use_gacos: bool,
+    #[serde(default)]
+    pub tropo_method: Option<Hyp3MintpyTropoMethod>,
+    #[serde(default)]
+    pub unwrap_error_method: Option<Hyp3MintpyUnwrapErrorMethod>,
     #[serde(default)]
     pub coherence_threshold: Option<f64>,
     #[serde(default)]
@@ -3191,16 +3217,36 @@ fn extract_txt_metadata_from_dir(pair_dir: &Path) -> Option<ParsedHyp3TxtMetadat
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_manifest_mintpy_cfg_text(
     batch_slug: &str,
-    use_gacos: bool,
+    tropo_method: Hyp3MintpyTropoMethod,
+    unwrap_method: Hyp3MintpyUnwrapErrorMethod,
     coh_thresh: f64,
     ref_lalo: Option<&str>,
     has_conncomp: bool,
     has_lv_phi: bool,
     has_water_mask: bool,
 ) -> String {
-    let tropo_method = if use_gacos { "gacos" } else { "pyaps" };
+    let unwrap_line = format!("mintpy.unwrapError.method     = {}", unwrap_method.as_str());
+    let unwrap_parameters = if unwrap_method.requires_conncomp() {
+        "mintpy.unwrapError.connCompMinArea = 100\nmintpy.unwrapError.bridgePtsRadius = 5"
+    } else {
+        ""
+    };
+    let tropo_lines = match tropo_method {
+        Hyp3MintpyTropoMethod::Pyaps => {
+            "mintpy.troposphericDelay.method = pyaps\nmintpy.troposphericDelay.weatherModel = ERA5"
+        }
+        Hyp3MintpyTropoMethod::Opera => "mintpy.troposphericDelay.method = opera",
+        Hyp3MintpyTropoMethod::Gacos => {
+            "mintpy.troposphericDelay.method = gacos\nmintpy.troposphericDelay.gacosDir = ../GACOS"
+        }
+        Hyp3MintpyTropoMethod::HeightCorrelation => {
+            "mintpy.troposphericDelay.method = height_correlation"
+        }
+        Hyp3MintpyTropoMethod::No => "mintpy.troposphericDelay.method = no",
+    };
     let ref_line = match ref_lalo {
         Some(lalo) => format!("mintpy.reference.lalo             = {lalo}"),
         None => "mintpy.reference.lalo             = auto".to_owned(),
@@ -3220,7 +3266,6 @@ fn build_manifest_mintpy_cfg_text(
     } else {
         "mintpy.load.waterMaskFile     = None"
     };
-    let unwrap_line = "mintpy.unwrapError.method     = no";
 
     format!(
         r#"# EOStage / IFGProductManifest-to-MintPy Configuration (batch: {batch_slug})
@@ -3241,10 +3286,11 @@ mintpy.network.keepMinSpanTree = yes
 mintpy.networkInversion.weightFunc = var
 mintpy.networkInversion.maskDataset = no
 {unwrap_line}
+{unwrap_parameters}
 ##-------- Reference & Tropospheric Delay
 mintpy.solidEarthTides        = yes
 {ref_line}
-mintpy.troposphericDelay.method = {tropo_method}
+{tropo_lines}
 mintpy.deramp                 = linear
 mintpy.topographicResidual    = yes
 "#
@@ -3465,6 +3511,8 @@ mod tests {
                     stack_id: stack.stack_id.clone(),
                     workspace_dir: Some(ws_dir.to_string_lossy().into_owned()),
                     use_gacos: true,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: Some(0.4),
                     reference_lalo: None,
                 },
@@ -3624,6 +3672,8 @@ mod tests {
                     stack_id: flat_stack.stack_id.clone(),
                     workspace_dir: Some(ws_flat.to_string_lossy().into_owned()),
                     use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: Some(0.4),
                     reference_lalo: None,
                 },
@@ -3823,6 +3873,8 @@ mod tests {
                     stack_id: opera_sum.stack_id.clone(),
                     workspace_dir: None,
                     use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: None,
                     reference_lalo: None,
                 },
@@ -3883,6 +3935,8 @@ mod tests {
                     stack_id: aria_sum.stack_id.clone(),
                     workspace_dir: None,
                     use_gacos: false,
+                    tropo_method: None,
+                    unwrap_error_method: None,
                     coherence_threshold: None,
                     reference_lalo: None,
                 },

@@ -95,6 +95,7 @@ import { useAgentSessionShell } from "./agentSessionHooks";
 import { createLatestResultGate } from "@/shell/api/latestResultGate";
 import { AgentHistoryPage } from "./AgentHistoryPage";
 import { ManualWorkbench } from "./ManualWorkbench";
+import { InsarProcessingPage } from "./InsarProcessingPage";
 import type { SyncedAgentMapLayer } from "@/components/WorkbenchMap";
 import {
   getWorkbenchToolOptions,
@@ -522,6 +523,7 @@ import { Loader2, KeyRound,
   MessageSquare,
   History,
   Map as MapIcon,
+  Radar,
   Download as DownloadIcon,
   Settings as SettingsIcon,
   Blocks,
@@ -652,6 +654,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const hash = typeof window !== "undefined" ? window.location.hash : "";
     return resolveInitialRoute(hash, readLastRoute(shellStorage));
   });
+  const [insarVisited, setInsarVisited] = useState(route === "insar");
+  const [insarStagedScenes, setInsarStagedScenes] = useState<SceneRow[]>([]);
+  const [insarStagedAllMatching, setInsarStagedAllMatching] = useState(false);
+  const [insarStagedDefaultName, setInsarStagedDefaultName] = useState<string | null>(null);
+  const [insarFocusTabRequest, setInsarFocusTabRequest] = useState<{
+    tab: "compose" | "inversion";
+    composeView?: "plan" | "jobs";
+    batchName?: string | null;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (route === "insar") setInsarVisited(true);
+  }, [route]);
 
   const initialHashSyncedRef = useRef(false);
   useEffect(() => {
@@ -3145,6 +3161,56 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     },
     []
+  );
+
+  const handleSendScenesToInsar = useCallback(
+    (
+      nextScenes: readonly SceneRow[],
+      options?: {
+        allMatching?: boolean;
+        defaultName?: string | null;
+        tab?: "compose" | "inversion";
+      },
+    ) => {
+      const deduped: SceneRow[] = [];
+      const seen = new Set<string>();
+      for (const scene of nextScenes) {
+        if (!seen.has(scene.scene_id)) {
+          seen.add(scene.scene_id);
+          deduped.push(scene);
+        }
+      }
+      setInsarStagedScenes(deduped);
+      setInsarStagedAllMatching(Boolean(options?.allMatching));
+      setInsarStagedDefaultName(options?.defaultName ?? aoiLabel ?? null);
+      setInsarFocusTabRequest({
+        tab: options?.tab ?? "compose",
+        nonce: Date.now(),
+      });
+      setDownloadDrawerOpen(false);
+      navigate("insar");
+    },
+    [aoiLabel, navigate],
+  );
+
+  const handleOpenInsarFromWorkbench = useCallback(() => {
+    handleSendScenesToInsar(checkedScenes, {
+      allMatching: allMatchingSelected,
+      defaultName: aoiLabel,
+    });
+  }, [allMatchingSelected, aoiLabel, checkedScenes, handleSendScenesToInsar]);
+
+  const handleGoToWorkbenchFromInsar = useCallback(
+    (suggestedSource?: "burst" | "slc") => {
+      setDownloadDrawerOpen(false);
+      navigate("workbench");
+      if (suggestedSource === "burst") {
+        void handleSelectSource("science.sentinel-1.slc-burst.v1").catch(() => {});
+      } else if (suggestedSource === "slc") {
+        void handleSelectSource("science.sentinel-1.standard.v1").catch(() => {});
+      }
+    },
+    [handleSelectSource, navigate],
   );
 
   const handleSelectAgentBatchFilter = useCallback((filter: "all" | string) => {
@@ -10302,6 +10368,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       } else if (key === "5") {
         e.preventDefault();
         handleRailNavigate("plugins");
+      } else if (key === "6") {
+        e.preventDefault();
+        handleRailNavigate("insar");
       }
     };
     window.addEventListener("keydown", onGlobalShortcut);
@@ -10470,6 +10539,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     if (route === "workbench") {
       return activeWorkbenchSourceLabel;
+    }
+    if (route === "insar") {
+      return translate("panels.hyp3.actionBtn");
     }
     if (route === "downloads") {
       return c1Tasks.length > 0
@@ -11243,6 +11315,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return <History className="h-4 w-4 text-sp-text-secondary" />;
       case "workbench":
         return <MapIcon className="h-4 w-4 text-sp-text-secondary" />;
+      case "insar":
+        return <Radar className="h-4 w-4 text-sp-text-secondary" />;
       case "downloads":
         return <DownloadIcon className="h-4 w-4 text-sp-text-secondary" />;
       case "plugins":
@@ -11872,6 +11946,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               canBatchOpticalAoiClip
               opticalAoiClipDisabledReason={opticalAoiClipDisabledReason}
               onOpenBatchOpticalAoiClip={handleOpenBatchOpticalAoiClip}
+              onOpenHyp3Processing={handleOpenInsarFromWorkbench}
               canRowOpticalAoiClip={canRowOpticalAoiClip}
               onOpenRowOpticalAoiClip={handleOpenRowOpticalAoiClip}
               drawMode={drawMode}
@@ -11929,6 +12004,52 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 });
               }}
             />
+            </div>
+          )}
+
+          {workbenchMountReady && insarVisited && (
+            <div
+              className={cn(
+                "flex-1 min-w-0 h-full overflow-hidden",
+                effectivePageRoute === "insar" && route !== "settings" ? "flex" : "hidden",
+              )}
+            >
+              <InsarProcessingPage
+                scenes={insarStagedScenes}
+                allMatchingSelected={insarStagedAllMatching}
+                defaultJobName={insarStagedDefaultName}
+                workbenchCheckedCount={checkedScenes.length}
+                focusTabRequest={insarFocusTabRequest}
+                onGoToWorkbench={handleGoToWorkbenchFromInsar}
+                onGoToAgent={() => navigate("agent")}
+                onSyncWorkbenchChecked={() => {
+                  if (checkedScenes.length > 0) {
+                    setInsarStagedScenes(checkedScenes);
+                    setInsarStagedAllMatching(allMatchingSelected);
+                  }
+                }}
+                onRemoveStagedScene={(sceneId) => {
+                  setInsarStagedScenes((previous) => previous.filter((scene) => scene.scene_id !== sceneId));
+                }}
+                onClearStagedScenes={() => {
+                  setInsarStagedScenes([]);
+                  setInsarStagedAllMatching(false);
+                }}
+                onOpenAccountSettings={() => {
+                  setSettingsCategory("auth");
+                  navigate("settings");
+                }}
+                onOpenRuntimeSettings={() => {
+                  setSettingsCategory("runtime_tools");
+                  navigate("settings");
+                }}
+                onOpenGacosRequest={() => {
+                  navigate("workbench");
+                  void handleSelectSource("atmospheric.gacos.ztd.v1").catch(() => {});
+                }}
+                onSubmitted={() => void taskOverviewSource.refreshNow()}
+                onDownloadCompleted={() => void taskOverviewSource.refreshNow()}
+              />
             </div>
           )}
 

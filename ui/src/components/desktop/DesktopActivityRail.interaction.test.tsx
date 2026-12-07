@@ -143,6 +143,23 @@ test("collapsed rail icons keep the same 15px scale as expanded icons without bl
   assert.ok(nav(container).querySelector('[data-testid="rail-nav-data-catalog"]'));
 });
 
+test("InSAR cloud sidebar entry exposes a Beta badge and navigates to the dedicated route", () => {
+  const navigated: string[] = [];
+  const { getByTestId } = render(
+    <DesktopActivityRail
+      activeRoute="workbench"
+      expanded={true}
+      sidebarWidth={248}
+      onNavigate={(route) => navigated.push(route)}
+    />
+  );
+  const entry = getByTestId("rail-nav-insar");
+  assert.ok(entry.textContent?.includes("InSAR 云处理"));
+  assert.ok(getByTestId("rail-nav-insar-beta-badge").textContent?.includes("Beta"));
+  fireEvent.click(entry);
+  assert.deepEqual(navigated, ["insar"]);
+});
+
 test("top-left search button opens GlobalCommandPalette and settings defaults to appearance instead of models", () => {
   window.localStorage.removeItem("eostage.shell.lastSettingsCategory");
   let commandPaletteOpens = 0;

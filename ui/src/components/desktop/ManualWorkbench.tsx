@@ -19,6 +19,7 @@ import {
   Eye,
   EyeOff,
   Scissors,
+  Cloud,
   Layers,
   Clock,
   RefreshCw,
@@ -286,6 +287,8 @@ export interface ManualWorkbenchProps {
   canBatchOpticalAoiClip?: boolean;
   opticalAoiClipDisabledReason?: string | null;
   onOpenBatchOpticalAoiClip?: () => void;
+  onOpenHyp3Processing?: () => void;
+  hyp3DisabledReason?: string | null;
   canRowOpticalAoiClip?: (scene: SceneRow) => boolean;
   onOpenRowOpticalAoiClip?: (sceneId: string) => void;
 
@@ -443,6 +446,8 @@ export function ManualWorkbench({
   canBatchOpticalAoiClip = false,
   opticalAoiClipDisabledReason = null,
   onOpenBatchOpticalAoiClip,
+  onOpenHyp3Processing,
+  hyp3DisabledReason = null,
   canRowOpticalAoiClip,
   onOpenRowOpticalAoiClip,
   drawMode,
@@ -1737,6 +1742,23 @@ export function ManualWorkbench({
                   <span>{t("panels.opticalAoiClip.actionBatch")}</span>
                 </button>
               )}
+            {isSentinel1 && onOpenHyp3Processing && (
+              <button
+                type="button"
+                data-testid="btn-hyp3-cloud-processing"
+                onClick={onOpenHyp3Processing}
+                disabled={summary.count === 0 || Boolean(hyp3DisabledReason)}
+                title={
+                  summary.count === 0
+                    ? t("panels.hyp3.actionBtnNeedSelection")
+                    : hyp3DisabledReason || t("panels.hyp3.actionBtnTitle")
+                }
+                className="h-8 px-2.5 rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text text-xs font-semibold hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed shadow-card inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <Cloud className="w-3.5 h-3.5 text-sp-accent shrink-0" />
+                <span>{t("panels.hyp3.actionBtn")}</span>
+              </button>
+            )}
             {activeResourceId !== "atmospheric.gacos.ztd.v1" && (
             <button
               type="button"

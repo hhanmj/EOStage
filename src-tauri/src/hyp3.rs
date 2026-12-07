@@ -301,7 +301,7 @@ pub enum Hyp3MintpyTropoMethod {
 }
 
 impl Hyp3MintpyTropoMethod {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Pyaps => "pyaps",
             Self::Opera => "opera",
@@ -323,7 +323,7 @@ pub enum Hyp3MintpyUnwrapErrorMethod {
 }
 
 impl Hyp3MintpyUnwrapErrorMethod {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::No => "no",
             Self::Bridging => "bridging",
@@ -332,7 +332,7 @@ impl Hyp3MintpyUnwrapErrorMethod {
         }
     }
 
-    const fn requires_conncomp(self) -> bool {
+    pub(crate) const fn requires_conncomp(self) -> bool {
         matches!(self, Self::Bridging | Self::BridgingPhaseClosure)
     }
 }
