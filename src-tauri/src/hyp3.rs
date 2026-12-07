@@ -6553,8 +6553,12 @@ assert not module.aligned_tif_matches(Path("aligned.tif"), "EPSG:3857", (0, 0, 1
 assert not module.aligned_tif_matches(Path("aligned.tif"), "EPSG:4326", (0, 0, 11, 10), 1, 1)
 
 with tempfile.TemporaryDirectory() as home:
+    home_path = Path(home)
     os.environ["HOME"] = home
-    config = Path(home) / ".cdsapirc"
+    os.environ["USERPROFILE"] = home
+    os.environ["HOMEDRIVE"] = home_path.drive
+    os.environ["HOMEPATH"] = str(home_path)[len(home_path.drive):]
+    config = home_path / ".cdsapirc"
     sentinel = "".join(("never", "print", "this", "secret"))
     config.write_text(f"url: https://example.invalid/api\nkey: {sentinel}\n", encoding="utf-8")
     module.validate_cdsapirc()

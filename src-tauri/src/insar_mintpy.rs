@@ -3026,6 +3026,7 @@ mod tests {
         fs::write(
             &runner_path,
             r#"import importlib.util
+import os
 import sys
 import tempfile
 import types
@@ -3060,18 +3061,22 @@ spec = importlib.util.spec_from_file_location("insar_worker", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
+original_cwd = os.getcwd()
 for method in ("pyaps", "opera", "gacos", "height_correlation", "no"):
     with tempfile.TemporaryDirectory() as temp_dir:
-        mintpy_dir = Path(temp_dir)
-        cfg_path = mintpy_dir / "smallbaselineApp.cfg"
-        cfg_path.write_text(f"mintpy.troposphericDelay.method = {method}\n", encoding="utf-8")
-        calls.clear()
-        module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
-        expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
-        assert calls == expected_calls, (method, calls)
-        expected = b"raw" if method == "no" else ("corrected:" + method).encode()
-        assert (mintpy_dir / "timeseries_base.h5").read_bytes() == expected
-        assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
+        try:
+            mintpy_dir = Path(temp_dir)
+            cfg_path = mintpy_dir / "smallbaselineApp.cfg"
+            cfg_path.write_text(f"mintpy.troposphericDelay.method = {method}\n", encoding="utf-8")
+            calls.clear()
+            module.mode_run_stage({"mintpy_dir": str(mintpy_dir), "cfg_path": str(cfg_path), "step": "invert_network"})
+            expected_calls = ["invert_network"] if method == "no" else ["invert_network", "correct_troposphere"]
+            assert calls == expected_calls, (method, calls)
+            expected = b"raw" if method == "no" else ("corrected:" + method).encode()
+            assert (mintpy_dir / "timeseries_base.h5").read_bytes() == expected
+            assert (mintpy_dir / ".eostage_pipeline_tropo").read_text() == method
+        finally:
+            os.chdir(original_cwd)
 "#,
         )
         .unwrap();
