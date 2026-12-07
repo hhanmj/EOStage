@@ -361,7 +361,7 @@ pub fn run_command_in_process_tree(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
