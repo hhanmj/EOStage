@@ -152,6 +152,8 @@ export function AgentModelPicker({
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const modelsPaneRef = useRef<HTMLDivElement>(null);
+  const channelButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const searchInputRef = useRef<HTMLInputElement>(null);
   const prevCloseNonceRef = useRef(closeNonce);
   const sessionKey = sessionId || GLOBAL_SESSION;
@@ -395,7 +397,7 @@ export function AgentModelPicker({
 
   const activeGroup = useMemo(() => {
     if (groups.length === 0) return null;
-    if (activeChannelId) {
+    if (open && activeChannelId) {
       const found = groups.find((g) => g.channel.id === activeChannelId);
       if (found) return found;
     }
@@ -404,7 +406,7 @@ export function AgentModelPicker({
       if (fromSelection) return fromSelection;
     }
     return groups.find((g) => g.channel.is_default) ?? groups[0];
-  }, [activeChannelId, groups, selection]);
+  }, [activeChannelId, groups, open, selection]);
 
   const filteredModels = useMemo(() => {
     if (!activeGroup) return [];
@@ -462,6 +464,19 @@ export function AgentModelPicker({
       onChange?.(selection);
     }
   }, [onChange, selection, sessionKey]);
+
+  const previewChannel = useCallback(
+    (channelId: string) => {
+      if (activeGroup?.channel.id === channelId) return;
+      syncSeqRef.current += 1;
+      setSyncingOfficial(false);
+      clearSyncStatusTimer();
+      setOfficialSyncStatus(null);
+      setActiveChannelId(channelId);
+      setModelSearch("");
+    },
+    [activeGroup?.channel.id, clearSyncStatusTimer]
+  );
 
   const handleSelectReasoningLevel = useCallback(
     (channelId: string, model: AgentChannelModel, level: string) => {
@@ -525,6 +540,7 @@ export function AgentModelPicker({
   useEffect(() => {
     if (!open) {
       setChannelsPaneOpen(false);
+      setActiveChannelId(null);
     }
   }, [open]);
 
@@ -668,7 +684,7 @@ export function AgentModelPicker({
         )}
       >
         <div className="min-h-0 flex-1 max-h-[304px] overflow-y-auto p-1.5 space-y-0.5">
-              {groups.map((group) => {
+              {groups.map((group, groupIndex) => {
                 const isViewing = activeGroup?.channel.id === group.channel.id;
                 const activeChId = selection?.channel_id ?? effectiveDefaultGroup?.channel.id ?? null;
                 const isSelectedChannel = activeChId === group.channel.id;
@@ -680,13 +696,35 @@ export function AgentModelPicker({
                     type="button"
                     data-testid={`model-picker-channel-${group.channel.id}`}
                     aria-current={isViewing ? "true" : undefined}
-                    onClick={() => {
-                      syncSeqRef.current += 1;
-                      setSyncingOfficial(false);
-                      clearSyncStatusTimer();
-                      setOfficialSyncStatus(null);
-                      setActiveChannelId(group.channel.id);
-                      setModelSearch("");
+                    ref={(node) => {
+                      channelButtonRefs.current[group.channel.id] = node;
+                    }}
+                    tabIndex={isViewing ? 0 : -1}
+                    onClick={() => previewChannel(group.channel.id)}
+                    onMouseEnter={() => previewChannel(group.channel.id)}
+                    onFocus={() => previewChannel(group.channel.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Tab" && !event.shiftKey) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        modelsPaneRef.current
+                          ?.querySelector<HTMLElement>("button:not([disabled]), input, [tabindex='0']")
+                          ?.focus();
+                        return;
+                      }
+                      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const nextIndex =
+                        event.key === "Home"
+                          ? 0
+                          : event.key === "End"
+                            ? groups.length - 1
+                            : (groupIndex + (event.key === "ArrowDown" ? 1 : -1) + groups.length) % groups.length;
+                      const nextChannel = groups[nextIndex];
+                      if (!nextChannel) return;
+                      previewChannel(nextChannel.channel.id);
+                      channelButtonRefs.current[nextChannel.channel.id]?.focus();
                     }}
                     className={cn(
                       "flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-xs text-sp-text hover:bg-sp-hover transition-colors duration-fast ease-sp outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
@@ -727,6 +765,7 @@ export function AgentModelPicker({
           {/* Right Floating Pane: Active Channel Header + Search + Model List + Bottom Reasoning Slider */}
           {activeGroup && (
             <div
+              ref={modelsPaneRef}
               data-testid="model-picker-models-pane"
               style={{ maxHeight: `${popoverLayout.maxHeight}px` }}
               className={cn(
@@ -877,17 +916,19 @@ export function AgentModelPicker({
                           modelActive && "bg-sp-selected font-medium"
                         )}
                       >
-                        <span className="min-w-0 flex-1 truncate" title={model.id}>
-                          {modelDisplayName}
-                        </span>
-                        {isOfficialChannelId(activeGroup.channel.id) && model.is_free === true && (
-                          <span
-                            data-testid={`model-picker-free-badge-${model.id}`}
-                            className="eo-settings-badge eo-settings-badge-free shrink-0"
-                          >
-                            Free
+                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span className="min-w-0 truncate" title={model.id}>
+                            {modelDisplayName}
                           </span>
-                        )}
+                          {isOfficialChannelId(activeGroup.channel.id) && model.is_free === true && (
+                            <span
+                              data-testid={`model-picker-free-badge-${model.id}`}
+                              className="eo-settings-badge eo-settings-badge-free shrink-0"
+                            >
+                              Free
+                            </span>
+                          )}
+                        </span>
                         {modelActive && (
                           <Check className="h-3.5 w-3.5 shrink-0 text-sp-text-secondary" />
                         )}
