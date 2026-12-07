@@ -290,6 +290,9 @@ fn provider_code_zh(code: &str) -> String {
         "login_required_for_paid_model" => "该官方模型需要登录 EOStage 账号".to_owned(),
         "guest_free_disabled" => "管理员暂时关闭了免费模型访问".to_owned(),
         "guest_free_unconfigured" => "免费模型访问尚未完成服务端配置".to_owned(),
+        "guest_vision_unavailable" => {
+            "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试".to_owned()
+        }
         "context_length_exceeded" | "max_tokens_exceeded" | "prompt_too_long" => {
             "输入内容超出该模型上下文长度上限".to_owned()
         }
@@ -435,6 +438,24 @@ fn strip_url_query_fragments(raw: &str) -> String {
 pub struct Message {
     pub role: String,
     pub content: String,
+}
+
+/// Whether a stored user/tool message carries the host multimodal image
+/// envelope. This is deliberately structural: history may contain images that
+/// are no longer present as current-turn composer attachments.
+pub fn message_has_images(content: &str) -> bool {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|payload| {
+            payload
+                .get("images")?
+                .as_array()
+                .map(|images| !images.is_empty())
+        })
+        .unwrap_or(false)
+        // Persisted history intentionally drops image bytes but keeps this
+        // exact marker so later turns still require vision capability.
+        || (content.contains("[附带 ") && content.contains(" 张图片，历史轮次仅保留文字]"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

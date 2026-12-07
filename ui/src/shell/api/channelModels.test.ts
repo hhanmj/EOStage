@@ -14,6 +14,7 @@ import {
   parseStoredModelSelection,
   reasoningLevelPresets,
   resolveActiveModelMeta,
+  resolveEffectiveModelSelection,
   resolveModelSelection, filterDiscoveredModels,
 } from "./channelModels.ts";
 
@@ -131,6 +132,75 @@ test("logged-out official groups hide paid models and select free models by defa
     channel_id: "eostage-official",
     model_id: "paid-model",
   });
+});
+
+test("effective guest selection coerces persisted paid ids and prefers vision for images", () => {
+  const official: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  const paid = { channel_id: "eostage-official", model_id: "paid-model" };
+  assert.deepEqual(resolveEffectiveModelSelection([official], paid), {
+    channel_id: "eostage-official",
+    model_id: "free-text",
+  });
+  assert.deepEqual(resolveEffectiveModelSelection([official], paid, { preferVision: true }), {
+    channel_id: "eostage-official",
+    model_id: "free-vision",
+  });
+  assert.deepEqual(resolveEffectiveModelSelection([official], {
+    channel_id: "eostage-official",
+    model_id: "free-text",
+  }, { preferVision: true }), {
+    channel_id: "eostage-official",
+    model_id: "free-vision",
+  });
+  assert.equal(modelSelectionLabel([official], paid, { preferVision: true }), "free-vision");
+});
+
+test("guest image resolution handles null selection and fails closed without vision", () => {
+  const official: AgentChannelView = {
+    id: "eostage-official",
+    protocol: "chat_completions",
+    base_url: "https://api.eostage.org/eostage/v1",
+    model: "paid-model",
+    models: [
+      { id: "paid-model", input_types: ["text", "image"], reasoning_levels: [], is_free: false },
+      { id: "free-text", input_types: ["text"], reasoning_levels: [], is_free: true },
+      { id: "free-vision", input_types: ["text", "image"], reasoning_levels: [], is_free: true },
+    ],
+    key_ready: false,
+    is_default: true,
+  };
+  assert.equal(resolveEffectiveModelSelection([official], null), null);
+  assert.deepEqual(resolveEffectiveModelSelection([official], null, { preferVision: true }), {
+    channel_id: "eostage-official",
+    model_id: "free-vision",
+  });
+  assert.equal(modelSelectionLabel([official], null, { preferVision: true }), "free-vision");
+
+  const textOnly: AgentChannelView = {
+    ...official,
+    models: official.models.filter((model) => model.id !== "free-vision"),
+  };
+  assert.equal(resolveEffectiveModelSelection([textOnly], null, { preferVision: true }), null);
+  assert.equal(resolveActiveModelMeta([textOnly], null, { preferVision: true }).modelLabel, undefined);
+
+  const noFree: AgentChannelView = {
+    ...official,
+    models: official.models.filter((model) => model.is_free !== true),
+  };
+  assert.equal(resolveEffectiveModelSelection([noFree], null, { preferVision: true }), null);
+  assert.equal(resolveEffectiveModelSelection([noFree], null), null);
 });
 
 test("normalization trims ids, keeps default selectable, and forces off to null", () => {

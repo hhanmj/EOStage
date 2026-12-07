@@ -7,6 +7,7 @@ export const errors = {
     guest_rate_limited: "免费模型请求过于频繁（每分钟 15 次、每天 600 次），请稍后重试或登录账号",
     guest_free_disabled: "管理员暂时关闭了免费模型访问",
     guest_free_unconfigured: "免费模型访问尚未完成服务端配置",
+    guest_vision_unavailable: "当前没有支持看图的免费模型，请登录 EOStage 账号或移除图片后再试",
     model_parameter: "模型请求参数不被接受",
     model_capability: "模型服务拒绝了该请求",
     model_unknown: "模型服务返回未知错误",

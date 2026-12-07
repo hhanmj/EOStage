@@ -2242,6 +2242,13 @@ fn run_desktop_with_application_service(
                                 }),
                             );
                         }
+                        agent::AgentHostNotification::ChannelsUpdated => {
+                            emit_host_event(
+                                &agent_emit_handle,
+                                "agent:channels-updated",
+                                serde_json::json!({}),
+                            );
+                        }
                         agent::AgentHostNotification::WorkspaceSync {
                             session_id,
                             run_id,

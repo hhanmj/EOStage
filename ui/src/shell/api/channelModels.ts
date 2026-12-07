@@ -217,13 +217,71 @@ export function buildModelSelection(
   });
 }
 
+export interface EffectiveModelSelectionOptions {
+  /** Guest image turns must use a vision-capable free model when one exists. */
+  preferVision?: boolean;
+}
+
+/**
+ * Resolve the model that will actually be sent. Unlike the strict selector
+ * above this coerces stale/paid persisted choices to an available model,
+ * mirroring the Rust guest-token allowlist fallback.
+ */
+export function resolveEffectiveModelSelection(
+  channels: readonly AgentChannelView[],
+  selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
+): AgentModelSelection | null {
+  const resolved = selection ? resolveModelSelection(channels, selection) : null;
+  const groups = groupChannelModels(channels);
+  const requestedGroup = selection
+    ? groups.find((group) => group.channel.id === selection.channel_id)
+    : undefined;
+  const targetGroup = resolved
+    ? groups.find((group) => group.channel.id === resolved.channel_id)
+    : requestedGroup ??
+      groups.find((group) => group.channel.is_default && channelHasUsableModel(group.channel)) ??
+      groups.find((group) => channelHasUsableModel(group.channel)) ??
+      groups[0];
+  if (!targetGroup) return null;
+
+  if (isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready) {
+    // A null selection normally means "use the backend default". Image turns
+    // are the exception: the UI must name the same vision model Rust will use.
+    if (!selection && !options.preferVision) return null;
+    const freeModels = targetGroup.models.filter((model) => model.is_free === true);
+    const selected = resolved
+      ? freeModels.find((model) =>
+          model.id === resolved.model_id &&
+          (!options.preferVision || model.input_types?.includes("image"))
+        )
+      : undefined;
+    const model = options.preferVision
+      ? selected ?? freeModels.find((candidate) => candidate.input_types?.includes("image"))
+      : selected ?? freeModels[0];
+    if (!model) return null;
+    const level = resolved?.model_id === model.id
+      ? resolved.reasoning_level
+      : null;
+    return {
+      channel_id: targetGroup.channel.id,
+      model_id: model.id,
+      ...(level ? { reasoning_level: level } : {}),
+    };
+  }
+
+  // Preserve custom-channel semantics: no selection remains no selection.
+  return resolved;
+}
+
 export function modelSelectionLabel(
   channels: readonly AgentChannelView[],
   selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
 ): string {
-  const resolved = resolveModelSelection(channels, selection);
+  const resolved = resolveEffectiveModelSelection(channels, selection, options);
   if (!resolved) {
-    const activeMeta = resolveActiveModelMeta(channels, null);
+    const activeMeta = resolveActiveModelMeta(channels, selection, options);
     return activeMeta.modelLabel || t("shared.channelModels.selectModel");
   }
   const group = groupChannelModels(channels).find((item) => item.channel.id === resolved.channel_id);
@@ -234,10 +292,11 @@ export function modelSelectionLabel(
 export function resolveActiveModelMeta(
   channels: readonly AgentChannelView[],
   selection: AgentModelSelection | null | undefined,
+  options: EffectiveModelSelectionOptions = {},
 ): { modelLabel?: string; contextWindow?: number; isFree?: boolean; model?: AgentChannelModel } {
   const groups = groupChannelModels(channels);
   if (groups.length === 0) return {};
-  const resolved = resolveModelSelection(channels, selection);
+  const resolved = resolveEffectiveModelSelection(channels, selection, options);
   const targetGroup = resolved
     ? groups.find((g) => g.channel.id === resolved.channel_id)
     : groups.find((g) => g.channel.is_default && channelHasUsableModel(g.channel)) ??
@@ -248,8 +307,18 @@ export function resolveActiveModelMeta(
   const targetModelId = resolved
     ? resolved.model_id
     : isOfficialChannelId(targetGroup.channel.id) && !targetGroup.channel.key_ready
-      ? targetGroup.models.find((model) => model.is_free === true)?.id ?? targetGroup.channel.model
+      ? options.preferVision
+        ? targetGroup.models.find((model) => model.is_free === true && model.input_types?.includes("image"))?.id
+        : targetGroup.models.find((model) => model.is_free === true)?.id ?? targetGroup.channel.model
       : targetGroup.channel.model;
+  if (
+    isOfficialChannelId(targetGroup.channel.id) &&
+    !targetGroup.channel.key_ready &&
+    options.preferVision &&
+    !targetModelId
+  ) {
+    return {};
+  }
   const modelObj =
     targetGroup.models.find((m) => m.id === targetModelId) ?? targetGroup.models[0];
   const modelLabel = (modelObj?.id || targetModelId || "").trim() || undefined;

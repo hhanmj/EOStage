@@ -128,6 +128,8 @@ export interface AgentComposerProps {
   onSelectWorkflow?: () => void;
   onSelectSkillsTools?: () => void;
   attachments?: readonly ComposerAttachment[];
+  /** Earlier user turns in this session already contain image attachments. */
+  sessionHasImages?: boolean;
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
   attachmentError?: string | null;
@@ -195,6 +197,7 @@ export function AgentComposer({
   onOpenAdminRegion,
   onVectorFile,
   attachments: controlledAttachments,
+  sessionHasImages = false,
   onAddAttachments,
   onRemoveAttachment,
   attachmentError: controlledAttachmentError = null,
@@ -236,9 +239,12 @@ export function AgentComposer({
       return null;
     }
   });
+  const hasImageAttachments = sessionHasImages || effectiveAttachments.some(
+    (attachment) => attachment.kind === "image"
+  );
   const activeModelMeta = useMemo(
-    () => resolveActiveModelMeta(channels, selectedModel),
-    [channels, selectedModel]
+    () => resolveActiveModelMeta(channels, selectedModel, { preferVision: hasImageAttachments }),
+    [channels, selectedModel, hasImageAttachments]
   );
   const skillPickerRef = useRef<HTMLDivElement | null>(null);
   const skillSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -1319,6 +1325,7 @@ export function AgentComposer({
                   setSelectedModel(sel);
                   onModelChange?.(sel);
                 }}
+                preferVision={hasImageAttachments}
               />
 
               {/* Single Morphing Action Button: Send (↑) -> Dark Rounded-Square Stop (■) while running */}
